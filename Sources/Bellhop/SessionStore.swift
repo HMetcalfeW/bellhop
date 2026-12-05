@@ -3,7 +3,7 @@ import Foundation
 import Observation
 
 enum Paths {
-    static let support = FileManager.default.homeDirectoryForCurrentUser
+    static var support = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
     static var socket: String { support.appendingPathComponent("bellhop.sock").path }
     static var spool: URL { support.appendingPathComponent("sessions", isDirectory: true) }
@@ -27,7 +27,40 @@ final class SessionStore {
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
     /// Called after a session is dropped (SessionEnd, /clear, or its process vanished).
     @ObservationIgnored var onRemove: ((String) -> Void)?
+    /// Finds a title outside the hook stream: (agent, session id, transcript path) -> title.
+    @ObservationIgnored var titleLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> String?)?
+    /// Finds a model and a Codex originator outside the hook stream, same arguments as `titleLookup`.
+    @ObservationIgnored var detailsLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> TitleLookup.Details?)?
     @ObservationIgnored private var timer: Timer?
+    /// Replayed from the spool and not yet confirmed by a live event.
+    @ObservationIgnored private var restored: Set<String> = []
+    /// Per session, per background shell: consecutive prune ticks its process was not found.
+    @ObservationIgnored private var shellMisses: [String: [String: Int]] = [:]
+
+    // Store access, scheduling, and result delivery share the caller's UI thread. Workers
+    // receive value snapshots only; never read observable state from the utility queue.
+    @ObservationIgnored private static let metadataQueue = DispatchQueue(label: "bellhop.metadata", qos: .utility)
+    @ObservationIgnored private let metadataWork: (@escaping () -> Void) -> Void
+    @ObservationIgnored private let metadataDelivery: (@escaping () -> Void) -> Void
+    @ObservationIgnored var branchLookup: (String) -> String? = Git.branch
+    @ObservationIgnored private var branchRequests: [String: UUID] = [:]
+    @ObservationIgnored private var titleContexts: [String: UUID] = [:]
+    @ObservationIgnored private var titleApplied: [String: Int] = [:]
+    @ObservationIgnored private var metadataRevision = 0
+    @ObservationIgnored private var modelRevision: [String: Int] = [:]
+    @ObservationIgnored private var originatorRevision: [String: Int] = [:]
+    @ObservationIgnored private var pendingDetails: [String: Int] = [:]
+
+    init(metadataWork: @escaping (@escaping () -> Void) -> Void = { SessionStore.metadataQueue.async(execute: $0) },
+         metadataDelivery: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
+        self.metadataWork = metadataWork
+        self.metadataDelivery = metadataDelivery
+    }
+
+    /// Subagents running across all live sessions.
+    var runningSubagentTotal: Int {
+        sessions.values.reduce(0) { $0 + $1.runningSubagentCount }
+    }
 
     var ordered: [AgentSession] {
         sessions.values.sorted {
@@ -49,6 +82,8 @@ final class SessionStore {
 
         var s = sessions[id] ?? AgentSession(id: id, at: ts)
         if ts < s.updatedAt { return }  // hooks can race; drop stale ones
+        metadataRevision += 1
+        let revision = metadataRevision
         let old = s.phase
         let oldCwd = s.cwd
 
@@ -59,19 +94,98 @@ final class SessionStore {
 
         s.apply(name, ev, at: ts)
 
-        if s.cwd != oldCwd || name == "SessionStart" || name == "Stop" {
-            s.branch = Git.branch(for: s.cwd)
+        if s.cwd != oldCwd { s.branch = nil }
+        let refreshBranch = s.cwd != oldCwd || name == "SessionStart" || name == "Stop"
+        let refreshTitle = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
+        if sessions[id]?.agent != s.agent || titleContexts[id] == nil {
+            titleContexts[id] = UUID()
+            titleApplied[id] = nil
+            modelRevision[id] = nil
+            originatorRevision[id] = nil
+            pendingDetails[id] = nil
         }
+        // Even a repeated hook model on a non-refresh event supersedes older work.
+        if let model = ev["model"] as? String, !model.isEmpty { modelRevision[id] = revision }
+        if refreshBranch { branchRequests[id] = UUID() }
 
-        // /clear starts a new session id in the same process; drop the old one.
-        if name == "SessionStart", s.pid > 0 {
-            for (otherID, other) in sessions where otherID != id && other.pid == s.pid {
+        // Claude's /clear starts a new session id in the same process; drop the old one. A Codex
+        // host process serves many threads, so a shared pid says nothing there.
+        if name == "SessionStart", s.pid > 0, s.agent == "claude" {
+            for (otherID, other) in sessions where otherID != id && other.pid == s.pid && other.agent == "claude" {
                 remove(otherID)
             }
         }
 
         sessions[id] = s
+        if replay { restored.insert(id) } else { restored.remove(id) }
+        refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
+                        transcriptPath: ev["transcript_path"] as? String)
         if !replay, old != s.phase { onTransition?(s, old) }
+    }
+
+    private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, transcriptPath: String?) {
+        let id = session.id, cwd = session.cwd, agent = session.agent
+        let branchToken = branch ? branchRequests[id] : nil
+        let titleContext = titleContexts[id]
+        let lookup = title ? titleLookup : nil
+        let details = title ? detailsLookup : nil
+        guard branch || lookup != nil || details != nil else { return }
+        let branchLookup = self.branchLookup
+        let deliver = metadataDelivery
+        if details != nil { pendingDetails[id] = revision }
+        metadataWork { [weak self] in
+            let foundBranch = branch ? branchLookup(cwd) : nil
+            let foundTitle = lookup?(agent, id, transcriptPath)
+            let foundDetails = details?(agent, id, transcriptPath)
+            deliver { [weak self] in
+                guard let self, var current = self.sessions[id] else { return }
+                if self.titleContexts[id] == titleContext, self.pendingDetails[id] == revision {
+                    self.pendingDetails[id] = nil
+                }
+                if let branchToken, self.branchRequests[id] == branchToken, current.cwd == cwd {
+                    current.branch = foundBranch
+                }
+                // An unrelated hook must not throw away a useful title. A newer nil or
+                // empty lookup also leaves the last successful lookup intact.
+                if lookup != nil, self.titleContexts[id] == titleContext,
+                   revision > (self.titleApplied[id] ?? 0), let foundTitle, !foundTitle.isEmpty {
+                    current.foundTitle = foundTitle
+                    self.titleApplied[id] = revision
+                }
+                if self.titleContexts[id] == titleContext, let foundDetails {
+                    if let model = foundDetails.model, !model.isEmpty,
+                       revision > (self.modelRevision[id] ?? 0) {
+                        current.model = model
+                        self.modelRevision[id] = revision
+                    }
+                    if let originator = foundDetails.originator,
+                       revision > (self.originatorRevision[id] ?? 0) {
+                        current.originator = originator
+                        self.originatorRevision[id] = revision
+                    }
+                }
+                if current.branch != self.sessions[id]?.branch || current.foundTitle != self.sessions[id]?.foundTitle ||
+                    current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator {
+                    self.sessions[id] = current
+                }
+            }
+        }
+    }
+
+    /// Wait behind already submitted origin metadata before choosing a Codex jump route.
+    /// The fence performs no I/O and cancels if the session was replaced in the meantime.
+    func deferJumpIfNeeded(_ id: String, completion: @escaping (AgentSession) -> Void) -> Bool {
+        guard let session = sessions[id], session.agent == "codex", session.originator == nil,
+              pendingDetails[id] != nil, let context = titleContexts[id] else { return false }
+        let deliver = metadataDelivery
+        metadataWork { [weak self] in
+            deliver { [weak self] in
+                guard let self, self.titleContexts[id] == context,
+                      let current = self.sessions[id] else { return }
+                completion(current)
+            }
+        }
+        return true
     }
 
     func loadSpool() {
@@ -89,24 +203,72 @@ final class SessionStore {
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.prune() }
     }
 
-    /// Forget sessions whose process has gone away without a SessionEnd.
-    func prune() {
-        let now = Date()
+    /// Forget sessions whose process has gone away without a SessionEnd, drop background
+    /// shells whose process is gone, then expire silent subagents. `descendants` lists the command lines under a pid.
+    func prune(now: Date = Date(), alive: (Int32) -> Bool = Liveness.processExists,
+               descendants: (Int32) -> [String] = ProcessTree.descendantCommands) {
+        for (id, s) in sessions where Liveness.isGone(s, restored: restored.contains(id), now: now, alive: alive) {
+            remove(id)
+        }
         for (id, s) in sessions {
-            let gone: Bool
-            if s.pid > 0 {
-                gone = kill(s.pid, 0) != 0 && errno == ESRCH
-            } else {
-                gone = now.timeIntervalSince(s.updatedAt) > 6 * 3600
+            guard s.agent == "claude", s.pid > 0, !s.shells.isEmpty else {
+                shellMisses[id] = nil
+                continue
             }
-            if gone { remove(id) }
+            // A command queued behind a permission prompt has no process yet: hold every shell
+            // while the session waits on the human.
+            if s.phase == .attention {
+                shellMisses[id] = nil
+                continue
+            }
+            let result = ShellLiveness.step(shells: s.shells, misses: shellMisses[id] ?? [:], commands: descendants(s.pid))
+            shellMisses[id] = result.misses.isEmpty ? nil : result.misses
+            if result.shells != s.shells { sessions[id]?.shells = result.shells }
+        }
+        expireSubagents(now: now)
+    }
+
+    /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
+    /// Ending that hold is a real your-turn moment, except for sessions only replayed from the spool.
+    private func expireSubagents(now: Date) {
+        for (id, s) in sessions where !s.subagents.isEmpty {
+            var next = s
+            guard next.expireSubagents(now: now) else { continue }
+            sessions[id] = next
+            if !restored.contains(id), next.phase != s.phase { onTransition?(next, s.phase) }
         }
     }
 
     func remove(_ id: String) {
         sessions[id] = nil
+        restored.remove(id)
+        shellMisses[id] = nil
+        branchRequests[id] = nil
+        titleContexts[id] = nil
+        titleApplied[id] = nil
+        modelRevision[id] = nil
+        originatorRevision[id] = nil
+        pendingDetails[id] = nil
         if let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
         onRemove?(id)
+    }
+}
+
+enum Liveness {
+    static let idleExpiry: TimeInterval = 6 * 3600
+
+    /// Claude's pid is the session's own process. Codex's pid is a host shared by many threads,
+    /// so a live host cannot vouch for a thread that was only restored from the spool.
+    static func isGone(_ s: AgentSession, restored: Bool, now: Date,
+                       alive: (Int32) -> Bool) -> Bool {
+        let idle = now.timeIntervalSince(s.updatedAt) > idleExpiry
+        if s.pid <= 0 { return idle }
+        if !alive(s.pid) { return true }
+        return s.agent == "codex" && restored && idle
+    }
+
+    static func processExists(_ pid: Int32) -> Bool {
+        !(kill(pid, 0) != 0 && errno == ESRCH)
     }
 }
 

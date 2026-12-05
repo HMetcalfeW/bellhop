@@ -6,10 +6,21 @@ import SwiftUI
 /// non-activating panel that never becomes key, and there every click is a "first
 /// mouse" click, which SwiftUI gestures don't reliably receive.
 enum IslandTarget: Hashable {
-    case toggle
+    case open              // the collapsed island, or the peek outside its row
     case jump(String)      // live session id
     case resume(String)    // history session id
     case installHooks
+    case showMore          // expands the history list
+    case settings          // the gear in the open header: pops up the Bellhop menu; never closes the island
+
+    /// Only scrolling rows are clipped to the list viewport during hit resolution.
+    var inList: Bool {
+        switch self {
+        case .jump, .resume, .installHooks, .showMore: true
+        case .open, .settings: false
+        }
+    }
+
 }
 
 struct TargetFrame: Equatable {
@@ -36,16 +47,43 @@ enum IslandSpace {
     static let name = "island"
 }
 
+private struct IslandPerformKey: EnvironmentKey {
+    static let defaultValue: ((IslandTarget) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    /// Runs a target's action. Set by the controller; snapshots set nothing, so it is a no-op there.
+    var islandPerform: ((IslandTarget) -> Void)? {
+        get { self[IslandPerformKey.self] }
+        set { self[IslandPerformKey.self] = newValue }
+    }
+}
+
+/// Registers the frame for click routing and exposes the view as a button to accessibility.
+/// An accessibility press is deliberate, so it skips the click-count and guard rules.
+struct IslandTargetModifier: ViewModifier {
+    let target: IslandTarget
+    @Environment(\.islandPerform) private var perform
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                GeometryReader { g in
+                    Color.clear.preference(
+                        key: TargetFramesKey.self,
+                        value: [TargetFrame(target: target, rect: g.frame(in: .named(IslandSpace.name)))]
+                    )
+                }
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { perform?(target) }
+    }
+}
+
 extension View {
     /// Registers this view's frame as a click target. Read `ui.hovered == target` for hover styling.
     func islandTarget(_ target: IslandTarget) -> some View {
-        background(
-            GeometryReader { g in
-                Color.clear.preference(
-                    key: TargetFramesKey.self,
-                    value: [TargetFrame(target: target, rect: g.frame(in: .named(IslandSpace.name)))]
-                )
-            }
-        )
+        modifier(IslandTargetModifier(target: target))
     }
 }

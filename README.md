@@ -8,23 +8,42 @@ asking. Click a session to jump straight to its terminal tab.
 
 ## States
 
-Each state gets one textured gradient (after Damir Sokolovsky's *textured gradients* set),
-so you can read the notch at a glance even in peripheral vision:
+Colour follows meaning, and each state also has its own texture (after Damir Sokolovsky's
+*textured gradients* set), so the notch reads at a glance and still works without colour:
 
-| State      | Palette     | Texture     | Meaning                                         |
-|------------|-------------|-------------|-------------------------------------------------|
-| needs you  | Kyoto dusk  | digits      | a question, a permission prompt, a plan to approve |
-| your turn  | Moon haze   | film grain  | the agent finished; waiting for your next prompt |
-| working    | Indigo hour | hatching    | thinking or running tools                        |
-| ready      | Cedar smoke | flow lines  | session open, nothing asked yet                  |
-| error      | Ember       | hatching    | the turn failed (API error, etc.)                |
+| State     | Colour       | Texture    | Meaning                                              |
+|-----------|--------------|------------|------------------------------------------------------|
+| needs you | amber        | digits     | a question, a permission prompt, a plan to approve   |
+| your turn | green (jade) | film grain | the agent finished; waiting for your next prompt     |
+| working   | blue         | hatching   | thinking, running tools, or waiting on subagents     |
+| error     | red (ember)  | cross-hatch | the turn failed (API error, etc.)                   |
+| ready     | graphite     | flow lines | session open, nothing asked yet                      |
 
-- **Collapsed**: wings either side of the notch: up to three session swatches on the
-  left, the count that needs you (pulsing orange) or a working bar on the right.
-- **Peek**: when a session needs you or finishes, the island drops down for a few
-  seconds with a chime (right-click to turn chimes off).
-- **Expanded**: click the notch. Questions show their options; permission prompts
-  show the exact command.
+![collapsed](docs/screens/1-collapsed.png)
+
+- **Collapsed**: wings either side of the notch, 44 pt each. Left: one dot per live session
+  (at most four, most urgent first). Right: a dot and one number for the most urgent class:
+  needs you (pulsing amber), else your turn (green), else working (blue). The dominant state
+  also lights a thin rim under the wings. When nothing is working or needs you and every
+  finished session is older than 15 minutes, the wings hide and you see the bare notch.
+- **Peek**: when a session needs you or finishes, the island drops down for a few seconds
+  (needs you and errors 6 s, done 3 s; a thin line along the bottom counts it down) with a
+  chime. Hovering it holds it open.
+- **Expanded**: click the notch, hover it, or press the hot key. The header counts sessions
+  and running subagents ("5 sessions · 3 agents"). Rows lead with the session's title; folder
+  and branch show only where they differ between rows. Each row has a tile with an emoji for
+  the task (picked from the title and first prompt) in the state's colour and texture, and
+  the agent's icon as a badge. A question shows its options (`1 Global   2 This project`),
+  a permission prompt the exact command, and running subagents and background shells sit on
+  one line under the row. **Recent** lists past sessions, newest first; **Show more** lists
+  twenty.
+
+![peek](docs/screens/2-peek-question.png)
+
+The agent badge is read at runtime from the apps and editor extensions installed on your Mac
+(Claude, ChatGPT/Codex, their VS Code and Cursor extensions); nothing is bundled. Without one,
+a plain glyph shows. Rows keep their order while the pointer is over the island. With
+*Increase Contrast* on, the glows and textures turn off; with *Reduce Motion* on, decorative motion stops (the peek countdown still runs).
 
 ## Install
 
@@ -55,7 +74,29 @@ and trusts it for code signing only (user domain; nothing in the System keychain
 `codesign -d -r- build/Bellhop.app` should show `certificate leaf = H"..."` instead of `cdhash`.
 Undo everything with `scripts/make-signing-identity.sh --remove`.
 
-Right-click the island for: hooks, chimes, Open at Login, Quit.
+### Codex
+
+Bellhop also follows Codex (the VS Code extension and the bundled CLI):
+
+```sh
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-install    # adds hooks to ~/.codex/hooks.json and has Codex trust them
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-status     # 0 trusted, 1 not installed, 2 untrusted, 3 reload VS Code, 4 trust unknown, 5 unreadable
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-uninstall
+```
+
+`CODEX_HOME` overrides `~/.codex`. After installing, reload the VS Code window
+(*Developer: Reload Window*) so the extension's Codex picks the hooks up; `codex-status`
+exits 3 until you do. The right-click menu shows the same status and can install or remove them.
+
+Right-click the island for: Claude Code and Codex hooks, chimes, open on hover, Open at Login, Quit.
+The gear in the open header opens the same menu.
+
+### Keyboard
+
+Control-Option-B opens and closes the island from anywhere (no Accessibility permission
+needed). While it is open: **Esc** closes, **↑ ↓** move the highlight, **Return** jumps to
+(or resumes) the highlighted row, and **1** to **9** jump straight to the nth live session.
+An island opened by hover never takes the keyboard.
 
 ## How it works
 
@@ -65,10 +106,13 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
                      └── ~/Library/Application Support/Bellhop/sessions/<id>.json
 ```
 
-- `bellhop-hook` (7 ms, never prints, always exits 0) is registered for `SessionStart`,
-  `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
-  `PermissionRequest`, `Notification`, `Stop`, `StopFailure`, `Interrupt`, `SessionEnd`.
-  It adds the agent's pid, tty and terminal identity, strips tool output, and sends it.
+- `bellhop-hook` (7 ms, never prints, always exits 0) is registered for 13 Claude Code
+  events: `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+  `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`, `StopFailure`,
+  `Interrupt`, `SubagentStart` and `SubagentStop`. The last two are new: **reinstall the
+  hooks** (menu, or `bellhop-hook install`) after updating, and restart running sessions,
+  or subagents will not show. It adds the agent's pid, tty and terminal identity, strips tool
+  output, and sends it.
 - It also spools the latest event per session, so Bellhop restores state when it
   starts after your agents did. Sessions whose process exits are dropped automatically.
 - **Jump**: Terminal.app and iTerm2 select the exact tab by tty (macOS asks once for
@@ -79,20 +123,29 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
 
 ```sh
 swift build                                 # debug build
+scripts/test.sh                             # unit tests, then the hook end-to-end script
+scripts/test.sh unit                        # Swift tests only
 scripts/demo.sh                             # fake four sessions in every state
 scripts/demo.sh clear
 .build/release/Bellhop --snapshot docs/screens   # render every state to PNG
 ```
 
-`Sources/Bellhop/Theme.swift` holds the palettes and texture renderers;
-`IslandView.swift` the layout; `Session.swift` the hook → state rules.
+Plain `swift test` runs nothing under the Command Line Tools; `scripts/test.sh` passes the
+flags that make it work. Snapshots use the fallback agent glyphs, so no third-party logo
+ends up in `docs/screens`; add `--local-icons` to render this Mac's real icons (do not commit
+those).
+
+`Sources/Bellhop/Theme.swift` holds the palettes and texture renderers; `IslandView.swift` the
+layout; `RowText.swift` the words and counts on every row; `Marks.swift` the emoji tile, agent
+badge and glows; `Motion.swift` every timing and the Core Animation layers; `Session.swift`
+the hook → state rules.
 
 ## Known limits
 
 - After you approve a permission prompt, the session stays "needs you" until that
   tool finishes; Claude Code sends no event at the moment of approval.
 - Without the local signing identity, macOS may re-ask for Automation permission after a rebuild.
-- Only Claude Code reports in today. Other agents can join by sending the same
+- Claude Code and Codex report today. Other agents can join by sending the same
   envelope to the socket (see `Sources/BellhopHook/main.swift`).
 
 ## License

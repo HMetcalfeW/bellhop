@@ -1,0 +1,115 @@
+import Darwin
+import Foundation
+
+/// Reads the process table with `sysctl`. No subprocess, no signal.
+enum ProcessTree {
+    /// The command lines of every descendant of `pid`, each argv joined with single spaces.
+    static func descendantCommands(of pid: Int32) -> [String] {
+        descendants(of: pid, parents: parentTable()).compactMap { arguments(of: $0).map { $0.joined(separator: " ") } }
+    }
+
+    /// Every transitive child of `root` (not `root` itself), given a pid -> ppid table.
+    static func descendants(of root: Int32, parents: [Int32: Int32]) -> [Int32] {
+        let children = Dictionary(grouping: parents.keys, by: { parents[$0] ?? 0 })
+        var found: [Int32] = []
+        var seen: Set<Int32> = [root]
+        var queue = [root]
+        while let next = queue.popLast() {
+            for child in children[next] ?? [] where seen.insert(child).inserted {
+                found.append(child)
+                queue.append(child)
+            }
+        }
+        return found
+    }
+
+    /// pid -> ppid for every process (`KERN_PROC_ALL`).
+    static func parentTable() -> [Int32: Int32] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        for _ in 0..<4 {  // the table can grow between the size query and the read
+            var size = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return [:] }
+            var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride + 16)
+            size = procs.count * MemoryLayout<kinfo_proc>.stride
+            guard sysctl(&mib, UInt32(mib.count), &procs, &size, nil, 0) == 0 else {
+                if errno == ENOMEM { continue }
+                return [:]
+            }
+            let count = size / MemoryLayout<kinfo_proc>.stride
+            return Dictionary(procs.prefix(count).map { ($0.kp_proc.p_pid, $0.kp_eproc.e_ppid) },
+                              uniquingKeysWith: { first, _ in first })
+        }
+        return [:]
+    }
+
+    /// argv of a process (`KERN_PROCARGS2`); nil when it is gone or not ours to read.
+    static func arguments(of pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0 else { return nil }
+        return parseArguments(Array(buffer.prefix(size)))
+    }
+
+    /// Layout: Int32 argc, the executable path, NUL padding, then argc NUL-terminated strings
+    /// (the environment follows and is ignored).
+    static func parseArguments(_ raw: [UInt8]) -> [String]? {
+        guard raw.count > MemoryLayout<Int32>.size else { return nil }
+        let argc = raw.prefix(MemoryLayout<Int32>.size).withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard argc > 0 else { return nil }
+        var i = MemoryLayout<Int32>.size
+        while i < raw.count, raw[i] != 0 { i += 1 }  // executable path
+        while i < raw.count, raw[i] == 0 { i += 1 }  // padding
+        var args: [String] = []
+        while args.count < Int(argc), i < raw.count {
+            var end = i
+            while end < raw.count, raw[end] != 0 { end += 1 }
+            args.append(String(decoding: raw[i..<end], as: UTF8.self))
+            i = end + 1
+        }
+        return args
+    }
+}
+
+/// Decides whether a background shell is still running, from its session's descendant processes.
+/// Claude Code runs a command as `zsh -c "... eval '<command>' ..."`, a child of the session
+/// process that lives as long as the command, so the command text appears in that argv.
+enum ShellLiveness {
+    /// Consecutive ticks a shell may be absent before it is dropped.
+    static let missLimit = 2
+    private static let minProbe = 4
+    private static let stop: Set<Character> = ["'", "\"", "\\", "$", "`"]
+
+    /// The longest prefix of the command's first line without a quote, backslash, `$` or backtick
+    /// (the wrapper escapes those, so past them the text no longer matches). Nil when it is
+    /// shorter than four characters: too weak to tell shells apart.
+    static func probe(_ command: String) -> String? {
+        let line = command.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        let prefix = String(line.prefix { !stop.contains($0) })
+        return prefix.trimmingCharacters(in: .whitespaces).count < minProbe ? nil : prefix
+    }
+
+    /// One tick: shells whose probe is in `commands` reset their miss count; absent ones count up
+    /// and go at `missLimit`; shells without a probe are never dropped.
+    static func step(shells: [BackgroundShell], misses: [String: Int],
+                     commands: [String]) -> (shells: [BackgroundShell], misses: [String: Int]) {
+        var kept: [BackgroundShell] = []
+        var next: [String: Int] = [:]
+        for shell in shells {
+            guard let probe = probe(shell.command) else {
+                kept.append(shell)
+                continue
+            }
+            if commands.contains(where: { $0.contains(probe) }) {
+                kept.append(shell)
+                continue
+            }
+            let missed = (misses[shell.id] ?? 0) + 1
+            guard missed < missLimit else { continue }
+            kept.append(shell)
+            next[shell.id] = missed
+        }
+        return (kept, next)
+    }
+}

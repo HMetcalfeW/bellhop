@@ -1,0 +1,177 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+/// Stands in for the hook binary: records the subcommands and lets the test answer them.
+final class FakeHookRunner {
+    var calls: [[String]] = []
+    var pending: [(Int32, String) -> Void] = []
+
+    var runner: CodexHooks.Runner {
+        { exe, args, completion in
+            #expect(exe == "/fake/bellhop-hook")
+            self.calls.append(args)
+            self.pending.append(completion)
+        }
+    }
+
+    func answer(_ index: Int, _ code: Int32) { pending[index](code, "") }
+}
+
+private func hooksFile(_ contents: String?) -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bellhop-codexhooks-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("hooks.json")
+    if let contents { try? Data(contents.utf8).write(to: url) }
+    return url
+}
+
+private let installedJSON = #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"'/A/bellhop-hook' codex"}]}]}}"#
+
+private func make(_ file: URL, _ fake: FakeHookRunner) -> CodexHooks {
+    CodexHooks(binary: "/fake/bellhop-hook", hooksURL: { file }, runner: fake.runner)
+}
+
+@Suite struct CodexHookStateTests {
+    @Test(arguments: [
+        (Int32(0), CodexHookState.active), (1, .notInstalled), (2, .untrusted),
+        (3, .needsReload), (4, .trustUnknown), (5, .error),
+    ])
+    func exitCodeMapsToState(_ code: Int32, _ state: CodexHookState) {
+        #expect(CodexHookState(exitCode: code) == state)
+    }
+
+    @Test(arguments: [Int32(6), 7, 127, 255, -1, 139])
+    func unknownCodesAreErrors(_ code: Int32) {
+        #expect(CodexHookState(exitCode: code) == .error)
+    }
+
+    @Test func menuStatusForEveryState() {
+        let expected: [(CodexHookState, String)] = [
+            (.unknown, "Codex hooks: checking..."),
+            (.notInstalled, "Codex hooks: not installed"),
+            (.active, "Codex hooks: active"),
+            (.untrusted, "Codex hooks: untrusted - reinstall"),
+            (.needsReload, "Codex hooks: restart Codex"),
+            (.trustUnknown, "Codex hooks: trust unknown"),
+            (.error, "Codex hooks: error"),
+        ]
+        for (state, text) in expected { #expect(state.menuStatus == text) }
+    }
+
+    @Test func installedAndInstallTitleForEveryState() {
+        let installed: [CodexHookState] = [.active, .untrusted, .needsReload, .trustUnknown]
+        let absent: [CodexHookState] = [.unknown, .notInstalled, .error]
+        for s in installed {
+            #expect(s.installed)
+            #expect(s.installTitle == "Reinstall Codex Hooks")
+        }
+        for s in absent {
+            #expect(!s.installed)
+            #expect(s.installTitle == "Install Codex Hooks")
+        }
+    }
+}
+
+@Suite struct CodexHooksTests {
+    @Test func preCheckIsFalseForAMissingFile() {
+        #expect(!CodexHooks.mentionsHook(at: hooksFile(nil)))
+    }
+
+    @Test func preCheckIsFalseWithoutOurBinary() {
+        #expect(!CodexHooks.mentionsHook(at: hooksFile(#"{"hooks":{"Stop":[{"hooks":[{"command":"/other/tool"}]}]}}"#)))
+        #expect(!CodexHooks.mentionsHook(at: hooksFile("")))
+    }
+
+    @Test func preCheckIsTrueWithOurBinary() {
+        #expect(CodexHooks.mentionsHook(at: hooksFile(installedJSON)))
+    }
+
+    @Test func hooksPathFollowsCodexHome() {
+        let home = URL(fileURLWithPath: "/Users/me")
+        #expect(CodexHooks.defaultHooksURL(environment: [:], home: home).path == "/Users/me/.codex/hooks.json")
+        #expect(CodexHooks.defaultHooksURL(environment: ["CODEX_HOME": ""], home: home).path == "/Users/me/.codex/hooks.json")
+        #expect(CodexHooks.defaultHooksURL(environment: ["CODEX_HOME": "/elsewhere"], home: home).path == "/elsewhere/hooks.json")
+    }
+
+    @Test func startsUnknown() {
+        #expect(make(hooksFile(nil), FakeHookRunner()).state == .unknown)
+    }
+
+    @Test func refreshWithoutHooksSpawnsNothing() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(nil), fake)
+        hooks.refresh()
+        #expect(hooks.state == .notInstalled)
+        #expect(fake.calls.isEmpty)
+        let other = make(hooksFile(#"{"hooks":{}}"#), fake)
+        other.refresh()
+        #expect(other.state == .notInstalled)
+        #expect(fake.calls.isEmpty)
+    }
+
+    @Test func refreshRunsStatusAndMapsTheCode() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        var changes = 0
+        hooks.onChange = { changes += 1 }
+        hooks.refresh()
+        #expect(fake.calls == [["codex-status"]])
+        #expect(hooks.state == .unknown)  // nothing yet: the process is still running
+        fake.answer(0, 3)
+        #expect(hooks.state == .needsReload)
+        #expect(changes == 1)
+        hooks.refresh()
+        fake.answer(1, 3)
+        #expect(changes == 1)  // unchanged state is not republished
+    }
+
+    @Test func installUsesTheStatusCodeItExitsWith() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(nil), fake)
+        hooks.install()
+        #expect(fake.calls == [["codex-install"]])
+        fake.answer(0, 2)
+        #expect(hooks.state == .untrusted)
+    }
+
+    @Test func installFailureIsAnError() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(nil), fake)
+        hooks.install()
+        fake.answer(0, -1)  // the binary could not be started
+        #expect(hooks.state == .error)
+    }
+
+    @Test func uninstallSuccessRechecksTheFile() {
+        let fake = FakeHookRunner()
+        let file = hooksFile(installedJSON)
+        let hooks = make(file, fake)
+        hooks.uninstall()
+        #expect(fake.calls == [["codex-uninstall"]])
+        try? Data(#"{"hooks":{}}"#.utf8).write(to: file)  // what a real uninstall leaves
+        fake.answer(0, 0)
+        #expect(hooks.state == .notInstalled)
+        #expect(fake.calls.count == 1)  // the pre-check answered; no status call needed
+    }
+
+    @Test func uninstallErrorIsReported() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        hooks.uninstall()
+        fake.answer(0, 5)
+        #expect(hooks.state == .error)
+        #expect(fake.calls.count == 1)
+    }
+
+    @Test func aSlowOlderReplyCannotOverwriteANewerState() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        hooks.refresh()
+        hooks.refresh()
+        fake.answer(1, 2)  // the newer call answers first
+        fake.answer(0, 0)  // the older, stale one arrives late
+        #expect(hooks.state == .untrusted)
+    }
+}

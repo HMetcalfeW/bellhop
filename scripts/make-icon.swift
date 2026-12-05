@@ -4,7 +4,9 @@
 //
 // Kyoto dusk gradient + digits texture (the "needs you" palette), a black notch hanging
 // from the top edge, a row of three tiny state tiles (working / needs you / your turn)
-// and one orange pulse dot. Small sizes drop the fine detail and enlarge the dot.
+// and one orange pulse dot. The rule is by pixel size, not by iconset name: up to 64 px drops
+// the digits, tiles and halo (so 32@2x is clean too); up to 32 px (16, 16@2x, 32) also enlarges the
+// notch and dot. Either way only gradient, notch and orange dot remain. 128 px and up are the full design.
 
 import AppKit
 import CoreGraphics
@@ -112,7 +114,7 @@ func render(_ px: Int) -> CGImage {
     let cy = body.minY + nh / 2
 
     // Three state tiles (working / needs you / your turn), like the collapsed wing.
-    if !tiny {
+    if !small {
         let tw: CGFloat = 46, th: CGFloat = 60, gap: CGFloat = 12
         let x0 = notch.minX + 52
         for (i, g) in [indigo, kyoto, moon].enumerated() {
@@ -127,7 +129,7 @@ func render(_ px: Int) -> CGImage {
     // The pulse dot, with a soft halo ring.
     let dr: CGFloat = tiny ? 58 : 26
     let dc = CGPoint(x: notch.maxX - (tiny ? 150 : 84), y: cy)
-    if !tiny {
+    if !small {
         ctx.setFillColor(rgb(0xF08A4B, 0.22))
         ctx.fillEllipse(in: CGRect(x: dc.x - dr * 1.75, y: dc.y - dr * 1.75, width: dr * 3.5, height: dr * 3.5))
     }

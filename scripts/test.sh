@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run the whole suite: Swift Testing unit tests, then the hook end-to-end script.
+#   scripts/test.sh            everything
+#   scripts/test.sh unit       Swift tests only
+#   scripts/test.sh hook       scripts/test-hook.sh only
+#
+# With only the Command Line Tools (no Xcode), Swift Testing lives in a private
+# Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
+# silently runs nothing. The extra flags below fix that; with Xcode they are harmless.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+what="${1:-all}"
+
+if [ "$what" != hook ]; then
+  flags=()
+  CLT=/Library/Developer/CommandLineTools/Library/Developer
+  if [ -d "$CLT/Frameworks/Testing.framework" ]; then
+    flags=(-Xswiftc -F"$CLT/Frameworks"
+           -Xlinker -rpath -Xlinker "$CLT/Frameworks"
+           -Xlinker -rpath -Xlinker "$CLT/usr/lib")
+  fi
+  swift test ${flags[@]+"${flags[@]}"}
+fi
+
+if [ "$what" != unit ]; then
+  swift build --product bellhop-hook
+  scripts/test-hook.sh
+fi

@@ -7,10 +7,19 @@ enum Installer {
         "SessionStart", "SessionEnd", "UserPromptSubmit",
         "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest",
         "Notification", "Stop", "StopFailure", "Interrupt",
+        "SubagentStart", "SubagentStop",
     ]
 
+    /// The user's home. `BELLHOP_HOME` overrides it (tests; `homeDirectoryForCurrentUser` ignores $HOME).
+    static var home: URL {
+        if let h = ProcessInfo.processInfo.environment["BELLHOP_HOME"], !h.isEmpty {
+            return URL(fileURLWithPath: h, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
     static var settingsURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
+        home.appendingPathComponent(".claude/settings.json")
     }
 
     static var hookPath: String {
@@ -34,32 +43,22 @@ enum Installer {
             return 1
         }
         let hooks = settings["hooks"] as? [String: Any] ?? [:]
-        let installed = events.filter { name in
-            (hooks[name] as? [Any] ?? []).contains { group in
-                ((group as? [String: Any])?["hooks"] as? [Any] ?? []).contains(where: isOurs)
-            }
-        }
+        let installed = installedEvents(in: hooks, among: events)
         print("Bellhop hooks: \(installed.count)/\(events.count) events installed")
         return installed.count == events.count ? 0 : 1
     }
 
-    static func run(install: Bool) -> Int32 {
-        guard var settings = load() else {
-            print("Could not parse \(settingsURL.path); not touching it.")
-            return 1
-        }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: settingsURL.path) {
-            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
-            let backup = settingsURL.deletingLastPathComponent().appendingPathComponent("settings.json.bellhop-backup-\(stamp)")
-            try? fm.copyItem(at: settingsURL, to: backup)
-        } else {
-            try? fm.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        }
+    // MARK: Shared with CodexInstaller
 
-        var hooks = settings["hooks"] as? [String: Any] ?? [:]
+    /// The hook command: the single-quoted absolute path, then any arguments.
+    static func command(arguments: String = "") -> String {
+        let quoted = "'" + hookPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return arguments.isEmpty ? quoted : quoted + " " + arguments
+    }
 
-        // Take out any earlier Bellhop entries, keeping everything else.
+    /// `hooks` without any Bellhop entries; every other hook and group is kept as it was.
+    static func strippingOurs(_ hooks: [String: Any]) -> [String: Any] {
+        var hooks = hooks
         for (name, value) in hooks {
             guard let groups = value as? [Any] else { continue }
             var kept: [Any] = []
@@ -75,14 +74,63 @@ enum Installer {
             }
             hooks[name] = kept.isEmpty ? nil : kept
         }
+        return hooks
+    }
+
+    /// Appends one Bellhop group per event, after whatever groups the event already has.
+    static func appendingOurs(
+        to hooks: [String: Any], events: [(name: String, timeout: Int)], command: String
+    ) -> [String: Any] {
+        var hooks = hooks
+        for event in events {
+            var groups = hooks[event.name] as? [Any] ?? []
+            groups.append(["hooks": [["type": "command", "command": command, "timeout": event.timeout]]])
+            hooks[event.name] = groups
+        }
+        return hooks
+    }
+
+    /// The events in `names` that have a Bellhop hook.
+    static func installedEvents(in hooks: [String: Any], among names: [String]) -> [String] {
+        names.filter { name in
+            (hooks[name] as? [Any] ?? []).contains { group in
+                ((group as? [String: Any])?["hooks"] as? [Any] ?? []).contains(where: isOurs)
+            }
+        }
+    }
+
+    /// Copies `url` to `<name>.bellhop-backup-<stamp>` beside it, never overwriting an earlier backup.
+    @discardableResult
+    static func backUp(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let base = url.lastPathComponent + ".bellhop-backup-" + stamp
+        var backup = url.deletingLastPathComponent().appendingPathComponent(base)
+        var n = 1
+        while fm.fileExists(atPath: backup.path) {
+            n += 1
+            backup = url.deletingLastPathComponent().appendingPathComponent("\(base)-\(n)")
+        }
+        return (try? fm.copyItem(at: url, to: backup)) != nil
+    }
+
+    static func run(install: Bool) -> Int32 {
+        guard var settings = load() else {
+            print("Could not parse \(settingsURL.path); not touching it.")
+            return 1
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: settingsURL.path) {
+            backUp(settingsURL)
+        } else {
+            try? fm.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+
+        // Take out any earlier Bellhop entries, keeping everything else.
+        var hooks = strippingOurs(settings["hooks"] as? [String: Any] ?? [:])
 
         if install {
-            let command = "'" + hookPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            for name in events {
-                var groups = hooks[name] as? [Any] ?? []
-                groups.append(["hooks": [["type": "command", "command": command, "timeout": 5]]])
-                hooks[name] = groups
-            }
+            hooks = appendingOurs(to: hooks, events: events.map { ($0, 5) }, command: command())
         }
 
         settings["hooks"] = hooks.isEmpty ? nil : hooks

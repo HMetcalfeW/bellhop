@@ -1,6 +1,12 @@
 import AppKit
+import os
 import ServiceManagement
 import SwiftUI
+
+/// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
+enum Opener: String {
+    case click, hover, hotKey, peek
+}
 
 final class IslandPanel: NSPanel {
     weak var controller: IslandController?
@@ -10,17 +16,20 @@ final class IslandPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         isMovable = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isFloatingPanel = true
+        // Must come after isFloatingPanel: setting that resets level to .floating (3), under the menu bar.
+        level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
         acceptsMouseMovedEvents = true
     }
 
-    // Never take keyboard focus: the user keeps typing in their terminal.
-    override var canBecomeKey: Bool { false }
+    /// True only while the island is open and a click or the hot key opened it. Otherwise the
+    /// panel never takes keyboard focus and the user keeps typing in their terminal.
+    var keyAllowed = false
+    override var canBecomeKey: Bool { keyAllowed }
     override var canBecomeMain: Bool { false }
     // Allow sitting over the menu bar.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
@@ -29,20 +38,25 @@ final class IslandPanel: NSPanel {
     /// "first mouse" click, which SwiftUI gestures don't reliably receive.
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
-        case .leftMouseDown:
-            controller?.click(inWindow: event.locationInWindow)
-        case .rightMouseDown:
-            if let v = contentView { controller?.showMenu(with: event, in: v) }
+        case .leftMouseDown, .rightMouseDown:
+            if InteractionPolicy.isMenuClick(type: event.type, modifiers: event.modifierFlags) {
+                if let v = contentView { controller?.showMenu(with: event, in: v) }
+            } else {
+                controller?.click(inWindow: event.locationInWindow, timestamp: event.timestamp, clickCount: event.clickCount)
+            }
+        case .keyDown:
+            // While key, every key is ours: handled or swallowed, never passed on.
+            controller?.key(keyCode: Int(event.keyCode), characters: event.characters)
         case .scrollWheel:
             super.sendEvent(event)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.controller?.refreshPointer() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Motion.scrollSettle) { [weak self] in self?.controller?.refreshPointer() }
         default:
             super.sendEvent(event)
         }
     }
 }
 
-final class IslandHostingView: NSHostingView<IslandView> {
+final class IslandHostingView: NSHostingView<AnyView> {
     weak var controller: IslandController?
     private var tracking: NSTrackingArea?
 
@@ -61,9 +75,19 @@ final class IslandHostingView: NSHostingView<IslandView> {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) { controller?.pointer(inWindow: event.locationInWindow) }
-    override func mouseMoved(with event: NSEvent) { controller?.pointer(inWindow: event.locationInWindow) }
-    override func mouseExited(with event: NSEvent) { controller?.pointer(inWindow: nil) }
+    // Enter and exit may belong to SwiftUI's own tracking areas; only ours counts. Never read
+    // `trackingArea` in mouseMoved: AppKit raises for events that are not tracking events.
+    override func mouseEntered(with event: NSEvent) {
+        guard event.trackingArea === tracking else { return }
+        controller?.refreshPointer()
+    }
+
+    override func mouseMoved(with event: NSEvent) { controller?.refreshPointer() }
+
+    override func mouseExited(with event: NSEvent) {
+        guard event.trackingArea === tracking else { return }
+        controller?.refreshPointer()
+    }
 
     /// A window point in the top-left-origin "island" space.
     func islandPoint(fromWindow p: NSPoint) -> CGPoint {
@@ -76,6 +100,14 @@ final class IslandController: NSObject {
     let store: SessionStore
     let history: HistoryStore
     let ui = IslandUI()
+    let codexHooks: CodexHooks
+
+    /// External actions, replaceable in tests. The defaults are the real, non-blocking ones.
+    var runJump: (AgentSession) -> Void = { Jumper.jump(to: $0) }
+    var runResume: (HistoryEntry) -> Void = { Jumper.resume($0) }
+    var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
+    /// Pops the settings menu up. Nil means under the gear; tests replace it.
+    var presentSettingsMenu: ((NSMenu) -> Void)?
 
     private var panel: IslandPanel!
     private var host: IslandHostingView!
@@ -85,32 +117,56 @@ final class IslandController: NSObject {
     private var collapseWork: DispatchWorkItem?
     private var peekWork: DispatchWorkItem?
     private var openWork: DispatchWorkItem?
-    private var shrinkWork: DispatchWorkItem?
 
-    /// What the view last reported: the island's frame and the mode actually shown.
+    /// The island's frame and the mode actually shown. Set synchronously when the mode changes,
+    /// so the hit region is right at once; the view's report keeps it current afterwards.
     private var frameSize = CGSize.zero
     private var shown: IslandMode = .collapsed
-    private var targetWindow = CGSize.zero
-    /// Hover-to-open only fires after the pointer has been outside since the last collapse.
-    private var hoverArmed = true
 
-    init(store: SessionStore, history: HistoryStore) {
+    private var hover = HoverPolicy()
+    private var peekClock = PeekClock()
+    /// `systemUptime` of the last open, or of a peek appearing. The row click guard counts from it.
+    private var openedAt: TimeInterval?
+    /// When the event that is about to open the island happened (uptime clock), for the motion log.
+    private var triggerTime: TimeInterval?
+    private var hasOpened = false
+    private let motionLog = Logger(subsystem: "dev.bellhop.app", category: "motion")
+
+    /// Moving the highlight with the keyboard sets `ui.hovered`; this stops the pointer reset
+    /// until the pointer actually moves.
+    private var keyHighlighted = false
+    private var lastPointer: CGPoint?
+
+    init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks()) {
         self.store = store
         self.history = history
+        self.codexHooks = codexHooks
         super.init()
     }
 
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
     func show() {
+        // Before the host exists, so the first report cannot be lost (finding 9).
+        ui.onFrame = { [weak self] size, mode in
+            // Not inside the SwiftUI update that produced it (finding 3).
+            DispatchQueue.main.async { self?.frameReported(size, mode) }
+        }
+        ui.hooksInstalled = Hooks.isInstalled()
+        codexHooks.refresh()
+
         panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
-        host = IslandHostingView(rootView: IslandView(store: store, history: history, ui: ui))
+        panel.ignoresMouseEvents = true
+        let perform: (IslandTarget) -> Void = { [weak self] in self?.perform($0) }
+        host = IslandHostingView(rootView: AnyView(
+            IslandView(store: store, history: history, ui: ui).environment(\.islandPerform, perform)
+        ))
         host.controller = self
         host.sizingOptions = []
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
 
-        ui.onFrame = { [weak self] size, mode in self?.frameReported(size, mode) }
-        ui.hooksInstalled = Hooks.isInstalled()
         layout()
         panel.orderFrontRegardless()
         installMonitors()
@@ -120,12 +176,34 @@ final class IslandController: NSObject {
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         store.onTransition = { [weak self] s, old in self?.transition(s, from: old) }
+        warmUp()
+    }
+
+    /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
+    /// screen, so the first real open is not the slow one. Nothing stays resident (plan 3.1.2).
+    private func warmUp() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                let warm = IslandUI()
+                warm.notch = self.ui.notch
+                warm.hasNotch = self.ui.hasNotch
+                warm.hooksInstalled = self.ui.hooksInstalled
+                warm.mode = .expanded
+                let view = IslandView(store: self.store, history: self.history, ui: warm)
+                    .frame(width: Metrics.panelSize(notch: warm.notch).width, height: Metrics.panelSize(notch: warm.notch).height)
+                    .environment(\.colorScheme, .dark)
+                    .environment(\.bellhopSnapshot, true)
+                _ = ImageRenderer(content: view).cgImage
+            }
+        }
     }
 
     // MARK: Geometry
 
     @objc private func screensChanged() { layout() }
 
+    /// The panel is created at one size and never resized; only a screen change moves it.
     private func layout() {
         let screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
         let f = screen.frame
@@ -142,40 +220,34 @@ final class IslandController: NSObject {
             centerX = f.midX
         }
         screenTop = f.maxY
-        setWindow(panel.frame.size)
-    }
-
-    private func setWindow(_ size: CGSize) {
+        let size = Metrics.panelSize(notch: ui.notch)
         panel.setFrame(
             NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height),
             display: true
         )
-    }
-
-    /// The view tells us how big the island wants to be. Grow the window at once;
-    /// shrink it only after the spring has mostly settled, and only if nothing newer arrived.
-    private func frameReported(_ size: CGSize, _ mode: IslandMode) {
-        frameSize = size
-        shown = mode
-        let target = Metrics.windowSize(for: size, mode)
-        targetWindow = target
-        let cur = panel.frame.size
-        let grown = CGSize(width: max(cur.width, target.width), height: max(cur.height, target.height))
-        if grown != cur { setWindow(grown) }
-        shrinkWork?.cancel()
-        if grown != target {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.targetWindow == target else { return }
-                self.setWindow(target)
-                self.refreshPointer()
-            }
-            shrinkWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
-        }
+        syncFrame(for: ui.mode)
         refreshPointer()
     }
 
-    /// The island body in "island" space (top-left origin, window-wide).
+    /// Records the frame and effective mode for `mode` from `Metrics`, without waiting for the view.
+    private func syncFrame(for mode: IslandMode) {
+        let sessions = store.ordered
+        let hist = Metrics.historyShown(history, sessions)
+        let effective = Metrics.effectiveMode(mode, peekID: ui.peekID, sessions)
+        frameSize = Metrics.frameSize(effective, ui, sessions, hist)
+        shown = effective
+    }
+
+    /// The view's report, applied once the SwiftUI update that sent it has finished. A report for
+    /// a mode we have already left is stale and is dropped.
+    private func frameReported(_ size: CGSize, _ mode: IslandMode) {
+        guard host != nil, mode == Metrics.mode(ui, store.ordered) else { return }
+        frameSize = size
+        shown = mode
+        refreshPointer()
+    }
+
+    /// The island body in "island" space (top-left origin, panel-wide).
     private var bodyRect: CGRect {
         CGRect(x: (host.bounds.width - frameSize.width) / 2, y: 0, width: frameSize.width, height: frameSize.height)
     }
@@ -183,122 +255,233 @@ final class IslandController: NSObject {
     // MARK: Mouse
 
     private func installMonitors() {
-        // Global monitors only see clicks that go to other apps, i.e. outside the island.
+        // Global monitors only see events that go to other apps. The panel ignores the mouse
+        // outside the island, so a click there reaches us here and closes it.
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
             guard let self, self.ui.mode != .collapsed else { return }
             self.set(.collapsed)
         }) {
             monitors.append(m)
         }
+        // While the panel ignores the mouse, its tracking area is silent; this keeps the hover live.
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] _ in
+            self?.refreshPointer()
+        }) {
+            monitors.append(m)
+        }
     }
 
     /// The smallest target under the point, ignoring rows scrolled out of the list.
-    private func hit(_ p: CGPoint) -> IslandTarget? {
+    func hit(_ p: CGPoint) -> IslandTarget? {
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
-            if shown == .expanded, t.target != .toggle, let r = ui.listRegion, !r.contains(p) { continue }
+            if shown == .expanded, t.target.inList, let r = ui.listRegion, !r.contains(p) { continue }
             if let b = best, b.rect.width * b.rect.height <= t.rect.width * t.rect.height { continue }
             best = t
         }
         return best?.target
     }
 
-    func click(inWindow loc: NSPoint) {
+    /// A mouse-down on the panel. Only the island body ever reaches it; everything else is click-through.
+    func click(inWindow loc: NSPoint, timestamp: TimeInterval, clickCount: Int) {
         let p = host.islandPoint(fromWindow: loc)
-        if let t = hit(p) {
-            perform(t)
+        if shown != .collapsed, !bodyRect.contains(p) {
+            set(.collapsed)  // the hysteresis margin around the body
             return
         }
-        let inBody = bodyRect.contains(p)
-        if shown == .collapsed {
-            if inBody { toggle() }
-        } else if !inBody {
-            set(.collapsed)  // the shadow margin
+        triggerTime = timestamp
+        defer { triggerTime = nil }
+        let input = ClickInput(
+            shown: shown,
+            target: shown == .collapsed ? nil : hit(p),
+            clickCount: clickCount,
+            sinceOpen: openedAt.map { timestamp - $0 }
+        )
+        switch InteractionPolicy.click(input) {
+        case .none: break
+        case .expand: set(.expanded, opener: .click)
+        case .perform(let t): perform(t)
         }
     }
 
-    private func perform(_ t: IslandTarget) {
+    func perform(_ t: IslandTarget) {
         switch t {
-        case .toggle:
-            toggle()
+        case .open:
+            if ui.mode != .expanded { set(.expanded, opener: .click) }
         case .jump(let id):
             guard let s = store.sessions[id] else { return }
             jump(s)
         case .resume(let id):
             guard let h = history.entries.first(where: { $0.id == id }) else { return }
             set(.collapsed)
-            Jumper.resume(h)
+            // One runloop turn later, so the close spring commits first.
+            DispatchQueue.main.async { [runResume] in runResume(h) }
         case .installHooks:
             installHooks()
+        case .showMore:
+            withAnimation(Motion.open) { ui.historyExpanded.toggle() }
+        case .settings:
+            showSettingsMenu()
         }
     }
 
-    func pointer(inWindow loc: NSPoint?) {
-        pointer(loc.map { host.islandPoint(fromWindow: $0) })
-    }
-
+    /// Reads the pointer from the system, not from an event: it works from any source.
     func refreshPointer() {
-        guard host != nil else { return }
-        let p = host.islandPoint(fromWindow: panel.mouseLocationOutsideOfEventStream)
+        guard panel != nil, host != nil else { return }
+        let p = host.islandPoint(fromWindow: panel.convertPoint(fromScreen: NSEvent.mouseLocation))
         pointer(host.bounds.contains(p) ? p : nil)
     }
 
     private func pointer(_ p: CGPoint?) {
-        let inside = p.map { bodyRect.contains($0) } ?? false
-        let target = (p != nil && shown != .collapsed) ? hit(p!) : nil
-        if ui.hovered != target { ui.hovered = target }
-        if !inside { hoverArmed = true }
+        let t = now
+        let inside = p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false
+        let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
+        // A highlight moved by the keyboard stays until the pointer moves.
+        let moved = p != lastPointer
+        lastPointer = p
+        if moved { keyHighlighted = false }
+        if !keyHighlighted, ui.hovered != target { ui.hovered = target }
+        // Outside the body the panel is click-through: clicks go to the app underneath.
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
         if inside != ui.hovering {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { ui.hovering = inside }
-            if inside {
-                collapseWork?.cancel()
-                peekWork?.cancel()
-            } else if ui.mode != .collapsed {
-                scheduleCollapse(after: ui.mode == .expanded ? 0.5 : 1.5)
-            }
+            ui.hovering = inside
+            hoverChanged(inside, at: t)
         }
-        updateHoverOpen()
+        updateHoverOpen(at: t, point: p)
     }
 
-    /// While collapsed, a pointer that stays inside for 0.3s opens the island.
-    private func updateHoverOpen() {
-        guard ui.hovering, ui.mode == .collapsed, Prefs.hoverOpen, hoverArmed else {
+    private func hoverChanged(_ inside: Bool, at t: TimeInterval) {
+        if inside {
+            collapseWork?.cancel()
+            if ui.mode == .peek {
+                peekWork?.cancel()
+                peekClock.pause(at: t)
+            }
+        } else if ui.mode == .expanded {
+            scheduleCollapse(after: Motion.collapseExpanded, byLeave: true)
+        } else if ui.mode == .peek {
+            scheduleCollapse(after: peekClock.resume(at: t), byLeave: true)
+        }
+    }
+
+    /// While collapsed, a pointer that rests on the notch opens the island (`HoverPolicy` decides when).
+    private func updateHoverOpen(at t: TimeInterval, point: CGPoint?) {
+        let collapsed = ui.mode == .collapsed
+        let timer = hover.sample(
+            at: t, point: point,
+            inside: collapsed && ui.hovering,
+            eligible: collapsed && Prefs.hoverOpen,
+            pinnedTop: (point?.y ?? .infinity) <= Motion.topPin
+        )
+        switch timer {
+        case .cancel:
             openWork?.cancel()
             openWork = nil
-            return
+        case .schedule(let delay):
+            scheduleHoverOpen(after: delay, from: t)
+        case .keep:
+            break
         }
-        guard openWork == nil else { return }
+    }
+
+    private func scheduleHoverOpen(after delay: TimeInterval, from t: TimeInterval) {
+        openWork?.cancel()
+        let deadline = t + delay  // the same sum the policy made, so the comparison cannot lose to rounding
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.openWork = nil
-            guard self.ui.hovering, self.ui.mode == .collapsed, self.hoverArmed else { return }
-            self.set(.expanded)
+            let fired = self.now
+            guard self.ui.mode == .collapsed, Prefs.hoverOpen, self.hover.shouldOpen(at: max(fired, deadline)) else { return }
+            self.triggerTime = fired
+            self.set(.expanded, opener: .hover)
         }
         openWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func set(_ mode: IslandMode) {
+    // MARK: Mode
+
+    func set(_ mode: IslandMode, opener: Opener = .click) {
+        apply(mode, opener: opener, byLeave: false)
+    }
+
+    private func apply(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
+        let previous = ui.mode
         collapseWork?.cancel()
-        if mode != .peek { peekWork?.cancel() }
-        if mode == .collapsed {
-            if ui.mode != .collapsed { hoverArmed = false }
-        } else {
+        collapseWork = nil
+        if mode != .peek {
+            peekWork?.cancel()
+            peekWork = nil
+            peekClock.stop()
+        }
+        if mode != .collapsed {
             openWork?.cancel()
             openWork = nil
         }
-        if mode == .expanded && ui.mode != .expanded {
+        if mode == .expanded && previous != .expanded {
             history.refresh()
             ui.hooksInstalled = Hooks.isInstalled()
         }
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) { ui.mode = mode }
+        syncFrame(for: mode)
+        if mode == .collapsed {
+            if previous != .collapsed {
+                clearInteractionState()
+                hover.collapsed(byLeave: byLeave, at: now)
+            }
+            openedAt = nil
+        } else if mode != previous || opener == .peek {
+            openedAt = now
+        }
+        updateKeyFocus(mode: mode, previous: previous, opener: opener)
+        withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
+        // Starts the re-arm clock at once for a pointer that is already outside.
+        refreshPointer()
+        if mode != .collapsed, mode != previous || opener == .peek { logOpen(opener) }
     }
 
-    private func scheduleCollapse(after delay: TimeInterval) {
+    /// Takes key focus when a click or the hot key opens the island, and hands it back on close.
+    /// The panel is non-activating, so the terminal stays the active app throughout.
+    private func updateKeyFocus(mode: IslandMode, previous: IslandMode, opener: Opener) {
+        guard let panel else { return }
+        if mode == .collapsed {
+            guard panel.keyAllowed || panel.isKeyWindow else { return }
+            panel.keyAllowed = false
+            // Ordering out and back in gives key to the active app's window again.
+            panel.orderOut(nil)
+            panel.orderFrontRegardless()
+        } else if mode != previous {
+            panel.keyAllowed = KeyPolicy.canBeKey(opener: opener, mode: mode)
+            if panel.keyAllowed { panel.makeKey() }
+        }
+    }
+
+    private func clearInteractionState() {
+        keyHighlighted = false
+        ui.targets = []
+        ui.listRegion = nil
+        ui.hovered = nil
+        ui.historyExpanded = false
+        ui.peekGeneration = 0
+    }
+
+    /// Milliseconds from the triggering event to the first main-queue turn after the mode flip.
+    private func logOpen(_ opener: Opener) {
+        let trigger = triggerTime ?? now
+        triggerTime = nil
+        let first = !hasOpened
+        hasOpened = true
+        let log = motionLog
+        DispatchQueue.main.async {
+            let ms = (ProcessInfo.processInfo.systemUptime - trigger) * 1000
+            log.debug("open opener=\(opener.rawValue, privacy: .public) ms=\(ms, format: .fixed(precision: 1)) first=\(first, privacy: .public)")
+        }
+    }
+
+    private func scheduleCollapse(after delay: TimeInterval, byLeave: Bool) {
         collapseWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.ui.hovering else { return }
-            self.set(.collapsed)
+            guard let self, !self.ui.hovering, self.ui.mode != .collapsed else { return }
+            self.apply(.collapsed, opener: .click, byLeave: byLeave)
         }
         collapseWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -311,41 +494,142 @@ final class IslandController: NSObject {
         let notable = new == .attention || new == .error || (new == .yourTurn && old == .working)
         guard notable else {
             // Whatever we were announcing has been dealt with.
-            if ui.mode == .peek, ui.peekID == s.id, !ui.hovering { set(.collapsed) }
+            reconcilePeek(after: s.id)
             return
         }
         if Prefs.sound { Chime.play(new == .attention ? .attention : .done) }
         guard ui.mode != .expanded else { return }
 
+        let t = now
+        if ui.mode == .peek, ui.peekID == s.id {
+            // The old alert has changed; announce its new phase afresh, preferring any
+            // question that is still unresolved over an error or completion.
+            let next = PeekPolicy.replacement(for: s, sessions: store.ordered)
+            presentPeek(next, at: t)
+            return
+        }
+        if ui.mode == .peek, let current = store.sessions[ui.peekID ?? ""],
+           !PeekPolicy.replaces(current: current.phase, incoming: new, coalescing: peekClock.coalesces(at: t)) {
+            return
+        }
+        presentPeek(s, at: t)
+    }
+
+    /// Keep another unresolved alert visible if the announced session resolves or disappears.
+    func reconcilePeek(after id: String) {
+        guard ui.mode == .peek, ui.peekID == id else { return }
+        if let next = store.ordered.first(where: { $0.id != id && ($0.phase == .attention || $0.phase == .error) }) {
+            presentPeek(next, at: now)
+        } else if store.sessions[id] == nil || !ui.hovering {
+            set(.collapsed)
+        }
+    }
+
+    private func presentPeek(_ s: AgentSession, at t: TimeInterval) {
+        let duration = PeekClock.duration(for: s.phase)
         ui.peekID = s.id
-        set(.peek)
+        ui.peekGeneration += 1
+        peekClock.start(duration: duration, at: t)
+        peekWork?.cancel()
+        peekWork = nil
+        set(.peek, opener: .peek)
+        if ui.hovering {  // a pointer resting under the peek holds it open
+            peekClock.pause(at: t)
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.ui.mode == .peek, !self.ui.hovering else { return }
             self.set(.collapsed)
         }
-        peekWork?.cancel()
         peekWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (new == .attention ? 8 : 4), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     // MARK: Actions
 
-    func toggle() { set(ui.mode == .expanded ? .collapsed : .expanded) }
-
     func jump(_ s: AgentSession) {
         set(.collapsed)
-        Jumper.jump(to: s)
+        if store.deferJumpIfNeeded(s.id, completion: { [runJump] in runJump($0) }) { return }
+        // One runloop turn later, so the close spring commits first.
+        DispatchQueue.main.async { [runJump] in runJump(s) }
     }
 
     func installHooks() {
-        Hooks.run("install")
-        ui.hooksInstalled = Hooks.isInstalled()
+        runHooks("install") { [weak self] in self?.ui.hooksInstalled = Hooks.isInstalled() }
+    }
+
+    // MARK: Keyboard and hot key
+
+    /// The global hot key: closes an expanded island, opens anything else as a click would.
+    func hotKeyPressed() {
+        triggerTime = now
+        set(KeyPolicy.hotKeyTarget(from: ui.mode), opener: .hotKey)
+    }
+
+    /// The rows the keyboard can reach, top to bottom as laid out and visible in the list.
+    func keyRows() -> [IslandTarget] {
+        ui.targets
+            .filter { KeyPolicy.isRow($0.target) && (ui.listRegion?.intersects($0.rect) ?? true) }
+            .sorted { $0.rect.minY < $1.rect.minY }
+            .map(\.target)
+    }
+
+    /// A key press while the panel is key. Keyboard performs skip the row click guard.
+    func key(keyCode: Int, characters: String?) {
+        handle(KeyPolicy.action(keyCode: keyCode, characters: characters))
+    }
+
+    func handle(_ action: KeyAction) {
+        guard ui.mode == .expanded else { return }
+        let rows = keyRows()
+        switch action {
+        case .none:
+            break
+        case .close:
+            set(.collapsed)
+        case .move(let delta):
+            guard let next = KeyPolicy.next(current: ui.hovered, order: rows, delta: delta) else { return }
+            keyHighlighted = true
+            ui.hovered = next
+        case .activate:
+            if let t = ui.hovered, rows.contains(t) { perform(t) }
+        case .jumpIndex(let i):
+            if let t = KeyPolicy.jumpTarget(index: i, order: rows) { perform(t) }
+        }
     }
 
     // MARK: Menu
 
+    /// Right-click and ctrl-click.
     func showMenu(with event: NSEvent, in view: NSView) {
+        present(makeMenu()) { NSMenu.popUpContextMenu($0, with: event, for: view) }
+    }
+
+    /// The gear: the same menu, under the gear. The gear is a target, so the island stays open.
+    func showSettingsMenu() {
+        present(makeMenu(), using: presentSettingsMenu ?? { [weak self] menu in
+            guard let self, let host = self.host else { return }
+            menu.popUp(positioning: nil, at: self.gearAnchor(in: host), in: host)
+        })
+    }
+
+    /// The bottom-left of the gear, in the host view's coordinates.
+    private func gearAnchor(in host: NSView) -> NSPoint {
+        let rect = ui.targets.first { $0.target == .settings }?.rect
+            ?? CGRect(x: bodyRect.maxX - 40, y: 0, width: 28, height: ui.notch.height)
+        return NSPoint(x: rect.minX, y: host.isFlipped ? rect.maxY : host.bounds.height - rect.maxY)
+    }
+
+    private func present(_ menu: NSMenu, using show: (NSMenu) -> Void) {
+        show(menu)
+        // The menu swallowed the mouse events; catch up, and close if the pointer is elsewhere.
+        refreshPointer()
+        if ui.mode != .collapsed, !ui.hovering { scheduleCollapse(after: Motion.menuExitCollapse, byLeave: true) }
+    }
+
+    func makeMenu() -> NSMenu {
         ui.hooksInstalled = Hooks.isInstalled()
+        codexHooks.refresh()  // the menu shows the cached state; this brings the next one up to date
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -354,7 +638,7 @@ final class IslandController: NSObject {
         menu.addItem(title)
         menu.addItem(.separator())
 
-        func item(_ title: String, _ action: Selector, on: Bool? = nil, enabled: Bool = true) {
+        func item(_ title: String, _ action: Selector?, on: Bool? = nil, enabled: Bool = true) {
             let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
             i.target = self
             i.isEnabled = enabled
@@ -365,21 +649,28 @@ final class IslandController: NSObject {
         item(ui.hooksInstalled ? "Reinstall Claude Code Hooks" : "Install Claude Code Hooks", #selector(menuInstall))
         item("Remove Claude Code Hooks", #selector(menuUninstall), enabled: ui.hooksInstalled)
         menu.addItem(.separator())
+        let codex = codexHooks.state
+        item(codex.menuStatus, nil, enabled: false)
+        item(codex.installTitle, #selector(menuCodexInstall))
+        item("Remove Codex Hooks", #selector(menuCodexUninstall), enabled: codex.installed)
+        menu.addItem(.separator())
         item("Chime When Agents Need You", #selector(menuSound), on: Prefs.sound)
         item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
         item("Open at Login", #selector(menuLogin), on: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
         item("Quit Bellhop", #selector(menuQuit))
-
-        NSMenu.popUpContextMenu(menu, with: event, for: view)
+        return menu
     }
 
     @objc private func menuInstall() { installHooks() }
 
     @objc private func menuUninstall() {
-        Hooks.run("uninstall")
-        ui.hooksInstalled = Hooks.isInstalled()
+        runHooks("uninstall") { [weak self] in self?.ui.hooksInstalled = Hooks.isInstalled() }
     }
+
+    @objc private func menuCodexInstall() { codexHooks.install() }
+
+    @objc private func menuCodexUninstall() { codexHooks.uninstall() }
 
     @objc private func menuSound() { Prefs.sound.toggle() }
 
@@ -404,7 +695,8 @@ final class IslandController: NSObject {
 
 enum Prefs {
     static var hoverOpen: Bool {
-        get { UserDefaults.standard.bool(forKey: "hoverOpen") }
+        // On unless the user switched it off: a stored value always wins over the default.
+        get { UserDefaults.standard.object(forKey: "hoverOpen") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "hoverOpen") }
     }
 
@@ -431,18 +723,12 @@ enum Hooks {
         return text.contains("bellhop-hook")
     }
 
-    @discardableResult
-    static func run(_ command: String) -> Int32 {
-        let p = Process()
-        p.executableURL = Paths.hookBinary
-        p.arguments = [command]
-        do {
-            try p.run()
-            p.waitUntilExit()
-            return p.terminationStatus
-        } catch {
-            NSLog("Bellhop: \(command) hooks failed: \(error)")
-            return -1
+    /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
+    /// when it ends (whatever its exit status).
+    static func run(_ command: String, completion: @escaping () -> Void = {}) {
+        Run.detached(Paths.hookBinary.path, [command]) { code, output in
+            if code != 0 { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
+            completion()
         }
     }
 }

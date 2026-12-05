@@ -1,0 +1,173 @@
+import Foundation
+import SQLite3
+
+/// Which Codex host a thread began in. The database `source` column says "vscode" even for
+/// terminal threads, so it is not used; the rollout file's `session_meta.originator` is
+/// ("codex-tui" for the terminal client, "codex_vscode" for the extension).
+enum CodexOrigin: Equatable {
+    case cli, vscode, unknown
+
+    init(originator: String?) {
+        let o = originator?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        if o.contains("vscode") {
+            self = .vscode
+        } else if o.hasPrefix("codex_cli") || o.hasPrefix("codex-cli") || o.hasSuffix("-tui") || o.hasSuffix("_tui") {
+            self = .cli
+        } else {
+            self = .unknown
+        }
+    }
+}
+
+/// Past Codex threads, read straight from Codex's own state database. Strictly read-only:
+/// nothing here ever issues a write, and every failure degrades to "no history".
+enum CodexHistory {
+    static let agent = "codex"
+
+    /// `($CODEX_HOME or ~/.codex)/state_5.sqlite`
+    static var defaultDB: URL {
+        let env = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? ""
+        let dir = env.isEmpty
+            ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+            : URL(fileURLWithPath: env, isDirectory: true)
+        return dir.appendingPathComponent("state_5.sqlite")
+    }
+
+    /// The first line of a rollout is never read past this many bytes.
+    static let rolloutHeadSize = 16 * 1024
+
+    private static let columnsSQL = "PRAGMA table_info(threads)"
+    private static let titleSQL = "SELECT name, title FROM threads WHERE id = ? LIMIT 1"
+
+    /// `model` and `rollout_path` are read only when the columns exist, so an older database
+    /// still lists its threads.
+    private static func listSQL(_ columns: Set<String>) -> String {
+        let model = columns.contains("model") ? "model" : "NULL"
+        let rollout = columns.contains("rollout_path") ? "rollout_path" : "NULL"
+        return """
+        SELECT id, name, title, first_user_message, cwd, COALESCE(updated_at_ms, updated_at * 1000), \
+        \(model), \(rollout) \
+        FROM threads WHERE archived = 0 ORDER BY 6 DESC LIMIT ?
+        """
+    }
+
+    private static func detailsSQL(_ columns: Set<String>) -> String {
+        let model = columns.contains("model") ? "model" : "NULL"
+        let rollout = columns.contains("rollout_path") ? "rollout_path" : "NULL"
+        return "SELECT \(model), \(rollout) FROM threads WHERE id = ? LIMIT 1"
+    }
+
+    private static func columns(_ db: URL) -> Set<String> {
+        Set(query(db, columnsSQL, bind: { _ in }) { text($0, 1) })
+    }
+
+    /// Newest non-archived threads that have something to show as a title.
+    static func load(db: URL = defaultDB, limit: Int = HistoryStore.limit) -> [HistoryEntry] {
+        query(db, listSQL(columns(db)), bind: { sqlite3_bind_int64($0, 1, Int64(limit)) }) { stmt in
+            let id = text(stmt, 0)
+            guard !id.isEmpty,
+                  let raw = [text(stmt, 1), text(stmt, 2), text(stmt, 3)].first(where: { !blank($0) })
+            else { return nil }
+            let ms = sqlite3_column_double(stmt, 5)
+            let originator = rolloutOriginator(path: text(stmt, 7))
+            return HistoryEntry(id: id, agent: agent, cwd: text(stmt, 4), title: AgentSession.clean(raw),
+                                lastActive: Date(timeIntervalSince1970: ms / 1000),
+                                origin: CodexOrigin(originator: originator), originator: originator,
+                                model: blank(text(stmt, 6)) ? nil : text(stmt, 6))
+        }
+    }
+
+    /// The thread's own name, else its generated title, for live Codex rows.
+    static func title(forThread id: String, db: URL = defaultDB) -> String? {
+        let rows = query(db, titleSQL, bind: { bindText($0, 1, id) }) { stmt -> String? in
+            [text(stmt, 0), text(stmt, 1)].first(where: { !blank($0) }).map(AgentSession.clean)
+        }
+        return rows.first
+    }
+
+    /// The thread's model (nil when empty) and rollout file path, for live Codex rows.
+    static func details(forThread id: String, db: URL = defaultDB) -> (model: String?, rollout: String?)? {
+        let rows = query(db, detailsSQL(columns(db)), bind: { bindText($0, 1, id) }) { stmt in
+            (model: blank(text(stmt, 0)) ? nil : text(stmt, 0), rollout: blank(text(stmt, 1)) ? nil : text(stmt, 1))
+        }
+        return rows.first
+    }
+
+    /// The raw `originator` of a rollout's `session_meta` line. Only the first
+    /// `rolloutHeadSize` bytes, up to the first newline, are read, so the value is found by
+    /// marker rather than by parsing: real first lines run past 28 KB (they embed the base
+    /// instructions) with the originator in the first few hundred bytes. A missing file, a
+    /// first line that is not `session_meta`, or an originator beyond the cap is nil.
+    static func rolloutOriginator(path: String?) -> String? {
+        guard let path, !path.isEmpty,
+              let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        else { return nil }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: rolloutHeadSize), !data.isEmpty else { return nil }
+        let line = data.prefix { $0 != UInt8(ascii: "\n") }
+        guard let type = line.range(of: Data(#""type":"session_meta""#.utf8)),
+              let key = line.range(of: Data(#""originator":""#.utf8)), type.lowerBound < key.lowerBound
+        else { return nil }
+        let value = line[key.upperBound...].prefix { $0 != UInt8(ascii: "\"") && $0 != UInt8(ascii: "\\") }
+        guard line[value.endIndex...].first == UInt8(ascii: "\""), !value.isEmpty, value.count <= 64 else { return nil }
+        return String(data: value, encoding: .utf8)
+    }
+
+    // MARK: - Read-only access
+
+    private struct Failure: Error { var code: Int32 }
+
+    /// Opens read-only with a short busy timeout. If the open or the first statement reports
+    /// CANTOPEN and there is no `-wal` (a WAL database in a directory we cannot write to
+    /// cannot create its `-shm`), retries once with `immutable=1`, which skips locking
+    /// entirely. Any other failure is an empty result.
+    private static func query<T>(_ db: URL, _ sql: String, bind: (OpaquePointer) -> Void,
+                                 row: (OpaquePointer) -> T?) -> [T] {
+        do {
+            return try run(path: db.path, flags: SQLITE_OPEN_READONLY, sql, bind, row)
+        } catch let f as Failure where f.code == SQLITE_CANTOPEN
+                    && !FileManager.default.fileExists(atPath: db.path + "-wal") {
+            let uri = URL(fileURLWithPath: db.path).absoluteString + "?immutable=1"
+            return (try? run(path: uri, flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, sql, bind, row)) ?? []
+        } catch {
+            return []
+        }
+    }
+
+    private static func run<T>(path: String, flags: Int32, _ sql: String, _ bind: (OpaquePointer) -> Void,
+                               _ row: (OpaquePointer) -> T?) throws -> [T] {
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(path, &handle, flags, nil)
+        defer { sqlite3_close(handle) }
+        guard opened == SQLITE_OK, let handle else { throw Failure(code: opened) }
+        sqlite3_busy_timeout(handle, 250)
+
+        var stmt: OpaquePointer?
+        let prepared = sqlite3_prepare_v2(handle, sql, -1, &stmt, nil)
+        defer { sqlite3_finalize(stmt) }
+        guard prepared == SQLITE_OK, let stmt else { throw Failure(code: prepared) }
+        bind(stmt)
+
+        var out: [T] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { return out }
+            guard rc == SQLITE_ROW else { throw Failure(code: rc) }
+            if let value = row(stmt) { out.append(value) }
+        }
+    }
+
+    private static func text(_ stmt: OpaquePointer, _ col: Int32) -> String {
+        sqlite3_column_text(stmt, col).map { String(cString: $0) } ?? ""
+    }
+
+    private static func bindText(_ stmt: OpaquePointer, _ idx: Int32, _ value: String) {
+        // SQLITE_TRANSIENT: sqlite copies the bytes before this call returns.
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, idx, value, -1, transient)
+    }
+
+    private static func blank(_ s: String) -> Bool {
+        s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}

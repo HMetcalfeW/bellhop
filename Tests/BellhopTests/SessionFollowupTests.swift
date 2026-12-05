@@ -1,0 +1,553 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+private func row(_ id: String, cwd: String = "/Users/h/Projects/atlas", branch: String? = nil,
+                 agent: String = "claude") -> AgentSession {
+    var s = AgentSession(id: id, at: t0)
+    s.cwd = cwd
+    s.branch = branch
+    s.agent = agent
+    return s
+}
+
+private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
+    ["tool_name": "Bash", "tool_input": ["command": command, "run_in_background": true], "tool_use_id": id]
+}
+
+// MARK: - Titles
+
+@Suite struct HeadlineTests {
+    @Test func stripsLeadingPoliteness() {
+        #expect(Headline.make("please fix the login") == "Fix the login")
+        #expect(Headline.make("Can you fix the login") == "Fix the login")
+        #expect(Headline.make("could you, rename the foo helper") == "Rename the foo helper")
+        #expect(Headline.make("PLEASE   add   tests") == "Add tests")
+        #expect(Headline.make("Could you please fix it") == "Fix it")
+    }
+
+    @Test func keepsWordsThatMerelyStartLikeAnOpener() {
+        #expect(Headline.make("Please") == nil)
+        #expect(Headline.make("pleased to meet you") == "Pleased to meet you")
+        #expect(Headline.make("canyon renderer is slow") == "Canyon renderer is slow")
+    }
+
+    @Test func keepsAPromptThatContainsPleaseLater() {
+        #expect(Headline.make("Fix the login, please") == "Fix the login, please")
+        #expect(Headline.make("Why can you not do this") == "Why can you not do this")
+    }
+
+    @Test func cutsALongPromptAtAWordBoundary() throws {
+        let long = String(repeating: "alpha beta gamma ", count: 12)  // 204 characters
+        let out = try #require(Headline.make(long))
+        #expect(out.count <= 60)
+        #expect(out.hasSuffix("…"))
+        let body = String(out.dropLast())
+        #expect(["alpha", "beta", "gamma"].contains(String(body.split(separator: " ").last ?? "")))
+        #expect(out.first == "A")
+    }
+
+    @Test func aSingleHugeWordIsHardCut() throws {
+        let out = try #require(Headline.make(String(repeating: "x", count: 200)))
+        #expect(out.count == 60)
+        #expect(out.hasSuffix("…"))
+    }
+
+    @Test func aPromptAtTheLimitIsLeftWhole() {
+        let exact = String(repeating: "A", count: 60)
+        #expect(Headline.make(exact) == exact)
+        #expect(Headline.make(exact + "b")?.hasSuffix("…") == true)
+    }
+
+    @Test func leavesAShortPromptWholeAndCapitalises() {
+        #expect(Headline.make("refactor the parser") == "Refactor the parser")
+        #expect(Headline.make("Already Fine") == "Already Fine")
+        #expect(Headline.make("  spaced\n out\tprompt ") == "Spaced out prompt")
+    }
+
+    @Test func emptyInputIsNil() {
+        #expect(Headline.make(nil) == nil)
+        #expect(Headline.make("") == nil)
+        #expect(Headline.make("   \n\t ") == nil)
+    }
+}
+
+@Suite struct TitleOrderTests {
+    private func full() -> AgentSession {
+        var s = row("a")
+        s.title = "Session"
+        s.foundTitle = "Found"
+        s.firstPrompt = "please do the thing"
+        return s
+    }
+
+    @Test func eachStepWinsInOrderAndIsSkippedWhenEmpty() {
+        var s = full()
+        #expect(s.displayTitle == "Session")
+        s.title = ""
+        #expect(s.displayTitle == "Found")
+        s.foundTitle = "  "
+        #expect(s.displayTitle == "Do the thing")
+        s.firstPrompt = ""
+        #expect(s.displayTitle == nil)
+    }
+
+    @Test func lastPromptAndFolderNeverTitleARow() {
+        var s = row("a", cwd: "/Users/h/Projects/atlas")
+        s.lastPrompt = "something"
+        #expect(s.displayTitle == nil)
+    }
+
+    @Test func collisionSuffixCoversTitledAndUntitledRows() {
+        var a = row("aaaa-1"), b = row("bbbb-2"), c = row("cccc-3"), d = row("dddd-4")
+        a.title = "Same"; b.title = "Same"
+        a.tty = "ttys001"
+        let l = SessionLabels.titles([a, b, c, d])
+        #expect(l["aaaa-1"] == "Same · ttys001")
+        #expect(l["bbbb-2"] == "Same · bbbb")
+        #expect(l["cccc-3"] == "New session · cccc")
+        #expect(l["dddd-4"] == "New session · dddd")
+    }
+
+    @Test func distinctHeadlinesAreNotSuffixed() {
+        var a = row("a"), b = row("b")
+        a.firstPrompt = "Fix login"; b.firstPrompt = "Add search"
+        #expect(SessionLabels.titles([a, b]) == ["a": "Fix login", "b": "Add search"])
+    }
+
+    @Test func lookupRunsOnUserPromptSubmitButNotOnToolEvents() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var calls: [String] = []
+        store.titleLookup = { _, _, _ in calls.append("x"); return "Found" }
+        store.ingest(agentEnvelope("PreToolUse", session: "a", ts: 1))
+        store.ingest(agentEnvelope("PostToolUse", session: "a", ts: 2))
+        #expect(calls.isEmpty)
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "a", ts: 3, extra: ["prompt": "go"]))
+        #expect(calls.count == 1)
+        #expect(store.sessions["a"]?.foundTitle == "Found")
+    }
+}
+
+// MARK: - Meta rule
+
+@Suite struct MetaTests {
+    private let home = "/Users/h"
+
+    private func meta(_ rows: [AgentSession]) -> [String: SessionLabels.Meta] {
+        SessionLabels.meta(rows, home: home)
+    }
+
+    @Test func aSingleRowShowsItsFolder() {
+        #expect(meta([row("a")])["a"]?.folder == "atlas")
+    }
+
+    @Test func aSharedFolderIsHiddenAndOutliersShowTheirOwn() {
+        let rows = [row("a"), row("b"), row("c"), row("d", cwd: "/Users/h/Projects/zeta")]
+        let m = meta(rows)
+        #expect(m["a"]?.folder == nil)
+        #expect(m["b"]?.folder == nil)
+        #expect(m["c"]?.folder == nil)
+        #expect(m["d"]?.folder == "zeta")
+    }
+
+    @Test func aTwoTwoTieShowsEveryFolder() {
+        let rows = [row("a"), row("b"), row("c", cwd: "/x/zeta"), row("d", cwd: "/x/zeta")]
+        let m = meta(rows)
+        #expect(m.values.allSatisfy { $0.folder != nil })
+        #expect(SessionLabels.commonFolder(["atlas", "atlas", "zeta", "zeta"]) == nil)
+    }
+
+    @Test func allDistinctFoldersAreShown() {
+        let m = meta([row("a", cwd: "/x/one"), row("b", cwd: "/x/two"), row("c", cwd: "/x/three")])
+        #expect(m.values.compactMap(\.folder).sorted() == ["one", "three", "two"])
+    }
+
+    @Test func homeAndProjectsFoldersUseTheTildeForm() {
+        let m = meta([row("a", cwd: "/Users/h"), row("b", cwd: "/Users/h/Projects")])
+        #expect(m["a"]?.folder == "~")
+        #expect(m["b"]?.folder == "~/Projects")
+    }
+
+    @Test func aRowWithoutACwdShowsNoFolder() {
+        let m = meta([row("a", cwd: ""), row("b")])
+        #expect(m["a"]?.folder == nil)
+        #expect(m["b"]?.folder == "atlas")
+    }
+
+    @Test func mainAndMasterAreHiddenOtherBranchesShown() {
+        let m = meta([row("a", branch: "main"), row("b", branch: "master"), row("c", branch: "feature/x"),
+                      row("d", branch: nil), row("e", branch: "")])
+        #expect(m["a"]?.branch == nil)
+        #expect(m["b"]?.branch == nil)
+        #expect(m["c"]?.branch == "feature/x")
+        #expect(m["d"]?.branch == nil)
+        #expect(m["e"]?.branch == nil)
+    }
+
+    @Test func theAgentShowsOnlyWithMixedAgents() {
+        let one = meta([row("a"), row("b")])
+        #expect(one.values.allSatisfy { $0.agent == nil })
+        let two = meta([row("a"), row("b", agent: "codex")])
+        #expect(two["a"]?.agent == "claude")
+        #expect(two["b"]?.agent == "codex")
+    }
+
+    @Test func partsListFolderBranchAgentInOrder() {
+        let m = meta([row("a", branch: "dev"), row("b", cwd: "/x/zeta", agent: "codex")])
+        #expect(m["a"]?.parts == ["atlas", "dev", "claude"])
+        #expect(m["b"]?.parts == ["zeta", "codex"])
+        #expect(meta([]).isEmpty)
+    }
+
+    @Test func commonFolderNeedsTwoAndAStrictWinner() {
+        #expect(SessionLabels.commonFolder([]) == nil)
+        #expect(SessionLabels.commonFolder(["a"]) == nil)
+        #expect(SessionLabels.commonFolder(["a", "b"]) == nil)
+        #expect(SessionLabels.commonFolder(["a", "a"]) == "a")
+        #expect(SessionLabels.commonFolder(["a", "a", "b", "b", "b"]) == "b")
+    }
+}
+
+// MARK: - Child timing
+
+@Suite struct ChildTimingTests {
+    @Test func subagentStartedAtIsTheEventTime() {
+        var s = session()
+        s.apply("SubagentStart", ["agent_id": "a1", "agent_type": "Explore"], at: at(5))
+        #expect(s.subagents.first?.startedAt == at(5))
+        s.apply("SubagentStart", ["agent_id": "a1", "agent_type": "Explore"], at: at(9))  // a repeat
+        #expect(s.subagents.first?.startedAt == at(5))
+    }
+
+    @Test func aSubagentCreatedByItsFirstToolUsesThatEventTime() {
+        var s = session()
+        s.apply("PreToolUse", ["agent_id": "a9", "agent_type": "Plan", "tool_name": "Grep",
+                               "tool_input": ["pattern": "x"]], at: at(7))
+        #expect(s.subagents.first?.startedAt == at(7))
+    }
+
+    @Test func shellStartedAtIsTheEventTime() {
+        var s = session()
+        s.apply("PreToolUse", bash("npm run dev"), at: at(3))
+        #expect(s.shells.first?.startedAt == at(3))
+    }
+
+    @Test func aSnapshotKeepsAnEarlierTimeWhenIdsMatch() {
+        var s = session()
+        s.apply("SubagentStart", ["agent_id": "a1", "agent_type": "Explore"], at: at(2))
+        s.apply("Stop", ["background_tasks": [
+            ["id": "sh1", "type": "shell", "command": "npm run dev"],
+            ["id": "a1", "type": "subagent", "agent_type": "Explore"],
+        ]], at: at(10))
+        #expect(s.subagents.first?.startedAt == at(2))
+        #expect(s.shells.first?.startedAt == at(10))  // new id: the snapshot time
+        s.apply("Stop", ["background_tasks": [["id": "sh1", "type": "shell", "command": "npm run dev"]]], at: at(20))
+        #expect(s.shells.first?.startedAt == at(10))  // same id again: kept
+    }
+
+    @Test func aSnapshotKeepsTheTimeOfAShellWithTheSameId() {
+        var s = session()
+        s.apply("PreToolUse", bash("npm run dev", id: "same"), at: at(4))
+        s.apply("Stop", ["background_tasks": [["id": "same", "type": "shell", "command": "npm run dev"]]], at: at(30))
+        #expect(s.shells.first?.startedAt == at(4))
+    }
+
+    @Test func aSnapshotMatchesAShellByCommandWhenIdsDiffer() {
+        var s = session()
+        s.apply("PreToolUse", bash("npm run dev", id: "toolu_1"), at: at(0))
+        s.apply("Stop", ["background_tasks": [["id": "task9", "type": "shell", "command": "npm run dev"]]], at: at(40))
+        #expect(s.shells.map(\.id) == ["task9"])
+        #expect(s.shells.first?.startedAt == at(0))
+    }
+
+    @Test func twoShellsWithOneCommandEachClaimOneEarlierEntry() {
+        var s = session()
+        s.apply("PreToolUse", bash("npm run dev", id: "t1"), at: at(1))
+        s.apply("PreToolUse", bash("npm run dev", id: "t2"), at: at(2))
+        s.apply("Stop", ["background_tasks": [
+            ["id": "x1", "type": "shell", "command": "npm run dev"],
+            ["id": "x2", "type": "shell", "command": "npm run dev"],
+        ]], at: at(40))
+        #expect(s.shells.map(\.startedAt) == [at(1), at(2)])
+    }
+
+    @Test func aDifferentCommandGetsTheSnapshotTime() {
+        var s = session()
+        s.apply("PreToolUse", bash("npm run dev", id: "t1"), at: at(1))
+        s.apply("Stop", ["background_tasks": [["id": "x1", "type": "shell", "command": "make watch"]]], at: at(40))
+        #expect(s.shells.first?.startedAt == at(40))
+    }
+
+    @Test func aSnapshotNeverMovesATimeLater() {
+        var s = session()
+        s.apply("SubagentStart", ["agent_id": "a1", "agent_type": "Explore"], at: at(8))
+        s.apply("Stop", ["background_tasks": [["id": "a1", "type": "subagent", "agent_type": "Explore"]]], at: at(3))
+        #expect(s.subagents.first?.startedAt == at(3))
+    }
+}
+
+// MARK: - Shell liveness
+
+@Suite struct ShellProbeTests {
+    @Test func plainCommandsAreTheirOwnProbe() {
+        #expect(ShellLiveness.probe("npm run dev") == "npm run dev")
+        #expect(ShellLiveness.probe("tail -f log.txt") == "tail -f log.txt")
+    }
+
+    @Test func stopsAtAQuoteBackslashDollarOrBacktick() {
+        #expect(ShellLiveness.probe(#"echo "a" && b"#) == "echo ")
+        #expect(ShellLiveness.probe("make 'all' now") == "make ")
+        #expect(ShellLiveness.probe(#"npm run a\ b"#) == "npm run a")
+        #expect(ShellLiveness.probe("echo $HOME") == "echo ")
+        #expect(ShellLiveness.probe("watch `date`") == "watch ")
+    }
+
+    @Test func usesOnlyTheFirstLine() {
+        #expect(ShellLiveness.probe("npm run dev\nsecond line") == "npm run dev")
+    }
+
+    @Test func shortProbesAreNil() {
+        #expect(ShellLiveness.probe("ls") == nil)
+        #expect(ShellLiveness.probe("top") == nil)
+        #expect(ShellLiveness.probe("") == nil)
+        #expect(ShellLiveness.probe("   ") == nil)
+        #expect(ShellLiveness.probe(#"a "quoted" start"#) == nil)
+        #expect(ShellLiveness.probe(#""quoted first""#) == nil)
+        #expect(ShellLiveness.probe("ls -l") == "ls -l")
+    }
+}
+
+@Suite struct ShellStepTests {
+    private let dev = BackgroundShell(id: "a", command: "npm run dev", startedAt: t0)
+    private let short = BackgroundShell(id: "b", command: "ls", startedAt: t0)
+    private let wrapped = ["/bin/zsh -c source snap.sh && eval 'npm run dev' < /dev/null && pwd -P"]
+
+    @Test func aShellInTheDescendantsStays() {
+        let r = ShellLiveness.step(shells: [dev], misses: ["a": 1], commands: wrapped)
+        #expect(r.shells == [dev])
+        #expect(r.misses.isEmpty)  // a sighting resets the count
+    }
+
+    @Test func absentOnceStaysAndIsCounted() {
+        let r = ShellLiveness.step(shells: [dev], misses: [:], commands: ["/usr/bin/vim"])
+        #expect(r.shells == [dev])
+        #expect(r.misses == ["a": 1])
+    }
+
+    @Test func absentTwiceGoes() {
+        let one = ShellLiveness.step(shells: [dev], misses: [:], commands: [])
+        let two = ShellLiveness.step(shells: one.shells, misses: one.misses, commands: [])
+        #expect(two.shells.isEmpty)
+        #expect(two.misses.isEmpty)
+    }
+
+    @Test func aSightingBetweenMissesStartsTheCountOver() {
+        let one = ShellLiveness.step(shells: [dev], misses: [:], commands: [])
+        let seen = ShellLiveness.step(shells: one.shells, misses: one.misses, commands: wrapped)
+        let again = ShellLiveness.step(shells: seen.shells, misses: seen.misses, commands: [])
+        #expect(again.shells == [dev])
+    }
+
+    @Test func aShellWithoutAProbeNeverGoes() {
+        let r = ShellLiveness.step(shells: [short], misses: ["b": 5], commands: [])
+        #expect(r.shells == [short])
+        #expect(r.misses.isEmpty)
+    }
+
+    @Test func shellsAreJudgedIndependently() {
+        let r = ShellLiveness.step(shells: [dev, short], misses: ["a": 1], commands: [])
+        #expect(r.shells == [short])
+    }
+}
+
+@Suite struct ShellPruneTests {
+    init() { _ = TestEnv.support }
+
+    private func store(pid: Int? = 700, agent: String = "claude") -> SessionStore {
+        let st = SessionStore()
+        st.ingest(agentEnvelope("SessionStart", session: "a", agent: agent, ts: 1, pid: pid))
+        st.ingest(agentEnvelope("PreToolUse", session: "a", agent: agent, ts: 2, pid: pid, extra: bash("npm run dev")))
+        return st
+    }
+
+    private func prune(_ st: SessionStore, _ commands: [String], times: Int = 1) {
+        for _ in 0..<times { st.prune(now: at(10), alive: { _ in true }, descendants: { _ in commands }) }
+    }
+
+    @Test func aShellInTheDescendantListStays() {
+        let st = store()
+        prune(st, ["zsh -c eval 'npm run dev'"], times: 3)
+        #expect(st.sessions["a"]?.shells.count == 1)
+    }
+
+    @Test func absentOnceStaysAbsentTwiceGoes() {
+        let st = store()
+        prune(st, [])
+        #expect(st.sessions["a"]?.shells.count == 1)
+        prune(st, [])
+        #expect(st.sessions["a"]?.shells.isEmpty == true)
+    }
+
+    @Test func theProbeAsksAboutTheSessionsOwnPid() {
+        let st = store(pid: 4242)
+        var asked: [Int32] = []
+        st.prune(now: at(10), alive: { _ in true }, descendants: { asked.append($0); return [] })
+        #expect(asked == [4242])
+    }
+
+    @Test func aRemovedSessionLeavesNoMissesBehind() {
+        let st = store()
+        prune(st, [])
+        st.remove("a")
+        st.ingest(agentEnvelope("SessionStart", session: "a", ts: 20, pid: 700))
+        st.ingest(agentEnvelope("PreToolUse", session: "a", ts: 21, pid: 700, extra: bash("npm run dev")))
+        prune(st, [])
+        #expect(st.sessions["a"]?.shells.count == 1)  // the first miss of the new life, not the second
+    }
+
+    @Test func codexSessionsAreSkipped() {
+        let st = store(agent: "codex")
+        var asked = 0
+        for _ in 0..<3 { st.prune(now: at(10), alive: { _ in true }, descendants: { _ in asked += 1; return [] }) }
+        #expect(asked == 0)
+        #expect(st.sessions["a"]?.shells.count == 1)
+    }
+
+    @Test func sessionsWithoutAPidAreSkipped() {
+        let st = store(pid: nil)
+        var asked = 0
+        for _ in 0..<3 { st.prune(now: at(10), alive: { _ in true }, descendants: { _ in asked += 1; return [] }) }
+        #expect(asked == 0)
+        #expect(st.sessions["a"]?.shells.count == 1)
+    }
+
+    @Test func sessionsWithoutShellsAreNotProbed() {
+        let st = SessionStore()
+        st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, pid: 700))
+        var asked = 0
+        st.prune(now: at(10), alive: { _ in true }, descendants: { _ in asked += 1; return [] })
+        #expect(asked == 0)
+    }
+
+    @Test func droppingAShellChangesNoPhase() {
+        let st = store()
+        st.ingest(agentEnvelope("Notification", session: "a", ts: 3, pid: 700, extra: ["notification_type": "idle_prompt"]))
+        #expect(st.sessions["a"]?.phase == .yourTurn)
+        let before = st.sessions["a"]
+        prune(st, [], times: 2)
+        let after = st.sessions["a"]
+        #expect(after?.shells.isEmpty == true)
+        #expect(after?.phase == before?.phase)
+        #expect(after?.phaseSince == before?.phaseSince)
+        #expect(after?.attention == before?.attention)
+        #expect(after?.updatedAt == before?.updatedAt)
+    }
+
+    @Test func aShellQueuedBehindAPermissionPromptIsNotDropped() {
+        let st = store()
+        st.ingest(agentEnvelope("PermissionRequest", session: "a", ts: 3, pid: 700, extra: bash("npm run dev")))
+        #expect(st.sessions["a"]?.phase == .attention)
+        prune(st, [], times: 5)  // well past two ticks, no process yet
+        #expect(st.sessions["a"]?.shells.count == 1)
+        // Approved: the command starts and its process appears.
+        st.ingest(agentEnvelope("PostToolUse", session: "a", ts: 4, pid: 700))
+        #expect(st.sessions["a"]?.phase == .working)
+        prune(st, ["zsh -c eval 'npm run dev'"], times: 3)
+        #expect(st.sessions["a"]?.shells.count == 1)
+        // It ends: two empty ticks after leaving attention drop it.
+        prune(st, [])
+        #expect(st.sessions["a"]?.shells.count == 1)
+        prune(st, [])
+        #expect(st.sessions["a"]?.shells.isEmpty == true)
+    }
+
+    @Test func missesBeforeAttentionDoNotCarryOver() {
+        let st = store()
+        prune(st, [])  // one miss
+        st.ingest(agentEnvelope("PermissionRequest", session: "a", ts: 3, pid: 700, extra: bash("other")))
+        prune(st, [])  // held
+        st.ingest(agentEnvelope("PostToolUse", session: "a", ts: 4, pid: 700))
+        prune(st, [])  // first miss after attention
+        #expect(st.sessions["a"]?.shells.count == 1)
+        prune(st, [])
+        #expect(st.sessions["a"]?.shells.isEmpty == true)
+    }
+
+    @Test func aShellWithAShortProbeIsNeverDropped() {
+        let st = SessionStore()
+        st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, pid: 700))
+        st.ingest(agentEnvelope("PreToolUse", session: "a", ts: 2, pid: 700, extra: bash("ls")))
+        prune(st, [], times: 4)
+        #expect(st.sessions["a"]?.shells.count == 1)
+    }
+
+    @Test func aDeadSessionIsStillRemovedByTheSamePass() {
+        let st = store()
+        st.prune(now: at(10), alive: { _ in false }, descendants: { _ in [] })
+        #expect(st.sessions["a"] == nil)
+    }
+}
+
+// MARK: - Process table
+
+@Suite struct ProcessTreeTests {
+    @Test func descendantsFollowTheParentTableTransitively() {
+        let parents: [Int32: Int32] = [10: 1, 11: 10, 12: 11, 13: 10, 20: 1, 21: 20]
+        #expect(Set(ProcessTree.descendants(of: 10, parents: parents)) == [11, 12, 13])
+        #expect(ProcessTree.descendants(of: 21, parents: parents).isEmpty)
+        #expect(ProcessTree.descendants(of: 99, parents: parents).isEmpty)
+    }
+
+    @Test func aCycleInTheTableTerminates() {
+        let parents: [Int32: Int32] = [2: 1, 1: 2, 3: 2]
+        #expect(Set(ProcessTree.descendants(of: 1, parents: parents)) == [2, 3])
+    }
+
+    private func buffer(argc: Int32, path: String, argv: [String], env: [String] = ["A=1"], pad: Int = 3) -> [UInt8] {
+        var raw = withUnsafeBytes(of: argc) { Array($0) }
+        raw += Array(path.utf8) + [0] + [UInt8](repeating: 0, count: pad)
+        for a in argv { raw += Array(a.utf8) + [0] }
+        for e in env { raw += Array(e.utf8) + [0] }
+        return raw
+    }
+
+    @Test func parsesArgvAndIgnoresPathPaddingAndEnvironment() {
+        let raw = buffer(argc: 3, path: "/bin/zsh", argv: ["zsh", "-c", "eval 'npm run dev'"])
+        #expect(ProcessTree.parseArguments(raw) == ["zsh", "-c", "eval 'npm run dev'"])
+    }
+
+    @Test func aShortOrEmptyBufferIsNil() {
+        #expect(ProcessTree.parseArguments([]) == nil)
+        #expect(ProcessTree.parseArguments([1, 0, 0]) == nil)
+        #expect(ProcessTree.parseArguments(buffer(argc: 0, path: "/bin/sh", argv: [])) == nil)
+    }
+
+    @Test func aTruncatedBufferReturnsWhatIsThere() {
+        let raw = buffer(argc: 5, path: "/bin/sh", argv: ["sh", "-c"], env: [])
+        #expect(ProcessTree.parseArguments(raw) == ["sh", "-c"])
+    }
+
+    @Test func readsOwnArgumentsAndRejectsAMissingPid() {
+        #expect(ProcessTree.arguments(of: getpid())?.isEmpty == false)
+        #expect(ProcessTree.arguments(of: Int32.max) == nil)
+        #expect(ProcessTree.parentTable()[getpid()] != nil)
+    }
+
+    @Test func seesARealChildWrapperCommandLine() throws {
+        let marker = "sleep 1; echo bellhop-wp7-probe"
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sh")
+        child.arguments = ["-c", marker]
+        child.standardOutput = FileHandle.nullDevice
+        try child.run()
+        defer { child.waitUntilExit() }  // lets it exit on its own; nothing is signalled
+        let commands = ProcessTree.descendantCommands(of: getpid())
+        #expect(commands.contains { $0.contains(marker) })
+        let probe = try #require(ShellLiveness.probe(marker))
+        #expect(ShellLiveness.step(shells: [BackgroundShell(id: "x", command: marker)], misses: [:], commands: commands)
+            .misses.isEmpty)
+        #expect(commands.contains { $0.contains(probe) })
+        #expect(ProcessTree.descendantCommands(of: Int32.max).isEmpty)
+    }
+}

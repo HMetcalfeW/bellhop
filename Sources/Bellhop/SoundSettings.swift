@@ -1,0 +1,305 @@
+import Foundation
+import Observation
+
+// MARK: - Moments and agents
+
+/// What a sound announces. Raw values are the keys in the settings file.
+enum SoundMoment: String, Codable, CaseIterable {
+    case attention, finished, error
+
+    /// The moment a phase change announces, or nil when it is not worth a sound.
+    init?(phase: Phase, from old: Phase) {
+        switch phase {
+        case .attention: self = .attention
+        case .error: self = .error
+        case .yourTurn where old == .working: self = .finished
+        default: return nil
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .attention: "Needs you"
+        case .finished: "Finished"
+        case .error: "Error"
+        }
+    }
+
+    /// Multiplies the master volume: finished is the quiet one.
+    var gain: Float {
+        switch self {
+        case .attention: 1.0
+        case .finished: 0.6
+        case .error: 1.0
+        }
+    }
+
+    /// How long the same agent bucket stays quiet after this moment sounded.
+    var cooldown: TimeInterval { 10 }
+
+    /// Needs-you is never cut off by finished.
+    var priority: Int {
+        switch self {
+        case .attention: 2
+        case .error: 1
+        case .finished: 0
+        }
+    }
+}
+
+enum SoundAgent {
+    static let buckets = ["claude", "codex", "other"]
+
+    static func bucket(_ agent: String) -> String {
+        agent == "claude" || agent == "codex" ? agent : "other"
+    }
+
+    static func label(_ bucket: String) -> String {
+        switch bucket {
+        case "claude": "Claude"
+        case "codex": "Codex"
+        default: "Other agents"
+        }
+    }
+}
+
+// MARK: - Choices and clips
+
+/// What a slot plays. Built-ins and clips are stored by id, never by path.
+enum SoundChoice: Codable, Hashable {
+    case none
+    case builtin(String)
+    case clip(String)
+
+    private enum Key: String, CodingKey { case kind, id }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        switch try c.decode(String.self, forKey: .kind) {
+        case "none": self = .none
+        case "builtin": self = .builtin(try c.decode(String.self, forKey: .id))
+        case "clip": self = .clip(try c.decode(String.self, forKey: .id))
+        case let other:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind, in: c, debugDescription: "unknown sound kind \(other)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Key.self)
+        switch self {
+        case .none:
+            try c.encode("none", forKey: .kind)
+        case .builtin(let id):
+            try c.encode("builtin", forKey: .kind)
+            try c.encode(id, forKey: .id)
+        case .clip(let id):
+            try c.encode("clip", forKey: .kind)
+            try c.encode(id, forKey: .id)
+        }
+    }
+}
+
+/// Where a clip came from: shown beside it and linked back for previews.
+struct ClipOrigin: Codable, Hashable {
+    enum Kind: String, Codable { case file, preview, tone }
+    var kind: Kind
+    var name: String?
+    var track: String?
+    var artist: String?
+    var store: String?
+}
+
+struct ClipMeta: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var file: String            // "<id>.m4a" inside the Sounds directory
+    var duration: TimeInterval
+    var created: Date
+    var origin: ClipOrigin
+}
+
+// MARK: - Settings
+
+struct SoundSettings: Codable, Equatable {
+    static let currentVersion = 1
+
+    var version = currentVersion
+    var enabled = true
+    var volume = 0.35
+    /// bucket -> moment raw value -> choice. Sparse: only slots the user changed are stored.
+    var choices: [String: [String: SoundChoice]] = [:]
+    var clips: [ClipMeta] = []
+
+    init() {}
+
+    /// First launch: carries the old on/off switch over (`nil` means it was never touched, so on).
+    static func initial(legacySound: Bool?) -> SoundSettings {
+        var s = SoundSettings()
+        s.enabled = legacySound ?? true
+        return s
+    }
+
+    func choice(bucket: String, moment: SoundMoment) -> SoundChoice {
+        choices[bucket]?[moment.rawValue] ?? SoundDefaults.choice(bucket: bucket, moment: moment)
+    }
+
+    /// Nil puts the slot back on its default.
+    mutating func set(_ c: SoundChoice?, bucket: String, moment: SoundMoment) {
+        if let c {
+            choices[bucket, default: [:]][moment.rawValue] = c
+            return
+        }
+        choices[bucket]?[moment.rawValue] = nil
+        if choices[bucket]?.isEmpty == true { choices[bucket] = nil }
+    }
+
+    /// Drops the clip's metadata and puts every slot that used it back on its default. The
+    /// file on disk is the caller's business.
+    mutating func removeClip(_ id: String) {
+        clips.removeAll { $0.id == id }
+        for (bucket, slots) in choices {
+            for (moment, choice) in slots where choice == .clip(id) {
+                choices[bucket]?[moment] = nil
+            }
+            if choices[bucket]?.isEmpty == true { choices[bucket] = nil }
+        }
+    }
+
+    // MARK: Tolerant decoding
+
+    private enum Key: String, CodingKey { case version, enabled, volume, choices, clips }
+
+    /// Decodes one element and turns a failure into nil, so one bad entry costs only itself.
+    private struct Lossy<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws {
+            value = try? decoder.singleValueContainer().decode(T.self)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? Self.currentVersion
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        let v = (try? c.decodeIfPresent(Double.self, forKey: .volume)) ?? 0.35
+        volume = min(max(v, 0), 1)
+
+        let raw = (try? c.decodeIfPresent([String: [String: Lossy<SoundChoice>]].self, forKey: .choices)) ?? [:]
+        for (bucket, slots) in raw {
+            for (moment, lossy) in slots {
+                guard SoundMoment(rawValue: moment) != nil, let choice = lossy.value else { continue }
+                choices[bucket, default: [:]][moment] = choice
+            }
+        }
+        let rawClips = (try? c.decodeIfPresent([Lossy<ClipMeta>].self, forKey: .clips)) ?? []
+        clips = rawClips.compactMap(\.value)
+    }
+}
+
+enum SoundDefaults {
+    /// All defaults are in `/System/Library/Sounds`, the one public path. Claude keeps its old
+    /// two sounds; the other buckets get their own so agents are told apart by ear.
+    static func choice(bucket: String, moment: SoundMoment) -> SoundChoice {
+        let name: String
+        switch (SoundAgent.bucket(bucket), moment) {
+        case ("claude", .attention): name = "Glass"
+        case ("claude", .finished): name = "Tink"
+        case ("claude", .error): name = "Basso"
+        case ("codex", .attention): name = "Ping"
+        case ("codex", .finished): name = "Pop"
+        case ("codex", .error): name = "Sosumi"
+        case (_, .attention): name = "Submarine"
+        case (_, .finished): name = "Bottle"
+        case (_, .error): name = "Funk"
+        }
+        return .builtin("system/\(name)")
+    }
+}
+
+// MARK: - Store
+
+@Observable
+final class SoundSettingsStore {
+    private(set) var settings: SoundSettings
+
+    @ObservationIgnored private let file: URL
+    @ObservationIgnored private var clipsDirMade = false
+
+    init(file: URL = Paths.support.appendingPathComponent("sound-settings.json"),
+         legacySound: () -> Bool? = { UserDefaults.standard.object(forKey: "sound") as? Bool }) {
+        self.file = file
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: file.path) else {
+            settings = .initial(legacySound: legacySound())
+            write()
+            return
+        }
+        if let loaded = Self.load(file) {
+            settings = loaded
+            return
+        }
+        Self.setAside(file)
+        settings = .initial(legacySound: legacySound())
+        write()
+    }
+
+    /// Where clip files live, next to the settings file. Created on first use.
+    var clipsDir: URL {
+        let dir = file.deletingLastPathComponent().appendingPathComponent("Sounds", isDirectory: true)
+        if !clipsDirMade {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            clipsDirMade = true
+        }
+        return dir
+    }
+
+    /// Mutates, then writes atomically. Nothing is written when nothing changed.
+    func update(_ change: (inout SoundSettings) -> Void) {
+        var next = settings
+        change(&next)
+        next.version = SoundSettings.currentVersion
+        guard next != settings else { return }
+        settings = next
+        write()
+    }
+
+    // MARK: Disk
+
+    /// Nil when the file cannot be used: empty, garbage, or written by a newer Bellhop.
+    private static func load(_ file: URL) -> SoundSettings? {
+        guard let data = try? Data(contentsOf: file),
+              let loaded = try? JSONDecoder().decode(SoundSettings.self, from: data),
+              loaded.version <= SoundSettings.currentVersion
+        else { return nil }
+        return loaded
+    }
+
+    /// Renames an unusable file out of the way so nothing the user wrote is lost.
+    private static func setAside(_ file: URL) {
+        let fm = FileManager.default
+        let dir = file.deletingLastPathComponent()
+        let stamp = Int(Date().timeIntervalSince1970)
+        var dest = dir.appendingPathComponent("sound-settings.unreadable-\(stamp).json")
+        var n = 1
+        while fm.fileExists(atPath: dest.path) {
+            n += 1
+            dest = dir.appendingPathComponent("sound-settings.unreadable-\(stamp)-\(n).json")
+        }
+        do { try fm.moveItem(at: file, to: dest) } catch {
+            NSLog("Bellhop: could not set aside \(file.lastPathComponent): \(error)")
+        }
+    }
+
+    private func write() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            try FileManager.default.createDirectory(
+                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try encoder.encode(settings).write(to: file, options: .atomic)
+        } catch {
+            NSLog("Bellhop: could not save sound settings: \(error)")
+        }
+    }
+}

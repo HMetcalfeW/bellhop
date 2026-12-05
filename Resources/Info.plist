@@ -26,5 +26,7 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Bellhop asks your terminal to bring the right tab forward when you click a session.</string>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>Bellhop lists your songs so you can pick one as an alert sound. Nothing leaves your Mac until you pick a song.</string>
 </dict>
 </plist>
