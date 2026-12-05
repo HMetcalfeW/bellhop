@@ -14,7 +14,7 @@ final class IslandUI {
     var hovering = false
     var hovered: IslandTarget?
     var peekID: String?
-    /// Attention transitions folded into the current peek (1 for a fresh peek).
+    /// Distinct current attention and error sessions represented by the peek.
     var peekCount = 0
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
@@ -689,20 +689,19 @@ struct SessionRow: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white.opacity(s.displayTitle == nil ? 0.6 : 0.95))
                         .lineLimit(1)
-                    // The harness and model never give way; the title truncates first.
+                        .layoutPriority(2)
+                    // Identity leads; harness and model yield before the title.
                     Text(RowText.harnessText(s))
                         .font(Theme.mono(10.5))
                         .foregroundStyle(.white.opacity(contrast == .increased ? 0.55 : 0.45))
                         .lineLimit(1)
-                        .fixedSize()
-                        .layoutPriority(2)
+                        .layoutPriority(1)
                     if !meta.isEmpty {
                         Text(meta)
                             .font(Theme.mono(10.5))
                             .foregroundStyle(.white.opacity(metaOpacity))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .layoutPriority(1)
                     }
                     Spacer(minLength: 0)
                 }
@@ -726,7 +725,7 @@ struct SessionRow: View {
                         .frame(height: 16)
                     ZStack(alignment: .trailing) {
                         Elapsed(since: s.phaseSince).opacity(hot ? 0 : 1)
-                        Text("Jump")
+                        Text("Jump ↗")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.6))
                             .opacity(hot ? 1 : 0)
@@ -838,22 +837,16 @@ struct ActionLine: View {
     }
 }
 
-/// `1 Global   2 This project   3 Ask each time`: digits in mono amber, labels in SF.
+/// Read-only answer labels; number keys belong to live-row navigation.
 struct OptionHints: View {
     let options: [String]
 
     var body: some View {
-        HStack(spacing: 14) {
-            ForEach(Array(RowText.optionHints(options).enumerated()), id: \.offset) { _, hint in
-                HStack(spacing: 5) {
-                    Text(hint.digit).font(Theme.mono(10.5, .medium)).foregroundStyle(Theme.amber.opacity(0.8))
-                    Text(hint.label).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
-                }
-                .fixedSize()
-            }
-            Spacer(minLength: 0)
-        }
-        .clipped()
+        Text(RowText.optionHintsText(options))
+            .font(.system(size: 12))
+            .foregroundStyle(.white.opacity(0.75))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

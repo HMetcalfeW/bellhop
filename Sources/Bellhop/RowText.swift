@@ -76,18 +76,9 @@ enum RowText {
 
     // MARK: Option hints (line three of a needs-you row)
 
-    struct Hint: Equatable {
-        var digit: String
-        var label: String
-    }
-
-    static func optionHints(_ options: [String]) -> [Hint] {
-        options.enumerated().map { Hint(digit: String($0.offset + 1), label: $0.element) }
-    }
-
-    /// `1 Global   2 This project   3 Ask each time`.
+    /// Plain labels: number keys select live rows, never answers to a question.
     static func optionHintsText(_ options: [String]) -> String {
-        optionHints(options).map { "\($0.digit) \($0.label)" }.joined(separator: "   ")
+        options.joined(separator: " · ")
     }
 
     // MARK: Child line

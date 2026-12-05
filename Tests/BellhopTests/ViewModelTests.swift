@@ -175,8 +175,8 @@ import Testing
 
     @Test func optionHintsText() {
         #expect(RowText.optionHintsText(["Global", "This project", "Ask each time"])
-                == "1 Global   2 This project   3 Ask each time")
-        #expect(RowText.optionHints(["A", "B"]) == [RowText.Hint(digit: "1", label: "A"), RowText.Hint(digit: "2", label: "B")])
+                == "Global · This project · Ask each time")
+        #expect(RowText.optionHintsText(["A", "B"]) == "A · B")
         #expect(RowText.optionHintsText([]) == "")
     }
 
@@ -325,6 +325,33 @@ import Testing
         #expect(held.map(\.0) == ["Your turn", "Working"])
         #expect(held[0].1 == ["c"])  // c stays in "Your turn"
         #expect(held[1].1 == ["a", "b"])  // a keeps its slot ahead of b in "Working"
+    }
+
+    @Test func sharedRepositorySessionsKeepIdentityAndTargetsDuringHover() {
+        var before = sessions([("design", .working), ("tests", .working)])
+        for i in before.indices { before[i].cwd = "/tmp/bellhop" }
+        before[0].title = "Polish the island"
+        before[1].title = "Cover keyboard navigation"
+        let labels = RowLabels(before)
+        #expect(labels.titles["design"] == "Polish the island")
+        #expect(labels.titles["tests"] == "Cover keyboard navigation")
+        #expect(labels.metas.values.allSatisfy { $0.folder == nil })
+
+        let frozen = FrozenOrder(Metrics.groups(before))
+        var after = before
+        after[1].phase = .attention
+        after[1].attention = Attention(kind: .question, title: "Which scope?", options: ["Global", "This project"])
+        // The store now ranks the attention row first, but the row under the pointer stays put.
+        after.reverse()
+        let held = Metrics.groups(after, frozen: frozen).flatMap(\.sessions)
+        #expect(held.map(\.id) == ["design", "tests"])
+        #expect(held[1].phase == .attention)
+        let targets = held.map { IslandTarget.jump($0.id) }
+        #expect(KeyPolicy.jumpTarget(index: 0, order: targets) == .jump("design"))
+        #expect(KeyPolicy.jumpTarget(index: 1, order: targets) == .jump("tests"))
+        #expect(RowLabels(held).titles == labels.titles)
+        #expect(RowText.optionHintsText(held[1].attention!.options) == "Global · This project")
+        #expect(Metrics.groups(after).flatMap(\.sessions).map(\.id) == ["tests", "design"])
     }
 
     @Test func aNewSessionAppendsAndARemovedOneDisappears() {
