@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         Paths.ensure()
         store.titleLookup = TitleLookup.resolve
+        store.detailsLookup = TitleLookup.details
         store.loadSpool()
 
         let server = EventServer(path: Paths.socket) { [weak self] in self?.store.ingest($0) }

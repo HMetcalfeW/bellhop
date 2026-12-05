@@ -14,6 +14,7 @@ enum Transcript {
     private static let aiMarker = Data(#""type":"ai-title""#.utf8)
     private static let userMarker = Data(#""type":"user""#.utf8)
     private static let cwdMarker = Data(#""cwd":""#.utf8)
+    private static let assistantMarker = Data(#""type":"assistant""#.utf8)
 
     /// The working directory and first real user prompt, from the first `headSize` bytes.
     /// Missing or unreadable files give `("", nil)`.
@@ -44,6 +45,21 @@ enum Transcript {
                   let title = obj["aiTitle"] as? String, !title.isEmpty
             else { continue }
             return title
+        }
+        return nil
+    }
+
+    /// The model of the newest assistant message, from the last `tailSize` bytes. Placeholder
+    /// ids such as `<synthetic>` are skipped.
+    static func lastModel(_ url: URL) -> String? {
+        guard let chunk = read(url, from: .end) else { return nil }
+        for line in completeLines(chunk.data, droppingLeading: chunk.cut).reversed() {
+            guard line.range(of: assistantMarker) != nil,
+                  let obj = object(line),
+                  let model = (obj["message"] as? [String: Any])?["model"] as? String,
+                  !model.isEmpty, !model.hasPrefix("<")
+            else { continue }
+            return model
         }
         return nil
     }

@@ -29,6 +29,8 @@ final class SessionStore {
     @ObservationIgnored var onRemove: ((String) -> Void)?
     /// Finds a title outside the hook stream: (agent, session id, transcript path) -> title.
     @ObservationIgnored var titleLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> String?)?
+    /// Finds a model and a Codex originator outside the hook stream, same arguments as `titleLookup`.
+    @ObservationIgnored var detailsLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> TitleLookup.Details?)?
     @ObservationIgnored private var timer: Timer?
     /// Replayed from the spool and not yet confirmed by a live event.
     @ObservationIgnored private var restored: Set<String> = []
@@ -74,9 +76,10 @@ final class SessionStore {
             s.branch = Git.branch(for: s.cwd)
         }
 
-        if replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name),
-           let found = titleLookup?(s.agent, id, ev["transcript_path"] as? String), !found.isEmpty {
-            s.foundTitle = found
+        if replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name) {
+            let path = ev["transcript_path"] as? String
+            if let found = titleLookup?(s.agent, id, path), !found.isEmpty { s.foundTitle = found }
+            if let d = detailsLookup?(s.agent, id, path) { s.adopt(d, keepModel: !((ev["model"] as? String) ?? "").isEmpty) }
         }
 
         // Claude's /clear starts a new session id in the same process; drop the old one. A Codex

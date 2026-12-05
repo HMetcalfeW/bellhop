@@ -130,7 +130,8 @@ enum Snapshot {
         func e(_ n: Int, _ proj: String, _ title: String, ago: TimeInterval, agent: String = "claude") -> HistoryEntry {
             HistoryEntry(id: String(format: "0a1b2c3d-0000-4000-8000-%012x", n), agent: agent,
                          cwd: proj.isEmpty ? projects : "\(projects)/\(proj)",
-                         title: title, lastActive: now.addingTimeInterval(-ago))
+                         title: title, lastActive: now.addingTimeInterval(-ago),
+                         origin: agent == "codex" ? .cli : .unknown, originator: agent == "codex" ? "codex-tui" : nil)
         }
         return [
             e(1, "", "Rename the hook installer flags", ago: 12 * 60),
@@ -147,6 +148,9 @@ enum Snapshot {
     /// shell, one with a dev server still running, one untitled.
     static func demoStore(only: Set<String>? = nil) -> SessionStore {
         let store = SessionStore()
+        // The demo Codex session is a terminal one; the lookup stands in for reading its rollout.
+        store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
+        defer { store.detailsLookup = nil }
         let projects = demoRoot.appendingPathComponent("Projects").path
         let siteGit = demoRoot.appendingPathComponent("Projects/site/.git", isDirectory: true)
         try? FileManager.default.createDirectory(at: siteGit, withIntermediateDirectories: true)
