@@ -22,18 +22,13 @@ enum SettingsTint {
     }
 }
 
-// SP5 SEAM. These two functions are the only places this file depends on how a settings control
-// becomes a click target. Once `IslandTarget.settings(SettingsAction)` lands, the modifier's body
-// is `content.islandTarget(.settings(action))` and `isHot` is `hovered == .settings(a)`.
+/// A settings control is a click target like a row: the controller routes its click, and an
+/// accessibility press arrives through `\.islandPerform`.
 private struct SettingsTargetModifier: ViewModifier {
     let action: SettingsAction
-    @Environment(\.settingsModel) private var model
 
     func body(content: Content) -> some View {
-        content
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { model?.perform(action) }
+        content.islandTarget(.settings(action))
     }
 }
 
@@ -46,7 +41,7 @@ extension View {
 
 extension IslandUI {
     /// The pointer is over the control for `action`.
-    func isHot(_ action: SettingsAction) -> Bool { false }
+    func isHot(_ action: SettingsAction) -> Bool { hovered == .settings(action) }
 }
 
 // MARK: - Root

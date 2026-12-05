@@ -375,8 +375,14 @@ struct IslandView: View {
                     .transition(.reveal)
             }
         case .expanded:
-            ExpandedView(sessions: sessions, history: hist, ui: ui, agents: store.runningSubagentTotal)
-                .transition(.reveal)
+            if ui.settingsOpen {
+                // The model arrives through the environment the controller sets on the root view.
+                SettingsView(ui: ui)
+                    .transition(.reveal)
+            } else {
+                ExpandedView(sessions: sessions, history: hist, ui: ui, agents: store.runningSubagentTotal)
+                    .transition(.reveal)
+            }
         }
     }
 }

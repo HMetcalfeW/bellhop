@@ -28,7 +28,7 @@ Colour follows meaning, and each state also has its own texture (after Damir Sok
   finished session is older than 15 minutes, the wings hide and you see the bare notch.
 - **Peek**: when a session needs you or finishes, the island drops down for a few seconds
   (needs you and errors 6 s, done 3 s; a thin line along the bottom counts it down) with a
-  chime. Hovering it holds it open.
+  sound (see [Sounds](#sounds)). Hovering it holds it open.
 - **Expanded**: click the notch, hover it, or press the hot key. The header counts sessions
   and running subagents ("5 sessions · 3 agents"). Rows lead with the session's title; folder
   and branch show only where they differ between rows. Each row has a tile with an emoji for
@@ -88,8 +88,56 @@ Bellhop also follows Codex (the VS Code extension and the bundled CLI):
 (*Developer: Reload Window*) so the extension's Codex picks the hooks up; `codex-status`
 exits 3 until you do. The right-click menu shows the same status and can install or remove them.
 
-Right-click the island for: Claude Code and Codex hooks, chimes, open on hover, Open at Login, Quit.
-The gear in the open header opens the same menu.
+Right-click (or control-click) the island for: Claude Code and Codex hooks, Play Sounds, open on
+hover, Open at Login, Quit. The gear in the open header opens the sound settings instead.
+
+### Sounds
+
+Click the gear in the open header and the island turns into the sound settings. A grid sets the
+sound for every agent (Claude Code, Codex, other) and moment, with a Play button on each row, a
+Play Sounds switch, and one volume strip:
+
+| moment    | Claude Code | Codex   | other     |
+|-----------|-------------|---------|-----------|
+| needs you | Glass       | Ping    | Submarine |
+| finished  | Tink        | Pop     | Bottle    |
+| error     | Basso       | Sosumi  | Funk      |
+
+Finished plays quieter than needs you and errors. Sounds are capped at 3 seconds with a short fade,
+so a long file never rings on. An upgrade from the old chime switch keeps its on or off choice.
+
+Each slot takes a sound from one of these sources:
+
+- **Built-in**: the Classic sounds in `/System/Library/Sounds`, plus the alert tones and
+  ringtones that ship with macOS. Those two are read from a private framework path that a macOS
+  update can move; if it does, they disappear from the list and the Classic sounds remain.
+- **My files**: clips you saved, and "Choose a file..." for any audio file on this Mac. The
+  clip editor trims a file to up to 3 seconds with a start and a fade, and saves it as a
+  clip. A file downloaded with DRM from Apple Music cannot be clipped; the editor says so.
+- **Apple Music**: your Music library, read on this Mac only when you open that tab. macOS asks
+  for permission the first time; if you decline, the tab explains and links to
+  *Privacy & Security > Media & Apple Music*. Picking a song clips its local file when that is
+  possible, otherwise Apple's 30 second preview of it.
+- **Search**: Apple's preview of any song in the catalog.
+
+Clips live in `~/Library/Application Support/Bellhop/Sounds`, and the settings in
+`sound-settings.json` beside it. Downloaded previews sit in a temporary folder that is emptied
+each time Bellhop starts.
+
+What is sent to Apple, and when. Typing in the search field sends nothing; pressing Return sends
+the search term to `itunes.apple.com`, with fixed parameters and no identifiers. Choosing a song
+from your library uses its own file when Bellhop can read it; when it cannot, the song's title
+and artist go to the same search to find the matching preview. Choosing a result downloads its
+preview from Apple. Nothing else leaves the Mac, and your Music
+library is never uploaded. "Listen on Apple Music" opens the song's page in `music.apple.com` in
+your browser; Bellhop opens no other address.
+
+Apple offers these previews to promote its store, and keeping a trimmed one as a personal alert
+sound is outside what its terms describe. Clips made from them are tagged "Apple Music preview"
+and are for personal use only.
+
+Mute everything from the right-click menu (Play Sounds). Esc closes the settings with the island,
+and the island keeps your place if the pointer strays: you return to the same page and clip.
 
 ### Keyboard
 
