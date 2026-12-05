@@ -157,6 +157,44 @@ private struct Rig {
         #expect(rig.peeked == "e", "it began inside the series, so it is fresh")
     }
 
+    @Test func aStaleQuestionNeverReturnsWhenALaterAlertChangesToAnError() {
+        let rig = Rig()
+        rig.ask("q1", at: 1)
+        rig.ask("q2", at: 2)
+        rig.controller.set(.collapsed)  // both announced and dismissed; they keep waiting in the list
+        #expect(rig.controller.ui.peekSince == nil)
+        rig.store.ingest(agentEnvelope("UserPromptSubmit", session: "c", ts: 10, extra: ["prompt": "go"]))
+        rig.store.ingest(agentEnvelope("Stop", session: "c", ts: 11))
+        #expect(rig.peeked == "c", "the finish opens a new series")
+        #expect(rig.controller.ui.peekSince == at(11))
+        rig.fail("c", at: 12)  // the same session now errors: the peek is announced afresh
+        #expect(rig.peeked == "c", "neither stale question takes the peek back")
+        #expect(rig.controller.ui.peekSince == at(11), "and the series never starts earlier")
+        #expect(PeekPolicy.peekCount(shown: rig.store.sessions["c"]!, since: rig.controller.ui.peekSince, in: rig.store.ordered) == 1)
+        #expect(rig.store.sessions["q1"]?.phase == .attention && rig.store.sessions["q2"]?.phase == .attention)
+    }
+
+    @Test func aFreshQuestionStillTakesOverFromAnErrorOnTheSameSeries() {
+        let rig = Rig()
+        rig.fail("e", at: 1)
+        rig.ask("q", at: 2)
+        #expect(rig.peeked == "q")
+        rig.fail("q", at: 3)  // the question turns into an error; no other question is fresh, e is the same rank
+        #expect(rig.controller.ui.peekSince == at(1))
+    }
+
+    @Test func replacementOnlyConsidersFreshAlertsAndKeepsTheSeriesStart() {
+        let rig = Rig()
+        rig.ask("old", at: 1)
+        rig.ask("fresh", at: 20)
+        rig.fail("e", at: 30)
+        let all = rig.store.ordered
+        let changed = rig.store.sessions["e"]!
+        #expect(PeekPolicy.replacement(for: changed, sessions: all, since: at(10)).id == "fresh")
+        #expect(PeekPolicy.replacement(for: changed, sessions: all, since: at(25)).id == "e", "nothing fresh: the alert itself")
+        #expect(PeekPolicy.replacement(for: changed, sessions: all, since: nil).id == "e", "defaults to the alert's own start")
+    }
+
     @Test func resolvingAnAlertThatIsNotShownChangesNothing() {
         let rig = Rig()
         rig.ask("a", at: 1)

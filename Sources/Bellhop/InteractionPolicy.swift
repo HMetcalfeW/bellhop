@@ -178,8 +178,12 @@ enum PeekPolicy {
         return !coalescing
     }
 
-    static func replacement(for incoming: AgentSession, sessions: [AgentSession]) -> AgentSession {
-        sessions.filter { $0.phase.rank < incoming.phase.rank }
+    /// What a peek on a changed alert becomes: a more urgent alert that is fresh for the series
+    /// (began at or after `since`, which defaults to the changed alert's own start), else the
+    /// changed alert itself. A stale alert never comes back this way.
+    static func replacement(for incoming: AgentSession, sessions: [AgentSession], since: Date? = nil) -> AgentSession {
+        freshAlerts(in: sessions, since: since ?? incoming.phaseSince, excluding: incoming.id)
+            .filter { $0.phase.rank < incoming.phase.rank }
             .min { $0.phase.rank < $1.phase.rank } ?? incoming
     }
 

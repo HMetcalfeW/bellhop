@@ -5,8 +5,9 @@ import Foundation
 /// Finds the terminal a Codex session's TUI runs in. Codex hooks fire inside a shared app-server
 /// daemon, so a hook envelope carries the daemon's pid, no tty and the daemon's environment:
 /// none of it says where the session lives. The TUI is a separate `codex` process with a tty,
-/// found here by its argv (`codex resume <id>`) or, failing that, by working directory and by
-/// when it started against when the thread was created. Read-only: nothing is signalled.
+/// found here by its argv (`codex resume <id>`), by holding the thread's rollout file open, or,
+/// for a live CLI session only, by working directory and by when it started against when the
+/// thread was created. Read-only: nothing is signalled.
 enum CodexTerminals {
     /// One `codex` process, as far as matching needs it.
     struct Proc: Equatable {
@@ -17,6 +18,18 @@ enum CodexTerminals {
         var started: Date
         var argv: [String]
         var cwd: String
+        /// Paths of the files the process has open; only a rollout's name is ever looked at.
+        var openFiles: [String] = []
+    }
+
+    /// What a lookup may rely on.
+    enum Lookup: Equatable {
+        /// A session that is running now, with the origin its rollout gave. Exact proof first; for
+        /// a CLI session also the cwd and start-time heuristic.
+        case live(CodexOrigin)
+        /// A past thread: only exact proof (argv or an open rollout) may focus a TUI, because
+        /// the thread is usually closed and a guess lands on an unrelated live TUI.
+        case proofOnly
     }
 
     /// Where a session's TUI runs.
@@ -43,19 +56,22 @@ enum CodexTerminals {
             processes: { liveProcesses() },
             parents: { ProcessTree.parentTable() },
             appBundle: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
-            environment: { ProcessTree.environment(of: $0) }
+            environment: { ProcessTree.environment(of: $0, keys: Set(envKeys)) }
         )
     }
 
-    /// How long after the thread's creation a TUI may have started and still be its TUI. A TUI
-    /// starts before its thread exists, but the clocks of the two timestamps differ slightly.
+    /// How long before a thread's creation its TUI may have started. A TUI starts, then makes
+    /// the thread on the first prompt; a TUI much older than that made some other thread.
+    static let startWindow: TimeInterval = 10
+    /// How long after the thread's creation a TUI may have started and still be its TUI: the
+    /// clocks of the two timestamps differ slightly.
     static let startSlack: TimeInterval = 5
     static let envKeys = ["TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "TERM_PROGRAM", "__CFBundleIdentifier"]
 
     /// The terminal running the TUI of this thread, or nil when no TUI can be tied to it.
-    static func locate(threadID: String, cwd: String, origin: CodexOrigin, sources: Sources = .live) -> Terminal? {
+    static func locate(threadID: String, cwd: String, lookup: Lookup, sources: Sources = .live) -> Terminal? {
         guard let processes = sources.processes(),
-              let tui = pick(threadID: threadID, cwd: cwd, origin: origin, from: processes) else { return nil }
+              let tui = pick(threadID: threadID, cwd: cwd, lookup: lookup, from: processes) else { return nil }
         let env = sources.environment(tui.pid) ?? [:]
         let ancestors = ProcessTree.ancestors(of: tui.pid, parents: sources.parents())
         let bundle = ancestors.lazy.compactMap { sources.appBundle($0) }.first ?? env["__CFBundleIdentifier"]
@@ -70,33 +86,47 @@ enum CodexTerminals {
     }
 
     /// The ids of the probes whose TUI is running, from one read of the process table. Nil when
-    /// the table could not be read, so a failed read never counts as every TUI having gone.
+    /// the table could not be read, so a failed read never counts as every TUI having gone. Each
+    /// thread is a live session, so it is matched with `.live(origin)`, the rules a jump uses.
     static func running(_ probes: [Probe], sources: Sources = .live) -> Set<String>? {
         guard let processes = sources.processes() else { return nil }
-        return Set(probes.lazy.filter { pick(threadID: $0.id, cwd: $0.cwd, origin: $0.origin, from: processes) != nil }.map(\.id))
+        return Set(probes.lazy.filter { pick(threadID: $0.id, cwd: $0.cwd, lookup: .live($0.origin), from: processes) != nil }.map(\.id))
     }
 
     // MARK: Matching
 
-    /// The TUI process for a thread: the one whose argv names the thread, else the newest TUI in
-    /// the thread's directory that started no later than the thread was created, else (only for
-    /// a session known to be the CLI) the one TUI left in that directory even if it started later.
-    /// An unknown origin gets no guess: a wrong tab is worse than falling back to the app.
-    static func pick(threadID: String, cwd: String, origin: CodexOrigin, from processes: [Proc]) -> Proc? {
+    /// The TUI process for a thread. Exact proof first: the one whose argv names the thread, then
+    /// the one holding the thread's rollout file open. Only a live CLI session goes on to guess:
+    /// the TUI in its directory that started within `startWindow` before the thread was created
+    /// (or `startSlack` after), else the one TUI left in that directory. Anything else gets nil,
+    /// because a wrong tab is worse than falling back to the app.
+    static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc]) -> Proc? {
         let id = threadID.lowercased()
         let tuis = processes.filter(isTUI)
-        if let named = tuis.filter({ $0.argv.contains { $0.lowercased() == id } }).max(by: { $0.started < $1.started }) {
-            return named
-        }
+        if let named = newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } }) { return named }
+        if let holder = newest(tuis.filter { holdsRollout($0, thread: id) }) { return holder }
+        guard case .live(.cli) = lookup else { return nil }
         let here = normalized(cwd)
         let candidates = tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
         if let created = creationTime(ofThread: id) {
+            let earliest = created.addingTimeInterval(-startWindow)
             let latest = created.addingTimeInterval(startSlack)
-            if let match = candidates.filter({ $0.started <= latest }).max(by: { $0.started < $1.started }) {
-                return match
-            }
+            if let match = newest(candidates.filter { $0.started >= earliest && $0.started <= latest }) { return match }
         }
-        return origin == .cli && candidates.count == 1 ? candidates[0] : nil
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    private static func newest(_ procs: [Proc]) -> Proc? {
+        procs.max { $0.started < $1.started }
+    }
+
+    /// Codex names a rollout `rollout-<timestamp>-<thread id>.jsonl`, so an open file with that
+    /// name is the thread's own rollout.
+    static func holdsRollout(_ p: Proc, thread id: String) -> Bool {
+        p.openFiles.contains { path in
+            let name = (path as NSString).lastPathComponent.lowercased()
+            return name.hasPrefix("rollout-") && name.hasSuffix("-\(id).jsonl")
+        }
     }
 
     /// A `codex` process with a terminal that is not the app-server or its daemon.
@@ -138,7 +168,8 @@ enum CodexTerminals {
             let start = info.kp_proc.p_starttime
             return Proc(pid: pid, tty: tty,
                         started: Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000),
-                        argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "")
+                        argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
+                        openFiles: ProcessTree.openFilePaths(of: pid))
         }
     }
 
