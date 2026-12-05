@@ -5,7 +5,7 @@ import SwiftUI
 
 /// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
 enum Opener: String {
-    case click, hover, hotKey, peek
+    case click, hover, hotKey, peek, jumpRecovery
 }
 
 final class IslandPanel: NSPanel {
@@ -103,7 +103,9 @@ final class IslandController: NSObject {
     let codexHooks: CodexHooks
 
     /// External actions, replaceable in tests. The defaults are the real, non-blocking ones.
-    var runJump: (AgentSession) -> Void = { Jumper.jump(to: $0) }
+    var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
+        Jumper.jump(to: session, completion: completion)
+    }
     var runResume: (HistoryEntry) -> Void = { Jumper.resume($0) }
     var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
     /// Pops the settings menu up. Nil means under the gear; tests replace it.
@@ -128,6 +130,8 @@ final class IslandController: NSObject {
     /// True while a peek has a close scheduled; a peek held open by the pointer has none.
     var peekFuseArmed: Bool { peekWork != nil }
     private var openWork: DispatchWorkItem?
+    private var jumpAttempt: UUID?
+    private static let automationSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
 
     /// The island's frame and the mode actually shown. Set synchronously when the mode changes,
     /// so the hit region is right at once; the view's report keeps it current afterwards.
@@ -337,6 +341,8 @@ final class IslandController: NSObject {
             jump(s)
         case .resume(let id):
             guard let h = history.entries.first(where: { $0.id == id }) else { return }
+            jumpAttempt = nil
+            ui.jumpRecovery = nil
             set(.collapsed)
             // One runloop turn later, so the close spring commits first.
             DispatchQueue.main.async { [runResume] in runResume(h) }
@@ -350,6 +356,14 @@ final class IslandController: NSObject {
             } else if action == .open {
                 showSettingsMenu()
             }
+        case .retryJump:
+            guard let recovery = ui.jumpRecovery, let session = store.sessions[recovery.sessionID] else { return }
+            jump(session)
+        case .automationSettings:
+            guard ui.jumpRecovery?.issue == .automationDenied else { return }
+            if NSWorkspace.shared.open(Self.automationSettings) { set(.collapsed) }
+        case .dismissJumpRecovery:
+            ui.jumpRecovery = nil
         }
     }
 
@@ -584,10 +598,24 @@ final class IslandController: NSObject {
     // MARK: Actions
 
     func jump(_ s: AgentSession) {
+        let attempt = UUID()
+        jumpAttempt = attempt
+        ui.jumpRecovery = nil
         set(.collapsed)
-        if store.deferJumpIfNeeded(s.id, completion: { [runJump] in runJump($0) }) { return }
+
+        let run: (AgentSession) -> Void = { [weak self] session in
+            guard let self, self.jumpAttempt == attempt else { return }
+            self.runJump(session) { [weak self] issue in
+                guard let self, self.jumpAttempt == attempt else { return }
+                self.jumpAttempt = nil
+                guard let issue else { return }
+                self.ui.jumpRecovery = JumpRecovery(sessionID: session.id, issue: issue)
+                if self.ui.mode == .collapsed { self.set(.expanded, opener: .jumpRecovery) }
+            }
+        }
+        if store.deferJumpIfNeeded(s.id, completion: run) { return }
         // One runloop turn later, so the close spring commits first.
-        DispatchQueue.main.async { [runJump] in runJump(s) }
+        DispatchQueue.main.async { run(s) }
     }
 
     func installHooks() {
@@ -605,8 +633,8 @@ final class IslandController: NSObject {
     /// The rows the keyboard can reach, top to bottom as laid out and visible in the list.
     func keyRows() -> [IslandTarget] {
         ui.targets
-            .filter { KeyPolicy.isRow($0.target) && (ui.listRegion?.intersects($0.rect) ?? true) }
-            .sorted { $0.rect.minY < $1.rect.minY }
+            .filter { KeyPolicy.isRow($0.target) && (!$0.target.inList || (ui.listRegion?.intersects($0.rect) ?? true)) }
+            .sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
             .map(\.target)
     }
 

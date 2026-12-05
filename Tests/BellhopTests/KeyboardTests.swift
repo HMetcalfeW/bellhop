@@ -115,6 +115,7 @@ private struct Rig {
     let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
     var codexRuns: Box<[[String]]>
     var jumps: Box<[String]>
+    let jumpCompletions = Box<[(JumpIssue?) -> Void]>([])
     var resumes: Box<[String]>
     var hookRuns: Box<[String]>
     var pendingHookCompletions: Box<[() -> Void]>
@@ -143,7 +144,11 @@ private struct Rig {
         self.hookRuns = hookRuns
         self.pendingHookCompletions = pending
         self.menus = menus
-        controller.runJump = { jumps.value.append($0.id) }
+        let jumpCompletions = self.jumpCompletions
+        controller.runJump = { session, completion in
+            jumps.value.append(session.id)
+            jumpCompletions.value.append(completion)
+        }
         controller.runResume = { resumes.value.append($0.id) }
         controller.runHooks = { command, completion in
             hookRuns.value.append(command)
@@ -303,6 +308,39 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.jumps.value.isEmpty, "the jump must not run inside the click")
         await rig.turn()
         #expect(rig.jumps.value == ["s1"])
+    }
+
+    @Test func failedJumpShowsRecoveryAndRetryUsesTheCurrentSession() async {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.controller.perform(.jump("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1")
+        #expect(rig.controller.ui.jumpRecovery?.issue == .tabUnavailable)
+
+        rig.controller.perform(.retryJump)
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        await rig.turn()
+        #expect(rig.jumps.value == ["s1", "s1"])
+        rig.jumpCompletions.value[1](nil)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func staleJumpFailureCannotReplaceANewerJump() async {
+        let rig = Rig()
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.controller.jump(liveSession("s2"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        rig.jumpCompletions.value[1](.automationDenied)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s2")
+        #expect(rig.controller.ui.jumpRecovery?.issue == .automationDenied)
     }
 
     @Test func resumeClosesFirstAndRunsOnTheNextTurn() async {

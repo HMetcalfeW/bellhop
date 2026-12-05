@@ -31,7 +31,10 @@ private struct Rig {
         controller.soundStore = settings
         controller.soundLibrary = library
         controller.sounds = SoundPlayer(store: settings, library: library, output: RecordingOutput(), now: { 1000 })
-        controller.runJump = { jumps.value.append($0) }
+        controller.runJump = { session, completion in
+            jumps.value.append(session)
+            completion(nil)
+        }
         controller.connectStore()
         let controller = controller
         store.onRemove = { controller.reconcilePeek(after: $0) }
