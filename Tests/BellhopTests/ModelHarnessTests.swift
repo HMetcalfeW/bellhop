@@ -294,7 +294,7 @@ private enum Files {
     init() { _ = TestEnv.support }
 
     private func store(_ details: [TitleLookup.Details?]) -> (SessionStore, () -> Int) {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var n = 0
         store.detailsLookup = { _, _, _ in
             defer { n += 1 }
@@ -356,7 +356,7 @@ private enum Files {
     }
 
     @Test func noLookupInstalledLeavesTheModelToThePayload() {
-        let st = SessionStore()
+        let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, extra: ["model": "claude-fable-5-2"]))
         #expect(st.sessions["a"]?.modelLabel == "Fable 5.2")
         st.ingest(agentEnvelope("SessionStart", session: "b", ts: 1))
@@ -366,6 +366,44 @@ private enum Files {
     @Test func theLookupInstalledInTheAppHasTheStoreShape() {
         let lookup: (String, String, String?) -> TitleLookup.Details? = TitleLookup.details
         _ = lookup
+    }
+
+    @Test func aJumpStuckBehindSlowOriginMetadataGoesAheadAfterTheLimit() async {
+        var jobs: [() -> Void] = []
+        let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
+        store.jumpDeferralLimit = 0.05
+        store.detailsLookup = { _, _, _ in .init(originator: "codex-tui") }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1, tty: "ttys004"))
+        var calls = 0
+        let jumped: AgentSession? = await withCheckedContinuation { c in
+            #expect(store.deferJumpIfNeeded("a") { calls += 1; c.resume(returning: $0) })  // the fence never runs
+        }
+        #expect(jumped?.id == "a")
+        #expect(jumped?.originator == nil)
+        #expect(jumped?.origin == .cli)  // the terminal rule applies once the wait is over
+        jobs.forEach { $0() }  // a late fence must not jump a second time
+        #expect(calls == 1)
+    }
+
+    @Test func aJumpDeliveredBeforeTheLimitRunsOnceAndAReplacedSessionNeverJumps() async throws {
+        var jobs: [() -> Void] = []
+        let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
+        store.jumpDeferralLimit = 0.05
+        store.detailsLookup = { _, _, _ in nil }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        var calls = 0
+        #expect(store.deferJumpIfNeeded("a") { _ in calls += 1 })
+        jobs[1]()
+        #expect(calls == 1)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        #expect(calls == 1)  // the timer finds the jump already made
+
+        store.ingest(agentEnvelope("Stop", session: "a", agent: "codex", ts: 2))
+        #expect(store.deferJumpIfNeeded("a") { _ in calls += 1 })
+        store.remove("a")
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 3))
+        try await Task.sleep(nanoseconds: 150_000_000)
+        #expect(calls == 1)  // the session was replaced, so there is nothing to jump to
     }
 }
 

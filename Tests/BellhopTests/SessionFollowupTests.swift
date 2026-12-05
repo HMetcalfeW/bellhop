@@ -117,7 +117,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
 
     @Test func lookupRunsOnUserPromptSubmitButNotOnToolEvents() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var calls: [String] = []
         store.titleLookup = { _, _, _ in calls.append("x"); return "Found" }
         store.ingest(agentEnvelope("PreToolUse", session: "a", ts: 1))
@@ -365,7 +365,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     init() { _ = TestEnv.support }
 
     private func store(pid: Int? = 700, agent: String = "claude") -> SessionStore {
-        let st = SessionStore()
+        let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a", agent: agent, ts: 1, pid: pid))
         st.ingest(agentEnvelope("PreToolUse", session: "a", agent: agent, ts: 2, pid: pid, extra: bash("npm run dev")))
         return st
@@ -423,7 +423,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     }
 
     @Test func sessionsWithoutShellsAreNotProbed() {
-        let st = SessionStore()
+        let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, pid: 700))
         var asked = 0
         st.prune(now: at(10), alive: { _ in true }, descendants: { _ in asked += 1; return [] })
@@ -475,7 +475,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     }
 
     @Test func aShellWithAShortProbeIsNeverDropped() {
-        let st = SessionStore()
+        let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, pid: 700))
         st.ingest(agentEnvelope("PreToolUse", session: "a", ts: 2, pid: 700, extra: bash("ls")))
         prune(st, [], times: 4)

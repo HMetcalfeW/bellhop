@@ -131,12 +131,6 @@ struct AgentSession: Identifiable, Equatable {
     var harnessLabel: String { Harness.label(agent: agent, origin: origin) }
     var modelLabel: String? { ModelNames.display(model) }
 
-    /// Takes what a lookup found. A model the hook payload carried itself wins over the lookup's.
-    mutating func adopt(_ details: TitleLookup.Details, keepModel: Bool) {
-        if !keepModel, let m = details.model, !m.isEmpty { model = m }
-        if let o = details.originator { originator = o }
-    }
-
     /// Subagents still running. Background shells never count.
     var runningSubagentCount: Int { subagents.count }
 

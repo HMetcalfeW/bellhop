@@ -160,3 +160,21 @@ struct PeekClock {
         return t - s < Motion.peekCoalesce
     }
 }
+
+/// Urgent alerts always replace a less urgent peek and receive their full duration.
+/// Coalescing only joins alerts of equal priority; finishes cannot hide a question.
+enum PeekPolicy {
+    static func replaces(current: Phase, incoming: Phase, coalescing: Bool) -> Bool {
+        if current.rank != incoming.rank { return incoming.rank < current.rank }
+        return !coalescing
+    }
+
+    static func replacement(for incoming: AgentSession, sessions: [AgentSession]) -> AgentSession {
+        sessions.filter { $0.phase.rank < incoming.phase.rank }
+            .min { $0.phase.rank < $1.phase.rank } ?? incoming
+    }
+
+    static func attentionCount(_ sessions: [AgentSession]) -> Int {
+        Set(sessions.filter { $0.phase == .attention || $0.phase == .error }.map(\.id)).count
+    }
+}

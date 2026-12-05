@@ -439,7 +439,12 @@ struct FuseLayer: NSViewRepresentable {
             config = c
             if first {
                 withoutActions { bar.colors = c.hexes.map { cgColor($0) } }
-                run(from: 1, duration: c.duration)
+                if c.paused {
+                    scale = 1
+                    withoutActions { bar.transform = CATransform3DMakeScale(1, 1, 1) }
+                } else {
+                    run(from: 1, duration: c.duration)
+                }
             } else if c.paused, !wasPaused {
                 scale = bar.presentation()?.value(forKeyPath: "transform.scale.x") as? CGFloat ?? scale
                 bar.removeAllAnimations()

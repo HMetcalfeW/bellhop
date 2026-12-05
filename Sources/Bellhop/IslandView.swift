@@ -14,8 +14,8 @@ final class IslandUI {
     var hovering = false
     var hovered: IslandTarget?
     var peekID: String?
-    /// Attention transitions folded into the current peek (1 for a fresh peek).
-    var peekCount = 0
+    /// Generation of the current peek, used to restart its countdown on replacement.
+    var peekGeneration = 0
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
     var notch = CGSize(width: 200, height: 32)
@@ -53,17 +53,19 @@ struct SessionGroup: Identifiable {
     var id: String { title }
 }
 
-/// Each row's section and slot at the moment the pointer entered the open island. While it
-/// holds, a row keeps both as its phase changes; new sessions append and removed ones vanish.
+/// Each row's section, slot and height when the pointer entered the open island. While it
+/// holds, existing hit targets stay put as phases change; new sessions append and removed ones vanish.
 struct FrozenOrder: Equatable {
     var sections: [String: String] = [:]
     var slots: [String: Int] = [:]
+    var heights: [String: CGFloat] = [:]
 
     init(_ groups: [SessionGroup]) {
         var slot = 0
         for g in groups {
             for s in g.sessions {
                 sections[s.id] = g.title
+                heights[s.id] = Metrics.rowHeight(s)
                 slots[s.id] = slot
                 slot += 1
             }
@@ -120,7 +122,8 @@ enum Metrics {
 
     /// 58 pt; 80 with option hints or a command; 78 with a child line. Hints win over the child
     /// line, and the peek never shows one.
-    static func rowHeight(_ s: AgentSession, peek: Bool = false) -> CGFloat {
+    static func rowHeight(_ s: AgentSession, peek: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
+        if !peek, let height = frozen?.heights[s.id] { return height }
         if s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention }
         return !peek && hasChildren(s) ? rowBase + childLine : rowBase
     }
@@ -158,7 +161,7 @@ enum Metrics {
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry], hooksInstalled: Bool,
                               historyExpanded: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
-            sectionHeader + g.sessions.map { rowHeight($0) }.reduce(0, +)
+            sectionHeader + g.sessions.map { rowHeight($0, frozen: frozen) }.reduce(0, +)
         }
         if ss.isEmpty { blocks.append(noticeRow + (hooksInstalled ? 0 : hooksRow)) }
         let recent = historyRows(hist, expanded: historyExpanded)
@@ -456,12 +459,13 @@ struct PeekView: View {
 
     var body: some View {
         let s = session
-        let band = RowText.peekBand(s, count: ui.peekCount)
+        let count = (s.phase == .attention || s.phase == .error) ? PeekPolicy.attentionCount(sessions) : 1
+        let band = RowText.peekBand(s, count: count)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 GradientWord(text: band.text, phase: band.phase)
                 Spacer(minLength: ui.notch.width + 16)
-                if ui.peekCount <= 1 { Elapsed(since: s.phaseSince) }
+                if count <= 1 { Elapsed(since: s.phaseSince) }
             }
             .padding(.horizontal, 20)
             .frame(height: ui.notch.height)
@@ -471,7 +475,7 @@ struct PeekView: View {
         .background(Color.clear.islandTarget(.open))
         .overlay(alignment: .bottom) {
             PeekFuse(phase: s.phase, duration: PeekClock.duration(for: s.phase), paused: ui.hovering)
-                .id(FuseKey(id: s.id, count: ui.peekCount))
+                .id(FuseKey(id: s.id, generation: ui.peekGeneration))
                 .padding(.horizontal, 26)
                 .padding(.bottom, 3)
         }
@@ -479,7 +483,7 @@ struct PeekView: View {
 
     private struct FuseKey: Hashable {
         var id: String
-        var count: Int
+        var generation: Int
     }
 }
 
@@ -502,10 +506,13 @@ struct GradientWord: View {
 struct RowLabels {
     let titles: [String: String]
     let metas: [String: SessionLabels.Meta]
+    let disambiguated: Set<String>
 
     init(_ sessions: [AgentSession]) {
-        titles = SessionLabels.titles(sessions)
+        let resolvedTitles = SessionLabels.titles(sessions)
+        titles = resolvedTitles
         metas = SessionLabels.meta(sessions)
+        disambiguated = Set(sessions.filter { resolvedTitles[$0.id] != nil && resolvedTitles[$0.id] != $0.displayTitle }.map(\.id))
     }
 }
 
@@ -677,6 +684,9 @@ struct SessionRow: View {
         let s = session
         let hot = ui.hovered == .jump(s.id)
         let a = s.phase == .attention ? s.attention : nil
+        let rowHeight = Metrics.rowHeight(s, peek: inPeek, frozen: ui.frozen)
+        let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
+        let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek)
         let meta = RowText.liveMeta(labels.metas[s.id])
         let metaOpacity = RowText.metaOpacity(hot: hot, increasedContrast: contrast == .increased)
         HStack(alignment: .top, spacing: 12) {
@@ -689,30 +699,30 @@ struct SessionRow: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white.opacity(s.displayTitle == nil ? 0.6 : 0.95))
                         .lineLimit(1)
-                    // The harness and model never give way; the title truncates first.
+                        .truncationMode(labels.disambiguated.contains(s.id) ? .middle : .tail)
+                        .layoutPriority(2)
+                    // Identity leads; harness and model yield before the title.
                     Text(RowText.harnessText(s))
                         .font(Theme.mono(10.5))
                         .foregroundStyle(.white.opacity(contrast == .increased ? 0.55 : 0.45))
                         .lineLimit(1)
-                        .fixedSize()
-                        .layoutPriority(2)
+                        .layoutPriority(1)
                     if !meta.isEmpty {
                         Text(meta)
                             .font(Theme.mono(10.5))
                             .foregroundStyle(.white.opacity(metaOpacity))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .layoutPriority(1)
                     }
                     Spacer(minLength: 0)
                 }
                 .frame(height: 16)
                 ActivityLine(activity: RowText.activity(s), tint: s.phase.tint)
-                    .frame(height: 16).padding(.top, 4)
+                    .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
-                    ActionLine(attention: a).frame(height: 16).padding(.top, 6)
-                } else if !inPeek {
-                    ChildLine(session: s).frame(height: 16).padding(.top, 4)
+                    ActionLine(attention: a).frame(height: 16).padding(.top, compact ? 1 : 6)
+                } else if !inPeek, Metrics.hasChildren(s) {
+                    ChildLine(session: s).frame(height: 16).padding(.top, compact ? 1 : 4)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -726,7 +736,7 @@ struct SessionRow: View {
                         .frame(height: 16)
                     ZStack(alignment: .trailing) {
                         Elapsed(since: s.phaseSince).opacity(hot ? 0 : 1)
-                        Text("Jump")
+                        Text("Jump ↗")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.6))
                             .opacity(hot ? 1 : 0)
@@ -737,10 +747,10 @@ struct SessionRow: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 11)
-        .frame(height: Metrics.rowHeight(s, peek: inPeek))
+        .padding(.vertical, compact ? 4 : 11)
+        .frame(height: rowHeight)
         .background {
-            RowWash(phase: s.phase, hot: hot, shimmers: s.phase == .working, rowHeight: Metrics.rowHeight(s, peek: inPeek))
+            RowWash(phase: s.phase, hot: hot, shimmers: s.phase == .working, rowHeight: rowHeight)
                 .padding(.vertical, 1.5)
         }
         .animation(Motion.rowHover, value: hot)
@@ -838,22 +848,16 @@ struct ActionLine: View {
     }
 }
 
-/// `1 Global   2 This project   3 Ask each time`: digits in mono amber, labels in SF.
+/// Read-only answer labels; number keys belong to live-row navigation.
 struct OptionHints: View {
     let options: [String]
 
     var body: some View {
-        HStack(spacing: 14) {
-            ForEach(Array(RowText.optionHints(options).enumerated()), id: \.offset) { _, hint in
-                HStack(spacing: 5) {
-                    Text(hint.digit).font(Theme.mono(10.5, .medium)).foregroundStyle(Theme.amber.opacity(0.8))
-                    Text(hint.label).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
-                }
-                .fixedSize()
-            }
-            Spacer(minLength: 0)
-        }
-        .clipped()
+        Text(RowText.optionHintsText(options))
+            .font(.system(size: 12))
+            .foregroundStyle(.white.opacity(0.75))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

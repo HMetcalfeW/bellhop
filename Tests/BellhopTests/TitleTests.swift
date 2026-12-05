@@ -183,7 +183,7 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
     init() { _ = TestEnv.support }
 
     private func store(_ results: [String?] = ["Found"]) -> (SessionStore, () -> [(String, String, String?)]) {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var calls: [(String, String, String?)] = []
         var n = 0
         store.titleLookup = { agent, id, path in
@@ -248,7 +248,7 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
     }
 
     @Test func noLookupInstalledIsFine() {
-        let st = SessionStore()
+        let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a"))
         #expect(st.sessions["a"]?.foundTitle == nil)
     }
