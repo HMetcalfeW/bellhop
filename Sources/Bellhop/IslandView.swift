@@ -786,7 +786,7 @@ struct SessionRow: View {
     var body: some View {
         let s = session
         let onDismiss = ui.hovered == .dismiss(s.id)
-        let hot = ui.hovered == .jump(s.id) || onDismiss
+        let hot = DismissButton.isArmed(hovered: ui.hovered, id: s.id)
         let a = s.phase == .attention ? s.attention : nil
         let rowHeight = Metrics.rowHeight(s, peek: inPeek, labels: labels, frozen: ui.frozen)
         let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
@@ -876,6 +876,12 @@ struct DismissButton: View {
     /// The row is hovered, so the × shows.
     let armed: Bool
     @Environment(\.colorSchemeContrast) private var contrast
+
+    /// Whether the × of session `id`'s row shows, and so is a click target: the pointer is on the
+    /// row or on its ×, and on nothing else.
+    static func isArmed(hovered: IslandTarget?, id: String) -> Bool {
+        hovered == .jump(id) || hovered == .dismiss(id)
+    }
 
     var body: some View {
         if armed {

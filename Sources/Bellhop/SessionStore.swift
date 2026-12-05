@@ -38,8 +38,11 @@ final class SessionStore {
     @ObservationIgnored private var shellMisses: [String: [String: Int]] = [:]
     /// Removed by the user. Hidden until a prompt, a session start or a tool call says it is in use again.
     @ObservationIgnored private var dismissed: Set<String> = []
-    /// Codex sessions whose TUI has been found at least once.
-    @ObservationIgnored private var tuiSeen: Set<String> = []
+    /// Per Codex session, the exact TUI process (pid and start time) a sweep first matched to it.
+    /// From then on that process is the only evidence of the session being alive.
+    @ObservationIgnored private var tuiPins: [String: CodexTerminals.Identity] = [:]
+    /// Per pinned session: consecutive sweeps that found its process gone.
+    @ObservationIgnored private var tuiMisses: [String: Int] = [:]
     @ObservationIgnored private var sweeping = false
     /// What the Codex TUI check reads; tests replace it.
     @ObservationIgnored var codexSources: CodexTerminals.Sources = .live
@@ -259,35 +262,65 @@ final class SessionStore {
 
     /// Codex hooks run in a shared daemon that outlives every TUI, so its pid says nothing about
     /// a thread. Looks for each such thread's TUI in one read of the process table, off the main
-    /// thread, and drops a session whose TUI has gone (see `Liveness.tuiGone`). Silent: no sound,
-    /// no peek.
+    /// thread. The first match is pinned (pid and start time); after that the session lives while
+    /// that process does, and goes after `Liveness.tuiMissLimit` sweeps in a row that miss it (see
+    /// `Liveness.tuiGone`). Silent: no sound, no peek.
     func sweepCodexTerminals(now: Date = Date()) {
         guard !sweeping else { return }
         let tracked = sessions.values.filter(Liveness.tracksTUI)
         guard !tracked.isEmpty else { return }
-        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin) }
+        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin, pinned: tuiPins[$0.id]) }
         let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
         let sources = codexSources
         let deliver = metadataDelivery
         sweeping = true
         metadataWork {
-            let found = CodexTerminals.running(probes, sources: sources)
+            let verdicts = CodexTerminals.sweep(probes, sources: sources)
             deliver { [weak self] in
                 self?.sweeping = false
-                guard let found else { return }
-                self?.applySweep(found: found, stamps: stamps, now: now)
+                guard let verdicts else {
+                    // An unreadable table says nothing; it also breaks a run of misses.
+                    for id in stamps.keys { self?.tuiMisses[id] = nil }
+                    return
+                }
+                self?.applySweep(verdicts: verdicts, stamps: stamps, now: now)
             }
         }
     }
 
-    private func applySweep(found: Set<String>, stamps: [String: Date], now: Date) {
+    private func applySweep(verdicts: [String: CodexTerminals.Verdict], stamps: [String: Date], now: Date) {
         for (id, stamp) in stamps {
             // An event since the look began says the session is in use.
-            guard let s = sessions[id], s.updatedAt == stamp else { continue }
-            if found.contains(id) {
-                tuiSeen.insert(id)
-            } else if Liveness.tuiGone(s, seenBefore: tuiSeen.contains(id), now: now) {
-                remove(id)
+            guard let s = sessions[id], s.updatedAt == stamp, let verdict = verdicts[id] else {
+                tuiMisses[id] = nil
+                continue
+            }
+            switch verdict {
+            case .matched(let identity):
+                tuiPins[id] = identity
+                tuiMisses[id] = nil
+            case .alive:
+                tuiMisses[id] = nil
+            case .gone:
+                tuiMisses[id, default: 0] += 1
+                if Liveness.tuiGone(s, misses: tuiMisses[id], now: now) { remove(id) }
+            case .unmatched:
+                if Liveness.tuiGone(s, misses: nil, now: now) { remove(id) }
+            }
+        }
+        removeSupersededThreads()
+    }
+
+    /// `/new` or `/resume` inside a running TUI starts another thread in the same process. When a
+    /// newer thread is pinned to the same process, an older one that is waiting (your turn, ready)
+    /// is no longer that TUI's: it goes, silently. A working or waiting-on-you thread is left to
+    /// its own events.
+    private func removeSupersededThreads() {
+        let pinned = tuiPins.compactMap { id, identity in sessions[id].map { (identity, $0) } }
+        for group in Dictionary(grouping: pinned, by: \.0).values where group.count > 1 {
+            guard let newest = group.map(\.1.updatedAt).max() else { continue }
+            for (_, s) in group where s.updatedAt < newest && (s.phase == .yourTurn || s.phase == .idle) {
+                remove(s.id)
             }
         }
     }
@@ -331,7 +364,8 @@ final class SessionStore {
     func remove(_ id: String) {
         sessions[id] = nil
         restored.remove(id)
-        tuiSeen.remove(id)
+        tuiPins[id] = nil
+        tuiMisses[id] = nil
         shellMisses[id] = nil
         branchRequests[id] = nil
         titleContexts[id] = nil
@@ -372,12 +406,17 @@ enum Liveness {
         s.agent == CodexHistory.agent && !s.hasTerminal && s.origin != .vscode
     }
 
-    /// Whether a TUI-tracked session is gone, given that its TUI was not found just now. A TUI
-    /// seen before and missing now is gone at once. One never seen gets `tuiGrace` after the last
-    /// event (the TUI may not be matchable), and never while the session is working or waiting on
-    /// the owner (needs you, error): only "your turn" and "ready" expire under it.
-    static func tuiGone(_ s: AgentSession, seenBefore: Bool, now: Date) -> Bool {
-        if seenBefore { return true }
+    /// Sweeps in a row that must miss a pinned TUI before its session goes, like
+    /// `ShellLiveness.missLimit`.
+    static let tuiMissLimit = 2
+
+    /// Whether a TUI-tracked session is gone. `misses` is nil for a session no sweep has matched
+    /// to a TUI yet: it gets `tuiGrace` after the last event (the TUI may not be matchable), and
+    /// never while it is working or waiting on the owner (needs you, error). For a pinned session
+    /// `misses` counts the sweeps in a row that did not find its process, and only that decides,
+    /// whatever the phase: it is gone at `tuiMissLimit`.
+    static func tuiGone(_ s: AgentSession, misses: Int?, now: Date) -> Bool {
+        if let misses { return misses >= tuiMissLimit }
         guard s.phase == .yourTurn || s.phase == .idle else { return false }
         return now.timeIntervalSince(s.updatedAt) > tuiGrace
     }

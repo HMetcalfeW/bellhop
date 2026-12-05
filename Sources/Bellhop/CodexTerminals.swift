@@ -20,6 +20,17 @@ enum CodexTerminals {
         var cwd: String
         /// Paths of the files the process has open; only a rollout's name is ever looked at.
         var openFiles: [String] = []
+        /// False when the process is in the table but its argv could not be read, so it cannot
+        /// be matched to a thread. It still exists, and a pinned TUI that is one never counts as gone.
+        var describable = true
+
+        var identity: Identity { Identity(pid: pid, started: started) }
+    }
+
+    /// One exact process: a pid alone is reused, so the start time is part of it.
+    struct Identity: Hashable {
+        var pid: Int32
+        var started: Date
     }
 
     /// What a lookup may rely on.
@@ -66,6 +77,9 @@ enum CodexTerminals {
     /// How long after the thread's creation a TUI may have started and still be its TUI: the
     /// clocks of the two timestamps differ slightly.
     static let startSlack: TimeInterval = 5
+    /// How long after a thread's creation a TUI may have started and still be taken, by a guess,
+    /// as the thread's TUI when deciding whether the thread is alive.
+    static let livenessStartLimit: TimeInterval = 10
     static let envKeys = ["TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "TERM_PROGRAM", "__CFBundleIdentifier"]
 
     /// The terminal running the TUI of this thread, or nil when no TUI can be tied to it.
@@ -83,14 +97,45 @@ enum CodexTerminals {
         var id: String
         var cwd: String
         var origin: CodexOrigin
+        /// The TUI an earlier sweep matched to this thread; from then on it is the only evidence.
+        var pinned: Identity?
     }
 
-    /// The ids of the probes whose TUI is running, from one read of the process table. Nil when
-    /// the table could not be read, so a failed read never counts as every TUI having gone. Each
-    /// thread is a live session, so it is matched with `.live(origin)`, the rules a jump uses.
-    static func running(_ probes: [Probe], sources: Sources = .live) -> Set<String>? {
+    /// What one sweep learned about one thread.
+    enum Verdict: Equatable {
+        /// A TUI was matched now: remember it.
+        case matched(Identity)
+        /// The pinned process is still in the table.
+        case alive
+        /// The pinned process is not in a readable table, and no exact proof names another TUI.
+        case gone
+        /// Never pinned and no TUI matches.
+        case unmatched
+    }
+
+    /// One read of the process table, answered for every probe. Nil when the table could not be
+    /// read, so a failed read never counts as every TUI having gone. A pinned thread is alive while
+    /// that exact process (pid and start time) is listed, whatever its argv shows now; the
+    /// heuristic is never run again for it, only exact proof (the thread resumed in a new TUI).
+    /// An unpinned thread is matched with the rules of a jump, less the lone-TUI guess
+    /// (see `pick(forLiveness:)`).
+    static func sweep(_ probes: [Probe], sources: Sources = .live) -> [String: Verdict]? {
         guard let processes = sources.processes() else { return nil }
-        return Set(probes.lazy.filter { pick(threadID: $0.id, cwd: $0.cwd, lookup: .live($0.origin), from: processes) != nil }.map(\.id))
+        let present = Set(processes.map(\.identity))
+        var verdicts: [String: Verdict] = [:]
+        for probe in probes {
+            if let pin = probe.pinned, present.contains(pin) {
+                verdicts[probe.id] = .alive
+                continue
+            }
+            let lookup: Lookup = probe.pinned == nil ? .live(probe.origin) : .proofOnly
+            if let tui = pick(threadID: probe.id, cwd: probe.cwd, lookup: lookup, from: processes, forLiveness: true) {
+                verdicts[probe.id] = .matched(tui.identity)
+            } else {
+                verdicts[probe.id] = probe.pinned == nil ? .unmatched : .gone
+            }
+        }
+        return verdicts
     }
 
     // MARK: Matching
@@ -100,7 +145,13 @@ enum CodexTerminals {
     /// the TUI in its directory that started within `startWindow` before the thread was created
     /// (or `startSlack` after), else the one TUI left in that directory. Anything else gets nil,
     /// because a wrong tab is worse than falling back to the app.
-    static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc]) -> Proc? {
+    ///
+    /// `forLiveness` is for deciding whether a session is still alive, where a wrong match keeps
+    /// a dead session listed for good. The lone-TUI guess then needs the thread's creation time and
+    /// a TUI that started no more than `livenessStartLimit` after it: an unrelated TUI opened later
+    /// in the same directory is not this thread's.
+    static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc],
+                     forLiveness: Bool = false) -> Proc? {
         let id = threadID.lowercased()
         let tuis = processes.filter(isTUI)
         if let named = newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } }) { return named }
@@ -108,12 +159,17 @@ enum CodexTerminals {
         guard case .live(.cli) = lookup else { return nil }
         let here = normalized(cwd)
         let candidates = tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
-        if let created = creationTime(ofThread: id) {
+        let created = creationTime(ofThread: id)
+        if let created {
             let earliest = created.addingTimeInterval(-startWindow)
             let latest = created.addingTimeInterval(startSlack)
             if let match = newest(candidates.filter { $0.started >= earliest && $0.started <= latest }) { return match }
         }
-        return candidates.count == 1 ? candidates[0] : nil
+        guard candidates.count == 1 else { return nil }
+        if forLiveness {
+            guard let created, candidates[0].started <= created.addingTimeInterval(livenessStartLimit) else { return nil }
+        }
+        return candidates[0]
     }
 
     private static func newest(_ procs: [Proc]) -> Proc? {
@@ -131,7 +187,7 @@ enum CodexTerminals {
 
     /// A `codex` process with a terminal that is not the app-server or its daemon.
     static func isTUI(_ p: Proc) -> Bool {
-        p.comm == "codex" && !p.tty.isEmpty
+        p.comm == "codex" && p.describable && !p.tty.isEmpty
             && !p.argv.contains { $0 == "app-server" || $0 == "daemon" || $0.hasPrefix("--listen") }
     }
 
@@ -157,18 +213,20 @@ enum CodexTerminals {
 
     // MARK: The live process table
 
-    /// Every `codex` process that has a terminal. argv and directory are read only for those.
+    /// Every `codex` process. argv and directory are read only for those with a terminal; one
+    /// whose argv cannot be read is listed as not `describable`, so it still counts as existing.
     static func liveProcesses() -> [Proc]? {
         let table = ProcessTree.kernelProcesses()
         guard !table.isEmpty else { return nil }
         return table.compactMap { info in
-            guard commName(info) == "codex", let tty = ttyName(info), let argv = ProcessTree.arguments(of: info.kp_proc.p_pid)
-            else { return nil }
+            guard commName(info) == "codex" else { return nil }
             let pid = info.kp_proc.p_pid
             let start = info.kp_proc.p_starttime
-            return Proc(pid: pid, tty: tty,
-                        started: Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000),
-                        argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
+            let started = Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000)
+            guard let tty = ttyName(info), let argv = ProcessTree.arguments(of: pid) else {
+                return Proc(pid: pid, tty: "", started: started, argv: [], cwd: "", describable: false)
+            }
+            return Proc(pid: pid, tty: tty, started: started, argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
                         openFiles: ProcessTree.openFilePaths(of: pid))
         }
     }

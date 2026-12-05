@@ -73,6 +73,8 @@ private final class Box<T> { var value: T; init(_ v: T) { value = v } }
 
         machine.procs = []  // the TUI quit; the daemon lives on
         store.sweepCodexTerminals(now: at(9))  // seconds after the last event: no grace for a TUI that was there
+        #expect(store.sessions["a"] != nil, "one miss is not enough")
+        store.sweepCodexTerminals(now: at(13))
         #expect(store.sessions["a"] == nil)
         #expect(removed == ["a"])
         #expect(transitions == 0, "removal makes no sound and no peek")
@@ -123,6 +125,7 @@ private final class Box<T> { var value: T; init(_ v: T) { value = v } }
         store.sweepCodexTerminals(now: at(2))
         machine.procs = []
         store.sweepCodexTerminals(now: at(3))
+        store.sweepCodexTerminals(now: at(7))
         #expect(store.sessions["a"] == nil)
     }
 
@@ -231,26 +234,27 @@ private final class Box<T> { var value: T; init(_ v: T) { value = v } }
     // MARK: The decision
 
     @Test(arguments: [
-        // seen, phase, seconds since last event, gone
-        (true, Phase.yourTurn, 0.0, true),
-        (true, Phase.working, 0.0, true),
-        (false, Phase.yourTurn, 600.0, false),
-        (false, Phase.yourTurn, 601.0, true),
-        (false, Phase.idle, 601.0, true),
-        (false, Phase.working, 601.0, false),
-        (false, Phase.working, 86_400.0, false),
-        (false, Phase.attention, 601.0, false),
-        (false, Phase.attention, 86_400.0, false),
-        (false, Phase.error, 601.0, false),
-        (false, Phase.error, 86_400.0, false),
-        (true, Phase.attention, 0.0, true),  // a TUI seen and gone is gone, whatever it was waiting on
-        (true, Phase.error, 0.0, true),
-    ])
-    func tuiGoneTable(seen: Bool, phase: Phase, since: Double, gone: Bool) {
+        // misses (nil: never pinned), phase, seconds since last event, gone
+        (nil, Phase.yourTurn, 600.0, false),
+        (nil, Phase.yourTurn, 601.0, true),
+        (nil, Phase.idle, 601.0, true),
+        (nil, Phase.working, 601.0, false),
+        (nil, Phase.working, 86_400.0, false),
+        (nil, Phase.attention, 86_400.0, false),
+        (nil, Phase.error, 86_400.0, false),
+        (1, Phase.yourTurn, 0.0, false),  // one miss is never enough
+        (1, Phase.working, 0.0, false),
+        (1, Phase.attention, 86_400.0, false),
+        (2, Phase.yourTurn, 0.0, true),
+        (2, Phase.working, 0.0, true),
+        (2, Phase.attention, 0.0, true),  // pinned: gone is gone, whatever it was waiting on
+        (2, Phase.error, 0.0, true),
+    ] as [(Int?, Phase, Double, Bool)])
+    func tuiGoneTable(misses: Int?, phase: Phase, since: Double, gone: Bool) {
         var s = session()
         s.agent = "codex"
         s.setPhase(phase, at: t0)
-        #expect(Liveness.tuiGone(s, seenBefore: seen, now: t0.addingTimeInterval(since)) == gone)
+        #expect(Liveness.tuiGone(s, misses: misses, now: t0.addingTimeInterval(since)) == gone)
     }
 
     @Test func onlyTerminallessNonVSCodeCodexSessionsAreTUITracked() {
