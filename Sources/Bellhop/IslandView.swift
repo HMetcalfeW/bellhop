@@ -18,6 +18,8 @@ final class IslandUI {
     var peekGeneration = 0
     /// When the alert that opened the current peek series began; `PeekPolicy` counts alerts from it.
     var peekSince: Date?
+    /// The history list is shown (`.historyToggle`). Hidden by default, and again whenever the island closes.
+    var historyOpen = false
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
     /// The settings view replaces the session list. The mode stays `.expanded`.
@@ -168,6 +170,12 @@ enum Metrics {
         return Array(h.entries.lazy.filter { !live.contains($0.id) }.prefix(expanded ? historyLimitExpanded : historyLimit + 1))
     }
 
+    /// How many past sessions there are to show: the history less what is live.
+    static func historyCount(_ h: HistoryStore, _ ss: [AgentSession]) -> Int {
+        let live = Set(ss.map(\.id))
+        return h.entries.reduce(0) { $0 + (live.contains($1.id) ? 0 : 1) }
+    }
+
     /// The rows drawn, and whether "Show more" follows them.
     static func historyRows(_ hist: [HistoryEntry], expanded: Bool) -> (rows: [HistoryEntry], more: Bool) {
         expanded
@@ -175,24 +183,31 @@ enum Metrics {
             : (Array(hist.prefix(historyLimit)), hist.count > historyLimit)
     }
 
-    /// Full height of the scrolling content: every header, row and gap.
+    /// Full height of the scrolling content: every header, row and gap. With history hidden only
+    /// its toggle row counts (the empty state carries its own button).
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry], hooksInstalled: Bool,
-                              historyExpanded: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
+                              historyOpen: Bool = false, historyExpanded: Bool = false,
+                              frozen: FrozenOrder? = nil) -> CGFloat {
         let labels = RowLabels(ss)
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
             sectionHeader + g.sessions.map { rowHeight($0, labels: labels, frozen: frozen) }.reduce(0, +)
         }
         if ss.isEmpty { blocks.append(noticeRow + (hooksInstalled ? 0 : hooksRow)) }
         let recent = historyRows(hist, expanded: historyExpanded)
-        if !recent.rows.isEmpty {
-            blocks.append(sectionHeader + CGFloat(recent.rows.count + (recent.more ? 1 : 0)) * historyRow)
+        if !hist.isEmpty, historyOpen {
+            // The toggle row heads the list; with no live sessions the section header does, and the toggle is the empty line's.
+            blocks.append((ss.isEmpty ? sectionHeader : historyRow) + CGFloat(recent.rows.count + (recent.more ? 1 : 0)) * historyRow)
+        } else if !hist.isEmpty, !ss.isEmpty {
+            blocks.append(historyRow)
         }
         return listPadTop + blocks.reduce(0, +) + CGFloat(max(blocks.count - 1, 0)) * sectionGap + listPadBottom
     }
 
     static func listHeight(_ ss: [AgentSession], _ hist: [HistoryEntry], hooksInstalled: Bool,
-                           historyExpanded: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
-        min(contentHeight(ss, hist, hooksInstalled: hooksInstalled, historyExpanded: historyExpanded, frozen: frozen), maxList)
+                           historyOpen: Bool = false, historyExpanded: Bool = false,
+                           frozen: FrozenOrder? = nil) -> CGFloat {
+        min(contentHeight(ss, hist, hooksInstalled: hooksInstalled, historyOpen: historyOpen,
+                          historyExpanded: historyExpanded, frozen: frozen), maxList)
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
@@ -209,7 +224,8 @@ enum Metrics {
         case .expanded:
             // One fixed size for every settings route, whatever the sessions or history.
             if ui.settingsOpen { return CGSize(width: expandedWidth, height: n.height + SettingsLayout.height) }
-            let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyExpanded: ui.historyExpanded, frozen: ui.frozen)
+            let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
+                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen)
             return CGSize(width: expandedWidth, height: n.height + list + footer)
         }
     }
@@ -364,7 +380,8 @@ struct IslandView: View {
                     .transition(.reveal)
             }
         case .expanded:
-            ExpandedView(sessions: sessions, history: hist, ui: ui, agents: store.runningSubagentTotal)
+            ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
+                         ui: ui, agents: store.runningSubagentTotal)
                 .transition(.reveal)
         }
     }
@@ -565,12 +582,14 @@ enum RowMeasure {
 struct ExpandedView: View {
     let sessions: [AgentSession]
     let history: [HistoryEntry]
+    /// All past sessions there are, for the toggle's count; `history` holds only those the list may draw.
+    var historyTotal = 0
     let ui: IslandUI
     var agents = 0
     @Environment(\.bellhopSnapshot) private var snapshot
 
     var body: some View {
-        let content = Metrics.contentHeight(sessions, history, hooksInstalled: ui.hooksInstalled,
+        let content = Metrics.contentHeight(sessions, history, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen)
         let height = min(content, Metrics.maxList)
         VStack(spacing: 0) {
@@ -608,18 +627,24 @@ struct ExpandedView: View {
                 }
             }
             if sessions.isEmpty {
-                EmptyLine(ui: ui)
+                EmptyLine(ui: ui, historyAvailable: !history.isEmpty)
             }
-            if !recent.rows.isEmpty {
+            if !history.isEmpty, ui.historyOpen {
                 VStack(spacing: 0) {
-                    SectionHeader(title: "Recent", count: recent.rows.count)
+                    if sessions.isEmpty {
+                        SectionHeader(title: "Recent", count: recent.rows.count)
+                    } else {
+                        HistoryToggleRow(ui: ui, count: historyTotal, order: next)
+                    }
                     ForEach(Array(recent.rows.enumerated()), id: \.element.id) { i, h in
-                        HistoryRow(entry: h, entries: recent.rows, ui: ui, order: next + i, separator: i > 0)
+                        HistoryRow(entry: h, entries: recent.rows, ui: ui, order: next + i + 1, separator: i > 0)
                     }
                     if recent.more {
-                        ShowMoreRow(ui: ui, order: next + recent.rows.count)
+                        ShowMoreRow(ui: ui, order: next + recent.rows.count + 1)
                     }
                 }
+            } else if !history.isEmpty, !sessions.isEmpty {
+                HistoryToggleRow(ui: ui, count: historyTotal, order: next)
             }
         }
         .animation(Motion.reorder, value: groups.flatMap { $0.sessions.map(\.id) })
@@ -651,17 +676,31 @@ struct SectionHeader: View {
     }
 }
 
-/// "Nothing running…", plus an install prompt when hooks are missing.
+/// "No active sessions", with the history button when there is history, or a hint when there is none;
+/// plus an install prompt when hooks are missing.
 struct EmptyLine: View {
     let ui: IslandUI
+    var historyAvailable = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text("Nothing running. Start ").font(.system(size: 12))
-                Text("claude").font(Theme.mono(11.5))
-                Text(" in a terminal and it appears here.").font(.system(size: 12))
+                Text("No active sessions").font(.system(size: 12))
+                if !historyAvailable {
+                    Text(". Start ").font(.system(size: 12))
+                    Text("claude").font(Theme.mono(11.5))
+                    Text(" in a terminal and it appears here.").font(.system(size: 12))
+                }
                 Spacer(minLength: 0)
+                if historyAvailable {
+                    Text(ui.historyOpen ? "Hide history" : "Show history")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(ui.hovered == .historyToggle ? 0.9 : 0.6))
+                        .underline(ui.hovered == .historyToggle)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .islandTarget(.historyToggle)
+                }
             }
             .foregroundStyle(.white.opacity(0.6))
             .padding(.horizontal, 10)
@@ -728,7 +767,8 @@ struct SessionRow: View {
 
     var body: some View {
         let s = session
-        let hot = ui.hovered == .jump(s.id)
+        let onDismiss = ui.hovered == .dismiss(s.id)
+        let hot = ui.hovered == .jump(s.id) || onDismiss
         let a = s.phase == .attention ? s.attention : nil
         let rowHeight = Metrics.rowHeight(s, peek: inPeek, labels: labels, frozen: ui.frozen)
         let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
@@ -781,10 +821,14 @@ struct SessionRow: View {
                         .frame(height: 16)
                     ZStack(alignment: .trailing) {
                         Elapsed(since: s.phaseSince).opacity(hot ? 0 : 1)
-                        Text("Jump ↗")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.6))
-                            .opacity(hot ? 1 : 0)
+                        HStack(spacing: 2) {
+                            Text("Jump ↗")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.6))
+                                .fixedSize()
+                            DismissButton(hot: onDismiss, id: s.id, armed: hot)
+                        }
+                        .opacity(hot ? 1 : 0)
                     }
                     .frame(height: 16)
                 }
@@ -801,6 +845,40 @@ struct SessionRow: View {
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.jump(s.id))
         .modifier(Stagger(index: animateIn ? order : -1000))
+    }
+}
+
+/// The × at a live row's far right, shown while the pointer is on the row. A click target of its
+/// own, so the row's jump never fires for it, and only while it shows: an unseen × cannot be hit.
+/// Registered at 20 x 22 pt, past the glyph, for an easy hit.
+struct DismissButton: View {
+    /// The pointer is on the × itself.
+    let hot: Bool
+    let id: String
+    /// The row is hovered, so the × shows.
+    let armed: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        if armed {
+            glyph.islandTarget(.dismiss(id))
+                .padding(.vertical, -3)  // the hit area is taller than the 16 pt line it sits on
+                .padding(.trailing, -4)
+        } else {
+            glyph.padding(.vertical, -3).padding(.trailing, -4)
+        }
+    }
+
+    private var glyph: some View {
+        Image(systemName: "xmark")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.white.opacity(hot ? 0.95 : (contrast == .increased ? 0.75 : 0.5)))
+            .frame(width: 16, height: 16)
+            .background(Circle().fill(.white.opacity(hot ? 0.16 : 0)))
+            .frame(width: 20, height: 22)
+            .contentShape(Rectangle())
+            .animation(Motion.rowHover, value: hot)
+            .accessibilityLabel("Remove session")
     }
 }
 
@@ -1021,6 +1099,36 @@ struct ShowMoreRow: View {
         .overlay(alignment: .top) { Hairline(leading: Metrics.textInset) }
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.showMore)
+        .modifier(Stagger(index: order))
+    }
+}
+
+/// The first row of the history block: "History · 7". Shows the list, or hides it again.
+struct HistoryToggleRow: View {
+    let ui: IslandUI
+    let count: Int
+    var order = 0
+
+    var body: some View {
+        let hot = ui.hovered == .historyToggle
+        HStack(spacing: 5) {
+            Text("History · \(count)")
+                .font(.system(size: 11, weight: .medium))
+            Image(systemName: ui.historyOpen ? "chevron.up" : "chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.white.opacity(hot ? 0.85 : 0.5))
+        .padding(.leading, Metrics.textInset - 10)
+        .padding(.horizontal, 10)
+        .frame(height: Metrics.historyRow)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(.white.opacity(hot ? 0.07 : 0))
+        )
+        .animation(Motion.rowHover, value: hot)
+        .accessibilityLabel(ui.historyOpen ? "Hide history" : "Show history, \(count) sessions")
+        .islandTarget(.historyToggle)
         .modifier(Stagger(index: order))
     }
 }

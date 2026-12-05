@@ -63,8 +63,35 @@ import Testing
     }
 
     @Test func onlyRowsAreKeyboardReachable() {
-        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore] { #expect(KeyPolicy.isRow(t)) }
-        for t in [IslandTarget.open, .settings(.open)] { #expect(!KeyPolicy.isRow(t)) }
+        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore, .historyToggle] { #expect(KeyPolicy.isRow(t)) }
+        for t in [IslandTarget.open, .settings(.open), .dismiss("a")] { #expect(!KeyPolicy.isRow(t)) }  // the × is not a row of its own
+    }
+
+    @Test(arguments: [51, 117])
+    func deleteAndForwardDeleteRemove(keyCode: Int) {
+        #expect(KeyPolicy.action(keyCode: keyCode, characters: "\u{7F}") == .remove)
+        #expect(KeyPolicy.action(keyCode: keyCode, characters: nil) == .remove)
+    }
+
+    @Test func otherEditingKeysDoNotRemove() {
+        #expect(KeyPolicy.action(keyCode: 115, characters: "\u{1}") == .none)  // home
+        #expect(KeyPolicy.action(keyCode: 71, characters: "\u{1B}") == .none)  // keypad clear
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t") == .none)
+    }
+
+    @Test func theNumberKeysNeverTargetHistoryOrItsToggle() {
+        let order: [IslandTarget] = [.jump("a"), .historyToggle, .resume("h1"), .resume("h2"), .showMore]
+        #expect(KeyPolicy.jumpTarget(index: 0, order: order) == .jump("a"))
+        for i in 1...8 { #expect(KeyPolicy.jumpTarget(index: i, order: order) == nil) }
+        #expect(KeyPolicy.jumpTarget(index: 0, order: [.historyToggle, .resume("h1")]) == nil)
+    }
+
+    @Test func aTargetNamesItsSession() {
+        #expect(IslandTarget.jump("a").sessionID == "a")
+        #expect(IslandTarget.dismiss("b").sessionID == "b")
+        for t in [IslandTarget.open, .resume("a"), .historyToggle, .showMore, .installHooks, .settings(.open)] {
+            #expect(t.sessionID == nil)
+        }
     }
 
     @Test(arguments: [
@@ -475,5 +502,243 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(actions == [.open, .open])
         #expect(rig.menus.value.isEmpty)
         #expect(rig.controller.ui.mode == .expanded)
+    }
+}
+
+// MARK: - Removing sessions and the history toggle
+
+@MainActor
+@Suite struct SessionRemovalControllerTests {
+    private func rig(_ ids: [String] = ["a", "b", "c"], history: [HistoryEntry] = []) -> Rig {
+        let rig = Rig(history: history)
+        for (i, id) in ids.enumerated() { rig.store.ingest(envelope("SessionStart", session: id, ts: Double(i + 1))) }
+        return rig
+    }
+
+    private let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+
+    @Test func deleteRemovesTheHighlightedRowAndMovesTheHighlightToItsNeighbour() {
+        let rig = rig()
+        rig.layout([.jump("a"), .jump("b"), .jump("c")])
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.controller.key(keyCode: 125, characters: nil)
+        #expect(rig.controller.ui.hovered == .jump("b"))
+        rig.controller.key(keyCode: 51, characters: "\u{7F}")
+        #expect(Set(rig.store.sessions.keys) == ["a", "c"])
+        #expect(rig.controller.ui.hovered == .jump("c"))
+        #expect(rig.controller.ui.mode == .expanded)
+    }
+
+    @Test func deletingTheLastRowMovesTheHighlightUp() {
+        let rig = rig()
+        rig.layout([.jump("a"), .jump("b"), .jump("c")])
+        for _ in 0..<3 { rig.controller.key(keyCode: 125, characters: nil) }
+        rig.controller.key(keyCode: 117, characters: nil)  // forward delete
+        #expect(Set(rig.store.sessions.keys) == ["a", "b"])
+        #expect(rig.controller.ui.hovered == .jump("b"))
+    }
+
+    @Test func deletingTheOnlyRowLeavesNothingHighlighted() {
+        let rig = rig(["a"])
+        rig.layout([.jump("a")])
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.controller.key(keyCode: 51, characters: "\u{7F}")
+        #expect(rig.store.sessions.isEmpty)
+        #expect(rig.controller.ui.hovered == nil)
+    }
+
+    @Test func deleteIsNotHeldBackByTheClickGuard() {
+        let rig = rig(["a"])  // just opened: a click would still be ignored
+        rig.layout([.jump("a")])
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.controller.key(keyCode: 51, characters: nil)
+        #expect(rig.store.sessions["a"] == nil)
+    }
+
+    @Test func deleteWithNothingHighlightedRemovesNothing() {
+        let rig = rig()
+        rig.layout([.jump("a"), .jump("b"), .jump("c")])
+        rig.controller.key(keyCode: 51, characters: "\u{7F}")
+        #expect(rig.store.sessions.count == 3)
+    }
+
+    @Test func deleteOnAHistoryRowOrTheToggleRemovesNothing() {
+        let rig = rig(["a"], history: [entry])
+        rig.layout([.jump("a"), .historyToggle, .resume("h1")])
+        for target in [IslandTarget.historyToggle, .resume("h1"), .showMore] {
+            rig.controller.ui.hovered = target
+            rig.controller.key(keyCode: 51, characters: "\u{7F}")
+            #expect(rig.store.sessions["a"] != nil)
+        }
+    }
+
+    @Test func deleteDoesNothingWhileCollapsed() {
+        let rig = rig(["a"])
+        rig.layout([.jump("a")])
+        rig.controller.ui.hovered = .jump("a")
+        rig.controller.set(.collapsed)
+        rig.controller.ui.hovered = .jump("a")
+        rig.controller.key(keyCode: 51, characters: "\u{7F}")
+        #expect(rig.store.sessions["a"] != nil)
+    }
+
+    @Test func aRowScrolledOutOfTheListCannotBeDeletedByKey() {
+        let rig = rig(["a"])
+        rig.controller.ui.targets = [TargetFrame(target: .jump("a"), rect: CGRect(x: 0, y: -300, width: 300, height: 56))]
+        rig.controller.ui.listRegion = CGRect(x: 0, y: 36, width: 340, height: 100)
+        rig.controller.ui.hovered = .jump("a")
+        rig.controller.key(keyCode: 51, characters: "\u{7F}")
+        #expect(rig.store.sessions["a"] != nil)
+    }
+
+    @Test func theXButtonRemovesItsSessionOnly() {
+        let rig = rig()
+        rig.controller.perform(.dismiss("b"))
+        #expect(Set(rig.store.sessions.keys) == ["a", "c"])
+        rig.controller.perform(.dismiss("nope"))
+        #expect(rig.store.sessions.count == 2)
+    }
+
+    @Test func aClickOnTheXWithinTheOpenGuardDoesNothingAndAfterItRemoves() {
+        let rig = rig(["a"])
+        let x = CGRect(x: 280, y: 60, width: 20, height: 22)
+        rig.controller.ui.targets = [
+            TargetFrame(target: .jump("a"), rect: CGRect(x: 10, y: 40, width: 300, height: 56)),
+            TargetFrame(target: .dismiss("a"), rect: x),
+        ]
+        rig.controller.ui.listRegion = CGRect(x: 0, y: 36, width: 340, height: 400)
+        let point = CGPoint(x: x.midX, y: x.midY)
+        #expect(rig.controller.hit(point) == .dismiss("a"), "the smaller target wins over its row")
+        for (since, count, removed) in [(0.1, 1, false), (1.0, 2, false), (1.0, 1, true)] as [(TimeInterval, Int, Bool)] {
+            let action = InteractionPolicy.click(ClickInput(shown: .expanded, target: rig.controller.hit(point),
+                                                            clickCount: count, sinceOpen: since))
+            if case .perform(let t) = action { rig.controller.perform(t) }
+            #expect((rig.store.sessions["a"] == nil) == removed, "since \(since), count \(count)")
+        }
+    }
+
+    @Test func removingKeepsTheIslandOpenAndStartsNoPeek() {
+        let rig = rig(["a"])
+        rig.controller.connectStore()
+        rig.store.ingest(envelope("Stop", session: "a", ts: 5))
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.dismiss("a"))
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.peekID == nil)
+    }
+
+    // MARK: Menu
+
+    @Test func theRowMenuStartsWithRemoveSessionAndTheOthersFollow() throws {
+        let rig = rig(["a"])
+        let menu = rig.controller.makeMenu(removing: "a")
+        #expect(rig.titles(menu).first == "Remove session")
+        #expect(menu.items[1].isSeparatorItem)
+        #expect(rig.titles(menu).dropFirst() == rig.titles(rig.controller.makeMenu())[...])
+        let item = try #require(menu.item(withTitle: "Remove session"))
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.store.sessions["a"] == nil)
+    }
+
+    @Test func theGearAndAnEmptyAreaOfferNoRemoval() {
+        let rig = rig(["a"])
+        #expect(rig.controller.makeMenu().item(withTitle: "Remove session") == nil)
+        rig.controller.perform(.settings(.open))
+        #expect(rig.menus.value[0].item(withTitle: "Remove session") == nil)
+    }
+
+    @Test func removeSessionOnAMenuForAGoneSessionDoesNothing() throws {
+        let rig = rig(["a", "b"])
+        let item = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Remove session"))
+        rig.store.dismiss("a")
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(Set(rig.store.sessions.keys) == ["b"])
+    }
+
+    @Test func rightClickFindsTheRowOrItsXAndNothingElse() {
+        let rig = rig(["a"], history: [entry])
+        let row = CGRect(x: 10, y: 40, width: 300, height: 56)
+        let x = CGRect(x: 280, y: 60, width: 20, height: 22)
+        rig.controller.ui.targets = [
+            TargetFrame(target: .jump("a"), rect: row),
+            TargetFrame(target: .dismiss("a"), rect: x),
+            TargetFrame(target: .resume("h1"), rect: CGRect(x: 10, y: 120, width: 300, height: 30)),
+            TargetFrame(target: .settings(.open), rect: CGRect(x: 320, y: 2, width: 24, height: 24)),
+        ]
+        rig.controller.ui.listRegion = CGRect(x: 0, y: 36, width: 340, height: 400)
+        #expect(rig.controller.removableSession(at: CGPoint(x: 100, y: 60)) == "a")
+        #expect(rig.controller.removableSession(at: CGPoint(x: x.midX, y: x.midY)) == "a")
+        #expect(rig.controller.removableSession(at: CGPoint(x: 100, y: 130)) == nil)  // a history row
+        #expect(rig.controller.removableSession(at: CGPoint(x: 330, y: 10)) == nil)  // the gear
+        #expect(rig.controller.removableSession(at: CGPoint(x: 100, y: 300)) == nil)  // empty space
+    }
+
+    @Test func rightClickOnARowWhoseSessionHasEndedOffersNoRemoval() {
+        let rig = rig(["a"])
+        rig.controller.ui.targets = [TargetFrame(target: .jump("a"), rect: CGRect(x: 10, y: 40, width: 300, height: 56))]
+        rig.controller.ui.listRegion = CGRect(x: 0, y: 36, width: 340, height: 400)
+        rig.store.remove("a")
+        #expect(rig.controller.removableSession(at: CGPoint(x: 100, y: 60)) == nil)
+    }
+
+    // MARK: History toggle
+
+    @Test func historyIsHiddenByDefaultAndTheToggleShowsAndHidesIt() {
+        let rig = rig(["a"], history: [entry])
+        #expect(!rig.controller.ui.historyOpen)
+        rig.controller.perform(.historyToggle)
+        #expect(rig.controller.ui.historyOpen)
+        rig.controller.perform(.historyToggle)
+        #expect(!rig.controller.ui.historyOpen)
+        #expect(rig.controller.ui.mode == .expanded)
+    }
+
+    @Test func hidingHistoryAlsoFoldsShowMore() {
+        let rig = rig(["a"], history: [entry])
+        rig.controller.perform(.historyToggle)
+        rig.controller.perform(.showMore)
+        #expect(rig.controller.ui.historyExpanded)
+        rig.controller.perform(.historyToggle)
+        #expect(!rig.controller.ui.historyExpanded)
+    }
+
+    @Test func historyCollapsesWheneverTheIslandCloses() {
+        let rig = rig(["a"], history: [entry])
+        rig.controller.perform(.historyToggle)
+        rig.controller.perform(.showMore)
+        rig.controller.set(.collapsed)
+        #expect(!rig.controller.ui.historyOpen)
+        #expect(!rig.controller.ui.historyExpanded)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(!rig.controller.ui.historyOpen, "reopening starts with history hidden")
+    }
+
+    @Test func aPeekDoesNotCarryHistoryOpenIntoTheNextOpen() {
+        let rig = rig(["a"], history: [entry])
+        rig.controller.perform(.historyToggle)
+        rig.controller.set(.collapsed)
+        rig.controller.set(.peek, opener: .peek)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(!rig.controller.ui.historyOpen)
+    }
+
+    @Test func theDigitsStillJumpWhileHistoryIsHidden() async {
+        let rig = rig(["a", "b"], history: [entry])
+        rig.layout([.jump("a"), .jump("b"), .historyToggle])
+        rig.controller.key(keyCode: 19, characters: "3")  // would be the toggle, were it numbered
+        #expect(rig.controller.ui.mode == .expanded)
+        rig.controller.key(keyCode: 19, characters: "2")
+        await rig.turn()
+        #expect(rig.jumps.value == ["b"])
+    }
+
+    @Test func returnOnTheHighlightedToggleShowsHistory() {
+        let rig = rig(["a"], history: [entry])
+        rig.layout([.jump("a"), .historyToggle])
+        rig.controller.key(keyCode: 125, characters: nil)
+        rig.controller.key(keyCode: 125, characters: nil)
+        #expect(rig.controller.ui.hovered == .historyToggle)
+        rig.controller.key(keyCode: 36, characters: "\r")
+        #expect(rig.controller.ui.historyOpen)
     }
 }

@@ -338,6 +338,13 @@ final class IslandController: NSObject {
             installHooks()
         case .showMore:
             withAnimation(Motion.open) { ui.historyExpanded.toggle() }
+        case .historyToggle:
+            withAnimation(Motion.open) {
+                ui.historyOpen.toggle()
+                if !ui.historyOpen { ui.historyExpanded = false }
+            }
+        case .dismiss(let id):
+            dismissSession(id)
         case .settings(let action):
             if let settingsAction {
                 settingsAction(action)
@@ -486,6 +493,7 @@ final class IslandController: NSObject {
         ui.settingsOpen = false
         ui.hovered = nil
         ui.historyExpanded = false
+        ui.historyOpen = false
         ui.peekGeneration = 0
     }
 
@@ -624,14 +632,41 @@ final class IslandController: NSObject {
             if let t = ui.hovered, rows.contains(t) { perform(t) }
         case .jumpIndex(let i):
             if let t = KeyPolicy.jumpTarget(index: i, order: rows) { perform(t) }
+        case .remove:
+            removeHighlighted(among: rows)
         }
+    }
+
+    /// Delete on the highlighted live row. The highlight moves to the row that takes its place.
+    private func removeHighlighted(among rows: [IslandTarget]) {
+        guard let hovered = ui.hovered, let id = hovered.sessionID, rows.contains(.jump(id)),
+              let at = rows.firstIndex(of: .jump(id)) else { return }
+        let neighbour = rows.indices.contains(at + 1) ? rows[at + 1] : (at > 0 ? rows[at - 1] : nil)
+        dismissSession(id)
+        guard let neighbour else { return }
+        keyHighlighted = true
+        ui.hovered = neighbour
+    }
+
+    /// The user removes a session: no sound, and it stays gone until it is used again.
+    func dismissSession(_ id: String) {
+        guard store.sessions[id] != nil else { return }
+        if ui.hovered?.sessionID == id { ui.hovered = nil }
+        store.dismiss(id)
     }
 
     // MARK: Menu
 
-    /// Right-click and ctrl-click.
+    /// Right-click and ctrl-click. On a live row the menu starts with "Remove session".
     func showMenu(with event: NSEvent, in view: NSView) {
-        present(makeMenu()) { NSMenu.popUpContextMenu($0, with: event, for: view) }
+        let id = host.flatMap { shown != .collapsed ? removableSession(at: $0.islandPoint(fromWindow: event.locationInWindow)) : nil }
+        present(makeMenu(removing: id)) { NSMenu.popUpContextMenu($0, with: event, for: view) }
+    }
+
+    /// The live session whose row (or ×) is under `p`, in island space.
+    func removableSession(at p: CGPoint) -> String? {
+        guard let id = hit(p)?.sessionID, store.sessions[id] != nil else { return nil }
+        return id
     }
 
     /// The gear: the same menu, under the gear. The gear is a target, so the island stays open.
@@ -656,11 +691,19 @@ final class IslandController: NSObject {
         if ui.mode != .collapsed, !ui.hovering { scheduleCollapse(after: Motion.menuExitCollapse, byLeave: true) }
     }
 
-    func makeMenu() -> NSMenu {
+    func makeMenu(removing sessionID: String? = nil) -> NSMenu {
         ui.hooksInstalled = Hooks.isInstalled()
         codexHooks.refresh()  // the menu shows the cached state; this brings the next one up to date
         let menu = NSMenu()
         menu.autoenablesItems = false
+
+        if let sessionID {
+            let remove = NSMenuItem(title: "Remove session", action: #selector(menuRemoveSession(_:)), keyEquivalent: "")
+            remove.target = self
+            remove.representedObject = sessionID
+            menu.addItem(remove)
+            menu.addItem(.separator())
+        }
 
         let title = NSMenuItem(title: "Bellhop", action: nil, keyEquivalent: "")
         title.isEnabled = false
@@ -689,6 +732,11 @@ final class IslandController: NSObject {
         menu.addItem(.separator())
         item("Quit Bellhop", #selector(menuQuit))
         return menu
+    }
+
+    @objc private func menuRemoveSession(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        dismissSession(id)
     }
 
     @objc private func menuInstall() { installHooks() }

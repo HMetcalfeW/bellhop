@@ -60,7 +60,7 @@ private let sampleActions: [SettingsAction] = [
 
 @Suite struct TargetInListTests {
     @Test func sessionRowsAreInTheList() {
-        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore] { #expect(t.inList) }
+        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore, .historyToggle, .dismiss("a")] { #expect(t.inList) }
     }
 
     @Test func theNotchTargetIsNot() {

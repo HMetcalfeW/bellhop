@@ -327,3 +327,42 @@ private func uuid7(at date: Date) -> String {
         #expect(lookup.calls.isEmpty)
     }
 }
+
+@Suite struct CodexTerminalsRunningTests {
+    private func sources(_ procs: [CodexTerminals.Proc]?, reads: Box? = nil) -> CodexTerminals.Sources {
+        CodexTerminals.Sources(processes: { reads?.n += 1; return procs }, parents: { [:] }, appBundle: { _ in nil }, environment: { _ in nil })
+    }
+
+    final class Box { var n = 0 }
+
+    @Test func reportsWhichThreadsHaveATUIFromOneRead() {
+        let reads = Box()
+        let probes = [
+            CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli),
+            CodexTerminals.Probe(id: threadA, cwd: "/elsewhere", origin: .unknown),
+            CodexTerminals.Probe(id: "019a-b", cwd: "/nowhere", origin: .cli),
+        ]
+        let procs = [tui(1, start: -2), tui(2, tty: "ttys004", start: 0, cwd: "/else", argv: ["codex", "resume", threadA])]
+        let found = CodexTerminals.running(probes, sources: sources(procs, reads: reads))
+        #expect(found == [threadB, threadA])
+        #expect(reads.n == 1)
+    }
+
+    @Test func noTUIAtAllMeansNoneRunning() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        #expect(CodexTerminals.running([probe], sources: sources([])) == [])
+        // A daemon or a process without a terminal is not a TUI.
+        let daemon = tui(9, tty: "", start: -2, argv: ["codex", "app-server"])
+        #expect(CodexTerminals.running([probe], sources: sources([daemon])) == [])
+    }
+
+    @Test func anUnreadableTableIsNotTheSameAsNoTUI() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        #expect(CodexTerminals.running([probe], sources: sources(nil)) == nil)
+        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", origin: .cli, sources: sources(nil)) == nil)
+    }
+
+    @Test func noProbesNeedNoMatching() {
+        #expect(CodexTerminals.running([], sources: sources([])) == [])
+    }
+}

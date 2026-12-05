@@ -31,6 +31,7 @@ enum Snapshot {
                 var peek: String? = nil
                 var hooks = true
                 var hover: IslandTarget? = nil
+                var historyOpen = false
                 var freezeBeforeQuestion = false
             }
             let shots = [
@@ -38,13 +39,16 @@ enum Snapshot {
                 Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
                 Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
+                Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
+                Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
                 Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded),
+                Shot(name: "4-empty-history-shown", store: empty, history: history, mode: .expanded, historyOpen: true),
                 Shot(name: "5-empty-no-hooks", store: empty, history: history, mode: .expanded, hooks: false),
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
                 Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
-                Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded),
+                Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
             ]
             for shot in shots {
@@ -55,6 +59,7 @@ enum Snapshot {
                 ui.peekGeneration = 1
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
+                ui.historyOpen = shot.historyOpen
                 let sessions = shot.store.ordered
                 if shot.freezeBeforeQuestion {
                     let before = sessions.map { session in

@@ -31,7 +31,9 @@ enum CodexTerminals {
 
     /// Everything `locate` reads from the machine, so tests can feed fixtures.
     struct Sources {
-        var processes: () -> [Proc]
+        /// Every `codex` process with a terminal; nil when the process table could not be read,
+        /// which says nothing about whether a TUI exists.
+        var processes: () -> [Proc]?
         var parents: () -> [Int32: Int32]
         /// The bundle id of the GUI app with this pid, nil for anything else.
         var appBundle: (_ pid: Int32) -> String?
@@ -52,11 +54,26 @@ enum CodexTerminals {
 
     /// The terminal running the TUI of this thread, or nil when no TUI can be tied to it.
     static func locate(threadID: String, cwd: String, origin: CodexOrigin, sources: Sources = .live) -> Terminal? {
-        guard let tui = pick(threadID: threadID, cwd: cwd, origin: origin, from: sources.processes()) else { return nil }
+        guard let processes = sources.processes(),
+              let tui = pick(threadID: threadID, cwd: cwd, origin: origin, from: processes) else { return nil }
         let env = sources.environment(tui.pid) ?? [:]
         let ancestors = ProcessTree.ancestors(of: tui.pid, parents: sources.parents())
         let bundle = ancestors.lazy.compactMap { sources.appBundle($0) }.first ?? env["__CFBundleIdentifier"]
         return Terminal(pid: tui.pid, tty: tui.tty, bundle: bundle, env: env.filter { envKeys.contains($0.key) })
+    }
+
+    /// A thread whose TUI is being looked for.
+    struct Probe: Equatable {
+        var id: String
+        var cwd: String
+        var origin: CodexOrigin
+    }
+
+    /// The ids of the probes whose TUI is running, from one read of the process table. Nil when
+    /// the table could not be read, so a failed read never counts as every TUI having gone.
+    static func running(_ probes: [Probe], sources: Sources = .live) -> Set<String>? {
+        guard let processes = sources.processes() else { return nil }
+        return Set(probes.lazy.filter { pick(threadID: $0.id, cwd: $0.cwd, origin: $0.origin, from: processes) != nil }.map(\.id))
     }
 
     // MARK: Matching
@@ -111,8 +128,10 @@ enum CodexTerminals {
     // MARK: The live process table
 
     /// Every `codex` process that has a terminal. argv and directory are read only for those.
-    static func liveProcesses() -> [Proc] {
-        ProcessTree.kernelProcesses().compactMap { info in
+    static func liveProcesses() -> [Proc]? {
+        let table = ProcessTree.kernelProcesses()
+        guard !table.isEmpty else { return nil }
+        return table.compactMap { info in
             guard commName(info) == "codex", let tty = ttyName(info), let argv = ProcessTree.arguments(of: info.kp_proc.p_pid)
             else { return nil }
             let pid = info.kp_proc.p_pid

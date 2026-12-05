@@ -36,6 +36,13 @@ final class SessionStore {
     @ObservationIgnored private var restored: Set<String> = []
     /// Per session, per background shell: consecutive prune ticks its process was not found.
     @ObservationIgnored private var shellMisses: [String: [String: Int]] = [:]
+    /// Removed by the user. Hidden until a prompt, a session start or a tool call says it is in use again.
+    @ObservationIgnored private var dismissed: Set<String> = []
+    /// Codex sessions whose TUI has been found at least once.
+    @ObservationIgnored private var tuiSeen: Set<String> = []
+    @ObservationIgnored private var sweeping = false
+    /// What the Codex TUI check reads; tests replace it.
+    @ObservationIgnored var codexSources: CodexTerminals.Sources = .live
 
     // Store access, scheduling, and result delivery share the caller's UI thread. Workers
     // receive value snapshots only; never read observable state from the utility queue.
@@ -76,8 +83,17 @@ final class SessionStore {
         let ts = Date(timeIntervalSince1970: (envelope["ts"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
 
         if name == "SessionEnd" {
+            dismissed.remove(id)
             remove(id)
             return
+        }
+        if dismissed.contains(id) {
+            guard Self.reviving.contains(name) else {
+                // The hook spools every event; keep a restart from bringing the session back.
+                if let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
+                return
+            }
+            dismissed.remove(id)
         }
 
         var s = sessions[id] ?? AgentSession(id: id, at: ts)
@@ -225,7 +241,55 @@ final class SessionStore {
     }
 
     func startHousekeeping() {
-        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.prune() }
+        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            self?.prune()
+            self?.sweepCodexTerminals()
+        }
+    }
+
+    /// The events that bring a removed session back: the user has used it again.
+    private static let reviving: Set<String> = ["UserPromptSubmit", "SessionStart", "PreToolUse"]
+
+    /// The user removes a session. It stays hidden, whatever else it reports, until it is used again.
+    func dismiss(_ id: String) {
+        guard sessions[id] != nil else { return }
+        dismissed.insert(id)
+        remove(id)
+    }
+
+    /// Codex hooks run in a shared daemon that outlives every TUI, so its pid says nothing about
+    /// a thread. Looks for each such thread's TUI in one read of the process table, off the main
+    /// thread, and drops a session whose TUI has gone (see `Liveness.tuiGone`). Silent: no sound,
+    /// no peek.
+    func sweepCodexTerminals(now: Date = Date()) {
+        guard !sweeping else { return }
+        let tracked = sessions.values.filter(Liveness.tracksTUI)
+        guard !tracked.isEmpty else { return }
+        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin) }
+        let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
+        let sources = codexSources
+        let deliver = metadataDelivery
+        sweeping = true
+        metadataWork {
+            let found = CodexTerminals.running(probes, sources: sources)
+            deliver { [weak self] in
+                self?.sweeping = false
+                guard let found else { return }
+                self?.applySweep(found: found, stamps: stamps, now: now)
+            }
+        }
+    }
+
+    private func applySweep(found: Set<String>, stamps: [String: Date], now: Date) {
+        for (id, stamp) in stamps {
+            // An event since the look began says the session is in use.
+            guard let s = sessions[id], s.updatedAt == stamp else { continue }
+            if found.contains(id) {
+                tuiSeen.insert(id)
+            } else if Liveness.tuiGone(s, seenBefore: tuiSeen.contains(id), now: now) {
+                remove(id)
+            }
+        }
     }
 
     /// Forget sessions whose process has gone away without a SessionEnd, drop background
@@ -267,6 +331,7 @@ final class SessionStore {
     func remove(_ id: String) {
         sessions[id] = nil
         restored.remove(id)
+        tuiSeen.remove(id)
         shellMisses[id] = nil
         branchRequests[id] = nil
         titleContexts[id] = nil
@@ -281,15 +346,40 @@ final class SessionStore {
 
 enum Liveness {
     static let idleExpiry: TimeInterval = 6 * 3600
+    /// How long after its last event a Codex session whose TUI was never found stays listed.
+    static let tuiGrace: TimeInterval = 10 * 60
 
     /// Claude's pid is the session's own process. Codex's pid is a host shared by many threads,
-    /// so a live host cannot vouch for a thread that was only restored from the spool.
+    /// so a live host cannot vouch for a thread that was only restored from the spool, nor for
+    /// one the VS Code extension runs: it has no process of its own to watch, so silence is all
+    /// there is to go on.
     static func isGone(_ s: AgentSession, restored: Bool, now: Date,
                        alive: (Int32) -> Bool) -> Bool {
         let idle = now.timeIntervalSince(s.updatedAt) > idleExpiry
         if s.pid <= 0 { return idle }
         if !alive(s.pid) { return true }
-        return s.agent == "codex" && restored && idle
+        return s.agent == "codex" && idle && (restored || isExtensionHosted(s))
+    }
+
+    /// A Codex session of the VS Code extension: hooks run in the shared host, with no terminal.
+    static func isExtensionHosted(_ s: AgentSession) -> Bool {
+        s.agent == CodexHistory.agent && !s.hasTerminal && s.origin == .vscode
+    }
+
+    /// A Codex session whose life is its TUI: hooks ran in the shared daemon (no terminal), and
+    /// it is not the extension's.
+    static func tracksTUI(_ s: AgentSession) -> Bool {
+        s.agent == CodexHistory.agent && !s.hasTerminal && s.origin != .vscode
+    }
+
+    /// Whether a TUI-tracked session is gone, given that its TUI was not found just now. A TUI
+    /// seen before and missing now is gone at once. One never seen gets `tuiGrace` after the last
+    /// event (the TUI may not be matchable), and never while the session is working or waiting on
+    /// the owner (needs you, error): only "your turn" and "ready" expire under it.
+    static func tuiGone(_ s: AgentSession, seenBefore: Bool, now: Date) -> Bool {
+        if seenBefore { return true }
+        guard s.phase == .yourTurn || s.phase == .idle else { return false }
+        return now.timeIntervalSince(s.updatedAt) > tuiGrace
     }
 
     static func processExists(_ pid: Int32) -> Bool {
