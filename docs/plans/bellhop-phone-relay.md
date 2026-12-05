@@ -365,6 +365,8 @@ plaintext = {"v":1,"t":"req","rid":…,"sid":…,"agent":…,"title":…,"where"
              "tool":…,"cat":"edit|read|shell|net","show":…,"digest":…,"exp":…}
 ```
 
+A request on topic-data is the bare base64url box only; any `{`-prefixed body on topic-data is an ack or is ignored.
+
 - `show` is the **complete** decision-relevant text: for shell, the whole command; for an edit,
   the resolved path, the operation, and the whole new text; for a read, the path or pattern.
 - **Show all or nothing** (architect decided, because a user must never approve text they were

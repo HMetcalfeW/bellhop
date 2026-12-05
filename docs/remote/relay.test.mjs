@@ -17,6 +17,7 @@ import {
   sealBox,
   sealHello,
   sha256Hex,
+  sortData,
   signReply,
   toBase32,
   toBase64url,
@@ -328,6 +329,37 @@ test("parseRequest accepts a complete request and rejects the rest", () => {
   for (const b of bad) assert.throws(() => parseRequest(JSON.stringify(b)), JSON.stringify(b));
   assert.throws(() => parseRequest("null"));
   assert.throws(() => parseRequest("not json"));
+});
+
+// ---------- data topic wire format (3.4) ----------
+
+test("sortData takes a request only as the bare box; a wrapper is ignored", async () => {
+  const req = {
+    v: 1, t: "req", rid: RID, sid: V.sid, agent: "Claude", title: "t", where: "~/p",
+    tool: "Bash", cat: "shell", show: "swift build", digest: V.digest, exp: 1796472000,
+  };
+  const box = await sealBox(derived.kEnc, PID, "req", JSON.stringify(req), NONCE);
+  const pairing = { pid: PID, kEnc: derived.kEnc, kAck: derived.kAck };
+  const wrapped = JSON.stringify({ v: 1, t: "req", p: PID, box });
+
+  const bare = await sortData(pairing, [box]);
+  assert.equal(bare.requests.get(RID).show, "swift build");
+  assert.equal((await sortData(pairing, [`  ${box}\n`])).requests.size, 1);
+
+  const other = await sortData(pairing, [wrapped, JSON.stringify({ box }), JSON.stringify({ t: "req", box })]);
+  assert.equal(other.requests.size, 0);
+  assert.equal(other.acks.size, 0);
+});
+
+test("sortData still reads a verified ack and drops forged and junk bodies", async () => {
+  const pairing = { pid: PID, kEnc: derived.kEnc, kAck: derived.kAck };
+  const ack = { v: 1, t: "ack", p: PID, rid: RID, r: "applied", mac: V.ackMac };
+  const forged = { ...ack, r: "rejected" };
+  const { requests, acks } = await sortData(pairing, [
+    JSON.stringify(ack), JSON.stringify(forged), "{not json", "not a box!", "", V.box,
+  ]);
+  assert.equal(requests.size, 0);
+  assert.deepEqual([...acks], [[RID, "applied"]]);
 });
 
 // ---------- encodings ----------

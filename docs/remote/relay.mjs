@@ -359,39 +359,35 @@ export async function poll(pairing, topic, since = "10m") {
   return bodies;
 }
 
-// A data-topic body is either the bare box or a {"v":1,"t":"req","p":...,"box":...} wrapper.
-function boxOf(body) {
-  const text = body.trim();
-  if (!text.startsWith("{")) return text;
-  const wrapped = JSON.parse(text);
-  return typeof wrapped.box === "string" ? wrapped.box : "";
-}
-
-// Fetches the data topic and sorts it into requests that decrypt and acks that verify.
-export async function readData(pairing) {
-  const bodies = await poll(pairing, pairing.topics.data);
+// Sorts data-topic bodies into requests that decrypt and acks that verify. A request is the bare
+// base64url box and nothing else (3.4): a body that starts with "{" can only be an ack, so a
+// wrapped request is ignored rather than parsed.
+export async function sortData(pairing, bodies) {
   const requests = new Map();
   const acks = new Map();
   for (const body of bodies) {
     if (body.trimStart().startsWith("{")) {
       try {
         const obj = JSON.parse(body);
-        if (obj.t === "ack") {
-          if (await verifyAck(pairing.kAck, pairing.pid, obj)) acks.set(obj.rid, obj.r);
-          continue;
-        }
+        if (obj.t === "ack" && (await verifyAck(pairing.kAck, pairing.pid, obj))) acks.set(obj.rid, obj.r);
       } catch {
-        continue;
+        // Not JSON after all: ignore it.
       }
+      continue;
     }
     try {
-      const req = parseRequest(await openBox(pairing.kEnc, pairing.pid, "req", boxOf(body)));
+      const req = parseRequest(await openBox(pairing.kEnc, pairing.pid, "req", body.trim()));
       requests.set(req.rid, req);
     } catch {
       // Forged, altered or for another pairing: it does not decrypt, so it does not exist.
     }
   }
   return { requests, acks };
+}
+
+// Fetches the data topic and sorts it.
+export async function readData(pairing) {
+  return sortData(pairing, await poll(pairing, pairing.topics.data));
 }
 
 // ---------- browser page ----------
