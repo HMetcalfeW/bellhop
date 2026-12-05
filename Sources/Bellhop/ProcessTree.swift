@@ -25,21 +25,59 @@ enum ProcessTree {
 
     /// pid -> ppid for every process (`KERN_PROC_ALL`).
     static func parentTable() -> [Int32: Int32] {
+        Dictionary(kernelProcesses().map { ($0.kp_proc.p_pid, $0.kp_eproc.e_ppid) },
+                   uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Every process the kernel lists (`KERN_PROC_ALL`); empty when the read fails.
+    static func kernelProcesses() -> [kinfo_proc] {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         for _ in 0..<4 {  // the table can grow between the size query and the read
             var size = 0
-            guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return [:] }
+            guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return [] }
             var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride + 16)
             size = procs.count * MemoryLayout<kinfo_proc>.stride
             guard sysctl(&mib, UInt32(mib.count), &procs, &size, nil, 0) == 0 else {
                 if errno == ENOMEM { continue }
-                return [:]
+                return []
             }
-            let count = size / MemoryLayout<kinfo_proc>.stride
-            return Dictionary(procs.prefix(count).map { ($0.kp_proc.p_pid, $0.kp_eproc.e_ppid) },
-                              uniquingKeysWith: { first, _ in first })
+            return Array(procs.prefix(size / MemoryLayout<kinfo_proc>.stride))
         }
-        return [:]
+        return []
+    }
+
+    /// The parents of `pid`, nearest first (not `pid` itself), given a pid -> ppid table.
+    /// Stops at pid 0 or 1 and on a cycle.
+    static func ancestors(of pid: Int32, parents: [Int32: Int32]) -> [Int32] {
+        var found: [Int32] = []
+        var seen: Set<Int32> = [pid]
+        var next = parents[pid] ?? 0
+        while next > 1, seen.insert(next).inserted {
+            found.append(next)
+            next = parents[next] ?? 0
+        }
+        return found
+    }
+
+    /// The working directory of a process; nil when it is gone or not ours to read.
+    static func currentDirectory(of pid: Int32) -> String? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let path = withUnsafePointer(to: &info.pvi_cdir.vip_path) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+        return path.isEmpty ? nil : path
+    }
+
+    /// The environment of a process (`KERN_PROCARGS2`); nil when it is gone or not ours to read.
+    static func environment(of pid: Int32) -> [String: String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0 else { return nil }
+        return parseEnvironment(Array(buffer.prefix(size)))
     }
 
     /// argv of a process (`KERN_PROCARGS2`); nil when it is gone or not ours to read.
@@ -69,6 +107,31 @@ enum ProcessTree {
             i = end + 1
         }
         return args
+    }
+
+    /// The `KEY=value` strings that follow the argv in the same buffer.
+    static func parseEnvironment(_ raw: [UInt8]) -> [String: String]? {
+        guard raw.count > MemoryLayout<Int32>.size else { return nil }
+        let argc = raw.prefix(MemoryLayout<Int32>.size).withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard argc > 0 else { return nil }
+        var i = MemoryLayout<Int32>.size
+        while i < raw.count, raw[i] != 0 { i += 1 }
+        while i < raw.count, raw[i] == 0 { i += 1 }
+        for _ in 0..<Int(argc) {
+            while i < raw.count, raw[i] != 0 { i += 1 }
+            i += 1
+        }
+        var env: [String: String] = [:]
+        while i < raw.count, raw[i] != 0 {
+            var end = i
+            while end < raw.count, raw[end] != 0 { end += 1 }
+            let entry = String(decoding: raw[i..<end], as: UTF8.self)
+            if let eq = entry.firstIndex(of: "=") {
+                env[String(entry[..<eq])] = String(entry[entry.index(after: eq)...])
+            }
+            i = end + 1
+        }
+        return env
     }
 }
 

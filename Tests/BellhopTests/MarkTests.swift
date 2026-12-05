@@ -340,24 +340,6 @@ import Testing
         }
     }
 
-    // MARK: Wing rim
-
-    @Test func theRimStopsRunFromBrightEndsToNothingBeforeTheNotch() {
-        let wing = Metrics.wing, width = 288 + 2 * wing
-        let stops = WingRimLayer.stops(wing: wing, width: width)
-        #expect(stops.count == 8)
-        #expect(stops.map(\.location) == stops.map(\.location).sorted())
-        #expect(stops.first?.location == 0 && stops.last?.location == 1)
-        #expect(stops.first?.tint == true && stops.first?.alpha == 0.9)
-        // Gone by wing + 4 pt in from either end.
-        let gone = stops.first { $0.alpha == 0 }
-        #expect(abs((gone?.location ?? 0) * Double(width) - Double(wing + 4)) < 0.01)
-        let mirrored = stops.reversed().map { 1 - $0.location }
-        #expect(zip(stops.map(\.location), mirrored).allSatisfy { abs($0 - $1) < 1e-9 })
-        // A body narrower than two wings never lets the halves cross.
-        #expect(WingRimLayer.stops(wing: wing, width: 10).allSatisfy { (0...1).contains($0.location) })
-    }
-
     // MARK: Contrast of the panel
 
     @Test func theFooterIsEighteenPointsAndHoldsOnlyTexture() {

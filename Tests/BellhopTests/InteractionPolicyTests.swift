@@ -39,7 +39,7 @@ import Testing
         #expect(InteractionPolicy.click(input(.peek, target: row, since: 0.1)) == .none)
     }
 
-    @Test(arguments: [IslandTarget.jump("a"), .resume("b"), .installHooks, .showMore, .settings])
+    @Test(arguments: [IslandTarget.jump("a"), .resume("b"), .installHooks, .showMore, .settings(.open)])
     func everyRowKindPerformsAfterTheGuard(target: IslandTarget) {
         #expect(InteractionPolicy.click(input(.expanded, target: target, since: 0.3)) == .perform(target))
         #expect(InteractionPolicy.click(input(.expanded, target: target, since: nil)) == .perform(target))
@@ -49,16 +49,16 @@ import Testing
     @Test(arguments: [IslandMode.peek, .expanded], [1, 2, 3])
     func settingsNeverExpandsOrCloses(mode: IslandMode, count: Int) {
         for since in [nil, 0.0, 0.1, 0.3, 5.0] as [TimeInterval?] {
-            let action = InteractionPolicy.click(input(mode, target: .settings, count: count, since: since))
+            let action = InteractionPolicy.click(input(mode, target: .settings(.open), count: count, since: since))
             #expect(action != .expand)
-            #expect(action == .none || action == .perform(.settings))
+            #expect(action == .none || action == .perform(.settings(.open)))
         }
     }
 
-    @Test func settingsFollowsTheRowGuardAndClickCount() {
-        #expect(InteractionPolicy.click(input(.expanded, target: .settings, since: 0.1)) == .none)
-        #expect(InteractionPolicy.click(input(.expanded, target: .settings, since: 0.3)) == .perform(.settings))
-        #expect(InteractionPolicy.click(input(.expanded, target: .settings, count: 2, since: 5)) == .none)
+    @Test func settingsFollowsTheRowGuardButNotTheClickCount() {
+        #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), since: 0.1)) == .none)
+        #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), since: 0.3)) == .perform(.settings(.open)))
+        #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), count: 2, since: 5)) == .perform(.settings(.open)))
     }
 
     @Test func doubleClickOnARowIsIgnored() {

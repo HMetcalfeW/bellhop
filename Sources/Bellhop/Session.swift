@@ -44,6 +44,13 @@ struct Subagent: Identifiable, Equatable {
     var startedAt: Date = .distantPast  // event time; a snapshot keeps an earlier time when ids match
     /// The last event attributed to it (start, one of its tools, a snapshot listing it); drives expiry.
     var lastSeenAt: Date = .distantPast
+    /// Seen through its own hooks (`SubagentStart`, or an event carrying its `agent_id`). Only
+    /// these hold the session at working and count as running; a task known only from a `Stop`
+    /// snapshot is shown as a child line, because its task id is not known to equal the agent id.
+    var holds = true
+    /// Launched in the background, or listed by a `Stop` snapshot (which lists only those).
+    /// A foreground subagent ends with the main thread's call, so an interrupt drops it.
+    var background = false
 
     /// `startedAt` and `lastSeenAt` are timing, not identity: they stay out of equality.
     static func == (a: Subagent, b: Subagent) -> Bool {
@@ -67,6 +74,7 @@ struct BackgroundShell: Identifiable, Equatable {
 struct PendingSubagent: Equatable {
     var type: String
     var description: String?
+    var background = false
 }
 
 struct AgentSession: Identifiable, Equatable {
@@ -131,8 +139,8 @@ struct AgentSession: Identifiable, Equatable {
     var harnessLabel: String { Harness.label(agent: agent, origin: origin) }
     var modelLabel: String? { ModelNames.display(model) }
 
-    /// Subagents still running. Background shells never count.
-    var runningSubagentCount: Int { subagents.count }
+    /// Subagents still running, as their own hooks say. Background shells never count.
+    var runningSubagentCount: Int { subagents.filter(\.holds).count }
 
     /// "2 agents working" when subagents are the only reason the session is working,
     /// "Waiting on 2 agents" when the main thread is blocked on a foreground agent call, else nil.
@@ -174,7 +182,7 @@ extension AgentSession {
     /// Derives `phase` from `basePhase` and the running subagents. A change restarts `phaseSince`.
     private mutating func settle(at ts: Date) {
         let yielded = basePhase == .yourTurn || basePhase == .idle
-        let shown: Phase = yielded && !subagents.isEmpty ? .working : basePhase
+        let shown: Phase = yielded && runningSubagentCount > 0 ? .working : basePhase
         if shown != phase {
             phase = shown
             phaseSince = ts
@@ -276,6 +284,7 @@ extension AgentSession {
                 attention = nil
                 if ev["is_interrupt"] as? Bool == true {
                     tool = nil
+                    if ["Agent", "Task"].contains(toolName) { dropForegroundSubagents() }
                     setPhase(.yourTurn, at: ts)
                 } else {
                     setPhase(.working, at: ts)
@@ -319,6 +328,7 @@ extension AgentSession {
                 applySnapshot(tasks, at: ts)
             } else {
                 shells = []
+                dropForegroundSubagents()
             }
             setPhase(.yourTurn, at: ts)
 
@@ -334,6 +344,7 @@ extension AgentSession {
             tool = nil
             attention = nil
             awaitedAgentCalls = []
+            dropForegroundSubagents()
             setPhase(.yourTurn, at: ts)
 
         default:
@@ -353,7 +364,8 @@ extension AgentSession {
 
     private mutating func notePendingSubagent(_ input: [String: Any]) {
         let desc = (input["description"] as? String).map(Self.clean).flatMap { $0.isEmpty ? nil : $0 }
-        pendingSubagents.append(PendingSubagent(type: input["subagent_type"] as? String ?? "", description: desc))
+        pendingSubagents.append(PendingSubagent(type: input["subagent_type"] as? String ?? "", description: desc,
+                                                background: input["run_in_background"] as? Bool == true))
         if pendingSubagents.count > Self.pendingCap { pendingSubagents.removeFirst() }
     }
 
@@ -378,22 +390,28 @@ extension AgentSession {
     /// Newest first: a new subagent goes on the front.
     private mutating func startSubagent(_ id: String, type: String, at ts: Date) {
         let pending = pendingSubagents.firstIndex { $0.type == type }.map { pendingSubagents.remove(at: $0) }
+        // An unmatched start is foreground only while the main thread is waiting on an agent call.
+        let background = pending?.background ?? awaitedAgentCalls.isEmpty
         if let i = subagents.firstIndex(where: { $0.id == id }) {
             if subagents[i].description == nil { subagents[i].description = pending?.description }
             subagents[i].lastSeenAt = ts
+            subagents[i].holds = true  // its own hook confirms the id
             return
         }
-        subagents.insert(Subagent(id: id, type: type, description: pending?.description, startedAt: ts, lastSeenAt: ts), at: 0)
+        subagents.insert(Subagent(id: id, type: type, description: pending?.description, startedAt: ts, lastSeenAt: ts,
+                                  background: background), at: 0)
     }
 
     /// Records the tool a subagent ran, creating the subagent when its start was missed.
     private mutating func subagentTool(_ id: String, _ ev: [String: Any], _ toolName: String, _ input: [String: Any],
                                        at ts: Date) {
         if !subagents.contains(where: { $0.id == id }) {
-            subagents.insert(Subagent(id: id, type: ev["agent_type"] as? String ?? "", startedAt: ts, lastSeenAt: ts), at: 0)
+            subagents.insert(Subagent(id: id, type: ev["agent_type"] as? String ?? "", startedAt: ts, lastSeenAt: ts,
+                                      background: awaitedAgentCalls.isEmpty), at: 0)
         }
         guard let i = subagents.firstIndex(where: { $0.id == id }) else { return }
         subagents[i].lastSeenAt = ts
+        subagents[i].holds = true
         guard !toolName.isEmpty else { return }
         subagents[i].tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input))
     }
@@ -424,6 +442,15 @@ extension AgentSession {
     /// fires no hook when a background subagent dies without a `SubagentStop`.
     static let subagentExpiry: TimeInterval = 30 * 60
 
+    /// Removes one subagent without touching `updatedAt`. True when it was running.
+    mutating func endSubagent(_ agentID: String) -> Bool {
+        let before = subagents.count
+        subagents.removeAll { $0.id == agentID }
+        guard subagents.count != before else { return false }
+        settle(at: updatedAt)
+        return true
+    }
+
     /// Drops subagents with no event for `subagentExpiry`. True when any were dropped.
     @discardableResult
     mutating func expireSubagents(now: Date) -> Bool {
@@ -432,6 +459,11 @@ extension AgentSession {
         guard subagents.count != before else { return false }
         settle(at: now)
         return true
+    }
+
+    /// The main thread stopped or was interrupted: a foreground subagent cannot still be running.
+    private mutating func dropForegroundSubagents() {
+        subagents.removeAll { !$0.background }
     }
 
     /// Replaces both lists from a `Stop` payload's `background_tasks`.
@@ -454,11 +486,14 @@ extension AgentSession {
                 if let earlier { claimed.insert(earlier.id) }
                 newShells.append(BackgroundShell(id: id, command: text, startedAt: earlier.map { min($0.startedAt, ts) } ?? ts))
             case .subagent:
+                // Only subagents already known by their agent_id stay holding; the rest are shown.
                 var sub = Subagent(id: id, type: t["agent_type"] as? String ?? "subagent", description: desc,
-                                   startedAt: ts, lastSeenAt: ts)
+                                   startedAt: ts, lastSeenAt: ts, holds: false, background: true)
                 if let known = subagents.first(where: { $0.id == id }) {
                     sub.tool = known.tool
                     sub.startedAt = min(known.startedAt, ts)
+                    sub.holds = known.holds
+                    sub.description = desc ?? known.description
                 }
                 newAgents.append(sub)
             case nil:

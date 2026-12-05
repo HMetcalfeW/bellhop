@@ -21,6 +21,8 @@ enum Snapshot {
             let history = HistoryStore(preview: demoHistory())
             let noHistory = HistoryStore(preview: [])
             let recent = HistoryStore(preview: Array(demoHistory().prefix(5)))
+            let longTitles = demoLongTitleStore()
+            let longHistory = HistoryStore(preview: demoLongHistory())
             struct Shot {
                 var name: String
                 var store: SessionStore
@@ -42,6 +44,8 @@ enum Snapshot {
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
                 Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
+                Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded),
+                Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
             ]
             for shot in shots {
                 let ui = IslandUI()
@@ -208,6 +212,50 @@ enum Snapshot {
 
         send("d5", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 10 * 60, extra: ["tty": "ttys007"])
         return store
+    }
+
+    static let longTitle = "Refactor the Codex hook installer to preserve user hooks and back up config"
+
+    /// A title that fills the column, with folder and branch to fit beside it: the meta has to
+    /// move under the title, and a plainly long one next to it.
+    static func demoLongTitleStore() -> SessionStore {
+        let store = SessionStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let site = "\(projects)/site"
+        let siteGit = demoRoot.appendingPathComponent("Projects/site/.git", isDirectory: true)
+        try? FileManager.default.createDirectory(at: siteGit, withIntermediateDirectories: true)
+        try? "ref: refs/heads/hero-motion\n".write(to: siteGit.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double, cwd: String) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = cwd
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv], replay: true)
+        }
+        send("l1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": longTitle,
+                    "model": "claude-sonnet-5-5"], ago: 9 * 60, cwd: site)
+        send("l1", ["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                    "tool_input": ["file_path": "\(site)/installer.swift"]], ago: 20, cwd: site)
+        send("l2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Tighten the pricing table",
+                    "model": "claude-opus-5-5"], ago: 8 * 60, cwd: projects)
+        send("l2", ["hook_event_name": "Stop", "last_assistant_message": "Done. The table now wraps on mobile."], ago: 90, cwd: projects)
+        send("l3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix the flaky history parser test",
+                    "model": "claude-sonnet-5-5"], ago: 7 * 60, cwd: site)
+        send("l3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed."], ago: 60, cwd: site)
+        return store
+    }
+
+    static func demoLongHistory() -> [HistoryEntry] {
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        func e(_ n: Int, _ proj: String, _ title: String, ago: TimeInterval) -> HistoryEntry {
+            HistoryEntry(id: String(format: "0a1b2c3d-0001-4000-8000-%012x", n), agent: "claude", cwd: "\(projects)/\(proj)",
+                         title: title, lastActive: Date().addingTimeInterval(-ago), origin: .unknown, originator: nil)
+        }
+        return [
+            e(1, "site", longTitle, ago: 40 * 60),
+            e(2, "site", "Why does the island get stuck open after the menu closes on an external display", ago: 5 * 3600),
+            e(3, "atlas", "Rename the hook installer flags", ago: 26 * 3600),
+        ]
     }
 
     /// Nothing is working or needs you, and the only finished session is 20 minutes old.

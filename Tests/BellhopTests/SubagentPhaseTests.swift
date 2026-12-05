@@ -208,7 +208,7 @@ private func stopped(with ids: [String]) -> AgentSession {
         #expect(s.phaseSince == t0)
     }
 
-    @Test func pruneExpiresAndChimesOnce() {
+    @Test func pruneExpiresSilentlyAndOnce() {
         _ = TestEnv.support
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var moves: [(Phase, Phase)] = []
@@ -221,9 +221,9 @@ private func stopped(with ids: [String]) -> AgentSession {
         store.prune(now: later, alive: { _ in true }, descendants: { _ in [] })
         #expect(store.sessions["p"]?.phase == .yourTurn)
         #expect(store.sessions["p"]?.phaseSince == later)
-        #expect(moves.map { "\($0.0)>\($0.1)" } == ["working>yourTurn"])
+        #expect(moves.isEmpty, "expiry is housekeeping: no sound, no peek")
         store.prune(now: later.addingTimeInterval(4), alive: { _ in true }, descendants: { _ in [] })
-        #expect(moves.count == 1)
+        #expect(moves.isEmpty)
         store.remove("p")
     }
 

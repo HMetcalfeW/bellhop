@@ -295,10 +295,10 @@ import Testing
     }
 
     @Test func metaIsDimmerAtRestBrighterOnHoverAndLiftedForIncreasedContrast() {
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: false) == 0.38)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: false) == 0.45)
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: true) == 0.55)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: true) == 0.55)
+        #expect(RowText.metaOpacity(hot: false, increasedContrast: false) == 0.5)
+        #expect(RowText.metaOpacity(hot: true, increasedContrast: false) == 0.6)
+        #expect(RowText.metaOpacity(hot: false, increasedContrast: true) == 0.65)
+        #expect(RowText.metaOpacity(hot: true, increasedContrast: true) == 0.65)
     }
 
     // MARK: Row freeze

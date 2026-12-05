@@ -13,6 +13,11 @@ struct JumpIO {
     var codexBinary: () -> URL?
     var gitRoot: (_ cwd: String) -> URL?
     var log: (_ message: String) -> Void
+    /// Finds the terminal running a Codex thread's TUI. The completion runs on the main queue,
+    /// after the process table has been read off it. Without a lookup there is never a match.
+    var locateCodex: (_ threadID: String, _ cwd: String, _ origin: CodexOrigin,
+                      _ completion: @escaping (CodexTerminals.Terminal?) -> Void) -> Void
+        = { _, _, _, completion in completion(nil) }
 
     static let live = JumpIO(
         run: { Run.detached($0, $1, completion: $2) },
@@ -40,7 +45,13 @@ struct JumpIO {
         terminalRunning: { !NSRunningApplication.runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty },
         codexBinary: { Jumper.liveCodexBinary() },
         gitRoot: { Git.root(for: $0) },
-        log: { NSLog("Bellhop: %@", $0) }
+        log: { NSLog("Bellhop: %@", $0) },
+        locateCodex: { id, cwd, origin, completion in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = CodexTerminals.locate(threadID: id, cwd: cwd, origin: origin)
+                DispatchQueue.main.async { completion(found) }
+            }
+        }
     )
 }
 
@@ -75,16 +86,45 @@ enum Jumper {
     // MARK: Jump
 
     static func jump(to s: AgentSession, io: JumpIO = .live) {
+        guard s.agent == CodexHistory.agent, s.origin != .vscode else {
+            jumpToApp(s, io: io)
+            return
+        }
+        // The hook envelope of a Codex session describes the app-server daemon, not the TUI, so
+        // the TUI is looked up first; the envelope is only a fallback.
+        io.locateCodex(s.id, s.cwd, s.origin) { found in
+            guard let found else { return jumpToApp(s, io: io) }
+            focusTerminal(of: terminalSession(for: s.id, cwd: s.cwd, found: found), io: io)
+        }
+    }
+
+    /// A stand-in session whose terminal fields come from the TUI, never from a hook envelope.
+    static func terminalSession(for id: String, cwd: String, found: CodexTerminals.Terminal) -> AgentSession {
+        var s = AgentSession(id: id, at: Date())
+        s.agent = CodexHistory.agent
+        s.cwd = cwd
+        s.pid = found.pid
+        s.tty = found.tty
+        s.env = found.env
+        if let bundle = found.bundle { s.env["__CFBundleIdentifier"] = bundle }
+        return s
+    }
+
+    private static func jumpToApp(_ s: AgentSession, io: JumpIO) {
         if opensInVSCode(s, io: io) {
             openCodexThread(cwd: s.cwd, id: s.id, io: io)
             return
         }
+        focusTerminal(of: s, io: io)
+    }
+
+    private static func focusTerminal(of s: AgentSession, io: JumpIO) {
         var bundle = s.env["__CFBundleIdentifier"] ?? bundleID(forTermProgram: s.env["TERM_PROGRAM"])
         if bundle == nil, s.agent == CodexHistory.agent, s.origin == .cli { bundle = terminalBundle }
         let inTmux = s.env["TMUX"] != nil
         if inTmux { focusTmux(s, io: io) }
 
-        let tty = s.tty.flatMap { t in t.allSatisfy { $0.isLetter || $0.isNumber } ? t : nil }
+        let tty = s.tty.flatMap { t in !t.isEmpty && t.allSatisfy { $0.isLetter || $0.isNumber } ? t : nil }
         let fallback = { focusApp(bundle: bundle, cwd: s.cwd, io: io) }
 
         switch bundle {
@@ -159,7 +199,13 @@ enum Jumper {
             io.log("not resuming a session with a bad id")
             return
         }
-        if h.agent == CodexHistory.agent {
+        if h.agent == CodexHistory.agent, h.origin != .vscode {
+            // A thread that is still open in a terminal is focused, not resumed a second time.
+            io.locateCodex(h.id, h.cwd, h.origin) { found in
+                guard let found else { return resumeCodex(h, io: io) }
+                focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io)
+            }
+        } else if h.agent == CodexHistory.agent {
             resumeCodex(h, io: io)
         } else {
             let command = terminalCommand(cwd: h.cwd, launch: "claude --resume", id: h.id)

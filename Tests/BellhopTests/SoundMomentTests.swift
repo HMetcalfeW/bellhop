@@ -1,0 +1,456 @@
+import AppKit
+import Foundation
+import Testing
+@testable import Bellhop
+
+/// Hook events in, sounds out: a `SessionStore` feeding an `IslandController` whose player
+/// writes to a recording output. No panel, no audio.
+@MainActor
+private struct Rig {
+    let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+    let controller: IslandController
+    let output = RecordingOutput()
+    let clock = Clock()
+    private var tick = 0.0
+
+    init(mode: IslandMode = .collapsed, enabled: Bool = true) {
+        _ = TestEnv.support
+        controller = IslandController(store: store, history: HistoryStore(preview: []))
+        let dir = soundToneRoot(["Glass.aiff", "Tink.aiff", "Basso.aiff", "Ping.aiff", "Pop.aiff",
+                                 "Sosumi.aiff", "Submarine.aiff", "Bottle.aiff", "Funk.aiff"])
+        let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: dir)])
+        let settings = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
+                                          legacySound: { enabled ? nil : false })
+        controller.soundStore = settings
+        controller.soundLibrary = library
+        let (output, clock) = (output, clock)
+        controller.sounds = SoundPlayer(store: settings, library: library, output: output, now: { clock.t })
+        controller.connectStore()
+        controller.set(mode, opener: .click)
+    }
+
+    /// Sends one event one second after the last, `agent` being the hook's source.
+    mutating func send(_ name: String, session: String = "s", agent: String = "claude",
+                       _ extra: [String: Any] = [:]) {
+        tick += 1
+        store.ingest(agentEnvelope(name, session: session, agent: agent, ts: tick, extra: extra))
+    }
+
+    /// Time passes beyond every cooldown.
+    func later() { clock.t += 60 }
+
+    var played: [String] { output.plays.map { $0.url.deletingPathExtension().lastPathComponent } }
+}
+
+private func sub(_ id: String) -> [String: Any] { ["agent_id": id, "agent_type": "Explore"] }
+
+private func inside(_ id: String, _ tool: String = "Grep") -> [String: Any] {
+    ["agent_id": id, "agent_type": "Explore", "tool_name": tool, "tool_input": ["pattern": "x"]]
+}
+
+private func snapshot(_ ids: [String]) -> [String: Any] {
+    ["last_assistant_message": "ok",
+     "background_tasks": ids.map { ["id": $0, "type": "subagent", "status": "running",
+                                    "description": "d", "agent_type": "Explore"] as [String: Any] }]
+}
+
+private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "rm -rf build"]]
+
+@MainActor
+@Suite struct SoundMomentTests {
+    // MARK: Plain turns
+
+    @Test(arguments: [IslandMode.collapsed, .peek, .expanded])
+    func aFinishedTurnPlaysOneSoundInAnyMode(mode: IslandMode) {
+        var rig = Rig(mode: mode)
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/x"]])
+        rig.send("Stop", snapshot([]))
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aPermissionThenTheEndOfTheTurnPlaysNeedsYouThenFinished() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", askBash)
+        rig.send("PermissionRequest", askBash)
+        rig.send("Notification", ["notification_type": "permission_prompt", "message": "needs permission"])
+        #expect(rig.played == ["Glass"], "one needs-you sound however many events announce it")
+        rig.later()
+        rig.send("PostToolUse", askBash)
+        rig.send("Stop", snapshot([]))
+        #expect(rig.played == ["Glass", "Tink"])
+    }
+
+    @Test func aFailedTurnPlaysTheErrorSound() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("StopFailure", ["error": "rate limited"])
+        #expect(rig.played == ["Basso"])
+    }
+
+    @Test func aQuestionPlaysNeedsYou() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", askQuestion)
+        #expect(rig.played == ["Glass"])
+    }
+
+    // MARK: Background subagents
+
+    @Test func stopWhileASubagentRunsIsSilentAndItsEndPlaysFinishedOnce() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("PreToolUse", inside("a1"))
+        rig.send("Stop", snapshot(["a1"]))
+        #expect(rig.played.isEmpty, "the island still shows working")
+        rig.later()
+        rig.send("PostToolUse", inside("a1"))
+        rig.send("SubagentStop", sub("a1"))
+        #expect(rig.played == ["Tink"])
+        rig.send("Stop", snapshot([]))  // the main thread's wake-up turn ends: still one sound
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func theLastOfSeveralSubagentsPlaysFinishedOnce() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        for id in ["a1", "a2", "a3"] { rig.send("SubagentStart", sub(id)) }
+        rig.send("Stop", snapshot(["a1", "a2", "a3"]))
+        rig.later()
+        rig.send("SubagentStop", sub("a2"))
+        rig.send("SubagentStop", sub("a1"))
+        #expect(rig.played.isEmpty)
+        rig.send("SubagentStop", sub("a3"))
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aWakeUpTurnThatStartsWithAPromptAfterTheSubagentsEndedStillSounds() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Stop", snapshot(["a1"]))
+        rig.send("SubagentStop", sub("a1"))
+        #expect(rig.played == ["Tink"])
+        rig.later()
+        rig.send("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/x"]])
+        rig.send("Stop", snapshot([]))
+        #expect(rig.played == ["Tink", "Tink"], "the answer that follows the report is its own moment")
+    }
+
+    @Test func aForegroundSubagentTurnPlaysOnce() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", ["tool_name": "Agent", "tool_use_id": "t1",
+                                "tool_input": ["subagent_type": "Explore", "description": "look"]])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("PreToolUse", inside("a1"))
+        rig.send("SubagentStop", sub("a1"))
+        rig.send("PostToolUse", ["tool_name": "Agent", "tool_use_id": "t1"])
+        rig.send("Stop", snapshot([]))
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aSubagentThatNeedsYouPlaysNeedsYouThenFinishedWhenItEnds() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Stop", snapshot(["a1"]))
+        rig.later()
+        rig.send("PermissionRequest", ["agent_id": "a1", "agent_type": "Explore", "tool_name": "Bash",
+                                       "tool_input": ["command": "rm -rf build"]])
+        #expect(rig.played == ["Glass"])
+        rig.later()
+        rig.send("PostToolUse", inside("a1", "Bash"))
+        rig.send("SubagentStop", sub("a1"))
+        #expect(rig.played == ["Glass", "Tink"])
+    }
+
+    @Test func aSubagentThatDiesSilentlyIsDroppedByExpiryWithoutASound() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Stop", snapshot(["a1"]))
+        rig.store.prune(now: t0.addingTimeInterval(AgentSession.subagentExpiry + 60),
+                        alive: { _ in true }, descendants: { _ in [] })
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played.isEmpty)
+    }
+
+    @Test func sessionsOfDifferentAgentsEachSound() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", session: "c", agent: "claude", ["prompt": "go"])
+        rig.send("UserPromptSubmit", session: "x", agent: "codex", ["prompt": "go"])
+        rig.send("Stop", session: "c", agent: "claude", snapshot([]))
+        rig.send("Stop", session: "x", agent: "codex", snapshot([]))
+        #expect(Set(rig.played) == ["Tink", "Pop"])
+    }
+
+    // MARK: Codex
+
+    @Test func codexTurnsSoundThroughTheCodexBucket() {
+        var rig = Rig()
+        let tool: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "ls"], "model": "gpt-x"]
+        rig.send("UserPromptSubmit", agent: "codex", ["prompt": "go"])
+        rig.send("PreToolUse", agent: "codex", tool)
+        rig.send("PermissionRequest", agent: "codex", tool)
+        #expect(rig.played == ["Ping"])
+        rig.later()
+        rig.send("PostToolUse", agent: "codex", tool)
+        rig.send("Stop", agent: "codex", ["last_assistant_message": "done"])
+        #expect(rig.played == ["Ping", "Pop"])
+    }
+
+    // MARK: Lookups and restore
+
+    @Test func lookupsThatReplaceTheSessionDoNotHideAMoment() {
+        var rig = Rig()
+        rig.store.titleLookup = { _, _, _ in "A title" }
+        rig.store.detailsLookup = { _, _, _ in TitleLookup.Details(model: "claude-opus", originator: nil) }
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("Stop", snapshot([]))
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aRestoredSessionSoundsOnItsNextLiveMoment() {
+        var rig = Rig()
+        rig.store.ingest(agentEnvelope("UserPromptSubmit", session: "s", ts: 0, extra: ["prompt": "go"]), replay: true)
+        #expect(rig.played.isEmpty)
+        rig.send("Stop", snapshot([]))
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func masterOffIsSilentThroughTheWholeChain() {
+        var rig = Rig(enabled: false)
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PermissionRequest", askBash)
+        rig.send("Stop", snapshot([]))
+        #expect(rig.output.events.isEmpty)
+    }
+
+    @Test func theDefaultsAreOnWhenNothingWasEverSet() {
+        let rig = Rig()
+        #expect(rig.controller.soundStore.settings.enabled)
+    }
+}
+
+@MainActor
+@Suite struct OvertakenSubagentStopTests {
+    /// The subagent's own loop finishes at the same moment as the main thread: its `SubagentStop`
+    /// is stamped just before the `Stop` but is delivered just after it.
+    @Test func aSubagentStopThatArrivesAfterTheStopItPrecedesStillEndsTheHoldWithOneSound() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.store.ingest(agentEnvelope("Stop", session: "s", ts: 10, extra: snapshot(["a1"])))
+        #expect(rig.played.isEmpty)
+        rig.store.ingest(agentEnvelope("SubagentStop", session: "s", ts: 9.9, extra: sub("a1")))
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aStaleStopForAnotherSubagentChangesNothing() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.store.ingest(agentEnvelope("Stop", session: "s", ts: 10, extra: snapshot(["a1"])))
+        rig.store.ingest(agentEnvelope("SubagentStop", session: "s", ts: 9.9, extra: sub("zzz")))
+        #expect(rig.store.sessions["s"]?.phase == .working)
+        #expect(rig.store.sessions["s"]?.updatedAt == Date(timeIntervalSince1970: t0.timeIntervalSince1970 + 10))
+        #expect(rig.played.isEmpty)
+    }
+
+    @Test func otherStaleEventsAreStillDropped() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.store.ingest(agentEnvelope("Stop", session: "s", ts: 10, extra: snapshot([])))
+        let played = rig.played
+        rig.store.ingest(agentEnvelope("PermissionRequest", session: "s", ts: 9.9, extra: askBash))
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played == played)
+    }
+}
+
+// MARK: - The gear
+
+@MainActor
+@Suite struct GearClickTests {
+    private final class Menus { var shown: [NSMenu] = []; var actions: [SettingsAction] = [] }
+
+    /// The header gear sits above the list; the list region starts below it.
+    private func expanded(_ menus: Menus) -> IslandController {
+        _ = TestEnv.support
+        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }), history: HistoryStore(preview: []))
+        c.presentSettingsMenu = { menus.shown.append($0) }
+        c.set(.expanded, opener: .click)
+        c.ui.listRegion = CGRect(x: 0, y: 37, width: 340, height: 300)
+        c.ui.targets = [
+            TargetFrame(target: .settings(.open), rect: CGRect(x: 300, y: 4, width: 28, height: 28)),
+            TargetFrame(target: .jump("a"), rect: CGRect(x: 10, y: 40, width: 320, height: 56)),
+        ]
+        return c
+    }
+
+    @Test func aClickOnTheGearInTheExpandedHeaderResolvesToTheGear() {
+        let c = expanded(Menus())
+        #expect(c.hit(CGPoint(x: 314, y: 18)) == .settings(.open))
+        #expect(c.hit(CGPoint(x: 20, y: 60)) == .jump("a"), "rows inside the list still hit")
+    }
+
+    @Test func theGearOpensTheMenuWhileNothingHandlesSettings() throws {
+        let menus = Menus()
+        let c = expanded(menus)
+        c.perform(try #require(c.hit(CGPoint(x: 314, y: 18))))
+        #expect(menus.shown.count == 1)
+    }
+
+    @Test func theGearGoesToTheSettingsActionWhenWired() throws {
+        let menus = Menus()
+        let c = expanded(menus)
+        c.settingsAction = { menus.actions.append($0) }
+        c.perform(try #require(c.hit(CGPoint(x: 314, y: 18))))
+        #expect(menus.actions == [.open])
+        #expect(menus.shown.isEmpty)
+    }
+
+    @Test func aRowScrolledAboveTheListIsNotHit() {
+        let c = expanded(Menus())
+        c.ui.targets.append(TargetFrame(target: .jump("old"), rect: CGRect(x: 10, y: 0, width: 200, height: 30)))
+        #expect(c.hit(CGPoint(x: 20, y: 10)) == nil)
+    }
+}
+
+// MARK: - Which subagents hold the phase
+
+@MainActor
+@Suite struct SubagentHoldTests {
+    private func agentCall(background: Bool) -> [String: Any] {
+        ["tool_name": "Agent", "tool_use_id": "t1",
+         "tool_input": ["subagent_type": "Explore", "description": "look", "run_in_background": background]]
+    }
+
+    // F1: an interrupted foreground subagent
+
+    @Test func anInterruptDropsTheForegroundSubagentAndSoundsOnce() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", agentCall(background: false))
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Interrupt")
+        #expect(rig.store.sessions["s"]?.subagents.isEmpty == true)
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func anInterruptedAgentCallDropsItToo() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", agentCall(background: false))
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("PostToolUseFailure", ["tool_name": "Agent", "tool_use_id": "t1", "is_interrupt": true])
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func anInterruptKeepsABackgroundSubagent() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", agentCall(background: true))
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Interrupt")
+        #expect(rig.store.sessions["s"]?.runningSubagentCount == 1)
+        #expect(rig.store.sessions["s"]?.phase == .working)
+        #expect(rig.played.isEmpty)
+        rig.send("SubagentStop", sub("a1"))
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aStopWithASnapshotKeepsOnlyWhatItStillLists() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("SubagentStart", sub("a2"))
+        rig.send("Stop", snapshot(["a2"]))
+        #expect(rig.store.sessions["s"]?.subagents.map(\.id) == ["a2"])
+        #expect(rig.store.sessions["s"]?.phase == .working)
+        #expect(rig.played.isEmpty)
+        rig.send("SubagentStop", sub("a2"))
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aStopWithoutASnapshotDropsForegroundSubagentsButKeepsBackgroundOnes() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", agentCall(background: false))
+        rig.send("SubagentStart", sub("fg"))
+        rig.send("PreToolUse", agentCall(background: true))
+        rig.send("SubagentStart", sub("bg"))
+        rig.send("Stop")
+        #expect(rig.store.sessions["s"]?.subagents.map(\.id) == ["bg"])
+        #expect(rig.store.sessions["s"]?.phase == .working)
+    }
+
+    @Test func expiryNeverSoundsOrPeeks() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Stop", snapshot(["a1"]))
+        var moves = 0
+        rig.store.onTransition = { _, _ in moves += 1 }
+        rig.store.prune(now: t0.addingTimeInterval(AgentSession.subagentExpiry + 60), alive: { _ in true },
+                        descendants: { _ in [] })
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(moves == 0)
+        #expect(rig.played.isEmpty)
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    // F2: only subagents seen through their own hooks hold the phase
+
+    @Test func aSnapshotOnlyTaskShowsButDoesNotHoldOrCount() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("Stop", snapshot(["task-9"]))
+        let s = rig.store.sessions["s"]
+        #expect(s?.subagents.map(\.id) == ["task-9"], "still a child line")
+        #expect(s?.runningSubagentCount == 0)
+        #expect(s?.phase == .yourTurn)
+        #expect(s?.subagentActivity == nil)
+        #expect(rig.store.runningSubagentTotal == 0)
+        #expect(rig.played == ["Tink"], "the your-turn sound is not delayed by a task that may never end")
+    }
+
+    @Test func aSnapshotTaskWhoseIdMatchesASubagentStartKeepsHolding() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Stop", snapshot(["a1", "task-9"]))
+        let s = rig.store.sessions["s"]
+        #expect(s?.runningSubagentCount == 1)
+        #expect(s?.subagents.count == 2)
+        #expect(s?.phase == .working)
+    }
+
+    @Test func aLaterSubagentStartPromotesASnapshotTask() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("Stop", snapshot(["a1"]))
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        rig.later()
+        rig.send("SubagentStart", sub("a1"))
+        #expect(rig.store.sessions["s"]?.runningSubagentCount == 1)
+        #expect(rig.store.sessions["s"]?.phase == .working)
+    }
+
+    @Test func aSnapshotTaskNeverDoublesTheCount() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("SubagentStart", sub("a1"))
+        rig.send("Stop", snapshot(["a1-task"]))  // a1 is not listed: finished unseen; the task is shown only
+        let s = rig.store.sessions["s"]
+        #expect(s?.runningSubagentCount == 0)
+        #expect(s?.phase == .yourTurn)
+        #expect(rig.played == ["Tink"])
+    }
+}

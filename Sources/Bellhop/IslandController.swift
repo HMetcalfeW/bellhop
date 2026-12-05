@@ -108,6 +108,15 @@ final class IslandController: NSObject {
     var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
     /// Pops the settings menu up. Nil means under the gear; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
+    /// Receives every `.settings` target. Nil until the settings model is wired; the gear then
+    /// still pops up the Bellhop menu, so right-click is not the only way to Quit.
+    var settingsAction: ((SettingsAction) -> Void)?
+
+    /// Sound settings, the tone list and the player. Built on first use; `show()` touches them
+    /// off the first frame's path. Tests replace them to keep audio out.
+    lazy var soundStore = SoundSettingsStore()
+    lazy var soundLibrary = SoundLibrary()
+    lazy var sounds = SoundPlayer(store: soundStore, library: soundLibrary)
 
     private var panel: IslandPanel!
     private var host: IslandHostingView!
@@ -116,6 +125,8 @@ final class IslandController: NSObject {
     private var monitors: [Any] = []
     private var collapseWork: DispatchWorkItem?
     private var peekWork: DispatchWorkItem?
+    /// True while a peek has a close scheduled; a peek held open by the pointer has none.
+    var peekFuseArmed: Bool { peekWork != nil }
     private var openWork: DispatchWorkItem?
 
     /// The island's frame and the mode actually shown. Set synchronously when the mode changes,
@@ -124,7 +135,7 @@ final class IslandController: NSObject {
     private var shown: IslandMode = .collapsed
 
     private var hover = HoverPolicy()
-    private var peekClock = PeekClock()
+    private(set) var peekClock = PeekClock()
     /// `systemUptime` of the last open, or of a peek appearing. The row click guard counts from it.
     private var openedAt: TimeInterval?
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
@@ -175,8 +186,13 @@ final class IslandController: NSObject {
             self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
-        store.onTransition = { [weak self] s, old in self?.transition(s, from: old) }
+        connectStore()
         warmUp()
+    }
+
+    /// Phase changes reach `transition`: the sound, the peek and the collapse of a stale peek.
+    func connectStore() {
+        store.onTransition = { [weak self] s, old in self?.transition(s, from: old) }
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
@@ -184,6 +200,7 @@ final class IslandController: NSObject {
     private func warmUp() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.sounds.warmUp()
             MainActor.assumeIsolated {
                 let warm = IslandUI()
                 warm.notch = self.ui.notch
@@ -271,7 +288,8 @@ final class IslandController: NSObject {
         }
     }
 
-    /// The smallest target under the point, ignoring rows scrolled out of the list.
+    /// The smallest target under the point. Only list rows are clipped to the list's visible
+    /// region; the header, the gear, tabs and buttons are always hittable.
     func hit(_ p: CGPoint) -> IslandTarget? {
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
@@ -320,8 +338,12 @@ final class IslandController: NSObject {
             installHooks()
         case .showMore:
             withAnimation(Motion.open) { ui.historyExpanded.toggle() }
-        case .settings:
-            showSettingsMenu()
+        case .settings(let action):
+            if let settingsAction {
+                settingsAction(action)
+            } else if action == .open {
+                showSettingsMenu()
+            }
         }
     }
 
@@ -413,6 +435,7 @@ final class IslandController: NSObject {
             peekWork?.cancel()
             peekWork = nil
             peekClock.stop()
+            ui.peekSince = nil
         }
         if mode != .collapsed {
             openWork?.cancel()
@@ -459,6 +482,8 @@ final class IslandController: NSObject {
         keyHighlighted = false
         ui.targets = []
         ui.listRegion = nil
+        ui.nativeRegions = []
+        ui.settingsOpen = false
         ui.hovered = nil
         ui.historyExpanded = false
         ui.peekGeneration = 0
@@ -489,7 +514,7 @@ final class IslandController: NSObject {
 
     // MARK: Session transitions
 
-    private func transition(_ s: AgentSession, from old: Phase) {
+    func transition(_ s: AgentSession, from old: Phase) {
         let new = s.phase
         let notable = new == .attention || new == .error || (new == .yourTurn && old == .working)
         guard notable else {
@@ -497,7 +522,7 @@ final class IslandController: NSObject {
             reconcilePeek(after: s.id)
             return
         }
-        if Prefs.sound { Chime.play(new == .attention ? .attention : .done) }
+        if let moment = SoundMoment(phase: new, from: old) { sounds.play(agent: s.agent, moment: moment) }
         guard ui.mode != .expanded else { return }
 
         let t = now
@@ -516,9 +541,12 @@ final class IslandController: NSObject {
     }
 
     /// Keep another unresolved alert visible if the announced session resolves or disappears.
+    /// Only a fresh alert (see `PeekPolicy`) comes back; alerts that were waiting before the
+    /// peek series began are not re-announced.
     func reconcilePeek(after id: String) {
         guard ui.mode == .peek, ui.peekID == id else { return }
-        if let next = store.ordered.first(where: { $0.id != id && ($0.phase == .attention || $0.phase == .error) }) {
+        let fresh = ui.peekSince.map { PeekPolicy.freshAlerts(in: store.ordered, since: $0, excluding: id) } ?? []
+        if let next = fresh.first {
             presentPeek(next, at: now)
         } else if store.sessions[id] == nil || !ui.hovering {
             set(.collapsed)
@@ -528,6 +556,7 @@ final class IslandController: NSObject {
     private func presentPeek(_ s: AgentSession, at t: TimeInterval) {
         let duration = PeekClock.duration(for: s.phase)
         ui.peekID = s.id
+        ui.peekSince = ui.peekSince.map { min($0, s.phaseSince) } ?? s.phaseSince
         ui.peekGeneration += 1
         peekClock.start(duration: duration, at: t)
         peekWork?.cancel()
@@ -615,7 +644,7 @@ final class IslandController: NSObject {
 
     /// The bottom-left of the gear, in the host view's coordinates.
     private func gearAnchor(in host: NSView) -> NSPoint {
-        let rect = ui.targets.first { $0.target == .settings }?.rect
+        let rect = ui.targets.first { $0.target == .settings(.open) }?.rect
             ?? CGRect(x: bodyRect.maxX - 40, y: 0, width: 28, height: ui.notch.height)
         return NSPoint(x: rect.minX, y: host.isFlipped ? rect.maxY : host.bounds.height - rect.maxY)
     }
@@ -654,7 +683,7 @@ final class IslandController: NSObject {
         item(codex.installTitle, #selector(menuCodexInstall))
         item("Remove Codex Hooks", #selector(menuCodexUninstall), enabled: codex.installed)
         menu.addItem(.separator())
-        item("Chime When Agents Need You", #selector(menuSound), on: Prefs.sound)
+        item("Play Sounds", #selector(menuSound), on: soundStore.settings.enabled)
         item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
         item("Open at Login", #selector(menuLogin), on: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
@@ -672,7 +701,7 @@ final class IslandController: NSObject {
 
     @objc private func menuCodexUninstall() { codexHooks.uninstall() }
 
-    @objc private func menuSound() { Prefs.sound.toggle() }
+    @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
 
     @objc private func menuHover() { Prefs.hoverOpen.toggle() }
 
@@ -698,21 +727,6 @@ enum Prefs {
         // On unless the user switched it off: a stored value always wins over the default.
         get { UserDefaults.standard.object(forKey: "hoverOpen") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "hoverOpen") }
-    }
-
-    static var sound: Bool {
-        get { UserDefaults.standard.bool(forKey: "sound") }
-        set { UserDefaults.standard.set(newValue, forKey: "sound") }
-    }
-}
-
-enum Chime {
-    enum Kind { case attention, done }
-
-    static func play(_ kind: Kind) {
-        guard let sound = NSSound(named: kind == .attention ? "Glass" : "Tink") else { return }
-        sound.volume = kind == .attention ? 0.4 : 0.25
-        sound.play()
     }
 }
 

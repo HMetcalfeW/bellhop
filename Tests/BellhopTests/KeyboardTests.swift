@@ -64,7 +64,7 @@ import Testing
 
     @Test func onlyRowsAreKeyboardReachable() {
         for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore] { #expect(KeyPolicy.isRow(t)) }
-        for t in [IslandTarget.open, .settings] { #expect(!KeyPolicy.isRow(t)) }
+        for t in [IslandTarget.open, .settings(.open)] { #expect(!KeyPolicy.isRow(t)) }
     }
 
     @Test(arguments: [
@@ -223,7 +223,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
             TargetFrame(target: .jump("b"), rect: CGRect(x: 0, y: 100, width: 300, height: 56)),
             TargetFrame(target: .jump("a"), rect: CGRect(x: 0, y: 40, width: 300, height: 56)),
             TargetFrame(target: .open, rect: CGRect(x: 0, y: 0, width: 300, height: 20)),
-            TargetFrame(target: .settings, rect: CGRect(x: 280, y: 2, width: 28, height: 28)),
+            TargetFrame(target: .settings(.open), rect: CGRect(x: 280, y: 2, width: 28, height: 28)),
         ]
         rig.controller.ui.listRegion = CGRect(x: 0, y: 36, width: 340, height: 400)
         let ui = rig.controller.ui
@@ -338,7 +338,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 @Suite struct SettingsMenuTests {
     @Test func gearBuildsTheWholeMenuAndKeepsTheIslandOpen() throws {
         let rig = Rig()
-        rig.controller.perform(.settings)
+        rig.controller.perform(.settings(.open))
         let menu = try #require(rig.menus.value.first)
         #expect(rig.menus.value.count == 1)
         #expect(rig.controller.ui.mode == .expanded)
@@ -352,7 +352,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
             "Codex hooks: not installed",
             "Install Codex Hooks",
             "Remove Codex Hooks",
-            "Chime When Agents Need You",
+            "Play Sounds",
             "Open on Hover",
             "Open at Login",
             "Quit Bellhop",
@@ -361,7 +361,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func rightClickAndGearUseTheSameBuilder() {
         let rig = Rig()
-        rig.controller.perform(.settings)
+        rig.controller.perform(.settings(.open))
         let fromGear = rig.titles(rig.menus.value[0])
         #expect(fromGear == rig.titles(rig.controller.makeMenu()))
     }
@@ -419,8 +419,8 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func settingsIsAnInertClickTargetNeverACloseOrToggle() {
         // Past the guard it performs; it never expands, and the controller never collapses for it.
-        let input = ClickInput(shown: .expanded, target: .settings, clickCount: 1, sinceOpen: 1)
-        #expect(InteractionPolicy.click(input) == .perform(.settings))
+        let input = ClickInput(shown: .expanded, target: .settings(.open), clickCount: 1, sinceOpen: 1)
+        #expect(InteractionPolicy.click(input) == .perform(.settings(.open)))
     }
 
     @Test func gearClickThroughThePolicyLeavesTheIslandOpen() {
@@ -428,17 +428,52 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         let gear = CGRect(x: 450, y: 8, width: 24, height: 24)
         rig.controller.ui.listRegion = CGRect(x: 0, y: 48, width: 500, height: 200)
         rig.controller.ui.targets = [
-            TargetFrame(target: .settings, rect: gear),
+            TargetFrame(target: .settings(.open), rect: gear),
             TargetFrame(target: .jump("scrolled"), rect: gear),
         ]
         let point = CGPoint(x: gear.midX, y: gear.midY)
         let target = rig.controller.hit(point)
-        #expect(target == .settings)
+        #expect(target == .settings(.open))
         let input = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 1)
         if case .perform(let action) = InteractionPolicy.click(input) { rig.controller.perform(action) }
         #expect(rig.controller.ui.mode == .expanded)
         #expect(rig.menus.value.count == 1)
+        // A row scrolled out of the list is not hittable; the gear, outside the list, still is.
         rig.controller.ui.targets.removeFirst()
         #expect(rig.controller.hit(point) == nil)
+    }
+
+    @Test func gearClickedTwiceThroughThePolicyPopsTheMenuTwiceAndStaysOpen() {
+        let rig = Rig()
+        let gear = CGRect(x: 450, y: 8, width: 24, height: 24)
+        rig.controller.ui.listRegion = CGRect(x: 0, y: 48, width: 500, height: 200)
+        rig.controller.ui.targets = [TargetFrame(target: .settings(.open), rect: gear)]
+        let point = CGPoint(x: gear.midX, y: gear.midY)
+        for clickCount in 1...2 {  // a fast second click is a double click; the gear still answers
+            let input = ClickInput(shown: .expanded, target: rig.controller.hit(point), clickCount: clickCount, sinceOpen: 1)
+            guard case .perform(let action) = InteractionPolicy.click(input) else {
+                Issue.record("click \(clickCount) was not performed")
+                return
+            }
+            rig.controller.perform(action)
+        }
+        #expect(rig.menus.value.count == 2)
+        #expect(rig.controller.ui.mode == .expanded)
+    }
+
+    @Test func gearClickedTwiceWithASettingsActionReceiverDeliversTwoActionsAndStaysOpen() {
+        let rig = Rig()
+        var actions: [SettingsAction] = []
+        rig.controller.settingsAction = { actions.append($0) }
+        let gear = CGRect(x: 450, y: 8, width: 24, height: 24)
+        rig.controller.ui.targets = [TargetFrame(target: .settings(.open), rect: gear)]
+        let point = CGPoint(x: gear.midX, y: gear.midY)
+        for clickCount in 1...2 {
+            let input = ClickInput(shown: .expanded, target: rig.controller.hit(point), clickCount: clickCount, sinceOpen: 1)
+            if case .perform(let action) = InteractionPolicy.click(input) { rig.controller.perform(action) }
+        }
+        #expect(actions == [.open, .open])
+        #expect(rig.menus.value.isEmpty)
+        #expect(rig.controller.ui.mode == .expanded)
     }
 }

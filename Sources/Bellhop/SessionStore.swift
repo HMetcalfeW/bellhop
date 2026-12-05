@@ -81,7 +81,10 @@ final class SessionStore {
         }
 
         var s = sessions[id] ?? AgentSession(id: id, at: ts)
-        if ts < s.updatedAt { return }  // hooks can race; drop stale ones
+        if ts < s.updatedAt {  // hooks can race; drop stale ones
+            if name == "SubagentStop" { endOvertakenSubagent(&s, ev) }
+            return
+        }
         metadataRevision += 1
         let revision = metadataRevision
         let old = s.phase
@@ -199,6 +202,17 @@ final class SessionStore {
 
     private final class Flag: @unchecked Sendable { var value = false }
 
+    /// A subagent's `SubagentStop` comes from its own loop and can arrive after the main thread's
+    /// `Stop`, whose snapshot still lists it. Dropping it would leave the session held at working
+    /// with no sound until the subagent expires, so it is applied even though it is older.
+    private func endOvertakenSubagent(_ s: inout AgentSession, _ ev: [String: Any]) {
+        guard let agent = AgentSession.agentID(ev), let id = ev["session_id"] as? String else { return }
+        let old = s.phase
+        guard s.endSubagent(agent) else { return }
+        sessions[id] = s
+        if !restored.contains(id), old != s.phase { onTransition?(s, old) }
+    }
+
     func loadSpool() {
         let files = (try? FileManager.default.contentsOfDirectory(at: Paths.spool, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "json" {
@@ -240,13 +254,13 @@ final class SessionStore {
     }
 
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
-    /// Ending that hold is a real your-turn moment, except for sessions only replayed from the spool.
+    /// This is housekeeping, not a your-turn moment: it is late by up to the expiry, so it neither
+    /// sounds nor peeks.
     private func expireSubagents(now: Date) {
         for (id, s) in sessions where !s.subagents.isEmpty {
             var next = s
             guard next.expireSubagents(now: now) else { continue }
             sessions[id] = next
-            if !restored.contains(id), next.phase != s.phase { onTransition?(next, s.phase) }
         }
     }
 

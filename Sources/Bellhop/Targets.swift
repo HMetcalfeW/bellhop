@@ -11,16 +11,17 @@ enum IslandTarget: Hashable {
     case resume(String)    // history session id
     case installHooks
     case showMore          // expands the history list
-    case settings          // the gear in the open header: pops up the Bellhop menu; never closes the island
+    case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
 
-    /// Only scrolling rows are clipped to the list viewport during hit resolution.
+    /// Whether this target is a row of the scrolling list, so a row scrolled out of view cannot
+    /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
         case .jump, .resume, .installHooks, .showMore: true
-        case .open, .settings: false
+        case .open: false
+        case .settings(let action): action.inList
         }
     }
-
 }
 
 struct TargetFrame: Equatable {

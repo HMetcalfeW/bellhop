@@ -31,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        UserDefaults.standard.register(defaults: ["sound": true, "hoverOpen": true])
+        UserDefaults.standard.register(defaults: ["hoverOpen": true])
 
         Paths.ensure()
         store.titleLookup = TitleLookup.resolve

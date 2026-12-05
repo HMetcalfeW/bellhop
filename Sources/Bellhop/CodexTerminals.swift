@@ -1,0 +1,139 @@
+import AppKit
+import Darwin
+import Foundation
+
+/// Finds the terminal a Codex session's TUI runs in. Codex hooks fire inside a shared app-server
+/// daemon, so a hook envelope carries the daemon's pid, no tty and the daemon's environment:
+/// none of it says where the session lives. The TUI is a separate `codex` process with a tty,
+/// found here by its argv (`codex resume <id>`) or, failing that, by working directory and by
+/// when it started against when the thread was created. Read-only: nothing is signalled.
+enum CodexTerminals {
+    /// One `codex` process, as far as matching needs it.
+    struct Proc: Equatable {
+        var pid: Int32
+        var comm = "codex"
+        /// "ttys005"; empty for a process without a terminal.
+        var tty: String
+        var started: Date
+        var argv: [String]
+        var cwd: String
+    }
+
+    /// Where a session's TUI runs.
+    struct Terminal: Equatable {
+        var pid: Int32
+        var tty: String
+        /// The GUI app that hosts the TUI, from its own ancestry or environment; nil when unknown.
+        var bundle: String?
+        /// The TUI's own environment, only the keys the jump needs (tmux, wezterm, kitty).
+        var env: [String: String] = [:]
+    }
+
+    /// Everything `locate` reads from the machine, so tests can feed fixtures.
+    struct Sources {
+        var processes: () -> [Proc]
+        var parents: () -> [Int32: Int32]
+        /// The bundle id of the GUI app with this pid, nil for anything else.
+        var appBundle: (_ pid: Int32) -> String?
+        var environment: (_ pid: Int32) -> [String: String]?
+
+        static let live = Sources(
+            processes: { liveProcesses() },
+            parents: { ProcessTree.parentTable() },
+            appBundle: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
+            environment: { ProcessTree.environment(of: $0) }
+        )
+    }
+
+    /// How long after the thread's creation a TUI may have started and still be its TUI. A TUI
+    /// starts before its thread exists, but the clocks of the two timestamps differ slightly.
+    static let startSlack: TimeInterval = 5
+    static let envKeys = ["TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "TERM_PROGRAM", "__CFBundleIdentifier"]
+
+    /// The terminal running the TUI of this thread, or nil when no TUI can be tied to it.
+    static func locate(threadID: String, cwd: String, origin: CodexOrigin, sources: Sources = .live) -> Terminal? {
+        guard let tui = pick(threadID: threadID, cwd: cwd, origin: origin, from: sources.processes()) else { return nil }
+        let env = sources.environment(tui.pid) ?? [:]
+        let ancestors = ProcessTree.ancestors(of: tui.pid, parents: sources.parents())
+        let bundle = ancestors.lazy.compactMap { sources.appBundle($0) }.first ?? env["__CFBundleIdentifier"]
+        return Terminal(pid: tui.pid, tty: tui.tty, bundle: bundle, env: env.filter { envKeys.contains($0.key) })
+    }
+
+    // MARK: Matching
+
+    /// The TUI process for a thread: the one whose argv names the thread, else the newest TUI in
+    /// the thread's directory that started no later than the thread was created, else (only for
+    /// a session known to be the CLI) the one TUI left in that directory even if it started later.
+    /// An unknown origin gets no guess: a wrong tab is worse than falling back to the app.
+    static func pick(threadID: String, cwd: String, origin: CodexOrigin, from processes: [Proc]) -> Proc? {
+        let id = threadID.lowercased()
+        let tuis = processes.filter(isTUI)
+        if let named = tuis.filter({ $0.argv.contains { $0.lowercased() == id } }).max(by: { $0.started < $1.started }) {
+            return named
+        }
+        let here = normalized(cwd)
+        let candidates = tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
+        if let created = creationTime(ofThread: id) {
+            let latest = created.addingTimeInterval(startSlack)
+            if let match = candidates.filter({ $0.started <= latest }).max(by: { $0.started < $1.started }) {
+                return match
+            }
+        }
+        return origin == .cli && candidates.count == 1 ? candidates[0] : nil
+    }
+
+    /// A `codex` process with a terminal that is not the app-server or its daemon.
+    static func isTUI(_ p: Proc) -> Bool {
+        p.comm == "codex" && !p.tty.isEmpty
+            && !p.argv.contains { $0 == "app-server" || $0 == "daemon" || $0.hasPrefix("--listen") }
+    }
+
+    /// The first 48 bits of a UUIDv7 are its creation time in Unix milliseconds. Nil for any other id.
+    static func creationTime(ofThread id: String) -> Date? {
+        let hex = Array(id.replacingOccurrences(of: "-", with: ""))
+        guard hex.count == 32, hex[12] == "7", let ms = UInt64(String(hex[..<12]), radix: 16) else { return nil }
+        return Date(timeIntervalSince1970: Double(ms) / 1000)
+    }
+
+    private static func names(otherThanThread id: String, in arg: String) -> Bool {
+        isUUID(arg) && arg.lowercased() != id
+    }
+
+    private static func isUUID(_ s: String) -> Bool {
+        let parts = s.split(separator: "-", omittingEmptySubsequences: false)
+        return parts.map(\.count) == [8, 4, 4, 4, 12] && parts.allSatisfy { $0.allSatisfy(\.isHexDigit) }
+    }
+
+    private static func normalized(_ path: String) -> String {
+        (path as NSString).resolvingSymlinksInPath
+    }
+
+    // MARK: The live process table
+
+    /// Every `codex` process that has a terminal. argv and directory are read only for those.
+    static func liveProcesses() -> [Proc] {
+        ProcessTree.kernelProcesses().compactMap { info in
+            guard commName(info) == "codex", let tty = ttyName(info), let argv = ProcessTree.arguments(of: info.kp_proc.p_pid)
+            else { return nil }
+            let pid = info.kp_proc.p_pid
+            let start = info.kp_proc.p_starttime
+            return Proc(pid: pid, tty: tty,
+                        started: Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000),
+                        argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "")
+        }
+    }
+
+    private static func commName(_ info: kinfo_proc) -> String {
+        var comm = info.kp_proc.p_comm
+        return withUnsafePointer(to: &comm) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { String(cString: $0) }
+        }
+    }
+
+    /// "ttys005" for the controlling terminal; nil when the process has none.
+    private static func ttyName(_ info: kinfo_proc) -> String? {
+        let dev = info.kp_eproc.e_tdev
+        guard dev != -1, let name = devname(dev, mode_t(S_IFCHR)) else { return nil }
+        return String(cString: name)
+    }
+}
