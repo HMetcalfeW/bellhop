@@ -265,6 +265,10 @@ enum SurfaceModel {
     /// How far above the panel's bottom edge the last text row's glyphs sit.
     static let lastTextRowInset: CGFloat = 34
 
+    /// Needs-you's digits read as a strip of noise along the bottom edge, so that palette ends in
+    /// its plain gradient; the others keep their texture in the floor.
+    static func drawsFloorTexture(_ s: Swatch) -> Bool { s.texture != .digits }
+
     static func bandHeight(body: CGFloat) -> CGFloat { min(horizonBandMax, horizonBandShare * body) }
 
     /// The colour of the horizon `fromBottom` pt above the bottom edge, over black.
@@ -456,7 +460,7 @@ private struct HorizonLayer: View {
                 GrainLayer(opacity: SurfaceModel.grainAmount)
                     .frame(height: band)
                     .mask(LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom))
-                if floor > 0 {
+                if floor > 0, SurfaceModel.drawsFloorTexture(phase.swatch) {
                     TextureFloor(swatch: phase.swatch, animated: animated)
                         .frame(height: floor)
                         .mask(LinearGradient(colors: [.clear, .white.opacity(0.9)], startPoint: .top, endPoint: .bottom))
@@ -568,7 +572,7 @@ struct RowWash: View {
     }
 }
 
-// MARK: - Wing dots, rim and fuse
+// MARK: - Wing dots and fuse
 
 /// A flat 5 or 6 pt dot in the phase's tint. Working dots breathe, a pulsing one carries a ring.
 struct StateDot: View {
@@ -597,33 +601,6 @@ struct StateDot: View {
             }
         }
         .frame(width: side, height: side)
-    }
-}
-
-/// The 1.5 pt lit rim along the bottom of the wings, in the dominant state's palette.
-struct WingRim: View {
-    let phase: Phase
-    let wing: CGFloat
-    @Environment(\.bellhopSnapshot) private var snapshot
-    @Environment(\.bellhopAnimate) private var animate
-
-    var body: some View {
-        if snapshot {
-            GeometryReader { geo in
-                let stops = WingRimLayer.stops(wing: wing, width: geo.size.width)
-                let lit = phase.tint, mid = phase.swatch.washStops[1]
-                UnevenRoundedRectangle(bottomLeadingRadius: Motion.radiusCollapsed, bottomTrailingRadius: Motion.radiusCollapsed,
-                                       style: .continuous)
-                    .strokeBorder(LinearGradient(
-                        stops: stops.map { .init(color: ($0.tint ? lit : mid).opacity($0.alpha), location: $0.location) },
-                        startPoint: .leading, endPoint: .trailing), lineWidth: WingRimLayer.lineWidth)
-                    .mask(LinearGradient(stops: [.init(color: .clear, location: 0.45), .init(color: .white, location: 0.8)],
-                                         startPoint: .top, endPoint: .bottom))
-            }
-        } else {
-            WingRimLayer(tintHex: phase.tintHex, midHex: phase.swatch.washHex[1], wing: wing,
-                         breathing: animate && phase == .attention)
-        }
     }
 }
 

@@ -16,8 +16,12 @@ final class IslandUI {
     var peekID: String?
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
+    /// When the alert that opened the current peek series began; `PeekPolicy` counts alerts from it.
+    var peekSince: Date?
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
+    /// The settings view replaces the session list. The mode stays `.expanded`.
+    var settingsOpen = false
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
     var hooksInstalled = true
@@ -29,6 +33,8 @@ final class IslandUI {
     /// Hit-testing inputs. Not observed: they change on every layout pass.
     @ObservationIgnored var targets: [TargetFrame] = []
     @ObservationIgnored var listRegion: CGRect?
+    /// Frames of the text field and drag strips, whose mouse-downs go to AppKit.
+    @ObservationIgnored var nativeRegions: [NativeRegion] = []
     @ObservationIgnored var onFrame: ((CGSize, IslandMode) -> Void)?
 }
 
@@ -53,19 +59,24 @@ struct SessionGroup: Identifiable {
     var id: String { title }
 }
 
-/// Each row's section, slot and height when the pointer entered the open island. While it
-/// holds, existing hit targets stay put as phases change; new sessions append and removed ones vanish.
+/// Each row's section, slot, height and meta placement when the pointer entered the open island.
+/// While it holds, existing hit targets stay put as phases change; new sessions append and removed
+/// ones vanish. The placement is frozen with the height because the height includes the meta line:
+/// a row that drew its meta somewhere else than its frozen height assumed would clip or gap.
 struct FrozenOrder: Equatable {
     var sections: [String: String] = [:]
     var slots: [String: Int] = [:]
     var heights: [String: CGFloat] = [:]
+    var placements: [String: RowText.MetaPlacement] = [:]
 
     init(_ groups: [SessionGroup]) {
+        let labels = RowLabels(groups.flatMap(\.sessions))
         var slot = 0
         for g in groups {
             for s in g.sessions {
                 sections[s.id] = g.title
-                heights[s.id] = Metrics.rowHeight(s)
+                heights[s.id] = Metrics.rowHeight(s, labels: labels)
+                placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
                 slots[s.id] = slot
                 slot += 1
             }
@@ -122,11 +133,29 @@ enum Metrics {
 
     /// 58 pt; 80 with option hints or a command; 78 with a child line. Hints win over the child
     /// line, and the peek never shows one.
-    static func rowHeight(_ s: AgentSession, peek: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
+    static func rowHeight(_ s: AgentSession, peek: Bool = false, labels: RowLabels? = nil,
+                          frozen: FrozenOrder? = nil) -> CGFloat {
         if !peek, let height = frozen?.heights[s.id] { return height }
-        if s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention }
-        return !peek && hasChildren(s) ? rowBase + childLine : rowBase
+        let extra = labels.map { RowMeasure.plan(s, labels: $0, peek: peek).placement == .below } == true ? metaLine : 0
+        if s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention + extra }
+        return (!peek && hasChildren(s) ? rowBase + childLine : rowBase) + extra
     }
+
+    /// Where a row draws its meta: the frozen placement while the row's height is frozen (the
+    /// peek is never frozen), else the live plan's.
+    static func metaPlacement(_ s: AgentSession, peek: Bool, labels: RowLabels, frozen: FrozenOrder?) -> RowText.MetaPlacement {
+        if !peek, frozen?.heights[s.id] != nil, let placement = frozen?.placements[s.id] { return placement }
+        return RowMeasure.plan(s, labels: labels, peek: peek).placement
+    }
+
+    /// The meta on its own line under a title that has no room beside it.
+    static let metaLine: CGFloat = 14
+    /// The width a row's title column has: the row less the list inset, the row inset, the mark
+    /// and, in the list, the state column.
+    static let textColumn: CGFloat = expandedWidth - 2 * 10 - 2 * 10 - markColumn - 12 - 64 - 12
+    static let peekTextColumn: CGFloat = peekWidth - 2 * 10 - 2 * 10 - markColumn - 12
+    /// A Recent row's title and meta share the width the mark leaves.
+    static let historyColumn: CGFloat = expandedWidth - 2 * 10 - 2 * 10 - markColumn - 12 - 8
 
     static let sectionOrder = ["Needs you", "Your turn", "Working"]
 
@@ -160,8 +189,9 @@ enum Metrics {
     /// Full height of the scrolling content: every header, row and gap.
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry], hooksInstalled: Bool,
                               historyExpanded: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
+        let labels = RowLabels(ss)
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
-            sectionHeader + g.sessions.map { rowHeight($0, frozen: frozen) }.reduce(0, +)
+            sectionHeader + g.sessions.map { rowHeight($0, labels: labels, frozen: frozen) }.reduce(0, +)
         }
         if ss.isEmpty { blocks.append(noticeRow + (hooksInstalled ? 0 : hooksRow)) }
         let recent = historyRows(hist, expanded: historyExpanded)
@@ -184,9 +214,12 @@ enum Metrics {
             if ss.isEmpty || RowText.isQuiet(ss, now: now) { return CGSize(width: n.width, height: n.height) }
             return CGSize(width: n.width + 2 * wing, height: n.height)
         case .peek:
-            let row = ss.first { $0.id == ui.peekID }.map { rowHeight($0, peek: true) } ?? rowBase
+            let labels = RowLabels(ss)
+            let row = ss.first { $0.id == ui.peekID }.map { rowHeight($0, peek: true, labels: labels) } ?? rowBase
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
+            // One fixed size for every settings route, whatever the sessions or history.
+            if ui.settingsOpen { return CGSize(width: expandedWidth, height: n.height + SettingsLayout.height) }
             let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyExpanded: ui.historyExpanded, frozen: ui.frozen)
             return CGSize(width: expandedWidth, height: n.height + list + footer)
         }
@@ -203,7 +236,7 @@ enum Metrics {
     static func panelSize(notch: CGSize) -> CGSize {
         CGSize(
             width: expandedWidth + 2 * ear(.expanded) + 2 * shadowSide,
-            height: notch.height + maxList + footer + shadowBelow
+            height: notch.height + max(maxList + footer, SettingsLayout.height) + shadowBelow
         )
     }
 
@@ -271,7 +304,9 @@ struct IslandView: View {
         let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(mode))
         let spring = mode == .collapsed ? Motion.close : Motion.open
         // Hover is acknowledged by drawing the shape wider; layout and the hit rect stay put.
-        let grow = mode == .collapsed && ui.hovering ? Motion.hoverGrow : 0
+        // The collapsed island is also drawn a hair wider than the hardware, so no seam of menu bar
+        // shows between it and the notch's edge.
+        let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : Motion.notchBleed) : 0
         let animate = !snapshot && !reduceMotion && !ui.occluded
         let quiet = RowText.isQuiet(sessions, now: now)
 
@@ -291,6 +326,7 @@ struct IslandView: View {
             .background { if !snapshot { OcclusionReader(ui: ui) } }
             .onPreferenceChange(TargetFramesKey.self) { ui.targets = $0 }
             .onPreferenceChange(ListRegionKey.self) { ui.listRegion = $0 }
+            .onPreferenceChange(NativeRegionsKey.self) { ui.nativeRegions = $0 }
             .onChange(of: IslandReport(size: frame, mode: mode), initial: true) {
                 ui.onFrame?(frame, mode)
             }
@@ -382,9 +418,6 @@ struct CollapsedView: View {
             }
         }
         .frame(height: ui.notch.height)
-        .background {
-            if lit, let d = Metrics.dominant(sessions) { WingRim(phase: d, wing: Metrics.wing) }
-        }
     }
 }
 
@@ -422,7 +455,7 @@ struct HeaderBar: View {
                 if let right = RowText.headerRight(sessions) {
                     GradientWord(text: right.text, phase: right.phase)
                 }
-                SettingsGear(hot: ui.hovered == .settings)
+                SettingsGear(hot: ui.hovered == .settings(.open))
             }
         }
         .padding(.leading, 20)
@@ -446,7 +479,7 @@ struct SettingsGear: View {
             .contentShape(Rectangle())
             .animation(Motion.rowHover, value: hot)
             .accessibilityLabel("Settings")
-            .islandTarget(.settings)  // registered at the full 28 pt, before the padding below
+            .islandTarget(.settings(.open))  // registered at the full 28 pt, before the padding below
             .padding(.trailing, -6)  // the glyph, not the hit target, sits on the header's margin
     }
 }
@@ -459,7 +492,7 @@ struct PeekView: View {
 
     var body: some View {
         let s = session
-        let count = (s.phase == .attention || s.phase == .error) ? PeekPolicy.attentionCount(sessions) : 1
+        let count = PeekPolicy.peekCount(shown: s, since: ui.peekSince, in: sessions)
         let band = RowText.peekBand(s, count: count)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -513,6 +546,37 @@ struct RowLabels {
         titles = resolvedTitles
         metas = SessionLabels.meta(sessions)
         disambiguated = Set(sessions.filter { resolvedTitles[$0.id] != nil && resolvedTitles[$0.id] != $0.displayTitle }.map(\.id))
+    }
+}
+
+/// Text widths as the rows draw them, so the layout rules in `RowText` can be applied to real fonts.
+enum RowMeasure {
+    private static let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let metaFont = NSFont.systemFont(ofSize: 11)
+    private static let historyTitleFont = NSFont.systemFont(ofSize: 12)
+    /// SwiftUI sets a little wider than AppKit measures; erring wide only moves meta to its own line.
+    private static let slack: CGFloat = 4
+
+    static func width(_ text: String, _ font: NSFont) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: font]).width) + slack
+    }
+    static func title(_ text: String) -> CGFloat { width(text, titleFont) }
+    static func meta(_ text: String) -> CGFloat { width(text, metaFont) }
+    static func historyTitle(_ text: String) -> CGFloat { width(text, historyTitleFont) }
+
+    /// The meta plan; its placement is the frozen one while the row's height is frozen.
+    static func plan(_ s: AgentSession, labels: RowLabels, peek: Bool, frozen: FrozenOrder?) -> RowText.MetaPlan {
+        var plan = plan(s, labels: labels, peek: peek)
+        plan.placement = Metrics.metaPlacement(s, peek: peek, labels: labels, frozen: frozen)
+        return plan
+    }
+
+    static func plan(_ s: AgentSession, labels: RowLabels, peek: Bool) -> RowText.MetaPlan {
+        let m = labels.metas[s.id]
+        return RowText.metaPlan(
+            title: labels.titles[s.id] ?? "New session", harness: s.harnessLabel, model: s.modelLabel,
+            folder: m?.folder, branch: m?.branch, width: peek ? Metrics.peekTextColumn : Metrics.textColumn,
+            measureTitle: title, measureMeta: meta)
     }
 }
 
@@ -684,39 +748,38 @@ struct SessionRow: View {
         let s = session
         let hot = ui.hovered == .jump(s.id)
         let a = s.phase == .attention ? s.attention : nil
-        let rowHeight = Metrics.rowHeight(s, peek: inPeek, frozen: ui.frozen)
+        let rowHeight = Metrics.rowHeight(s, peek: inPeek, labels: labels, frozen: ui.frozen)
         let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
-        let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek)
-        let meta = RowText.liveMeta(labels.metas[s.id])
+        let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek, labels: labels)
+        let plan = RowMeasure.plan(s, labels: labels, peek: inPeek, frozen: ui.frozen)
+        let fullTitle = labels.titles[s.id] ?? "New session"
         let metaOpacity = RowText.metaOpacity(hot: hot, increasedContrast: contrast == .increased)
         HStack(alignment: .top, spacing: 12) {
             TaskMark(phase: s.phase, emoji: s.emoji, agent: s.agent, env: s.env)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(labels.titles[s.id] ?? "New session")
+                // The title has the first claim on the line; the meta sits beside it when both fit,
+                // else on its own line. Harness and model are never hidden.
+                HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
+                    Text(fullTitle)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white.opacity(s.displayTitle == nil ? 0.6 : 0.95))
                         .lineLimit(1)
                         .truncationMode(labels.disambiguated.contains(s.id) ? .middle : .tail)
-                        .layoutPriority(2)
-                    // Identity leads; harness and model yield before the title.
-                    Text(RowText.harnessText(s))
-                        .font(Theme.mono(10.5))
-                        .foregroundStyle(.white.opacity(contrast == .increased ? 0.55 : 0.45))
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                    if !meta.isEmpty {
-                        Text(meta)
-                            .font(Theme.mono(10.5))
-                            .foregroundStyle(.white.opacity(metaOpacity))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        .layoutPriority(3)
+                        .help(fullTitle)
+                    if plan.placement == .inline {
+                        MetaText(text: plan.text, opacity: metaOpacity)
                     }
                     Spacer(minLength: 0)
                 }
                 .frame(height: 16)
+                if plan.placement == .below {
+                    MetaText(text: plan.text, opacity: metaOpacity)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: Metrics.metaLine, alignment: .topLeading)
+                }
                 ActivityLine(activity: RowText.activity(s), tint: s.phase.tint)
                     .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
@@ -756,6 +819,21 @@ struct SessionRow: View {
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.jump(s.id))
         .modifier(Stagger(index: animateIn ? order : -1000))
+    }
+}
+
+/// A row's harness, model, folder and branch in small proportional type.
+struct MetaText: View {
+    let text: String
+    let opacity: Double
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(.white.opacity(opacity))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .layoutPriority(1)
     }
 }
 
@@ -872,7 +950,11 @@ struct HistoryRow: View {
 
     var body: some View {
         let hot = ui.hovered == .resume(entry.id)
-        let meta = RowText.historyMeta(entry, in: entries, relative: Self.relative(entry.lastActive))
+        let relative = Self.relative(entry.lastActive)
+        let meta = RowText.historyMetaText(
+            title: entry.title, full: RowText.historyMeta(entry, in: entries, relative: relative),
+            short: RowText.historyMetaShort(entry, relative: relative), width: Metrics.historyColumn,
+            measureTitle: RowMeasure.historyTitle, measureMeta: RowMeasure.meta)
         HStack(spacing: 12) {
             Text(entry.emoji)
                 .font(.system(size: 15))
@@ -884,11 +966,13 @@ struct HistoryRow: View {
                 .foregroundStyle(.white.opacity(0.75))
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(3)
+                .help(entry.title)
             Spacer(minLength: 8)
             ZStack(alignment: .trailing) {
                 Text(meta)
-                    .font(Theme.mono(10.5))
-                    .foregroundStyle(.white.opacity(contrast == .increased ? 0.55 : 0.38))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(contrast == .increased ? 0.65 : 0.5))
                     .opacity(hot ? 0 : 1)
                 Text("Resume").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).opacity(hot ? 1 : 0)
             }

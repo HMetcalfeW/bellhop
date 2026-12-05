@@ -14,6 +14,8 @@ enum Motion {
     static let hoverAckOpacityTo: Double = 1.0
     /// Points the shape is drawn wider on each side while hovered. The hit rect does not change.
     static let hoverGrow: CGFloat = 4
+    /// How far the collapsed island's black is drawn past each side of its layout width.
+    static let notchBleed: CGFloat = 1
     /// Points of exit hysteresis once the pointer is inside.
     static let hitHysteresis: CGFloat = 4
     static let dwell: TimeInterval = 0.12
@@ -77,8 +79,6 @@ enum Motion {
     static let shimmerBand: CGFloat = 120
     /// Share of a working row's width the shimmer sweeps across.
     static let shimmerSweep: CGFloat = 0.6
-    static let rimBreatheLow: Double = 0.6
-    static let rimBreatheHigh: Double = 1.0
     static let pulseRingScale: CGFloat = 2.3
     static let pulseRingOpacity: Double = 0.6
     static let shimmerAlpha: Double = 0.07
@@ -248,102 +248,6 @@ struct SignalDot: NSViewRepresentable {
                 ringLayer.add(group, forKey: "pulse")
             }
         }
-    }
-}
-
-/// The 1.5 pt rim along the bottom of the collapsed wings. `breathing` fades it 0.6 to 1.0.
-struct WingRimLayer: NSViewRepresentable {
-    var tintHex: String
-    var midHex: String
-    var wing: CGFloat
-    var breathing: Bool
-
-    func makeNSView(context: Context) -> RimView { RimView() }
-    func updateNSView(_ view: RimView, context: Context) { view.configure(self) }
-
-    final class RimView: NSView {
-        private let container = CALayer()
-        private let gradient = CAGradientLayer()
-        private let stroke = CAShapeLayer()
-        private let fade = CAGradientLayer()
-        private var config: WingRimLayer?
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            gradient.startPoint = CGPoint(x: 0, y: 0.5)
-            gradient.endPoint = CGPoint(x: 1, y: 0.5)
-            stroke.fillColor = nil
-            stroke.strokeColor = CGColor(gray: 0, alpha: 1)
-            stroke.lineWidth = WingRimLayer.lineWidth
-            gradient.mask = stroke
-            // y is up: opaque along the bottom, gone by 55 % of the height.
-            fade.colors = [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0)]
-            fade.locations = [0, 0.2, 0.55]
-            fade.startPoint = CGPoint(x: 0.5, y: 0)
-            fade.endPoint = CGPoint(x: 0.5, y: 1)
-            container.mask = fade
-            container.addSublayer(gradient)
-            layer?.addSublayer(container)
-        }
-        required init?(coder: NSCoder) { nil }
-
-        override func layout() {
-            super.layout()
-            withoutActions {
-                container.frame = bounds
-                fade.frame = bounds
-                gradient.frame = bounds
-                stroke.frame = bounds
-                let r = bounds.insetBy(dx: WingRimLayer.lineWidth / 2, dy: WingRimLayer.lineWidth / 2)
-                let rad = Motion.radiusCollapsed
-                let p = CGMutablePath()
-                p.move(to: CGPoint(x: r.minX, y: r.maxY))
-                p.addLine(to: CGPoint(x: r.minX, y: r.minY + rad))
-                p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.minX + rad, y: r.minY), radius: rad)
-                p.addLine(to: CGPoint(x: r.maxX - rad, y: r.minY))
-                p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.minY), tangent2End: CGPoint(x: r.maxX, y: r.minY + rad), radius: rad)
-                p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
-                stroke.path = p
-            }
-        }
-
-        func configure(_ c: WingRimLayer) {
-            config = c
-            withoutActions {
-                let stops = WingRimLayer.stops(wing: c.wing, width: max(bounds.width, c.wing * 2 + 8))
-                gradient.colors = stops.map { cgColor($0.hex(c), alpha: CGFloat($0.alpha)) }
-                gradient.locations = stops.map { NSNumber(value: $0.location) }
-            }
-            gradient.removeAllAnimations()
-            guard c.breathing else { return }
-            repeating("rim", from: Motion.rimBreatheLow, to: Motion.rimBreatheHigh, duration: Motion.breathePeriod / 2,
-                      reverses: true, on: gradient, keyPath: "opacity")
-        }
-    }
-
-    static let lineWidth: CGFloat = 1.5
-
-    /// Brightest at the outer ends, gone by `wing + 4` pt in, mirrored on the right.
-    struct Stop {
-        var tint: Bool  // false: the mid colour
-        var alpha: Double
-        var location: Double
-        func hex(_ c: WingRimLayer) -> String { tint ? c.tintHex : c.midHex }
-    }
-
-    static func stops(wing: CGFloat, width: CGFloat) -> [Stop] {
-        let f = Double(min(0.5, (wing + 4) / max(width, 1)))
-        return [
-            Stop(tint: true, alpha: 0.9, location: 0),
-            Stop(tint: true, alpha: 1, location: f * 0.3),
-            Stop(tint: false, alpha: 0.7, location: f * 0.7),
-            Stop(tint: false, alpha: 0, location: f),
-            Stop(tint: false, alpha: 0, location: 1 - f),
-            Stop(tint: false, alpha: 0.7, location: 1 - f * 0.7),
-            Stop(tint: true, alpha: 1, location: 1 - f * 0.3),
-            Stop(tint: true, alpha: 0.9, location: 1),
-        ]
     }
 }
 

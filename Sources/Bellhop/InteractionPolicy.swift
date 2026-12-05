@@ -23,6 +23,12 @@ enum InteractionPolicy {
         if i.shown == .collapsed { return .expand }
         guard let target = i.target else { return .none }
         if target == .open { return .expand }
+        // Settings controls survive fast repeated clicks (Play, rows); the guard still protects
+        // the gear from a click aimed at the notch.
+        if case .settings = target {
+            if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
+            return .perform(target)
+        }
         if i.clickCount > 1 { return .none }
         if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
         return .perform(target)
@@ -153,6 +159,9 @@ struct PeekClock {
         pausedRemaining = nil
     }
 
+    /// True while hover holds the peek open: the clock has no end until the pointer leaves.
+    var isPaused: Bool { pausedRemaining != nil }
+
     /// True when a transition arrives within `peekCoalesce` of the peek starting: it joins the
     /// current peek instead of restarting it.
     func coalesces(at t: TimeInterval) -> Bool {
@@ -169,12 +178,36 @@ enum PeekPolicy {
         return !coalescing
     }
 
-    static func replacement(for incoming: AgentSession, sessions: [AgentSession]) -> AgentSession {
-        sessions.filter { $0.phase.rank < incoming.phase.rank }
+    /// What a peek on a changed alert becomes: a more urgent alert that is fresh for the series
+    /// (began at or after `since`, which defaults to the changed alert's own start), else the
+    /// changed alert itself. A stale alert never comes back this way.
+    static func replacement(for incoming: AgentSession, sessions: [AgentSession], since: Date? = nil) -> AgentSession {
+        freshAlerts(in: sessions, since: since ?? incoming.phaseSince, excluding: incoming.id)
+            .filter { $0.phase.rank < incoming.phase.rank }
             .min { $0.phase.rank < $1.phase.rank } ?? incoming
     }
 
     static func attentionCount(_ sessions: [AgentSession]) -> Int {
         Set(sessions.filter { $0.phase == .attention || $0.phase == .error }.map(\.id)).count
+    }
+
+    // What a peek covers. A peek series starts when the island, collapsed, shows its first alert;
+    // `since` is when that alert began. Another alert belongs to the series only if it began at
+    // or after `since` ("fresh"). One that was already waiting then has been announced, or sits
+    // in the list, so it neither comes back when the shown alert resolves nor adds to the
+    // header's count. Both the re-peek and the count use this one rule.
+
+    static func isAlert(_ s: AgentSession) -> Bool { s.phase == .attention || s.phase == .error }
+
+    /// The alerts other than `id` that are fresh for the series, most urgent first when `sessions`
+    /// is in `SessionStore.ordered` order.
+    static func freshAlerts(in sessions: [AgentSession], since: Date, excluding id: String) -> [AgentSession] {
+        sessions.filter { $0.id != id && isAlert($0) && $0.phaseSince >= since }
+    }
+
+    /// The header's count for a peek on `shown`: itself and the fresh alerts beside it.
+    static func peekCount(shown: AgentSession, since: Date?, in sessions: [AgentSession]) -> Int {
+        guard isAlert(shown) else { return 1 }
+        return attentionCount([shown] + freshAlerts(in: sessions, since: since ?? shown.phaseSince, excluding: shown.id))
     }
 }

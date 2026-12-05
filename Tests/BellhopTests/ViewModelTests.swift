@@ -295,10 +295,10 @@ import Testing
     }
 
     @Test func metaIsDimmerAtRestBrighterOnHoverAndLiftedForIncreasedContrast() {
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: false) == 0.38)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: false) == 0.45)
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: true) == 0.55)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: true) == 0.55)
+        #expect(RowText.metaOpacity(hot: false, increasedContrast: false) == 0.5)
+        #expect(RowText.metaOpacity(hot: true, increasedContrast: false) == 0.6)
+        #expect(RowText.metaOpacity(hot: false, increasedContrast: true) == 0.65)
+        #expect(RowText.metaOpacity(hot: true, increasedContrast: true) == 0.65)
     }
 
     // MARK: Row freeze
@@ -372,6 +372,41 @@ import Testing
         row.attention = Attention(kind: .question, title: "Scope?", options: ["Global", "Project"])
         #expect(Metrics.rowHeight(row, frozen: frozen) == 78)
         #expect(Metrics.rowHeight(row) == 80)
+    }
+
+    @Test func theMetaPlacementIsFrozenWithTheHeightAndThawsWithIt() {
+        var row = working(tool: "Edit")
+        let before = FrozenOrder(Metrics.groups([row]))
+        let labels = RowLabels([row])
+        #expect(RowMeasure.plan(row, labels: labels, peek: false).placement == .inline)
+        #expect(before.placements[row.id] == .inline)
+        row.title = String(repeating: "a long title that cannot share its line ", count: 4)
+        let longLabels = RowLabels([row])
+        #expect(RowMeasure.plan(row, labels: longLabels, peek: false).placement == .below, "the live plan moved the meta down")
+        // Frozen: the height still assumes the meta beside the title, so the row draws it there.
+        #expect(Metrics.rowHeight(row, labels: longLabels, frozen: before) == Metrics.rowBase)
+        #expect(Metrics.metaPlacement(row, peek: false, labels: longLabels, frozen: before) == .inline)
+        #expect(RowMeasure.plan(row, labels: longLabels, peek: false, frozen: before).placement == .inline)
+        // Thawed: the live height and the live placement agree again.
+        #expect(Metrics.metaPlacement(row, peek: false, labels: longLabels, frozen: nil) == .below)
+        #expect(Metrics.rowHeight(row, labels: longLabels) == Metrics.rowBase + Metrics.metaLine)
+        // The peek is never frozen, and a row the freeze never saw is laid out live.
+        #expect(Metrics.metaPlacement(row, peek: true, labels: longLabels, frozen: before)
+            == RowMeasure.plan(row, labels: longLabels, peek: true).placement)
+        let newcomer = FrozenOrder(Metrics.groups([]))
+        #expect(Metrics.metaPlacement(row, peek: false, labels: longLabels, frozen: newcomer) == .below)
+    }
+
+    @Test func aFrozenBelowPlacementStaysBelowWhenTheLiveTitleShrinks() {
+        var row = working(tool: "Edit")
+        row.title = String(repeating: "a long title that cannot share its line ", count: 4)
+        let frozen = FrozenOrder(Metrics.groups([row]))
+        #expect(frozen.placements[row.id] == .below)
+        #expect(Metrics.rowHeight(row, frozen: frozen) == Metrics.rowBase + Metrics.metaLine)
+        row.title = "short"
+        let labels = RowLabels([row])
+        #expect(RowMeasure.plan(row, labels: labels, peek: false).placement == .inline)
+        #expect(RowMeasure.plan(row, labels: labels, peek: false, frozen: frozen).placement == .below)
     }
 
     @Test func frozenHeightKeepsPointerInNextRowWhenOptionsAppear() {

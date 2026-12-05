@@ -173,8 +173,8 @@ enum RowText {
     // MARK: Meta
 
     static func metaOpacity(hot: Bool, increasedContrast: Bool) -> Double {
-        if increasedContrast { return 0.55 }
-        return hot ? 0.45 : 0.38
+        if increasedContrast { return 0.65 }
+        return hot ? 0.6 : 0.5
     }
 
     /// What a live row shows after its title and harness: folder and branch, each only when it
@@ -193,6 +193,68 @@ enum RowText {
     }
 
     static func harnessText(_ s: AgentSession) -> String { harnessText(harness: s.harnessLabel, model: s.modelLabel) }
+
+    // MARK: Title and meta layout
+
+    static let metaSeparator = " · "
+    /// The space between a title and the meta that follows it on the same line.
+    static let metaGap: CGFloat = 8
+
+    enum MetaPlacement: Equatable { case inline, below }
+
+    /// What follows a live row's title: its parts in order, and whether they share the title's line.
+    struct MetaPlan: Equatable {
+        var parts: [String]
+        var placement: MetaPlacement
+        /// A separator between every pair of parts, never a bare space.
+        var text: String { parts.joined(separator: RowText.metaSeparator) }
+    }
+
+    /// harness · model · folder · branch. The harness is always there; the model when known.
+    static func metaParts(harness: String, model: String?, folder: String?, branch: String?) -> [String] {
+        var parts = [harness]
+        if let model, !model.isEmpty { parts.append(truncateMiddle(model, limit: modelLimit)) }
+        if let folder, !folder.isEmpty { parts.append(folder) }
+        if let branch, !branch.isEmpty { parts.append(branch) }
+        return parts
+    }
+
+    /// The title always wins its line. The full meta goes beside it when both fit; else the branch
+    /// goes, then the folder; if `harness · model` still does not fit beside the title, the meta
+    /// moves to its own line under it (again dropping branch, then folder, only to fit that line).
+    /// The harness and the model are never dropped. `width` is the text column; the measures give
+    /// the drawn width of a string in the title's and the meta's fonts.
+    static func metaPlan(title: String, harness: String, model: String?, folder: String?, branch: String?,
+                         width: CGFloat, measureTitle: (String) -> CGFloat,
+                         measureMeta: (String) -> CGFloat) -> MetaPlan {
+        let full = metaParts(harness: harness, model: model, folder: folder, branch: branch)
+        let essential = metaParts(harness: harness, model: model, folder: nil, branch: nil)
+        var choices = [full]
+        for dropped in [metaParts(harness: harness, model: model, folder: folder, branch: nil), essential]
+        where dropped != choices.last { choices.append(dropped) }
+
+        let titleWidth = measureTitle(title)
+        for parts in choices {
+            let text = parts.joined(separator: metaSeparator)
+            if titleWidth + metaGap + measureMeta(text) <= width { return MetaPlan(parts: parts, placement: .inline) }
+        }
+        for parts in choices where measureMeta(parts.joined(separator: metaSeparator)) <= width {
+            return MetaPlan(parts: parts, placement: .below)
+        }
+        return MetaPlan(parts: essential, placement: .below)
+    }
+
+    /// A Recent row's meta: the full text when it fits beside the title, else without the folder.
+    /// The harness, the model and the age stay.
+    static func historyMetaText(title: String, full: String, short: String, width: CGFloat,
+                                measureTitle: (String) -> CGFloat, measureMeta: (String) -> CGFloat) -> String {
+        measureTitle(title) + metaGap + measureMeta(full) <= width ? full : short
+    }
+
+    /// `historyMeta` without the folder.
+    static func historyMetaShort(_ e: HistoryEntry, relative: String) -> String {
+        [harnessText(harness: e.harnessLabel, model: e.modelLabel), relative].joined(separator: metaSeparator)
+    }
 
     /// `[harness · model · ][folder · ]3h ago` for a Recent row; the folder only when it varies
     /// across the rows listed.
