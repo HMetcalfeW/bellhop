@@ -562,6 +562,8 @@ import Testing
         let home = "/Users/x"
         var list = entries(4, agents: ["claude", "claude", "claude", "codex"], cwd: "\(home)/Projects")
         list[2].cwd = "\(home)/Projects/site"
+        list[3].origin = .cli
+        list[3].originator = "codex-tui"
         func meta(_ i: Int) -> String { RowText.historyMeta(list[i], in: list, relative: "3h ago", home: home) }
         #expect(meta(0) == "Claude Code · 3h ago")  // common folder
         #expect(meta(2) == "Claude Code · site · 3h ago")  // folder varies
@@ -583,6 +585,7 @@ import Testing
         var codex = AgentSession(id: "x", at: at(0))
         codex.agent = "codex"
         codex.model = "gpt-6.2-sol"
+        codex.originator = "codex-tui"
         #expect(RowText.harnessText(codex) == "Codex CLI · gpt-6.2-sol")
     }
 
@@ -592,6 +595,7 @@ import Testing
         #expect(RowText.harnessText(AgentSession(id: "c", at: at(0))) == "Claude Code")
         var codex = AgentSession(id: "x", at: at(0))
         codex.agent = "codex"
+        codex.originator = "codex-tui"
         #expect(RowText.harnessText(codex) == "Codex CLI")
     }
 
@@ -608,7 +612,8 @@ import Testing
     }
 
     @Test func historyRowsCarryTheHarnessOnTheirRightHandSide() {
-        let e = HistoryEntry(id: "h", agent: "codex", cwd: "/tmp/p", title: "t", lastActive: at(0))
+        let e = HistoryEntry(id: "h", agent: "codex", cwd: "/tmp/p", title: "t", lastActive: at(0),
+                           origin: .cli, originator: "codex-tui")
         let other = HistoryEntry(id: "h2", cwd: "/tmp/p", title: "u", lastActive: at(1))
         #expect(RowText.historyMeta(e, in: [e, other], relative: "3h ago") == "Codex CLI · 3h ago")
         #expect(RowText.historyMeta(e, in: [e], relative: "3h ago") == "Codex CLI · p · 3h ago")  // a lone row names its folder

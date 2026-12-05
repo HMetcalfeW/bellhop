@@ -139,7 +139,8 @@ enum Snapshot {
         func e(_ n: Int, _ proj: String, _ title: String, ago: TimeInterval, agent: String = "claude") -> HistoryEntry {
             HistoryEntry(id: String(format: "0a1b2c3d-0000-4000-8000-%012x", n), agent: agent,
                          cwd: proj.isEmpty ? projects : "\(projects)/\(proj)",
-                         title: title, lastActive: now.addingTimeInterval(-ago))
+                         title: title, lastActive: now.addingTimeInterval(-ago),
+                         origin: agent == "codex" ? .cli : .unknown, originator: agent == "codex" ? "codex-tui" : nil)
         }
         return [
             e(1, "", "Rename the hook installer flags", ago: 12 * 60),
@@ -159,6 +160,9 @@ enum Snapshot {
         let site = "\(projects)/site"
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.branchLookup = { $0 == site ? "hero-motion" : nil }
+        // The fixture's Codex session represents a terminal rollout.
+        store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
+        defer { store.detailsLookup = nil }
 
         let now = Date().timeIntervalSince1970
         /// `ago` is seconds before now; each session's events run oldest first.
