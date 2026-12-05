@@ -1,4 +1,36 @@
 import AppKit
+import os
+
+/// The jump's diagnostic trail: `.notice`, so it persists and `log show` finds it later. Session
+/// ids, ttys and bundle ids may go in; scripts, titles, prompts and environment values may not.
+enum JumpLog {
+    static let logger = Logger(subsystem: "dev.bellhop.app", category: "jump")
+
+    static func notice(_ message: String) {
+        logger.notice("\(message, privacy: .public)")
+    }
+
+    /// A target by kind, with a session id where it has one; a settings control's payload is left out.
+    static func describe(_ target: IslandTarget?) -> String {
+        switch target {
+        case nil: "none"
+        case .open?: "open"
+        case .jump(let id)?: "jump(\(id))"
+        case .resume(let id)?: "resume(\(id))"
+        case .installHooks?: "installHooks"
+        case .showMore?: "showMore"
+        case .settings?: "settings"
+        }
+    }
+
+    static func describe(_ action: ClickAction) -> String {
+        switch action {
+        case .none: "none"
+        case .expand: "expand"
+        case .perform(let t): "perform(\(describe(t)))"
+        }
+    }
+}
 
 /// Everything Jumper does to the outside world, so tests can record it instead of doing it.
 /// None of these calls may block the caller: the close animation runs on the same thread.
@@ -15,9 +47,11 @@ struct JumpIO {
     var log: (_ message: String) -> Void
     /// Finds the terminal running a Codex thread's TUI. The completion runs on the main queue,
     /// after the process table has been read off it. Without a lookup there is never a match.
-    var locateCodex: (_ threadID: String, _ cwd: String, _ origin: CodexOrigin,
+    var locateCodex: (_ threadID: String, _ cwd: String, _ lookup: CodexTerminals.Lookup,
                       _ completion: @escaping (CodexTerminals.Terminal?) -> Void) -> Void
         = { _, _, _, completion in completion(nil) }
+    /// Where the route taken is recorded.
+    var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
 
     static let live = JumpIO(
         run: { Run.detached($0, $1, completion: $2) },
@@ -46,9 +80,9 @@ struct JumpIO {
         codexBinary: { Jumper.liveCodexBinary() },
         gitRoot: { Git.root(for: $0) },
         log: { NSLog("Bellhop: %@", $0) },
-        locateCodex: { id, cwd, origin, completion in
+        locateCodex: { id, cwd, lookup, completion in
             DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.locate(threadID: id, cwd: cwd, origin: origin)
+                let found = CodexTerminals.locate(threadID: id, cwd: cwd, lookup: lookup)
                 DispatchQueue.main.async { completion(found) }
             }
         }
@@ -92,8 +126,13 @@ enum Jumper {
         }
         // The hook envelope of a Codex session describes the app-server daemon, not the TUI, so
         // the TUI is looked up first; the envelope is only a fallback.
-        io.locateCodex(s.id, s.cwd, s.origin) { found in
-            guard let found else { return jumpToApp(s, io: io) }
+        io.trace("jump session=\(s.id) agent=codex origin=\(s.origin): looking for its TUI")
+        io.locateCodex(s.id, s.cwd, .live(s.origin)) { found in
+            guard let found else {
+                io.trace("jump session=\(s.id): no TUI found, using the session's own terminal")
+                return jumpToApp(s, io: io)
+            }
+            io.trace("jump session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none")")
             focusTerminal(of: terminalSession(for: s.id, cwd: s.cwd, found: found), io: io)
         }
     }
@@ -112,6 +151,7 @@ enum Jumper {
 
     private static func jumpToApp(_ s: AgentSession, io: JumpIO) {
         if opensInVSCode(s, io: io) {
+            io.trace("jump session=\(s.id): route=vscode-url")
             openCodexThread(cwd: s.cwd, id: s.id, io: io)
             return
         }
@@ -125,25 +165,31 @@ enum Jumper {
         if inTmux { focusTmux(s, io: io) }
 
         let tty = s.tty.flatMap { t in !t.isEmpty && t.allSatisfy { $0.isLetter || $0.isNumber } ? t : nil }
-        let fallback = { focusApp(bundle: bundle, cwd: s.cwd, io: io) }
+        io.trace("jump session=\(s.id) bundle=\(bundle ?? "none") tty=\(tty ?? "none") tmux=\(inTmux)")
+        let fallback = {
+            io.trace("jump session=\(s.id): route=fallback-app bundle=\(bundle ?? "none")")
+            focusApp(bundle: bundle, cwd: s.cwd, io: io)
+        }
 
         switch bundle {
         case "com.apple.Terminal":
             if !inTmux, let tty {
-                runScript(terminalScript(tty), io: io) { found in if !found { fallback() } }
+                runScript(terminalScript(tty), route: "terminal-script", session: s.id, io: io) { found in if !found { fallback() } }
                 return
             }
         case "com.googlecode.iterm2":
             if !inTmux, let tty {
-                runScript(itermScript(tty), io: io) { found in if !found { fallback() } }
+                runScript(itermScript(tty), route: "iterm-script", session: s.id, io: io) { found in if !found { fallback() } }
                 return
             }
         case "com.github.wez.wezterm":
             if let pane = s.env["WEZTERM_PANE"] {
+                io.trace("jump session=\(s.id): route=wezterm pane=\(pane)")
                 runFirst(weztermPaths, ["cli", "activate-pane", "--pane-id", pane], io: io)
             }
         case "net.kovidgoyal.kitty":
             if let id = s.env["KITTY_WINDOW_ID"] {
+                io.trace("jump session=\(s.id): route=kitty window=\(id)")
                 runFirst(kittyPaths, ["@", "focus-window", "--match", "id:\(id)"], io: io)
             }
         default:
@@ -155,11 +201,16 @@ enum Jumper {
     /// Editors get their workspace folder (that focuses the window that already has it); any
     /// other app is just brought forward.
     static func focusApp(bundle: String?, cwd: String, io: JumpIO) {
-        guard let bundle else { return }
+        guard let bundle else {
+            io.trace("focus: no app bundle known, nothing to bring forward")
+            return
+        }
         guard editors.contains(bundle) else {
+            io.trace("focus: route=open-app bundle=\(bundle)")
             io.openApp(bundle, [])
             return
         }
+        io.trace("focus: route=vscode-workspace bundle=\(bundle)")
         let folder = io.gitRoot(cwd) ?? URL(fileURLWithPath: cwd)
         io.openApp(bundle, [folder])
     }
@@ -200,9 +251,14 @@ enum Jumper {
             return
         }
         if h.agent == CodexHistory.agent, h.origin != .vscode {
-            // A thread that is still open in a terminal is focused, not resumed a second time.
-            io.locateCodex(h.id, h.cwd, h.origin) { found in
-                guard let found else { return resumeCodex(h, io: io) }
+            // A thread that is still open in a terminal is focused, not resumed a second time, but only
+        // on exact proof that a TUI holds it: a closed thread must never focus an unrelated TUI.
+            io.locateCodex(h.id, h.cwd, .proofOnly) { found in
+                guard let found else {
+                    io.trace("resume session=\(h.id): no TUI holds this thread, resuming")
+                    return resumeCodex(h, io: io)
+                }
+                io.trace("resume session=\(h.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
                 focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io)
             }
         } else if h.agent == CodexHistory.agent {
@@ -232,6 +288,7 @@ enum Jumper {
 
     private static func resumeInTerminal(_ command: String, io: JumpIO) {
         let plan = resumePlan(terminalRunning: io.terminalRunning())
+        io.trace("resume: route=terminal-window plan=\(plan)")
         io.run(osascript, ["-e", resumeScript(plan, command: command)]) { code, output in
             if code != 0 { io.log("Terminal resume failed (\(code)): \(output)") }
         }
@@ -367,11 +424,23 @@ enum Jumper {
         """
     }
 
-    /// Runs a script that ends in `return true|false` through osascript and reports whether it said true.
-    static func runScript(_ source: String, io: JumpIO, completion: @escaping (Bool) -> Void) {
+    /// Runs a script that ends in `return true|false` through osascript and reports whether it said
+    /// true. Every caller falls back to the app when it did not, so the trace says so. The script
+    /// itself is never logged, and the output only briefly: an error can quote part of it.
+    static func runScript(_ source: String, route: String, session: String, io: JumpIO,
+                          completion: @escaping (Bool) -> Void) {
         io.run(osascript, ["-e", source]) { code, output in
-            completion(scriptFound(code: code, output: output))
+            let found = scriptFound(code: code, output: output)
+            io.trace("jump session=\(session): route=\(route) exit=\(code) output=\"\(traceText(output))\" found=\(found) fallback=\(!found)")
+            completion(found)
         }
+    }
+
+    /// The first 120 characters of a process's output on one line.
+    static func traceText(_ output: String) -> String {
+        let line = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isNewline).joined(separator: " ")
+        return String(line.prefix(120))
     }
 
     static func scriptFound(code: Int32, output: String) -> Bool {
@@ -383,7 +452,11 @@ enum Jumper {
     static func focusTmux(_ s: AgentSession, io: JumpIO) {
         guard let pane = s.env["TMUX_PANE"], let socket = s.env["TMUX"]?.split(separator: ",").first,
               let bin = tmuxPaths.first(where: io.isExecutable)
-        else { return }
+        else {
+            io.trace("jump session=\(s.id): route=tmux skipped, no pane, socket or tmux binary")
+            return
+        }
+        io.trace("jump session=\(s.id): route=tmux pane=\(pane)")
         let commands = [["switch-client", "-t", pane], ["select-window", "-t", pane], ["select-pane", "-t", pane]]
         runInOrder(bin, commands.map { ["-S", String(socket)] + $0 }[...], io: io)
     }

@@ -11,6 +11,7 @@ final class JumpRecorder {
     var urlCompletions: [(Bool) -> Void] = []
     var apps: [(bundle: String, urls: [URL])] = []
     var logs: [String] = []
+    var traces: [String] = []
     var executables: Set<String> = []
     var handlers: Set<String> = []
     var terminalIsRunning = false
@@ -27,7 +28,8 @@ final class JumpRecorder {
             terminalRunning: { self.terminalIsRunning },
             codexBinary: { self.codex },
             gitRoot: { self.roots[$0] },
-            log: { self.logs.append($0) }
+            log: { self.logs.append($0) },
+            trace: { self.traces.append($0) }
         )
     }
 
@@ -352,6 +354,50 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(!Jumper.scriptFound(code: 0, output: ""))
         #expect(!Jumper.scriptFound(code: 1, output: "true"))
         #expect(!Jumper.scriptFound(code: -1, output: ""))
+    }
+
+    @Test(arguments: [(Int32(0), "false\n"), (Int32(0), ""), (Int32(1), "execution error: not allowed (-1743)"), (Int32(-1), "")])
+    func runScriptReportsANonTrueResultAndSaysItFellBack(_ result: (code: Int32, output: String)) {
+        let rec = JumpRecorder()
+        var answers: [Bool] = []
+        Jumper.runScript("SCRIPT-BODY-MARKER", route: "terminal-script", session: "s1", io: rec.io) { answers.append($0) }
+        #expect(rec.runs.count == 1)
+        #expect(answers.isEmpty, "nothing is reported until osascript ends")
+        rec.finishRun(0, code: result.code, output: result.output)
+        #expect(answers == [false])
+        #expect(rec.traces.count == 1)
+        let trace = rec.traces[0]
+        #expect(trace.contains("session=s1") && trace.contains("route=terminal-script"))
+        #expect(trace.contains("exit=\(result.code)") && trace.contains("found=false") && trace.contains("fallback=true"))
+        #expect(!trace.contains("SCRIPT-BODY-MARKER"), "the script is never logged")
+    }
+
+    @Test func runScriptReportsATrueResultWithoutFallingBack() {
+        let rec = JumpRecorder()
+        var answers: [Bool] = []
+        Jumper.runScript("x", route: "iterm-script", session: "s2", io: rec.io) { answers.append($0) }
+        rec.finishRun(0, output: "true\n")
+        #expect(answers == [true])
+        #expect(rec.traces.first?.contains("found=true") == true)
+        #expect(rec.traces.first?.contains("fallback=false") == true)
+    }
+
+    @Test func theTracedOutputIsTrimmedOnOneLineAndShort() {
+        #expect(Jumper.traceText("  false \n") == "false")
+        #expect(Jumper.traceText("a\nb\n\nc") == "a b c")
+        #expect(Jumper.traceText(String(repeating: "x", count: 500)).count == 120)
+    }
+
+    @Test func aTerminalJumpTracesItsRouteAndWhyItFellBack() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live("s3", tty: "ttys004", env: ["__CFBundleIdentifier": "com.apple.Terminal", "OPENAI_API_KEY": "sk-secret"]),
+                    io: rec.io)
+        rec.finishRun(0, output: "false\n")
+        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
+        let all = rec.traces.joined(separator: "\n")
+        #expect(all.contains("session=s3") && all.contains("tty=ttys004") && all.contains("bundle=com.apple.Terminal"))
+        #expect(all.contains("route=terminal-script") && all.contains("route=fallback-app"))
+        #expect(!all.contains("sk-secret") && !all.contains("tell application"))
     }
 }
 

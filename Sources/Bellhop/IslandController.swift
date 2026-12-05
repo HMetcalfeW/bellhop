@@ -315,7 +315,9 @@ final class IslandController: NSObject {
             clickCount: clickCount,
             sinceOpen: openedAt.map { timestamp - $0 }
         )
-        switch InteractionPolicy.click(input) {
+        let action = InteractionPolicy.click(input)
+        JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
+        switch action {
         case .none: break
         case .expand: set(.expanded, opener: .click)
         case .perform(let t): perform(t)
@@ -327,7 +329,11 @@ final class IslandController: NSObject {
         case .open:
             if ui.mode != .expanded { set(.expanded, opener: .click) }
         case .jump(let id):
-            guard let s = store.sessions[id] else { return }
+            guard let s = store.sessions[id] else {
+                JumpLog.notice("jump session=\(id): no such live session")
+                return
+            }
+            JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
             jump(s)
         case .resume(let id):
             guard let h = history.entries.first(where: { $0.id == id }) else { return }
@@ -529,7 +535,7 @@ final class IslandController: NSObject {
         if ui.mode == .peek, ui.peekID == s.id {
             // The old alert has changed; announce its new phase afresh, preferring any
             // question that is still unresolved over an error or completion.
-            let next = PeekPolicy.replacement(for: s, sessions: store.ordered)
+            let next = PeekPolicy.replacement(for: s, sessions: store.ordered, since: ui.peekSince)
             presentPeek(next, at: t)
             return
         }
@@ -556,7 +562,8 @@ final class IslandController: NSObject {
     private func presentPeek(_ s: AgentSession, at t: TimeInterval) {
         let duration = PeekClock.duration(for: s.phase)
         ui.peekID = s.id
-        ui.peekSince = ui.peekSince.map { min($0, s.phaseSince) } ?? s.phaseSince
+        // The series start only ever stays or is set; a stale alert must not pull it earlier.
+        ui.peekSince = ui.peekSince ?? s.phaseSince
         ui.peekGeneration += 1
         peekClock.start(duration: duration, at: t)
         peekWork?.cancel()

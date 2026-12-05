@@ -12,6 +12,10 @@ private func tui(_ pid: Int32, tty: String = "ttys003", start: TimeInterval, cwd
     CodexTerminals.Proc(pid: pid, comm: comm, tty: tty, started: created.addingTimeInterval(start), argv: argv, cwd: cwd)
 }
 
+private func rollout(_ id: String) -> String {
+    "/Users/me/.codex/sessions/2026/12/05/rollout-2026-12-05T13-51-06-\(id).jsonl"
+}
+
 /// A UUIDv7 whose time field is `date`.
 private func uuid7(at date: Date) -> String {
     let hex = String(UInt64(date.timeIntervalSince1970 * 1000), radix: 16)
@@ -33,37 +37,51 @@ private func uuid7(at date: Date) -> String {
             tui(1, tty: "ttys001", start: -10, cwd: "/work/app"),
             tui(2, tty: "ttys005", start: -500, cwd: "/elsewhere", argv: ["codex", "resume", threadB]),
         ]
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: procs)?.pid == 2)
-        #expect(CodexTerminals.pick(threadID: threadB.uppercased(), cwd: "/work/app", origin: .cli, from: procs)?.pid == 2)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: procs)?.pid == 2)
+        #expect(CodexTerminals.pick(threadID: threadB.uppercased(), cwd: "/work/app", lookup: .live(.cli), from: procs)?.pid == 2)
     }
 
     @Test func forkNamingTheThreadMatchesToo() {
         let procs = [tui(7, start: 0, argv: ["codex", "fork", threadB])]
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/nowhere", origin: .cli, from: procs)?.pid == 7)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/nowhere", lookup: .live(.cli), from: procs)?.pid == 7)
     }
 
     @Test func twoTUIsInOneDirectoryAreToldApartByStartTime() {
         let older = tui(10, tty: "ttys002", start: -3600)
         let newer = tui(11, tty: "ttys003", start: -2)  // the TUI started 2 s before its thread
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [older, newer])?.pid == 11)
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [newer, older])?.pid == 11)
-        // A thread made between the two starts belongs to the older TUI.
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [older, newer])?.pid == 11)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [newer, older])?.pid == 11)
+        // A thread made 5 s after the older TUI started, long before the newer one, is the older one's.
         let id = uuid7(at: created.addingTimeInterval(-1800))
         #expect(CodexTerminals.creationTime(ofThread: id) == created.addingTimeInterval(-1800))
-        #expect(CodexTerminals.pick(threadID: id, cwd: "/work/app", origin: .cli, from: [older, newer])?.pid == 10)
+        let early = tui(10, tty: "ttys002", start: -1805)
+        #expect(CodexTerminals.pick(threadID: id, cwd: "/work/app", lookup: .live(.cli), from: [early, newer])?.pid == 10)
+    }
+
+    @Test func aTUIMustHaveStartedWithinTenSecondsBeforeTheThread() {
+        // Two TUIs keep the lone-TUI fallback out of it, so only the window decides.
+        func pid(_ before: TimeInterval) -> Int32? {
+            let procs = [tui(1, tty: "ttys001", start: -before), tui(2, tty: "ttys002", start: -7200)]
+            return CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: procs)?.pid
+        }
+        #expect(pid(0) == 1)
+        #expect(pid(9.9) == 1)
+        #expect(pid(10) == 1)
+        #expect(pid(10.1) == nil, "older than the window is not this thread's TUI, however old")
+        #expect(pid(3600) == nil)
     }
 
     @Test func aTUIThatStartedJustAfterTheThreadStillQualifies() {
         let procs = [tui(10, start: -3600), tui(11, start: 3)]
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: procs)?.pid == 11)
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [tui(10, start: -3600), tui(11, start: 30)])?.pid == 10)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: procs)?.pid == 11)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [tui(10, start: -3600), tui(11, start: 30)]) == nil)
     }
 
     @Test func aTUINamingAnotherThreadIsExcluded() {
         let other = tui(20, start: -1, argv: ["codex", "resume", threadA])
         let plain = tui(21, tty: "ttys004", start: -100)
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [other, plain])?.pid == 21)
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [other]) == nil)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [other, plain])?.pid == 21)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [other]) == nil)
     }
 
     @Test func theDaemonAndOtherNonTUIsAreExcluded() {
@@ -71,44 +89,71 @@ private func uuid7(at date: Date) -> String {
         let daemonWithTTY = tui(31, start: -1, argv: ["codex", "app-server", "daemon", "pid-update-loop"])
         let host = tui(32, start: -1, argv: ["codex-code-mode-host"], comm: "codex-code-mode-host")
         let node = tui(33, start: -1, comm: "node")
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [daemon, daemonWithTTY, host, node]) == nil)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [daemon, daemonWithTTY, host, node]) == nil)
         let real = tui(34, tty: "ttys009", start: -1)
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [daemon, daemonWithTTY, real])?.pid == 34)
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/elsewhere", origin: .cli, from: [daemon, daemonWithTTY]) == nil)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [daemon, daemonWithTTY, real])?.pid == 34)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/elsewhere", lookup: .live(.cli), from: [daemon, daemonWithTTY]) == nil)
     }
 
     @Test func noMatchGivesNil() {
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: []) == nil)
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [tui(1, start: 0, cwd: "/other")]) == nil)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: []) == nil)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [tui(1, start: 0, cwd: "/other")]) == nil)
     }
 
     @Test func aLoneTUIInTheDirectoryIsUsedEvenIfItStartedLater() {
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: [tui(1, start: 600)])?.pid == 1)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [tui(1, start: 600)])?.pid == 1)
         // A thread id without a time (not a UUIDv7) falls back the same way.
-        #expect(CodexTerminals.pick(threadID: "019a-b", cwd: "/work/app", origin: .cli, from: [tui(1, start: 0)])?.pid == 1)
+        #expect(CodexTerminals.pick(threadID: "019a-b", cwd: "/work/app", lookup: .live(.cli), from: [tui(1, start: 0)])?.pid == 1)
     }
 
-    @Test func aLoneTUIFallbackNeedsAKnownCLIOrigin() {
-        // The same lone, later TUI is not guessed for an origin that is not known to be the CLI.
-        for origin in [CodexOrigin.unknown, .vscode] {
-            #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: origin, from: [tui(1, start: 600)]) == nil)
-            #expect(CodexTerminals.pick(threadID: "019a-b", cwd: "/work/app", origin: origin, from: [tui(1, start: 0)]) == nil)
+    @Test func theHeuristicNeedsALiveCLISession() {
+        // Neither the lone TUI nor one inside the window is guessed for any other kind of lookup.
+        let lookups: [CodexTerminals.Lookup] = [.live(.unknown), .live(.vscode), .proofOnly]
+        for lookup in lookups {
+            #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: lookup, from: [tui(1, start: 600)]) == nil)
+            #expect(CodexTerminals.pick(threadID: "019a-b", cwd: "/work/app", lookup: lookup, from: [tui(1, start: 0)]) == nil)
+            #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: lookup, from: [tui(1, start: -2)]) == nil)
         }
     }
 
-    @Test func theOriginOnlyGatesTheLoneFallbackNotTheOtherRules() {
-        let procs = [tui(1, start: -10), tui(2, tty: "ttys004", start: 600, argv: ["codex", "resume", threadB])]
-        for origin in [CodexOrigin.cli, .unknown] {
-            // Argv naming the thread, and a TUI that started before the thread, still match.
-            #expect(CodexTerminals.pick(threadID: threadB, cwd: "/elsewhere", origin: origin, from: procs)?.pid == 2)
-            #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: origin, from: [tui(1, start: -10)])?.pid == 1)
+    @Test func aClosedThreadNeverFocusesAnotherThreadsTUI() {
+        // The reviewer's case: a Recent thread that is closed, and a live TUI in the same directory
+        // that started before the thread (it is on a different thread). Resume, do not focus.
+        let other = tui(40, start: -3600)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .proofOnly, from: [other]) == nil)
+        let onAnother = tui(41, tty: "ttys004", start: -3600, argv: ["codex", "resume", threadA])
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .proofOnly, from: [other, onAnother]) == nil)
+    }
+
+    @Test func proofOnlyStillFollowsTheArgv() {
+        let procs = [tui(1, start: -10), tui(2, tty: "ttys005", start: -500, cwd: "/elsewhere", argv: ["codex", "resume", threadB])]
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .proofOnly, from: procs)?.pid == 2)
+    }
+
+    @Test func aTUIHoldingTheThreadsRolloutOpenIsProof() {
+        var holder = tui(50, tty: "ttys006", start: -7200, cwd: "/elsewhere")
+        holder.openFiles = ["/dev/ttys006", rollout(threadB)]
+        let bystander = tui(51, tty: "ttys007", start: -1)
+        for lookup in [CodexTerminals.Lookup.proofOnly, .live(.unknown), .live(.cli)] {
+            #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: lookup, from: [bystander, holder])?.pid == 50)
         }
+        #expect(CodexTerminals.pick(threadID: threadB.uppercased(), cwd: "/work/app", lookup: .proofOnly, from: [holder])?.pid == 50)
+    }
+
+    @Test func aRolloutOfAnotherThreadOrAnotherFileIsNoProof() {
+        var onA = tui(52, start: -1)
+        onA.openFiles = [rollout(threadA)]
+        var lookalike = tui(53, tty: "ttys008", start: -1)
+        lookalike.openFiles = ["/tmp/notes-\(threadB).jsonl", "/tmp/rollout-\(threadB).txt", "/work/app/\(threadB)"]
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .proofOnly, from: [onA, lookalike]) == nil)
+        #expect(!CodexTerminals.holdsRollout(onA, thread: threadB))
+        #expect(CodexTerminals.holdsRollout(onA, thread: threadA))
     }
 
     @Test func twoLaterTUIsInTheDirectoryAreAmbiguous() {
         let procs = [tui(1, start: 600), tui(2, tty: "ttys004", start: 900)]
-        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", origin: .cli, from: procs) == nil)
-        #expect(CodexTerminals.pick(threadID: "019a-b", cwd: "/work/app", origin: .cli, from: procs) == nil)
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: procs) == nil)
+        #expect(CodexTerminals.pick(threadID: "019a-b", cwd: "/work/app", lookup: .live(.cli), from: procs) == nil)
     }
 }
 
@@ -126,7 +171,7 @@ private func uuid7(at date: Date) -> String {
                         parents: [60: 59, 59: 58, 58: 57, 57: 1],
                         apps: [57: "com.googlecode.iterm2"],
                         env: [60: ["__CFBundleIdentifier": "com.apple.Terminal", "HOME": "/Users/me", "TMUX_PANE": "%3"]])
-        let found = CodexTerminals.locate(threadID: threadB, cwd: "/work/app", origin: .cli, sources: s)
+        let found = CodexTerminals.locate(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), sources: s)
         #expect(found?.pid == 60)
         #expect(found?.tty == "ttys003")
         #expect(found?.bundle == "com.googlecode.iterm2")
@@ -137,16 +182,26 @@ private func uuid7(at date: Date) -> String {
         // Under tmux the ancestry ends at the tmux server (no app); the TUI's env still names the terminal.
         let s = sources(procs: [tui(60, start: -2)], parents: [60: 59, 59: 1],
                         env: [60: ["__CFBundleIdentifier": "com.mitchellh.ghostty"]])
-        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", origin: .cli, sources: s)?.bundle == "com.mitchellh.ghostty")
+        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), sources: s)?.bundle == "com.mitchellh.ghostty")
         let bare = sources(procs: [tui(60, start: -2)], parents: [60: 1])
-        let found = CodexTerminals.locate(threadID: threadB, cwd: "/work/app", origin: .cli, sources: bare)
+        let found = CodexTerminals.locate(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), sources: bare)
         #expect(found?.bundle == nil)
         #expect(found?.env == [:])
     }
 
+    @Test func aProofOnlyLookupFindsTheHolderAndNothingElse() {
+        var holder = tui(60, tty: "ttys003", start: -7200)
+        holder.openFiles = [rollout(threadB)]
+        let older = tui(61, tty: "ttys004", start: -3600)
+        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", lookup: .proofOnly,
+                                      sources: sources(procs: [older, holder]))?.pid == 60)
+        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", lookup: .proofOnly,
+                                      sources: sources(procs: [older])) == nil)
+    }
+
     @Test func noTUIMeansNoTerminal() {
         let s = sources(procs: [tui(70, tty: "", start: 0, argv: ["codex", "app-server"])])
-        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", origin: .cli, sources: s) == nil)
+        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), sources: s) == nil)
     }
 }
 
@@ -165,16 +220,55 @@ private func uuid7(at date: Date) -> String {
             return raw
         }
         let raw = buffer(2, "/bin/codex", ["codex", "resume"], ["A=1", "B=x=y", "NOEQUALS", "__CFBundleIdentifier=com.apple.Terminal"])
-        #expect(ProcessTree.parseEnvironment(raw) == ["A": "1", "B": "x=y", "__CFBundleIdentifier": "com.apple.Terminal"])
+        #expect(ProcessTree.parseEnvironment(raw, keys: ["A", "B", "__CFBundleIdentifier", "NOEQUALS"])
+            == ["A": "1", "B": "x=y", "__CFBundleIdentifier": "com.apple.Terminal"])
         #expect(ProcessTree.parseArguments(raw) == ["codex", "resume"])
-        #expect(ProcessTree.parseEnvironment([1, 0]) == nil)
-        #expect(ProcessTree.parseEnvironment(buffer(0, "x", [], ["A=1"])) == nil)
+        #expect(ProcessTree.parseEnvironment([1, 0], keys: ["A"]) == nil)
+        #expect(ProcessTree.parseEnvironment(buffer(0, "x", [], ["A=1"]), keys: ["A"]) == nil)
+    }
+
+    @Test func onlyTheAllowListedKeysAreEverReturned() {
+        func buffer(_ env: [String]) -> [UInt8] {
+            var raw = withUnsafeBytes(of: Int32(1)) { Array($0) }
+            raw += Array("/bin/codex".utf8) + [0, 0]
+            for a in ["codex"] + env { raw += Array(a.utf8) + [0] }
+            return raw
+        }
+        let secret = "sk-planted-not-a-real-key"
+        let raw = buffer(["OPENAI_API_KEY=\(secret)", "TMUX_PANE=%3", "GITHUB_TOKEN=\(secret)", "TERM_PROGRAM=ghostty",
+                          "NOT_TMUX_PANE=x", "TMUX_PANE_EXTRA=y"])
+        let env = ProcessTree.parseEnvironment(raw, keys: ["TMUX_PANE", "TERM_PROGRAM"])
+        #expect(env == ["TMUX_PANE": "%3", "TERM_PROGRAM": "ghostty"])
+        let dump = String(describing: env as Any)
+        #expect(!dump.contains(secret) && !dump.contains("OPENAI_API_KEY") && !dump.contains("GITHUB_TOKEN"))
+        #expect(ProcessTree.parseEnvironment(raw, keys: [])?.isEmpty == true)
+        #expect(ProcessTree.parseEnvironment(raw, keys: ["OPENAI_API_KEY"]) == ["OPENAI_API_KEY": secret], "only a key asked for by name is returned")
+    }
+
+    @Test func theLiveEnvironmentReadReturnsOnlyTheKeysAskedFor() {
+        let env = ProcessTree.environment(of: getpid(), keys: ["PATH"])
+        #expect(env?["PATH"] != nil)
+        #expect(env?.keys.contains { $0 != "PATH" } == false)
+        #expect(ProcessTree.environment(of: getpid(), keys: [])?.isEmpty == true)
+    }
+
+    @Test func openFilePathsListsAFileThisProcessHolds() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-fd-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("rollout-x-\(threadB).jsonl")
+        try Data().write(to: file)
+        let handle = try FileHandle(forReadingFrom: file)
+        let held = ProcessTree.openFilePaths(of: getpid()).map { ($0 as NSString).resolvingSymlinksInPath }
+        #expect(held.contains((file.path as NSString).resolvingSymlinksInPath))
+        try handle.close()
+        #expect(!ProcessTree.openFilePaths(of: getpid()).contains { $0.hasSuffix("-\(threadB).jsonl") })
+        #expect(ProcessTree.openFilePaths(of: 0x7fff_fff0).isEmpty)
     }
 
     @Test func theLiveReadsWorkOnThisProcess() {
         let me = getpid()
         #expect(ProcessTree.currentDirectory(of: me) != nil)
-        #expect(ProcessTree.environment(of: me)?["PATH"] != nil)
         #expect(!ProcessTree.ancestors(of: me, parents: ProcessTree.parentTable()).isEmpty)
     }
 }
@@ -258,18 +352,36 @@ private func uuid7(at date: Date) -> String {
         #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
     }
 
-    @Test func theLookupIsToldTheSessionsOrigin() {
+    @Test func theLookupIsToldTheSessionsOriginAndAPastThreadNeedsProof() {
         let rec = JumpRecorder()
-        var asked: [CodexOrigin] = []
+        var asked: [CodexTerminals.Lookup] = []
         var io = rec.io
-        io.locateCodex = { _, _, origin, _ in asked.append(origin) }
+        io.locateCodex = { _, _, lookup, _ in asked.append(lookup) }
         var cli = liveCodex(origin: "codex-tui")
         cli.tty = "ttys003"
         Jumper.jump(to: cli, io: io)
         Jumper.jump(to: liveCodex(), io: io)  // no originator and no tty: not known to be the CLI
         Jumper.resume(past(.cli), io: io)
         Jumper.resume(past(.unknown), io: io)
-        #expect(asked == [.cli, .unknown, .cli, .unknown])
+        // A live session is looked up with its origin; a past thread only ever by exact proof.
+        #expect(asked == [.live(.cli), .live(.unknown), .proofOnly, .proofOnly])
+    }
+
+    @Test func aClosedHistoryThreadResumesEvenWithAnUnrelatedTUIInItsDirectory() {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        var io = rec.io
+        // The real matching, fed a live TUI that started long before the thread (so is on another thread).
+        let stranger = tui(70, tty: "ttys009", start: -3600)
+        io.locateCodex = { id, cwd, lookup, done in
+            let sources = CodexTerminals.Sources(processes: { [stranger] }, parents: { [:] }, appBundle: { _ in nil },
+                                                 environment: { _ in nil })
+            done(CodexTerminals.locate(threadID: id, cwd: cwd, lookup: lookup, sources: sources))
+        }
+        Jumper.resume(past(.cli), io: io)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("'/opt/homebrew/bin/codex' resume \(threadB)"))
+        #expect(!rec.runs[0].args[1].contains("/dev/ttys009"))
     }
 
     @Test func aVSCodeSessionNeverLooksForATUI() {

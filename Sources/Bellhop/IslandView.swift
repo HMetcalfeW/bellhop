@@ -59,12 +59,15 @@ struct SessionGroup: Identifiable {
     var id: String { title }
 }
 
-/// Each row's section, slot and height when the pointer entered the open island. While it
-/// holds, existing hit targets stay put as phases change; new sessions append and removed ones vanish.
+/// Each row's section, slot, height and meta placement when the pointer entered the open island.
+/// While it holds, existing hit targets stay put as phases change; new sessions append and removed
+/// ones vanish. The placement is frozen with the height because the height includes the meta line:
+/// a row that drew its meta somewhere else than its frozen height assumed would clip or gap.
 struct FrozenOrder: Equatable {
     var sections: [String: String] = [:]
     var slots: [String: Int] = [:]
     var heights: [String: CGFloat] = [:]
+    var placements: [String: RowText.MetaPlacement] = [:]
 
     init(_ groups: [SessionGroup]) {
         let labels = RowLabels(groups.flatMap(\.sessions))
@@ -73,6 +76,7 @@ struct FrozenOrder: Equatable {
             for s in g.sessions {
                 sections[s.id] = g.title
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
+                placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
                 slots[s.id] = slot
                 slot += 1
             }
@@ -135,6 +139,13 @@ enum Metrics {
         let extra = labels.map { RowMeasure.plan(s, labels: $0, peek: peek).placement == .below } == true ? metaLine : 0
         if s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention + extra }
         return (!peek && hasChildren(s) ? rowBase + childLine : rowBase) + extra
+    }
+
+    /// Where a row draws its meta: the frozen placement while the row's height is frozen (the
+    /// peek is never frozen), else the live plan's.
+    static func metaPlacement(_ s: AgentSession, peek: Bool, labels: RowLabels, frozen: FrozenOrder?) -> RowText.MetaPlacement {
+        if !peek, frozen?.heights[s.id] != nil, let placement = frozen?.placements[s.id] { return placement }
+        return RowMeasure.plan(s, labels: labels, peek: peek).placement
     }
 
     /// The meta on its own line under a title that has no room beside it.
@@ -553,6 +564,13 @@ enum RowMeasure {
     static func meta(_ text: String) -> CGFloat { width(text, metaFont) }
     static func historyTitle(_ text: String) -> CGFloat { width(text, historyTitleFont) }
 
+    /// The meta plan; its placement is the frozen one while the row's height is frozen.
+    static func plan(_ s: AgentSession, labels: RowLabels, peek: Bool, frozen: FrozenOrder?) -> RowText.MetaPlan {
+        var plan = plan(s, labels: labels, peek: peek)
+        plan.placement = Metrics.metaPlacement(s, peek: peek, labels: labels, frozen: frozen)
+        return plan
+    }
+
     static func plan(_ s: AgentSession, labels: RowLabels, peek: Bool) -> RowText.MetaPlan {
         let m = labels.metas[s.id]
         return RowText.metaPlan(
@@ -733,7 +751,7 @@ struct SessionRow: View {
         let rowHeight = Metrics.rowHeight(s, peek: inPeek, labels: labels, frozen: ui.frozen)
         let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
         let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek, labels: labels)
-        let plan = RowMeasure.plan(s, labels: labels, peek: inPeek)
+        let plan = RowMeasure.plan(s, labels: labels, peek: inPeek, frozen: ui.frozen)
         let fullTitle = labels.titles[s.id] ?? "New session"
         let metaOpacity = RowText.metaOpacity(hot: hot, increasedContrast: contrast == .increased)
         HStack(alignment: .top, spacing: 12) {
