@@ -549,6 +549,7 @@ final class IslandController: NSObject {
 
     func jump(_ s: AgentSession) {
         set(.collapsed)
+        if store.deferJumpIfNeeded(s.id, completion: { [runJump] in runJump($0) }) { return }
         // One runloop turn later, so the close spring commits first.
         DispatchQueue.main.async { [runJump] in runJump(s) }
     }

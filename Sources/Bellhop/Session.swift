@@ -77,7 +77,10 @@ struct AgentSession: Identifiable, Equatable {
     /// A title looked up outside the hook stream (transcript ai-title, Codex database).
     var foundTitle: String?
     var firstPrompt: String?
+    /// The model id, from a hook payload or looked up (transcript tail, Codex database).
     var model: String?
+    /// A Codex rollout's raw `originator`; nil until its first line has been read.
+    var originator: String?
     var pid: Int32 = 0
     var tty: String?
     var env: [String: String] = [:]
@@ -116,6 +119,17 @@ struct AgentSession: Identifiable, Equatable {
     var project: String {
         cwd.isEmpty ? "session" : (cwd as NSString).lastPathComponent
     }
+
+    /// Where a Codex session runs. A session with a terminal and no rollout read yet is the CLI.
+    var origin: CodexOrigin {
+        guard agent == CodexHistory.agent else { return .unknown }
+        let known = CodexOrigin(originator: originator)
+        guard known == .unknown, originator == nil, let tty, !tty.isEmpty, !tty.allSatisfy({ $0 == "?" }) else { return known }
+        return .cli
+    }
+
+    var harnessLabel: String { Harness.label(agent: agent, origin: origin) }
+    var modelLabel: String? { ModelNames.display(model) }
 
     /// Subagents still running. Background shells never count.
     var runningSubagentCount: Int { subagents.count }
@@ -175,6 +189,7 @@ extension AgentSession {
     private mutating func reduce(_ name: String, _ ev: [String: Any], at ts: Date) {
         updatedAt = ts
         if let c = ev["cwd"] as? String, !c.isEmpty { cwd = c }
+        if let m = ev["model"] as? String, !m.isEmpty { model = m }
         let toolName = ev["tool_name"] as? String ?? ""
         let input = ev["tool_input"] as? [String: Any] ?? [:]
         let agentID = Self.agentID(ev)
@@ -182,7 +197,6 @@ extension AgentSession {
         switch name {
         case "SessionStart":
             if let t = ev["session_title"] as? String, !t.isEmpty { title = Self.clean(t) }
-            if let m = ev["model"] as? String, !m.isEmpty { model = m }
             if ev["source"] as? String != "compact" {
                 attention = nil
                 tool = nil

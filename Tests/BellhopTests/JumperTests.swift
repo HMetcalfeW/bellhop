@@ -231,6 +231,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
     @Test func liveCodexSessionOpensTheFolderThenTheThread() {
         let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
         Jumper.jump(to: live("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
         #expect(rec.runs.isEmpty && rec.apps.isEmpty)
@@ -241,6 +242,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
     @Test func liveCodexSessionWithoutAFolderOpensTheThreadOnly() {
         let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
         Jumper.jump(to: live("019a-b", agent: "codex", cwd: ""), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://openai.chatgpt/local/019a-b"])
     }

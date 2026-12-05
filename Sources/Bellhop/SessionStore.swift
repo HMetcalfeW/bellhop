@@ -29,6 +29,8 @@ final class SessionStore {
     @ObservationIgnored var onRemove: ((String) -> Void)?
     /// Finds a title outside the hook stream: (agent, session id, transcript path) -> title.
     @ObservationIgnored var titleLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> String?)?
+    /// Finds a model and a Codex originator outside the hook stream, same arguments as `titleLookup`.
+    @ObservationIgnored var detailsLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> TitleLookup.Details?)?
     @ObservationIgnored private var timer: Timer?
     /// Replayed from the spool and not yet confirmed by a live event.
     @ObservationIgnored private var restored: Set<String> = []
@@ -45,6 +47,9 @@ final class SessionStore {
     @ObservationIgnored private var titleContexts: [String: UUID] = [:]
     @ObservationIgnored private var titleApplied: [String: Int] = [:]
     @ObservationIgnored private var metadataRevision = 0
+    @ObservationIgnored private var modelRevision: [String: Int] = [:]
+    @ObservationIgnored private var originatorRevision: [String: Int] = [:]
+    @ObservationIgnored private var pendingDetails: [String: Int] = [:]
 
     init(metadataWork: @escaping (@escaping () -> Void) -> Void = { SessionStore.metadataQueue.async(execute: $0) },
          metadataDelivery: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
@@ -77,6 +82,8 @@ final class SessionStore {
 
         var s = sessions[id] ?? AgentSession(id: id, at: ts)
         if ts < s.updatedAt { return }  // hooks can race; drop stale ones
+        metadataRevision += 1
+        let revision = metadataRevision
         let old = s.phase
         let oldCwd = s.cwd
 
@@ -93,7 +100,12 @@ final class SessionStore {
         if sessions[id]?.agent != s.agent || titleContexts[id] == nil {
             titleContexts[id] = UUID()
             titleApplied[id] = nil
+            modelRevision[id] = nil
+            originatorRevision[id] = nil
+            pendingDetails[id] = nil
         }
+        // Even a repeated hook model on a non-refresh event supersedes older work.
+        if let model = ev["model"] as? String, !model.isEmpty { modelRevision[id] = revision }
         if refreshBranch { branchRequests[id] = UUID() }
 
         // Claude's /clear starts a new session id in the same process; drop the old one. A Codex
@@ -106,26 +118,30 @@ final class SessionStore {
 
         sessions[id] = s
         if replay { restored.insert(id) } else { restored.remove(id) }
-        refreshMetadata(s, branch: refreshBranch, title: refreshTitle,
+        refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
                         transcriptPath: ev["transcript_path"] as? String)
         if !replay, old != s.phase { onTransition?(s, old) }
     }
 
-    private func refreshMetadata(_ session: AgentSession, branch: Bool, title: Bool, transcriptPath: String?) {
+    private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, transcriptPath: String?) {
         let id = session.id, cwd = session.cwd, agent = session.agent
         let branchToken = branch ? branchRequests[id] : nil
         let titleContext = titleContexts[id]
         let lookup = title ? titleLookup : nil
-        guard branch || lookup != nil else { return }
+        let details = title ? detailsLookup : nil
+        guard branch || lookup != nil || details != nil else { return }
         let branchLookup = self.branchLookup
         let deliver = metadataDelivery
-        metadataRevision += 1
-        let revision = metadataRevision
+        if details != nil { pendingDetails[id] = revision }
         metadataWork { [weak self] in
             let foundBranch = branch ? branchLookup(cwd) : nil
             let foundTitle = lookup?(agent, id, transcriptPath)
+            let foundDetails = details?(agent, id, transcriptPath)
             deliver { [weak self] in
                 guard let self, var current = self.sessions[id] else { return }
+                if self.titleContexts[id] == titleContext, self.pendingDetails[id] == revision {
+                    self.pendingDetails[id] = nil
+                }
                 if let branchToken, self.branchRequests[id] == branchToken, current.cwd == cwd {
                     current.branch = foundBranch
                 }
@@ -136,11 +152,40 @@ final class SessionStore {
                     current.foundTitle = foundTitle
                     self.titleApplied[id] = revision
                 }
-                if current.branch != self.sessions[id]?.branch || current.foundTitle != self.sessions[id]?.foundTitle {
+                if self.titleContexts[id] == titleContext, let foundDetails {
+                    if let model = foundDetails.model, !model.isEmpty,
+                       revision > (self.modelRevision[id] ?? 0) {
+                        current.model = model
+                        self.modelRevision[id] = revision
+                    }
+                    if let originator = foundDetails.originator,
+                       revision > (self.originatorRevision[id] ?? 0) {
+                        current.originator = originator
+                        self.originatorRevision[id] = revision
+                    }
+                }
+                if current.branch != self.sessions[id]?.branch || current.foundTitle != self.sessions[id]?.foundTitle ||
+                    current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator {
                     self.sessions[id] = current
                 }
             }
         }
+    }
+
+    /// Wait behind already submitted origin metadata before choosing a Codex jump route.
+    /// The fence performs no I/O and cancels if the session was replaced in the meantime.
+    func deferJumpIfNeeded(_ id: String, completion: @escaping (AgentSession) -> Void) -> Bool {
+        guard let session = sessions[id], session.agent == "codex", session.originator == nil,
+              pendingDetails[id] != nil, let context = titleContexts[id] else { return false }
+        let deliver = metadataDelivery
+        metadataWork { [weak self] in
+            deliver { [weak self] in
+                guard let self, self.titleContexts[id] == context,
+                      let current = self.sessions[id] else { return }
+                completion(current)
+            }
+        }
+        return true
     }
 
     func loadSpool() {
@@ -201,6 +246,9 @@ final class SessionStore {
         branchRequests[id] = nil
         titleContexts[id] = nil
         titleApplied[id] = nil
+        modelRevision[id] = nil
+        originatorRevision[id] = nil
+        pendingDetails[id] = nil
         if let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
         onRemove?(id)
     }

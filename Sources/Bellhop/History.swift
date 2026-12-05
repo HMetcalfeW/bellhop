@@ -8,8 +8,15 @@ struct HistoryEntry: Identifiable, Equatable {
     var cwd: String
     var title: String       // Claude's ai-title, else the first prompt
     var lastActive: Date
-    /// Where a Codex thread began; `.unknown` for Claude sessions and threads with no recorded source.
+    /// Where a Codex thread began; `.unknown` for Claude sessions and threads whose rollout is unreadable.
     var origin: CodexOrigin = .unknown
+    /// The rollout's raw `originator` value, when it was read.
+    var originator: String?
+    /// The model id: the transcript's newest assistant message, or the Codex thread's model.
+    var model: String?
+
+    var harnessLabel: String { Harness.label(agent: agent, origin: origin) }
+    var modelLabel: String? { ModelNames.display(model) }
 
     var project: String { cwd.isEmpty ? "session" : (cwd as NSString).lastPathComponent }
 }
@@ -164,6 +171,7 @@ final class HistoryStore {
         let id = url.deletingPathExtension().lastPathComponent
         let head = Transcript.head(url)
         guard let title = Transcript.lastAITitle(url) ?? head.firstPrompt else { return nil }  // nothing was ever asked
-        return HistoryEntry(id: id, cwd: head.cwd, title: AgentSession.clean(title), lastActive: mtime)
+        return HistoryEntry(id: id, cwd: head.cwd, title: AgentSession.clean(title), lastActive: mtime,
+                            model: Transcript.lastModel(url))
     }
 }

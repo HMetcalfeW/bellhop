@@ -121,30 +121,19 @@ private final class CodexLayout {
 }
 
 @Suite struct CodexOriginTests {
-    @Test(arguments: [
-        ("cli", CodexOrigin.cli), ("vscode", .vscode), (" VSCode ", .vscode), ("CLI", .cli),
-        ("", .unknown), ("exec", .unknown), ("somethingelse", .unknown),
-    ])
-    func sourceMapsToAnOrigin(_ source: String, _ expected: CodexOrigin) {
-        #expect(CodexOrigin(source: source) == expected)
+    @Test func nilOriginatorIsUnknown() {
+        #expect(CodexOrigin(originator: nil) == .unknown)
     }
 
-    @Test func nilSourceIsUnknown() {
-        #expect(CodexOrigin(source: nil) == .unknown)
-    }
-
-    @Test func historyCarriesTheThreadSource() {
+    @Test func theSourceColumnIsNotConsulted() {
         let f = CodexFixture()
         f.thread("v", title: "V", ms: 4)
         f.thread("c", title: "C", ms: 3)
-        f.thread("n", title: "N", ms: 2)
-        f.thread("o", title: "O", ms: 1)
         f.exec("UPDATE threads SET source = 'vscode' WHERE id = 'v'")
         f.exec("UPDATE threads SET source = 'cli' WHERE id = 'c'")
-        f.exec("UPDATE threads SET source = 'mcp' WHERE id = 'o'")
         f.close()
         let origins = Dictionary(uniqueKeysWithValues: CodexHistory.load(db: f.db).map { ($0.id, $0.origin) })
-        #expect(origins == ["v": .vscode, "c": .cli, "n": .unknown, "o": .unknown])
+        #expect(origins == ["v": .unknown, "c": .unknown])  // no rollout, so nothing to go on; see ModelHarnessTests
     }
 
     @Test func aDatabaseWithoutASourceColumnStillListsItsThreads() {
@@ -263,6 +252,7 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
 
     @Test func aCodexSessionWithAnEmptyTtyStillOpensTheExtension() {
         let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
         Jumper.jump(to: codexSession(tty: "", env: [:]), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
         #expect(rec.runs.isEmpty)

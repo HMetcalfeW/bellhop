@@ -258,23 +258,3 @@ enum RowText {
         return true
     }
 }
-
-// TEMP until WP12: harness and model labels. WP12 adds `harnessLabel` and `modelLabel` to
-// `AgentSession` and `HistoryEntry`; delete this extension when it lands.
-extension AgentSession {
-    var harnessLabel: String { agent == "codex" ? "Codex CLI" : "Claude Code" }
-
-    /// "claude-opus-5-5" becomes "Opus 5.5"; any other id is shown as it is.
-    var modelLabel: String? {
-        guard let id = model, !id.isEmpty else { return nil }
-        let parts = id.split(separator: "-").map(String.init)
-        guard parts.first == "claude", parts.count >= 3 else { return id }
-        let version = parts.dropFirst(2).filter { $0.count <= 2 && Int($0) != nil }.prefix(2).joined(separator: ".")
-        return version.isEmpty ? id : "\(parts[1].capitalized) \(version)"
-    }
-}
-
-extension HistoryEntry {
-    var harnessLabel: String { agent == "codex" ? "Codex CLI" : "Claude Code" }
-    var modelLabel: String? { nil }
-}

@@ -75,11 +75,12 @@ enum Jumper {
     // MARK: Jump
 
     static func jump(to s: AgentSession, io: JumpIO = .live) {
-        if s.agent == CodexHistory.agent, (s.tty ?? "").isEmpty {
-            openCodexThread(cwd: s.cwd, id: s.id, io: io)  // no tty: the VS Code extension's host; a CLI session has one
+        if opensInVSCode(s, io: io) {
+            openCodexThread(cwd: s.cwd, id: s.id, io: io)
             return
         }
-        let bundle = s.env["__CFBundleIdentifier"] ?? bundleID(forTermProgram: s.env["TERM_PROGRAM"])
+        var bundle = s.env["__CFBundleIdentifier"] ?? bundleID(forTermProgram: s.env["TERM_PROGRAM"])
+        if bundle == nil, s.agent == CodexHistory.agent, s.origin == .cli { bundle = terminalBundle }
         let inTmux = s.env["TMUX"] != nil
         if inTmux { focusTmux(s, io: io) }
 
@@ -121,6 +122,18 @@ enum Jumper {
         }
         let folder = io.gitRoot(cwd) ?? URL(fileURLWithPath: cwd)
         io.openApp(bundle, [folder])
+    }
+
+    /// A Codex session belongs in VS Code when its rollout says so, or when it has no terminal
+    /// and nothing says otherwise while VS Code can handle `vscode://`. A CLI session takes the
+    /// terminal path even without a tty.
+    private static func opensInVSCode(_ s: AgentSession, io: JumpIO) -> Bool {
+        guard s.agent == CodexHistory.agent else { return false }
+        switch s.origin {
+        case .vscode: return true
+        case .cli: return false
+        case .unknown: return (s.tty ?? "").isEmpty && io.hasHandler("vscode")
+        }
     }
 
     static func bundleID(forTermProgram term: String?) -> String? {
