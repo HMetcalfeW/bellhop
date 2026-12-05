@@ -53,17 +53,19 @@ struct SessionGroup: Identifiable {
     var id: String { title }
 }
 
-/// Each row's section and slot at the moment the pointer entered the open island. While it
-/// holds, a row keeps both as its phase changes; new sessions append and removed ones vanish.
+/// Each row's section, slot and height when the pointer entered the open island. While it
+/// holds, existing hit targets stay put as phases change; new sessions append and removed ones vanish.
 struct FrozenOrder: Equatable {
     var sections: [String: String] = [:]
     var slots: [String: Int] = [:]
+    var heights: [String: CGFloat] = [:]
 
     init(_ groups: [SessionGroup]) {
         var slot = 0
         for g in groups {
             for s in g.sessions {
                 sections[s.id] = g.title
+                heights[s.id] = Metrics.rowHeight(s)
                 slots[s.id] = slot
                 slot += 1
             }
@@ -120,7 +122,8 @@ enum Metrics {
 
     /// 58 pt; 80 with option hints or a command; 78 with a child line. Hints win over the child
     /// line, and the peek never shows one.
-    static func rowHeight(_ s: AgentSession, peek: Bool = false) -> CGFloat {
+    static func rowHeight(_ s: AgentSession, peek: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
+        if !peek, let height = frozen?.heights[s.id] { return height }
         if s.phase == .attention, let a = s.attention, a.hasAction { return rowAttention }
         return !peek && hasChildren(s) ? rowBase + childLine : rowBase
     }
@@ -158,7 +161,7 @@ enum Metrics {
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry], hooksInstalled: Bool,
                               historyExpanded: Bool = false, frozen: FrozenOrder? = nil) -> CGFloat {
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
-            sectionHeader + g.sessions.map { rowHeight($0) }.reduce(0, +)
+            sectionHeader + g.sessions.map { rowHeight($0, frozen: frozen) }.reduce(0, +)
         }
         if ss.isEmpty { blocks.append(noticeRow + (hooksInstalled ? 0 : hooksRow)) }
         let recent = historyRows(hist, expanded: historyExpanded)
@@ -503,10 +506,13 @@ struct GradientWord: View {
 struct RowLabels {
     let titles: [String: String]
     let metas: [String: SessionLabels.Meta]
+    let disambiguated: Set<String>
 
     init(_ sessions: [AgentSession]) {
-        titles = SessionLabels.titles(sessions)
+        let resolvedTitles = SessionLabels.titles(sessions)
+        titles = resolvedTitles
         metas = SessionLabels.meta(sessions)
+        disambiguated = Set(sessions.filter { resolvedTitles[$0.id] != nil && resolvedTitles[$0.id] != $0.displayTitle }.map(\.id))
     }
 }
 
@@ -678,6 +684,9 @@ struct SessionRow: View {
         let s = session
         let hot = ui.hovered == .jump(s.id)
         let a = s.phase == .attention ? s.attention : nil
+        let rowHeight = Metrics.rowHeight(s, peek: inPeek, frozen: ui.frozen)
+        let thirdLine = a?.hasAction == true || (!inPeek && Metrics.hasChildren(s))
+        let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek)
         let meta = RowText.liveMeta(labels.metas[s.id])
         let metaOpacity = RowText.metaOpacity(hot: hot, increasedContrast: contrast == .increased)
         HStack(alignment: .top, spacing: 12) {
@@ -690,6 +699,7 @@ struct SessionRow: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white.opacity(s.displayTitle == nil ? 0.6 : 0.95))
                         .lineLimit(1)
+                        .truncationMode(labels.disambiguated.contains(s.id) ? .middle : .tail)
                         .layoutPriority(2)
                     // Identity leads; harness and model yield before the title.
                     Text(RowText.harnessText(s))
@@ -708,11 +718,11 @@ struct SessionRow: View {
                 }
                 .frame(height: 16)
                 ActivityLine(activity: RowText.activity(s), tint: s.phase.tint)
-                    .frame(height: 16).padding(.top, 4)
+                    .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
-                    ActionLine(attention: a).frame(height: 16).padding(.top, 6)
-                } else if !inPeek {
-                    ChildLine(session: s).frame(height: 16).padding(.top, 4)
+                    ActionLine(attention: a).frame(height: 16).padding(.top, compact ? 1 : 6)
+                } else if !inPeek, Metrics.hasChildren(s) {
+                    ChildLine(session: s).frame(height: 16).padding(.top, compact ? 1 : 4)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -737,10 +747,10 @@ struct SessionRow: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 11)
-        .frame(height: Metrics.rowHeight(s, peek: inPeek))
+        .padding(.vertical, compact ? 4 : 11)
+        .frame(height: rowHeight)
         .background {
-            RowWash(phase: s.phase, hot: hot, shimmers: s.phase == .working, rowHeight: Metrics.rowHeight(s, peek: inPeek))
+            RowWash(phase: s.phase, hot: hot, shimmers: s.phase == .working, rowHeight: rowHeight)
                 .padding(.vertical, 1.5)
         }
         .animation(Motion.rowHover, value: hot)

@@ -29,6 +29,7 @@ enum Snapshot {
                 var peek: String? = nil
                 var hooks = true
                 var hover: IslandTarget? = nil
+                var freezeBeforeQuestion = false
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -39,6 +40,7 @@ enum Snapshot {
                 Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded),
                 Shot(name: "5-empty-no-hooks", store: empty, history: history, mode: .expanded, hooks: false),
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
+                Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
             ]
             for shot in shots {
@@ -50,6 +52,14 @@ enum Snapshot {
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
                 let sessions = shot.store.ordered
+                if shot.freezeBeforeQuestion {
+                    let before = sessions.map { session in
+                        var row = session
+                        if row.id == "d2" { row.phase = .working; row.attention = nil }
+                        return row
+                    }
+                    ui.frozen = FrozenOrder(Metrics.groups(before))
+                }
                 let hist = Metrics.historyShown(shot.history, sessions)
                 let frame = Metrics.frameSize(Metrics.mode(ui, sessions), ui, sessions, hist)
                 let w: CGFloat = 760

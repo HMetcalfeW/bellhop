@@ -8,14 +8,14 @@ import Testing
 
     // MARK: Helpers
 
-    private func working(tool: String, input: [String: Any] = [:]) -> AgentSession {
-        var s = session()
+    private func working(tool: String, input: [String: Any] = [:], id: String = "s1") -> AgentSession {
+        var s = session(id)
         run(&s, [("UserPromptSubmit", ["prompt": "go"]), ("PreToolUse", ["tool_name": tool, "tool_input": input])])
         return s
     }
 
-    private func yourTurn(_ message: String) -> AgentSession {
-        var s = session()
+    private func yourTurn(_ message: String, id: String = "s1") -> AgentSession {
+        var s = session(id)
         run(&s, [("UserPromptSubmit", ["prompt": "go"]), ("Stop", ["last_assistant_message": message])])
         return s
     }
@@ -354,6 +354,60 @@ import Testing
         #expect(Metrics.groups(after).flatMap(\.sessions).map(\.id) == ["tests", "design"])
     }
 
+    @Test func duplicateLongTitlesPreserveTheirDisambiguators() {
+        var rows = sessions([("session-one", .working), ("session-two", .working)])
+        for i in rows.indices { rows[i].title = String(repeating: "A long shared session title ", count: 5) }
+        let labels = RowLabels(rows)
+        #expect(labels.disambiguated == Set(rows.map(\.id)))
+        #expect(labels.titles[rows[0].id] != labels.titles[rows[1].id])
+        #expect(labels.titles.values.allSatisfy { $0.contains(" · ") })
+        rows[1].title = "A distinct title"
+        #expect(RowLabels(rows).disambiguated.isEmpty)
+    }
+
+    @Test func childRowKeepsItsHeightWhenItGainsAnActionLine() {
+        var row = withChildren(working(tool: "Edit"), agents: [("Explore", "Read code", 1)])
+        let frozen = FrozenOrder(Metrics.groups([row]))
+        row.phase = .attention
+        row.attention = Attention(kind: .question, title: "Scope?", options: ["Global", "Project"])
+        #expect(Metrics.rowHeight(row, frozen: frozen) == 78)
+        #expect(Metrics.rowHeight(row) == 80)
+    }
+
+    @Test func frozenHeightKeepsPointerInNextRowWhenOptionsAppear() {
+        let before = sessions([("first", .working), ("next", .working)])
+        let frozen = FrozenOrder(Metrics.groups(before))
+        var after = before
+        after[0].phase = .attention
+        after[0].attention = Attention(kind: .question, title: "Which scope?", options: ["Global", "Project"])
+
+        // Match the list's top padding, section header, and zero-spacing row stack.
+        func nextFrame(_ rows: [AgentSession], frozen: FrozenOrder?) -> CGRect {
+            var y = Metrics.listPadTop
+            for group in Metrics.groups(rows, frozen: frozen) {
+                y += Metrics.sectionHeader
+                for row in group.sessions {
+                    let height = Metrics.rowHeight(row, frozen: frozen)
+                    if row.id == "next" { return CGRect(x: 0, y: y, width: Metrics.expandedWidth, height: height) }
+                    y += height
+                }
+                y += Metrics.sectionGap
+            }
+            return .zero
+        }
+        let original = nextFrame(before, frozen: frozen)
+        let pointer = CGPoint(x: 20, y: original.minY + 1)
+        #expect(original.contains(pointer))
+        #expect(nextFrame(after, frozen: frozen) == original)
+        #expect(nextFrame(after, frozen: frozen).contains(pointer))
+        #expect(Metrics.rowHeight(after[0], frozen: frozen) == 58)
+        #expect(Metrics.contentHeight(after, [], hooksInstalled: true, frozen: frozen)
+                == Metrics.contentHeight(before, [], hooksInstalled: true, frozen: frozen))
+        #expect(Metrics.rowHeight(after[0]) == 80)
+        #expect(nextFrame(after, frozen: nil).minY > original.minY)
+        #expect(!nextFrame(after, frozen: nil).contains(pointer))
+    }
+
     @Test func aNewSessionAppendsAndARemovedOneDisappears() {
         let before = sessions([("a", .working), ("b", .working)])
         let frozen = FrozenOrder(Metrics.groups(before))
@@ -378,10 +432,10 @@ import Testing
     }
 
     @Test func contentHeightMatchesTheLaidOutRowsFrozenAndLive() {
-        let list = [question(), withChildren(working(tool: "Edit"), agents: [("Explore", "x", 1)]), yourTurn("Done.")]
+        let list = [question(), withChildren(working(tool: "Edit", id: "working"), agents: [("Explore", "x", 1)]), yourTurn("Done.", id: "done")]
         let hist = (0..<3).map { HistoryEntry(id: "h\($0)", cwd: "/tmp/p", title: "T\($0)", lastActive: at(Double($0))) }
-        func expected(_ groups: [SessionGroup]) -> CGFloat {
-            let blocks = groups.map { Metrics.sectionHeader + $0.sessions.map { Metrics.rowHeight($0) }.reduce(0, +) }
+        func expected(_ groups: [SessionGroup], frozen: FrozenOrder? = nil) -> CGFloat {
+            let blocks = groups.map { Metrics.sectionHeader + $0.sessions.map { Metrics.rowHeight($0, frozen: frozen) }.reduce(0, +) }
                 + [Metrics.sectionHeader + 3 * Metrics.historyRow]
             return Metrics.listPadTop + blocks.reduce(0, +) + CGFloat(blocks.count - 1) * Metrics.sectionGap + Metrics.listPadBottom
         }
@@ -397,7 +451,7 @@ import Testing
         let frozen = FrozenOrder(Metrics.groups(frozenSource))
         let held = Metrics.groups(list, frozen: frozen)
         let frozenHeight = Metrics.contentHeight(list, hist, hooksInstalled: true, frozen: frozen)
-        #expect(frozenHeight == expected(held))
+        #expect(frozenHeight == expected(held, frozen: frozen))
         #expect(frozenHeight < live)  // one section header fewer: the frozen grouping is what is laid out
     }
 
