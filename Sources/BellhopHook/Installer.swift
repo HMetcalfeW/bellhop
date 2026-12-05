@@ -27,8 +27,45 @@ enum Installer {
         return exe.resolvingSymlinksInPath().path
     }
 
-    static func isOurs(_ hook: Any) -> Bool {
-        ((hook as? [String: Any])?["command"] as? String)?.contains("bellhop-hook") == true
+    /// A hook entry Bellhop wrote: its command is exactly the one `command()` builds now, or is
+    /// an older install's (see `isOurCommand`). A command that merely mentions the name is not.
+    static func isOurs(_ hook: Any, arguments: String = "") -> Bool {
+        guard let command = (hook as? [String: Any])?["command"] as? String else { return false }
+        return isOurCommand(command, arguments: arguments)
+    }
+
+    /// Exactly `command(arguments:)` for this binary, or a single-quoted absolute path ending in
+    /// `/bellhop-hook` followed by nothing or exactly ` codex`, which is how an install from another
+    /// app path looks. Anything else (a lookalike, a pipeline, a comment) is somebody else's.
+    static func isOurCommand(_ command: String, arguments: String = "") -> Bool {
+        if command == Installer.command(arguments: arguments) { return true }
+        guard command.hasPrefix("'") else { return false }
+        var path = ""
+        var rest = command.dropFirst()
+        while let quote = rest.firstIndex(of: "'") {
+            path += rest[rest.startIndex..<quote]
+            rest = rest[rest.index(after: quote)...]
+            guard rest.hasPrefix("\\''") else {
+                return path.hasPrefix("/") && path.hasSuffix("/bellhop-hook") && (rest.isEmpty || rest == " codex")
+            }
+            path += "'"
+            rest = rest.dropFirst(3)
+        }
+        return false
+    }
+
+    /// `url` with any symlinks followed, including a dangling one, so a write lands on the file the
+    /// link points at and leaves the link in place.
+    static func resolvedTarget(_ url: URL) -> URL {
+        let fm = FileManager.default
+        var current = url
+        for _ in 0..<32 {
+            guard let dest = try? fm.destinationOfSymbolicLink(atPath: current.path) else { break }
+            current = dest.hasPrefix("/")
+                ? URL(fileURLWithPath: dest)
+                : current.deletingLastPathComponent().appendingPathComponent(dest)
+        }
+        return current.standardizedFileURL
     }
 
     static func load() -> [String: Any]? {
@@ -57,7 +94,7 @@ enum Installer {
     }
 
     /// `hooks` without any Bellhop entries; every other hook and group is kept as it was.
-    static func strippingOurs(_ hooks: [String: Any]) -> [String: Any] {
+    static func strippingOurs(_ hooks: [String: Any], arguments: String = "") -> [String: Any] {
         var hooks = hooks
         for (name, value) in hooks {
             guard let groups = value as? [Any] else { continue }
@@ -67,7 +104,7 @@ enum Installer {
                     kept.append(group)
                     continue
                 }
-                let rest = list.filter { !isOurs($0) }
+                let rest = list.filter { !isOurs($0, arguments: arguments) }
                 if rest.isEmpty { continue }
                 g["hooks"] = rest
                 kept.append(g)
@@ -91,18 +128,20 @@ enum Installer {
     }
 
     /// The events in `names` that have a Bellhop hook.
-    static func installedEvents(in hooks: [String: Any], among names: [String]) -> [String] {
+    static func installedEvents(in hooks: [String: Any], among names: [String], arguments: String = "") -> [String] {
         names.filter { name in
             (hooks[name] as? [Any] ?? []).contains { group in
-                ((group as? [String: Any])?["hooks"] as? [Any] ?? []).contains(where: isOurs)
+                ((group as? [String: Any])?["hooks"] as? [Any] ?? []).contains { isOurs($0, arguments: arguments) }
             }
         }
     }
 
-    /// Copies `url` to `<name>.bellhop-backup-<stamp>` beside it, never overwriting an earlier backup.
+    /// Copies `url` (the file a symlink points at, not the link) to `<name>.bellhop-backup-<stamp>`
+    /// beside it, never overwriting an earlier backup.
     @discardableResult
     static func backUp(_ url: URL) -> Bool {
         let fm = FileManager.default
+        let url = resolvedTarget(url)
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
         let base = url.lastPathComponent + ".bellhop-backup-" + stamp
         var backup = url.deletingLastPathComponent().appendingPathComponent(base)
@@ -120,10 +159,11 @@ enum Installer {
             return 1
         }
         let fm = FileManager.default
-        if fm.fileExists(atPath: settingsURL.path) {
-            backUp(settingsURL)
+        let target = resolvedTarget(settingsURL)
+        if fm.fileExists(atPath: target.path) {
+            backUp(target)
         } else {
-            try? fm.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
 
         // Take out any earlier Bellhop entries, keeping everything else.
@@ -137,7 +177,7 @@ enum Installer {
 
         do {
             let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes])
-            try data.write(to: settingsURL, options: .atomic)
+            try data.write(to: target, options: .atomic)
         } catch {
             print("Could not write \(settingsURL.path): \(error)")
             return 1

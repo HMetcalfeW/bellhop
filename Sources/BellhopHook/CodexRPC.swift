@@ -10,7 +10,8 @@ struct CodexHook {
     let currentHash: String
     let trustStatus: String
 
-    var isOurs: Bool { source == "user" && command.contains("bellhop-hook") }
+    /// Only the exact command this install writes is trusted; a lookalike or planted entry is not.
+    var isOurs: Bool { source == "user" && command == Installer.command(arguments: "codex") }
     var isTrusted: Bool { trustStatus == "trusted" }
 }
 

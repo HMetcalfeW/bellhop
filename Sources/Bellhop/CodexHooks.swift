@@ -49,6 +49,9 @@ enum CodexHookState: Equatable {
 final class CodexHooks {
     typealias Runner = (_ executable: String, _ args: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
 
+    /// `codex-status` starts `codex app-server`, so a result is reused for this long.
+    static let refreshInterval: TimeInterval = 5 * 60
+
     private(set) var state: CodexHookState = .unknown
     /// Called after `state` changes.
     var onChange: (() -> Void)?
@@ -56,15 +59,22 @@ final class CodexHooks {
     private let runner: Runner
     private let binary: String
     private let hooksURL: () -> URL
+    private let now: () -> Date
     /// Bumped by every operation, so a slow older reply cannot overwrite a newer state.
     private var generation = 0
+    /// When the last status check started, or the last install or uninstall answered.
+    private var lastRefresh: Date?
+    /// Installs and uninstalls in flight; a refresh would bump `generation` and discard their result.
+    private var operations = 0
 
     init(binary: String = Paths.hookBinary.path,
          hooksURL: @escaping () -> URL = { CodexHooks.defaultHooksURL() },
-         runner: @escaping Runner = { Run.detached($0, $1, completion: $2) }) {
+         runner: @escaping Runner = { Run.detached($0, $1, completion: $2) },
+         now: @escaping () -> Date = Date.init) {
         self.binary = binary
         self.hooksURL = hooksURL
         self.runner = runner
+        self.now = now
     }
 
     /// `($CODEX_HOME or ~/.codex)/hooks.json`
@@ -83,12 +93,20 @@ final class CodexHooks {
         return text.contains("bellhop-hook")
     }
 
-    func refresh() {
-        let mine = begin()
+    /// Re-checks the hooks. Does nothing while an install or uninstall runs, and reuses the last
+    /// status check when it is under `refreshInterval` old unless `force`. The file pre-check is
+    /// free and always runs.
+    func refresh(force: Bool = false) {
+        guard operations == 0 else { return }
         guard Self.mentionsHook(at: hooksURL()) else {
-            publish(.notInstalled, ifCurrent: mine)
+            publish(.notInstalled, ifCurrent: begin())
             return
         }
+        if !force, let last = lastRefresh, now().timeIntervalSince(last) < Self.refreshInterval {
+            return
+        }
+        let mine = begin()
+        lastRefresh = now()
         runner(binary, ["codex-status"]) { [weak self] code, _ in
             self?.publish(CodexHookState(exitCode: code), ifCurrent: mine)
         }
@@ -97,21 +115,27 @@ final class CodexHooks {
     /// `codex-install` writes the hooks, has Codex trust them, and exits with the status code.
     func install() {
         let mine = begin()
+        operations += 1
         runner(binary, ["codex-install"]) { [weak self] code, _ in
-            self?.publish(CodexHookState(exitCode: code), ifCurrent: mine)
+            guard let self else { return }
+            self.operations -= 1
+            self.lastRefresh = self.now()  // the exit code is a full status check
+            self.publish(CodexHookState(exitCode: code), ifCurrent: mine)
         }
     }
 
     /// `codex-uninstall` exits 0 on success and 5 on error; on success the file is re-checked.
     func uninstall() {
         let mine = begin()
+        operations += 1
         runner(binary, ["codex-uninstall"]) { [weak self] code, _ in
             guard let self else { return }
+            self.operations -= 1
             guard code == 0 else {
                 self.publish(.error, ifCurrent: mine)
                 return
             }
-            self.refresh()
+            self.refresh(force: true)
         }
     }
 

@@ -100,7 +100,7 @@ enum CodexInstaller {
     }
 
     static func installedCount(_ doc: [String: Any]) -> Int {
-        Installer.installedEvents(in: doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name)).count
+        Installer.installedEvents(in: doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex").count
     }
 
     /// Writes `doc` unless it already equals what is on disk; backs the old file up first.
@@ -108,17 +108,18 @@ enum CodexInstaller {
     private static func write(_ doc: [String: Any], over existing: [String: Any]) -> Bool {
         if NSDictionary(dictionary: doc).isEqual(to: existing) { return true }
         let fm = FileManager.default
-        if fm.fileExists(atPath: hooksURL.path) {
-            guard Installer.backUp(hooksURL) else {
-                print("Could not back up \(hooksURL.path); not touching it.")
+        let target = Installer.resolvedTarget(hooksURL)
+        if fm.fileExists(atPath: target.path) {
+            guard Installer.backUp(target) else {
+                print("Could not back up \(target.path); not touching it.")
                 return false
             }
         }
         do {
-            try fm.createDirectory(at: codexHome, withIntermediateDirectories: true)
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try JSONSerialization.data(
                 withJSONObject: doc, options: [.prettyPrinted, .withoutEscapingSlashes, .sortedKeys])
-            try data.write(to: hooksURL, options: .atomic)
+            try data.write(to: target, options: .atomic)
             return true
         } catch {
             print("Could not write \(hooksURL.path): \(error)")
@@ -131,7 +132,7 @@ enum CodexInstaller {
     static func install() -> Int32 {
         guard let existing = load() else { return unparseable() }
         var doc = existing
-        let stripped = Installer.strippingOurs(existing["hooks"] as? [String: Any] ?? [:])
+        let stripped = Installer.strippingOurs(existing["hooks"] as? [String: Any] ?? [:], arguments: "codex")
         doc["hooks"] = Installer.appendingOurs(to: stripped, events: events, command: Installer.command(arguments: "codex"))
         guard write(doc, over: existing) else { return 5 }
         print("Installed Bellhop hooks for \(events.count) Codex events → \(Installer.hookPath)")
@@ -147,7 +148,7 @@ enum CodexInstaller {
     static func uninstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
-        let stripped = Installer.strippingOurs(hooks)
+        let stripped = Installer.strippingOurs(hooks, arguments: "codex")
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
             print("No Bellhop hooks in \(hooksURL.path)")
             return 0

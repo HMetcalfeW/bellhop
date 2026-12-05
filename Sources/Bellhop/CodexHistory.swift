@@ -1,16 +1,22 @@
 import Foundation
 import SQLite3
 
-/// Which Codex host a thread began in, from the `source` column of Codex's `threads` table
-/// ("vscode" for the extension, "cli" for the terminal client).
+/// Which Codex host a thread began in. The database `source` column says "vscode" even for
+/// terminal threads, so it is not used; the rollout file's `session_meta.originator` is
+/// ("codex-tui" for the terminal client, "codex_vscode" for the extension, "codex_exec" for
+/// `codex exec`, which is a terminal tool and resumes like the CLI).
 enum CodexOrigin: Equatable {
     case cli, vscode, unknown
 
-    init(source: String?) {
-        switch source?.trimmingCharacters(in: .whitespaces).lowercased() {
-        case "cli": self = .cli
-        case "vscode": self = .vscode
-        default: self = .unknown
+    init(originator: String?) {
+        let o = originator?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        if o.contains("vscode") {
+            self = .vscode
+        } else if o.hasPrefix("codex_cli") || o.hasPrefix("codex-cli") || o.hasSuffix("-tui") || o.hasSuffix("_tui")
+            || o.contains("exec") {
+            self = .cli
+        } else {
+            self = .unknown
         }
     }
 }
@@ -29,28 +35,47 @@ enum CodexHistory {
         return dir.appendingPathComponent("state_5.sqlite")
     }
 
-    /// `source` is read only when the column exists, so an older database still lists its threads.
-    private static func listSQL(withSource: Bool) -> String {
-        """
+    /// The first line of a rollout is never read past this many bytes.
+    static let rolloutHeadSize = 16 * 1024
+
+    private static let columnsSQL = "PRAGMA table_info(threads)"
+    private static let titleSQL = "SELECT name, title FROM threads WHERE id = ? LIMIT 1"
+
+    /// `model` and `rollout_path` are read only when the columns exist, so an older database
+    /// still lists its threads.
+    private static func listSQL(_ columns: Set<String>) -> String {
+        let model = columns.contains("model") ? "model" : "NULL"
+        let rollout = columns.contains("rollout_path") ? "rollout_path" : "NULL"
+        return """
         SELECT id, name, title, first_user_message, cwd, COALESCE(updated_at_ms, updated_at * 1000), \
-        \(withSource ? "source" : "NULL") \
+        \(model), \(rollout) \
         FROM threads WHERE archived = 0 ORDER BY 6 DESC LIMIT ?
         """
     }
-    private static let titleSQL = "SELECT name, title FROM threads WHERE id = ? LIMIT 1"
+
+    private static func detailsSQL(_ columns: Set<String>) -> String {
+        let model = columns.contains("model") ? "model" : "NULL"
+        let rollout = columns.contains("rollout_path") ? "rollout_path" : "NULL"
+        return "SELECT \(model), \(rollout) FROM threads WHERE id = ? LIMIT 1"
+    }
+
+    private static func columns(_ db: URL) -> Set<String> {
+        Set(query(db, columnsSQL, bind: { _ in }) { text($0, 1) })
+    }
 
     /// Newest non-archived threads that have something to show as a title.
     static func load(db: URL = defaultDB, limit: Int = HistoryStore.limit) -> [HistoryEntry] {
-        let columns = query(db, "PRAGMA table_info(threads)", bind: { _ in }) { text($0, 1) }
-        return query(db, listSQL(withSource: columns.contains("source")), bind: { sqlite3_bind_int64($0, 1, Int64(limit)) }) { stmt in
+        query(db, listSQL(columns(db)), bind: { sqlite3_bind_int64($0, 1, Int64(limit)) }) { stmt in
             let id = text(stmt, 0)
             guard !id.isEmpty,
                   let raw = [text(stmt, 1), text(stmt, 2), text(stmt, 3)].first(where: { !blank($0) })
             else { return nil }
             let ms = sqlite3_column_double(stmt, 5)
+            let originator = rolloutOriginator(path: text(stmt, 7))
             return HistoryEntry(id: id, agent: agent, cwd: text(stmt, 4), title: AgentSession.clean(raw),
                                 lastActive: Date(timeIntervalSince1970: ms / 1000),
-                                origin: CodexOrigin(source: text(stmt, 6)))
+                                origin: CodexOrigin(originator: originator), originator: originator,
+                                model: blank(text(stmt, 6)) ? nil : text(stmt, 6))
         }
     }
 
@@ -60,6 +85,34 @@ enum CodexHistory {
             [text(stmt, 0), text(stmt, 1)].first(where: { !blank($0) }).map(AgentSession.clean)
         }
         return rows.first
+    }
+
+    /// The thread's model (nil when empty) and rollout file path, for live Codex rows.
+    static func details(forThread id: String, db: URL = defaultDB) -> (model: String?, rollout: String?)? {
+        let rows = query(db, detailsSQL(columns(db)), bind: { bindText($0, 1, id) }) { stmt in
+            (model: blank(text(stmt, 0)) ? nil : text(stmt, 0), rollout: blank(text(stmt, 1)) ? nil : text(stmt, 1))
+        }
+        return rows.first
+    }
+
+    /// The raw `originator` of a rollout's `session_meta` line. Only the first
+    /// `rolloutHeadSize` bytes, up to the first newline, are read, so the value is found by
+    /// marker rather than by parsing: real first lines run past 28 KB (they embed the base
+    /// instructions) with the originator in the first few hundred bytes. A missing file, a
+    /// first line that is not `session_meta`, or an originator beyond the cap is nil.
+    static func rolloutOriginator(path: String?) -> String? {
+        guard let path, !path.isEmpty,
+              let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        else { return nil }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: rolloutHeadSize), !data.isEmpty else { return nil }
+        let line = data.prefix { $0 != UInt8(ascii: "\n") }
+        guard let type = line.range(of: Data(#""type":"session_meta""#.utf8)),
+              let key = line.range(of: Data(#""originator":""#.utf8)), type.lowerBound < key.lowerBound
+        else { return nil }
+        let value = line[key.upperBound...].prefix { $0 != UInt8(ascii: "\"") && $0 != UInt8(ascii: "\\") }
+        guard line[value.endIndex...].first == UInt8(ascii: "\""), !value.isEmpty, value.count <= 64 else { return nil }
+        return String(data: value, encoding: .utf8)
     }
 
     // MARK: - Read-only access

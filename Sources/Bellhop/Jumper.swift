@@ -75,11 +75,12 @@ enum Jumper {
     // MARK: Jump
 
     static func jump(to s: AgentSession, io: JumpIO = .live) {
-        if s.agent == CodexHistory.agent, (s.tty ?? "").isEmpty {
-            openCodexThread(cwd: s.cwd, id: s.id, io: io)  // no tty: the VS Code extension's host; a CLI session has one
+        if opensInVSCode(s, io: io) {
+            openCodexThread(cwd: s.cwd, id: s.id, io: io)
             return
         }
-        let bundle = s.env["__CFBundleIdentifier"] ?? bundleID(forTermProgram: s.env["TERM_PROGRAM"])
+        var bundle = s.env["__CFBundleIdentifier"] ?? bundleID(forTermProgram: s.env["TERM_PROGRAM"])
+        if bundle == nil, s.agent == CodexHistory.agent, s.origin == .cli { bundle = terminalBundle }
         let inTmux = s.env["TMUX"] != nil
         if inTmux { focusTmux(s, io: io) }
 
@@ -123,6 +124,18 @@ enum Jumper {
         io.openApp(bundle, [folder])
     }
 
+    /// A Codex session belongs in VS Code when its rollout says so, or when it has no terminal
+    /// and nothing says otherwise while VS Code can handle `vscode://`. A CLI session takes the
+    /// terminal path even without a tty.
+    private static func opensInVSCode(_ s: AgentSession, io: JumpIO) -> Bool {
+        guard s.agent == CodexHistory.agent else { return false }
+        switch s.origin {
+        case .vscode: return true
+        case .cli: return false
+        case .unknown: return (s.tty ?? "").isEmpty && io.hasHandler("vscode")
+        }
+    }
+
     static func bundleID(forTermProgram term: String?) -> String? {
         switch term {
         case "Apple_Terminal": "com.apple.Terminal"
@@ -139,8 +152,8 @@ enum Jumper {
 
     /// Reopens a past session: Claude in Terminal via `claude --resume`. Codex goes back to where
     /// the thread began: the VS Code extension for a VS Code thread, `codex resume` in Terminal
-    /// for a CLI one. With no recorded origin it prefers VS Code when something handles
-    /// `vscode://`, else the CLI.
+    /// for a CLI one. With no recorded origin it resumes in Terminal whenever a codex binary is
+    /// found, and uses `vscode://` only when there is none and something handles it.
     static func resume(_ h: HistoryEntry, io: JumpIO = .live) {
         guard validID(h.id) else {
             io.log("not resuming a session with a bad id")
@@ -155,16 +168,12 @@ enum Jumper {
     }
 
     private static func resumeCodex(_ h: HistoryEntry, io: JumpIO) {
-        let viaVSCode: Bool
-        switch h.origin {
-        case .vscode: viaVSCode = true
-        case .cli: viaVSCode = false
-        case .unknown: viaVSCode = io.hasHandler("vscode")
-        }
-        if viaVSCode {
+        if h.origin == .vscode {
             openCodexThread(cwd: h.cwd, id: h.id, io: io)
         } else if let codex = io.codexBinary() {
             resumeInTerminal(codexResumeCommand(cwd: h.cwd, id: h.id, codex: codex), io: io)
+        } else if h.origin == .unknown, io.hasHandler("vscode") {
+            openCodexThread(cwd: h.cwd, id: h.id, io: io)
         } else {
             io.log("cannot resume Codex thread: no codex binary found (set BELLHOP_CODEX)")
         }

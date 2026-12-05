@@ -29,8 +29,14 @@ private func hooksFile(_ contents: String?) -> URL {
 
 private let installedJSON = #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"'/A/bellhop-hook' codex"}]}]}}"#
 
-private func make(_ file: URL, _ fake: FakeHookRunner) -> CodexHooks {
-    CodexHooks(binary: "/fake/bellhop-hook", hooksURL: { file }, runner: fake.runner)
+/// A clock the test moves by hand.
+final class FakeClock {
+    var date = Date(timeIntervalSince1970: 1_000_000)
+    func advance(_ seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
+}
+
+private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeClock()) -> CodexHooks {
+    CodexHooks(binary: "/fake/bellhop-hook", hooksURL: { file }, runner: fake.runner, now: { clock.date })
 }
 
 @Suite struct CodexHookStateTests {
@@ -122,7 +128,7 @@ private func make(_ file: URL, _ fake: FakeHookRunner) -> CodexHooks {
         fake.answer(0, 3)
         #expect(hooks.state == .needsReload)
         #expect(changes == 1)
-        hooks.refresh()
+        hooks.refresh(force: true)
         fake.answer(1, 3)
         #expect(changes == 1)  // unchanged state is not republished
     }
@@ -169,9 +175,120 @@ private func make(_ file: URL, _ fake: FakeHookRunner) -> CodexHooks {
         let fake = FakeHookRunner()
         let hooks = make(hooksFile(installedJSON), fake)
         hooks.refresh()
-        hooks.refresh()
+        hooks.refresh(force: true)
         fake.answer(1, 2)  // the newer call answers first
         fake.answer(0, 0)  // the older, stale one arrives late
         #expect(hooks.state == .untrusted)
+    }
+
+    // MARK: Throttle
+
+    @Test func aSecondRefreshWithinFiveMinutesStartsNoProcess() {
+        let fake = FakeHookRunner()
+        let clock = FakeClock()
+        let hooks = make(hooksFile(installedJSON), fake, clock: clock)
+        hooks.refresh()
+        fake.answer(0, 0)
+        clock.advance(CodexHooks.refreshInterval - 1)
+        hooks.refresh()
+        #expect(fake.calls.count == 1)
+        #expect(hooks.state == .active)  // the last result is kept
+    }
+
+    @Test func aRefreshAfterFiveMinutesRunsAgain() {
+        let fake = FakeHookRunner()
+        let clock = FakeClock()
+        let hooks = make(hooksFile(installedJSON), fake, clock: clock)
+        hooks.refresh()
+        fake.answer(0, 0)
+        clock.advance(CodexHooks.refreshInterval)
+        hooks.refresh()
+        #expect(fake.calls.count == 2)
+    }
+
+    @Test func forceRunsEvenWithinTheInterval() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        hooks.refresh()
+        fake.answer(0, 0)
+        hooks.refresh(force: true)
+        #expect(fake.calls.count == 2)
+    }
+
+    @Test func aRefreshWhileTheFirstIsStillRunningStartsNoSecondProcess() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        hooks.refresh()
+        hooks.refresh()
+        #expect(fake.calls.count == 1)
+    }
+
+    @Test func theFilePreCheckIsNotThrottled() {
+        let fake = FakeHookRunner()
+        let file = hooksFile(installedJSON)
+        let hooks = make(file, fake)
+        hooks.refresh()
+        fake.answer(0, 0)
+        try? Data(#"{"hooks":{}}"#.utf8).write(to: file)  // removed behind the app's back
+        hooks.refresh()
+        #expect(hooks.state == .notInstalled)
+        #expect(fake.calls.count == 1)
+    }
+
+    @Test func uninstallSuccessForcesTheRecheckInsideTheInterval() {
+        let fake = FakeHookRunner()
+        let file = hooksFile(installedJSON)
+        let hooks = make(file, fake)
+        hooks.refresh()
+        fake.answer(0, 0)
+        hooks.uninstall()
+        fake.answer(1, 0)  // file still lists our binary, so the status call must run despite the throttle
+        #expect(fake.calls == [["codex-status"], ["codex-uninstall"], ["codex-status"]])
+    }
+
+    @Test func installResetsTheThrottleClock() {
+        let fake = FakeHookRunner()
+        let clock = FakeClock()
+        let hooks = make(hooksFile(installedJSON), fake, clock: clock)
+        hooks.install()
+        clock.advance(CodexHooks.refreshInterval - 1)
+        fake.answer(0, 0)
+        clock.advance(CodexHooks.refreshInterval - 1)  // under the interval since the install answered
+        hooks.refresh()
+        #expect(fake.calls == [["codex-install"]])
+    }
+
+    // MARK: Refresh during install or uninstall
+
+    @Test func refreshIsANoOpWhileAnInstallRuns() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        hooks.install()
+        hooks.refresh()
+        hooks.refresh(force: true)
+        #expect(fake.calls == [["codex-install"]])
+        fake.answer(0, 0)
+        #expect(hooks.state == .active)  // the install's result was not discarded
+    }
+
+    @Test func refreshIsANoOpWhileAnUninstallRuns() {
+        let fake = FakeHookRunner()
+        let file = hooksFile(installedJSON)
+        let hooks = make(file, fake)
+        hooks.uninstall()
+        hooks.refresh(force: true)
+        #expect(fake.calls == [["codex-uninstall"]])
+        try? Data(#"{"hooks":{}}"#.utf8).write(to: file)
+        fake.answer(0, 0)
+        #expect(hooks.state == .notInstalled)
+    }
+
+    @Test func refreshWorksAgainOnceTheInstallIsDone() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        hooks.install()
+        fake.answer(0, 2)
+        hooks.refresh(force: true)
+        #expect(fake.calls == [["codex-install"], ["codex-status"]])
     }
 }

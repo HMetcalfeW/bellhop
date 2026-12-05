@@ -121,30 +121,19 @@ private final class CodexLayout {
 }
 
 @Suite struct CodexOriginTests {
-    @Test(arguments: [
-        ("cli", CodexOrigin.cli), ("vscode", .vscode), (" VSCode ", .vscode), ("CLI", .cli),
-        ("", .unknown), ("exec", .unknown), ("somethingelse", .unknown),
-    ])
-    func sourceMapsToAnOrigin(_ source: String, _ expected: CodexOrigin) {
-        #expect(CodexOrigin(source: source) == expected)
+    @Test func nilOriginatorIsUnknown() {
+        #expect(CodexOrigin(originator: nil) == .unknown)
     }
 
-    @Test func nilSourceIsUnknown() {
-        #expect(CodexOrigin(source: nil) == .unknown)
-    }
-
-    @Test func historyCarriesTheThreadSource() {
+    @Test func theSourceColumnIsNotConsulted() {
         let f = CodexFixture()
         f.thread("v", title: "V", ms: 4)
         f.thread("c", title: "C", ms: 3)
-        f.thread("n", title: "N", ms: 2)
-        f.thread("o", title: "O", ms: 1)
         f.exec("UPDATE threads SET source = 'vscode' WHERE id = 'v'")
         f.exec("UPDATE threads SET source = 'cli' WHERE id = 'c'")
-        f.exec("UPDATE threads SET source = 'mcp' WHERE id = 'o'")
         f.close()
         let origins = Dictionary(uniqueKeysWithValues: CodexHistory.load(db: f.db).map { ($0.id, $0.origin) })
-        #expect(origins == ["v": .vscode, "c": .cli, "n": .unknown, "o": .unknown])
+        #expect(origins == ["v": .unknown, "c": .unknown])  // no rollout, so nothing to go on; see ModelHarnessTests
     }
 
     @Test func aDatabaseWithoutASourceColumnStillListsItsThreads() {
@@ -199,11 +188,25 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(rec.urls.last?.absoluteString == "vscode://openai.chatgpt/local/019a-b")
     }
 
-    @Test func anUnknownOriginPrefersVSCodeWhenAHandlerExists() {
+    @Test func anUnknownOriginResumesInTerminalWhenACodexBinaryExistsEvenWithAHandler() {
         let rec = recorder(handler: true, binary: true)
         Jumper.resume(past(.unknown), io: rec.io)
+        #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
+    }
+
+    @Test func anUnknownOriginUsesVSCodeOnlyWithoutABinary() {
+        let rec = recorder(handler: true, binary: false)
+        Jumper.resume(past(.unknown), io: rec.io)
         #expect(rec.runs.isEmpty)
-        #expect(rec.urls.count == 1)
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
+    }
+
+    @Test func anExecThreadResumesInTerminalNotVSCode() {
+        let origin = CodexOrigin(originator: "codex_exec")
+        #expect(origin == .cli)
+        let rec = recorder(handler: true, binary: true)
+        Jumper.resume(past(origin), io: rec.io)
+        #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
     @Test func anUnknownOriginWithoutAHandlerUsesTheCLI() {
@@ -261,8 +264,19 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(rec.runs[0].args[1].contains("iTerm"))
     }
 
+    @Test func aLiveCodexExecSessionWithoutATtyTakesTheTerminalPathNotVSCode() {
+        var s = codexSession(tty: nil, env: [:])
+        s.originator = "codex_exec"
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        Jumper.jump(to: s, io: rec.io)
+        #expect(rec.urls.isEmpty)
+        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
+    }
+
     @Test func aCodexSessionWithAnEmptyTtyStillOpensTheExtension() {
         let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
         Jumper.jump(to: codexSession(tty: "", env: [:]), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
         #expect(rec.runs.isEmpty)
