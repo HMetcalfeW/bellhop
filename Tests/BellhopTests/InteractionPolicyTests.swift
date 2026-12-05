@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 import Testing
 @testable import Bellhop
 
@@ -416,5 +417,32 @@ import Testing
         question.phase = .working
         #expect(PeekPolicy.attentionCount([question, error, finish]) == 1)
         #expect(PeekPolicy.attentionCount([finish]) == 0)
+    }
+}
+
+
+@MainActor
+@Suite struct PeekFuseTests {
+    @Test func replacementUnderHoverWaitsAtFullScaleUntilResume() throws {
+        let view = FuseLayer.FuseView(frame: CGRect(x: 0, y: 0, width: 200, height: 2))
+        var input = FuseLayer(hexes: ["FFFFFF", "FFFFFF"], duration: Motion.peekNeedsYou, paused: true)
+        view.configure(input)
+        let bar = try #require(view.layer?.sublayers?.first)
+        #expect(bar.animation(forKey: "fuse") == nil)
+        #expect(bar.transform.m11 == 1)
+        view.configure(input)
+        #expect(bar.animation(forKey: "fuse") == nil)
+        #expect(bar.transform.m11 == 1)
+
+        var clock = PeekClock()
+        clock.start(duration: input.duration, at: 0)
+        clock.pause(at: 0)
+        let remaining = clock.resume(at: 10)
+        input.paused = false
+        view.configure(input)
+        let animation = try #require(bar.animation(forKey: "fuse") as? CABasicAnimation)
+        #expect(animation.duration == remaining)
+        #expect((animation.fromValue as? NSNumber)?.doubleValue == 1)
+        #expect((animation.toValue as? NSNumber)?.doubleValue == 0)
     }
 }
