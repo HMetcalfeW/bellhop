@@ -14,8 +14,8 @@ final class IslandUI {
     var hovering = false
     var hovered: IslandTarget?
     var peekID: String?
-    /// Distinct current attention and error sessions represented by the peek.
-    var peekCount = 0
+    /// Generation of the current peek, used to restart its countdown on replacement.
+    var peekGeneration = 0
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
     var notch = CGSize(width: 200, height: 32)
@@ -456,12 +456,13 @@ struct PeekView: View {
 
     var body: some View {
         let s = session
-        let band = RowText.peekBand(s, count: ui.peekCount)
+        let count = (s.phase == .attention || s.phase == .error) ? PeekPolicy.attentionCount(sessions) : 1
+        let band = RowText.peekBand(s, count: count)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 GradientWord(text: band.text, phase: band.phase)
                 Spacer(minLength: ui.notch.width + 16)
-                if ui.peekCount <= 1 { Elapsed(since: s.phaseSince) }
+                if count <= 1 { Elapsed(since: s.phaseSince) }
             }
             .padding(.horizontal, 20)
             .frame(height: ui.notch.height)
@@ -471,7 +472,7 @@ struct PeekView: View {
         .background(Color.clear.islandTarget(.open))
         .overlay(alignment: .bottom) {
             PeekFuse(phase: s.phase, duration: PeekClock.duration(for: s.phase), paused: ui.hovering)
-                .id(FuseKey(id: s.id, count: ui.peekCount))
+                .id(FuseKey(id: s.id, generation: ui.peekGeneration))
                 .padding(.horizontal, 26)
                 .padding(.bottom, 3)
         }
@@ -479,7 +480,7 @@ struct PeekView: View {
 
     private struct FuseKey: Hashable {
         var id: String
-        var count: Int
+        var generation: Int
     }
 }
 

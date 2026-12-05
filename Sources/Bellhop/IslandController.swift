@@ -272,10 +272,10 @@ final class IslandController: NSObject {
     }
 
     /// The smallest target under the point, ignoring rows scrolled out of the list.
-    private func hit(_ p: CGPoint) -> IslandTarget? {
+    func hit(_ p: CGPoint) -> IslandTarget? {
         var best: TargetFrame?
         for t in ui.targets where t.rect.contains(p) {
-            if shown == .expanded, let r = ui.listRegion, !r.contains(p) { continue }
+            if shown == .expanded, t.target.inList, let r = ui.listRegion, !r.contains(p) { continue }
             if let b = best, b.rect.width * b.rect.height <= t.rect.width * t.rect.height { continue }
             best = t
         }
@@ -461,7 +461,7 @@ final class IslandController: NSObject {
         ui.listRegion = nil
         ui.hovered = nil
         ui.historyExpanded = false
-        ui.peekCount = 0
+        ui.peekGeneration = 0
     }
 
     /// Milliseconds from the triggering event to the first main-queue turn after the mode flip.
@@ -494,20 +494,41 @@ final class IslandController: NSObject {
         let notable = new == .attention || new == .error || (new == .yourTurn && old == .working)
         guard notable else {
             // Whatever we were announcing has been dealt with.
-            if ui.mode == .peek, ui.peekID == s.id, !ui.hovering { set(.collapsed) }
+            reconcilePeek(after: s.id)
             return
         }
         if Prefs.sound { Chime.play(new == .attention ? .attention : .done) }
         guard ui.mode != .expanded else { return }
 
         let t = now
-        if ui.mode == .peek, peekClock.coalesces(at: t) {
-            ui.peekCount += 1
+        if ui.mode == .peek, ui.peekID == s.id {
+            // The old alert has changed; announce its new phase afresh, preferring any
+            // question that is still unresolved over an error or completion.
+            let next = PeekPolicy.replacement(for: s, sessions: store.ordered)
+            presentPeek(next, at: t)
             return
         }
-        let duration = PeekClock.duration(for: new)
+        if ui.mode == .peek, let current = store.sessions[ui.peekID ?? ""],
+           !PeekPolicy.replaces(current: current.phase, incoming: new, coalescing: peekClock.coalesces(at: t)) {
+            return
+        }
+        presentPeek(s, at: t)
+    }
+
+    /// Keep another unresolved alert visible if the announced session resolves or disappears.
+    func reconcilePeek(after id: String) {
+        guard ui.mode == .peek, ui.peekID == id else { return }
+        if let next = store.ordered.first(where: { $0.id != id && ($0.phase == .attention || $0.phase == .error) }) {
+            presentPeek(next, at: now)
+        } else if store.sessions[id] == nil || !ui.hovering {
+            set(.collapsed)
+        }
+    }
+
+    private func presentPeek(_ s: AgentSession, at t: TimeInterval) {
+        let duration = PeekClock.duration(for: s.phase)
         ui.peekID = s.id
-        ui.peekCount = 1
+        ui.peekGeneration += 1
         peekClock.start(duration: duration, at: t)
         peekWork?.cancel()
         peekWork = nil

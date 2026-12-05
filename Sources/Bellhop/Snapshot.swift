@@ -46,7 +46,7 @@ enum Snapshot {
                 ui.notch = CGSize(width: 200, height: 37)
                 ui.mode = shot.mode
                 ui.peekID = shot.peek
-                ui.peekCount = 1
+                ui.peekGeneration = 1
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
                 let sessions = shot.store.ordered

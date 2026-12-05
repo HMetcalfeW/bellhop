@@ -365,3 +365,56 @@ import Testing
         #expect(Motion.staggerDelay(row: -3) == 0)
     }
 }
+
+@Suite struct PeekUrgencyTests {
+    @Test(arguments: [true, false])
+    func urgentAlertsReplaceFinishes(coalescing: Bool) {
+        for phase in [Phase.attention, .error] {
+            #expect(PeekPolicy.replaces(current: .yourTurn, incoming: phase, coalescing: coalescing))
+            #expect(!PeekPolicy.replaces(current: phase, incoming: .yourTurn, coalescing: coalescing))
+        }
+        #expect(PeekPolicy.replaces(current: .error, incoming: .attention, coalescing: coalescing))
+        #expect(!PeekPolicy.replaces(current: .attention, incoming: .error, coalescing: coalescing))
+    }
+
+    @Test func equalPriorityCoalescesWithoutRestarting() {
+        #expect(!PeekPolicy.replaces(current: .attention, incoming: .attention, coalescing: true))
+        #expect(PeekPolicy.replaces(current: .attention, incoming: .attention, coalescing: false))
+    }
+
+    @Test func replacementGetsItsFullDurationEvenAfterHover() {
+        var clock = PeekClock()
+        clock.start(duration: PeekClock.duration(for: .yourTurn), at: 0)
+        clock.pause(at: 0.1)
+        clock.start(duration: PeekClock.duration(for: .attention), at: 0.2)
+        clock.pause(at: 0.2)
+        #expect(clock.resume(at: 10) == Motion.peekNeedsYou)
+        #expect(clock.coalesces(at: 0.3))
+        clock.stop()
+        #expect(!clock.coalesces(at: 0.3))
+    }
+
+    @Test func changedDisplayedAlertPrefersRemainingQuestion() {
+        var changed = AgentSession(id: "changed", at: Date())
+        changed.phase = .error
+        var question = AgentSession(id: "question", at: Date())
+        question.phase = .attention
+        #expect(PeekPolicy.replacement(for: changed, sessions: [changed, question]).id == question.id)
+        #expect(PeekPolicy.replacement(for: changed, sessions: [changed]).id == changed.id)
+        changed.phase = .attention
+        #expect(PeekPolicy.replacement(for: changed, sessions: [question, changed]).id == changed.id)
+    }
+
+    @Test func countTracksDistinctCurrentAttentionRatherThanTransitions() {
+        var question = AgentSession(id: "q", at: Date())
+        question.phase = .attention
+        var error = AgentSession(id: "e", at: Date())
+        error.phase = .error
+        var finish = AgentSession(id: "f", at: Date())
+        finish.phase = .yourTurn
+        #expect(PeekPolicy.attentionCount([question, question, error, finish]) == 2)
+        question.phase = .working
+        #expect(PeekPolicy.attentionCount([question, error, finish]) == 1)
+        #expect(PeekPolicy.attentionCount([finish]) == 0)
+    }
+}

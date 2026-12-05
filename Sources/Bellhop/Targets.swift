@@ -12,6 +12,15 @@ enum IslandTarget: Hashable {
     case installHooks
     case showMore          // expands the history list
     case settings          // the gear in the open header: pops up the Bellhop menu; never closes the island
+
+    /// Only scrolling rows are clipped to the list viewport during hit resolution.
+    var inList: Bool {
+        switch self {
+        case .jump, .resume, .installHooks, .showMore: true
+        case .open, .settings: false
+        }
+    }
+
 }
 
 struct TargetFrame: Equatable {

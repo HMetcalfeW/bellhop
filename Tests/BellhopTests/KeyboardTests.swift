@@ -425,9 +425,20 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func gearClickThroughThePolicyLeavesTheIslandOpen() {
         let rig = Rig()
-        rig.controller.perform(.settings)
-        rig.controller.perform(.settings)
+        let gear = CGRect(x: 450, y: 8, width: 24, height: 24)
+        rig.controller.ui.listRegion = CGRect(x: 0, y: 48, width: 500, height: 200)
+        rig.controller.ui.targets = [
+            TargetFrame(target: .settings, rect: gear),
+            TargetFrame(target: .jump("scrolled"), rect: gear),
+        ]
+        let point = CGPoint(x: gear.midX, y: gear.midY)
+        let target = rig.controller.hit(point)
+        #expect(target == .settings)
+        let input = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 1)
+        if case .perform(let action) = InteractionPolicy.click(input) { rig.controller.perform(action) }
         #expect(rig.controller.ui.mode == .expanded)
-        #expect(rig.menus.value.count == 2)
+        #expect(rig.menus.value.count == 1)
+        rig.controller.ui.targets.removeFirst()
+        #expect(rig.controller.hit(point) == nil)
     }
 }
