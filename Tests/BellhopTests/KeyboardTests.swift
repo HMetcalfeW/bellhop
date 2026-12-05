@@ -330,6 +330,20 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.mode == .collapsed)
     }
 
+    @Test func firstHotKeyAfterPassiveRecoveryKeepsItOpenForKeyboardUse() async {
+        let rig = Rig()
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+
+        rig.controller.hotKeyPressed()
+        #expect(rig.controller.ui.mode == .expanded)
+
+        rig.controller.hotKeyPressed()
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1")
+    }
+
     @Test func staleJumpFailureCannotReplaceANewerJump() async {
         let rig = Rig()
         rig.controller.jump(liveSession("s1"))

@@ -53,6 +53,7 @@ enum Motion {
 
     // Collapse
     static let collapseExpanded: TimeInterval = 0.3
+    static let jumpRecoveryDwell: TimeInterval = 6
     static let collapsePeek: TimeInterval = 1.5
     static let menuExitCollapse: TimeInterval = 0.3
     static let rowClickGuard: TimeInterval = 0.25

@@ -15,6 +15,7 @@ final class JumpRecorder {
     var executables: Set<String> = []
     var handlers: Set<String> = []
     var terminalIsRunning = false
+    var canOpenApp = true
     var codex: URL?
     var roots: [String: URL] = [:]
 
@@ -26,7 +27,7 @@ final class JumpRecorder {
             hasHandler: { self.handlers.contains($0) },
             openApp: { bundle, urls, completion in
                 self.apps.append((bundle, urls))
-                completion?(true)
+                completion?(self.canOpenApp)
             },
             terminalRunning: { self.terminalIsRunning },
             codexBinary: { self.codex },
@@ -358,6 +359,33 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         rec.finishRun(2)
         rec.finishRun(3)
         #expect(outcomes == [.paneUnavailable])
+    }
+
+    @Test func tmuxSuccessWithAWezTermPaneFailureReportsRecovery() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/tmux", "/opt/homebrew/bin/wezterm"]
+        let env = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "WezTerm", "WEZTERM_PANE": "3"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(env: env), io: rec.io) { outcomes.append($0) }
+        rec.finishRun(0)
+        rec.finishRun(2)
+        rec.finishRun(3)
+        #expect(outcomes.isEmpty)
+        rec.finishRun(1, code: 1)
+        #expect(outcomes == [.paneUnavailable])
+    }
+
+    @Test func tmuxSuccessWithAnUnavailableTerminalReportsRecovery() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/tmux"]
+        rec.canOpenApp = false
+        let env = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "Apple_Terminal"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(env: env), io: rec.io) { outcomes.append($0) }
+        rec.finishRun(0)
+        rec.finishRun(1)
+        rec.finishRun(2)
+        #expect(outcomes == [.appUnavailable])
     }
 
     @Test func weztermAndKittyUseTheirOwnCLIAndStillActivate() {
