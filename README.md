@@ -94,3 +94,7 @@ scripts/demo.sh clear
 - Without the local signing identity, macOS may re-ask for Automation permission after a rebuild.
 - Only Claude Code reports in today. Other agents can join by sending the same
   envelope to the socket (see `Sources/BellhopHook/main.swift`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
