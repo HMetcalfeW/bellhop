@@ -1,0 +1,169 @@
+// bellhop-hook — the tiny binary Claude Code runs for every hook event.
+//
+// It reads the hook's JSON from stdin, adds what Bellhop needs to find the
+// session again (the agent's pid, its tty, and which terminal it lives in),
+// and hands it to the Bellhop app over a Unix socket. It never prints to
+// stdout and always exits 0, so it can't change what Claude does.
+
+import Darwin
+import Foundation
+
+let home = FileManager.default.homeDirectoryForCurrentUser
+let supportDir = home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
+let socketPath = supportDir.appendingPathComponent("bellhop.sock").path
+let spoolDir = supportDir.appendingPathComponent("sessions", isDirectory: true)
+
+// MARK: - Subcommands
+
+let args = CommandLine.arguments
+if args.count > 1 {
+    switch args[1] {
+    case "install": exit(Installer.run(install: true))
+    case "uninstall": exit(Installer.run(install: false))
+    case "status": exit(Installer.status())
+    case "help", "--help", "-h":
+        print("""
+        bellhop-hook: forwards Claude Code hook events to Bellhop.
+
+          bellhop-hook install     add Bellhop's hooks to ~/.claude/settings.json
+          bellhop-hook uninstall   remove them
+          bellhop-hook status      say whether they're installed
+
+        With no arguments it reads one hook event on stdin, the way Claude Code calls it.
+        """)
+        exit(0)
+    default:
+        break
+    }
+}
+
+// MARK: - Hook mode
+
+// A stuck hook must never hold Claude up.
+signal(SIGALRM) { _ in _exit(0) }
+signal(SIGPIPE, SIG_IGN)
+alarm(3)
+
+let input = FileHandle.standardInput.readDataToEndOfFile()
+guard var payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] else { exit(0) }
+
+func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+
+func trim(_ v: Any, depth: Int = 0) -> Any {
+    switch v {
+    case let s as String: return clip(s, 1500)
+    case let d as [String: Any]: return depth > 4 ? "…" : d.mapValues { trim($0, depth: depth + 1) }
+    case let a as [Any]: return Array(a.prefix(20)).map { trim($0, depth: depth + 1) }
+    default: return v
+    }
+}
+
+// Tool output can be megabytes; Bellhop doesn't need it.
+payload.removeValue(forKey: "tool_response")
+if let ti = payload["tool_input"] { payload["tool_input"] = trim(ti) }
+for key in ["last_assistant_message", "prompt", "message", "error"] {
+    if let s = payload[key] as? String { payload[key] = clip(s, 4000) }
+}
+
+// MARK: Which process and terminal is this?
+
+struct Proc { let pid: pid_t; let ppid: pid_t; let tdev: dev_t; let comm: String }
+
+func procInfo(_ pid: pid_t) -> Proc? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
+    var comm = info.kp_proc.p_comm
+    let name = withUnsafeBytes(of: &comm) { raw in
+        String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+    }
+    return Proc(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name)
+}
+
+// Claude may run the hook through a shell; the agent is the first ancestor that isn't one.
+let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
+var agent = procInfo(getppid())
+while let p = agent, shells.contains(p.comm), p.ppid > 1 { agent = procInfo(p.ppid) }
+
+var agentPid = agent?.pid ?? 0
+if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = Int32(override) {
+    agentPid = p  // used by scripts/demo.sh
+}
+
+var tty = ""
+if let p = agent, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {
+    let s = String(cString: name)
+    if s != "??" { tty = s }
+}
+
+let envKeys = [
+    "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "__CFBundleIdentifier", "ITERM_SESSION_ID",
+    "TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR",
+    "CLAUDE_CODE_ENTRYPOINT",
+]
+let processEnv = ProcessInfo.processInfo.environment
+var env: [String: String] = [:]
+for k in envKeys { if let v = processEnv[k], !v.isEmpty { env[k] = v } }
+
+let envelope: [String: Any] = [
+    "v": 1,
+    "agent": "claude",
+    "pid": Int(agentPid),
+    "tty": tty,
+    "ts": Date().timeIntervalSince1970,
+    "env": env,
+    "event": payload,
+]
+guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
+
+// MARK: Spool (so Bellhop knows about sessions that started while it was closed)
+
+let sessionID = payload["session_id"] as? String ?? ""
+let safeID = !sessionID.isEmpty && sessionID.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+if safeID {
+    let file = spoolDir.appendingPathComponent("\(sessionID).json")
+    if payload["hook_event_name"] as? String == "SessionEnd" {
+        try? FileManager.default.removeItem(at: file)
+    } else {
+        try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+    }
+}
+
+// MARK: Send
+
+func send(_ data: Data) {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return }
+    defer { close(fd) }
+    var one: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    var tv = timeval(tv_sec: 1, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(socketPath.utf8)
+    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        raw.copyBytes(from: bytes)
+        raw[bytes.count] = 0
+    }
+    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let ok = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
+    }
+    guard ok == 0 else { return }  // Bellhop isn't running: fine.
+    data.withUnsafeBytes { raw in
+        var off = 0
+        while off < raw.count {
+            let n = write(fd, raw.baseAddress! + off, raw.count - off)
+            if n <= 0 { break }
+            off += n
+        }
+    }
+}
+
+send(data)
+exit(0)
