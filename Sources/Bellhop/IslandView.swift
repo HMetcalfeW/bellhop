@@ -8,6 +8,11 @@ struct IslandReport: Equatable {
     var mode: IslandMode
 }
 
+struct JumpRecovery {
+    let sessionID: String
+    let issue: JumpIssue
+}
+
 @Observable
 final class IslandUI {
     var mode: IslandMode = .collapsed
@@ -22,6 +27,7 @@ final class IslandUI {
     var historyExpanded = false
     /// The settings view replaces the session list. The mode stays `.expanded`.
     var settingsOpen = false
+    var jumpRecovery: JumpRecovery?
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
     var hooksInstalled = true
@@ -91,6 +97,7 @@ enum Metrics {
     static let peekWidth: CGFloat = 480
     static let footer: CGFloat = 18
     static let maxList: CGFloat = 640
+    static let jumpRecoveryHeight: CGFloat = 56
 
     static let rowBase: CGFloat = 58
     /// A needs-you row with option hints or a command line.
@@ -221,7 +228,8 @@ enum Metrics {
             // One fixed size for every settings route, whatever the sessions or history.
             if ui.settingsOpen { return CGSize(width: expandedWidth, height: n.height + SettingsLayout.height) }
             let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyExpanded: ui.historyExpanded, frozen: ui.frozen)
-            return CGSize(width: expandedWidth, height: n.height + list + footer)
+            let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
+            return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + footer)
         }
     }
 
@@ -590,11 +598,12 @@ struct ExpandedView: View {
     var body: some View {
         let content = Metrics.contentHeight(sessions, history, hooksInstalled: ui.hooksInstalled,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen)
-        let height = min(content, Metrics.maxList)
+        let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight)
+        let height = min(content, maxHeight)
         VStack(spacing: 0) {
             HeaderBar(ui: ui, sessions: sessions, agents: agents)
             Group {
-                if content > Metrics.maxList && !snapshot {
+                if content > maxHeight && !snapshot {
                     ScrollView(.vertical, showsIndicators: false) { list }
                 } else {
                     list.frame(height: height, alignment: .top).clipped()
@@ -606,6 +615,10 @@ struct ExpandedView: View {
                     Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
                 }
             )
+            if let recovery = ui.jumpRecovery {
+                JumpRecoveryNotice(issue: recovery.issue, ui: ui,
+                                   canRetry: sessions.contains { $0.id == recovery.sessionID })
+            }
             Color.clear.frame(height: Metrics.footer)
         }
     }
@@ -645,6 +658,38 @@ struct ExpandedView: View {
         .padding(.top, Metrics.listPadTop)
         .padding(.bottom, Metrics.listPadBottom)
         .frame(maxWidth: .infinity, alignment: .top)
+    }
+}
+
+private struct JumpRecoveryNotice: View {
+    let issue: JumpIssue
+    let ui: IslandUI
+    let canRetry: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(issue.message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white)
+            HStack(spacing: 8) {
+                if canRetry { action("Retry jump", .retryJump) }
+                if issue == .automationDenied { action("Open Automation Settings", .automationSettings) }
+                Spacer(minLength: 0)
+                action("Dismiss", .dismissJumpRecovery)
+            }
+        }
+        .padding(.horizontal, 20)
+        .frame(height: Metrics.jumpRecoveryHeight)
+    }
+
+    private func action(_ label: String, _ target: IslandTarget) -> some View {
+        Text(label)
+            .font(.system(size: 12))
+            .foregroundStyle(.white.opacity(0.9))
+            .padding(.horizontal, 7)
+            .frame(height: 25)
+            .background(.white.opacity(ui.hovered == target ? 0.18 : 0.08), in: RoundedRectangle(cornerRadius: 5))
+            .islandTarget(target)
     }
 }
 

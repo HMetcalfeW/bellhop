@@ -15,6 +15,7 @@ final class JumpRecorder {
     var executables: Set<String> = []
     var handlers: Set<String> = []
     var terminalIsRunning = false
+    var canOpenApp = true
     var codex: URL?
     var roots: [String: URL] = [:]
 
@@ -24,7 +25,10 @@ final class JumpRecorder {
             isExecutable: { self.executables.contains($0) },
             openURL: { self.urls.append($0); self.urlCompletions.append($1) },
             hasHandler: { self.handlers.contains($0) },
-            openApp: { self.apps.append(($0, $1)) },
+            openApp: { bundle, urls, completion in
+                self.apps.append((bundle, urls))
+                completion?(self.canOpenApp)
+            },
             terminalRunning: { self.terminalIsRunning },
             codexBinary: { self.codex },
             gitRoot: { self.roots[$0] },
@@ -241,6 +245,15 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(rec.urls.count == 2)
     }
 
+    @Test func rejectedCodexThreadHandoffReportsFailure() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(agent: "codex", cwd: ""), io: rec.io) { outcomes.append($0) }
+        rec.urlCompletions[0](false)
+        #expect(outcomes == [.threadUnavailable])
+    }
+
     @Test func liveCodexSessionWithoutAFolderOpensTheThreadOnly() {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
@@ -259,21 +272,40 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
     @Test func terminalTabFoundDoesNothingMore() {
         let rec = JumpRecorder()
-        Jumper.jump(to: live(tty: "ttys001", env: ["__CFBundleIdentifier": "com.apple.Terminal"]), io: rec.io)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(tty: "ttys001", env: ["__CFBundleIdentifier": "com.apple.Terminal"]), io: rec.io) {
+            outcomes.append($0)
+        }
         #expect(rec.runs.count == 1)
         #expect(rec.runs[0].exe == "/usr/bin/osascript")
         #expect(rec.runs[0].args[1].contains(#"tty of t is "/dev/ttys001""#))
         #expect(rec.apps.isEmpty)  // nothing happens until the script answers
         rec.finishRun(0, output: "true\n")
         #expect(rec.apps.isEmpty)
+        #expect(outcomes == [nil])
     }
 
     @Test func terminalTabNotFoundFallsBackToActivatingTheApp() {
         let rec = JumpRecorder()
-        Jumper.jump(to: live(tty: "ttys001", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(tty: "ttys001", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io) {
+            outcomes.append($0)
+        }
         rec.finishRun(0, output: "false\n")
+        #expect(outcomes == [.tabUnavailable])
         #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
         #expect(rec.apps[0].urls.isEmpty)
+    }
+
+    @Test func automationDenialHasItsOwnRecovery() {
+        let rec = JumpRecorder()
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(tty: "ttys001", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io) {
+            outcomes.append($0)
+        }
+        rec.finishRun(0, code: 1, output: "Not authorized to send Apple events to Terminal. (-1743)")
+        #expect(outcomes == [.automationDenied])
+        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
     }
 
     @Test func aFailedScriptAlsoFallsBack() {
@@ -312,6 +344,48 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         let env = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "Apple_Terminal"]
         Jumper.jump(to: live(env: env), io: rec.io)
         #expect(rec.runs.isEmpty)
+    }
+
+    @Test func tmuxUsesItsHostPaneAndReportsTheTmuxFailure() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/tmux", "/opt/homebrew/bin/wezterm"]
+        let env = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "WezTerm", "WEZTERM_PANE": "3"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(env: env), io: rec.io) { outcomes.append($0) }
+        #expect(rec.runs.map(\.exe) == ["/opt/homebrew/bin/tmux", "/opt/homebrew/bin/wezterm"])
+        rec.finishRun(1)
+        #expect(outcomes.isEmpty)
+        rec.finishRun(0, code: 1)
+        rec.finishRun(2)
+        rec.finishRun(3)
+        #expect(outcomes == [.paneUnavailable])
+    }
+
+    @Test func tmuxSuccessWithAWezTermPaneFailureReportsRecovery() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/tmux", "/opt/homebrew/bin/wezterm"]
+        let env = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "WezTerm", "WEZTERM_PANE": "3"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(env: env), io: rec.io) { outcomes.append($0) }
+        rec.finishRun(0)
+        rec.finishRun(2)
+        rec.finishRun(3)
+        #expect(outcomes.isEmpty)
+        rec.finishRun(1, code: 1)
+        #expect(outcomes == [.paneUnavailable])
+    }
+
+    @Test func tmuxSuccessWithAnUnavailableTerminalReportsRecovery() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/tmux"]
+        rec.canOpenApp = false
+        let env = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "Apple_Terminal"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(env: env), io: rec.io) { outcomes.append($0) }
+        rec.finishRun(0)
+        rec.finishRun(1)
+        rec.finishRun(2)
+        #expect(outcomes == [.appUnavailable])
     }
 
     @Test func weztermAndKittyUseTheirOwnCLIAndStillActivate() {
@@ -359,12 +433,12 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
     @Test(arguments: [(Int32(0), "false\n"), (Int32(0), ""), (Int32(1), "execution error: not allowed (-1743)"), (Int32(-1), "")])
     func runScriptReportsANonTrueResultAndSaysItFellBack(_ result: (code: Int32, output: String)) {
         let rec = JumpRecorder()
-        var answers: [Bool] = []
+        var answers: [JumpIssue?] = []
         Jumper.runScript("SCRIPT-BODY-MARKER", route: "terminal-script", session: "s1", io: rec.io) { answers.append($0) }
         #expect(rec.runs.count == 1)
         #expect(answers.isEmpty, "nothing is reported until osascript ends")
         rec.finishRun(0, code: result.code, output: result.output)
-        #expect(answers == [false])
+        #expect(answers == [result.output.contains("(-1743)") ? .automationDenied : .tabUnavailable])
         #expect(rec.traces.count == 1)
         let trace = rec.traces[0]
         #expect(trace.contains("session=s1") && trace.contains("route=terminal-script"))
@@ -374,10 +448,10 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
     @Test func runScriptReportsATrueResultWithoutFallingBack() {
         let rec = JumpRecorder()
-        var answers: [Bool] = []
+        var answers: [JumpIssue?] = []
         Jumper.runScript("x", route: "iterm-script", session: "s2", io: rec.io) { answers.append($0) }
         rec.finishRun(0, output: "true\n")
-        #expect(answers == [true])
+        #expect(answers == [nil])
         #expect(rec.traces.first?.contains("found=true") == true)
         #expect(rec.traces.first?.contains("fallback=false") == true)
     }

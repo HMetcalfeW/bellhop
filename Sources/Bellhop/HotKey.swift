@@ -42,7 +42,7 @@ enum KeyPolicy {
         return order[min(max(at + delta, 0), order.count - 1)]
     }
 
-    /// Only a click or the hot key opens the island for typing; a hover or a peek never takes focus.
+    /// Only a click or the hot key opens the island for typing.
     static func canBeKey(opener: Opener, mode: IslandMode) -> Bool {
         mode == .expanded && (opener == .click || opener == .hotKey)
     }
@@ -52,10 +52,10 @@ enum KeyPolicy {
         mode == .expanded ? .collapsed : .expanded
     }
 
-    /// Whether a target is a row the keyboard can reach (the header, gear and notch are not).
+    /// Whether the arrow keys can reach this row or recovery action.
     static func isRow(_ t: IslandTarget) -> Bool {
         switch t {
-        case .jump, .resume, .installHooks, .showMore: true
+        case .jump, .resume, .installHooks, .showMore, .retryJump, .automationSettings, .dismissJumpRecovery: true
         case .open, .settings: false
         }
     }
