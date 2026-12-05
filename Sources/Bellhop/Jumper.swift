@@ -1,63 +1,126 @@
 import AppKit
 
+/// Everything Jumper does to the outside world, so tests can record it instead of doing it.
+/// None of these calls may block the caller: the close animation runs on the same thread.
+struct JumpIO {
+    var run: (_ executable: String, _ args: [String], _ completion: ((Int32, String) -> Void)?) -> Void
+    var isExecutable: (_ path: String) -> Bool
+    /// Opens a URL with its default handler; the completion says whether it was handed over.
+    var openURL: (_ url: URL, _ completion: @escaping (Bool) -> Void) -> Void
+    var hasHandler: (_ scheme: String) -> Bool
+    var openApp: (_ bundle: String, _ urls: [URL]) -> Void
+    var terminalRunning: () -> Bool
+    var codexBinary: () -> URL?
+    var gitRoot: (_ cwd: String) -> URL?
+    var log: (_ message: String) -> Void
+
+    static let live = JumpIO(
+        run: { Run.detached($0, $1, completion: $2) },
+        isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
+        openURL: { url, completion in
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.open(url, configuration: config) { _, error in
+                DispatchQueue.main.async { completion(error == nil) }
+            }
+        },
+        hasHandler: { scheme in
+            URL(string: "\(scheme)://").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) } != nil
+        },
+        openApp: { bundle, urls in
+            guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            if urls.isEmpty {
+                NSWorkspace.shared.openApplication(at: app, configuration: config)
+            } else {
+                NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: config)
+            }
+        },
+        terminalRunning: { !NSRunningApplication.runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty },
+        codexBinary: { Jumper.liveCodexBinary() },
+        gitRoot: { Git.root(for: $0) },
+        log: { NSLog("Bellhop: %@", $0) }
+    )
+}
+
+/// How a resume reaches Terminal. There is no new-tab plan: that needs Accessibility.
+enum ResumePlan: Equatable {
+    /// Terminal is not running: launch it and reuse the window it opens, so launching does not
+    /// leave a second, empty one behind.
+    case firstWindow
+    /// Terminal is already running: open a new window.
+    case newWindow
+}
+
 /// Brings the window (and, where the terminal allows it, the exact tab) of a session forward.
+/// Every external action goes through `Run.detached` or `NSWorkspace`, so a jump never stalls
+/// the caller; the controller starts the close spring first and calls in on the next turn.
 enum Jumper {
+    static let terminalBundle = "com.apple.Terminal"
+    static let osascript = "/usr/bin/osascript"
     static let editors: Set<String> = [
         "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium",
         "com.todesktop.230313mzl4w4u92",  // Cursor
         "com.exafunction.windsurf", "dev.zed.Zed",
     ]
+    static let weztermPaths = ["/opt/homebrew/bin/wezterm", "/usr/local/bin/wezterm", "/Applications/WezTerm.app/Contents/MacOS/wezterm"]
+    static let kittyPaths = ["/Applications/kitty.app/Contents/MacOS/kitty", "/opt/homebrew/bin/kitty"]
+    static let tmuxPaths = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
 
-    static func jump(to s: AgentSession) {
+    static var defaultExtensions: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".vscode/extensions", isDirectory: true)
+    }
+
+    // MARK: Jump
+
+    static func jump(to s: AgentSession, io: JumpIO = .live) {
+        if s.agent == CodexHistory.agent, (s.tty ?? "").isEmpty {
+            openCodexThread(cwd: s.cwd, id: s.id, io: io)  // no tty: the VS Code extension's host; a CLI session has one
+            return
+        }
         let bundle = s.env["__CFBundleIdentifier"] ?? bundleID(forTermProgram: s.env["TERM_PROGRAM"])
         let inTmux = s.env["TMUX"] != nil
-        if inTmux { focusTmux(s) }
+        if inTmux { focusTmux(s, io: io) }
 
         let tty = s.tty.flatMap { t in t.allSatisfy { $0.isLetter || $0.isNumber } ? t : nil }
+        let fallback = { focusApp(bundle: bundle, cwd: s.cwd, io: io) }
 
         switch bundle {
         case "com.apple.Terminal":
-            if !inTmux, let tty, runAppleScript(terminalScript(tty)) { return }
+            if !inTmux, let tty {
+                runScript(terminalScript(tty), io: io) { found in if !found { fallback() } }
+                return
+            }
         case "com.googlecode.iterm2":
-            if !inTmux, let tty, runAppleScript(itermScript(tty)) { return }
+            if !inTmux, let tty {
+                runScript(itermScript(tty), io: io) { found in if !found { fallback() } }
+                return
+            }
         case "com.github.wez.wezterm":
             if let pane = s.env["WEZTERM_PANE"] {
-                run(["/opt/homebrew/bin/wezterm", "/usr/local/bin/wezterm", "/Applications/WezTerm.app/Contents/MacOS/wezterm"],
-                    ["cli", "activate-pane", "--pane-id", pane])
+                runFirst(weztermPaths, ["cli", "activate-pane", "--pane-id", pane], io: io)
             }
         case "net.kovidgoyal.kitty":
             if let id = s.env["KITTY_WINDOW_ID"] {
-                run(["/Applications/kitty.app/Contents/MacOS/kitty", "/opt/homebrew/bin/kitty"],
-                    ["@", "focus-window", "--match", "id:\(id)"])
+                runFirst(kittyPaths, ["@", "focus-window", "--match", "id:\(id)"], io: io)
             }
         default:
             break
         }
-
-        if let bundle, editors.contains(bundle) {
-            // Opening the workspace folder focuses the window that already has it.
-            let folder = Git.root(for: s.cwd) ?? URL(fileURLWithPath: s.cwd)
-            open(bundle: bundle, urls: [folder])
-            return
-        }
-        if let bundle { open(bundle: bundle, urls: []) }
+        fallback()
     }
 
-    /// Reopens a past session in Terminal.app via `claude --resume`.
-    static func resume(_ h: HistoryEntry) {
-        guard !h.id.isEmpty, h.id.allSatisfy({ $0.isHexDigit || $0 == "-" }) else { return }
-        let dir = h.cwd.isEmpty ? NSHomeDirectory() : h.cwd
-        let quoted = "'" + dir.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let command = "cd \(quoted) && claude --resume \(h.id)"
-        let escaped = command
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        _ = runAppleScript("""
-        tell application "Terminal"
-          do script "\(escaped)"
-          activate
-        end tell
-        """)
+    /// Editors get their workspace folder (that focuses the window that already has it); any
+    /// other app is just brought forward.
+    static func focusApp(bundle: String?, cwd: String, io: JumpIO) {
+        guard let bundle else { return }
+        guard editors.contains(bundle) else {
+            io.openApp(bundle, [])
+            return
+        }
+        let folder = io.gitRoot(cwd) ?? URL(fileURLWithPath: cwd)
+        io.openApp(bundle, [folder])
     }
 
     static func bundleID(forTermProgram term: String?) -> String? {
@@ -72,16 +135,140 @@ enum Jumper {
         }
     }
 
-    static func open(bundle: String, urls: [URL]) {
-        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-        if urls.isEmpty {
-            NSWorkspace.shared.openApplication(at: app, configuration: config)
+    // MARK: Resume
+
+    /// Reopens a past session: Claude in Terminal via `claude --resume`. Codex goes back to where
+    /// the thread began: the VS Code extension for a VS Code thread, `codex resume` in Terminal
+    /// for a CLI one. With no recorded origin it prefers VS Code when something handles
+    /// `vscode://`, else the CLI.
+    static func resume(_ h: HistoryEntry, io: JumpIO = .live) {
+        guard validID(h.id) else {
+            io.log("not resuming a session with a bad id")
+            return
+        }
+        if h.agent == CodexHistory.agent {
+            resumeCodex(h, io: io)
         } else {
-            NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: config)
+            let command = terminalCommand(cwd: h.cwd, launch: "claude --resume", id: h.id)
+            resumeInTerminal(command, io: io)
         }
     }
+
+    private static func resumeCodex(_ h: HistoryEntry, io: JumpIO) {
+        let viaVSCode: Bool
+        switch h.origin {
+        case .vscode: viaVSCode = true
+        case .cli: viaVSCode = false
+        case .unknown: viaVSCode = io.hasHandler("vscode")
+        }
+        if viaVSCode {
+            openCodexThread(cwd: h.cwd, id: h.id, io: io)
+        } else if let codex = io.codexBinary() {
+            resumeInTerminal(codexResumeCommand(cwd: h.cwd, id: h.id, codex: codex), io: io)
+        } else {
+            io.log("cannot resume Codex thread: no codex binary found (set BELLHOP_CODEX)")
+        }
+    }
+
+    /// `cd '<dir>' && '<codex>' resume <id>`
+    static func codexResumeCommand(cwd: String, id: String, codex: URL) -> String {
+        terminalCommand(cwd: cwd, launch: "\(shellQuote(codex.path)) resume", id: id)
+    }
+
+    private static func resumeInTerminal(_ command: String, io: JumpIO) {
+        let plan = resumePlan(terminalRunning: io.terminalRunning())
+        io.run(osascript, ["-e", resumeScript(plan, command: command)]) { code, output in
+            if code != 0 { io.log("Terminal resume failed (\(code)): \(output)") }
+        }
+    }
+
+    static func resumePlan(terminalRunning: Bool) -> ResumePlan {
+        terminalRunning ? .newWindow : .firstWindow
+    }
+
+    /// Session ids are UUIDs: hex digits and dashes only. Anything else never reaches a shell or a URL.
+    static func validID(_ id: String) -> Bool {
+        !id.isEmpty && id.allSatisfy { $0.isHexDigit || $0 == "-" }
+    }
+
+    /// `cd '<dir>' && <launch> <id>`; an empty cwd means the home directory.
+    static func terminalCommand(cwd: String, launch: String, id: String) -> String {
+        let dir = cwd.isEmpty ? NSHomeDirectory() : cwd
+        return "cd \(shellQuote(dir)) && \(launch) \(id)"
+    }
+
+    static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func appleScriptEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    static func resumeScript(_ plan: ResumePlan, command: String) -> String {
+        let cmd = appleScriptEscape(command)
+        switch plan {
+        case .newWindow:
+            return """
+            tell application "Terminal"
+              do script "\(cmd)"
+              activate
+            end tell
+            """
+        case .firstWindow:
+            // Terminal opens its own window on launch; wait up to 3 s for it, and use it unless
+            // something is already running in it.
+            return """
+            tell application "Terminal"
+              activate
+              set waited to 0
+              repeat while (count of windows) is 0 and waited < 30
+                delay 0.1
+                set waited to waited + 1
+              end repeat
+              if (count of windows) > 0 and not (busy of selected tab of window 1) then
+                do script "\(cmd)" in window 1
+              else
+                do script "\(cmd)"
+              end if
+            end tell
+            """
+        }
+    }
+
+    // MARK: Codex in VS Code
+
+    /// `vscode://file<cwd>` focuses the window that has the folder; the second URL opens the thread.
+    /// Either is nil when it cannot be built safely.
+    static func codexURLs(cwd: String, id: String) -> (folder: URL?, thread: URL?) {
+        let folder = cwd.hasPrefix("/")
+            ? cwd.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed).flatMap { URL(string: "vscode://file" + $0) }
+            : nil
+        let thread = validID(id) ? URL(string: "vscode://openai.chatgpt/local/\(id)") : nil
+        return (folder, thread)
+    }
+
+    /// The folder first, then, once the editor has taken it, the thread.
+    static func openCodexThread(cwd: String, id: String, io: JumpIO) {
+        let urls = codexURLs(cwd: cwd, id: id)
+        let thread = { if let url = urls.thread { io.openURL(url) { _ in } } }
+        guard let folder = urls.folder else {
+            thread()
+            return
+        }
+        io.openURL(folder) { _ in thread() }
+    }
+
+    /// The shared lookup, logging which rule found the binary.
+    static func liveCodexBinary() -> URL? {
+        guard let found = CodexLocator.resolve() else { return nil }
+        NSLog("Bellhop: using codex at %@ (%@)", found.url.path, found.source)
+        return found.url
+    }
+
+    static func codexBinary(extensions: URL) -> URL? { CodexLocator.bundled(in: extensions) }
+
+    static func versionLess(_ a: String, _ b: String) -> Bool { CodexLocator.versionLess(a, b) }
 
     // MARK: AppleScript
 
@@ -125,37 +312,35 @@ enum Jumper {
         """
     }
 
-    static func runAppleScript(_ source: String) -> Bool {
-        var error: NSDictionary?
-        let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
-        if let error { NSLog("Bellhop: AppleScript failed: \(error)") }
-        return result?.booleanValue ?? false
-    }
-
-    // MARK: tmux
-
-    static func focusTmux(_ s: AgentSession) {
-        guard let pane = s.env["TMUX_PANE"], let socket = s.env["TMUX"]?.split(separator: ",").first else { return }
-        let bins = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
-        for cmd in [["switch-client", "-t", pane], ["select-window", "-t", pane], ["select-pane", "-t", pane]] {
-            run(bins, ["-S", String(socket)] + cmd)
+    /// Runs a script that ends in `return true|false` through osascript and reports whether it said true.
+    static func runScript(_ source: String, io: JumpIO, completion: @escaping (Bool) -> Void) {
+        io.run(osascript, ["-e", source]) { code, output in
+            completion(scriptFound(code: code, output: output))
         }
     }
 
-    @discardableResult
-    static func run(_ candidates: [String], _ args: [String]) -> Bool {
-        guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return false }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do {
-            try p.run()
-            p.waitUntilExit()
-            return p.terminationStatus == 0
-        } catch {
-            return false
-        }
+    static func scriptFound(code: Int32, output: String) -> Bool {
+        code == 0 && output.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+    }
+
+    // MARK: tmux and other CLIs
+
+    static func focusTmux(_ s: AgentSession, io: JumpIO) {
+        guard let pane = s.env["TMUX_PANE"], let socket = s.env["TMUX"]?.split(separator: ",").first,
+              let bin = tmuxPaths.first(where: io.isExecutable)
+        else { return }
+        let commands = [["switch-client", "-t", pane], ["select-window", "-t", pane], ["select-pane", "-t", pane]]
+        runInOrder(bin, commands.map { ["-S", String(socket)] + $0 }[...], io: io)
+    }
+
+    /// Each command starts when the one before it has finished, without waiting on any thread.
+    private static func runInOrder(_ bin: String, _ commands: ArraySlice<[String]>, io: JumpIO) {
+        guard let next = commands.first else { return }
+        io.run(bin, next) { _, _ in runInOrder(bin, commands.dropFirst(), io: io) }
+    }
+
+    private static func runFirst(_ candidates: [String], _ args: [String], io: JumpIO) {
+        guard let bin = candidates.first(where: io.isExecutable) else { return }
+        io.run(bin, args, nil)
     }
 }

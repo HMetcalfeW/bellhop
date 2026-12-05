@@ -1,0 +1,420 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+/// Records everything Jumper would do instead of doing it: no osascript, no URLs opened, no
+/// apps launched. Completions are held until the test fires them, like the real asynchronous ones.
+final class JumpRecorder {
+    var runs: [(exe: String, args: [String])] = []
+    var runCompletions: [((Int32, String) -> Void)?] = []
+    var urls: [URL] = []
+    var urlCompletions: [(Bool) -> Void] = []
+    var apps: [(bundle: String, urls: [URL])] = []
+    var logs: [String] = []
+    var executables: Set<String> = []
+    var handlers: Set<String> = []
+    var terminalIsRunning = false
+    var codex: URL?
+    var roots: [String: URL] = [:]
+
+    var io: JumpIO {
+        JumpIO(
+            run: { self.runs.append(($0, $1)); self.runCompletions.append($2) },
+            isExecutable: { self.executables.contains($0) },
+            openURL: { self.urls.append($0); self.urlCompletions.append($1) },
+            hasHandler: { self.handlers.contains($0) },
+            openApp: { self.apps.append(($0, $1)) },
+            terminalRunning: { self.terminalIsRunning },
+            codexBinary: { self.codex },
+            gitRoot: { self.roots[$0] },
+            log: { self.logs.append($0) }
+        )
+    }
+
+    var untouched: Bool { runs.isEmpty && urls.isEmpty && apps.isEmpty }
+
+    func finishRun(_ index: Int, code: Int32 = 0, output: String = "") {
+        runCompletions[index]?(code, output)
+    }
+}
+
+private func live(_ id: String = "019a-b", agent: String = "claude", cwd: String = "/work/app",
+                  tty: String? = nil, env: [String: String] = [:]) -> AgentSession {
+    var s = AgentSession(id: id, at: t0)
+    s.agent = agent
+    s.cwd = cwd
+    s.tty = tty
+    s.env = env
+    return s
+}
+
+private func past(_ id: String, agent: String = "claude", cwd: String = "/work/app") -> HistoryEntry {
+    HistoryEntry(id: id, agent: agent, cwd: cwd, title: "t", lastActive: t0)
+}
+
+@Suite struct RunTests {
+    private let queue = DispatchQueue(label: "bellhop.tests.run")
+
+    private func result(_ exe: String, _ args: [String]) async -> (Int32, String) {
+        await withCheckedContinuation { cont in
+            Run.detached(exe, args, queue: queue) { cont.resume(returning: ($0, $1)) }
+        }
+    }
+
+    @Test func deliversExitCodeAndOutput() async {
+        let ok = await result("/bin/echo", ["hello", "world"])
+        #expect(ok.0 == 0)
+        #expect(ok.1 == "hello world\n")
+        let bad = await result("/usr/bin/false", [])
+        #expect(bad.0 == 1)
+        #expect(bad.1.isEmpty)
+    }
+
+    @Test func capturesStandardErrorToo() async {
+        let r = await result("/bin/sh", ["-c", "echo out; echo err 1>&2; exit 3"])
+        #expect(r.0 == 3)
+        #expect(r.1.contains("out") && r.1.contains("err"))
+    }
+
+    @Test func returnsBeforeTheProcessEnds() async {
+        final class Flag: @unchecked Sendable { var done = false }
+        let flag = Flag()
+        let started = Date()
+        var elapsed = 0.0
+        var launched = false
+        var doneAtReturn = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            launched = Run.detached("/bin/sleep", ["1"], queue: queue) { _, _ in
+                flag.done = true
+                cont.resume()
+            }
+            elapsed = Date().timeIntervalSince(started)
+            doneAtReturn = flag.done
+        }
+        #expect(launched)
+        #expect(elapsed < 0.5)
+        #expect(!doneAtReturn)
+        #expect(Date().timeIntervalSince(started) >= 0.9)  // the completion did wait for the process
+    }
+
+    @Test func missingExecutableCompletesWithFailure() async {
+        let r = await result("/nonexistent/bellhop-nope", [])
+        #expect(r.0 == -1)
+        #expect(r.1.isEmpty)
+        #expect(!Run.detached("/nonexistent/bellhop-nope", [], queue: queue))
+    }
+
+    @Test func outputLargerThanThePipeDoesNotStall() async {
+        let r = await result("/usr/bin/head", ["-c", "300000", "/dev/zero"])
+        #expect(r.0 == 0)
+        #expect(r.1.utf8.count == 300_000)
+    }
+
+    @Test func nilCompletionIsFine() {
+        #expect(Run.detached("/usr/bin/true", [], completion: nil))
+    }
+}
+
+@Suite struct JumperResumeTests {
+    @Test func plansFollowTerminalState() {
+        #expect(Jumper.resumePlan(terminalRunning: false) == .firstWindow)
+        #expect(Jumper.resumePlan(terminalRunning: true) == .newWindow)
+    }
+
+    @Test func scriptsDifferByPlan() {
+        let first = Jumper.resumeScript(.firstWindow, command: "echo hi")
+        #expect(first.contains("in window 1"))
+        #expect(first.contains("count of windows"))
+        #expect(first.contains("waited < 30"))
+        #expect(first.contains("busy of selected tab"))
+        let new = Jumper.resumeScript(.newWindow, command: "echo hi")
+        #expect(!new.contains("window 1"))
+        #expect(new.contains(#"do script "echo hi""#))
+    }
+
+    @Test func claudeCommandQuotesASpaceAndASingleQuote() {
+        let rec = JumpRecorder()
+        Jumper.resume(past("abc-123", cwd: "/Users/me/it's here"), io: rec.io)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].exe == "/usr/bin/osascript")
+        #expect(rec.runs[0].args[0] == "-e")
+        // Shell quoting is `'it'\''s here'`; the AppleScript string doubles the backslash.
+        #expect(rec.runs[0].args[1].contains(#"do script "cd '/Users/me/it'\\''s here' && claude --resume abc-123""#))
+        #expect(Jumper.terminalCommand(cwd: "/Users/me/it's here", launch: "claude --resume", id: "abc-123")
+            == #"cd '/Users/me/it'\''s here' && claude --resume abc-123"#)
+    }
+
+    @Test func emptyCwdMeansHome() {
+        let cmd = Jumper.terminalCommand(cwd: "", launch: "claude --resume", id: "ab")
+        #expect(cmd == "cd '\(NSHomeDirectory())' && claude --resume ab")
+    }
+
+    @Test func escapingBackslashAndQuote() {
+        #expect(Jumper.appleScriptEscape(#"a\b"c"#) == #"a\\b\"c"#)
+    }
+
+    @Test func claudeResumeUsesThePlanForTheTerminalState() {
+        let rec = JumpRecorder()
+        Jumper.resume(past("ab"), io: rec.io)
+        #expect(rec.runs[0].args[1].contains("in window 1"))
+        rec.terminalIsRunning = true
+        Jumper.resume(past("ab"), io: rec.io)
+        #expect(!rec.runs[1].args[1].contains("in window 1"))
+    }
+
+    @Test func aFailedScriptIsLoggedNotThrown() {
+        let rec = JumpRecorder()
+        Jumper.resume(past("ab"), io: rec.io)
+        rec.finishRun(0, code: 1, output: "boom")
+        #expect(rec.logs.count == 1)
+    }
+
+    @Test(arguments: ["", "../etc", "abc;rm -rf", "g1", "a b", "$(x)", "ab'cd", "ab\ncd"])
+    func badIDsAreRejectedForBothAgents(_ id: String) {
+        for agent in ["claude", "codex"] {
+            let rec = JumpRecorder()
+            rec.handlers = ["vscode"]
+            rec.codex = URL(fileURLWithPath: "/x/codex")
+            Jumper.resume(past(id, agent: agent), io: rec.io)
+            #expect(rec.untouched, "agent \(agent) id \(id.debugDescription)")
+            #expect(rec.logs.count == 1)
+        }
+    }
+
+    @Test func goodIDs() {
+        #expect(Jumper.validID("019ab3c4-d5e6-7890-abcd-ef0123456789"))
+        #expect(!Jumper.validID(""))
+        #expect(!Jumper.validID("xyz"))
+    }
+
+    @Test func codexResumeUsesBothURLsWhenVSCodeHandlesThem() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        rec.codex = URL(fileURLWithPath: "/x/codex")
+        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io)
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
+        #expect(rec.runs.isEmpty)
+        rec.urlCompletions[0](true)
+        #expect(rec.urls.map(\.absoluteString) == [
+            "vscode://file/work/my%20app", "vscode://openai.chatgpt/local/019a-b",
+        ])
+    }
+
+    @Test func codexResumeFallsBackToTheBundledBinaryInTerminal() {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/Users/me/.vscode/extensions/openai.chatgpt-1/bin/a b/codex")
+        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/it's"), io: rec.io)
+        #expect(rec.urls.isEmpty)
+        #expect(rec.runs.count == 1)
+        let script = rec.runs[0].args[1]
+        #expect(script.contains(#"cd '/work/it'\\''s' && '/Users/me/.vscode/extensions/openai.chatgpt-1/bin/a b/codex' resume 019a-b"#))
+        #expect(script.contains("in window 1"))
+    }
+
+    @Test func codexResumeWithNoHandlerAndNoBinaryLogsAndStops() {
+        let rec = JumpRecorder()
+        Jumper.resume(past("019a-b", agent: "codex"), io: rec.io)
+        #expect(rec.untouched)
+        #expect(rec.logs.count == 1)
+    }
+}
+
+@Suite struct JumperJumpTests {
+    @Test func codexURLsEncodeASpaceAndNeedAnAbsoluteCwd() {
+        let urls = Jumper.codexURLs(cwd: "/Users/me/My Project/a#b", id: "019a-b")
+        #expect(urls.folder?.absoluteString == "vscode://file/Users/me/My%20Project/a%23b")
+        #expect(urls.thread?.absoluteString == "vscode://openai.chatgpt/local/019a-b")
+        #expect(Jumper.codexURLs(cwd: "", id: "ab").folder == nil)
+        #expect(Jumper.codexURLs(cwd: "relative/dir", id: "ab").folder == nil)
+        #expect(Jumper.codexURLs(cwd: "/x", id: "a/../b").thread == nil)
+    }
+
+    @Test func liveCodexSessionOpensTheFolderThenTheThread() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io)
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
+        #expect(rec.runs.isEmpty && rec.apps.isEmpty)
+        rec.urlCompletions[0](false)  // even if the first open reports failure
+        #expect(rec.urls.last?.absoluteString == "vscode://openai.chatgpt/local/019a-b")
+        #expect(rec.urls.count == 2)
+    }
+
+    @Test func liveCodexSessionWithoutAFolderOpensTheThreadOnly() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live("019a-b", agent: "codex", cwd: ""), io: rec.io)
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://openai.chatgpt/local/019a-b"])
+    }
+
+    @Test func codexSessionWithATtyTakesTheTerminalPath() {
+        let rec = JumpRecorder()
+        let s = live("019a-b", agent: "codex", tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"])
+        Jumper.jump(to: s, io: rec.io)
+        #expect(rec.urls.isEmpty)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("/dev/ttys004"))
+    }
+
+    @Test func terminalTabFoundDoesNothingMore() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live(tty: "ttys001", env: ["__CFBundleIdentifier": "com.apple.Terminal"]), io: rec.io)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].exe == "/usr/bin/osascript")
+        #expect(rec.runs[0].args[1].contains(#"tty of t is "/dev/ttys001""#))
+        #expect(rec.apps.isEmpty)  // nothing happens until the script answers
+        rec.finishRun(0, output: "true\n")
+        #expect(rec.apps.isEmpty)
+    }
+
+    @Test func terminalTabNotFoundFallsBackToActivatingTheApp() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live(tty: "ttys001", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io)
+        rec.finishRun(0, output: "false\n")
+        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
+        #expect(rec.apps[0].urls.isEmpty)
+    }
+
+    @Test func aFailedScriptAlsoFallsBack() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live(tty: "ttys001", env: ["TERM_PROGRAM": "iTerm.app"]), io: rec.io)
+        #expect(rec.runs[0].args[1].contains(#"tell application "iTerm2""#))
+        rec.finishRun(0, code: 1, output: "true")
+        #expect(rec.apps.map(\.bundle) == ["com.googlecode.iterm2"])
+    }
+
+    @Test func aTtyWithOddCharactersNeverReachesAScript() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live(tty: #"x" & (do shell script "id")"#, env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io)
+        #expect(rec.runs.isEmpty)
+        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
+    }
+
+    @Test func tmuxCommandsRunOneAfterAnother() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/tmux"]
+        let env = ["TMUX": "/tmp/tmux-501/default,123,0", "TMUX_PANE": "%7", "TERM_PROGRAM": "Apple_Terminal"]
+        Jumper.jump(to: live(tty: "ttys001", env: env), io: rec.io)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args == ["-S", "/tmp/tmux-501/default", "switch-client", "-t", "%7"])
+        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])  // in tmux: no tab script
+        rec.finishRun(0)
+        #expect(rec.runs[1].args == ["-S", "/tmp/tmux-501/default", "select-window", "-t", "%7"])
+        rec.finishRun(1)
+        #expect(rec.runs[2].args == ["-S", "/tmp/tmux-501/default", "select-pane", "-t", "%7"])
+        rec.finishRun(2)
+        #expect(rec.runs.count == 3)
+    }
+
+    @Test func tmuxWithoutABinaryDoesNothing() {
+        let rec = JumpRecorder()
+        let env = ["TMUX": "/tmp/s,1,0", "TMUX_PANE": "%1", "TERM_PROGRAM": "Apple_Terminal"]
+        Jumper.jump(to: live(env: env), io: rec.io)
+        #expect(rec.runs.isEmpty)
+    }
+
+    @Test func weztermAndKittyUseTheirOwnCLIAndStillActivate() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/wezterm", "/Applications/kitty.app/Contents/MacOS/kitty"]
+        Jumper.jump(to: live(env: ["TERM_PROGRAM": "WezTerm", "WEZTERM_PANE": "3"]), io: rec.io)
+        #expect(rec.runs[0].exe == "/opt/homebrew/bin/wezterm")
+        #expect(rec.runs[0].args == ["cli", "activate-pane", "--pane-id", "3"])
+        #expect(rec.apps.map(\.bundle) == ["com.github.wez.wezterm"])
+        Jumper.jump(to: live(env: ["__CFBundleIdentifier": "net.kovidgoyal.kitty", "KITTY_WINDOW_ID": "9"]), io: rec.io)
+        #expect(rec.runs[1].args == ["@", "focus-window", "--match", "id:9"])
+    }
+
+    @Test func weztermWithoutTheBinaryJustActivates() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live(env: ["TERM_PROGRAM": "WezTerm", "WEZTERM_PANE": "3"]), io: rec.io)
+        #expect(rec.runs.isEmpty)
+        #expect(rec.apps.count == 1)
+    }
+
+    @Test func editorsOpenTheRepoRootOrElseTheCwd() {
+        let rec = JumpRecorder()
+        rec.roots["/work/app/sub"] = URL(fileURLWithPath: "/work/app")
+        Jumper.jump(to: live(cwd: "/work/app/sub", env: ["TERM_PROGRAM": "vscode"]), io: rec.io)
+        #expect(rec.apps[0].bundle == "com.microsoft.VSCode")
+        #expect(rec.apps[0].urls.map(\.path) == ["/work/app"])
+        Jumper.jump(to: live(cwd: "/elsewhere", env: ["TERM_PROGRAM": "vscode"]), io: rec.io)
+        #expect(rec.apps[1].urls.map(\.path) == ["/elsewhere"])
+    }
+
+    @Test func noKnownAppDoesNothing() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live(), io: rec.io)
+        #expect(rec.untouched)
+    }
+
+    @Test func scriptAnswers() {
+        #expect(Jumper.scriptFound(code: 0, output: "true\n"))
+        #expect(!Jumper.scriptFound(code: 0, output: "false\n"))
+        #expect(!Jumper.scriptFound(code: 0, output: ""))
+        #expect(!Jumper.scriptFound(code: 1, output: "true"))
+        #expect(!Jumper.scriptFound(code: -1, output: ""))
+    }
+}
+
+@Suite struct CodexLocatorTests {
+    private func makeExtensions(_ layout: [(dir: String, executable: Bool)]) -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bellhop-ext-\(UUID().uuidString)", isDirectory: true)
+        for (dir, executable) in layout {
+            let bin = root.appendingPathComponent(dir).appendingPathComponent("bin/darwin-arm64", isDirectory: true)
+            try? FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let file = bin.appendingPathComponent("codex")
+            try? Data("#!/bin/sh\n".utf8).write(to: file)
+            try? FileManager.default.setAttributes([.posixPermissions: executable ? 0o755 : 0o644], ofItemAtPath: file.path)
+        }
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    @Test func picksTheNumericallyNewestOfThree() {
+        let root = makeExtensions([
+            ("openai.chatgpt-26.9.1-darwin-arm64", true),
+            ("openai.chatgpt-26.10.0-darwin-arm64", true),
+            ("openai.chatgpt-9.99.0-darwin-arm64", true),
+        ])
+        let found = Jumper.codexBinary(extensions: root)
+        #expect(found?.path.contains("openai.chatgpt-26.10.0-darwin-arm64") == true)
+        #expect(found?.lastPathComponent == "codex")
+    }
+
+    @Test func ignoresANonExecutableFile() {
+        let root = makeExtensions([
+            ("openai.chatgpt-26.9.1-darwin-arm64", true),
+            ("openai.chatgpt-26.10.0-darwin-arm64", false),
+        ])
+        #expect(Jumper.codexBinary(extensions: root)?.path.contains("26.9.1") == true)
+        let none = makeExtensions([("openai.chatgpt-1.0.0-darwin-arm64", false)])
+        #expect(Jumper.codexBinary(extensions: none) == nil)
+    }
+
+    @Test func ignoresOtherExtensions() {
+        let root = makeExtensions([("someone.else-99.0.0", true)])
+        #expect(Jumper.codexBinary(extensions: root) == nil)
+    }
+
+    @Test func emptyOrMissingDirectoryGivesNil() {
+        #expect(Jumper.codexBinary(extensions: makeExtensions([])) == nil)
+        #expect(Jumper.codexBinary(extensions: URL(fileURLWithPath: "/nonexistent/bellhop-ext")) == nil)
+    }
+
+    @Test func versionOrderIsNumeric() {
+        #expect(Jumper.versionLess("26.9.1", "26.10.0"))
+        #expect(!Jumper.versionLess("26.10.0", "26.9.1"))
+        #expect(Jumper.versionLess("1.0", "1.0.1"))
+    }
+}
+
+@Suite struct NoBlockingCallsTests {
+    @Test(arguments: ["Jumper.swift", "CodexHooks.swift", "Run.swift"])
+    func sourceHasNoBlockingWaitOrInProcessAppleScript(_ file: String) throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/Bellhop")
+        let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+        #expect(!text.contains("waitUntilExit"))
+        #expect(!text.contains("NSAppleScript"))
+    }
+}

@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let history = HistoryStore()
     private var server: EventServer?
     private var island: IslandController?
+    private var hotKey: HotKey?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
@@ -33,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.register(defaults: ["sound": true, "hoverOpen": true])
 
         Paths.ensure()
+        store.titleLookup = TitleLookup.resolve
         store.loadSpool()
 
         let server = EventServer(path: Paths.socket) { [weak self] in self?.store.ingest($0) }
@@ -44,11 +46,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.server = server
 
         history.start()
-        store.onRemove = { [weak self] _ in self?.history.refresh() }
+        store.onRemove = { [weak self] id in self?.history.refresh(touched: id) }
 
         let island = IslandController(store: store, history: history)
         island.show()
         self.island = island
+
+        let hotKey = HotKey { [weak island] in island?.hotKeyPressed() }
+        hotKey.register()
+        self.hotKey = hotKey
 
         store.startHousekeeping()
     }

@@ -8,16 +8,20 @@
 import Darwin
 import Foundation
 
-let home = FileManager.default.homeDirectoryForCurrentUser
-let supportDir = home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
+let supportDir = Installer.home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
 let socketPath = supportDir.appendingPathComponent("bellhop.sock").path
 let spoolDir = supportDir.appendingPathComponent("sessions", isDirectory: true)
 
 // MARK: - Subcommands
 
 let args = CommandLine.arguments
+var agentName = "claude"
 if args.count > 1 {
     switch args[1] {
+    case "codex": agentName = "codex"  // hook mode, for Codex's hooks
+    case "codex-install": exit(CodexInstaller.install())
+    case "codex-uninstall": exit(CodexInstaller.uninstall())
+    case "codex-status": exit(CodexInstaller.status())
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
     case "status": exit(Installer.status())
@@ -25,11 +29,19 @@ if args.count > 1 {
         print("""
         bellhop-hook: forwards Claude Code hook events to Bellhop.
 
-          bellhop-hook install     add Bellhop's hooks to ~/.claude/settings.json
-          bellhop-hook uninstall   remove them
-          bellhop-hook status      say whether they're installed
+          bellhop-hook install          add Bellhop's hooks to ~/.claude/settings.json
+          bellhop-hook uninstall        remove them
+          bellhop-hook status           say whether they're installed
+
+          bellhop-hook codex-install    add Bellhop's hooks to $CODEX_HOME/hooks.json (default ~/.codex)
+                                        and have Codex trust them
+          bellhop-hook codex-uninstall  remove them
+          bellhop-hook codex-status     exit 0 trusted, 1 not installed, 2 untrusted,
+                                        3 trusted; restart Codex (VS Code or terminal sessions), 4 trust unknown,
+                                        5 hooks.json unreadable
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
+        With the argument `codex` it does the same for Codex.
         """)
         exit(0)
     default:
@@ -108,7 +120,7 @@ for k in envKeys { if let v = processEnv[k], !v.isEmpty { env[k] = v } }
 
 let envelope: [String: Any] = [
     "v": 1,
-    "agent": "claude",
+    "agent": agentName,
     "pid": Int(agentPid),
     "tty": tty,
     "ts": Date().timeIntervalSince1970,

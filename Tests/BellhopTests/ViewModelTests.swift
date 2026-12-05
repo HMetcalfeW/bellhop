@@ -1,0 +1,588 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+/// The words and numbers the island shows (plan 3.8), as pure functions of the sessions.
+@Suite struct ViewModelTests {
+    init() { _ = TestEnv.support }
+
+    // MARK: Helpers
+
+    private func working(tool: String, input: [String: Any] = [:]) -> AgentSession {
+        var s = session()
+        run(&s, [("UserPromptSubmit", ["prompt": "go"]), ("PreToolUse", ["tool_name": tool, "tool_input": input])])
+        return s
+    }
+
+    private func yourTurn(_ message: String) -> AgentSession {
+        var s = session()
+        run(&s, [("UserPromptSubmit", ["prompt": "go"]), ("Stop", ["last_assistant_message": message])])
+        return s
+    }
+
+    private func question(options: [String] = ["Global", "This project", "Ask each time"]) -> AgentSession {
+        var s = session()
+        let opts = options.map { ["label": $0] }
+        run(&s, [("PreToolUse", ["tool_name": "AskUserQuestion", "tool_input": [
+            "questions": [["question": "Install the hooks?", "options": opts]],
+        ]])])
+        return s
+    }
+
+    private func permission() -> AgentSession {
+        var s = session()
+        run(&s, [("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "npm run migrate"]])])
+        return s
+    }
+
+    private func withChildren(_ s: AgentSession, agents: [(String, String?, Double)] = [],
+                              shells: [(String, Double)] = []) -> AgentSession {
+        var s = s
+        // Newest first, as the model keeps them.
+        s.subagents = agents.enumerated().map { Subagent(id: "a\($0.offset)", type: $0.element.0, description: $0.element.1,
+                                                          startedAt: at($0.element.2)) }
+        s.shells = shells.enumerated().map { BackgroundShell(id: "s\($0.offset)", command: $0.element.0, startedAt: at($0.element.1)) }
+        return s
+    }
+
+    // MARK: Activity line
+
+    @Test func workingVerbsFollowTheTool() {
+        let cases: [(tool: String, input: [String: Any], verb: String, text: String)] = [
+            ("Edit", ["file_path": "/p/IslandController.swift"], "Editing", "IslandController.swift"),
+            ("Write", ["file_path": "/p/a.txt"], "Editing", "a.txt"),
+            ("MultiEdit", ["file_path": "/p/b.txt"], "Editing", "b.txt"),
+            ("NotebookEdit", ["file_path": "/p/n.ipynb"], "Editing", "n.ipynb"),
+            ("Read", ["file_path": "/p/r.md"], "Reading", "r.md"),
+            ("Bash", ["command": "npm test\nsecond"], "Running", "npm test"),
+            ("Grep", ["pattern": "foo"], "Searching", "“foo”"),
+            ("Glob", ["pattern": "**/*.swift"], "Searching", "**/*.swift"),
+            ("WebFetch", ["url": "https://example.com/x"], "Fetching", "example.com"),
+            ("WebSearch", ["query": "swiftui canvas"], "Searching the web", "swiftui canvas"),
+            ("mcp__linear__get_issue", ["description": "ENG-1"], "linear · get_issue", "ENG-1"),
+        ]
+        for c in cases {
+            let a = RowText.activity(working(tool: c.tool, input: c.input))
+            #expect(a.verb == c.verb, "\(c.tool)")
+            #expect(a.text == c.text, "\(c.tool)")
+            #expect(a.mono, "\(c.tool)")
+        }
+    }
+
+    @Test func todoWriteIsPlanningWithNoTarget() {
+        #expect(RowText.activity(working(tool: "TodoWrite")) == RowText.Activity(verb: "Planning"))
+    }
+
+    @Test func noToolIsThinking() {
+        var s = session()
+        run(&s, [("UserPromptSubmit", ["prompt": "go"])])
+        #expect(RowText.activity(s) == RowText.Activity(text: "Thinking"))
+    }
+
+    @Test func agentCallWithoutSubagentsIsDelegating() {
+        let s = working(tool: "Agent", input: ["description": "Map timing", "subagent_type": "Explore"])
+        let a = RowText.activity(s)
+        #expect(a.verb == "Delegating")
+        #expect(a.text == "Map timing")
+    }
+
+    @Test func foregroundAgentCallWithTwoSubagentsWaitsOnThem() {
+        var s = session()
+        run(&s, [
+            ("UserPromptSubmit", ["prompt": "go"]),
+            ("PreToolUse", ["tool_name": "Agent", "tool_use_id": "t1", "tool_input": ["description": "x"]]),
+            ("SubagentStart", ["agent_id": "a1", "agent_type": "Explore"]),
+            ("SubagentStart", ["agent_id": "a2", "agent_type": "Explore"]),
+        ])
+        #expect(RowText.activity(s) == RowText.Activity(verb: "Waiting on 2 agents"))
+    }
+
+    @Test func aBackgroundAgentCallStillShowsTheCountWhileItsToolIsAgent() {
+        var s = session()
+        run(&s, [
+            ("UserPromptSubmit", ["prompt": "go"]),
+            ("SubagentStart", ["agent_id": "a1", "agent_type": "Explore"]),
+            ("PreToolUse", ["tool_name": "Agent", "tool_use_id": "t1",
+                            "tool_input": ["description": "x", "run_in_background": true]]),
+        ])
+        #expect(RowText.activity(s).verb == "Waiting on 1 agent")
+    }
+
+    @Test func subagentsAloneKeepASessionWorkingAndSayHowMany() {
+        // WP10: the main thread stopped, two background subagents still run.
+        let store = SessionStore()
+        store.ingest(envelope("SessionStart", ts: 1, cwd: "/tmp/p"))
+        store.ingest(envelope("Stop", ts: 2, extra: ["last_assistant_message": "Launched."]))
+        store.ingest(envelope("SubagentStart", ts: 3, extra: ["agent_id": "a1", "agent_type": "Explore"]))
+        store.ingest(envelope("SubagentStart", ts: 4, extra: ["agent_id": "a2", "agent_type": "Explore"]))
+        let sessions = store.ordered
+        let s = sessions[0]
+
+        #expect(s.phase == .working)
+        #expect(RowText.activity(s) == RowText.Activity(verb: "2 agents working"))
+        #expect(s.phase.tintHex == Theme.skyHex)  // blue, not the your-turn green
+        #expect(s.phase.swatch.name == Theme.blueHour.name)
+        #expect(RowText.headerRight(sessions) == RowText.HeaderCount(text: "1 working", phase: .working))
+        #expect(store.runningSubagentTotal == 2)
+        #expect(RowText.headerLeft(sessionCount: sessions.count, agents: store.runningSubagentTotal) == "1 session · 2 agents")
+        #expect(RowText.wingCount(sessions) == RowText.WingCount(count: 1, phase: .working, pulses: false))
+    }
+
+    @Test func yourTurnShowsTheFirstSentence() {
+        #expect(RowText.activity(yourTurn("Fixed: the parser skips the cut line. All 42 tests pass.")).text
+                == "Fixed: the parser skips the cut line.")
+        #expect(RowText.activity(session()).text == "Waiting for your first prompt")
+        #expect(RowText.activity(session()).style == .dim)
+    }
+
+    @Test func firstSentenceRules() {
+        let cases: [(String, String)] = [
+            ("One. Two.", "One."),
+            ("Really? Yes.", "Really?"),
+            ("Done! Next.", "Done!"),
+            ("No terminator here", "No terminator here"),
+            ("v1.2 shipped. Next", "v1.2 shipped."),  // a dot inside a token is not a sentence end
+            ("Only one.", "Only one."),
+            ("", ""),
+        ]
+        for (input, expected) in cases { #expect(RowText.firstSentence(input) == expected, "\(input)") }
+    }
+
+    @Test func needsYouShowsTheQuestionStrongly() {
+        let a = RowText.activity(question())
+        #expect(a.text == "Install the hooks?")
+        #expect(a.style == .strong)
+        #expect(RowText.activity(permission()).text == "Allow Bash?")
+    }
+
+    @Test func aSubagentQuestionNamesItsAgentType() {
+        var s = session()
+        run(&s, [("PreToolUse", ["agent_id": "a1", "agent_type": "Explore", "tool_name": askQuestion["tool_name"]!,
+                                "tool_input": askQuestion["tool_input"]!])])
+        #expect(s.phase == .attention)
+        #expect(RowText.activity(s).text.hasPrefix("Explore asks: "))
+    }
+
+    @Test func errorShowsTheMessageInTheErrorStyle() {
+        var s = session()
+        run(&s, [("StopFailure", ["error": "rate_limit"])])
+        let a = RowText.activity(s)
+        #expect(a.text == "rate_limit")
+        #expect(a.style == .error)
+    }
+
+    // MARK: Option hints and row heights
+
+    @Test func optionHintsText() {
+        #expect(RowText.optionHintsText(["Global", "This project", "Ask each time"])
+                == "1 Global   2 This project   3 Ask each time")
+        #expect(RowText.optionHints(["A", "B"]) == [RowText.Hint(digit: "1", label: "A"), RowText.Hint(digit: "2", label: "B")])
+        #expect(RowText.optionHintsText([]) == "")
+    }
+
+    @Test func rowHeightsAre58And80And78() {
+        #expect(Metrics.rowHeight(session()) == 58)
+        #expect(Metrics.rowHeight(question()) == 80)
+        #expect(Metrics.rowHeight(permission()) == 80)  // the command is its third line
+        let kids = withChildren(working(tool: "Edit"), agents: [("Explore", "x", 5)])
+        #expect(Metrics.rowHeight(kids) == 78)
+        let shellOnly = withChildren(session(), shells: [("npm run dev", 5)])
+        #expect(Metrics.rowHeight(shellOnly) == 78)
+        #expect(Metrics.rowHeight(kids, peek: true) == 58)  // no child line in the peek
+    }
+
+    @Test func hintsWinOverTheChildLine() {
+        let s = withChildren(question(), agents: [("Explore", "x", 5)])
+        #expect(Metrics.rowHeight(s) == 80)
+        #expect(s.attention?.hasAction == true)
+    }
+
+    @Test func aQuestionWithoutOptionsHasNoThirdLine() {
+        let s = question(options: [])
+        #expect(s.attention?.hasAction == false)
+        #expect(Metrics.rowHeight(s) == 58)
+    }
+
+    // MARK: Child line
+
+    @Test func childLineListsAgentsNewestFirstThenShells() {
+        let s = withChildren(session(), agents: [("Explore", "Newest", 30), ("Plan", nil, 20)],
+                             shells: [("npm run dev", 10), ("tail -f log", 5)])
+        let kids = RowText.children(s)
+        #expect(kids.items.map(\.label) == ["Newest", "Plan", "npm run dev"])  // description, else type
+        #expect(kids.items.map(\.kind) == [.agent, .agent, .shell])
+        #expect(kids.overflow == 1)
+    }
+
+    @Test func childLineSortsByStartTimeNotByInput() {
+        let s = withChildren(session(), agents: [("Explore", "Older", 10), ("Explore", "Newer", 40)])
+        #expect(RowText.children(s).items.map(\.label) == ["Newer", "Older"])
+    }
+
+    @Test func childLineCapsAtThreeWithAPlusN() {
+        let s = withChildren(session(), agents: (0..<6).map { ("Explore", "agent \($0)", Double(100 - $0)) })
+        let kids = RowText.children(s)
+        #expect(kids.items.count == 3)
+        #expect(kids.overflow == 3)
+        let exactly = withChildren(session(), agents: (0..<3).map { ("Explore", "agent \($0)", Double($0)) })
+        #expect(RowText.children(exactly).overflow == 0)
+    }
+
+    @Test func childLineIsAbsentWhenThereAreNoChildren() {
+        let kids = RowText.children(session())
+        #expect(kids.items.isEmpty)
+        #expect(kids.overflow == 0)
+        #expect(!Metrics.hasChildren(session()))
+    }
+
+    @Test func shellCommandsAreMiddleTruncatedTo28() {
+        let long = "swift build -c release --product bellhop --verbose"
+        let cut = RowText.truncateMiddle(long, limit: 28)
+        #expect(cut.count == 28)
+        #expect(cut.contains("…"))
+        #expect(cut.hasPrefix("swift build -c"))
+        #expect(cut.hasSuffix("--verbose"))
+        #expect(RowText.truncateMiddle("npm run dev", limit: 28) == "npm run dev")
+        #expect(RowText.truncateMiddle(String(repeating: "x", count: 28), limit: 28).count == 28)
+        #expect(RowText.truncateMiddle("first\nsecond", limit: 28) == "first")
+        let s = withChildren(session(), shells: [(long, 1)])
+        #expect(RowText.children(s).items[0].label.count == 28)
+    }
+
+    @Test func anAgentWithNeitherDescriptionNorTypeIsLabelled() {
+        let s = withChildren(session(), agents: [("", nil, 1)])
+        #expect(RowText.children(s).items[0].label == "subagent")
+    }
+
+    // MARK: Header and sections
+
+    @Test func headerLeftTextWithAndWithoutAgents() {
+        #expect(RowText.headerLeft(sessionCount: 0, agents: 0) == "No sessions")
+        #expect(RowText.headerLeft(sessionCount: 1, agents: 0) == "1 session")
+        #expect(RowText.headerLeft(sessionCount: 5, agents: 0) == "5 sessions")
+        #expect(RowText.headerLeft(sessionCount: 5, agents: 3) == "5 sessions · 3 agents")
+        #expect(RowText.headerLeft(sessionCount: 2, agents: 1) == "2 sessions · 1 agent")
+        #expect(RowText.agentCount(1) == "1 agent")
+        #expect(RowText.agentCount(2) == "2 agents")
+    }
+
+    @Test func headerRightForNeedsYouWorkingAndNeither() {
+        #expect(RowText.headerRight([question(), question()]) == RowText.HeaderCount(text: "2 need you", phase: .attention))
+        #expect(RowText.headerRight([question()]) == RowText.HeaderCount(text: "1 needs you", phase: .attention))
+        #expect(RowText.headerRight([question(), working(tool: "Edit")])?.text == "1 needs you")  // needs-you outranks working
+        #expect(RowText.headerRight([working(tool: "Edit")]) == RowText.HeaderCount(text: "1 working", phase: .working))
+        #expect(RowText.headerRight([yourTurn("Done."), session()]) == nil)
+        #expect(RowText.headerRight([]) == nil)
+        var failed = session()
+        run(&failed, [("StopFailure", ["error": "x"])])
+        #expect(RowText.headerRight([failed]) == RowText.HeaderCount(text: "1 needs you", phase: .error))
+    }
+
+    @Test func peekBandShowsTheStateWordOrTheCount() {
+        #expect(RowText.peekBand(question(), count: 1) == RowText.HeaderCount(text: "Question", phase: .attention))
+        #expect(RowText.peekBand(question(), count: 2) == RowText.HeaderCount(text: "2 need you", phase: .attention))
+        #expect(RowText.peekBand(yourTurn("Done."), count: 1).text == "Your turn")
+    }
+
+    @Test func sectionNamesAndCountsHaveNoLeadingZeros() {
+        let sessions = [question(), yourTurn("Done."), working(tool: "Edit"), session()]
+        let groups = Metrics.groups(sessions)
+        #expect(groups.map(\.title) == ["Needs you", "Your turn", "Working"])
+        #expect(groups.map(\.sessions.count) == [1, 2, 1])
+        #expect(RowText.sectionTitle(.error) == "Needs you")
+        #expect(RowText.sectionTitle(.idle) == "Your turn")
+        #expect(!"\(groups[0].sessions.count)".hasPrefix("0"))
+    }
+
+    @Test func metaIsDimmerAtRestBrighterOnHoverAndLiftedForIncreasedContrast() {
+        #expect(RowText.metaOpacity(hot: false, increasedContrast: false) == 0.38)
+        #expect(RowText.metaOpacity(hot: true, increasedContrast: false) == 0.45)
+        #expect(RowText.metaOpacity(hot: false, increasedContrast: true) == 0.55)
+        #expect(RowText.metaOpacity(hot: true, increasedContrast: true) == 0.55)
+    }
+
+    // MARK: Row freeze
+
+    private func sessions(_ ids: [(String, Phase)]) -> [AgentSession] {
+        ids.enumerated().map { i, pair in
+            var s = AgentSession(id: pair.0, at: at(Double(i)))
+            s.phase = pair.1
+            return s
+        }
+    }
+
+    @Test func aFrozenRowKeepsItsSlotAndSectionWhenItsPhaseChanges() {
+        let before = sessions([("a", .working), ("b", .working), ("c", .yourTurn)])
+        let frozen = FrozenOrder(Metrics.groups(before))
+        // "a" finishes and "c" starts working: live order would move both.
+        let after = sessions([("a", .yourTurn), ("b", .working), ("c", .working)])
+
+        let live = Metrics.groups(after).map { ($0.title, $0.sessions.map(\.id)) }
+        #expect(live.map(\.0) == ["Your turn", "Working"])
+        #expect(live[0].1 == ["a"])
+
+        let held = Metrics.groups(after, frozen: frozen).map { ($0.title, $0.sessions.map(\.id)) }
+        #expect(held.map(\.0) == ["Your turn", "Working"])
+        #expect(held[0].1 == ["c"])  // c stays in "Your turn"
+        #expect(held[1].1 == ["a", "b"])  // a keeps its slot ahead of b in "Working"
+    }
+
+    @Test func aNewSessionAppendsAndARemovedOneDisappears() {
+        let before = sessions([("a", .working), ("b", .working)])
+        let frozen = FrozenOrder(Metrics.groups(before))
+        let after = sessions([("b", .working), ("n", .working), ("c", .working)])
+        let held = Metrics.groups(after, frozen: frozen)
+        #expect(held.count == 1)
+        #expect(held[0].sessions.map(\.id) == ["b", "n", "c"])  // a is gone; new ones follow, in live order
+    }
+
+    @Test func aNewSessionGoesToItsOwnSectionWhileFrozen() {
+        let frozen = FrozenOrder(Metrics.groups(sessions([("a", .working)])))
+        let held = Metrics.groups(sessions([("a", .working), ("n", .attention)]), frozen: frozen)
+        #expect(held.map(\.title) == ["Needs you", "Working"])
+    }
+
+    @Test func releasingTheFreezeResorts() {
+        let before = sessions([("a", .working), ("c", .yourTurn)])
+        let frozen = FrozenOrder(Metrics.groups(before))
+        let after = sessions([("a", .yourTurn), ("c", .working)])
+        #expect(Metrics.groups(after, frozen: frozen).map(\.sessions).map { $0.map(\.id) } == [["c"], ["a"]])
+        #expect(Metrics.groups(after, frozen: nil).map(\.sessions).map { $0.map(\.id) } == [["a"], ["c"]])
+    }
+
+    @Test func contentHeightMatchesTheLaidOutRowsFrozenAndLive() {
+        let list = [question(), withChildren(working(tool: "Edit"), agents: [("Explore", "x", 1)]), yourTurn("Done.")]
+        let hist = (0..<3).map { HistoryEntry(id: "h\($0)", cwd: "/tmp/p", title: "T\($0)", lastActive: at(Double($0))) }
+        func expected(_ groups: [SessionGroup]) -> CGFloat {
+            let blocks = groups.map { Metrics.sectionHeader + $0.sessions.map { Metrics.rowHeight($0) }.reduce(0, +) }
+                + [Metrics.sectionHeader + 3 * Metrics.historyRow]
+            return Metrics.listPadTop + blocks.reduce(0, +) + CGFloat(blocks.count - 1) * Metrics.sectionGap + Metrics.listPadBottom
+        }
+        let live = Metrics.contentHeight(list, hist, hooksInstalled: true)
+        #expect(live == expected(Metrics.groups(list)))
+        let literal: CGFloat = 4 + 106 + 104 + 84 + 116 + 18 + 6  // pad, four blocks, three gaps, pad
+        #expect(live == literal)
+
+        // Frozen with the sections the rows had before their phases changed.
+        var frozenSource = list
+        frozenSource[0].phase = .working
+        frozenSource[2].phase = .working
+        let frozen = FrozenOrder(Metrics.groups(frozenSource))
+        let held = Metrics.groups(list, frozen: frozen)
+        let frozenHeight = Metrics.contentHeight(list, hist, hooksInstalled: true, frozen: frozen)
+        #expect(frozenHeight == expected(held))
+        #expect(frozenHeight < live)  // one section header fewer: the frozen grouping is what is laid out
+    }
+
+    @Test func theEmptyStateAddsTheNoticeAndTheHooksRow() {
+        let base = Metrics.contentHeight([], [], hooksInstalled: true)
+        #expect(base == Metrics.listPadTop + Metrics.noticeRow + Metrics.listPadBottom)
+        #expect(Metrics.contentHeight([], [], hooksInstalled: false) == base + Metrics.hooksRow)
+    }
+
+    // MARK: Wings
+
+    @Test func wingDotsAreCappedAtFourInRankOrder() {
+        let list = sessions([("a", .working), ("b", .idle), ("c", .attention), ("d", .yourTurn), ("e", .error), ("f", .working)])
+        #expect(RowText.wingDots(list) == [.attention, .error, .yourTurn, .working])
+        #expect(RowText.wingDots(Array(list.prefix(2))) == [.working, .idle].sorted { $0.rank < $1.rank })
+        #expect(RowText.wingDots([]).isEmpty)
+    }
+
+    @Test func wingCountPicksTheMostUrgentClass() {
+        #expect(RowText.wingCount(sessions([("a", .attention), ("b", .error), ("c", .yourTurn)]))
+                == RowText.WingCount(count: 2, phase: .attention, pulses: true))
+        #expect(RowText.wingCount(sessions([("a", .error), ("b", .working)]))
+                == RowText.WingCount(count: 1, phase: .error, pulses: true))
+        #expect(RowText.wingCount(sessions([("a", .yourTurn), ("b", .yourTurn), ("c", .working)]))
+                == RowText.WingCount(count: 2, phase: .yourTurn, pulses: false))
+        #expect(RowText.wingCount(sessions([("a", .working), ("b", .idle)]))
+                == RowText.WingCount(count: 1, phase: .working, pulses: false))
+        #expect(RowText.wingCount(sessions([("a", .idle)])) == nil)
+        #expect(RowText.wingCount([]) == nil)
+    }
+
+    @Test func theQuietRuleAt16And14MinutesAndWithAnyLiveRow() {
+        let now = at(10_000)
+        func yourTurnAgo(_ minutes: Double) -> AgentSession {
+            var s = AgentSession(id: "t", at: now)
+            s.phase = .yourTurn
+            s.phaseSince = now.addingTimeInterval(-minutes * 60)
+            return s
+        }
+        #expect(RowText.isQuiet([yourTurnAgo(16)], now: now))
+        #expect(!RowText.isQuiet([yourTurnAgo(14)], now: now))
+        #expect(!RowText.isQuiet([yourTurnAgo(20), yourTurnAgo(14)], now: now))  // every your-turn row must be old
+        #expect(RowText.isQuiet([yourTurnAgo(20), session()], now: now))  // a ready row does not count
+        for phase in [Phase.working, .attention, .error] {
+            var s = yourTurnAgo(60)
+            s.phase = phase
+            #expect(!RowText.isQuiet([yourTurnAgo(60), s], now: now), "\(phase)")
+        }
+        #expect(RowText.isQuiet([], now: now))
+    }
+
+    @Test func aQuietIslandCollapsesToTheBareNotch() {
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        var s = AgentSession(id: "t", at: at(0))
+        s.phase = .yourTurn
+        s.phaseSince = at(0)
+        let old = at(60 * 60)
+        #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: old).width == 200)
+        #expect(Metrics.bodySize(.collapsed, ui, [s], [], now: at(5 * 60)).width == 200 + 2 * Metrics.wing)
+        #expect(Metrics.bodySize(.collapsed, ui, [], [], now: old).width == 200)
+    }
+
+    // MARK: Recent
+
+    private func entries(_ n: Int, agents: [String] = [], cwd: String = "/tmp/p") -> [HistoryEntry] {
+        (0..<n).map { i in
+            HistoryEntry(id: "h\(i)", agent: i < agents.count ? agents[i] : "claude", cwd: cwd, title: "Title \(i)",
+                         lastActive: at(Double(1000 - i)))
+        }
+    }
+
+    @Test func recentShowsFiveRowsAndTwentyAfterShowMore() {
+        let store = HistoryStore(preview: entries(30))
+        let shown = Metrics.historyShown(store, [])
+        let collapsed = Metrics.historyRows(shown, expanded: false)
+        #expect(collapsed.rows.count == 5)
+        #expect(collapsed.more)
+
+        let more = Metrics.historyShown(store, [], expanded: true)
+        let expanded = Metrics.historyRows(more, expanded: true)
+        #expect(expanded.rows.count == 20)
+        #expect(!expanded.more)
+    }
+
+    @Test func recentOffersNoShowMoreWithFiveOrFewer() {
+        let five = Metrics.historyRows(Metrics.historyShown(HistoryStore(preview: entries(5)), []), expanded: false)
+        #expect(five.rows.count == 5)
+        #expect(!five.more)
+        #expect(Metrics.historyRows([], expanded: false).rows.isEmpty)
+    }
+
+    @Test func recentExcludesLiveSessions() {
+        let store = HistoryStore(preview: entries(3))
+        let live = [AgentSession(id: "h1", at: at(0))]
+        #expect(Metrics.historyShown(store, live).map(\.id) == ["h0", "h2"])
+    }
+
+    @Test func showMoreAddsARowToTheContentHeight() {
+        let six = entries(6)
+        let collapsed = Metrics.contentHeight([], six, hooksInstalled: true)
+        let five = Metrics.contentHeight([], Array(six.prefix(5)), hooksInstalled: true)
+        #expect(collapsed == five + Metrics.historyRow)
+        #expect(Metrics.contentHeight([], six, hooksInstalled: true, historyExpanded: true) == five + Metrics.historyRow)
+    }
+
+    @Test func recentMetaLeadsWithTheHarnessAndShowsTheFolderOnlyWhenItVaries() {
+        let home = "/Users/x"
+        var list = entries(4, agents: ["claude", "claude", "claude", "codex"], cwd: "\(home)/Projects")
+        list[2].cwd = "\(home)/Projects/site"
+        func meta(_ i: Int) -> String { RowText.historyMeta(list[i], in: list, relative: "3h ago", home: home) }
+        #expect(meta(0) == "Claude Code · 3h ago")  // common folder
+        #expect(meta(2) == "Claude Code · site · 3h ago")  // folder varies
+        #expect(meta(3) == "Codex CLI · 3h ago")
+
+        let uniform = entries(3)
+        #expect(RowText.historyMeta(uniform[0], in: uniform, relative: "now", home: home) == "Claude Code · now")
+    }
+
+    // MARK: Harness and model
+
+    @Test func harnessTextForEachHarness() {
+        var claude = AgentSession(id: "c", at: at(0))
+        claude.model = "claude-opus-5-5"
+        #expect(RowText.harnessText(claude) == "Claude Code · Opus 5.5")
+        claude.model = "claude-sonnet-5-5"
+        #expect(RowText.harnessText(claude) == "Claude Code · Sonnet 5.5")
+
+        var codex = AgentSession(id: "x", at: at(0))
+        codex.agent = "codex"
+        codex.model = "gpt-6.2-sol"
+        #expect(RowText.harnessText(codex) == "Codex CLI · gpt-6.2-sol")
+    }
+
+    @Test func aNilModelOmitsTheSeparator() {
+        #expect(RowText.harnessText(harness: "Claude Code", model: nil) == "Claude Code")
+        #expect(RowText.harnessText(harness: "Codex CLI", model: "") == "Codex CLI")
+        #expect(RowText.harnessText(AgentSession(id: "c", at: at(0))) == "Claude Code")
+        var codex = AgentSession(id: "x", at: at(0))
+        codex.agent = "codex"
+        #expect(RowText.harnessText(codex) == "Codex CLI")
+    }
+
+    @Test func onlyAModelLongerThan18CharactersTruncates() {
+        #expect(RowText.harnessText(harness: "Codex CLI", model: "gpt-6.2-sol") == "Codex CLI · gpt-6.2-sol")
+        let exact = String(repeating: "m", count: 18)
+        #expect(RowText.harnessText(harness: "Codex CLI", model: exact) == "Codex CLI · \(exact)")
+        let long = "gpt-6.2-sol-preview-2026-01-01"
+        let text = RowText.harnessText(harness: "Codex CLI", model: long)
+        #expect(text.hasPrefix("Codex CLI · gpt-6.2"))  // the harness is whole
+        #expect(text.hasSuffix("01-01"))
+        #expect(text.count == "Codex CLI · ".count + 18)
+        #expect(text.contains("…"))
+    }
+
+    @Test func historyRowsCarryTheHarnessOnTheirRightHandSide() {
+        let e = HistoryEntry(id: "h", agent: "codex", cwd: "/tmp/p", title: "t", lastActive: at(0))
+        let other = HistoryEntry(id: "h2", cwd: "/tmp/p", title: "u", lastActive: at(1))
+        #expect(RowText.historyMeta(e, in: [e, other], relative: "3h ago") == "Codex CLI · 3h ago")
+        #expect(RowText.historyMeta(e, in: [e], relative: "3h ago") == "Codex CLI · p · 3h ago")  // a lone row names its folder
+    }
+
+    @Test func liveMetaLeavesTheAgentToTheBadge() {
+        #expect(RowText.liveMeta(SessionLabels.Meta(folder: "site", branch: "hero", agent: "codex")) == "site · hero")
+        #expect(RowText.liveMeta(SessionLabels.Meta(folder: nil, branch: nil, agent: "codex")) == "")
+        #expect(RowText.liveMeta(nil) == "")
+    }
+
+    // MARK: Snapshot data
+
+    @Test func theDemoDataCoversEveryDesignedCase() throws {
+        let store = Snapshot.demoStore()
+        let list = store.ordered
+        #expect(list.count == 5)
+        #expect(list.contains { $0.agent == "codex" })
+
+        let projects = Snapshot.demoRoot.appendingPathComponent("Projects").path
+        let shared = list.filter { $0.cwd == projects }
+        #expect(shared.count == 4)
+        let titles = RowText.labelsForTest(list)
+        #expect(Set(shared.map { titles[$0.id] ?? "" }).count == 4)  // four different rendered titles
+
+        let busy = try #require(list.first { $0.subagents.count == 2 && $0.shells.count == 1 })
+        #expect(busy.phase == .working)
+        #expect(RowText.children(busy).items.count == 3)
+
+        let site = try #require(list.first { $0.cwd.hasSuffix("/site") })
+        #expect(site.branch == "hero-motion")
+
+        #expect(Set(list.map(RowText.harnessText)) == ["Claude Code · Opus 5.5", "Claude Code · Sonnet 5.5", "Codex CLI · gpt-6.2-sol"])
+        #expect(Snapshot.demoHistory().contains { $0.agent == "codex" })
+        #expect(store.runningSubagentTotal == 2)
+    }
+
+    @Test func theDemoExpandedContentFitsTheListCap() {
+        let store = Snapshot.demoStore()
+        let hist = Metrics.historyShown(HistoryStore(preview: Array(Snapshot.demoHistory().prefix(5))), store.ordered)
+        let height = Metrics.contentHeight(store.ordered, hist, hooksInstalled: true)
+        #expect(height <= Metrics.maxList)
+    }
+
+    @Test func theQuietDemoIsQuiet() {
+        #expect(RowText.isQuiet(Snapshot.demoQuietStore().ordered, now: Date()))
+        #expect(!RowText.isQuiet(Snapshot.demoStore().ordered, now: Date()))
+    }
+}
+
+extension RowText {
+    /// The titles `RowLabels` would draw, for the tests.
+    static func labelsForTest(_ sessions: [AgentSession]) -> [String: String] {
+        var titles = SessionLabels.titles(sessions)
+        for s in sessions where titles[s.id] == nil { titles[s.id] = "New session" }
+        return titles
+    }
+}

@@ -1,0 +1,49 @@
+import Foundation
+@testable import Bellhop
+
+/// Points `Paths.support` at a throwaway directory so no test touches the real
+/// ~/Library/Application Support/Bellhop. Touch `TestEnv.support` before any store use.
+enum TestEnv {
+    static let support: URL = {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bellhop-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Paths.support = dir
+        return dir
+    }()
+}
+
+let t0 = Date(timeIntervalSince1970: 1_000_000)
+func at(_ s: Double) -> Date { t0.addingTimeInterval(s) }
+
+func session(_ id: String = "s1") -> AgentSession { AgentSession(id: id, at: t0) }
+
+/// Runs a sequence of (event name, payload) through the reducer, one second apart.
+@discardableResult
+func run(_ s: inout AgentSession, _ steps: [(String, [String: Any])], from start: Double = 1) -> Double {
+    var t = start
+    for (name, ev) in steps {
+        s.apply(name, ev, at: at(t))
+        t += 1
+    }
+    return t
+}
+
+func envelope(_ name: String, session: String = "s1", ts: Double = 1, pid: Int? = nil,
+              cwd: String? = nil, extra: [String: Any] = [:]) -> [String: Any] {
+    var ev: [String: Any] = ["session_id": session, "hook_event_name": name]
+    if let cwd { ev["cwd"] = cwd }
+    for (k, v) in extra { ev[k] = v }
+    var env: [String: Any] = ["event": ev, "ts": t0.timeIntervalSince1970 + ts]
+    if let pid { env["pid"] = pid }
+    return env
+}
+
+let askQuestion: [String: Any] = [
+    "tool_name": "AskUserQuestion",
+    "tool_input": ["questions": [
+        ["question": "Which   database?\nPick one", "options": [
+            ["label": "Postgres"], ["label": "SQLite"], ["label": "A"], ["label": "B"], ["label": "C"],
+        ]],
+    ]],
+]

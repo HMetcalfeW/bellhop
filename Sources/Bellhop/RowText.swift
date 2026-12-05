@@ -1,0 +1,289 @@
+import Foundation
+
+/// Everything the island says in words or counts, as pure functions of the sessions, so the
+/// rules in plan 3.8 are testable without building a view.
+enum RowText {
+    // MARK: Activity (line two of a live row)
+
+    struct Activity: Equatable {
+        enum Style: Equatable { case normal, strong, dim, error }
+        /// Drawn in the state's tint ("Editing", "Waiting on 2 agents").
+        var verb: String?
+        var text = ""
+        /// `text` is a machine string (a file, a command): mono 11.
+        var mono = false
+        var style: Style = .normal
+    }
+
+    static func activity(_ s: AgentSession) -> Activity {
+        switch s.phase {
+        case .attention:
+            let a = s.attention ?? Attention(kind: .input, title: "Waiting for you")
+            var text = a.kind == .question ? (a.detail ?? a.title) : a.title
+            if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }), !sub.type.isEmpty {
+                text = "\(sub.type) asks: \(text)"
+            }
+            return Activity(text: text, style: .strong)
+        case .working:
+            return working(s)
+        case .yourTurn:
+            return Activity(text: s.lastMessage.map(firstSentence) ?? "Finished. Your turn.")
+        case .idle:
+            return Activity(text: "Waiting for your first prompt", style: .dim)
+        case .error:
+            return Activity(text: s.lastMessage ?? "The turn failed", style: .error)
+        }
+    }
+
+    private static func working(_ s: AgentSession) -> Activity {
+        if let line = s.subagentActivity { return Activity(verb: line) }
+        guard let t = s.tool else { return Activity(text: "Thinking") }
+        switch t.name {
+        case "Agent", "Task":
+            let n = s.runningSubagentCount
+            if n > 0 { return Activity(verb: "Waiting on \(agentCount(n))") }
+            return Activity(verb: "Delegating", text: t.summary, mono: true)
+        case "TodoWrite":
+            return Activity(verb: "Planning")
+        default:
+            return Activity(verb: verb(forTool: t.name), text: t.summary, mono: true)
+        }
+    }
+
+    static func verb(forTool tool: String) -> String {
+        switch tool {
+        case "Edit", "Write", "MultiEdit", "NotebookEdit": "Editing"
+        case "Read": "Reading"
+        case "Bash": "Running"
+        case "Grep", "Glob": "Searching"
+        case "WebFetch": "Fetching"
+        case "WebSearch": "Searching the web"
+        default: AgentSession.toolLabel(tool)
+        }
+    }
+
+    /// Up to and including the first sentence end (. ! ? followed by a space or the end).
+    static func firstSentence(_ text: String) -> String {
+        let chars = Array(text)
+        for i in chars.indices where ".!?".contains(chars[i]) {
+            if i + 1 == chars.count || chars[i + 1] == " " { return String(chars[...i]) }
+        }
+        return text
+    }
+
+    /// "1 agent", "3 agents".
+    static func agentCount(_ n: Int) -> String { n == 1 ? "1 agent" : "\(n) agents" }
+
+    // MARK: Option hints (line three of a needs-you row)
+
+    struct Hint: Equatable {
+        var digit: String
+        var label: String
+    }
+
+    static func optionHints(_ options: [String]) -> [Hint] {
+        options.enumerated().map { Hint(digit: String($0.offset + 1), label: $0.element) }
+    }
+
+    /// `1 Global   2 This project   3 Ask each time`.
+    static func optionHintsText(_ options: [String]) -> String {
+        optionHints(options).map { "\($0.digit) \($0.label)" }.joined(separator: "   ")
+    }
+
+    // MARK: Child line
+
+    struct ChildItem: Identifiable, Equatable {
+        enum Kind: Equatable { case agent, shell }
+        var id: String
+        var kind: Kind
+        var label: String
+        var since: Date
+    }
+
+    static let childCap = 3
+    static let shellLimit = 28
+
+    /// Agents first, newest first, then shells, newest first; at most `childCap` items.
+    static func children(_ s: AgentSession) -> (items: [ChildItem], overflow: Int) {
+        let agents = newestFirst(s.subagents, since: \.startedAt).map {
+            ChildItem(id: "a:" + $0.id, kind: .agent, label: agentLabel($0), since: $0.startedAt)
+        }
+        let shells = newestFirst(s.shells, since: \.startedAt).map {
+            ChildItem(id: "s:" + $0.id, kind: .shell, label: truncateMiddle($0.command, limit: shellLimit), since: $0.startedAt)
+        }
+        let all = agents + shells
+        return (Array(all.prefix(childCap)), max(0, all.count - childCap))
+    }
+
+    private static func newestFirst<T>(_ items: [T], since: (T) -> Date) -> [T] {
+        items.enumerated()
+            .sorted { a, b in
+                let (x, y) = (since(a.element), since(b.element))
+                return x != y ? x > y : a.offset < b.offset
+            }
+            .map(\.element)
+    }
+
+    private static func agentLabel(_ a: Subagent) -> String {
+        if let d = a.description, !d.isEmpty { return d }
+        return a.type.isEmpty ? "subagent" : a.type
+    }
+
+    /// At most `limit` characters including the ellipsis, keeping both ends.
+    static func truncateMiddle(_ text: String, limit: Int) -> String {
+        let line = text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        guard line.count > limit, limit > 1 else { return line }
+        let keep = limit - 1
+        let head = (keep + 1) / 2, tail = keep / 2
+        return String(line.prefix(head)) + "…" + String(line.suffix(tail))
+    }
+
+    // MARK: Header
+
+    /// "5 sessions", "5 sessions · 3 agents", "No sessions".
+    static func headerLeft(sessionCount: Int, agents: Int) -> String {
+        var text = sessionCount == 0 ? "No sessions" : "\(sessionCount) session\(sessionCount == 1 ? "" : "s")"
+        if agents > 0 { text += " · \(agentCount(agents))" }
+        return text
+    }
+
+    struct HeaderCount: Equatable {
+        var text: String
+        var phase: Phase
+    }
+
+    /// "2 need you" in the needs-you palette, else "1 working", else nothing.
+    static func headerRight(_ sessions: [AgentSession]) -> HeaderCount? {
+        let attention = sessions.filter { $0.phase == .attention }.count
+        let errors = sessions.filter { $0.phase == .error }.count
+        let need = attention + errors
+        if need > 0 {
+            return HeaderCount(text: "\(need) need\(need == 1 ? "s" : "") you", phase: attention > 0 ? .attention : .error)
+        }
+        let working = sessions.filter { $0.phase == .working }.count
+        return working > 0 ? HeaderCount(text: "\(working) working", phase: .working) : nil
+    }
+
+    /// The peek's band beside the camera: "Question", or "2 need you" when several folded in.
+    static func peekBand(_ s: AgentSession, count: Int) -> HeaderCount {
+        if count > 1 { return HeaderCount(text: "\(count) need you", phase: s.phase) }
+        let label = s.pillLabel
+        return HeaderCount(text: label.prefix(1).uppercased() + label.dropFirst(), phase: s.phase)
+    }
+
+    static func sectionTitle(_ phase: Phase) -> String {
+        switch phase {
+        case .attention, .error: "Needs you"
+        case .yourTurn, .idle: "Your turn"
+        case .working: "Working"
+        }
+    }
+
+    // MARK: Meta
+
+    static func metaOpacity(hot: Bool, increasedContrast: Bool) -> Double {
+        if increasedContrast { return 0.55 }
+        return hot ? 0.45 : 0.38
+    }
+
+    /// What a live row shows after its title and harness: folder and branch, each only when it
+    /// varies. The agent badge on the tile is not repeated here.
+    static func liveMeta(_ m: SessionLabels.Meta?) -> String {
+        [m?.folder, m?.branch].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static let modelLimit = 18
+
+    /// `Claude Code · Opus 5.5`, or just the harness when the model is unknown. The harness never
+    /// truncates; a model id longer than 18 characters is cut in the middle.
+    static func harnessText(harness: String, model: String?) -> String {
+        guard let model, !model.isEmpty else { return harness }
+        return "\(harness) · \(truncateMiddle(model, limit: modelLimit))"
+    }
+
+    static func harnessText(_ s: AgentSession) -> String { harnessText(harness: s.harnessLabel, model: s.modelLabel) }
+
+    /// `[harness · model · ][folder · ]3h ago` for a Recent row; the folder only when it varies
+    /// across the rows listed.
+    static func historyMeta(_ e: HistoryEntry, in entries: [HistoryEntry], relative: String,
+                            home: String = NSHomeDirectory()) -> String {
+        var parts = [harnessText(harness: e.harnessLabel, model: e.modelLabel)]
+        let folders = entries.map { folder($0, home: home) }
+        let common = SessionLabels.commonFolder(folders.compactMap { $0 })
+        if let f = folder(e, home: home), f != common { parts.append(f) }
+        parts.append(relative)
+        return parts.joined(separator: " · ")
+    }
+
+    private static func folder(_ e: HistoryEntry, home: String) -> String? {
+        guard !e.cwd.isEmpty else { return nil }
+        var s = AgentSession(id: e.id, at: e.lastActive)
+        s.cwd = e.cwd
+        return s.location(home: home)
+    }
+
+    // MARK: Collapsed wings
+
+    static let wingDotLimit = 4
+
+    /// One dot per live session, in rank order, at most four.
+    static func wingDots(_ sessions: [AgentSession]) -> [Phase] {
+        sessions.enumerated()
+            .sorted { $0.element.phase.rank != $1.element.phase.rank ? $0.element.phase.rank < $1.element.phase.rank : $0.offset < $1.offset }
+            .prefix(wingDotLimit)
+            .map(\.element.phase)
+    }
+
+    struct WingCount: Equatable {
+        var count: Int
+        var phase: Phase
+        /// Needs-you and error pulse.
+        var pulses: Bool
+    }
+
+    /// The most urgent class: needs you or error, else your turn, else working.
+    static func wingCount(_ sessions: [AgentSession]) -> WingCount? {
+        let attention = sessions.filter { $0.phase == .attention }.count
+        let errors = sessions.filter { $0.phase == .error }.count
+        if attention + errors > 0 {
+            return WingCount(count: attention + errors, phase: attention > 0 ? .attention : .error, pulses: true)
+        }
+        let turn = sessions.filter { $0.phase == .yourTurn }.count
+        if turn > 0 { return WingCount(count: turn, phase: .yourTurn, pulses: false) }
+        let working = sessions.filter { $0.phase == .working }.count
+        return working > 0 ? WingCount(count: working, phase: .working, pulses: false) : nil
+    }
+
+    /// The wings hide when nothing is working or needs you and every your-turn row is older than
+    /// 15 minutes. A pure function of the sessions and `now`.
+    static func isQuiet(_ sessions: [AgentSession], now: Date) -> Bool {
+        for s in sessions {
+            switch s.phase {
+            case .attention, .error, .working: return false
+            case .yourTurn where now.timeIntervalSince(s.phaseSince) <= Motion.quietAge: return false
+            case .yourTurn, .idle: break
+            }
+        }
+        return true
+    }
+}
+
+// TEMP until WP12: harness and model labels. WP12 adds `harnessLabel` and `modelLabel` to
+// `AgentSession` and `HistoryEntry`; delete this extension when it lands.
+extension AgentSession {
+    var harnessLabel: String { agent == "codex" ? "Codex CLI" : "Claude Code" }
+
+    /// "claude-opus-5-5" becomes "Opus 5.5"; any other id is shown as it is.
+    var modelLabel: String? {
+        guard let id = model, !id.isEmpty else { return nil }
+        let parts = id.split(separator: "-").map(String.init)
+        guard parts.first == "claude", parts.count >= 3 else { return id }
+        let version = parts.dropFirst(2).filter { $0.count <= 2 && Int($0) != nil }.prefix(2).joined(separator: ".")
+        return version.isEmpty ? id : "\(parts[1].capitalized) \(version)"
+    }
+}
+
+extension HistoryEntry {
+    var harnessLabel: String { agent == "codex" ? "Codex CLI" : "Claude Code" }
+    var modelLabel: String? { nil }
+}

@@ -1,35 +1,79 @@
 import Foundation
 import Observation
 
-/// A past Claude Code session, read from its transcript in ~/.claude/projects.
+/// A past agent session: a Claude transcript in ~/.claude/projects or a Codex thread.
 struct HistoryEntry: Identifiable, Equatable {
-    let id: String          // session id (transcript file name)
+    let id: String          // session id (transcript file name) or Codex thread id
+    var agent = "claude"
     var cwd: String
     var title: String       // Claude's ai-title, else the first prompt
     var lastActive: Date
+    /// Where a Codex thread began; `.unknown` for Claude sessions and threads with no recorded source.
+    var origin: CodexOrigin = .unknown
 
     var project: String { cwd.isEmpty ? "session" : (cwd as NSString).lastPathComponent }
 }
 
-/// Recent sessions, newest first. Rescans in the background when transcripts change;
-/// parsed results are cached by (path, mtime) so a rescan only reads what moved.
+/// Decides when a background scan may start, so a request that arrives mid-scan is
+/// remembered instead of dropped. Pure, so the race is testable without timing.
+struct ScanGate {
+    private var scanning = false
+    private var pending = false
+
+    /// True when a scan should start now; false when one is running (the request is kept).
+    mutating func request() -> Bool {
+        if scanning {
+            pending = true
+            return false
+        }
+        scanning = true
+        return true
+    }
+
+    /// Call when a scan ends. True when a request arrived meanwhile and a new scan is due.
+    mutating func finish() -> Bool {
+        scanning = false
+        defer { pending = false }
+        return pending
+    }
+}
+
+/// What a scan remembers between runs, so it only reads what moved.
+struct ScanCache {
+    struct Listing {
+        var mtime: Date                           // the directory's own mtime
+        var files: [(url: URL, mtime: Date)]
+    }
+    var dirs: [String: Listing] = [:]
+    var entries: [String: (mtime: Date, entry: HistoryEntry?)] = [:]
+}
+
+/// Recent sessions, newest first. Rescans in the background on start, when the island
+/// opens and when a session ends; there is no polling.
 @Observable
 final class HistoryStore {
     private(set) var entries: [HistoryEntry] = []
 
-    @ObservationIgnored private var cache: [String: (mtime: Date, entry: HistoryEntry?)] = [:]
+    @ObservationIgnored private var cache = ScanCache()
     @ObservationIgnored private let queue = DispatchQueue(label: "bellhop.history", qos: .utility)
-    @ObservationIgnored private var scanning = false
-    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var gate = ScanGate()
+    @ObservationIgnored private var touched: Set<String> = []
+    @ObservationIgnored private let claudeRoot: URL
+    @ObservationIgnored private let codexDB: URL?
 
     static let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects", isDirectory: true)
     static let limit = 40
     @ObservationIgnored private var isPreview = false
 
-    init() {}
+    init(claudeRoot: URL = HistoryStore.root, codexDB: URL? = CodexHistory.defaultDB) {
+        self.claudeRoot = claudeRoot
+        self.codexDB = codexDB
+    }
 
     /// Seeded with fixed entries and never touches disk (snapshots).
     init(preview: [HistoryEntry]) {
+        claudeRoot = Self.root
+        codexDB = nil
         entries = preview
         isPreview = true
     }
@@ -37,96 +81,89 @@ final class HistoryStore {
     func start() {
         guard !isPreview else { return }
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
-    func refresh() {
-        guard !isPreview, !scanning else { return }
-        scanning = true
-        let cache = self.cache
+    /// `touched` is the id of a session that just ended: its transcript grew without its
+    /// directory's mtime changing, so that directory is re-listed regardless.
+    func refresh(touched id: String? = nil) {
+        guard !isPreview else { return }
+        if let id { touched.insert(id) }
+        guard gate.request() else { return }
+        scan()
+    }
+
+    private func scan() {
+        let (cache, touched, root, db) = (self.cache, self.touched, claudeRoot, codexDB)
+        self.touched = []
         queue.async { [weak self] in
-            let (entries, newCache) = Self.scan(cache: cache)
+            let (claude, newCache) = Self.scan(root: root, cache: cache, touched: touched)
+            let codex = db.map { CodexHistory.load(db: $0, limit: Self.limit) } ?? []
+            let merged = Self.merge(claude, codex, limit: Self.limit)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.cache = newCache
-                if entries != self.entries { self.entries = entries }
-                self.scanning = false
+                if merged != self.entries { self.entries = merged }
+                if self.gate.finish() { self.refresh() }
             }
         }
     }
 
-    private static func scan(cache: [String: (mtime: Date, entry: HistoryEntry?)]) -> ([HistoryEntry], [String: (mtime: Date, entry: HistoryEntry?)]) {
-        let fm = FileManager.default
-        let keys: [URLResourceKey] = [.contentModificationDateKey]
-        var files: [(URL, Date)] = []
-        for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
-            for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? [] where f.pathExtension == "jsonl" {
-                let m = (try? f.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
-                files.append((f, m))
-            }
-        }
-        files.sort { $0.1 > $1.1 }
+    /// Mixed agents, newest first, capped.
+    static func merge(_ a: [HistoryEntry], _ b: [HistoryEntry], limit: Int = limit) -> [HistoryEntry] {
+        Array((a + b).sorted { $0.lastActive > $1.lastActive }.prefix(limit))
+    }
 
-        var newCache: [String: (mtime: Date, entry: HistoryEntry?)] = [:]
+    /// Synchronous scan of `root` (one directory per project, one `.jsonl` per session).
+    /// A directory whose mtime is unchanged is not re-listed unless it holds a `touched`
+    /// transcript; unchanged files are not re-parsed.
+    static func scan(root: URL, cache: ScanCache, touched: Set<String> = []) -> ([HistoryEntry], ScanCache) {
+        let fm = FileManager.default
+        var next = ScanCache()
+        var files: [(url: URL, mtime: Date)] = []
+        for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            guard let dirMtime = mtime(dir) else { continue }
+            let known = cache.dirs[dir.path]
+            let listing: ScanCache.Listing
+            if let known, known.mtime == dirMtime,
+               !known.files.contains(where: { touched.contains($0.url.deletingPathExtension().lastPathComponent) }) {
+                listing = known
+            } else {
+                listing = ScanCache.Listing(mtime: dirMtime, files: list(dir))
+            }
+            next.dirs[dir.path] = listing
+            files += listing.files
+        }
+        files.sort { $0.mtime > $1.mtime }
+
         var out: [HistoryEntry] = []
-        for (url, mtime) in files.prefix(limit * 2) {
+        for (url, fileMtime) in files.prefix(limit * 2) {
             let entry: HistoryEntry?
-            if let hit = cache[url.path], hit.mtime == mtime {
+            if let hit = cache.entries[url.path], hit.mtime == fileMtime {
                 entry = hit.entry
             } else {
-                entry = parse(url, mtime: mtime)
+                entry = parse(url, mtime: fileMtime)
             }
-            newCache[url.path] = (mtime, entry)
+            next.entries[url.path] = (fileMtime, entry)
             if let entry { out.append(entry) }
             if out.count >= limit { break }
         }
-        return (out, newCache)
+        return (out, next)
     }
 
-    /// Pulls cwd, title and first prompt out of a transcript without decoding every line.
+    private static func mtime(_ url: URL) -> Date? {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+
+    private static func list(_ dir: URL) -> [(url: URL, mtime: Date)] {
+        let contents = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        return contents.filter { $0.pathExtension == "jsonl" }.map { ($0, mtime($0) ?? .distantPast) }
+    }
+
+    /// Pulls cwd, title and first prompt out of a transcript's head and tail chunks.
     static func parse(_ url: URL, mtime: Date) -> HistoryEntry? {
-        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
         let id = url.deletingPathExtension().lastPathComponent
-        var cwd = ""
-        var aiTitle: String?
-        var firstPrompt: String?
-
-        let aiMarker = Data(#""type":"ai-title""#.utf8)
-        let userMarker = Data(#""type":"user""#.utf8)
-        let cwdMarker = Data(#""cwd":""#.utf8)
-
-        var start = data.startIndex
-        while start < data.endIndex {
-            let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
-            let line = data[start..<end]
-            start = end < data.endIndex ? data.index(after: end) : end
-
-            let isTitle = line.range(of: aiMarker) != nil
-            let wantUser = firstPrompt == nil && line.range(of: userMarker) != nil
-            let wantCwd = cwd.isEmpty && line.range(of: cwdMarker) != nil
-            guard isTitle || wantUser || wantCwd,
-                  let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
-            else { continue }
-
-            if isTitle, let t = obj["aiTitle"] as? String, !t.isEmpty { aiTitle = t }  // last one wins
-            if wantCwd, let c = obj["cwd"] as? String { cwd = c }
-            if wantUser, obj["isMeta"] as? Bool != true, let text = promptText(obj), !text.isEmpty {
-                firstPrompt = text
-            }
-        }
-        guard let title = aiTitle ?? firstPrompt else { return nil }  // nothing was ever asked
-        return HistoryEntry(id: id, cwd: cwd, title: AgentSession.clean(title), lastActive: mtime)
-    }
-
-    private static func promptText(_ obj: [String: Any]) -> String? {
-        guard let msg = obj["message"] as? [String: Any] else { return nil }
-        var text: String?
-        if let s = msg["content"] as? String {
-            text = s
-        } else if let parts = msg["content"] as? [[String: Any]] {
-            text = parts.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: " ")
-        }
-        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.hasPrefix("<") else { return nil }
-        return t
+        let head = Transcript.head(url)
+        guard let title = Transcript.lastAITitle(url) ?? head.firstPrompt else { return nil }  // nothing was ever asked
+        return HistoryEntry(id: id, cwd: head.cwd, title: AgentSession.clean(title), lastActive: mtime)
     }
 }

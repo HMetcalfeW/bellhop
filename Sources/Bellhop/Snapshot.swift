@@ -1,35 +1,54 @@
 import AppKit
+import CoreImage
 import SwiftUI
 
-/// `Bellhop --snapshot <dir>` renders each island state over a fake menu bar to PNG,
-/// for design review without needing screen-recording permission.
+/// `Bellhop --snapshot <dir>` renders each island state over a fake menu bar to PNG, for design
+/// review without needing screen-recording permission. Agent badges use the fallback glyphs;
+/// `--local-icons` reads the icons installed on this Mac instead (never commit those).
 enum Snapshot {
-    static func run(dir: String) {
+    static func run(dir: String, localIcons: Bool = CommandLine.arguments.contains("--local-icons")) {
         MainActor.assumeIsolated {
             let out = URL(fileURLWithPath: dir, isDirectory: true)
             try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
             for old in ["4-empty-no-hooks.png"] { try? FileManager.default.removeItem(at: out.appendingPathComponent(old)) }
 
+            AgentIcons.shared.enabled = localIcons
+            if localIcons { for agent in ["claude", "codex"] { AgentIcons.shared.resolveNow(agent: agent, env: demoEnv) } }
+
             let full = demoStore()
-            let trimmed = demoStore(only: ["demo-3", "demo-2", "demo-1"])
+            let working = demoStore(only: ["d1"])
             let empty = SessionStore()
             let history = HistoryStore(preview: demoHistory())
             let noHistory = HistoryStore(preview: [])
-            struct Shot { var name: String; var store: SessionStore; var history: HistoryStore; var mode: IslandMode; var peek: String?; var hooks: Bool }
+            let recent = HistoryStore(preview: Array(demoHistory().prefix(5)))
+            struct Shot {
+                var name: String
+                var store: SessionStore
+                var history: HistoryStore
+                var mode: IslandMode
+                var peek: String? = nil
+                var hooks = true
+                var hover: IslandTarget? = nil
+            }
             let shots = [
-                Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed, peek: nil, hooks: true),
-                Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed, peek: nil, hooks: true),
-                Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "demo-3", hooks: true),
-                Shot(name: "3-expanded", store: trimmed, history: HistoryStore(preview: Array(demoHistory().prefix(5))), mode: .expanded, peek: nil, hooks: true),
-                Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded, peek: nil, hooks: true),
-                Shot(name: "5-empty-no-hooks", store: empty, history: history, mode: .expanded, peek: nil, hooks: false),
+                Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
+                Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
+                Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
+                Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
+                Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
+                Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded),
+                Shot(name: "5-empty-no-hooks", store: empty, history: history, mode: .expanded, hooks: false),
+                Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
+                Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
             ]
             for shot in shots {
                 let ui = IslandUI()
                 ui.notch = CGSize(width: 200, height: 37)
                 ui.mode = shot.mode
                 ui.peekID = shot.peek
+                ui.peekCount = 1
                 ui.hooksInstalled = shot.hooks
+                ui.hovered = shot.hover
                 let sessions = shot.store.ordered
                 let hist = Metrics.historyShown(shot.history, sessions)
                 let frame = Metrics.frameSize(Metrics.mode(ui, sessions), ui, sessions, hist)
@@ -43,67 +62,157 @@ enum Snapshot {
                 .frame(width: w, height: h)
                 .environment(\.colorScheme, .dark)
                 .environment(\.bellhopSnapshot, true)
-
-                let renderer = ImageRenderer(content: view)
-                renderer.scale = 2
-                guard let img = renderer.cgImage else { continue }
-                let rep = NSBitmapImageRep(cgImage: img)
-                if let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: out.appendingPathComponent("\(shot.name).png"))
-                }
+                write(view, out.appendingPathComponent("\(shot.name).png"))
             }
+            write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
+            writeLegend(out)
+            try? FileManager.default.removeItem(at: demoRoot)
             print("Wrote snapshots to \(out.path)")
         }
     }
 
+    @MainActor static func write(_ view: some View, _ url: URL) {
+        guard let img = render(view) else { return }
+        writeCG(img, url)
+    }
+
+    @MainActor static func render(_ view: some View) -> CGImage? {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        return renderer.cgImage
+    }
+
+    static func writeCG(_ img: CGImage, _ url: URL) {
+        guard let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) else { return }
+        try? png.write(to: url)
+    }
+
+    /// Deuteranopia, Machado et al. 2009 (severity 1), applied in linear RGB (Core Image's working space).
+    static func deuteranopia(_ img: CGImage) -> CGImage? {
+        let ci = CIImage(cgImage: img)
+        guard let f = CIFilter(name: "CIColorMatrix") else { return nil }
+        f.setValue(ci, forKey: kCIInputImageKey)
+        f.setValue(CIVector(x: 0.367322, y: 0.860646, z: -0.227968, w: 0), forKey: "inputRVector")
+        f.setValue(CIVector(x: 0.280085, y: 0.672501, z: 0.047413, w: 0), forKey: "inputGVector")
+        f.setValue(CIVector(x: -0.011820, y: 0.042940, z: 0.968881, w: 0), forKey: "inputBVector")
+        guard let outImg = f.outputImage else { return nil }
+        return CIContext().createCGImage(outImg, from: ci.extent)
+    }
+
+    @MainActor static func writeLegend(_ out: URL) {
+        let legend = StateLegend().environment(\.bellhopSnapshot, true)
+        guard let normal = render(legend), let deut = deuteranopia(normal) else { return }
+        let label = { (text: String) in
+            Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
+        }
+        let both = VStack(alignment: .leading, spacing: 0) {
+            label("Normal vision").padding([.leading, .top], 20)
+            Image(decorative: normal, scale: 2)
+            label("Deuteranopia (simulated, Machado 2009)").padding(.leading, 20)
+            Image(decorative: deut, scale: 2)
+        }
+        .background(Color.black)
+        write(both, out.appendingPathComponent("9-state-legend.png"))
+    }
+
+    // MARK: Demo data
+
+    /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
+    static var demoRoot: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-demo", isDirectory: true)
+    }
+
+    static let demoEnv = ["TERM_PROGRAM": "Apple_Terminal"]
+
     static func demoHistory() -> [HistoryEntry] {
-        let home = NSHomeDirectory() + "/Projects"
+        let projects = demoRoot.appendingPathComponent("Projects").path
         let now = Date()
-        func e(_ n: Int, _ proj: String, _ title: String, ago: TimeInterval) -> HistoryEntry {
-            HistoryEntry(id: String(format: "0a1b2c3d-0000-4000-8000-%012x", n), cwd: "\(home)/\(proj)",
+        func e(_ n: Int, _ proj: String, _ title: String, ago: TimeInterval, agent: String = "claude") -> HistoryEntry {
+            HistoryEntry(id: String(format: "0a1b2c3d-0000-4000-8000-%012x", n), agent: agent,
+                         cwd: proj.isEmpty ? projects : "\(projects)/\(proj)",
                          title: title, lastActive: now.addingTimeInterval(-ago))
         }
         return [
-            e(1, "atlas", "Add LRU eviction to the tile cache", ago: 12 * 60),
-            e(2, "velox", "Investigate p99 latency spikes in batch writer", ago: 3 * 3600),
-            e(3, "cartographer", "Draft the export API and its auth model", ago: 30 * 3600),
-            e(4, "scout-ai", "Fix flaky migration test on staging", ago: 3 * 86400),
-            e(5, "linda", "Port the settings screen to SwiftUI", ago: 12 * 86400),
-            e(6, "atlas", "Bump toolchain and fix new warnings", ago: 20 * 86400),
+            e(1, "", "Rename the hook installer flags", ago: 12 * 60),
+            e(2, "", "Why does the island get stuck open after the menu", ago: 3 * 3600),
+            e(3, "site", "Tighten the pricing table on mobile", ago: 26 * 3600),
+            e(4, "", "Port the settings screen to SwiftUI", ago: 3 * 86400, agent: "codex"),
+            e(5, "", "Bump the toolchain and fix new warnings", ago: 12 * 86400),
+            e(6, "", "Draft the export API and its auth model", ago: 13 * 86400),
+            e(7, "", "Investigate p99 latency spikes in the batch writer", ago: 20 * 86400),
         ]
     }
 
+    /// Five sessions: four in one folder, one Codex, one working row with two subagents and a
+    /// shell, one with a dev server still running, one untitled.
     static func demoStore(only: Set<String>? = nil) -> SessionStore {
         let store = SessionStore()
-        let home = NSHomeDirectory() + "/Projects"
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let siteGit = demoRoot.appendingPathComponent("Projects/site/.git", isDirectory: true)
+        try? FileManager.default.createDirectory(at: siteGit, withIntermediateDirectories: true)
+        try? "ref: refs/heads/hero-motion\n".write(to: siteGit.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
+
         let now = Date().timeIntervalSince1970
-        var t = now - 400
-        func send(_ id: String, _ event: [String: Any]) {
-            t += 20
+        /// `ago` is seconds before now; each session's events run oldest first.
+        func send(_ id: String, _ event: [String: Any], ago: Double, extra: [String: Any] = [:]) {
             if let only, !only.contains(id) { return }
             var ev = event
             ev["session_id"] = id
-            store.ingest(["ts": t, "event": ev], replay: true)
+            if ev["cwd"] == nil { ev["cwd"] = projects }
+            var envelope: [String: Any] = ["ts": now - ago, "event": ev, "env": demoEnv]
+            for (k, v) in extra { envelope[k] = v }
+            store.ingest(envelope, replay: true)
         }
-        send("demo-1", ["hook_event_name": "SessionStart", "source": "startup", "cwd": "\(home)/atlas"])
-        send("demo-1", ["hook_event_name": "UserPromptSubmit", "cwd": "\(home)/atlas", "prompt": "move the tile cache to LRU eviction"])
-        send("demo-1", ["hook_event_name": "PreToolUse", "cwd": "\(home)/atlas", "tool_name": "Edit",
-                        "tool_input": ["file_path": "\(home)/atlas/src/cache/tiles.rs"]])
-        send("demo-2", ["hook_event_name": "SessionStart", "source": "startup", "cwd": "\(home)/velox"])
-        send("demo-2", ["hook_event_name": "Stop", "cwd": "\(home)/velox",
-                        "last_assistant_message": "The spikes line up with GC pauses in the batch writer. I capped the buffer at 4 MB and p99 dropped from 180 ms to 41 ms."])
-        send("demo-3", ["hook_event_name": "SessionStart", "source": "startup", "cwd": "\(home)/cartographer"])
-        send("demo-3", ["hook_event_name": "PreToolUse", "cwd": "\(home)/cartographer", "tool_name": "AskUserQuestion",
-                        "tool_input": ["questions": [["question": "Should exports require an API key or reuse the session cookie?",
-                                                      "options": [["label": "API key"], ["label": "Session cookie"], ["label": "Both"]]]]]])
-        send("demo-4", ["hook_event_name": "SessionStart", "source": "startup", "cwd": "\(home)/scout-ai"])
-        send("demo-4", ["hook_event_name": "PermissionRequest", "cwd": "\(home)/scout-ai", "tool_name": "Bash",
-                        "tool_input": ["command": "npm run migrate -- --env staging"]])
-        send("demo-5", ["hook_event_name": "SessionStart", "source": "startup", "cwd": "\(home)/linda"])
+        send("d1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Notch hover feels slow to open", "model": "claude-opus-5-5"], ago: 20 * 60)
+        send("d1", ["hook_event_name": "UserPromptSubmit", "prompt": "the island takes a moment to open when I hover, make it feel native"], ago: 14 * 60)
+        for (i, task) in [("Explore", "Map click timing"), ("general-purpose", "Audit springs")].enumerated() {
+            let ago = i == 0 ? 95.0 : 61.0
+            send("d1", ["hook_event_name": "PreToolUse", "tool_name": "Agent",
+                        "tool_input": ["subagent_type": task.0, "description": task.1, "run_in_background": true]], ago: ago + 1)
+            send("d1", ["hook_event_name": "SubagentStart", "agent_id": "a\(i + 1)", "agent_type": task.0], ago: ago)
+        }
+        send("d1", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "sh1",
+                    "tool_input": ["command": "swift build", "run_in_background": true]], ago: 40)
+        send("d1", ["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                    "tool_input": ["file_path": "\(projects)/bellhop/Sources/Bellhop/IslandController.swift"]], ago: 20)
+
+        send("d2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Codex hook installer", "model": "claude-sonnet-5-5"], ago: 12 * 60)
+        send("d2", ["hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+                    "tool_input": ["questions": [["question": "Install the Codex hooks globally or only for this project?",
+                                                  "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]]]]],
+             ago: 75)
+
+        send("d3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix flaky history parser test", "model": "gpt-6.2-sol"],
+             ago: 13 * 60, extra: ["agent": "codex"])
+        send("d3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed: the parser now skips the line cut at a chunk edge. All 42 tests pass."],
+             ago: 240, extra: ["agent": "codex"])
+
+        let site = "\(projects)/site"
+        send("d4", ["hook_event_name": "SessionStart", "source": "startup", "cwd": site, "session_title": "Landing page hero animation", "model": "claude-sonnet-5-5"], ago: 15 * 60)
+        send("d4", ["hook_event_name": "PreToolUse", "cwd": site, "tool_name": "Bash", "tool_use_id": "dev1",
+                    "tool_input": ["command": "npm run dev", "run_in_background": true]], ago: 14 * 60)
+        send("d4", ["hook_event_name": "Stop", "cwd": site,
+                    "last_assistant_message": "The hero now eases in over 600 ms. The dev server is still running on :5173.",
+                    "background_tasks": [["id": "bx1", "type": "shell", "command": "npm run dev"]]], ago: 60)
+
+        send("d5", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 10 * 60, extra: ["tty": "ttys007"])
         return store
     }
 
-    /// A stand-in for wallpaper, menu bar and the physical notch.
+    /// Nothing is working or needs you, and the only finished session is 20 minutes old.
+    static func demoQuietStore() -> SessionStore {
+        let store = SessionStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let now = Date().timeIntervalSince1970
+        for (id, ago) in [("q1", 25 * 60.0), ("q2", 20 * 60.0)] {
+            store.ingest(["ts": now - ago - 5, "event": ["session_id": id, "hook_event_name": "SessionStart", "cwd": projects]], replay: true)
+            store.ingest(["ts": now - ago, "event": ["session_id": id, "hook_event_name": "Stop", "cwd": projects,
+                                                    "last_assistant_message": "Done."]], replay: true)
+        }
+        return store
+    }
+
+    /// A stand-in for wallpaper, menu bar and the physical notch (200 x 37 pt).
     struct Backdrop: View {
         var body: some View {
             ZStack(alignment: .top) {
@@ -123,5 +232,91 @@ enum Snapshot {
                     .frame(width: 200, height: 37)
             }
         }
+    }
+}
+
+/// Every state as an emoji tile, as the agent glyph alone and as the combined mark, plus the
+/// fallback emoji and the no-icon glyph.
+struct MarkSheet: View {
+    var body: some View {
+        let phases: [Phase] = [.working, .attention, .yourTurn, .idle, .error]
+        let emojis = ["⚡", "🧰", "🧪", "🪴", "🔧"]
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach(["emoji", "agent", "combo"], id: \.self) { style in
+                HStack(spacing: 0) {
+                    Text(style).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
+                        .frame(width: 70, alignment: .leading)
+                    ForEach(Array(phases.enumerated()), id: \.offset) { i, p in
+                        VStack(spacing: 8) {
+                            ZStack(alignment: .leading) {
+                                RowWash(phase: p).frame(width: 130, height: 56)
+                                mark(style, p, emojis[i], agent: i == 2 ? "codex" : "claude").padding(.leading, 10)
+                            }
+                            Text(p.legend).font(.system(size: 11, weight: .medium)).foregroundStyle(p.tint)
+                        }
+                        .frame(width: 140)
+                    }
+                }
+            }
+            HStack(spacing: 24) {
+                Text("fallbacks").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
+                    .frame(width: 70, alignment: .leading)
+                ForEach(TaskEmoji.fallback, id: \.self) { e in
+                    TaskMark(phase: .idle, emoji: e, agent: "claude", env: Snapshot.demoEnv, showsBadge: false)
+                }
+                AgentGlyph(agent: "claude", env: [:], size: 32)
+                Text("no icon found").font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
+            }
+        }
+        .padding(24)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private func mark(_ style: String, _ phase: Phase, _ emoji: String, agent: String) -> some View {
+        switch style {
+        case "emoji": TaskMark(phase: phase, emoji: emoji, agent: agent, env: Snapshot.demoEnv, showsBadge: false)
+        case "agent": AgentGlyph(agent: agent, env: Snapshot.demoEnv, size: 32)
+        default: TaskMark(phase: phase, emoji: emoji, agent: agent, env: Snapshot.demoEnv)
+        }
+    }
+}
+
+/// The five states side by side: tile, the 5 pt wing dot, the row wash and the state word.
+struct StateLegend: View {
+    var body: some View {
+        let states: [(Phase, String)] = [(.attention, "🧰"), (.yourTurn, "🧪"), (.working, "⚡"), (.error, "🔧"), (.idle, "🪴")]
+        HStack(spacing: 14) {
+            ForEach(Array(states.enumerated()), id: \.offset) { _, st in
+                let (p, e) = st
+                VStack(alignment: .leading, spacing: 10) {
+                    ZStack(alignment: .leading) {
+                        RowWash(phase: p).frame(width: 150, height: 58)
+                        TaskMark(phase: p, emoji: e, agent: "none", env: [:], showsBadge: false).padding(.leading, 10)
+                    }
+                    HStack(spacing: 8) {
+                        Circle().fill(p.tint).frame(width: 5, height: 5)
+                        Text(p.legend).font(.system(size: 11, weight: .medium)).foregroundStyle(p.tint)
+                        Spacer(minLength: 0)
+                        Text(p.swatch.name).font(.system(size: 10)).foregroundStyle(.white.opacity(0.38))
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .frame(width: 150)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            HStack(spacing: 4) {
+                Text("wing dots at 5 pt:").font(.system(size: 10)).foregroundStyle(.white.opacity(0.38))
+                ForEach([Phase.attention, .yourTurn, .working, .error, .idle], id: \.self) { q in
+                    Circle().fill(q.tint).frame(width: 5, height: 5)
+                }
+            }
+            .offset(y: 22)
+        }
+        .padding(EdgeInsets(top: 14, leading: 20, bottom: 36, trailing: 20))
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
     }
 }

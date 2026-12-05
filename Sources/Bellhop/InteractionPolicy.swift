@@ -1,0 +1,162 @@
+import AppKit
+
+/// What a mouse-down does. Decided here, executed by IslandController.
+enum ClickAction: Equatable {
+    case none
+    case expand
+    case perform(IslandTarget)
+}
+
+struct ClickInput {
+    /// The effective mode on screen.
+    var shown: IslandMode
+    /// The smallest target under the point; nil when collapsed.
+    var target: IslandTarget?
+    var clickCount: Int
+    /// Event timestamp minus the moment the island opened (a peek appearing counts as an open).
+    var sinceOpen: TimeInterval?
+}
+
+enum InteractionPolicy {
+    /// Opening is idempotent and nothing inside the island closes it (plan 3.2).
+    static func click(_ i: ClickInput) -> ClickAction {
+        if i.shown == .collapsed { return .expand }
+        guard let target = i.target else { return .none }
+        if target == .open { return .expand }
+        if i.clickCount > 1 { return .none }
+        if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
+        return .perform(target)
+    }
+
+    /// Right-click, or ctrl-left-click (which AppKit also treats as a context click).
+    static func isMenuClick(type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags) -> Bool {
+        switch type {
+        case .rightMouseDown: true
+        case .leftMouseDown: modifiers.contains(.control)
+        default: false
+        }
+    }
+
+    /// Whether the pointer is over the island. Once inside, the edge sits `hitHysteresis` further out.
+    static func inHitRegion(_ p: CGPoint, body: CGRect, wasInside: Bool) -> Bool {
+        let rect = wasInside ? body.insetBy(dx: -Motion.hitHysteresis, dy: -Motion.hitHysteresis) : body
+        return rect.contains(p)
+    }
+}
+
+/// When a resting pointer opens the collapsed island. Pure: the controller feeds samples in and
+/// runs the timer it asks for.
+struct HoverPolicy {
+    enum Timer: Equatable {
+        case cancel
+        case schedule(TimeInterval)
+        case keep
+    }
+
+    /// Hover-open fires only once the pointer has been outside the collapsed body for a moment.
+    private(set) var armed = true
+    private var outsideSince: TimeInterval?
+    private var anchor: CGPoint?
+    private var deadline: TimeInterval?
+    private var lastCloseAt: TimeInterval?
+    private var lastCloseByLeave = false
+
+    /// Call on every transition to collapsed, then sample the pointer at once so the re-arm
+    /// clock starts for a pointer that is already outside.
+    mutating func collapsed(byLeave: Bool, at t: TimeInterval) {
+        armed = false
+        outsideSince = nil
+        anchor = nil
+        deadline = nil
+        lastCloseAt = t
+        lastCloseByLeave = byLeave
+    }
+
+    mutating func sample(at t: TimeInterval, point: CGPoint?, inside: Bool,
+                         eligible: Bool, pinnedTop: Bool) -> Timer {
+        guard inside, let point else {
+            if outsideSince == nil { outsideSince = t }
+            anchor = nil
+            deadline = nil
+            return .cancel
+        }
+        if !armed {
+            guard let since = outsideSince, t - since >= Motion.rearmOutside else {
+                outsideSince = nil
+                return .cancel
+            }
+            armed = true
+            outsideSince = nil
+        }
+        guard eligible else {
+            anchor = nil
+            deadline = nil
+            return .cancel
+        }
+        if let at = lastCloseAt, lastCloseByLeave, t - at < Motion.quickReentry {
+            anchor = point
+            deadline = t
+            return .schedule(0)
+        }
+        if let a = anchor, pinnedTop || hypot(point.x - a.x, point.y - a.y) <= Motion.dwellSlop {
+            return .keep
+        }
+        anchor = point
+        deadline = t + Motion.dwell
+        return .schedule(Motion.dwell)
+    }
+
+    func shouldOpen(at t: TimeInterval) -> Bool {
+        guard armed, anchor != nil, let d = deadline else { return false }
+        return t >= d
+    }
+}
+
+/// How long a peek stays, with hover pausing it. Pure: times are passed in.
+struct PeekClock {
+    private(set) var startedAt: TimeInterval?
+    private var endsAt: TimeInterval?
+    private var pausedRemaining: TimeInterval?
+
+    static func duration(for phase: Phase) -> TimeInterval {
+        switch phase {
+        case .attention: Motion.peekNeedsYou
+        case .error: Motion.peekError
+        default: Motion.peekDone
+        }
+    }
+
+    mutating func start(duration: TimeInterval, at t: TimeInterval) {
+        startedAt = t
+        endsAt = t + duration
+        pausedRemaining = nil
+    }
+
+    mutating func pause(at t: TimeInterval) {
+        guard let end = endsAt else { return }
+        pausedRemaining = max(0, end - t)
+        endsAt = nil
+    }
+
+    /// Restarts the clock and returns how long the peek has left: at least `peekResumeMin`.
+    mutating func resume(at t: TimeInterval) -> TimeInterval {
+        let left = pausedRemaining ?? endsAt.map { max(0, $0 - t) } ?? 0
+        let wait = max(left, Motion.peekResumeMin)
+        endsAt = t + wait
+        pausedRemaining = nil
+        return wait
+    }
+
+    mutating func stop() {
+        startedAt = nil
+        endsAt = nil
+        pausedRemaining = nil
+    }
+
+    /// True when a transition arrives within `peekCoalesce` of the peek starting: it joins the
+    /// current peek instead of restarting it.
+    func coalesces(at t: TimeInterval) -> Bool {
+        guard let s = startedAt else { return false }
+        return t - s < Motion.peekCoalesce
+    }
+}
