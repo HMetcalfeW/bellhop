@@ -3,7 +3,8 @@ import SQLite3
 
 /// Which Codex host a thread began in. The database `source` column says "vscode" even for
 /// terminal threads, so it is not used; the rollout file's `session_meta.originator` is
-/// ("codex-tui" for the terminal client, "codex_vscode" for the extension).
+/// ("codex-tui" for the terminal client, "codex_vscode" for the extension, "codex_exec" for
+/// `codex exec`, which is a terminal tool and resumes like the CLI).
 enum CodexOrigin: Equatable {
     case cli, vscode, unknown
 
@@ -11,7 +12,8 @@ enum CodexOrigin: Equatable {
         let o = originator?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
         if o.contains("vscode") {
             self = .vscode
-        } else if o.hasPrefix("codex_cli") || o.hasPrefix("codex-cli") || o.hasSuffix("-tui") || o.hasSuffix("_tui") {
+        } else if o.hasPrefix("codex_cli") || o.hasPrefix("codex-cli") || o.hasSuffix("-tui") || o.hasSuffix("_tui")
+            || o.contains("exec") {
             self = .cli
         } else {
             self = .unknown

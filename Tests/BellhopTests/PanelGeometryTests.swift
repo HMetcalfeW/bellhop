@@ -33,7 +33,7 @@ import Testing
     /// `count` sessions; the first is a question with options, the second a permission with a
     /// command: the two tallest peek rows. The rest are working.
     private func store(_ count: Int) -> SessionStore {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         for i in 0..<count {
             let id = "s\(i)"
             let cwd = "/tmp/proj\(i % 5)"

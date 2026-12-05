@@ -152,8 +152,8 @@ enum Jumper {
 
     /// Reopens a past session: Claude in Terminal via `claude --resume`. Codex goes back to where
     /// the thread began: the VS Code extension for a VS Code thread, `codex resume` in Terminal
-    /// for a CLI one. With no recorded origin it prefers VS Code when something handles
-    /// `vscode://`, else the CLI.
+    /// for a CLI one. With no recorded origin it resumes in Terminal whenever a codex binary is
+    /// found, and uses `vscode://` only when there is none and something handles it.
     static func resume(_ h: HistoryEntry, io: JumpIO = .live) {
         guard validID(h.id) else {
             io.log("not resuming a session with a bad id")
@@ -168,16 +168,12 @@ enum Jumper {
     }
 
     private static func resumeCodex(_ h: HistoryEntry, io: JumpIO) {
-        let viaVSCode: Bool
-        switch h.origin {
-        case .vscode: viaVSCode = true
-        case .cli: viaVSCode = false
-        case .unknown: viaVSCode = io.hasHandler("vscode")
-        }
-        if viaVSCode {
+        if h.origin == .vscode {
             openCodexThread(cwd: h.cwd, id: h.id, io: io)
         } else if let codex = io.codexBinary() {
             resumeInTerminal(codexResumeCommand(cwd: h.cwd, id: h.id, codex: codex), io: io)
+        } else if h.origin == .unknown, io.hasHandler("vscode") {
+            openCodexThread(cwd: h.cwd, id: h.id, io: io)
         } else {
             io.log("cannot resume Codex thread: no codex binary found (set BELLHOP_CODEX)")
         }

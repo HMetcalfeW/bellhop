@@ -110,7 +110,7 @@ import Testing
 
     @Test func subagentsAloneKeepASessionWorkingAndSayHowMany() {
         // WP10: the main thread stopped, two background subagents still run.
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", ts: 1, cwd: "/tmp/p"))
         store.ingest(envelope("Stop", ts: 2, extra: ["last_assistant_message": "Launched."]))
         store.ingest(envelope("SubagentStart", ts: 3, extra: ["agent_id": "a1", "agent_type": "Explore"]))

@@ -76,7 +76,7 @@ private func codex(_ extra: [String: Any] = [:]) -> [String: Any] {
     init() { _ = TestEnv.support }
 
     @Test func codexSessionsAreKeyedBySessionId() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("SessionStart", session: "t1", agent: "codex", pid: 900))
         store.ingest(agentEnvelope("UserPromptSubmit", session: "t2", agent: "codex", pid: 900))
         store.ingest(agentEnvelope("Stop", session: "t1", agent: "codex", ts: 2, pid: 900))
@@ -86,7 +86,7 @@ private func codex(_ extra: [String: Any] = [:]) -> [String: Any] {
     }
 
     @Test func codexSessionStartOnSharedPidEvictsNothing() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("SessionStart", session: "t1", agent: "codex", ts: 1, pid: 900))
         store.ingest(agentEnvelope("SessionStart", session: "t2", agent: "codex", ts: 2, pid: 900))
         store.ingest(agentEnvelope("SessionStart", session: "t3", agent: "codex", ts: 3, pid: 900))
@@ -94,14 +94,14 @@ private func codex(_ extra: [String: Any] = [:]) -> [String: Any] {
     }
 
     @Test func claudeClearStillEvictsSamePid() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("SessionStart", session: "old", ts: 1, pid: 777))
         store.ingest(agentEnvelope("SessionStart", session: "new", ts: 2, pid: 777))
         #expect(Set(store.sessions.keys) == ["new"])
     }
 
     @Test func dedupeNeverCrossesAgents() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("SessionStart", session: "cx", agent: "codex", ts: 1, pid: 555))
         store.ingest(agentEnvelope("SessionStart", session: "cl", agent: "claude", ts: 2, pid: 555))
         #expect(Set(store.sessions.keys) == ["cx", "cl"])
@@ -110,7 +110,7 @@ private func codex(_ extra: [String: Any] = [:]) -> [String: Any] {
     }
 
     @Test func missingAgentDefaultsToClaude() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", session: "a", ts: 1, pid: 321))
         store.ingest(envelope("SessionStart", session: "b", ts: 2, pid: 321))
         #expect(store.sessions["b"]?.agent == "claude")
@@ -197,7 +197,7 @@ private let livenessTable: [LivenessCase] = [
         let tag = UUID().uuidString.prefix(8)
         let (a, b, c) = ("cxa-\(tag)", "cxb-\(tag)", "cl-\(tag)")
         let files = try [a, b, c].map(writeSpool)
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var removed: [String] = []
         store.onRemove = { removed.append($0) }
         store.ingest(agentEnvelope("SessionStart", session: a, agent: "codex", pid: 900))
@@ -215,7 +215,7 @@ private let livenessTable: [LivenessCase] = [
     }
 
     @Test func restoredCodexExpiresAfterIdleButLiveConfirmedDoesNot() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("UserPromptSubmit", session: "stale", agent: "codex", ts: 1, pid: 900), replay: true)
         store.ingest(agentEnvelope("UserPromptSubmit", session: "confirmed", agent: "codex", ts: 1, pid: 900), replay: true)
         store.ingest(agentEnvelope("Stop", session: "confirmed", agent: "codex", ts: 2, pid: 900))  // live event
@@ -226,14 +226,14 @@ private let livenessTable: [LivenessCase] = [
     }
 
     @Test func restoredClaudeStaysWhileProcessLives() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("UserPromptSubmit", session: "cl", ts: 1, pid: 800), replay: true)
         store.prune(now: at(7 * 3600 + 10), alive: { _ in true })
         #expect(store.sessions["cl"] != nil)
     }
 
     @Test func restoredFlagIsClearedByRemove() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("UserPromptSubmit", session: "x", agent: "codex", ts: 1, pid: 900), replay: true)
         store.remove("x")
         // The same id comes back through a live event: it must not inherit "restored".
@@ -243,7 +243,7 @@ private let livenessTable: [LivenessCase] = [
     }
 
     @Test func pidlessSessionsExpireForBothAgents() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("Stop", session: "cl", ts: 1))
         store.ingest(agentEnvelope("Stop", session: "cx", agent: "codex", ts: 1))
         store.prune(now: at(7 * 3600), alive: { _ in true })
@@ -251,7 +251,7 @@ private let livenessTable: [LivenessCase] = [
     }
 
     @Test func defaultPruneKeepsRecentSessionsOfThisProcess() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var e = agentEnvelope("Stop", session: "me", agent: "codex", pid: Int(getpid()))
         e["ts"] = Date().timeIntervalSince1970
         store.ingest(e)

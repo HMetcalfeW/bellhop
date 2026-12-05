@@ -187,10 +187,9 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(!Jumper.validID("xyz"))
     }
 
-    @Test func codexResumeUsesBothURLsWhenVSCodeHandlesThem() {
+    @Test func codexResumeUsesBothURLsWhenVSCodeHandlesThemAndNoBinaryExists() {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        rec.codex = URL(fileURLWithPath: "/x/codex")
         Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
         #expect(rec.runs.isEmpty)

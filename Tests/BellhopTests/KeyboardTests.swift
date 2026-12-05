@@ -112,7 +112,7 @@ import Testing
 @MainActor
 private struct Rig {
     let controller: IslandController
-    let store = SessionStore()
+    let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
     var codexRuns: Box<[[String]]>
     var jumps: Box<[String]>
     var resumes: Box<[String]>

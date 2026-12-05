@@ -6,7 +6,7 @@ import Testing
     init() { _ = TestEnv.support }
 
     @Test func sessionEndRemoves() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", session: "a", ts: 1))
         #expect(store.sessions["a"] != nil)
         store.ingest(envelope("SessionEnd", session: "a", ts: 2))
@@ -14,13 +14,13 @@ import Testing
     }
 
     @Test func sessionEndForUnknownIsHarmless() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionEnd", session: "ghost"))
         #expect(store.sessions.isEmpty)
     }
 
     @Test func malformedEnvelopesAreIgnored() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest([:])
         store.ingest(["event": ["hook_event_name": "Stop"]])
         store.ingest(["event": ["session_id": "", "hook_event_name": "Stop"]])
@@ -29,7 +29,7 @@ import Testing
     }
 
     @Test func staleEventIsDropped() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("UserPromptSubmit", session: "a", ts: 10))
         store.ingest(envelope("Stop", session: "a", ts: 20))
         #expect(store.sessions["a"]?.phase == .yourTurn)
@@ -41,7 +41,7 @@ import Testing
     }
 
     @Test func envelopeMetadataIsCaptured() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var e = envelope("SessionStart", session: "a", ts: 1, pid: 4242, cwd: "/tmp/proj")
         e["tty"] = "ttys003"
         e["env"] = ["TERM_PROGRAM": "iTerm.app"]
@@ -58,7 +58,7 @@ import Testing
     }
 
     @Test func clearReplacesSessionWithSamePid() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", session: "old", ts: 1, pid: 777))
         store.ingest(envelope("SessionStart", session: "other", ts: 1, pid: 888))
         store.ingest(envelope("SessionStart", session: "new", ts: 2, pid: 777))
@@ -66,14 +66,14 @@ import Testing
     }
 
     @Test func samePidOnNonStartEventDoesNotEvict() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", session: "a", ts: 1, pid: 777))
         store.ingest(envelope("UserPromptSubmit", session: "b", ts: 2, pid: 777))
         #expect(Set(store.sessions.keys) == ["a", "b"])
     }
 
     @Test func orderedByPhaseRankThenStartTime() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", session: "idle", ts: 1))
         store.ingest(envelope("UserPromptSubmit", session: "workOld", ts: 2))
         store.ingest(envelope("UserPromptSubmit", session: "workNew", ts: 6))
@@ -85,7 +85,7 @@ import Testing
     }
 
     @Test func onTransitionFiresOnlyOnPhaseChange() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var calls: [(String, Phase, Phase)] = []
         store.onTransition = { s, old in calls.append((s.id, old, s.phase)) }
 
@@ -100,7 +100,7 @@ import Testing
     }
 
     @Test func onTransitionNotFiredOnReplay() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var count = 0
         store.onTransition = { _, _ in count += 1 }
         store.ingest(envelope("UserPromptSubmit", session: "a", ts: 1), replay: true)
@@ -111,7 +111,7 @@ import Testing
     }
 
     @Test func stalEventDoesNotFireTransition() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var count = 0
         store.onTransition = { _, _ in count += 1 }
         store.ingest(envelope("Stop", session: "a", ts: 10))
@@ -139,7 +139,7 @@ import Testing
         let id = "rm-\(UUID().uuidString)"
         let file = try #require(Paths.spoolFile(id))
         try Data("{}".utf8).write(to: file)
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("UserPromptSubmit", session: id, ts: 1))
         store.ingest(envelope("SessionEnd", session: id, ts: 2))
         #expect(!FileManager.default.fileExists(atPath: file.path))
@@ -158,7 +158,7 @@ import Testing
         }
         try Data("not json".utf8).write(to: Paths.spool.appendingPathComponent("junk.json"))
 
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var fired = 0
         store.onTransition = { _, _ in fired += 1 }
         store.loadSpool()
@@ -173,7 +173,7 @@ import Testing
     }
 
     @Test func pruneDropsPidlessSessionsAfterSixHours() {
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         let old = Date().timeIntervalSince1970 - 7 * 3600
         let e = ["event": ["session_id": "old", "hook_event_name": "Stop"], "ts": old] as [String: Any]
         store.ingest(e)

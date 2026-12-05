@@ -188,11 +188,25 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(rec.urls.last?.absoluteString == "vscode://openai.chatgpt/local/019a-b")
     }
 
-    @Test func anUnknownOriginPrefersVSCodeWhenAHandlerExists() {
+    @Test func anUnknownOriginResumesInTerminalWhenACodexBinaryExistsEvenWithAHandler() {
         let rec = recorder(handler: true, binary: true)
         Jumper.resume(past(.unknown), io: rec.io)
+        #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
+    }
+
+    @Test func anUnknownOriginUsesVSCodeOnlyWithoutABinary() {
+        let rec = recorder(handler: true, binary: false)
+        Jumper.resume(past(.unknown), io: rec.io)
         #expect(rec.runs.isEmpty)
-        #expect(rec.urls.count == 1)
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
+    }
+
+    @Test func anExecThreadResumesInTerminalNotVSCode() {
+        let origin = CodexOrigin(originator: "codex_exec")
+        #expect(origin == .cli)
+        let rec = recorder(handler: true, binary: true)
+        Jumper.resume(past(origin), io: rec.io)
+        #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
     @Test func anUnknownOriginWithoutAHandlerUsesTheCLI() {
@@ -248,6 +262,16 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(rec.runs.count == 1)
         #expect(rec.runs[0].args[1].contains("/dev/ttys007"))
         #expect(rec.runs[0].args[1].contains("iTerm"))
+    }
+
+    @Test func aLiveCodexExecSessionWithoutATtyTakesTheTerminalPathNotVSCode() {
+        var s = codexSession(tty: nil, env: [:])
+        s.originator = "codex_exec"
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        Jumper.jump(to: s, io: rec.io)
+        #expect(rec.urls.isEmpty)
+        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
     }
 
     @Test func aCodexSessionWithAnEmptyTtyStillOpensTheExtension() {

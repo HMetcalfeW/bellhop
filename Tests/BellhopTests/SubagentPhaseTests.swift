@@ -62,7 +62,7 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func storeChimesExactlyOnceWhenTheLastSubagentEnds() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var moves: [(Phase, Phase)] = []
         store.onTransition = { s, old in moves.append((old, s.phase)) }
         store.ingest(agentEnvelope("UserPromptSubmit", session: "c", ts: 1, extra: ["prompt": "go"]))
@@ -210,7 +210,7 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func pruneExpiresAndChimesOnce() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var moves: [(Phase, Phase)] = []
         store.onTransition = { s, old in moves.append((old, s.phase)) }
         store.ingest(agentEnvelope("UserPromptSubmit", session: "p", ts: 1, pid: 4242, extra: ["prompt": "go"]))
@@ -229,7 +229,7 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func pruneKeepsAFreshSubagent() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("SubagentStart", session: "f", ts: 1, pid: 4243, extra: started("a1")))
         store.prune(now: t0.addingTimeInterval(60), alive: { _ in true }, descendants: { _ in [] })
         #expect(store.sessions["f"]?.runningSubagentCount == 1)
@@ -239,7 +239,7 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func pruneExpiresARestoredSessionsSubagentWithoutChiming() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var moves = 0
         store.onTransition = { _, _ in moves += 1 }
         store.ingest(agentEnvelope("UserPromptSubmit", session: "r", ts: 1, pid: 4244, extra: ["prompt": "go"]), replay: true)
@@ -256,7 +256,7 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func sessionEndRemovesTheSessionAndItsSubagents() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("SubagentStart", session: "e", ts: 1, extra: started("a1")))
         #expect(store.runningSubagentTotal == 1)
         store.ingest(agentEnvelope("SessionEnd", session: "e", ts: 2))
@@ -281,7 +281,7 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func storeTotalSumsLiveSessionsOnly() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         #expect(store.runningSubagentTotal == 0)
         store.ingest(agentEnvelope("SubagentStart", session: "t1", ts: 1, extra: started("a1")))
         store.ingest(agentEnvelope("SubagentStart", session: "t1", ts: 2, extra: started("a2")))

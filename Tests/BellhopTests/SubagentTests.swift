@@ -307,7 +307,7 @@ private func bash(_ command: String, background: Bool?, id: String = "toolu_1") 
 
     @Test func storeCarriesSubagentsAcrossEvents() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(agentEnvelope("SessionStart", session: "a", ts: 1))
         store.ingest(agentEnvelope("SubagentStart", session: "a", ts: 2, extra: start("s1", "Explore")))
         store.ingest(agentEnvelope("PreToolUse", session: "a", ts: 3, extra: bash("x", background: true)))

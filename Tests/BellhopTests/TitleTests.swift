@@ -248,7 +248,7 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
     }
 
     @Test func noLookupInstalledIsFine() {
-        let st = SessionStore()
+        let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a"))
         #expect(st.sessions["a"]?.foundTitle == nil)
     }

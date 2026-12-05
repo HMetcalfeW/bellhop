@@ -172,21 +172,32 @@ final class SessionStore {
         }
     }
 
+    /// How long a deferred jump waits for origin metadata before it goes ahead without it.
+    @ObservationIgnored var jumpDeferralLimit: TimeInterval = 1
+
     /// Wait behind already submitted origin metadata before choosing a Codex jump route.
-    /// The fence performs no I/O and cancels if the session was replaced in the meantime.
+    /// The fence performs no I/O and cancels if the session was replaced in the meantime. If the
+    /// metadata queue has not got there within `jumpDeferralLimit`, the jump goes ahead with
+    /// what is known, so a click is never swallowed by a slow lookup.
     func deferJumpIfNeeded(_ id: String, completion: @escaping (AgentSession) -> Void) -> Bool {
         guard let session = sessions[id], session.agent == "codex", session.originator == nil,
               pendingDetails[id] != nil, let context = titleContexts[id] else { return false }
         let deliver = metadataDelivery
-        metadataWork { [weak self] in
-            deliver { [weak self] in
-                guard let self, self.titleContexts[id] == context,
-                      let current = self.sessions[id] else { return }
-                completion(current)
-            }
+        let settled = Flag()
+        let finish: (SessionStore?) -> Void = { store in
+            guard !settled.value else { return }
+            settled.value = true
+            guard let store, store.titleContexts[id] == context, let current = store.sessions[id] else { return }
+            completion(current)
         }
+        metadataWork { [weak self] in
+            deliver { finish(self) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + jumpDeferralLimit) { [weak self] in finish(self) }
         return true
     }
+
+    private final class Flag: @unchecked Sendable { var value = false }
 
     func loadSpool() {
         let files = (try? FileManager.default.contentsOfDirectory(at: Paths.spool, includingPropertiesForKeys: nil)) ?? []

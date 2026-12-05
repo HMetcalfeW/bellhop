@@ -1,0 +1,1161 @@
+import AVFoundation
+import CoreGraphics
+import Foundation
+import Observation
+import SwiftUI
+
+// All of the settings state and behaviour, with no AppKit in it. The views read it and send it
+// `SettingsAction`s; the window services (SettingsServices) run the `SettingsEffect`s. Every
+// outside thing it uses (player, search transport, libraries, clip work) is injected, so the
+// flows are tested without audio, network or a window.
+
+// MARK: - Seams
+
+/// The part of `SoundPlayer` the settings use.
+protocol SoundPreviewing: AnyObject {
+    func preview(_ c: SoundChoice, as moment: SoundMoment)
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment)
+    func stopPreview()
+}
+
+extension SoundPlayer: SoundPreviewing {}
+
+/// Inspecting, exporting and decoding, as closures so a test can replace them.
+struct ClipWork {
+    var inspect: (URL) async -> Result<TimeInterval, ClipError>
+    var export: (_ source: URL, _ spec: ClipSpec, _ dest: URL) throws -> TimeInterval
+    var waveform: (URL) async throws -> Waveform
+    /// A file's length without the asset layer; nil when it cannot be opened.
+    var length: (URL) -> TimeInterval?
+
+    static let live = ClipWork(
+        inspect: { await ClipMaker.inspect($0) },
+        export: { try ClipMaker.export(source: $0, spec: $1, to: $2) },
+        waveform: { try await Waveform.load($0) },
+        length: { url in
+            guard let f = try? AVAudioFile(forReading: url), f.processingFormat.sampleRate > 0 else { return nil }
+            return Double(f.length) / f.processingFormat.sampleRate
+        })
+}
+
+/// What the model asks the window to do. The model never touches AppKit.
+enum SettingsEffect: Equatable {
+    case setOpen(Bool)       // the settings view should show / hide
+    case chooseFile
+    case openURL(URL)
+    case holdChanged         // text focus, a drag or the file chooser started or ended
+}
+
+// MARK: - State the views draw
+
+struct SettingsStatus: Equatable {
+    var text: String
+    var isError: Bool
+}
+
+/// One row of the main page.
+struct SlotRow: Equatable {
+    let slot: SoundSlot
+    let moment: String      // "Needs you"
+    let sound: String       // "Glass"
+    let tag: String         // "Built-in", "Your file", "Apple Music preview", ...
+    let missing: Bool
+}
+
+struct ToneSection: Identifiable, Equatable {
+    let id: String          // root key
+    let title: String       // "Classic", "Alert tones", "Ringtones · first 3 s"
+    let tones: [Tone]
+}
+
+struct PickerTabItem: Identifiable, Equatable {
+    let tab: PickerTab
+    let title: String
+    var id: PickerTab { tab }
+}
+
+struct LibraryState: Equatable {
+    enum Phase: Equatable { case idle, loading, blocked(String, LibraryAction?), ready }
+
+    var phase: Phase = .idle
+    var secondary: LibraryAction?
+    var showsPlaylists = false
+    var playlists: [LibraryPlaylist] = []
+    var openPlaylist: LibraryPlaylist?
+    var songs: [LibrarySong] = []
+    var next: String?
+    var loading = false             // a songs or playlists page is being read
+    var findingSong: String?
+    var noPreview: Set<String> = []
+
+    /// What an empty list says, when it has something to say.
+    var placeholder: String? {
+        if phase == .loading || loading { return "Reading your library..." }
+        guard phase == .ready else { return nil }
+        if showsPlaylists { return playlists.isEmpty && openPlaylist == nil ? "No playlists" : nil }
+        return songs.isEmpty ? "No songs in your library" : nil
+    }
+}
+
+struct SearchState: Equatable {
+    enum Phase: Equatable { case idle, searching, done }
+    var phase: Phase = .idle
+    var term = ""
+    var results: [PreviewTrack] = []
+    var downloading: Int?
+}
+
+/// The clip editor's working copy.
+struct ClipDraft: Equatable {
+    static let viewportSpan: TimeInterval = 30
+
+    var slot: SoundSlot
+    var source: URL
+    var duration: TimeInterval
+    var origin: ClipOrigin
+    var title: String           // the file name, or "Track, Artist"
+    var saveName: String        // what the saved clip is named, before the start time
+    var spec: ClipSpec
+    var viewportStart: TimeInterval = 0
+    var waveform: Waveform?
+    var loadingWaveform = true
+    var error: ClipError?       // the file cannot be clipped: only Back is left
+    var disposable = false      // the source is a downloaded preview, deleted when done
+
+    var isPreview: Bool { origin.kind == .preview }
+    var storeLink: String? { origin.store }
+    var showsOverview: Bool { duration > Self.viewportSpan }
+    var viewSpan: TimeInterval { min(duration, Self.viewportSpan) }
+    var readout: String { SettingsRows.readout(spec) }
+
+    /// The selected window in the viewport, as fractions of its width (may run past 0...1).
+    var windowFractions: (start: Double, end: Double) {
+        guard viewSpan > 0 else { return (0, 0) }
+        return ((spec.start - viewportStart) / viewSpan, (spec.start + spec.length - viewportStart) / viewSpan)
+    }
+
+    /// The viewport in the overview strip, as fractions of the whole file.
+    var viewportFractions: (start: Double, end: Double) {
+        guard duration > 0 else { return (0, 1) }
+        return (viewportStart / duration, (viewportStart + viewSpan) / duration)
+    }
+
+    var lengthFraction: Double {
+        (spec.length - ClipSpec.minLength) / (ClipSpec.maxLength - ClipSpec.minLength)
+    }
+
+    var fadeFraction: Double {
+        (spec.fade - SettingsMetrics.minFade) / (ClipSpec.maxFade - SettingsMetrics.minFade)
+    }
+
+    /// `count` peak columns for the viewport, or for the whole file in the overview.
+    func columns(_ count: Int, overview: Bool = false) -> [Float] {
+        guard let waveform else { return [Float](repeating: 0, count: max(0, count)) }
+        return overview ? waveform.columns(from: 0, span: duration, count: count)
+                        : waveform.columns(from: viewportStart, span: viewSpan, count: count)
+    }
+}
+
+// MARK: - The model
+
+@Observable
+final class SettingsModel {
+    // Route and picker
+    private(set) var route: SettingsRoute?          // nil: the session list is showing
+    private(set) var isShown = false                // the settings view is on screen
+    private(set) var tab: PickerTab = .builtin
+    private(set) var query = ""
+    private(set) var notice: SettingsStatus?        // an error or a result, until the next navigation
+
+    // Holds (decision 8)
+    private(set) var textFocused = false
+    private(set) var dragging = false
+    private(set) var choosingFile = false
+
+    // Per-surface state
+    private(set) var libraryStates: [String: LibraryState] = [:]
+    private(set) var search = SearchState()
+    private(set) var draft: ClipDraft?
+    private(set) var volumeDraft: Double?           // the volume while its strip is being dragged
+
+    let store: SoundSettingsStore
+    let tones: SoundLibrary
+    let libraries: [SongLibrary]
+
+    @ObservationIgnored private let player: SoundPreviewing
+    @ObservationIgnored private let searcher: MusicPreviewSearch
+    @ObservationIgnored private let clips: ClipWork
+    @ObservationIgnored private let effect: (SettingsEffect) -> Void
+    @ObservationIgnored private let previewsDir: URL
+    @ObservationIgnored private let makeID: () -> String
+    @ObservationIgnored private let now: () -> Date
+
+    @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
+    @ObservationIgnored private var draftToken = 0
+    @ObservationIgnored private var libraryEpochs: [String: Int] = [:]
+    @ObservationIgnored private var searchEpoch = 0
+    @ObservationIgnored private var grab: TimeInterval = 0       // where in the window a drag took hold
+    @ObservationIgnored private var toneLengths: [String: TimeInterval?] = [:]
+    @ObservationIgnored private let lock = NSLock()
+    @ObservationIgnored private var pending: [UUID: Task<Void, Never>] = [:]
+
+    init(store: SoundSettingsStore, tones: SoundLibrary, player: SoundPreviewing,
+         search: MusicPreviewSearch, libraries: [SongLibrary], clips: ClipWork = .live,
+         previewsDir: URL = MusicPreviewSearch.previewsDirectory,
+         makeID: @escaping () -> String = { UUID().uuidString },
+         now: @escaping () -> Date = Date.init,
+         effect: @escaping (SettingsEffect) -> Void) {
+        self.store = store
+        self.tones = tones
+        self.player = player
+        self.searcher = search
+        self.libraries = libraries
+        self.clips = clips
+        self.previewsDir = previewsDir
+        self.makeID = makeID
+        self.now = now
+        self.effect = effect
+    }
+
+    var holdsOpen: Bool { textFocused || dragging || choosingFile }
+    var settings: SoundSettings { store.settings }
+
+    // MARK: Reading
+
+    /// Resolves once every background lookup, download and decode started so far has finished.
+    func settled() async {
+        while true {
+            let tasks = lock.withLock { Array(pending.values) }
+            if tasks.isEmpty { return }
+            for t in tasks { await t.value }
+        }
+    }
+
+    var displayVolume: Double { volumeDraft ?? store.settings.volume }
+
+    var status: SettingsStatus {
+        if let notice { return notice }
+        return SettingsStatus(text: SettingsRows.defaultStatus(route: route, tab: tab), isError: false)
+    }
+
+    var tabs: [PickerTabItem] {
+        [PickerTabItem(tab: .builtin, title: "Built-in"), PickerTabItem(tab: .files, title: "My files")]
+            + libraries.map { PickerTabItem(tab: .library($0.id), title: $0.title) }
+            + [PickerTabItem(tab: .search, title: "Search")]
+    }
+
+    var currentSlot: SoundSlot? {
+        switch route {
+        case .picker(let s), .clip(let s): s
+        case .main, nil: nil
+        }
+    }
+
+    func row(for slot: SoundSlot) -> SlotRow {
+        SettingsRows.row(slot, settings: store.settings, tones: tones, clipsDir: store.clipsDir)
+    }
+
+    func libraryState(_ id: String) -> LibraryState { libraryStates[id] ?? LibraryState() }
+
+    /// Built-in tones that match the field, by section. Empty sections are left out.
+    func toneSections() -> [ToneSection] {
+        tones.sections.compactMap { section in
+            let shown = section.tones.filter { SettingsRows.matches($0.name, query) }
+            guard !shown.isEmpty else { return nil }
+            return ToneSection(id: section.root.key, title: SettingsRows.sectionTitle(section.root), tones: shown)
+        }
+    }
+
+    /// Saved clips that match the field.
+    func savedClips() -> [ClipMeta] {
+        store.settings.clips.filter { SettingsRows.matches($0.name + " " + SettingsRows.originTag($0.origin), query) }
+    }
+
+    /// The "None" and "Default (...)" rows are hidden while the field filters.
+    var showsFixedRows: Bool { query.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    func defaultName(for slot: SoundSlot) -> String {
+        SettingsRows.soundName(SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment),
+                               settings: store.settings, tones: tones)
+    }
+
+    func isSelected(_ c: SoundChoice, in slot: SoundSlot) -> Bool {
+        store.settings.choice(bucket: slot.bucket, moment: slot.moment) == c
+    }
+
+    /// Longer than the 3 s cap: the row offers "Clip...".
+    func isLong(_ tone: Tone) -> Bool {
+        if let known = toneLengths[tone.id] { return (known ?? 0) > SoundPlayer.maxDuration }
+        let length = clips.length(tone.url)
+        toneLengths[tone.id] = .some(length)
+        return (length ?? 0) > SoundPlayer.maxDuration
+    }
+
+    func visibleSongs(_ libraryID: String) -> [LibrarySong] {
+        libraryState(libraryID).songs.filter {
+            SettingsRows.matches($0.title + " " + $0.artist + " " + ($0.album ?? ""), query)
+        }
+    }
+
+    func visiblePlaylists(_ libraryID: String) -> [LibraryPlaylist] {
+        libraryState(libraryID).playlists.filter { SettingsRows.matches($0.name, query) }
+    }
+
+    /// "Finding preview..." or "No preview available" for a song row.
+    func songNote(_ libraryID: String, _ song: LibrarySong) -> String? {
+        let s = libraryState(libraryID)
+        if s.findingSong == song.id { return "Finding preview..." }
+        return s.noPreview.contains(song.id) ? "No preview available" : nil
+    }
+
+    // MARK: Actions
+
+    func perform(_ a: SettingsAction) {
+        switch a {
+        case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
+        case .choose, .clipTone, .chooseFile, .deleteClip: pick(a)
+        case .librarySongs, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction:
+            browse(a)
+        case .submitSearch, .searchResult, .openStore: lookup(a)
+        case .playDraft, .saveDraft: edit(a)
+        }
+    }
+
+    private func navigate(_ a: SettingsAction) {
+        switch a {
+        case .open:
+            guard !isShown else { return }
+            isShown = true
+            if route == nil { go(.main) }
+            effect(.setOpen(true))
+        case .back:
+            switch route {
+            case .clip(let slot): go(.picker(slot))
+            case .picker: go(.main)
+            case .main:
+                go(nil)
+                isShown = false
+                effect(.setOpen(false))
+            case nil: break
+            }
+        case .toggleEnabled:
+            store.update { $0.enabled.toggle() }
+        case .editSlot(let slot):
+            tab = .builtin
+            go(.picker(slot))
+        case .playSlot(let slot):
+            player.preview(audible(slot), as: slot.moment)
+        case .resetSlot(let slot):
+            store.update { $0.set(nil, bucket: slot.bucket, moment: slot.moment) }
+            player.preview(audible(slot), as: slot.moment)
+        case .tab(let t):
+            guard case .picker = route, t != tab else { return }
+            tab = t
+            query = ""
+            notice = nil
+            if case .library(let id) = t { openLibrary(id) }
+        default: break
+        }
+    }
+
+    private func pick(_ a: SettingsAction) {
+        switch a {
+        case .choose(let c):
+            guard case .picker(let slot) = route else { return }
+            store.update { $0.set(c, bucket: slot.bucket, moment: slot.moment) }
+            player.preview(c, as: slot.moment)
+        case .clipTone(let id):
+            guard case .picker(let slot) = route, let tone = tones.tone(id) else { return }
+            openFile(slot, url: tone.url,
+                     origin: ClipOrigin(kind: .tone, name: tone.name), title: tone.name, saveName: tone.name)
+        case .chooseFile:
+            guard case .picker = route, !choosingFile else { return }
+            changeHolds { choosingFile = true }
+            effect(.chooseFile)
+        case .deleteClip(let id):
+            guard let meta = store.settings.clips.first(where: { $0.id == id }) else { return }
+            if SettingsRows.isPlainFileName(meta.file) {
+                try? FileManager.default.removeItem(at: store.clipsDir.appendingPathComponent(meta.file))
+            }
+            store.update { $0.removeClip(id) }
+        default: break
+        }
+    }
+
+    private func browse(_ a: SettingsAction) {
+        guard case .library(let id) = tab, case .picker = route, let lib = library(id) else { return }
+        switch a {
+        case .librarySongs:
+            update(id) { $0.showsPlaylists = false; $0.openPlaylist = nil }
+            loadSongs(id, playlist: nil, cursor: nil)
+        case .libraryPlaylists:
+            update(id) { $0.showsPlaylists = true; $0.openPlaylist = nil }
+            loadPlaylists(id)
+        case .libraryPlaylist(let pid):
+            guard let list = libraryState(id).playlists.first(where: { $0.id == pid }) else { return }
+            update(id) { $0.showsPlaylists = false; $0.openPlaylist = list }
+            loadSongs(id, playlist: pid, cursor: nil)
+        case .libraryMore:
+            let s = libraryState(id)
+            guard let next = s.next, !s.loading else { return }
+            loadSongs(id, playlist: s.openPlaylist?.id, cursor: next)
+        case .librarySong(let songID):
+            guard let song = libraryState(id).songs.first(where: { $0.id == songID }) else { return }
+            pickSong(song, library: id)
+        case .libraryAction(let actionID):
+            runLibraryAction(actionID, on: lib)
+        default: break
+        }
+    }
+
+    private func lookup(_ a: SettingsAction) {
+        switch a {
+        case .submitSearch:
+            guard tab == .search, case .picker = route else { return }
+            submitSearch()
+        case .searchResult(let id):
+            guard case .picker(let slot) = route, let track = search.results.first(where: { $0.id == id }) else { return }
+            pickTrack(track, slot: slot)
+        case .openStore(let link):
+            guard let url = URL(string: link), url.scheme != nil else { return }
+            effect(.openURL(url))
+        default: break
+        }
+    }
+
+    private func edit(_ a: SettingsAction) {
+        switch a {
+        case .playDraft: playDraft()
+        case .saveDraft: saveDraft()
+        default: break
+        }
+    }
+
+    // MARK: Native input
+
+    func setQuery(_ s: String) { query = s }
+
+    func setTextFocused(_ on: Bool) {
+        guard on != textFocused else { return }
+        changeHolds { textFocused = on }
+    }
+
+    /// The island closed: sound and keyboard focus stop, the route and the draft stay.
+    func islandClosed() {
+        player.stopPreview()
+        textFocused = false
+        dragging = false
+        volumeDraft = nil
+        isShown = false
+    }
+
+    /// The file chooser came back. Nil is a cancel: nothing else changes.
+    func fileChosen(_ url: URL?) {
+        guard choosingFile else { return }
+        changeHolds { choosingFile = false }
+        guard let url, case .picker(let slot) = route else { return }
+        let name = url.lastPathComponent
+        openFile(slot, url: url, origin: ClipOrigin(kind: .file, name: name), title: name,
+                 saveName: (name as NSString).deletingPathExtension)
+    }
+
+    func dragVolume(_ p: DragPhase, _ f: CGFloat) {
+        trackHold(p)
+        let v = (min(max(Double(f), 0), 1) * 100).rounded() / 100
+        volumeDraft = v
+        guard p == .ended else { return }
+        volumeDraft = nil
+        store.update { $0.volume = v }
+        player.preview(audible(SoundSlot(bucket: "claude", moment: .attention)), as: .attention)
+    }
+
+    func dragWindow(_ p: DragPhase, _ f: CGFloat) {
+        trackHold(p)
+        guard var d = draft, d.error == nil else { return }
+        let t = d.viewportStart + min(max(Double(f), 0), 1) * d.viewSpan
+        if p == .began {
+            let inside = t >= d.spec.start && t <= d.spec.start + d.spec.length
+            grab = inside ? t - d.spec.start : d.spec.length / 2
+        }
+        d.spec.start = t - grab
+        d.spec = d.spec.clamped(to: d.duration)
+        draft = d
+        if p == .ended { playDraft() }
+    }
+
+    func dragOverview(_ p: DragPhase, _ f: CGFloat) {
+        trackHold(p)
+        guard var d = draft, d.error == nil else { return }
+        let centre = min(max(Double(f), 0), 1) * d.duration
+        d.viewportStart = Self.clampViewport(centre - d.viewSpan / 2, d)
+        draft = d
+    }
+
+    func dragLength(_ p: DragPhase, _ f: CGFloat) {
+        trackHold(p)
+        guard var d = draft, d.error == nil else { return }
+        let raw = ClipSpec.minLength + min(max(Double(f), 0), 1) * (ClipSpec.maxLength - ClipSpec.minLength)
+        d.spec.length = Self.step(raw, 0.1)
+        d.spec = Self.keepFade(d.spec.clamped(to: d.duration))
+        d.viewportStart = Self.keepVisible(d)
+        draft = d
+        if p == .ended { playDraft() }
+    }
+
+    func dragFade(_ p: DragPhase, _ f: CGFloat) {
+        trackHold(p)
+        guard var d = draft, d.error == nil else { return }
+        let raw = SettingsMetrics.minFade + min(max(Double(f), 0), 1) * (ClipSpec.maxFade - SettingsMetrics.minFade)
+        d.spec.fade = Self.step(raw, 0.01)
+        d.spec = Self.keepFade(d.spec.clamped(to: d.duration))
+        draft = d
+        if p == .ended { playDraft() }
+    }
+
+    // MARK: Navigation
+
+    /// Every route change goes through here: it drops what belonged to the old page.
+    private func go(_ r: SettingsRoute?) {
+        if case .clip = route {
+            if case .clip = r {} else { discardDraft() }
+        }
+        route = r
+        opToken &+= 1
+        query = ""
+        notice = nil
+        player.stopPreview()
+        changeHolds { textFocused = false; dragging = false }
+        volumeDraft = nil
+    }
+
+    /// Emits `holdChanged` when any of the three holds flips.
+    private func changeHolds(_ change: () -> Void) {
+        let before = (textFocused, dragging, choosingFile)
+        change()
+        if before != (textFocused, dragging, choosingFile) { effect(.holdChanged) }
+    }
+
+    private func trackHold(_ p: DragPhase) {
+        switch p {
+        case .began: if !dragging { changeHolds { dragging = true } }
+        case .changed: break
+        case .ended: if dragging { changeHolds { dragging = false } }
+        }
+    }
+
+    /// What a slot sounds like: its own choice, or the default when that is gone.
+    private func audible(_ slot: SoundSlot) -> SoundChoice {
+        let c = store.settings.choice(bucket: slot.bucket, moment: slot.moment)
+        return SettingsRows.isMissing(c, settings: store.settings, tones: tones, clipsDir: store.clipsDir)
+            ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : c
+    }
+
+    private func spawn(_ body: @escaping @MainActor () async -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = UUID()
+        pending[id] = Task { @MainActor [self] in
+            await body()
+            lock.withLock { _ = pending.removeValue(forKey: id) }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        if error is CancellationError { return }
+        notice = SettingsStatus(text: SettingsRows.message(for: error), isError: true)
+    }
+}
+
+// MARK: - Library browsing
+
+extension SettingsModel {
+    private func library(_ id: String) -> SongLibrary? { libraries.first { $0.id == id } }
+
+    private func update(_ id: String, _ change: (inout LibraryState) -> Void) {
+        var s = libraryStates[id] ?? LibraryState()
+        change(&s)
+        libraryStates[id] = s
+    }
+
+    private func bumpEpoch(_ id: String) -> Int {
+        let n = (libraryEpochs[id] ?? 0) + 1
+        libraryEpochs[id] = n
+        return n
+    }
+
+    /// Opening the tab is the only thing that asks the library for access (and so reloads it).
+    private func openLibrary(_ id: String) {
+        guard let lib = library(id) else { return }
+        update(id) { $0.phase = .loading; $0.showsPlaylists = false; $0.openPlaylist = nil }
+        let epoch = bumpEpoch(id)
+        spawn { [self] in
+            let access = await lib.access()
+            guard libraryEpochs[id] == epoch else { return }
+            switch access {
+            case .blocked(let why, let action):
+                update(id) { $0.phase = .blocked(why, action) }
+            case .ready(let secondary):
+                update(id) { $0.phase = .ready; $0.secondary = secondary }
+                await fetchSongs(id, lib, playlist: nil, cursor: nil, epoch: epoch)
+            }
+        }
+    }
+
+    private func loadSongs(_ id: String, playlist: String?, cursor: String?) {
+        guard let lib = library(id) else { return }
+        let epoch = bumpEpoch(id)
+        spawn { [self] in await fetchSongs(id, lib, playlist: playlist, cursor: cursor, epoch: epoch) }
+    }
+
+    private func fetchSongs(_ id: String, _ lib: SongLibrary, playlist: String?, cursor: String?, epoch: Int) async {
+        update(id) { $0.loading = true }
+        defer { if libraryEpochs[id] == epoch { update(id) { $0.loading = false } } }
+        do {
+            let page = try await lib.songs(playlist: playlist, cursor: cursor)
+            guard libraryEpochs[id] == epoch else { return }
+            update(id) {
+                $0.songs = cursor == nil ? page.songs : $0.songs + page.songs
+                $0.next = page.next
+            }
+        } catch {
+            guard libraryEpochs[id] == epoch else { return }
+            fail(error)
+        }
+    }
+
+    private func loadPlaylists(_ id: String) {
+        guard let lib = library(id) else { return }
+        let epoch = bumpEpoch(id)
+        update(id) { $0.loading = true }
+        spawn { [self] in
+            defer { if libraryEpochs[id] == epoch { update(id) { $0.loading = false } } }
+            do {
+                let lists = try await lib.playlists()
+                guard libraryEpochs[id] == epoch else { return }
+                update(id) { $0.playlists = lists }
+            } catch {
+                guard libraryEpochs[id] == epoch else { return }
+                fail(error)
+            }
+        }
+    }
+
+    /// Runs a blocked-state or secondary action (the field's text goes with it when it asks for
+    /// one), then asks for access again.
+    private func runLibraryAction(_ actionID: String, on lib: SongLibrary) {
+        let s = libraryState(lib.id)
+        var action: LibraryAction?
+        if case .blocked(_, let a) = s.phase, a?.id == actionID { action = a }
+        if action == nil, s.secondary?.id == actionID { action = s.secondary }
+        guard let action else { return }
+        let text = action.textPrompt == nil ? nil : query
+        query = ""
+        spawn { [self] in
+            await lib.perform(action, text: text)
+            if case .library(lib.id) = tab, case .picker = route { openLibrary(lib.id) }
+        }
+    }
+
+    /// Song -> its own DRM-free file when it has a readable one, else Apple's preview.
+    private func pickSong(_ song: LibrarySong, library id: String) {
+        guard case .picker(let slot) = route, libraryState(id).findingSong == nil else { return }
+        update(id) { $0.findingSong = song.id; $0.noPreview.remove(song.id) }
+        opToken &+= 1
+        let token = opToken
+        spawn { [self] in
+            defer { update(id) { if $0.findingSong == song.id { $0.findingSong = nil } } }
+            if let local = song.fileURL, case .success(let length) = await clips.inspect(local) {
+                guard opToken == token else { return }
+                let origin = ClipOrigin(kind: .file, name: local.lastPathComponent, track: song.title, artist: song.artist)
+                showDraft(slot, source: local, duration: length, origin: origin,
+                          title: "\(song.title), \(song.artist)", saveName: song.title, disposable: false)
+                return
+            }
+            do {
+                guard let track = try await PreviewMatcher.match(song, using: searcher) else {
+                    if opToken == token { update(id) { $0.noPreview.insert(song.id) } }
+                    return
+                }
+                await fetchPreview(track, slot: slot, token: token)
+            } catch {
+                if opToken == token { fail(error) }
+            }
+        }
+    }
+}
+
+// MARK: - Search
+
+extension SettingsModel {
+    private func submitSearch() {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        searchEpoch += 1
+        let epoch = searchEpoch
+        search.phase = .searching
+        search.term = term
+        notice = nil
+        spawn { [self] in
+            do {
+                let found = try await searcher.search(term)
+                guard searchEpoch == epoch else { return }
+                search.results = found
+                search.phase = .done
+                if found.isEmpty { notice = SettingsStatus(text: "No previews found for \"\(term)\".", isError: false) }
+            } catch {
+                guard searchEpoch == epoch else { return }
+                search.phase = .done
+                fail(error)
+            }
+        }
+    }
+
+    private func pickTrack(_ track: PreviewTrack, slot: SoundSlot) {
+        guard search.downloading == nil else { return }
+        opToken &+= 1
+        let token = opToken
+        search.downloading = track.id
+        notice = nil
+        spawn { [self] in
+            defer { search.downloading = nil }
+            await fetchPreview(track, slot: slot, token: token)
+        }
+    }
+
+    /// Downloads a preview, checks it, and opens the editor on it. A stale result is deleted.
+    private func fetchPreview(_ track: PreviewTrack, slot: SoundSlot, token: Int) async {
+        do {
+            let file = try await searcher.download(track, into: previewsDir)
+            guard opToken == token else {
+                try? FileManager.default.removeItem(at: file)
+                return
+            }
+            switch await clips.inspect(file) {
+            case .success(let length):
+                guard opToken == token else {
+                    try? FileManager.default.removeItem(at: file)
+                    return
+                }
+                let origin = ClipOrigin(kind: .preview, track: track.title, artist: track.artist,
+                                        store: track.storeURL?.absoluteString)
+                showDraft(slot, source: file, duration: length, origin: origin,
+                          title: "\(track.title), \(track.artist)", saveName: track.title, disposable: true)
+            case .failure(let e):
+                try? FileManager.default.removeItem(at: file)
+                if opToken == token { notice = SettingsStatus(text: e.message, isError: true) }
+            }
+        } catch {
+            if opToken == token { fail(error) }
+        }
+    }
+}
+
+// MARK: - Clip editor
+
+extension SettingsModel {
+    /// A file from disk (the chooser, or a tone's "Clip..."): inspect, then open the editor. A file
+    /// that cannot be clipped opens the editor with its message and only Back.
+    private func openFile(_ slot: SoundSlot, url: URL, origin: ClipOrigin, title: String, saveName: String) {
+        opToken &+= 1
+        let token = opToken
+        spawn { [self] in
+            let result = await clips.inspect(url)
+            guard opToken == token else { return }
+            switch result {
+            case .success(let length):
+                showDraft(slot, source: url, duration: length, origin: origin, title: title,
+                          saveName: saveName, disposable: false)
+            case .failure(let e):
+                go(.clip(slot))
+                draft = ClipDraft(slot: slot, source: url, duration: 0, origin: origin, title: title,
+                                  saveName: saveName,
+                                  spec: ClipSpec(start: 0, length: ClipSpec.defaultLength, fade: ClipSpec.defaultFade),
+                                  loadingWaveform: false, error: e)
+            }
+        }
+    }
+
+    private func showDraft(_ slot: SoundSlot, source: URL, duration: TimeInterval, origin: ClipOrigin,
+                           title: String, saveName: String, disposable: Bool) {
+        discardDraft()
+        go(.clip(slot))
+        let spec = Self.keepFade(ClipSpec(start: 0, length: ClipSpec.defaultLength, fade: ClipSpec.defaultFade)
+            .clamped(to: duration))
+        draft = ClipDraft(slot: slot, source: source, duration: duration, origin: origin, title: title,
+                          saveName: saveName, spec: spec, disposable: disposable)
+        draftToken &+= 1
+        let token = draftToken
+        spawn { [self] in
+            let wave = try? await clips.waveform(source)
+            guard draftToken == token, var d = draft else { return }
+            d.waveform = wave
+            d.loadingWaveform = false
+            draft = d
+        }
+    }
+
+    /// Forgets the draft and deletes a downloaded preview it was holding.
+    private func discardDraft() {
+        guard let d = draft else { return }
+        if d.disposable { try? FileManager.default.removeItem(at: d.source) }
+        draft = nil
+        draftToken &+= 1
+    }
+
+    private func playDraft() {
+        guard let d = draft, d.error == nil else { return }
+        player.preview(file: d.source, spec: d.spec, as: d.slot.moment)
+    }
+
+    private func saveDraft() {
+        guard let d = draft, d.error == nil else { return }
+        let id = makeID()
+        let file = "\(id).m4a"
+        let dest = store.clipsDir.appendingPathComponent(file)
+        let length: TimeInterval
+        do {
+            length = try clips.export(d.source, d.spec, dest)
+        } catch {
+            let e = (error as? ClipError) ?? .writeFailed
+            notice = SettingsStatus(text: e.message, isError: true)
+            return
+        }
+        let meta = ClipMeta(id: id, name: "\(d.saveName) (\(SettingsRows.clock(d.spec.start)))", file: file,
+                            duration: length, created: now(), origin: d.origin)
+        store.update {
+            $0.clips.append(meta)
+            $0.set(.clip(id), bucket: d.slot.bucket, moment: d.slot.moment)
+        }
+        go(.main)
+    }
+
+    static func step(_ value: Double, _ size: Double) -> Double {
+        let n = (value / size).rounded()
+        return (n * size * 1000).rounded() / 1000
+    }
+
+    /// The editor's fade never goes under `SettingsMetrics.minFade`: shorter ramps click.
+    static func keepFade(_ spec: ClipSpec) -> ClipSpec {
+        var s = spec
+        s.fade = max(s.fade, min(SettingsMetrics.minFade, s.length / 2))
+        return s
+    }
+
+    static func clampViewport(_ start: TimeInterval, _ d: ClipDraft) -> TimeInterval {
+        min(max(start, 0), max(0, d.duration - d.viewSpan))
+    }
+
+    /// Slides the viewport just far enough to show the whole selected window.
+    static func keepVisible(_ d: ClipDraft) -> TimeInterval {
+        var vp = d.viewportStart
+        if d.spec.start < vp { vp = d.spec.start }
+        if d.spec.start + d.spec.length > vp + d.viewSpan { vp = d.spec.start + d.spec.length - d.viewSpan }
+        return clampViewport(vp, d)
+    }
+}
+
+// MARK: - Pure row text
+
+enum SettingsRows {
+    static let mainStatus = "Changes save as you make them."
+    static let searchHint = "Bellhop sends only what you type here to Apple, when you press Return."
+
+    static func defaultStatus(route: SettingsRoute?, tab: PickerTab) -> String {
+        switch route {
+        case .picker:
+            switch tab {
+            case .builtin: return "Click a sound to use it and hear it."
+            case .files: return "Clips you make are kept here."
+            case .library: return "Pick a song to clip its Apple Music preview."
+            case .search: return "Results are Apple Music previews."
+            }
+        case .clip: return "Drag the window to choose the part to keep."
+        case .main, nil: return mainStatus
+        }
+    }
+
+    static func sectionTitle(_ root: ToneRoot) -> String {
+        root.key == "ring" ? "\(root.title) · first 3 s" : root.title
+    }
+
+    static func context(_ slot: SoundSlot) -> String {
+        "\(SoundAgent.label(slot.bucket)) · \(slot.moment.label)"
+    }
+
+    static func useLabel(_ slot: SoundSlot) -> String { "Use for \(context(slot))" }
+
+    /// The right-hand side of the header band.
+    static func headerContext(_ route: SettingsRoute?) -> String {
+        switch route {
+        case .picker(let s), .clip(let s): context(s)
+        case .main, nil: ""
+        }
+    }
+
+    static func row(_ slot: SoundSlot, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> SlotRow {
+        let choice = settings.choice(bucket: slot.bucket, moment: slot.moment)
+        let gone = isMissing(choice, settings: settings, tones: tones, clipsDir: clipsDir)
+        let shown = gone ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : choice
+        return SlotRow(slot: slot, moment: slot.moment.label,
+                       sound: soundName(shown, settings: settings, tones: tones),
+                       tag: gone ? "Missing, using default" : tag(choice, settings: settings),
+                       missing: gone)
+    }
+
+    static func isMissing(_ c: SoundChoice, settings: SoundSettings, tones: SoundLibrary, clipsDir: URL) -> Bool {
+        SoundResolver.isMissing(c, settings: settings, library: tones, clipsDir: clipsDir,
+                                exists: { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
+    static func soundName(_ c: SoundChoice, settings: SoundSettings, tones: SoundLibrary) -> String {
+        switch c {
+        case .none: return "None"
+        case .builtin(let id): return tones.tone(id)?.name ?? SoundLibrary.displayName(stem: (id as NSString).lastPathComponent)
+        case .clip(let id): return settings.clips.first { $0.id == id }?.name ?? "Clip"
+        }
+    }
+
+    /// "Built-in", "Your file", "Apple Music preview", "None".
+    static func tag(_ c: SoundChoice, settings: SoundSettings) -> String {
+        switch c {
+        case .none: return "None"
+        case .builtin: return "Built-in"
+        case .clip(let id):
+            guard let meta = settings.clips.first(where: { $0.id == id }) else { return "Your clip" }
+            return originTag(meta.origin)
+        }
+    }
+
+    static func originTag(_ o: ClipOrigin) -> String {
+        switch o.kind {
+        case .file: "Your file"
+        case .preview: "Apple Music preview"
+        case .tone: "Built-in clip"
+        }
+    }
+
+    /// `m:ss`, or `m:ss.t` with tenths; floors, never rounds up.
+    static func clock(_ t: TimeInterval, tenths: Bool = false) -> String {
+        let total = Int((max(0, t) + 1e-6) * 10)
+        let seconds = total / 10, d = total % 10
+        let base = "\(seconds / 60):" + String(format: "%02d", seconds % 60)
+        return tenths ? "\(base).\(d)" : base
+    }
+
+    /// `0:42.3 - 0:44.1 · 1.8 s`
+    static func readout(_ s: ClipSpec) -> String {
+        "\(clock(s.start, tenths: true)) - \(clock(s.start + s.length, tenths: true)) · "
+            + String(format: "%.1f s", s.length)
+    }
+
+    /// An empty query matches everything; otherwise a case- and accent-insensitive substring.
+    static func matches(_ text: String, _ query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty || text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+    }
+
+    /// Clip metadata is editable JSON: a file name that climbs out of the Sounds folder is not followed.
+    static func isPlainFileName(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+    }
+
+    static func message(for error: Error) -> String {
+        switch error {
+        case let e as ClipError: e.message
+        case let e as PreviewError:
+            switch e {
+            case .offline: "Can't reach Apple. Check your connection."
+            case .rateLimited: "Apple is limiting requests. Try again in a minute."
+            case .http(let code): "Apple's server answered with an error (\(code))."
+            case .badResponse: "Apple's answer wasn't what Bellhop expected."
+            case .badHost: "That preview isn't from an Apple server, so Bellhop won't fetch it."
+            case .tooLarge: "That preview is larger than Bellhop will download."
+            }
+        default: "Something went wrong. Try again."
+        }
+    }
+}
+
+// MARK: - Layout numbers
+
+/// Heights the views and their tests share. The body is `SettingsLayout.height` tall.
+enum SettingsMetrics {
+    static let rowHeight: CGFloat = 30
+    static let playRowHeight: CGFloat = 40
+    static let tabRowHeight: CGFloat = 30
+    static let fieldRowHeight: CGFloat = 30
+    static let statusHeight: CGFloat = 28
+    static let sectionHeaderHeight: CGFloat = 24
+    static let sectionGap: CGFloat = 8
+    static let pageInset: CGFloat = 8
+
+    static let titleHeight: CGFloat = 30
+    static let overviewHeight: CGFloat = 12
+    static let waveformHeight: CGFloat = 96
+    static let readoutHeight: CGFloat = 24
+    static let stripHeight: CGFloat = 36
+    static let buttonRowHeight: CGFloat = 36
+
+    /// A fade shorter than this clicks (it does not meet the 20 ms criterion).
+    static let minFade: Double = 0.08
+
+    /// Play row, three sections of three rows, and the status line.
+    static var mainHeight: CGFloat {
+        let sections = CGFloat(SoundAgent.buckets.count)
+        let perSection = sectionHeaderHeight + CGFloat(SoundMoment.allCases.count) * rowHeight
+        return pageInset * 2 + playRowHeight + sections * perSection + (sections - 1) * sectionGap + statusHeight
+    }
+
+    /// What is left for the picker's list under the tab row and field row.
+    static var pickerListHeight: CGFloat {
+        SettingsLayout.height - pageInset * 2 - tabRowHeight - fieldRowHeight - statusHeight
+    }
+
+    static func clipHeight(showsOverview: Bool) -> CGFloat {
+        pageInset * 2 + titleHeight + (showsOverview ? overviewHeight + sectionGap : 0) + waveformHeight
+            + readoutHeight + 2 * stripHeight + buttonRowHeight + statusHeight
+    }
+}
+
+// MARK: - Environment
+
+private struct SettingsModelKey: EnvironmentKey {
+    static let defaultValue: SettingsModel? = nil
+}
+
+extension EnvironmentValues {
+    /// Nil in the session list's tree; set by the controller (live) or the snapshot (demo).
+    var settingsModel: SettingsModel? {
+        get { self[SettingsModelKey.self] }
+        set { self[SettingsModelKey.self] = newValue }
+    }
+}
+
+// MARK: - Demo
+
+extension SettingsModel {
+    private final class SilentPreview: SoundPreviewing {
+        func preview(_ c: SoundChoice, as moment: SoundMoment) {}
+        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+        func stopPreview() {}
+    }
+
+    private final class DemoLibrary: SongLibrary {
+        let id = "appleMusic"
+        let title = "Apple Music"
+        func access() async -> LibraryAccess { .ready(nil) }
+        func perform(_ action: LibraryAction, text: String?) async {}
+        func playlists() async throws -> [LibraryPlaylist] { [] }
+        func songs(playlist: String?, cursor: String?) async throws -> LibraryPage { LibraryPage(songs: [], next: nil) }
+    }
+
+    /// Fixed data for snapshots: a throwaway folder (new on every call) of empty tone files, a throwaway settings
+    /// file, a computed waveform. Nothing is read from this Mac and nothing is ever played.
+    static func demo(route: SettingsRoute = .main, tab: PickerTab = .builtin) -> SettingsModel {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
+        let tones = demoTones(in: dir)
+        let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil })
+        let seeded = demoSettings()
+        for clip in seeded.clips { try? Data().write(to: store.clipsDir.appendingPathComponent(clip.file)) }
+        store.update { $0 = seeded }
+
+        let model = SettingsModel(
+            store: store, tones: tones, player: SilentPreview(),
+            search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
+            libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"), effect: { _ in })
+        model.isShown = true
+        model.route = route
+        model.tab = tab
+        let slot = model.currentSlot
+        switch tab {
+        case .library(let id):
+            model.libraryStates[id] = demoLibraryState()
+            model.query = ""
+        case .search:
+            model.query = "blue in green"
+            model.search = SearchState(phase: .done, term: "blue in green", results: demoResults())
+        case .builtin, .files: break
+        }
+        if case .clip = route, let slot { model.draft = demoDraft(slot, dir: dir) }
+        return model
+    }
+
+    private static func demoTones(in dir: URL) -> SoundLibrary {
+        let fm = FileManager.default
+        let files: [(key: String, title: String, names: [String])] = [
+            ("system", "Classic", ["Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Ping", "Pop",
+                                   "Purr", "Sosumi", "Submarine", "Tink"].map { "\($0).aiff" }),
+            ("alert", "Alert tones", ["Classic/Bell.caf", "Classic/Chord.caf", "Modern/Circles.caf"]),
+            ("ring", "Ringtones", ["Night Owl.m4r", "Presto.m4r"]),
+        ]
+        var roots: [ToneRoot] = []
+        for f in files {
+            let root = dir.appendingPathComponent("tones/\(f.key)", isDirectory: true)
+            for name in f.names {
+                let url = root.appendingPathComponent(name)
+                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data().write(to: url)
+            }
+            roots.append(ToneRoot(key: f.key, title: f.title, url: root))
+        }
+        return SoundLibrary(roots: roots)
+    }
+
+    private static func demoSettings() -> SoundSettings {
+        var s = SoundSettings()
+        let created = Date(timeIntervalSince1970: 786_000_000)
+        s.clips = [
+            ClipMeta(id: "demo-preview", name: "Blue in Green (0:42)", file: "demo-preview.m4a", duration: 1.8,
+                     created: created,
+                     origin: ClipOrigin(kind: .preview, track: "Blue in Green", artist: "Miles Davis",
+                                        store: "https://music.apple.com/us/album/blue-in-green/1")),
+            ClipMeta(id: "demo-file", name: "doorbell (0:03)", file: "demo-file.m4a", duration: 1.2,
+                     created: created, origin: ClipOrigin(kind: .file, name: "doorbell.wav")),
+        ]
+        s.set(.clip("demo-preview"), bucket: "codex", moment: .finished)
+        s.set(.clip("demo-file"), bucket: "claude", moment: .attention)
+        s.set(SoundChoice.none, bucket: "other", moment: .error)
+        return s
+    }
+
+    private static func demoLibraryState() -> LibraryState {
+        let songs = [
+            ("Blue in Green", "Miles Davis", "Kind of Blue"), ("So What", "Miles Davis", "Kind of Blue"),
+            ("Take Five", "The Dave Brubeck Quartet", "Time Out"), ("Naima", "John Coltrane", "Giant Steps"),
+            ("My Favorite Things", "John Coltrane", "My Favorite Things"), ("Round Midnight", "Thelonious Monk", "Genius of Modern Music"),
+            ("Autumn Leaves", "Cannonball Adderley", "Somethin' Else"), ("All Blues", "Miles Davis", "Kind of Blue"),
+        ].enumerated().map { LibrarySong(id: "demo-\($0.offset)", title: $0.element.0, artist: $0.element.1,
+                                         album: $0.element.2, durationMs: 240_000, isrc: nil) }
+        return LibraryState(phase: .ready, songs: songs, noPreview: ["demo-5"])
+    }
+
+    private static func demoResults() -> [PreviewTrack] {
+        let preview = URL(string: "https://audio-ssl.itunes.apple.com/demo.m4a")!
+        return [("Blue in Green", "Miles Davis", "Kind of Blue"), ("Blue in Green (Take 1)", "Miles Davis", "Kind of Blue (Legacy)"),
+                ("Blue in Green", "Bill Evans", "Portrait in Jazz"), ("Blue in Green", "Keith Jarrett", "Standards, Vol. 1")]
+            .enumerated().map { PreviewTrack(id: 100 + $0.offset, title: $0.element.0, artist: $0.element.1,
+                                             album: $0.element.2, durationMs: 337_000, previewURL: preview,
+                                             storeURL: URL(string: "https://music.apple.com/us/album/demo/\($0.offset)")) }
+    }
+
+    private static func demoDraft(_ slot: SoundSlot, dir: URL) -> ClipDraft {
+        let duration = 30.0
+        let rate = Waveform.rate
+        let peaks = (0..<Int(duration) * rate).map { i -> Float in
+            let t = Float(i) / Float(rate)
+            let swell = 0.55 + 0.35 * sin(t * 0.9)
+            let grain = 0.5 + 0.5 * sin(t * 37)
+            return min(1, max(0.04, swell * (0.55 + 0.45 * grain)))
+        }
+        var d = ClipDraft(
+            slot: slot, source: dir.appendingPathComponent("demo-preview.m4a"), duration: duration,
+            origin: ClipOrigin(kind: .preview, track: "Blue in Green", artist: "Miles Davis",
+                               store: "https://music.apple.com/us/album/blue-in-green/1"),
+            title: "Blue in Green, Miles Davis", saveName: "Blue in Green",
+            spec: ClipSpec(start: 12.4, length: 1.8, fade: 0.08), disposable: false)
+        d.waveform = Waveform(duration: duration, peaks: peaks)
+        d.loadingWaveform = false
+        return d
+    }
+}
