@@ -117,7 +117,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
 
     @Test func lookupRunsOnUserPromptSubmitButNotOnToolEvents() {
         _ = TestEnv.support
-        let store = SessionStore()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var calls: [String] = []
         store.titleLookup = { _, _, _ in calls.append("x"); return "Found" }
         store.ingest(agentEnvelope("PreToolUse", session: "a", ts: 1))

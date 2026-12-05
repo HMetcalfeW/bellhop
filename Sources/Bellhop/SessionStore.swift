@@ -35,6 +35,23 @@ final class SessionStore {
     /// Per session, per background shell: consecutive prune ticks its process was not found.
     @ObservationIgnored private var shellMisses: [String: [String: Int]] = [:]
 
+    // Store access, scheduling, and result delivery share the caller's UI thread. Workers
+    // receive value snapshots only; never read observable state from the utility queue.
+    @ObservationIgnored private static let metadataQueue = DispatchQueue(label: "bellhop.metadata", qos: .utility)
+    @ObservationIgnored private let metadataWork: (@escaping () -> Void) -> Void
+    @ObservationIgnored private let metadataDelivery: (@escaping () -> Void) -> Void
+    @ObservationIgnored var branchLookup: (String) -> String? = Git.branch
+    @ObservationIgnored private var branchRequests: [String: UUID] = [:]
+    @ObservationIgnored private var titleContexts: [String: UUID] = [:]
+    @ObservationIgnored private var titleApplied: [String: Int] = [:]
+    @ObservationIgnored private var metadataRevision = 0
+
+    init(metadataWork: @escaping (@escaping () -> Void) -> Void = { SessionStore.metadataQueue.async(execute: $0) },
+         metadataDelivery: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
+        self.metadataWork = metadataWork
+        self.metadataDelivery = metadataDelivery
+    }
+
     /// Subagents running across all live sessions.
     var runningSubagentTotal: Int {
         sessions.values.reduce(0) { $0 + $1.runningSubagentCount }
@@ -70,14 +87,14 @@ final class SessionStore {
 
         s.apply(name, ev, at: ts)
 
-        if s.cwd != oldCwd || name == "SessionStart" || name == "Stop" {
-            s.branch = Git.branch(for: s.cwd)
+        if s.cwd != oldCwd { s.branch = nil }
+        let refreshBranch = s.cwd != oldCwd || name == "SessionStart" || name == "Stop"
+        let refreshTitle = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
+        if sessions[id]?.agent != s.agent || titleContexts[id] == nil {
+            titleContexts[id] = UUID()
+            titleApplied[id] = nil
         }
-
-        if replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name),
-           let found = titleLookup?(s.agent, id, ev["transcript_path"] as? String), !found.isEmpty {
-            s.foundTitle = found
-        }
+        if refreshBranch { branchRequests[id] = UUID() }
 
         // Claude's /clear starts a new session id in the same process; drop the old one. A Codex
         // host process serves many threads, so a shared pid says nothing there.
@@ -89,7 +106,41 @@ final class SessionStore {
 
         sessions[id] = s
         if replay { restored.insert(id) } else { restored.remove(id) }
+        refreshMetadata(s, branch: refreshBranch, title: refreshTitle,
+                        transcriptPath: ev["transcript_path"] as? String)
         if !replay, old != s.phase { onTransition?(s, old) }
+    }
+
+    private func refreshMetadata(_ session: AgentSession, branch: Bool, title: Bool, transcriptPath: String?) {
+        let id = session.id, cwd = session.cwd, agent = session.agent
+        let branchToken = branch ? branchRequests[id] : nil
+        let titleContext = titleContexts[id]
+        let lookup = title ? titleLookup : nil
+        guard branch || lookup != nil else { return }
+        let branchLookup = self.branchLookup
+        let deliver = metadataDelivery
+        metadataRevision += 1
+        let revision = metadataRevision
+        metadataWork { [weak self] in
+            let foundBranch = branch ? branchLookup(cwd) : nil
+            let foundTitle = lookup?(agent, id, transcriptPath)
+            deliver { [weak self] in
+                guard let self, var current = self.sessions[id] else { return }
+                if let branchToken, self.branchRequests[id] == branchToken, current.cwd == cwd {
+                    current.branch = foundBranch
+                }
+                // An unrelated hook must not throw away a useful title. A newer nil or
+                // empty lookup also leaves the last successful lookup intact.
+                if lookup != nil, self.titleContexts[id] == titleContext,
+                   revision > (self.titleApplied[id] ?? 0), let foundTitle, !foundTitle.isEmpty {
+                    current.foundTitle = foundTitle
+                    self.titleApplied[id] = revision
+                }
+                if current.branch != self.sessions[id]?.branch || current.foundTitle != self.sessions[id]?.foundTitle {
+                    self.sessions[id] = current
+                }
+            }
+        }
     }
 
     func loadSpool() {
@@ -147,6 +198,9 @@ final class SessionStore {
         sessions[id] = nil
         restored.remove(id)
         shellMisses[id] = nil
+        branchRequests[id] = nil
+        titleContexts[id] = nil
+        titleApplied[id] = nil
         if let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
         onRemove?(id)
     }
