@@ -66,7 +66,6 @@ enum Snapshot {
             }
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
-            try? FileManager.default.removeItem(at: demoRoot)
             print("Wrote snapshots to \(out.path)")
         }
     }
@@ -146,11 +145,10 @@ enum Snapshot {
     /// Five sessions: four in one folder, one Codex, one working row with two subagents and a
     /// shell, one with a dev server still running, one untitled.
     static func demoStore(only: Set<String>? = nil) -> SessionStore {
-        let store = SessionStore()
         let projects = demoRoot.appendingPathComponent("Projects").path
-        let siteGit = demoRoot.appendingPathComponent("Projects/site/.git", isDirectory: true)
-        try? FileManager.default.createDirectory(at: siteGit, withIntermediateDirectories: true)
-        try? "ref: refs/heads/hero-motion\n".write(to: siteGit.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
+        let site = "\(projects)/site"
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.branchLookup = { $0 == site ? "hero-motion" : nil }
 
         let now = Date().timeIntervalSince1970
         /// `ago` is seconds before now; each session's events run oldest first.
@@ -187,7 +185,6 @@ enum Snapshot {
         send("d3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed: the parser now skips the line cut at a chunk edge. All 42 tests pass."],
              ago: 240, extra: ["agent": "codex"])
 
-        let site = "\(projects)/site"
         send("d4", ["hook_event_name": "SessionStart", "source": "startup", "cwd": site, "session_title": "Landing page hero animation", "model": "claude-sonnet-5-5"], ago: 15 * 60)
         send("d4", ["hook_event_name": "PreToolUse", "cwd": site, "tool_name": "Bash", "tool_use_id": "dev1",
                     "tool_input": ["command": "npm run dev", "run_in_background": true]], ago: 14 * 60)
