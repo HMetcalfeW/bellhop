@@ -632,7 +632,7 @@ extension AgentSession {
         return (dir as NSString).deletingLastPathComponent == base ? "~/\(last)" : last
     }
 
-    private static func trimmed(_ path: String) -> String {
+    fileprivate static func trimmed(_ path: String) -> String {
         var p = path
         while p.count > 1, p.hasSuffix("/") { p.removeLast() }
         return p
@@ -681,6 +681,7 @@ enum SessionLabels {
         var folder: String?
         var branch: String?
         var agent: String?
+        var distinguishesFolder = false
 
         var parts: [String] { [folder, branch, agent].compactMap { $0 } }
     }
@@ -707,15 +708,45 @@ enum SessionLabels {
 
     /// id -> the meta pieces to show beside the title.
     static func meta(_ sessions: [AgentSession], home: String = NSHomeDirectory()) -> [String: Meta] {
-        let folders = sessions.map { folder($0, home: home) }
-        let common = commonFolder(folders.compactMap { $0 })
+        let paths = sessions.map { AgentSession.trimmed($0.cwd) }
+        let common = commonFolder(paths.filter { !$0.isEmpty })
+        let folders = Dictionary(sessions.filter { !$0.cwd.isEmpty }.map {
+            (AgentSession.trimmed($0.cwd), $0.location(home: home))
+        }, uniquingKeysWith: { first, _ in first })
+        let suffixes = distinguishingFolders(folders, home: AgentSession.trimmed(home))
         let mixedAgents = Set(sessions.map(\.agent)).count > 1
         var result: [String: Meta] = [:]
-        for (s, f) in zip(sessions, folders) {
+        for (s, path) in zip(sessions, paths) {
             let branch = s.branch.flatMap { $0.isEmpty || $0 == "main" || $0 == "master" ? nil : $0 }
-            result[s.id] = Meta(folder: f == common ? nil : f, branch: branch, agent: mixedAgents ? s.agent : nil)
+            let suffix = suffixes[path]
+            result[s.id] = Meta(folder: suffix ?? (path == common ? nil : folders[path]), branch: branch,
+                                agent: mixedAgents ? s.agent : nil, distinguishesFolder: suffix != nil)
         }
         return result
+    }
+
+    private static func distinguishingFolders(_ folders: [String: String], home: String) -> [String: String] {
+        let groups = Dictionary(grouping: folders, by: \.value)
+        let reserved = Set(folders.values)
+        var suffixes: [String: String] = [:]
+        for (label, entries) in groups where entries.count > 1 {
+            let group = entries.map(\.key)
+            let components = group.map { $0.split(separator: "/") }
+            for (index, path) in group.enumerated() {
+                if path == home || (path as NSString).deletingLastPathComponent == home {
+                    suffixes[path] = label
+                    continue
+                }
+                let parts = components[index]
+                let suffix = (0..<parts.count).lazy.map { parts.suffix($0 + 1) }.first { suffix in
+                    !reserved.contains(suffix.joined(separator: "/")) && !components.indices.contains { other in
+                        other != index && components[other].suffix(suffix.count).elementsEqual(suffix)
+                    }
+                }
+                suffixes[path] = suffix?.joined(separator: "/") ?? (reserved.contains(path) ? "./\(path)" : path)
+            }
+        }
+        return suffixes
     }
 
     /// The folder most rows share: at least two rows have it and it has strictly the most.
@@ -723,10 +754,6 @@ enum SessionLabels {
         let counts = Dictionary(grouping: folders, by: { $0 }).mapValues(\.count)
         guard let top = counts.max(by: { $0.value < $1.value }), top.value >= 2 else { return nil }
         return counts.values.filter { $0 == top.value }.count == 1 ? top.key : nil
-    }
-
-    private static func folder(_ s: AgentSession, home: String) -> String? {
-        s.cwd.isEmpty ? nil : s.location(home: home)
     }
 
     private static func tty(_ s: AgentSession) -> String? {
