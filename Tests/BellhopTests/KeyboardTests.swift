@@ -388,9 +388,9 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
 @MainActor
 @Suite struct SettingsMenuTests {
-    @Test func gearBuildsTheWholeMenuAndKeepsTheIslandOpen() throws {
+    @Test func rightClickBuildsTheWholeMenuAndKeepsTheIslandOpen() throws {
         let rig = Rig()
-        rig.controller.perform(.settings(.open))
+        rig.controller.showMenu(with: rightClickEvent(), in: NSView())
         let menu = try #require(rig.menus.value.first)
         #expect(rig.menus.value.count == 1)
         #expect(rig.controller.ui.mode == .expanded)
@@ -411,11 +411,18 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         ])
     }
 
-    @Test func rightClickAndGearUseTheSameBuilder() {
+    @Test func rightClickPopsTheMenuTheBuilderMakes() {
+        let rig = Rig()
+        rig.controller.showMenu(with: rightClickEvent(), in: NSView())
+        #expect(rig.menus.value.count == 1)
+        #expect(rig.titles(rig.menus.value[0]) == rig.titles(rig.controller.makeMenu()))
+    }
+
+    @Test func theGearNoLongerPopsTheMenu() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
-        let fromGear = rig.titles(rig.menus.value[0])
-        #expect(fromGear == rig.titles(rig.controller.makeMenu()))
+        #expect(rig.menus.value.isEmpty)
+        #expect(rig.controller.ui.mode == .expanded)
     }
 
     @Test func codexNotInstalledDisablesStatusAndRemove() throws {
@@ -489,13 +496,13 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         let input = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 1)
         if case .perform(let action) = InteractionPolicy.click(input) { rig.controller.perform(action) }
         #expect(rig.controller.ui.mode == .expanded)
-        #expect(rig.menus.value.count == 1)
+        #expect(rig.menus.value.isEmpty, "the gear opens settings, never the menu")
         // A row scrolled out of the list is not hittable; the gear, outside the list, still is.
         rig.controller.ui.targets.removeFirst()
         #expect(rig.controller.hit(point) == nil)
     }
 
-    @Test func gearClickedTwiceThroughThePolicyPopsTheMenuTwiceAndStaysOpen() {
+    @Test func gearClickedTwiceThroughThePolicyStaysOpenAndPopsNoMenu() {
         let rig = Rig()
         let gear = CGRect(x: 450, y: 8, width: 24, height: 24)
         rig.controller.ui.listRegion = CGRect(x: 0, y: 48, width: 500, height: 200)
@@ -509,7 +516,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
             }
             rig.controller.perform(action)
         }
-        #expect(rig.menus.value.count == 2)
+        #expect(rig.menus.value.isEmpty)
         #expect(rig.controller.ui.mode == .expanded)
     }
 

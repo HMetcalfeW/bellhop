@@ -27,6 +27,8 @@ final class IslandUI {
     var historyExpanded = false
     /// The settings view replaces the session list. The mode stays `.expanded`.
     var settingsOpen = false
+    /// The settings state. Nil until the first gear press; the mount reads it from here.
+    var settingsModel: SettingsModel?
     var jumpRecovery: JumpRecovery?
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
@@ -383,8 +385,14 @@ struct IslandView: View {
                     .transition(.reveal)
             }
         case .expanded:
-            ExpandedView(sessions: sessions, history: hist, ui: ui, agents: store.runningSubagentTotal)
-                .transition(.reveal)
+            if ui.settingsOpen {
+                SettingsView(ui: ui)
+                    .environment(\.settingsModel, ui.settingsModel)
+                    .transition(.reveal)
+            } else {
+                ExpandedView(sessions: sessions, history: hist, ui: ui, agents: store.runningSubagentTotal)
+                    .transition(.reveal)
+            }
         }
     }
 }
