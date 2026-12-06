@@ -150,6 +150,7 @@ private struct Rig {
     var jumps: Box<[String]>
     let jumpCompletions = Box<[(JumpIssue?) -> Void]>([])
     var resumes: Box<[String]>
+    let resumeCompletions = Box<[(JumpIssue?) -> Void]>([])
     let closedResumes = Box<[String]>([])
     let closedResumeCompletions = Box<[(JumpIssue?) -> Void]>([])
     var hookRuns: Box<[String]>
@@ -184,7 +185,11 @@ private struct Rig {
             jumps.value.append(session.id)
             jumpCompletions.value.append(completion)
         }
-        controller.runResume = { resumes.value.append($0.id) }
+        let resumeCompletions = self.resumeCompletions
+        controller.runResume = { entry, completion in
+            resumes.value.append(entry.id)
+            resumeCompletions.value.append(completion)
+        }
         let closedResumes = self.closedResumes
         let closedResumeCompletions = self.closedResumeCompletions
         controller.runResumeClosed = { session, completion in
@@ -192,6 +197,9 @@ private struct Rig {
             closedResumeCompletions.value.append(completion)
         }
         controller.codexAvailable = { true }
+        // No wall-clock timer closes the island here (the passive notice's dwell is 6 s): on a slow
+        // machine it would fire mid-test. A test that wants the close replaces this and fires it.
+        controller.scheduleClose = { _, _ in }
         controller.runHooks = { command, completion in
             hookRuns.value.append(command)
             pending.value.append(completion)
@@ -619,7 +627,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.jumpRecovery?.issue == .automationDenied)
     }
 
-    @Test func resumeClosesFirstAndRunsOnTheNextTurn() async {
+    @Test func resumeClosesFirstAndRunsOnTheNextTurn() async throws {
         let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
         let rig = Rig(history: [entry])
         rig.controller.perform(.resume("h1"))
@@ -627,6 +635,139 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.resumes.value.isEmpty)
         await rig.turn()
         #expect(rig.resumes.value == ["h1"])
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](nil)
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+    }
+
+    @Test(arguments: [JumpIssue.codexCommandMissing, .terminalLaunchFailed])
+    func failedRecentResumeReopensTheIslandAndCanBeRetried(_ issue: JumpIssue) async throws {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](issue)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.issue == issue)
+        #expect(rig.controller.ui.jumpRecovery?.isRecent == true)
+        rig.controller.sessionRemoved(entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        #expect(Array(rig.controller.keyRows().suffix(2)) == [.retryJump, .dismissJumpRecovery])
+        rig.controller.ui.hovered = .dismissJumpRecovery
+        rig.controller.handle(.move(-1))
+        #expect(rig.controller.ui.hovered == .retryJump)
+        rig.controller.handle(.activate)
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        await rig.turn()
+        #expect(rig.resumes.value == [entry.id, entry.id])
+    }
+
+    @Test(arguments: [true, false])
+    func recentRecoveryOmitsRetryForAnInvalidIDOrMissingEntry(entryExists: Bool) async {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: entryExists ? [entry] : [])
+        rig.controller.ui.jumpRecovery = JumpRecovery(sessionID: entry.id,
+                                                       issue: entryExists ? .invalidSessionID : .terminalLaunchFailed,
+                                                       isRecent: true)
+        #expect(rig.controller.keyRows().last == .dismissJumpRecovery)
+        #expect(!rig.controller.keyRows().contains(.retryJump))
+        rig.controller.perform(.retryJump)
+        await rig.turn()
+        #expect(rig.resumes.value.isEmpty)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+    }
+
+    @Test func recoveryLabelsDistinguishARetryFromALiveCodexResume() {
+        let recent = JumpRecovery(sessionID: "h1", issue: .codexCommandMissing, isRecent: true)
+        #expect(recent.message == "Install the Codex CLI, then try again.")
+        #expect(recent.buttons(canRetry: true).map(\.label) == ["Try Again"])
+        #expect(recent.buttons(canRetry: true).map(\.target) == [.retryJump])
+
+        let live = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
+        #expect(live.buttons(canRetry: true).map(\.label) == ["Resume in Terminal", "Retry jump"])
+        #expect(live.buttons(canRetry: true).map(\.target) == [.resumeClosedSession, .retryJump])
+        #expect(live.buttons(canRetry: false).isEmpty)
+    }
+
+    @Test func aNewerLiveJumpWinsOverAnOlderRecentResume() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        try #require(rig.jumpCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](.terminalLaunchFailed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1")
+        #expect(rig.controller.ui.jumpRecovery?.isRecent == false)
+    }
+
+    @Test func retryJumpsToARecentSessionThatBecameLive() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](.terminalLaunchFailed)
+        rig.store.ingest(envelope("SessionStart", session: entry.id))
+        rig.controller.perform(.retryJump)
+        await rig.turn()
+        #expect(rig.resumes.value == [entry.id])
+        #expect(rig.jumps.value == [entry.id])
+    }
+
+    @Test func aNewerRecentResumeSupersedesAnOlderClosedCodexResume() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        let id = "01a24790-0000-7000-8000-000000000000"
+        rig.store.ingest(agentEnvelope("SessionStart", session: id, agent: "codex"))
+        rig.controller.perform(.jump(id))
+        await rig.turn()
+        try #require(rig.jumpCompletions.value.count == 1)
+        rig.jumpCompletions.value[0](.codexTerminalClosed)
+        rig.controller.perform(.resumeClosedSession)
+        await rig.turn()
+        try #require(rig.closedResumeCompletions.value.count == 1)
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.closedResumeCompletions.value[0](.terminalLaunchFailed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        rig.resumeCompletions.value[0](.automationDenied)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .automationDenied)
+    }
+
+    @Test func anOlderRecentResumeQueuedInTheSameTurnDoesNotLaunch() async {
+        let first = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+        let second = HistoryEntry(id: "h2", agent: "claude", cwd: "/tmp", title: "u", lastActive: t0)
+        let rig = Rig(history: [first, second])
+        rig.controller.perform(.resume(first.id))
+        rig.controller.perform(.resume(second.id))
+        await rig.turn()
+        #expect(rig.resumes.value == [second.id])
+    }
+
+    @Test func aNewerRecentResumeWinsOverAnOlderLiveJump() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        try #require(rig.jumpCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](.terminalLaunchFailed)
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .terminalLaunchFailed)
     }
 
     @Test func resumeOfAnUnknownEntryDoesNothing() async {
@@ -650,14 +791,18 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
 @MainActor
 @Suite struct SettingsMenuTests {
-    @Test func rightClickBuildsTheWholeMenuAndKeepsTheIslandOpen() throws {
+    @Test(arguments: [false, true])
+    func rightClickBuildsTheWholeMenuAndPreservesTheIslandMode(expanded: Bool) throws {
         let rig = Rig()
+        let mode: IslandMode = expanded ? .expanded : .collapsed
+        rig.controller.set(mode)
         rig.controller.showMenu(with: rightClickEvent(), in: NSView())
         let menu = try #require(rig.menus.value.first)
         #expect(rig.menus.value.count == 1)
-        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.mode == mode)
         var titles = rig.titles(menu)
         // Install or Reinstall depends on this machine's Claude settings.
+        try #require(titles.count >= 2)
         #expect(["Install Claude Code Hooks", "Reinstall Claude Code Hooks"].contains(titles[1]))
         titles.remove(at: 1)
         #expect(titles == [

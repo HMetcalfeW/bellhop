@@ -3,8 +3,12 @@ import SwiftUI
 // The settings view that replaces the session list: a per-agent by per-moment grid of sounds, the
 // picker for one slot, and (ClipEditorView.swift) the clip editor. Everything it shows comes from
 // `SettingsModel`; every tap is a `SettingsAction` and every drag a model method, so this file
-// holds layout and drawing only. It wears the island's quiet style: flat black, white text at
-// four levels, one hover fill, and hue only in the three moment dots.
+// holds layout and drawing only.
+//
+// One grid for every page: fills and wells start at the page inset (10 pt), headers and tabs at
+// the margin (20), then a 16 pt mark column (dot, check, glyph) and the text column at 44.
+// Trailing content ends 20 pt from the edge. A row is a title in SF 12 with its meta in SF 11
+// right after it, as the session rows are.
 
 // MARK: - Tints and the click-target seam
 
@@ -17,6 +21,17 @@ enum SettingsTint {
         case .error: Phase.error.tint
         }
     }
+}
+
+enum SettingsGrid {
+    /// Page inset: hover fills and wells start here.
+    static let inset: CGFloat = 10
+    /// Inside a row or a well: text starts at inset + pad = 20.
+    static let pad: CGFloat = 10
+    static let mark: CGFloat = 16
+    static let gap: CGFloat = 8
+    /// The moment label's column on the main page: sounds start at 44 + 72 + 8 = 124.
+    static let label: CGFloat = 72
 }
 
 /// A settings control is a click target like a row: the controller routes its click, and an
@@ -39,6 +54,14 @@ extension View {
 extension IslandUI {
     /// The pointer is over the control for `action`.
     func isHot(_ action: SettingsAction) -> Bool { hovered == .settings(action) }
+}
+
+extension SlotRow {
+    /// "Codex, Finished, Blue in Green (0:42), Miles Davis · Apple Music preview": the dot and the
+    /// column the eye reads become words.
+    var accessibilityLabel: String {
+        ([SoundAgent.label(slot.bucket), moment, sound] + (detail.isEmpty ? [] : [detail])).joined(separator: ", ")
+    }
 }
 
 extension SettingsModel {
@@ -106,7 +129,8 @@ private struct SettingsContent: View {
     }
 }
 
-/// The header band beside the camera: Back on the left, the slot being edited on the right.
+/// The header band beside the camera: Back on the left, the slot being edited on the right with
+/// its moment's dot, as the session list's header has its count.
 struct SettingsHeader: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -120,27 +144,33 @@ struct SettingsHeader: View {
             }
             .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .padding(.horizontal, 8)
-            .frame(height: 28)
+            .frame(height: 24)
             .background(HoverFill(hot: hot, radius: 8))
+            .frame(height: 28)
             .contentShape(Rectangle())
             .accessibilityLabel("Back")
             .settingsTarget(.back)
             .padding(.leading, -8)  // the glyph, not the hit target, sits on the header's margin
             Spacer(minLength: ui.notch.width + 16)
-            Text(SettingsRows.headerContext(model.route))
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Theme.text2)
-                .lineLimit(1)
+            if let slot = model.currentSlot {
+                HStack(spacing: 6) {
+                    Circle().fill(SettingsTint.moment(slot.moment)).frame(width: 6, height: 6)
+                    Text(SettingsRows.headerContext(model.route))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.text2)
+                        .lineLimit(1)
+                }
+            }
         }
         .padding(.leading, 20)
-        .padding(.trailing, 18)
+        .padding(.trailing, 20)
         .frame(height: ui.notch.height)
     }
 }
 
 // MARK: - Shared pieces
 
-/// An uppercase-free section header: SF 11 semibold, tertiary.
+/// A sentence-case section header at the margin: SF 11 semibold, tertiary.
 struct SettingsSectionHeader: View {
     let title: String
 
@@ -148,26 +178,98 @@ struct SettingsSectionHeader: View {
         Text(title)
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(Theme.text3)
-            .padding(.horizontal, 10)
-            .padding(.bottom, 3)
+            .padding(.horizontal, SettingsGrid.pad)
+            .padding(.bottom, 5)
             .frame(maxWidth: .infinity, minHeight: SettingsMetrics.sectionHeaderHeight,
                    maxHeight: SettingsMetrics.sectionHeaderHeight, alignment: .bottomLeading)
     }
 }
 
-/// The 28 pt line at the foot of every page; an error is primary, not tinted.
+/// A notice or an error at the foot of a page. It takes no room until there is one.
 struct SettingsStatusLine: View {
     let model: SettingsModel
 
     var body: some View {
         let status = model.status
-        Text(status.text)
-            .font(.system(size: 11))
-            .foregroundStyle(status.isError ? Theme.text1 : Theme.text3)
-            .lineLimit(2)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: SettingsMetrics.statusHeight,
-                   maxHeight: SettingsMetrics.statusHeight, alignment: .leading)
+        if !status.text.isEmpty {
+            Text(status.text)
+                .font(.system(size: 11))
+                .foregroundStyle(status.isError ? Theme.text1 : Theme.text3)
+                .lineLimit(2)
+                .padding(.horizontal, SettingsGrid.pad)
+                .frame(maxWidth: .infinity, minHeight: SettingsMetrics.statusHeight,
+                       maxHeight: SettingsMetrics.statusHeight, alignment: .leading)
+        }
+    }
+}
+
+/// The one row shape: a 16 pt mark column, then the content, 32 pt tall.
+struct SettingsRowLayout<Mark: View, Content: View>: View {
+    @ViewBuilder var mark: Mark
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(spacing: SettingsGrid.gap) {
+            mark.frame(width: SettingsGrid.mark)
+            content
+        }
+        .padding(.horizontal, SettingsGrid.pad)
+        .frame(height: SettingsMetrics.rowHeight)
+    }
+}
+
+/// A title with its meta right after it on one baseline. The island's rule holds here too: a
+/// title is never cut by its meta. The meta is whole, or shortened to 160, 104 or 64 pt with an
+/// ellipsis, or not drawn; only then does the title itself truncate.
+struct TitleMeta: View {
+    let title: String
+    var meta: String = ""
+    var titleStyle: TextLevel = Theme.text1
+    var metaStyle: TextLevel = Theme.text3
+
+    var body: some View {
+        Group {
+            if meta.isEmpty {
+                titleText
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    line(metaWidth: nil)
+                    line(metaWidth: 160)
+                    line(metaWidth: 104)
+                    line(metaWidth: 64)
+                    titleText
+                }
+            }
+        }
+        .layoutPriority(1)
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .font(.system(size: 12))
+            .foregroundStyle(titleStyle)
+            .lineLimit(1)
+    }
+
+    private func line(metaWidth: CGFloat?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            titleText.fixedSize()
+            let text = Text(meta).font(.system(size: 11)).foregroundStyle(metaStyle).lineLimit(1)
+            if let metaWidth { text.frame(width: metaWidth, alignment: .leading) } else { text.fixedSize() }
+        }
+    }
+}
+
+/// Trailing text in a row: a count, a length, a transient state.
+struct TrailingNote: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11).monospacedDigit())
+            .foregroundStyle(Theme.text3)
+            .lineLimit(1)
+            .fixedSize()
     }
 }
 
@@ -182,7 +284,7 @@ struct StripTrack: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.fillStrong).frame(height: 4)
                 Capsule().fill(Theme.text2).frame(width: max(0, (g.size.width - knob) * f + knob / 2), height: 4)
-                Circle().fill(Color.white).frame(width: knob, height: knob)
+                Circle().fill(.white).frame(width: knob, height: knob)
                     .offset(x: (g.size.width - knob) * f)
             }
             .frame(maxHeight: .infinity)
@@ -209,39 +311,38 @@ struct SettingsDragStrip: View {
 struct SettingsList<Content: View>: View {
     @ViewBuilder let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
-    /// Room under the last row, so it does not sit against the status line.
-    static var bottomInset: CGFloat { 8 }
 
     var body: some View {
         if snapshot {
             VStack(spacing: 0) { content }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .clipped()
-                .padding(.bottom, Self.bottomInset)
         } else {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 0) { content }
-                    .padding(.bottom, Self.bottomInset)
+                    .padding(.bottom, SettingsMetrics.pageInset)
             }
         }
     }
 }
 
-/// A line of quiet text in a list, for empty and waiting states.
+/// A line of quiet text in a list, at the text column, for empty and waiting states.
 struct SettingsNote: View {
     let text: String
 
     var body: some View {
-        Text(text)
-            .font(.system(size: 12))
-            .foregroundStyle(Theme.text3)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: SettingsMetrics.rowHeight, alignment: .leading)
+        SettingsRowLayout(mark: { Color.clear }) {
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.text3)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
     }
 }
 
-/// "✓" in primary, or the space it would take.
-private struct CheckSlot: View {
+/// The selection mark, or the space it would take.
+private struct CheckMark: View {
     let shown: Bool
 
     var body: some View {
@@ -249,11 +350,10 @@ private struct CheckSlot: View {
             .font(.system(size: 10, weight: .bold))
             .foregroundStyle(Theme.text1)
             .opacity(shown ? 1 : 0)
-            .frame(width: 14)
     }
 }
 
-/// A small text link: secondary, primary over the hover fill when the pointer is over it.
+/// A small text link: secondary, primary over a fill when the pointer is on it.
 struct LinkLabel: View {
     let text: String
     let hot: Bool
@@ -262,10 +362,59 @@ struct LinkLabel: View {
         Text(text)
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            .lineLimit(1)
+            .fixedSize()
             .padding(.horizontal, 6)
-            .frame(height: 24)
+            .frame(height: 22)
             .background(HoverFill(hot: hot, radius: 6))
+            .frame(height: 24)
             .contentShape(Rectangle())
+    }
+}
+
+/// The secondary button: raised fill, 28 pt, radius 8.
+struct QuietButton: View {
+    var glyph: String?
+    let label: String
+    let hot: Bool
+    var primary = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let glyph { Image(systemName: glyph).font(.system(size: 9)) }
+            Text(label).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+        }
+        .foregroundStyle(primary ? AnyShapeStyle(Color.black) : AnyShapeStyle(Theme.text1))
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+            if primary {
+                shape.fill(hot ? AnyShapeStyle(Color.white) : AnyShapeStyle(Theme.text1))
+            } else {
+                shape.fill(Theme.fillRaised).overlay(HoverFill(hot: hot, radius: 8))
+            }
+        }
+        .contentShape(Rectangle())
+        .animation(Motion.rowHover, value: hot)
+    }
+}
+
+/// A switch without hue: a white track with a black knob when on.
+struct QuietSwitch: View {
+    let on: Bool
+
+    var body: some View {
+        Capsule()
+            .fill(on ? AnyShapeStyle(Theme.text1) : AnyShapeStyle(Theme.fillStrong))
+            .frame(width: 28, height: 16)
+            .overlay(alignment: on ? .trailing : .leading) {
+                Circle()
+                    .fill(on ? AnyShapeStyle(Color.black) : AnyShapeStyle(Theme.text2))
+                    .frame(width: 12, height: 12)
+                    .padding(2)
+            }
+            .animation(Motion.rowHover, value: on)
     }
 }
 
@@ -281,6 +430,7 @@ struct SettingsMainPage: View {
     var body: some View {
         VStack(spacing: 0) {
             PlaySoundsRow(model: model, ui: ui)
+                .padding(.bottom, SettingsMetrics.sectionGap)
             VStack(spacing: SettingsMetrics.sectionGap) {
                 ForEach(SoundAgent.buckets, id: \.self) { bucket in
                     VStack(spacing: 0) {
@@ -291,11 +441,11 @@ struct SettingsMainPage: View {
                     }
                 }
             }
-            Spacer(minLength: 0)
+            if height != nil { Spacer(minLength: 0) }
             SettingsStatusLine(model: model)
         }
         .padding(.vertical, SettingsMetrics.pageInset)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, SettingsGrid.inset)
         .frame(height: height, alignment: .top)
     }
 }
@@ -307,21 +457,10 @@ private struct PlaySoundsRow: View {
     var body: some View {
         let on = model.settings.enabled
         let hot = ui.isHot(.toggleEnabled)
-        let percent = Int((model.displayVolume * 100).rounded())
-        HStack(spacing: 10) {
+        HStack(spacing: 0) {
             Text("Play sounds")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.text1)
-            Text(on ? "On" : "Off")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(on ? Theme.text1 : Theme.text3)
-                .frame(width: 40, height: 22)
-                .background(Capsule().fill(Theme.fillHover).opacity(hot ? 1 : 0).animation(Motion.rowHover, value: hot))
-                .background(Capsule().fill(on ? Theme.fillStrong : Theme.fillHover))
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
-                .accessibilityLabel(on ? "Sounds on" : "Sounds off")
-                .settingsTarget(.toggleEnabled)
             Spacer(minLength: 12)
             HStack(spacing: 8) {
                 Image(systemName: on ? "speaker.wave.2.fill" : "speaker.slash.fill")
@@ -329,21 +468,27 @@ private struct PlaySoundsRow: View {
                     .foregroundStyle(Theme.text3)
                     .frame(width: 18)
                 SettingsDragStrip(fraction: model.displayVolume, onDrag: model.dragVolume)
-                    .frame(width: 170, height: 24)
+                    .frame(width: 160, height: 24)
                     .accessibilityLabel("Volume")
-                Text("\(percent)%")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(Theme.text3)
-                    .frame(width: 34, alignment: .trailing)
+                    .accessibilityValue("\(Int((model.displayVolume * 100).rounded())) percent")
             }
             .opacity(on ? 1 : 0.4)
+            QuietSwitch(on: on)
+                .frame(width: 44, height: 28)
+                .background(HoverFill(hot: hot, radius: 8))
+                .contentShape(Rectangle())
+                .accessibilityLabel(on ? "Sounds on" : "Sounds off")
+                .settingsTarget(.toggleEnabled)
+                .padding(.leading, 8)
+                .padding(.trailing, -8)  // the switch, not its hit target, ends on the margin
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, SettingsGrid.pad)
         .frame(height: SettingsMetrics.playRowHeight)
     }
 }
 
-/// One moment of one agent: state dot, moment, sound, source tag, and its own play glyph.
+/// One moment of one agent: its dot, the moment, the sound with where it came from, and its own
+/// play glyph.
 private struct SlotRowView: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -352,34 +497,25 @@ private struct SlotRowView: View {
     var body: some View {
         let hot = ui.isHot(.editSlot(row.slot)) || ui.isHot(.playSlot(row.slot))
         let playHot = ui.isHot(.playSlot(row.slot))
-        // A silent slot has nothing to play, and "None" is already the sound: not again as the tag.
+        // A silent slot has nothing to play.
         let silent = model.settings.choice(bucket: row.slot.bucket, moment: row.slot.moment) == .none
         ZStack(alignment: .trailing) {
-            HStack(spacing: 10) {
+            SettingsRowLayout {
                 Circle().fill(SettingsTint.moment(row.slot.moment)).frame(width: 6, height: 6)
+            } content: {
                 Text(row.moment)
                     .font(.system(size: 12))
-                    .foregroundStyle(Theme.text1)
-                    .frame(width: 70, alignment: .leading)
-                Text(row.sound)
-                    .font(.system(size: 12))
                     .foregroundStyle(Theme.text2)
-                    .lineLimit(1)
+                    .frame(width: SettingsGrid.label, alignment: .leading)
+                TitleMeta(title: row.sound, meta: row.detail,
+                          titleStyle: silent ? Theme.text3 : Theme.text1,
+                          metaStyle: row.missing ? Theme.text1 : Theme.text3)
                 Spacer(minLength: 8)
-                if !silent {
-                    Text(row.tag)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(row.missing ? Theme.text1 : Theme.text3)
-                        .lineLimit(1)
-                }
-                Color.clear.frame(width: 26)  // room for the play glyph
+                Color.clear.frame(width: 22)  // room for the play glyph
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 4)
-            .frame(height: SettingsMetrics.rowHeight)
             .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
-            .accessibilityLabel("\(SoundAgent.label(row.slot.bucket)), \(row.moment)")
+            .accessibilityLabel(row.accessibilityLabel)
             .settingsTarget(.editSlot(row.slot))
 
             if !silent {
@@ -388,11 +524,10 @@ private struct SlotRowView: View {
                     .foregroundStyle(playHot ? Theme.text1 : Theme.text3)
                     .frame(width: 22, height: 22)
                     .background(HoverDisc(hot: playHot))
-                    .frame(width: 26, height: 26)
+                    .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
                     .accessibilityLabel("Play \(row.moment) sound")
                     .settingsTarget(.playSlot(row.slot))
-                    .padding(.trailing, 4)
             }
         }
     }
@@ -407,10 +542,10 @@ struct SettingsPickerPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PickerTabsRow(model: model, ui: ui)
+            PickerTabsRow(model: model, ui: ui, slot: slot)
             FilterFieldRow(model: model, ui: ui)
             PickerList(model: model, ui: ui, slot: slot)
-                .frame(height: SettingsMetrics.pickerListHeight, alignment: .top)
+                .frame(maxHeight: .infinity, alignment: .top)
                 .clipped()
                 .background(
                     GeometryReader { g in
@@ -418,18 +553,20 @@ struct SettingsPickerPage: View {
                     }
                 )
             SettingsStatusLine(model: model)
+                .padding(.bottom, SettingsMetrics.pageInset)
         }
-        .padding(.vertical, SettingsMetrics.pageInset)
-        .padding(.horizontal, 10)
+        .padding(.top, SettingsMetrics.pageInset)
+        .padding(.horizontal, SettingsGrid.inset)
     }
 }
 
 private struct PickerTabsRow: View {
     let model: SettingsModel
     let ui: IslandUI
+    let slot: SoundSlot
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ForEach(model.tabs) { item in
                 let selected = item.tab == model.tab
                 let hot = ui.isHot(.tab(item.tab))
@@ -437,8 +574,8 @@ private struct PickerTabsRow: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(selected ? Theme.text1 : (hot ? Theme.text2 : Theme.text3))
                     .padding(.horizontal, 10)
-                    .frame(height: SettingsMetrics.tabRowHeight - 6)
-                    .background(HoverFill(hot: hot, radius: 8))
+                    .frame(height: 24)
+                    .background(HoverFill(hot: hot && !selected, radius: 8))
                     .frame(height: SettingsMetrics.tabRowHeight)
                     .contentShape(Rectangle())
                     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -447,7 +584,6 @@ private struct PickerTabsRow: View {
             Spacer(minLength: 0)
         }
         .frame(height: SettingsMetrics.tabRowHeight)
-        .overlay(alignment: .bottom) { Hairline(leading: 0, trailing: 0) }
     }
 }
 
@@ -467,7 +603,7 @@ private struct FilterFieldRow: View {
         case .builtin: "Filter sounds"
         case .files: "Filter clips"
         case .library: blockedAction?.textPrompt ?? "Filter songs"
-        case .search: "Search Apple Music previews"
+        case .search: "Search Apple Music"
         }
     }
 
@@ -481,22 +617,32 @@ private struct FilterFieldRow: View {
 
     var body: some View {
         let searching = model.tab == .search
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11))
+        HStack(spacing: SettingsGrid.gap) {
+            // A filter narrows what is already here; only Search asks Apple.
+            Image(systemName: searching ? "magnifyingglass" : "line.3.horizontal.decrease")
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Theme.text3)
+                .frame(width: SettingsGrid.mark)
             field
             if searching {
                 let hot = ui.isHot(.submitSearch)
-                LinkLabel(text: "Search", hot: hot)
+                Image(systemName: "return")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(hot ? Theme.text1 : Theme.text3)
+                    .frame(width: 22, height: 22)
+                    .background(HoverDisc(hot: hot))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("Search")
                     .settingsTarget(.submitSearch)
             }
         }
-        .padding(.leading, 10)
-        .padding(.trailing, searching ? 4 : 10)
-        .frame(height: 26)
+        .padding(.leading, SettingsGrid.pad)
+        .padding(.trailing, searching ? 2 : SettingsGrid.pad)
+        .frame(height: SettingsMetrics.fieldHeight)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillHover))
-        .frame(height: SettingsMetrics.fieldRowHeight)
+        .padding(.top, 8)
+        .frame(height: SettingsMetrics.fieldRowHeight, alignment: .top)
     }
 
     @ViewBuilder
@@ -539,34 +685,29 @@ private struct PickerList: View {
 private struct ChoiceRow<Trailing: View>: View {
     let ui: IslandUI
     let title: String
+    var meta: String = ""
     let selected: Bool
     let action: SettingsAction
     var extraHot: [SettingsAction] = []
-    var secondary: String?
+    var note: String?
     @ViewBuilder var trailing: Trailing
 
     var body: some View {
         let hot = ui.isHot(action) || extraHot.contains { ui.isHot($0) }
         ZStack(alignment: .trailing) {
-            HStack(spacing: 6) {
-                CheckSlot(shown: selected)
-                Text(title)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.text1)
-                    .lineLimit(1)
+            SettingsRowLayout {
+                CheckMark(shown: selected)
+            } content: {
+                TitleMeta(title: title, meta: meta)
                 Spacer(minLength: 8)
-                if let secondary {
-                    Text(secondary).font(.system(size: 11)).foregroundStyle(Theme.text3).lineLimit(1)
-                }
+                if let note { TrailingNote(text: note) }
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 10)
-            .frame(height: SettingsMetrics.rowHeight)
             .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
-            .accessibilityLabel(title)
+            .accessibilityLabel(meta.isEmpty ? title : "\(title), \(meta)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
             .settingsTarget(action)
-            trailing.padding(.trailing, 6)
+            trailing.padding(.trailing, 4)
         }
     }
 }
@@ -583,7 +724,7 @@ private struct BuiltinList: View {
             if model.showsFixedRows {
                 ChoiceRow(ui: ui, title: "None", selected: model.isTicked(.none, in: slot),
                           action: .choose(.none)) { EmptyView() }
-                ChoiceRow(ui: ui, title: "Default (\(model.defaultName(for: slot)))",
+                ChoiceRow(ui: ui, title: "Default", meta: model.defaultName(for: slot),
                           selected: usesDefault, action: .resetSlot(slot)) { EmptyView() }
             }
             SettingsList {
@@ -594,7 +735,7 @@ private struct BuiltinList: View {
                         ToneRow(model: model, ui: ui, slot: slot, tone: tone)
                     }
                 }
-                if sections.isEmpty { SettingsNote(text: "No sounds match.") }
+                if sections.isEmpty { SettingsNote(text: "No matches") }
             }
         }
     }
@@ -612,9 +753,9 @@ private struct ToneRow: View {
         let offersClip = hot && model.isLong(tone)
         ChoiceRow(ui: ui, title: tone.name, selected: model.isTicked(.builtin(tone.id), in: slot),
                   action: .choose(.builtin(tone.id)), extraHot: [.clipTone(tone.id)],
-                  secondary: offersClip || tone.group.isEmpty ? nil : tone.group) {
+                  note: offersClip || tone.group.isEmpty ? nil : tone.group) {
             if offersClip {
-                LinkLabel(text: "Clip...", hot: ui.isHot(.clipTone(tone.id)))
+                LinkLabel(text: "Clip…", hot: ui.isHot(.clipTone(tone.id)))
                     .settingsTarget(.clipTone(tone.id))
             }
         }
@@ -631,13 +772,12 @@ private struct FilesList: View {
     var body: some View {
         SettingsList {
             let hot = ui.isHot(.chooseFile)
-            HStack(spacing: 8) {
-                Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(Theme.text3).frame(width: 14)
-                Text("Choose a file...").font(.system(size: 12)).foregroundStyle(Theme.text1)
+            SettingsRowLayout {
+                Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(Theme.text3)
+            } content: {
+                Text("Choose a file…").font(.system(size: 12)).foregroundStyle(Theme.text1)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 6)
-            .frame(height: SettingsMetrics.rowHeight)
             .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
             .settingsTarget(.chooseFile)
@@ -648,7 +788,7 @@ private struct FilesList: View {
                 SavedClipRow(model: model, ui: ui, slot: slot, meta: meta)
             }
             if clips.isEmpty {
-                SettingsNote(text: model.settings.clips.isEmpty ? "Clips you save appear here." : "No clips match.")
+                SettingsNote(text: model.settings.clips.isEmpty ? "Clips you save appear here." : "No matches")
             }
         }
     }
@@ -660,46 +800,43 @@ private struct SavedClipRow: View {
     let slot: SoundSlot
     let meta: ClipMeta
 
+    private var store: String? { meta.origin.kind == .preview ? meta.origin.store : nil }
+
     var body: some View {
         let choice = SoundChoice.clip(meta.id)
         let hot = ui.isHot(.choose(choice)) || ui.isHot(.deleteClip(meta.id))
-            || meta.origin.store.map { ui.isHot(.openStore($0)) } == true
+            || store.map { ui.isHot(.openStore($0)) } == true
         let selected = model.isSelected(choice, in: slot)
         ZStack(alignment: .trailing) {
-            HStack(spacing: 6) {
-                CheckSlot(shown: selected)
-                Text(meta.name)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.text1)
-                    .lineLimit(1)
+            SettingsRowLayout {
+                CheckMark(shown: selected)
+            } content: {
+                TitleMeta(title: meta.name, meta: SettingsRows.sourceDetail(meta.origin))
                 Spacer(minLength: 8)
-                Text(SettingsRows.originTag(meta.origin))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.text3)
-                    .lineLimit(1)
-                Text(String(format: "%.1f s", meta.duration))
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(Theme.text3)
-                Color.clear.frame(width: hot ? 56 : 0)  // room for Delete
-            }
-            .padding(.leading, 6)
-            .padding(.trailing, 10)
-            .frame(height: SettingsMetrics.rowHeight)
-            .background(HoverFill(hot: hot))
-            .contentShape(Rectangle())
-            .accessibilityLabel(meta.name)
-            .settingsTarget(.choose(choice))
-            HStack(spacing: 0) {
+                // Hovered, the links take the length's place, as Resume takes a history row's meta.
                 if hot {
-                    if meta.origin.kind == .preview, let store = meta.origin.store {
-                        LinkLabel(text: "Listen on Apple Music", hot: ui.isHot(.openStore(store)))
-                            .settingsTarget(.openStore(store))
-                    }
-                    LinkLabel(text: "Delete", hot: ui.isHot(.deleteClip(meta.id)))
-                        .settingsTarget(.deleteClip(meta.id))
+                    links(live: false).hidden().padding(.trailing, -6)
+                } else {
+                    TrailingNote(text: String(format: "%.1f s", meta.duration))
                 }
             }
-            .padding(.trailing, 4)
+            .background(HoverFill(hot: hot))
+            .contentShape(Rectangle())
+            .accessibilityLabel("\(meta.name), \(SettingsRows.sourceDetail(meta.origin))")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .settingsTarget(.choose(choice))
+            if hot { links(live: true).padding(.trailing, 4) }
+        }
+    }
+
+    private func links(live: Bool) -> some View {
+        HStack(spacing: 0) {
+            if let store {
+                let label = LinkLabel(text: "Listen on Apple Music", hot: live && ui.isHot(.openStore(store)))
+                if live { label.settingsTarget(.openStore(store)) } else { label }
+            }
+            let delete = LinkLabel(text: "Delete", hot: live && ui.isHot(.deleteClip(meta.id)))
+            if live { delete.settingsTarget(.deleteClip(meta.id)) } else { delete }
         }
     }
 }
@@ -715,7 +852,7 @@ private struct LibraryList: View {
         let state = model.libraryState(libraryID)
         switch state.phase {
         case .idle, .loading:
-            SettingsNote(text: "Reading your library...")
+            SettingsNote(text: "Reading your library…")
         case .blocked(let why, let action):
             BlockedLibrary(ui: ui, why: why, action: action)
         case .ready:
@@ -735,7 +872,8 @@ private struct LibraryList: View {
         } else {
             let songs = model.visibleSongs(libraryID)
             ForEach(songs) { song in
-                SongRow(ui: ui, song: song, note: model.songNote(libraryID, song))
+                SongRow(ui: ui, song: song, note: model.songNote(libraryID, song),
+                        unavailable: state.noPreview.contains(song.id))
             }
             emptyNote(count: songs.count, state)
             if state.next != nil { LoadMoreRow(ui: ui, loading: state.loading) }
@@ -748,13 +886,14 @@ private struct LibraryList: View {
             if let text = state.placeholder {
                 SettingsNote(text: text)
             } else if !model.showsFixedRows {
-                SettingsNote(text: "Nothing matches.")
+                SettingsNote(text: "No matches")
             }
         }
     }
 }
 
-/// "Songs | Playlists", or "‹ Playlists" with the open playlist's name; the library's second action at the right.
+/// The list's header line: "Songs  Playlists", or "‹ Playlists" with the open playlist's name;
+/// the library's second action at the right. It sits where the other tabs have a section header.
 private struct LibrarySwitchRow: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -762,11 +901,11 @@ private struct LibrarySwitchRow: View {
     let state: LibraryState
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             if let open = state.openPlaylist {
                 switchItem("Playlists", chevron: true, selected: false, action: .libraryPlaylists)
                 Text(open.name)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Theme.text1)
                     .lineLimit(1)
                     .padding(.leading, 4)
@@ -776,11 +915,14 @@ private struct LibrarySwitchRow: View {
             }
             Spacer(minLength: 8)
             if let a = state.secondary {
-                LinkLabel(text: a.label, hot: ui.isHot(.libraryAction(a.id))).settingsTarget(.libraryAction(a.id))
+                LinkLabel(text: a.label, hot: ui.isHot(.libraryAction(a.id)))
+                    .settingsTarget(.libraryAction(a.id))
+                    .padding(.trailing, -6)
             }
         }
-        .padding(.horizontal, 4)
-        .frame(height: 26)
+        .padding(.leading, SettingsGrid.pad - 8)  // the first word, not its hit target, sits on the margin
+        .padding(.trailing, SettingsGrid.pad)
+        .frame(height: SettingsMetrics.sectionHeaderHeight, alignment: .bottom)
     }
 
     private func switchItem(_ title: String, chevron: Bool, selected: Bool, action: SettingsAction) -> some View {
@@ -791,7 +933,8 @@ private struct LibrarySwitchRow: View {
         }
         .foregroundStyle(selected ? Theme.text1 : (hot ? Theme.text2 : Theme.text3))
         .padding(.horizontal, 8)
-        .frame(height: 24)
+        .frame(height: 22)
+        .background(HoverFill(hot: hot && !selected, radius: 6))
         .contentShape(Rectangle())
         .accessibilityAddTraits(selected ? .isSelected : [])
         .settingsTarget(action)
@@ -804,23 +947,25 @@ private struct BlockedLibrary: View {
     let action: LibraryAction?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
             Text(why)
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.text2)
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 400, alignment: .leading)
             if let action {
-                LinkLabel(text: action.label, hot: ui.isHot(.libraryAction(action.id)))
+                QuietButton(label: action.label, hot: ui.isHot(.libraryAction(action.id)))
                     .settingsTarget(.libraryAction(action.id))
-                    .padding(.leading, -6)
                 if action.textPrompt != nil {
                     Text("Type it in the field above, then press Return.")
                         .font(.system(size: 11)).foregroundStyle(Theme.text3)
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 10)
+        .padding(.leading, SettingsGrid.pad + SettingsGrid.mark + SettingsGrid.gap)
+        .padding(.trailing, SettingsGrid.pad)
+        .padding(.top, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -829,26 +974,15 @@ private struct SongRow: View {
     let ui: IslandUI
     let song: LibrarySong
     let note: String?
+    let unavailable: Bool
 
     var body: some View {
         let hot = ui.isHot(.librarySong(song.id))
-        HStack(spacing: 8) {
-            Text(song.title)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.text1)
-                .lineLimit(1)
-                .layoutPriority(1)
-            Text(song.artist)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.text3)
-                .lineLimit(1)
+        SettingsRowLayout(mark: { Color.clear }) {
+            TitleMeta(title: song.title, meta: song.artist, titleStyle: unavailable ? Theme.text2 : Theme.text1)
             Spacer(minLength: 8)
-            if let note {
-                Text(note).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text3).lineLimit(1)
-            }
+            if let note { TrailingNote(text: note) }
         }
-        .padding(.horizontal, 10)
-        .frame(height: SettingsMetrics.rowHeight)
         .background(HoverFill(hot: hot))
         .contentShape(Rectangle())
         .accessibilityLabel("\(song.title), \(song.artist)")
@@ -862,13 +996,14 @@ private struct PlaylistRow: View {
 
     var body: some View {
         let hot = ui.isHot(.libraryPlaylist(list.id))
-        HStack(spacing: 8) {
-            Text(list.name).font(.system(size: 12)).foregroundStyle(Theme.text1).lineLimit(1)
+        SettingsRowLayout(mark: { Color.clear }) {
+            TitleMeta(title: list.name)
             Spacer(minLength: 8)
-            Text("\(list.count)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.text3)
+            TrailingNote(text: "\(list.count)")
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(Theme.text3)
         }
-        .padding(.horizontal, 10)
-        .frame(height: SettingsMetrics.rowHeight)
         .background(HoverFill(hot: hot))
         .contentShape(Rectangle())
         .settingsTarget(.libraryPlaylist(list.id))
@@ -881,14 +1016,15 @@ private struct LoadMoreRow: View {
 
     var body: some View {
         let hot = ui.isHot(.libraryMore)
-        Text(loading ? "Reading..." : "Load more")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: SettingsMetrics.rowHeight, alignment: .leading)
-            .background(HoverFill(hot: hot))
-            .contentShape(Rectangle())
-            .settingsTarget(.libraryMore)
+        SettingsRowLayout(mark: { Color.clear }) {
+            Text(loading ? "Reading…" : "Load more")
+                .font(.system(size: 12))
+                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            Spacer(minLength: 0)
+        }
+        .background(HoverFill(hot: hot))
+        .contentShape(Rectangle())
+        .settingsTarget(.libraryMore)
     }
 }
 
@@ -906,15 +1042,19 @@ private struct SearchResultsList: View {
                 Text(SettingsRows.searchHint)
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.text3)
+                    .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 10)
+                    .frame(maxWidth: 400, alignment: .leading)
+                    .padding(.leading, SettingsGrid.pad + SettingsGrid.mark + SettingsGrid.gap)
+                    .padding(.top, 9)
                     .frame(maxWidth: .infinity, alignment: .leading)
             case .searching:
-                SettingsNote(text: "Searching...")
+                SettingsNote(text: "Searching…")
+            case .failed:
+                EmptyView()  // the error is in the status line; no list note, no stale results
             case .done:
                 if search.results.isEmpty {
-                    SettingsNote(text: "No previews found.")
+                    SettingsNote(text: "No previews for “\(search.term)”")
                 } else {
                     SettingsSectionHeader(title: "Apple Music previews")
                     ForEach(search.results) { track in
@@ -931,29 +1071,20 @@ private struct SearchResultRow: View {
     let track: PreviewTrack
     let downloading: Bool
 
+    private var meta: String {
+        [track.artist, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     var body: some View {
         let hot = ui.isHot(.searchResult(track.id))
-        HStack(spacing: 8) {
-            Text(track.title)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.text1)
-                .lineLimit(1)
-                .layoutPriority(1)
-            Text(track.artist)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.text3)
-                .lineLimit(1)
+        SettingsRowLayout(mark: { Color.clear }) {
+            TitleMeta(title: track.title, meta: meta)
             Spacer(minLength: 8)
-            Text(downloading ? "Downloading..." : "Apple Music preview")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.text3)
-                .lineLimit(1)
+            if downloading { TrailingNote(text: "Downloading…") }
         }
-        .padding(.horizontal, 10)
-        .frame(height: SettingsMetrics.rowHeight)
         .background(HoverFill(hot: hot))
         .contentShape(Rectangle())
-        .accessibilityLabel("\(track.title), \(track.artist), Apple Music preview")
+        .accessibilityLabel([track.title, meta, "Apple Music preview"].filter { !$0.isEmpty }.joined(separator: ", "))
         .settingsTarget(.searchResult(track.id))
     }
 }

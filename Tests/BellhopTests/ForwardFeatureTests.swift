@@ -145,8 +145,8 @@ import Testing
         let now = at(10_000)
         let five = try #require(LimitWindow(minutes: 300, used: 30, reset: now.timeIntervalSince1970 + 7200))
         let partial = try #require(LimitWindow(minutes: 320, used: 30, reset: now.timeIntervalSince1970 + 96_000))
-        #expect(UsageLabel.window(five, now: now) == "5h 70% left · resets in 2h")
-        #expect(UsageLabel.window(partial, now: now) == "5h 20m 70% left · resets in 1d 2h")
+        #expect(UsageLabel.window(five, now: now).full == "5h 70% left · resets in 2h")
+        #expect(UsageLabel.window(partial, now: now).full == "5h 20m 70% left · resets in 1d 2h")
     }
 }
 

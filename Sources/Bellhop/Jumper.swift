@@ -124,6 +124,8 @@ enum JumpIssue: Equatable {
     case codexTerminalClosed
     case codexTabNotFound
     case codexCommandMissing
+    case invalidSessionID
+    case terminalLaunchFailed
 
     var message: String {
         switch self {
@@ -135,6 +137,8 @@ enum JumpIssue: Equatable {
         case .codexTerminalClosed: "This Codex session’s terminal is closed."
         case .codexTabNotFound: "Couldn’t find this Codex session’s tab."
         case .codexCommandMissing: "Couldn’t find the codex command."
+        case .invalidSessionID: "This session’s ID is invalid."
+        case .terminalLaunchFailed: "Bellhop couldn’t send the resume command to Terminal."
         }
     }
 }
@@ -279,8 +283,7 @@ enum Jumper {
                 io.trace("resume session=\(s.id): no TUI holds this thread, resuming")
                 let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.tuiCwd, title: s.title ?? "", lastActive: s.updatedAt,
                                          origin: s.origin, originator: s.originator)
-                resumeCodex(entry, io: io)
-                completion(nil)
+                resumeCodex(entry, io: io, completion: completion)
             }
         }
     }
@@ -463,10 +466,11 @@ enum Jumper {
     /// the thread began: the VS Code extension for a VS Code thread, `codex resume` in Terminal
     /// for a CLI one. With no recorded origin it resumes in Terminal whenever a codex binary is
     /// found, and uses `vscode://` only when there is none and something handles it.
-    static func resume(_ h: HistoryEntry, io: JumpIO = .live) {
+    static func resume(_ h: HistoryEntry, io: JumpIO = .live,
+                       completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard validID(h.id) else {
             io.log("not resuming a session with a bad id")
-            return
+            return completion(.invalidSessionID)
         }
         if h.agent == CodexHistory.agent, h.origin != .vscode {
             // A thread that is still open in a terminal is focused, not resumed a second time, but only
@@ -474,28 +478,30 @@ enum Jumper {
             io.locateCodex(h.id, h.cwd, .proofOnly) { found in
                 guard let found else {
                     io.trace("resume session=\(h.id): no TUI holds this thread, resuming")
-                    return resumeCodex(h, io: io)
+                    return resumeCodex(h, io: io, completion: completion)
                 }
                 io.trace("resume session=\(h.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
-                focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io) { _ in }
+                focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io, completion: completion)
             }
         } else if h.agent == CodexHistory.agent {
-            resumeCodex(h, io: io)
+            resumeCodex(h, io: io, completion: completion)
         } else {
             let command = terminalCommand(cwd: h.cwd, launch: "claude --resume", id: h.id)
-            resumeInTerminal(command, io: io)
+            resumeInTerminal(command, io: io, completion: completion)
         }
     }
 
-    private static func resumeCodex(_ h: HistoryEntry, io: JumpIO) {
-        if h.origin == .vscode {
-            openCodexThread(cwd: h.cwd, id: h.id, io: io)
-        } else if let codex = io.codexBinary() {
-            resumeInTerminal(codexResumeCommand(cwd: h.cwd, id: h.id, codex: codex), io: io)
-        } else if h.origin == .unknown, io.hasHandler("vscode") {
-            openCodexThread(cwd: h.cwd, id: h.id, io: io)
+    private static func resumeCodex(_ h: HistoryEntry, io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
+        let codex = h.origin == .vscode ? nil : io.codexBinary()
+        if h.origin == .vscode || (h.origin == .unknown && codex == nil && io.hasHandler("vscode")) {
+            openCodexThread(cwd: h.cwd, id: h.id, io: io) { opened in
+                completion(opened ? nil : .threadUnavailable)
+            }
+        } else if let codex {
+            resumeInTerminal(codexResumeCommand(cwd: h.cwd, id: h.id, codex: codex), io: io, completion: completion)
         } else {
             io.log("cannot resume Codex thread: no codex binary found (set BELLHOP_CODEX)")
+            completion(.codexCommandMissing)
         }
     }
 
@@ -504,11 +510,14 @@ enum Jumper {
         terminalCommand(cwd: cwd, launch: "\(shellQuote(codex.path)) resume", id: id)
     }
 
-    private static func resumeInTerminal(_ command: String, io: JumpIO) {
+    private static func resumeInTerminal(_ command: String, io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
         let plan = resumePlan(terminalRunning: io.terminalRunning())
         io.trace("resume: route=terminal-window plan=\(plan)")
         io.run(osascript, ["-e", resumeScript(plan, command: command)]) { code, output in
-            if code != 0 { io.log("Terminal resume failed (\(code)): \(output)") }
+            // Terminal reports delivery of the command, before the interactive shell runs it.
+            guard code != 0 else { return completion(nil) }
+            io.log("Terminal resume failed (\(code)): \(output)")
+            completion(output.contains("(-1743)") ? .automationDenied : .terminalLaunchFailed)
         }
     }
 

@@ -26,8 +26,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var server: EventServer?
     private var island: IslandController?
     private var hotKey: HotKey?
-    private var phoneAlerts: PhoneAlerts?
-    private var phoneAlertsWindow: PhoneAlertsWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
@@ -56,35 +54,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.server = server
 
         history.start()
-        let phoneAlerts = PhoneAlerts()
-        self.phoneAlerts = phoneAlerts
         store.onRemove = { [weak self] id in
             self?.history.refresh(touched: id)
             self?.island?.sessionRemoved(id)
-            self?.phoneAlerts?.sessionRemoved(id)
         }
 
         let island = IslandController(store: store, history: history, taskUsage: usage)
-        island.openPhoneAlerts = { [weak self] in self?.showPhoneAlerts() }
         island.show()
         self.island = island
-        let islandTransition = store.onTransition
-        store.onTransition = { [weak phoneAlerts] session, old in
-            islandTransition?(session, old)
-            phoneAlerts?.transition(session, from: old)
-        }
 
         let hotKey = HotKey { [weak island] in island?.hotKeyPressed() }
         hotKey.register()
         self.hotKey = hotKey
 
         store.startHousekeeping()
-    }
-
-    @MainActor
-    private func showPhoneAlerts() {
-        guard let phoneAlerts else { return }
-        if phoneAlertsWindow == nil { phoneAlertsWindow = PhoneAlertsWindow(alerts: phoneAlerts) }
-        phoneAlertsWindow?.open()
     }
 }

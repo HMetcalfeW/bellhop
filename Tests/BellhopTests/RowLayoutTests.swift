@@ -5,8 +5,10 @@ import Testing
 /// Title and meta: the title wins its line; the meta sits beside it, shrinks, then drops to its
 /// own line. Fake measures (7 pt a character for the title, 5 for the meta) keep the numbers plain.
 private func plan(title: String = "Landing page hero animation", model: String? = "Sonnet 5.5",
-                  folder: String? = "site", branch: String? = "hero-motion", width: CGFloat) -> RowText.MetaPlan {
-    RowText.metaPlan(title: title, harness: "Claude Code", model: model, folder: folder, branch: branch, width: width,
+                  folder: String? = "site", branch: String? = "hero-motion",
+                  keepsFolder: Bool = false, width: CGFloat) -> RowText.MetaPlan {
+    RowText.metaPlan(title: title, harness: "Claude Code", model: model, folder: folder, branch: branch,
+                     keepsFolder: keepsFolder, width: width,
                      measureTitle: { CGFloat($0.count) * 7 }, measureMeta: { CGFloat($0.count) * 5 })
 }
 
@@ -29,6 +31,22 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(plan(width: w1 - 1) == RowText.MetaPlan(parts: essential, placement: .inline))
         let w2 = titleWidth + RowText.metaGap + metaWidth(essential)
         #expect(plan(width: w2) == RowText.MetaPlan(parts: essential, placement: .inline))
+    }
+
+    @Test func theDistinguishingFolderMovesBelowInsteadOfDisappearing() {
+        let width = titleWidth + RowText.metaGap + metaWidth(Array(full.prefix(2)))
+        #expect(plan(keepsFolder: true, width: width) == RowText.MetaPlan(parts: full, placement: .below, fullFolder: "site"))
+    }
+
+    @Test(arguments: ["service-platform-integration-production-east/src", "service-platform-integration-production-west/src"])
+    func longDistinguishingFoldersKeepFullTextAtAnyWidth(folder: String) {
+        for width: CGFloat in [100, 700] {
+            let result = plan(folder: folder, keepsFolder: true, width: width)
+            #expect(result.placement == (width == 100 ? .below : .inline))
+            #expect(result.fullFolder == folder)
+            #expect(result.text.contains(folder))
+            #expect(plan(folder: folder, width: width).fullFolder == nil)
+        }
     }
 
     @Test func whenHarnessAndModelStillDoNotFitBesideTheTitleTheMetaGetsItsOwnLine() {
@@ -134,6 +152,26 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(p.parts.prefix(2).joined(separator: " · ") == RowText.harnessText(s), "harness and model are kept")
         #expect(Metrics.rowHeight(s, labels: labels) == Metrics.rowBase + Metrics.metaLine)
         #expect(Metrics.rowHeight(s, peek: true, labels: labels) == Metrics.rowBase + Metrics.metaLine)
+    }
+
+    @Test func equalTitlesKeepDistinguishingFoldersInLiveRowsAndInPeek() {
+        var api = long()
+        api.cwd = "/work/api/src"
+        var web = AgentSession(id: "l2", at: t0)
+        web.cwd = "/work/web/src"
+        web.title = api.title
+        web.model = api.model
+        let labels = RowLabels([api, web])
+        for peek in [false, true] {
+            let apiPlan = RowMeasure.plan(api, labels: labels, peek: peek)
+            let webPlan = RowMeasure.plan(web, labels: labels, peek: peek)
+            #expect(apiPlan.parts.contains("api/src"))
+            #expect(webPlan.parts.contains("web/src"))
+        }
+        let frozen = FrozenOrder(Metrics.groups([api]))
+        let frozenPlan = RowMeasure.plan(api, labels: labels, peek: false, frozen: frozen)
+        #expect(frozenPlan.parts.contains("api/src"))
+        #expect(frozenPlan.placement == frozen.placements[api.id])
     }
 
     @Test func aShortTitleKeepsTheMetaBesideItAndTheRowAtItsUsualHeight() {

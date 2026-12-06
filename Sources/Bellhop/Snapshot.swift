@@ -13,8 +13,7 @@ enum Snapshot {
             try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
             for old in ["4-empty-no-hooks.png"] { try? FileManager.default.removeItem(at: out.appendingPathComponent(old)) }
 
-            AgentIcons.shared.enabled = localIcons
-            if localIcons { for agent in ["claude", "codex"] { AgentIcons.shared.resolveNow(agent: agent) } }
+            configureIcons(localIcons: localIcons)
 
             let full = demoStore()
             let working = demoStore(only: ["d1"])
@@ -24,6 +23,7 @@ enum Snapshot {
             let recent = HistoryStore(preview: Array(demoHistory().prefix(5)))
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
+            let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
             struct Shot {
                 var name: String
                 var store: SessionStore
@@ -35,14 +35,17 @@ enum Snapshot {
                 var historyOpen = false
                 var freezeBeforeQuestion = false
                 var recovery: JumpIssue? = nil
+                var recentRecovery = false
                 var finderQuery: String? = nil
                 var newTask = false
+                var usage: UsageDemo? = nil
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
                 Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
                 Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
+                Shot(name: "3-expanded-distinct-folder-paths", store: demoMatchingFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
@@ -54,12 +57,16 @@ enum Snapshot {
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
+                Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
+                     recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
                 Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
-            ]
+            ] + UsageDemo.allCases.map {
+                Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
+            }
             for shot in shots {
                 let ui = IslandUI()
                 ui.notch = CGSize(width: 200, height: 37)
@@ -69,20 +76,24 @@ enum Snapshot {
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
                 ui.historyOpen = shot.historyOpen
-                let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
                 if let query = shot.finderQuery {
                     ui.finderOpen = true
                     ui.finderQuery = query
                     ui.newTaskModel = NewTaskModel()
                 }
+                if let demo = shot.usage {
+                    ui.newTaskModel = NewTaskModel()
+                    ui.taskUsage = demoUsage(demo, now: referenceDate)
+                }
                 if shot.newTask {
                     ui.newTaskOpen = true
                     ui.newTaskModel = .demo()
-                    ui.taskUsage = demoUsage(now: referenceDate)
+                    ui.taskUsage = demoUsage(.fresh, now: referenceDate)
                 }
                 let sessions = shot.store.ordered
-                if let issue = shot.recovery, let first = sessions.first {
-                    ui.jumpRecovery = JumpRecovery(sessionID: first.id, issue: issue)
+                if let issue = shot.recovery,
+                   let id = shot.recentRecovery ? shot.history.entries.first?.id : sessions.first?.id {
+                    ui.jumpRecovery = JumpRecovery(sessionID: id, issue: issue, isRecent: shot.recentRecovery)
                 }
                 if shot.freezeBeforeQuestion {
                     let before = sessions.map { session in
@@ -99,7 +110,7 @@ enum Snapshot {
                 let view = ZStack(alignment: .top) {
                     Backdrop().frame(width: w, height: h)
                     IslandView(store: shot.store, history: shot.history, ui: ui,
-                               referenceDate: shot.newTask ? referenceDate : nil)
+                               referenceDate: shot.newTask || shot.usage != nil ? referenceDate : nil)
                         .frame(width: w, height: h, alignment: .top)
                 }
                 .frame(width: w, height: h)
@@ -112,6 +123,12 @@ enum Snapshot {
             writeSettingsShots(out)
             print("Wrote snapshots to \(out.path)")
         }
+    }
+
+    /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
+    @MainActor static func configureIcons(localIcons: Bool, icons: AgentIcons = .shared) {
+        icons.enabled = localIcons
+        if localIcons { for agent in ["claude", "codex"] { icons.resolveNow(agent: agent) } }
     }
 
     @MainActor static func write(_ view: some View, _ url: URL) {
@@ -160,14 +177,21 @@ enum Snapshot {
 
     // MARK: Demo data
 
-    private static func demoUsage(now: Date) -> TaskUsage {
-        let usage = TaskUsage()
+    private enum UsageDemo: String, CaseIterable {
+        case missing, fresh, stale, enable
+    }
+
+    private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
+        let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
+                              claudeStatus: demo == .enable ? .absent : nil)
+        guard demo == .fresh || demo == .stale else { return usage }
+        let seenAt = now.addingTimeInterval(demo == .fresh ? -120 : -3600)
         for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] {
             let limits = [
                 LimitWindow(minutes: 300, used: used, reset: now.timeIntervalSince1970 + 8700),
                 LimitWindow(minutes: 10_080, used: used / 2, reset: now.timeIntervalSince1970 + 201_600)
             ].compactMap { $0 }
-            usage.record(UsageReading(windows: limits, seenAt: now.addingTimeInterval(-120)), for: harness)
+            usage.record(UsageReading(windows: limits, seenAt: seenAt), for: harness)
         }
         return usage
     }
@@ -258,6 +282,18 @@ enum Snapshot {
 
     static let longTitle = "Refactor the Codex hook installer to preserve user hooks and back up config"
 
+    static func demoMatchingFolders() -> SessionStore {
+        let store = SessionStore()
+        let now = Date().timeIntervalSince1970
+        for (project, tty) in [("api", "ttys001"), ("web", "ttys002")] {
+            let cwd = demoRoot.appendingPathComponent("\(project)/src").path
+            store.ingest(["ts": now, "tty": tty, "env": demoEnv,
+                          "event": ["session_id": project, "hook_event_name": "SessionStart", "cwd": cwd,
+                                    "session_title": "Fix the parser", "model": "claude-sonnet-5-5"]], replay: true)
+        }
+        return store
+    }
+
     /// A title that fills the column, with folder and branch to fit beside it: the meta has to
     /// move under the title, and a plainly long one next to it.
     static func demoLongTitleStore() -> SessionStore {
@@ -337,33 +373,25 @@ enum Snapshot {
 }
 
 extension Snapshot {
-    /// The five settings pages, each `SettingsView` in the island's surface at the settings size.
+    /// The settings pages and their states, each `SettingsView` in the island's surface at the settings size.
     @MainActor static func writeSettingsShots(_ out: URL) {
-        let slot = SoundSlot(bucket: "codex", moment: .finished)
-        let shots: [(name: String, route: SettingsRoute, tab: PickerTab)] = [
-            ("settings-main", .main, .builtin),
-            // Bottle is this slot's default, so the tone list shows a selected row.
-            ("settings-builtin", .picker(SoundSlot(bucket: "other", moment: .finished)), .builtin),
-            ("settings-library", .picker(slot), .library("appleMusic")),
-            ("settings-search", .picker(slot), .search),
-            ("settings-clip", .clip(slot), .builtin),
-        ]
-        for shot in shots {
+        for shot in SettingsDemoState.allCases {
             let ui = IslandUI()
             ui.notch = CGSize(width: 200, height: 37)
             ui.mode = .expanded
+            ui.hovered = shot.hover.map { .settings($0) }
             let frame = SettingsView.bodySize(notch: ui.notch)
             let w: CGFloat = 760
             let h = frame.height + 60
             let view = ZStack(alignment: .top) {
                 Backdrop().frame(width: w, height: h)
-                SettingsIslandFrame(model: SettingsModel.demo(route: shot.route, tab: shot.tab), ui: ui)
+                SettingsIslandFrame(model: SettingsModel.demo(shot), ui: ui)
                     .frame(width: w, height: h, alignment: .top)
             }
             .frame(width: w, height: h)
             .environment(\.colorScheme, .dark)
             .environment(\.bellhopSnapshot, true)
-            write(view, out.appendingPathComponent("\(shot.name).png"))
+            write(view, out.appendingPathComponent("\(shot.fileName).png"))
         }
     }
 }

@@ -18,9 +18,22 @@ import Testing
         #expect(missing.status == .missing && missing.headroom == nil)
         #expect(fresh.status == .fresh && fresh.headroom == 18)
         #expect(UsageSummary(reading: reading, failure: nil, now: at(-30)).status == .fresh)
-        #expect(UsageLabel.window(window, now: now).hasPrefix("Week 18% left · resets in "))
         #expect(stale.status == .stale && stale.headroom == nil && stale.windows == [window])
         #expect(expired.status == .reset && expired.headroom == nil && expired.windows.isEmpty)
+    }
+
+    @Test func usageWindowProvidesSeparateLinesAndAFullLabel() throws {
+        let now = at(0)
+        let weekly = try #require(LimitWindow(minutes: 10_080, used: 82, reset: at(8700).timeIntervalSince1970))
+        let unknown = try #require(LimitWindow(minutes: 300, used: 99.5, reset: nil))
+        let knownLabel = UsageLabel.window(weekly, now: now)
+        #expect(knownLabel.remaining == "Week 18% left")
+        #expect(knownLabel.reset == "resets in 2h 25m")
+        #expect(knownLabel.full == "Week 18% left · resets in 2h 25m")
+        let unknownLabel = UsageLabel.window(unknown, now: now)
+        #expect(unknownLabel.remaining == "5h <1% left")
+        #expect(unknownLabel.reset == "reset unknown")
+        #expect(unknownLabel.full == "5h <1% left · reset unknown")
     }
 
     @Test func claudeRateLimitFailureExpiresAndClearsAfterSuccess() {

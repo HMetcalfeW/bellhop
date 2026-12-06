@@ -20,10 +20,12 @@ final class TaskUsage {
     @ObservationIgnored private let hook: URL
     @ObservationIgnored private let worker = DispatchQueue(label: "bellhop.usage", qos: .utility)
 
-    init(codexRoot: URL = CodexUsage.sessions, support: URL = Paths.support, hook: URL = Paths.hookBinary) {
+    init(codexRoot: URL = CodexUsage.sessions, support: URL = Paths.support, hook: URL = Paths.hookBinary,
+         claudeStatus: ClaudeStatus? = nil) {
         self.codexRoot = codexRoot
         usageDirectory = support.appendingPathComponent("usage", isDirectory: true)
         self.hook = hook
+        self.claudeStatus = claudeStatus
     }
 
     func refresh() {

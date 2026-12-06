@@ -514,6 +514,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let controller: IslandController
         let pointer = PointerBox()
         let output = RecordingOutput()
+        /// The island's delayed closes, held until a test fires them: no wall-clock timer decides these tests.
+        let closes = CloseQueue()
 
         var panel: IslandPanel { controller.islandPanel! }
         var ui: IslandUI { controller.ui }
@@ -532,6 +534,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
             c.sounds = SoundPlayer(store: store, library: library, output: output)
             let pointer = pointer
             c.pointerLocation = { pointer.location }
+            let closes = closes
+            c.scheduleClose = { _, work in closes.add(work) }
             c.buildWindow()
             c.islandPanel?.ordersFront = false
             pointer.location = away
@@ -551,6 +555,18 @@ private func url(_ s: String) -> URL { URL(string: s)! }
     }
 
     private final class PointerBox { var location = Rig.farAway }
+
+    /// Delayed closes that were scheduled and not cancelled since. `fire()` runs them now.
+    private final class CloseQueue {
+        private var works: [DispatchWorkItem] = []
+        func add(_ work: DispatchWorkItem) { works.append(work) }
+        var pending: Int { works.filter { !$0.isCancelled }.count }
+        func fire() {
+            let due = works.filter { !$0.isCancelled }
+            works = []
+            for work in due { work.perform() }
+        }
+    }
 
     // Generous: other main-actor suites in the same run can hold the main queue for seconds.
     private func eventually(_ timeout: TimeInterval = 10, _ done: () -> Bool) async -> Bool {
@@ -699,7 +715,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
     // Holds and the leave timer.
 
-    @Test func aHoldThatEndsWithThePointerOutsideCollapsesTheIsland() async {
+    @Test func aHoldThatEndsWithThePointerOutsideCollapsesTheIsland() {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
         rig.controller.perform(.settings(.open))
@@ -711,16 +727,16 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.pointer.location = rig.away
         rig.controller.refreshPointer()
         #expect(!rig.ui.hovering)
-        let closedWhileHeld = await eventually(0.8) { rig.ui.mode == .collapsed }
-        #expect(!closedWhileHeld, "text focus holds the island open")
+        rig.closes.fire()
+        #expect(rig.ui.mode != .collapsed, "text focus holds the island open")
 
         rig.model.setTextFocused(false)
-        let closed = await eventually { rig.ui.mode == .collapsed }
-        #expect(closed, "the hold ended with the pointer outside: the leave timer ran")
+        rig.closes.fire()
+        #expect(rig.ui.mode == .collapsed, "the hold ended with the pointer outside: the leave timer ran")
         #expect(!rig.ui.settingsOpen)
     }
 
-    @Test func leavingWithoutAHoldClosesTheIsland() async {
+    @Test func leavingWithoutAHoldClosesTheIsland() {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
         rig.controller.perform(.settings(.open))
@@ -728,13 +744,14 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.refreshPointer()
         rig.pointer.location = rig.away
         rig.controller.refreshPointer()
-        let closed = await eventually { rig.ui.mode == .collapsed }
-        #expect(closed)
+        #expect(rig.closes.pending > 0, "leaving schedules the close")
+        rig.closes.fire()
+        #expect(rig.ui.mode == .collapsed)
     }
 
     // Losing key (Cmd-Tab) drops the field's hold.
 
-    @Test func resigningKeyEndsTheTextHoldAndTheLeaveCloseRuns() async {
+    @Test func resigningKeyEndsTheTextHoldAndTheLeaveCloseRuns() {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
         rig.controller.perform(.settings(.open))
@@ -743,8 +760,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.panel.resignKey()
         #expect(!rig.model.textFocused)
         #expect(!rig.model.holdsOpen)
-        let closed = await eventually { rig.ui.mode == .collapsed }
-        #expect(closed, "the pointer is away, so the island closes after Cmd-Tab")
+        rig.closes.fire()
+        #expect(rig.ui.mode == .collapsed, "the pointer is away, so the island closes after Cmd-Tab")
     }
 
     @Test func resigningKeyKeepsADragHoldAndChangesNothingWithSettingsClosed() {

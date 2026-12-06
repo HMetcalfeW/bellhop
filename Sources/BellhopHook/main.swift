@@ -30,6 +30,10 @@ if args.count > 1 {
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
     case "status": exit(Installer.status())
+    case "await": Await.run(agent: "claude")
+    case "codex-await": Await.run(agent: "codex")
+    case "approve-install": exit(Installer.approve(install: true, agent: args.count > 2 ? args[2] : ""))
+    case "approve-uninstall": exit(Installer.approve(install: false, agent: args.count > 2 ? args[2] : ""))
     case "help", "--help", "-h":
         print("""
         bellhop-hook: forwards Claude Code hook events to Bellhop.

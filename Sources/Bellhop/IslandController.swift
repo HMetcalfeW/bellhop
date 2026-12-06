@@ -133,7 +133,9 @@ final class IslandController: NSObject {
     var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
         Jumper.jump(to: session, completion: completion)
     }
-    var runResume: (HistoryEntry) -> Void = { Jumper.resume($0) }
+    var runResume: (HistoryEntry, @escaping (JumpIssue?) -> Void) -> Void = { entry, completion in
+        Jumper.resume(entry, completion: completion)
+    }
     /// Resumes a live Codex row whose terminal closed, after looking for its TUI once more.
     var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
         Jumper.resumeClosed(session, completion: completion)
@@ -142,14 +144,13 @@ final class IslandController: NSObject {
     var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
     /// Opens the Automation pane of System Settings and says whether it was handed over.
     var openAutomationSettings: (URL) -> Bool = { NSWorkspace.shared.open($0) }
-    /// Runs a delayed close. Tests replace it to fire the close without waiting.
+    /// Runs a delayed close (the island's collapse and a peek's fuse). Tests replace it to fire the close without waiting.
     var scheduleClose: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
     var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
-    var openPhoneAlerts: (() -> Void)?
     /// Receives every `.settings` target. Nil until the window is built or `wireSettings()` runs; settings controls do nothing before.
     var settingsAction: ((SettingsAction) -> Void)?
     /// The settings state the island's settings view reads. Nil until the first gear press (or `wireSettings()`).
@@ -423,11 +424,7 @@ final class IslandController: NSObject {
             jump(s)
         case .resume(let id):
             guard let h = history.entries.first(where: { $0.id == id }) else { return }
-            jumpAttempt = nil
-            ui.jumpRecovery = nil
-            set(.collapsed)
-            // One runloop turn later, so the close spring commits first.
-            DispatchQueue.main.async { [runResume] in runResume(h) }
+            resume(id: id, isRecent: true) { [runResume] in runResume(h, $0) }
         case .installHooks:
             installHooks()
         case .showMore:
@@ -449,10 +446,16 @@ final class IslandController: NSObject {
         case .newTask(let action):
             performNewTask(action)
         case .retryJump:
-            guard !ui.settingsOpen, let recovery = ui.jumpRecovery, let session = store.sessions[recovery.sessionID] else { return }
-            jump(session)
+            guard !ui.settingsOpen, let recovery = ui.jumpRecovery,
+                  recovery.buttons(canRetry: recovery.canRetry(store: store, history: history))
+                    .contains(where: { $0.target == .retryJump }) else { return }
+            if let session = store.sessions[recovery.sessionID] {
+                jump(session)
+            } else if recovery.isRecent {
+                perform(.resume(recovery.sessionID))
+            }
         case .resumeClosedSession:
-            guard !ui.settingsOpen, let recovery = ui.jumpRecovery, recovery.issue == .codexTerminalClosed,
+            guard !ui.settingsOpen, let recovery = ui.jumpRecovery, !recovery.isRecent, recovery.issue == .codexTerminalClosed,
                   let s = store.sessions[recovery.sessionID] else { return }
             guard codexAvailable() else {
                 JumpLog.notice("jump session=\(s.id): no codex command to resume with")
@@ -460,18 +463,7 @@ final class IslandController: NSObject {
                 return
             }
             JumpLog.notice("jump session=\(s.id): resuming a closed Codex terminal")
-            jumpAttempt = nil
-            ui.jumpRecovery = nil
-            set(.collapsed)
-            // One runloop turn later, so the close spring commits first.
-            DispatchQueue.main.async { [weak self] in
-                self?.runResumeClosed(s) { issue in
-                    // Nothing was resumed: put the notice back, now saying why.
-                    guard let self, let issue, self.ui.jumpRecovery == nil else { return }
-                    self.ui.jumpRecovery = JumpRecovery(sessionID: s.id, issue: issue)
-                    if self.ui.mode == .collapsed { self.set(.expanded, opener: .jumpRecovery) }
-                }
-            }
+            resume(id: s.id, isRecent: false) { [runResumeClosed] in runResumeClosed(s, $0) }
         case .automationSettings:
             guard !ui.settingsOpen, ui.jumpRecovery?.issue == .automationDenied else { return }
             if openAutomationSettings(Self.automationSettings) { set(.collapsed) }
@@ -703,7 +695,7 @@ final class IslandController: NSObject {
     /// A session left the store (dismissed or expired). A recovery notice for it has nothing left
     /// to act on, so it goes; then the peek is reconciled.
     func sessionRemoved(_ id: String) {
-        if ui.jumpRecovery?.sessionID == id {
+        if let recovery = ui.jumpRecovery, !recovery.isRecent, recovery.sessionID == id {
             ui.jumpRecovery = nil
             if recoveryPresentation == .afterPeek { recoveryPresentation = nil }
         }
@@ -750,34 +742,51 @@ final class IslandController: NSObject {
             self.finishPeek()
         }
         peekWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+        scheduleClose(duration, work)
     }
 
     // MARK: Actions
 
     func jump(_ s: AgentSession) {
-        let attempt = UUID()
-        jumpAttempt = attempt
-        ui.jumpRecovery = nil
-        set(.collapsed)
-
+        let attempt = beginJump()
         let run: (AgentSession) -> Void = { [weak self] session in
             guard let self, self.jumpAttempt == attempt else { return }
-            self.runJump(session) { [weak self] issue in
-                guard let self, self.jumpAttempt == attempt else { return }
-                self.jumpAttempt = nil
-                guard let issue else { return }
-                self.ui.jumpRecovery = JumpRecovery(sessionID: session.id, issue: issue)
-                switch self.ui.mode {
-                case .collapsed: self.set(.expanded, opener: .jumpRecovery)
-                case .peek: self.recoveryPresentation = .afterPeek
-                case .expanded: break
-                }
-            }
+            self.runJump(session, self.jumpCompletion(attempt, sessionID: session.id))
         }
         if store.deferJumpIfNeeded(s.id, completion: run) { return }
         // One runloop turn later, so the close spring commits first.
         DispatchQueue.main.async { run(s) }
+    }
+
+    private func resume(id: String, isRecent: Bool, run: @escaping (@escaping (JumpIssue?) -> Void) -> Void) {
+        let attempt = beginJump()
+        // One runloop turn later, so the close spring commits first.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.jumpAttempt == attempt else { return }
+            run(self.jumpCompletion(attempt, sessionID: id, isRecent: isRecent))
+        }
+    }
+
+    private func beginJump() -> UUID {
+        let attempt = UUID()
+        jumpAttempt = attempt
+        ui.jumpRecovery = nil
+        set(.collapsed)
+        return attempt
+    }
+
+    private func jumpCompletion(_ attempt: UUID, sessionID: String, isRecent: Bool = false) -> (JumpIssue?) -> Void {
+        { [weak self] issue in
+            guard let self, self.jumpAttempt == attempt else { return }
+            self.jumpAttempt = nil
+            guard let issue else { return }
+            self.ui.jumpRecovery = JumpRecovery(sessionID: sessionID, issue: issue, isRecent: isRecent)
+            switch self.ui.mode {
+            case .collapsed: self.set(.expanded, opener: .jumpRecovery)
+            case .peek: self.recoveryPresentation = .afterPeek
+            case .expanded: break
+            }
+        }
     }
 
     func installHooks() {
@@ -994,7 +1003,7 @@ final class IslandController: NSObject {
             if recent.more { rows.append(.showMore) }
         }
         if let recovery = ui.jumpRecovery {
-            rows += recovery.buttons(canRetry: store.sessions[recovery.sessionID] != nil).map(\.target)
+            rows += recovery.buttons(canRetry: recovery.canRetry(store: store, history: history)).map(\.target)
             rows.append(.dismissJumpRecovery)
         }
         return rows
@@ -1046,7 +1055,8 @@ final class IslandController: NSObject {
            !ui.targets.contains(where: { $0.target == .jump(id) && region.intersects($0.rect) }) { return }
         // The notice's Retry and Resume buttons go with the session they act on, so they cannot take the highlight.
         let noticeButtons: [IslandTarget] = [.retryJump, .resumeClosedSession]
-        let left = rows.filter { !(noticeButtons.contains($0) && ui.jumpRecovery?.sessionID == id) }
+        let ownsRecovery = ui.jumpRecovery.map { !$0.isRecent && $0.sessionID == id } ?? false
+        let left = rows.filter { !(noticeButtons.contains($0) && ownsRecovery) }
         guard let from = left.firstIndex(of: .jump(id)) else { return }
         let neighbour = left.indices.contains(from + 1) ? left[from + 1] : (from > 0 ? left[from - 1] : nil)
         dismissSession(id)
@@ -1119,7 +1129,6 @@ final class IslandController: NSObject {
         item("Remove Codex Hooks", #selector(menuCodexUninstall), enabled: codex.installed)
         menu.addItem(.separator())
         item("Play Sounds", #selector(menuSound), on: soundStore.settings.enabled)
-        if openPhoneAlerts != nil { item("Phone Alerts…", #selector(menuPhoneAlerts)) }
         item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
         item("Open at Login", #selector(menuLogin), on: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
@@ -1143,8 +1152,6 @@ final class IslandController: NSObject {
     @objc private func menuCodexUninstall() { codexHooks.uninstall() }
 
     @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
-
-    @objc private func menuPhoneAlerts() { openPhoneAlerts?() }
 
     @objc private func menuHover() { Prefs.hoverOpen.toggle() }
 

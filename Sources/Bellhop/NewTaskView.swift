@@ -2,11 +2,18 @@ import BellhopSupport
 import SwiftUI
 
 enum UsageLabel {
-    static func window(_ limit: LimitWindow, now: Date) -> String {
+    struct Window {
+        let remaining: String
+        let reset: String
+
+        var full: String { "\(remaining) · \(reset)" }
+    }
+
+    static func window(_ limit: LimitWindow, now: Date) -> Window {
         let remaining = max(0, 100 - min(max(limit.used, 0), 100))
         let percent = remaining > 0 && remaining < 1 ? "<1%" : "\(Int(remaining))%"
-        let reset = limit.resetsAt.map { " · resets in \(duration($0.timeIntervalSince(now)))" } ?? " · reset unknown"
-        return "\(durationLabel(limit.minutes)) \(percent) left\(reset)"
+        let reset = limit.resetsAt.map { "resets in \(duration($0.timeIntervalSince(now)))" } ?? "reset unknown"
+        return Window(remaining: "\(durationLabel(limit.minutes)) \(percent) left", reset: reset)
     }
 
     static func detail(_ summary: UsageSummary, now: Date) -> String {
@@ -54,9 +61,15 @@ struct UsageStrip: View {
                         Text("Rate limit reported").foregroundStyle(Phase.error.tint)
                     } else {
                         ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
-                            Text(UsageLabel.window(limit, now: now))
-                                .foregroundStyle(limit.used >= 100 ? Phase.error.tint : limit.used >= 80 ? Phase.attention.tint
-                                                 : Theme.text2.color(increased: false))
+                            let label = UsageLabel.window(limit, now: now)
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(label.remaining)
+                                    .foregroundStyle(limit.used >= 100 ? Phase.error.tint : limit.used >= 80 ? Phase.attention.tint
+                                                     : Theme.text2.color(increased: false))
+                                Text(label.reset).foregroundStyle(Theme.text3)
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(label.full)
                         }
                     }
                     Spacer(minLength: 0)
@@ -177,7 +190,7 @@ struct NewTaskView: View {
                 Text("Rate limit reported").foregroundStyle(Phase.error.tint)
             } else {
                 ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
-                    Text(UsageLabel.window(limit, now: now)).foregroundStyle(Theme.text2)
+                    Text(UsageLabel.window(limit, now: now).full).foregroundStyle(Theme.text2)
                 }
             }
             Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
