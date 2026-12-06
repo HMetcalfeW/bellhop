@@ -5,7 +5,7 @@ import SwiftUI
 
 /// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
 enum Opener: String {
-    case click, hover, hotKey, peek
+    case click, hover, hotKey, peek, jumpRecovery
 }
 
 final class IslandPanel: NSPanel {
@@ -103,7 +103,9 @@ final class IslandController: NSObject {
     let codexHooks: CodexHooks
 
     /// External actions, replaceable in tests. The defaults are the real, non-blocking ones.
-    var runJump: (AgentSession) -> Void = { Jumper.jump(to: $0) }
+    var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
+        Jumper.jump(to: session, completion: completion)
+    }
     var runResume: (HistoryEntry) -> Void = { Jumper.resume($0) }
     var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
     /// Pops the settings menu up. Nil means under the gear; tests replace it.
@@ -128,6 +130,10 @@ final class IslandController: NSObject {
     /// True while a peek has a close scheduled; a peek held open by the pointer has none.
     var peekFuseArmed: Bool { peekWork != nil }
     private var openWork: DispatchWorkItem?
+    private var jumpAttempt: UUID?
+    private enum RecoveryPresentation { case afterPeek, passive }
+    private var recoveryPresentation: RecoveryPresentation?
+    private static let automationSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
 
     /// The island's frame and the mode actually shown. Set synchronously when the mode changes,
     /// so the hit region is right at once; the view's report keeps it current afterwards.
@@ -327,7 +333,7 @@ final class IslandController: NSObject {
     func perform(_ t: IslandTarget) {
         switch t {
         case .open:
-            if ui.mode != .expanded { set(.expanded, opener: .click) }
+            if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
         case .jump(let id):
             guard let s = store.sessions[id] else {
                 JumpLog.notice("jump session=\(id): no such live session")
@@ -337,6 +343,8 @@ final class IslandController: NSObject {
             jump(s)
         case .resume(let id):
             guard let h = history.entries.first(where: { $0.id == id }) else { return }
+            jumpAttempt = nil
+            ui.jumpRecovery = nil
             set(.collapsed)
             // One runloop turn later, so the close spring commits first.
             DispatchQueue.main.async { [runResume] in runResume(h) }
@@ -357,6 +365,15 @@ final class IslandController: NSObject {
             } else if action == .open {
                 showSettingsMenu()
             }
+        case .retryJump:
+            guard let recovery = ui.jumpRecovery, let session = store.sessions[recovery.sessionID] else { return }
+            jump(session)
+        case .automationSettings:
+            guard ui.jumpRecovery?.issue == .automationDenied else { return }
+            if NSWorkspace.shared.open(Self.automationSettings) { set(.collapsed) }
+        case .dismissJumpRecovery:
+            ui.jumpRecovery = nil
+            if recoveryPresentation == .passive { set(.collapsed) }
         }
     }
 
@@ -442,6 +459,10 @@ final class IslandController: NSObject {
 
     private func apply(_ mode: IslandMode, opener: Opener, byLeave: Bool) {
         let previous = ui.mode
+        let wasPassive = recoveryPresentation == .passive
+        if mode != .peek || wasPassive {
+            recoveryPresentation = opener == .jumpRecovery ? .passive : nil
+        }
         collapseWork?.cancel()
         collapseWork = nil
         if mode != .peek {
@@ -468,16 +489,19 @@ final class IslandController: NSObject {
         } else if mode != previous || opener == .peek {
             openedAt = now
         }
-        updateKeyFocus(mode: mode, previous: previous, opener: opener)
+        updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
+        if recoveryPresentation == .passive, !ui.hovering {
+            scheduleCollapse(after: Motion.jumpRecoveryDwell, byLeave: false)
+        }
         if mode != .collapsed, mode != previous || opener == .peek { logOpen(opener) }
     }
 
     /// Takes key focus when a click or the hot key opens the island, and hands it back on close.
     /// The panel is non-activating, so the terminal stays the active app throughout.
-    private func updateKeyFocus(mode: IslandMode, previous: IslandMode, opener: Opener) {
+    private func updateKeyFocus(mode: IslandMode, previous: IslandMode, opener: Opener, wasPassive: Bool) {
         guard let panel else { return }
         if mode == .collapsed {
             guard panel.keyAllowed || panel.isKeyWindow else { return }
@@ -485,7 +509,7 @@ final class IslandController: NSObject {
             // Ordering out and back in gives key to the active app's window again.
             panel.orderOut(nil)
             panel.orderFrontRegardless()
-        } else if mode != previous {
+        } else if mode != previous || wasPassive {
             panel.keyAllowed = KeyPolicy.canBeKey(opener: opener, mode: mode)
             if panel.keyAllowed { panel.makeKey() }
         }
@@ -520,7 +544,11 @@ final class IslandController: NSObject {
         collapseWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.ui.hovering, self.ui.mode != .collapsed else { return }
-            self.apply(.collapsed, opener: .click, byLeave: byLeave)
+            if self.ui.mode == .peek {
+                self.finishPeek(byLeave: byLeave)
+            } else {
+                self.apply(.collapsed, opener: .click, byLeave: byLeave)
+            }
         }
         collapseWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -537,7 +565,8 @@ final class IslandController: NSObject {
             return
         }
         if let moment = SoundMoment(phase: new, from: old) { sounds.play(agent: s.agent, moment: moment) }
-        guard ui.mode != .expanded else { return }
+        let urgent = new == .attention || new == .error
+        if ui.mode == .expanded, recoveryPresentation != .passive || !urgent { return }
 
         let t = now
         if ui.mode == .peek, ui.peekID == s.id {
@@ -563,7 +592,15 @@ final class IslandController: NSObject {
         if let next = fresh.first {
             presentPeek(next, at: now)
         } else if store.sessions[id] == nil || !ui.hovering {
-            set(.collapsed)
+            finishPeek()
+        }
+    }
+
+    private func finishPeek(byLeave: Bool = false) {
+        if recoveryPresentation == .afterPeek {
+            set(.expanded, opener: .jumpRecovery)
+        } else {
+            apply(.collapsed, opener: .click, byLeave: byLeave)
         }
     }
 
@@ -583,7 +620,7 @@ final class IslandController: NSObject {
         }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.ui.mode == .peek, !self.ui.hovering else { return }
-            self.set(.collapsed)
+            self.finishPeek()
         }
         peekWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
@@ -592,10 +629,28 @@ final class IslandController: NSObject {
     // MARK: Actions
 
     func jump(_ s: AgentSession) {
+        let attempt = UUID()
+        jumpAttempt = attempt
+        ui.jumpRecovery = nil
         set(.collapsed)
-        if store.deferJumpIfNeeded(s.id, completion: { [runJump] in runJump($0) }) { return }
+
+        let run: (AgentSession) -> Void = { [weak self] session in
+            guard let self, self.jumpAttempt == attempt else { return }
+            self.runJump(session) { [weak self] issue in
+                guard let self, self.jumpAttempt == attempt else { return }
+                self.jumpAttempt = nil
+                guard let issue else { return }
+                self.ui.jumpRecovery = JumpRecovery(sessionID: session.id, issue: issue)
+                switch self.ui.mode {
+                case .collapsed: self.set(.expanded, opener: .jumpRecovery)
+                case .peek: self.recoveryPresentation = .afterPeek
+                case .expanded: break
+                }
+            }
+        }
+        if store.deferJumpIfNeeded(s.id, completion: run) { return }
         // One runloop turn later, so the close spring commits first.
-        DispatchQueue.main.async { [runJump] in runJump(s) }
+        DispatchQueue.main.async { run(s) }
     }
 
     func installHooks() {
@@ -604,17 +659,18 @@ final class IslandController: NSObject {
 
     // MARK: Keyboard and hot key
 
-    /// The global hot key: closes an expanded island, opens anything else as a click would.
+    /// Promote passive recovery to keyboard interaction before normal hot-key toggling.
     func hotKeyPressed() {
         triggerTime = now
-        set(KeyPolicy.hotKeyTarget(from: ui.mode), opener: .hotKey)
+        let target: IslandMode = recoveryPresentation == .passive ? .expanded : KeyPolicy.hotKeyTarget(from: ui.mode)
+        set(target, opener: .hotKey)
     }
 
     /// The rows the keyboard can reach, top to bottom as laid out and visible in the list.
     func keyRows() -> [IslandTarget] {
         ui.targets
-            .filter { KeyPolicy.isRow($0.target) && (ui.listRegion?.intersects($0.rect) ?? true) }
-            .sorted { $0.rect.minY < $1.rect.minY }
+            .filter { KeyPolicy.isRow($0.target) && (!$0.target.inList || (ui.listRegion?.intersects($0.rect) ?? true)) }
+            .sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
             .map(\.target)
     }
 

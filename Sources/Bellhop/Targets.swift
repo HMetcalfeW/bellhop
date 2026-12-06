@@ -15,6 +15,10 @@ enum IslandTarget: Hashable {
     case dismiss(String)   // removes a live session; the × on its row
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
 
+    case retryJump
+    case automationSettings
+    case dismissJumpRecovery
+
     /// The live session a row, or its ×, stands for.
     var sessionID: String? {
         switch self {
@@ -28,7 +32,7 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .resume, .installHooks, .showMore, .historyToggle, .dismiss: true
-        case .open: false
+        case .open, .retryJump, .automationSettings, .dismissJumpRecovery: false
         case .settings(let action): action.inList
         }
     }

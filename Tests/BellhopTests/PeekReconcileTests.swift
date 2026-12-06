@@ -31,7 +31,10 @@ private struct Rig {
         controller.soundStore = settings
         controller.soundLibrary = library
         controller.sounds = SoundPlayer(store: settings, library: library, output: RecordingOutput(), now: { 1000 })
-        controller.runJump = { jumps.value.append($0) }
+        controller.runJump = { session, completion in
+            jumps.value.append(session)
+            completion(nil)
+        }
         controller.connectStore()
         let controller = controller
         store.onRemove = { controller.reconcilePeek(after: $0) }
@@ -236,6 +239,39 @@ private struct Rig {
         #expect(rig.peeked == "b")
         #expect(!rig.controller.peekClock.isPaused)
         #expect(rig.controller.peekFuseArmed)
+    }
+}
+
+@MainActor
+@Suite struct JumpRecoveryPeekTests {
+    @Test func urgentPeekPreemptsPassiveRecovery() async {
+        let rig = Rig()
+        rig.start("source")
+        rig.controller.runJump = { _, complete in complete(.tabUnavailable) }
+        rig.controller.perform(.jump("source"))
+        await rig.turn()
+        #expect(rig.controller.ui.mode == .expanded)
+
+        rig.ask("urgent", at: 1)
+        #expect(rig.peeked == "urgent")
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "source")
+    }
+
+    @Test func failedJumpWaitsForTheInterveningPeekToEnd() async throws {
+        let rig = Rig()
+        rig.start("source")
+        var finish: ((JumpIssue?) -> Void)?
+        rig.controller.runJump = { _, complete in finish = complete }
+        rig.controller.perform(.jump("source"))
+        await rig.turn()
+        rig.ask("urgent", at: 1)
+        let completeJump = try #require(finish)
+        completeJump(.tabUnavailable)
+        #expect(rig.peeked == "urgent")
+
+        rig.answer("urgent", at: 2)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "source")
     }
 }
 

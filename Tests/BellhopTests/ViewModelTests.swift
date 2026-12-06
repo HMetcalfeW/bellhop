@@ -644,6 +644,29 @@ import Testing
         #expect(Metrics.bodySize(.expanded, ui, ss, hist).height == hidden.height + 3 * Metrics.historyRow)
     }
 
+    @Test func theRecoveryNoticeAndTheHistoryListAddUp() {
+        let ss = live(1)
+        let hist = entries(3)
+        let ui = IslandUI()
+        ui.historyOpen = true
+        let bare = Metrics.bodySize(.expanded, ui, ss, hist).height
+        ui.jumpRecovery = JumpRecovery(sessionID: "s0", issue: .tabUnavailable)
+        let both = Metrics.bodySize(.expanded, ui, ss, hist).height
+        #expect(both == bare + Metrics.jumpRecoveryHeight, "notice and open history stack")
+        // History hidden: the toggle row and the notice stack too.
+        ui.historyOpen = false
+        let hidden = Metrics.bodySize(.expanded, ui, ss, hist).height
+        ui.jumpRecovery = nil
+        #expect(hidden == Metrics.bodySize(.expanded, ui, ss, hist).height + Metrics.jumpRecoveryHeight)
+        // A list past the cap shares it with the notice: the island never outgrows the panel.
+        ui.historyOpen = true
+        ui.historyExpanded = true
+        ui.jumpRecovery = JumpRecovery(sessionID: "s0", issue: .tabUnavailable)
+        let crowd = live(8)
+        let full = Metrics.bodySize(.expanded, ui, crowd, entries(20)).height
+        #expect(full == ui.notch.height + Metrics.maxList + Metrics.footer)
+    }
+
     @Test func recentMetaLeadsWithTheHarnessAndShowsTheFolderOnlyWhenItVaries() {
         let home = "/Users/x"
         var list = entries(4, agents: ["claude", "claude", "claude", "codex"], cwd: "\(home)/Projects")
