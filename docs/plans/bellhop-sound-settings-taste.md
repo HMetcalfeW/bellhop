@@ -436,8 +436,9 @@ same name in section 9)
   item 2, and the status line now absent by default). If the quiet package added a test that pins
   one of them, update it in this package and list it under DEVIATIONS.
 - **R3. The list reaches the island's edge.** The list region grows by 36 pt. Check on device
-  that a click in the last 8 pt selects the row under it and that the corners outside the shape
-  stay click-through; the hit test already clips to the shape.
+  that a click in the last 8 pt selects the row under it. The controller's hit test uses the
+  body's rectangle, not the rounded shape, so about 4 by 2 pt at each bottom corner, outside the
+  shape, now selects the bottom row. Accepted (lead decision).
 - **R4. A very long clip name hides its artist on that row** (D14). The artist and the link still
   show in the editor and on shorter names, and the accessibility label always carries them. If
   the owner wants the attribution guaranteed on every row, the fix is a second line for such

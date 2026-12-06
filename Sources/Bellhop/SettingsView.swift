@@ -1050,6 +1050,8 @@ private struct SearchResultsList: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             case .searching:
                 SettingsNote(text: "Searching…")
+            case .failed:
+                EmptyView()  // the error is in the status line; no list note, no stale results
             case .done:
                 if search.results.isEmpty {
                     SettingsNote(text: "No previews for “\(search.term)”")

@@ -120,13 +120,10 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
 
     @Test(arguments: SettingsDemoState.allCases)
     func everyDemoStateRendersAtTheIslandSize(state: SettingsDemoState) throws {
-        let ui = notchUI()
-        let body = SettingsView.bodySize(notch: ui.notch)
-        let renderer = ImageRenderer(content: frame(SettingsModel.demo(state), ui))
-        renderer.scale = 1
-        let image = try #require(renderer.cgImage, "\(state) did not render")
-        #expect(CGFloat(image.width) == body.width + 2 * Metrics.ear(.expanded), "\(state) width")
-        #expect(CGFloat(image.height) == ui.notch.height + SettingsLayout.height, "\(state) height")
+        let body = SettingsView.bodySize(notch: notchUI().notch)
+        let px = try shot(state)
+        #expect(CGFloat(px.width) == body.width + 2 * Metrics.ear(.expanded), "\(state) width")
+        #expect(CGFloat(px.height) == pxNotch.height + SettingsLayout.height, "\(state) height")
     }
 
     @Test func theSettingsBodyIsTheExpandedWidthByTheSettingsHeight() {
@@ -259,17 +256,19 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
 
 // MARK: - The island's bottom edge (the list reaches it)
 
+// Each case hosts one live window. Layout is settled by polling for what the island publishes, not
+// by a fixed spin, so the main actor is held for as short a time as it needs.
 @MainActor @Suite struct SettingsListReachTests {
     init() { _ = TestEnv.support }
 
-    /// `IslandView` drawn live in an off-screen window, as the controller hosts it, and a controller
-    /// that holds what it published.
+    private let bottom = SettingsView.bodySize(notch: pxNotch).height
+
     private func controller(for model: SettingsModel) -> IslandController {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []))
         c.set(.expanded, opener: .click)
         let ui = c.ui
-        ui.notch = CGSize(width: 200, height: 37)
+        ui.notch = pxNotch
         ui.mode = .expanded
         ui.settingsOpen = true
         ui.settingsModel = model
@@ -280,29 +279,26 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let deadline = Date().addingTimeInterval(2)
+        while ui.targets.isEmpty, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        // One more turn so the list region, published in the same pass, has arrived.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         return c
     }
 
-    private var bottom: CGFloat { SettingsView.bodySize(notch: CGSize(width: 200, height: 37)).height }
-
-    @Test func theListRegionRunsToTheIslandsBottomEdge() throws {
+    @Test func aPointInTheLast4PointsResolvesToTheRowUnderIt() throws {
         let c = controller(for: SettingsModel.demo(route: .picker(slot), tab: .builtin))
         let region = try #require(c.ui.listRegion)
         #expect(abs(region.maxY - bottom) < 0.5, "the list ends at \(region.maxY), the island at \(bottom)")
-    }
-
-    @Test(arguments: [bottom0 - 1, bottom0 - 2, bottom0 - 3.5])
-    func aPointInTheLast4PointsResolvesToTheRowUnderIt(y: CGFloat) throws {
-        let c = controller(for: SettingsModel.demo(route: .picker(slot), tab: .builtin))
-        let region = try #require(c.ui.listRegion)
         let x = region.minX + 120
-        let hit = try #require(c.hit(CGPoint(x: x, y: y)), "nothing at y \(y)")
-        guard case .settings(let action) = hit else { Issue.record("\(hit) is not a settings control"); return }
-        #expect(action.inList, "\(action) is not a list row")
-        let frame = try #require(c.ui.targets.first { $0.target == hit })
-        #expect(frame.rect.contains(CGPoint(x: x, y: y)))
-        #expect(frame.rect.maxY >= y)
+        for y in [bottom - 1, bottom - 2, bottom - 3.5] {
+            let hit = try #require(c.hit(CGPoint(x: x, y: y)), "nothing at y \(y)")
+            guard case .settings(let action) = hit else { Issue.record("\(hit) is not a settings control"); return }
+            #expect(action.inList, "\(action) is not a list row")
+            let frame = try #require(c.ui.targets.first { $0.target == hit })
+            #expect(frame.rect.contains(CGPoint(x: x, y: y)))
+            #expect(frame.rect.maxY >= y)
+        }
     }
 
     @Test func aShortListLeavesItsEmptyFootToNothingUnderneath() throws {
@@ -313,32 +309,28 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - 2)) == nil)
     }
 
-    @Test func aNoticeTakesTheFootBackFromTheList() throws {
-        let model = SettingsModel.demo(.searchError)       // a picker holding a notice
-        let c = controller(for: model)
+    @Test func aNoticeTakesTheFootBackFromTheListAndTheMainPageHasNoList() throws {
+        let c = controller(for: SettingsModel.demo(.searchError))       // a picker holding a notice
         let region = try #require(c.ui.listRegion)
         let foot = SettingsMetrics.statusHeight + SettingsMetrics.pageInset
         #expect(abs(region.maxY - (bottom - foot)) < 0.5, "the list ends at \(region.maxY)")
         // Under the notice nothing is a list row any more.
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - 2)) == nil)
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - foot + 4)) == nil)
-    }
 
-    @Test func theMainPageHasNoListToReach() throws {
-        let c = controller(for: SettingsModel.demo(route: .main))
-        #expect(c.ui.listRegion == nil)
-        #expect(c.hit(CGPoint(x: 300, y: bottom - 2)) == nil)
+        let main = controller(for: SettingsModel.demo(route: .main))
+        #expect(main.ui.listRegion == nil)
+        #expect(main.hit(CGPoint(x: 300, y: bottom - 2)) == nil)
     }
 }
 
-private let bottom0 = SettingsView.bodySize(notch: CGSize(width: 200, height: 37)).height
-
 // MARK: - Pixels: the demo states drawn as the snapshots draw them
 
-private let pxScale = 2.0
 private let pxNotch = CGSize(width: 200, height: 37)
 
-private struct Shot {
+/// A render at 1 pixel per point. The scans are `nonisolated` and run through `scan`, off the main
+/// actor, so the pixel work does not hold up the main-actor tests that follow.
+private struct Shot: Sendable {
     let width: Int, height: Int
     private let bytes: [UInt8]
 
@@ -357,44 +349,53 @@ private struct Shot {
     }
 
     /// The pixel at a point (top-left origin, in points).
-    func at(_ x: CGFloat, _ y: CGFloat) -> (r: Int, g: Int, b: Int) {
-        let i = (Int(y * pxScale) * width + Int(x * pxScale)) * 4
+    nonisolated func at(_ x: CGFloat, _ y: CGFloat) -> (r: Int, g: Int, b: Int) {
+        let i = (Int(y) * width + Int(x)) * 4
         return (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
     }
 
-    /// Every pixel in `rect` (points) for which `test` holds, as points.
-    func pixels(in rect: CGRect, where test: ((r: Int, g: Int, b: Int)) -> Bool) -> [CGPoint] {
+    /// Points in `rect` whose largest channel less smallest is more than `limit`.
+    nonisolated func chroma(in rect: CGRect, over limit: Int) -> [CGPoint] {
         var found: [CGPoint] = []
-        for y in Int(rect.minY * pxScale)..<min(height, Int(rect.maxY * pxScale)) {
-            for x in Int(rect.minX * pxScale)..<min(width, Int(rect.maxX * pxScale)) {
-                let i = (y * width + x) * 4
-                if test((Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))) {
-                    found.append(CGPoint(x: (CGFloat(x) + 0.5) / pxScale, y: (CGFloat(y) + 0.5) / pxScale))
-                }
-            }
+        forEach(in: rect) { x, y, r, g, b in
+            if max(r, g, b) - min(r, g, b) > limit { found.append(CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(y) + 0.5)) }
         }
         return found
     }
 
-    func chroma(in rect: CGRect, over limit: Int) -> [CGPoint] {
-        pixels(in: rect) { max($0.r, $0.g, $0.b) - min($0.r, $0.g, $0.b) > limit }
+    nonisolated func brightest(in rect: CGRect) -> Int {
+        var best = 0
+        forEach(in: rect) { _, _, r, g, b in best = max(best, r, g, b) }
+        return best
     }
 
-    func brightest(in rect: CGRect) -> Int {
-        var best = 0
-        for p in pixels(in: rect, where: { _ in true }) {
-            let c = at(p.x, p.y)
-            best = max(best, c.r, c.g, c.b)
+    private nonisolated func forEach(in rect: CGRect, _ body: (Int, Int, Int, Int, Int) -> Void) {
+        for y in max(0, Int(rect.minY))..<min(height, Int(rect.maxY)) {
+            for x in max(0, Int(rect.minX))..<min(width, Int(rect.maxX)) {
+                let i = (y * width + x) * 4
+                body(x, y, Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+            }
         }
-        return best
+    }
+
+    /// Runs a scan off the main actor.
+    func scan<T: Sendable>(_ work: @escaping @Sendable (Shot) -> T) async -> T {
+        let copy = self
+        return await Task.detached { work(copy) }.value
     }
 }
 
-@MainActor private func shot(_ model: SettingsModel) throws -> Shot {
-    let view = frame(model, notchUI()).environment(\.colorScheme, .dark)
+/// Each state is rendered once for the whole run.
+@MainActor private var shotCache: [SettingsDemoState: Shot] = [:]
+
+@MainActor private func shot(_ state: SettingsDemoState) throws -> Shot {
+    if let cached = shotCache[state] { return cached }
+    let view = frame(SettingsModel.demo(state), notchUI()).environment(\.colorScheme, .dark)
     let renderer = ImageRenderer(content: view)
-    renderer.scale = pxScale
-    return Shot(try #require(renderer.cgImage))
+    renderer.scale = 1
+    let made = Shot(try #require(renderer.cgImage, "\(state) did not render"))
+    shotCache[state] = made
+    return made
 }
 
 @MainActor @Suite struct SettingsPixelTests {
@@ -426,7 +427,7 @@ private struct Shot {
     }
 
     @Test func aSlotRowDrawsItsMomentDotInTheMarkColumn() throws {
-        let px = try shot(SettingsModel.demo(route: .main))
+        let px = try shot(.main)
         for (section, _) in SoundAgent.buckets.enumerated() {
             for (row, moment) in SoundMoment.allCases.enumerated() {
                 let p = dot(section: section, row: row)
@@ -436,11 +437,12 @@ private struct Shot {
     }
 
     /// Colour sits only in 6 pt dots: every coloured pixel in the island body lies within 5 pt of a dot.
-    @Test func hueAppearsOnlyInsideSettingsDotsOnTheMainPage() throws {
-        let px = try shot(SettingsModel.demo(route: .main))
+    @Test func hueAppearsOnlyInsideSettingsDotsOnTheMainPage() async throws {
+        let px = try shot(.main)
         let dots = SoundAgent.buckets.indices.flatMap { s in SoundMoment.allCases.indices.map { dot(section: s, row: $0) } }
         #expect(dots.count == 9)
-        let coloured = px.chroma(in: body, over: 24)
+        let body = self.body
+        let coloured = await px.scan { $0.chroma(in: body, over: 24) }
         let strays = coloured.filter { p in !dots.contains { hypot($0.x - p.x, $0.y - p.y) <= 5 } }
         #expect(strays.isEmpty, "\(strays.count) coloured pixels outside a dot, first \(strays.prefix(3))")
         let lit = dots.filter { d in coloured.contains { hypot(d.x - $0.x, d.y - $0.y) <= 5 } }
@@ -452,9 +454,10 @@ private struct Shot {
         .libraryLoading, .libraryBlocked, .search, .searchIdle, .searchNone, .searchError,
         .clip, .clipLong, .clipLoading, .clipError, .clipNotice,
     ])
-    func theOtherPagesCarryExactlyOneDotAndItIsTheCrumbs(state: SettingsDemoState) throws {
-        let px = try shot(SettingsModel.demo(state))
-        let coloured = px.chroma(in: body, over: 24)
+    func theOtherPagesCarryExactlyOneDotAndItIsTheCrumbs(state: SettingsDemoState) async throws {
+        let px = try shot(state)
+        let body = self.body
+        let coloured = await px.scan { $0.chroma(in: body, over: 24) }
         #expect(!coloured.isEmpty, "\(state) has no dot")
         let xs = coloured.map(\.x), ys = coloured.map(\.y)
         let spread = max(xs.max()! - xs.min()!, ys.max()! - ys.min()!)
@@ -465,44 +468,49 @@ private struct Shot {
         #expect(close(px.at(centre.x, centre.y), to: Phase.yourTurn.tintHex), "\(state): the moment is Finished")
     }
 
-    @Test func aSilentRowHasNothingLitAtItsRightEdge() throws {
-        let px = try shot(SettingsModel.demo(route: .main))
-        // Other agents, Error: silent in the demo.
-        let silent = dot(section: 2, row: 2)
-        let strip = CGRect(x: ear + 500, y: silent.y - 12, width: 50, height: 24)
-        #expect(px.brightest(in: strip) < 16, "a silent slot has no play glyph")
-        // A slot with a sound does: the glyph ends at x 540.
-        let live = dot(section: 0, row: 0)
-        #expect(px.brightest(in: CGRect(x: ear + 500, y: live.y - 12, width: 50, height: 24)) > 80)
+    @Test func aSilentRowHasNothingLitAtItsRightEdge() async throws {
+        let px = try shot(.main)
+        // Other agents, Error: silent in the demo. A slot with a sound has a play glyph ending at x 540.
+        let silent = dot(section: 2, row: 2), live = dot(section: 0, row: 0), ear = self.ear
+        let (quiet, lit) = await px.scan { px in
+            (px.brightest(in: CGRect(x: ear + 500, y: silent.y - 12, width: 50, height: 24)),
+             px.brightest(in: CGRect(x: ear + 500, y: live.y - 12, width: 50, height: 24)))
+        }
+        #expect(quiet < 16, "a silent slot has no play glyph")
+        #expect(lit > 80, "the control: a slot with a sound does")
     }
 
-    @Test func aLoadingWaveformHasNoBarsAndNoFrame() throws {
-        let loading = try shot(SettingsModel.demo(.clipLoading))
-        let normal = try shot(SettingsModel.demo(.clip))
+    @Test func aLoadingWaveformHasNoBarsAndNoFrame() async throws {
+        let loading = try shot(.clipLoading)
+        let normal = try shot(.clip)
         // The well: below the heading (8 + 48) and its 8 pt gap, 112 pt tall.
         let well = CGRect(x: ear + 10, y: pxNotch.height + 64, width: 540, height: SettingsMetrics.waveformHeight)
-        #expect(loading.brightest(in: well) < 200, "no primary-level pixel while the peaks are coming")
-        #expect(normal.brightest(in: well) > 200, "the control: the loaded waveform has lit bars")
+        let idle = await loading.scan { $0.brightest(in: well) }
+        let loaded = await normal.scan { $0.brightest(in: well) }
+        #expect(idle < 200, "no primary-level pixel while the peaks are coming")
+        #expect(loaded > 200, "the control: the loaded waveform has lit bars")
     }
 
     /// SwiftUI gives a test no way to turn Increase Contrast on (`colorSchemeContrast` is read-only),
     /// so this pins what the canvas does take from the environment: its lit bars are the primary
     /// text level, whose Increase Contrast value is brighter (`MarkTests` pins the levels).
-    @Test func theWaveformsLitBarsAreThePrimaryTextLevel() throws {
-        let px = try shot(SettingsModel.demo(.clip))
+    @Test func theWaveformsLitBarsAreThePrimaryTextLevel() async throws {
+        let px = try shot(.clip)
         let window = CGRect(x: ear + 10 + 540 * 12.6 / 30, y: pxNotch.height + 64 + 40, width: 8, height: 30)
-        let lit = Double(px.brightest(in: window))
+        let lit = Double(await px.scan { $0.brightest(in: window) })
         #expect(abs(lit - Theme.text1.alpha(increased: false) * 255) <= 4, "a lit bar is \(lit)")
         #expect(Theme.text1.alpha(increased: true) * 255 > lit)
     }
 
-    @Test func theDemoPagesAreFlatBlackOutsideTheirContent() throws {
+    @Test func theDemoPagesAreFlatBlackOutsideTheirContent() async throws {
+        let ear = self.ear
         for state in [SettingsDemoState.main, .clip] {
-            let px = try shot(SettingsModel.demo(state))
+            let px = try shot(state)
             // Both side strips, clear of the content and of the rounded foot.
             for x in [ear + 2, ear + 556] {
                 let strip = CGRect(x: x, y: pxNotch.height, width: 2, height: 400)
-                #expect(px.brightest(in: strip) == 0, "\(state) x \(x)")
+                let brightest = await px.scan { $0.brightest(in: strip) }
+                #expect(brightest == 0, "\(state) x \(x)")
             }
         }
     }

@@ -809,7 +809,25 @@ private final class Rig {
         rig.model.perform(.submitSearch)
         await rig.settle()
         #expect(rig.model.status == SettingsStatus(text: SettingsRows.message(for: error), isError: true))
+        #expect(rig.model.search.phase == .failed)
+        #expect(rig.model.search.results.isEmpty)
+    }
+
+    @Test func aFailedSearchClearsTheStaleResultsAndKeepsTheErrorInTheStatusLine() async {
+        let rig = Rig()
+        rig.openPicker()
+        rig.model.perform(.tab(.search))
+        rig.model.setQuery("come together")
+        rig.model.perform(.submitSearch)
+        await rig.settle()
+        #expect(rig.model.search.results.count == 3)
         #expect(rig.model.search.phase == .done)
+        rig.net.status = 500
+        rig.model.perform(.submitSearch)
+        await rig.settle()
+        #expect(rig.model.search.phase == .failed)
+        #expect(rig.model.search.results.isEmpty, "no stale results beside the error")
+        #expect(rig.model.status == SettingsStatus(text: SettingsRows.message(for: PreviewError.http(500)), isError: true))
     }
 
     @Test func offlineShowsInTheStatusLine() async {

@@ -98,7 +98,7 @@ struct LibraryState: Equatable {
 }
 
 struct SearchState: Equatable {
-    enum Phase: Equatable { case idle, searching, done }
+    enum Phase: Equatable { case idle, searching, done, failed }  // failed: the error is in the status line
     var phase: Phase = .idle
     var term = ""
     var results: [PreviewTrack] = []
@@ -702,7 +702,8 @@ extension SettingsModel {
                 search.phase = .done
             } catch {
                 guard searchEpoch == epoch else { return }
-                search.phase = .done
+                search.results = []
+                search.phase = .failed
                 fail(error)
             }
         }
