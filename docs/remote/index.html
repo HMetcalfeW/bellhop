@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en" data-app="bellhop-remote">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="noindex">
+<title>Bellhop Remote</title>
+<link rel="stylesheet" href="relay.css">
+<script type="module" src="relay.mjs"></script>
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>Bellhop Remote</h1>
+  </header>
+
+  <!-- Browser lacks WebCrypto or IndexedDB, or the page is not on https. -->
+  <section id="unsupported" hidden>
+    <h2>This browser can't run Bellhop Remote</h2>
+    <p>It needs a current browser on a secure (https) page with private storage turned on.</p>
+  </section>
+
+  <!-- The link had an unknown version, a bad secret, or something else unexpected. -->
+  <section id="bad-link" hidden>
+    <h2>This link doesn't look right</h2>
+    <p>Open Bellhop on your Mac and pair again.</p>
+  </section>
+
+  <!-- No key on this phone. Nothing can be sent. -->
+  <section id="unpaired" hidden>
+    <h2>This phone isn't paired</h2>
+    <p>Pair again from Bellhop on your Mac.</p>
+  </section>
+
+  <!-- Pairing: comparison code, then the ntfy setup steps (3.3 steps 3, 4, 6). -->
+  <section id="pairing" hidden>
+    <h2>Pairing</h2>
+    <p class="muted">Your Mac should show this same number. Nothing is saved until you say they match.</p>
+    <p id="sas-code" class="code" aria-live="polite">......</p>
+    <p id="pair-status" class="status" role="status"></p>
+    <button id="pair-retry" type="button" class="btn neutral" hidden>Try again</button>
+    <div id="pair-confirm" hidden>
+      <button id="pair-match" type="button" class="btn accent">They match</button>
+      <button id="pair-differ" type="button" class="btn neutral">They differ</button>
+    </div>
+
+    <div id="pair-steps" hidden>
+      <h3>Get alerts</h3>
+      <ol class="steps">
+        <li>Install the ntfy app from the App Store or Google Play.</li>
+        <li><a id="ntfy-subscribe" class="btn accent" href="#">Subscribe in ntfy</a></li>
+        <li class="muted">If that doesn't open ntfy, copy the topic and add it in the app.
+          <input id="topic-field" class="topic" type="text" readonly aria-label="Alert topic" value="">
+          <button id="copy-topic" type="button" class="btn neutral">Copy topic</button>
+        </li>
+      </ol>
+      <button id="pair-done" type="button" class="btn neutral">Done</button>
+    </div>
+  </section>
+
+  <!-- List mode: pending requests, or none. Also the target of a bookmark. -->
+  <section id="list" hidden>
+    <h2>Waiting for you</h2>
+    <p id="list-status" class="status" role="status"></p>
+    <ul id="pending" class="rows"></ul>
+    <p id="list-empty" class="muted" hidden>Nothing is waiting. Requests appear here when an agent asks.</p>
+    <button id="list-refresh" type="button" class="btn neutral">Refresh</button>
+    <div id="forget-list" class="forget"></div>
+  </section>
+
+  <!-- One request: full text, read-to-the-end gate, countdown, Approve and Deny, ack result. -->
+  <section id="request" hidden>
+    <button id="req-back" type="button" class="link">Back</button>
+    <p class="agent"><span id="req-agent"></span> <span id="req-countdown" class="countdown"></span></p>
+    <h2 id="req-title"></h2>
+    <p class="muted" id="req-where"></p>
+    <p class="category" id="req-category"></p>
+    <p class="muted">Tool: <span id="req-tool"></span></p>
+    <pre id="req-show" class="show" tabindex="0"></pre>
+    <p id="req-hint" class="muted">Scroll to the end to read it all.</p>
+    <div class="actions">
+      <button id="deny" type="button" class="btn neutral" disabled>Deny</button>
+      <button id="approve" type="button" class="btn accent" disabled>Approve</button>
+    </div>
+    <p id="req-result" class="status" role="status"></p>
+  </section>
+</main>
+</body>
+</html>

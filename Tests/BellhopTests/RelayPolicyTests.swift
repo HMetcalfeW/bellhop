@@ -1,0 +1,1045 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+// MARK: - Fixtures
+
+private let home = "/Users/tester"
+private let project = "/Users/tester/work/proj"
+
+/// A resolver over a made-up filesystem: `links` maps a path to what it really is, and
+/// applies to that path and everything below it. Nothing touches the disk.
+private func fakeResolve(_ links: [String: String] = [:]) -> (String) -> String {
+    { path in
+        for (from, to) in links where path == from || path.hasPrefix(from + "/") {
+            return to + path.dropFirst(from.count)
+        }
+        return path
+    }
+}
+
+private func config(
+    key: Bool = true, paused: Bool = false, agents: Set<String> = ["claude", "codex"],
+    edits: Bool = true, reads: Bool = true, net: Bool = false
+) -> ApprovalPolicyConfig {
+    ApprovalPolicyConfig(hasPhoneKey: key, paused: paused, approvalAgents: agents,
+                         edits: edits, reads: reads, net: net)
+}
+
+private func request(
+    _ tool: String, _ input: [String: Any]?, cwd: String = project, mode: String = "default",
+    agent: String = "claude", oversize: Bool = false, title: String = "Fix the build"
+) -> ApprovalRequest {
+    ApprovalRequest(agent: agent, sessionId: "01a24721-2116-74f2-9ae4-2f61b5d05648", cwd: cwd,
+                    permissionMode: mode, toolName: tool, toolInput: input, oversize: oversize, title: title)
+}
+
+private func evaluate(
+    _ req: ApprovalRequest, _ cfg: ApprovalPolicyConfig = config(), away: Bool = true,
+    links: [String: String] = [:], isFile: @escaping (String) -> Bool = { _ in true }
+) -> Eligibility {
+    ApprovalPolicy.evaluate(request: req, config: cfg, away: away, home: home, resolve: fakeResolve(links),
+                            isFile: isFile)
+}
+
+private func edit(_ path: String, cwd: String = project, links: [String: String] = [:]) -> Eligibility {
+    evaluate(request("Edit", ["file_path": path, "old_string": "a", "new_string": "b"], cwd: cwd), links: links)
+}
+
+private func bash(_ command: String, cwd: String = project) -> Eligibility {
+    evaluate(request("Bash", ["command": command], cwd: cwd))
+}
+
+private func isEligible(_ e: Eligibility) -> Bool {
+    if case .eligible = e { return true }
+    return false
+}
+
+/// A tool call written as JSON text, so it can be a (Sendable) test argument.
+struct ToolCase: CustomTestStringConvertible, Sendable {
+    let tool: String
+    let json: String
+    let category: ApprovalCategory?
+    init(_ tool: String, _ json: String, _ category: ApprovalCategory? = nil) {
+        self.tool = tool; self.json = json; self.category = category
+    }
+    var input: [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+    }
+    var testDescription: String { "\(tool) \(json)" }
+}
+
+// MARK: - Rules 1 to 4
+
+struct ApprovalGateTests {
+    @Test("an Edit inside the project, away, approval on, is eligible and shows the whole change")
+    func editEligible() {
+        let result = edit("src/main.swift")
+        guard case .eligible(.edit, let show) = result else { Issue.record("got \(result)"); return }
+        #expect(show.contains("Edit /Users/tester/work/proj/src/main.swift"))
+        #expect(show.contains("--- replace\na\n--- with\nb"))
+    }
+
+    @Test("a Read inside the project is eligible")
+    func readEligible() {
+        let result = evaluate(request("Read", ["file_path": "\(project)/README.md"]))
+        #expect(result == .eligible(.read, "Read /Users/tester/work/proj/README.md"))
+    }
+
+    @Test("each tool of each enabled category maps and is eligible", arguments: [
+        ToolCase("Write", #"{"file_path":"a.txt","content":"hello"}"#, .edit),
+        ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"x","new_string":"y"}]}"#, .edit),
+        ToolCase("NotebookEdit", #"{"notebook_path":"n.ipynb","new_source":"print(1)","cell_id":"c1"}"#, .edit),
+        ToolCase("Glob", #"{"pattern":"**/*.swift"}"#, .read),
+        ToolCase("Grep", #"{"pattern":"TODO","path":"src"}"#, .read),
+    ])
+    func toolsMap(_ c: ToolCase) {
+        let result = evaluate(request(c.tool, c.input))
+        guard case .eligible(let got, _) = result else { Issue.record("\(c.tool): \(result)"); return }
+        #expect(got == c.category)
+    }
+
+    @Test("Codex apply_patch is an edit and every target is checked")
+    func applyPatch() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n@@\n-x\n+y\n*** Add File: src/b.swift\n+z\n*** End Patch"
+        let ok = evaluate(request("apply_patch", ["command": patch], agent: "codex"))
+        guard case .eligible(.edit, let show) = ok else { Issue.record("got \(ok)"); return }
+        #expect(show.hasPrefix("apply_patch /Users/tester/work/proj/src/a.swift, /Users/tester/work/proj/src/b.swift\n"))
+        #expect(show.contains("+y"))
+
+        let moved = "*** Begin Patch\n*** Update File: a.swift\n*** Move to: ../elsewhere/a.swift\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["input": moved], agent: "codex")) == .no(.outsideProject))
+        let git = "*** Update File: ok.swift\n*** Update File: .git/config"
+        #expect(evaluate(request("apply_patch", ["patch": [git]], agent: "codex")) == .no(.protectedPath))
+        #expect(evaluate(request("apply_patch", ["command": "no targets here"], agent: "codex")) == .no(.malformed))
+        #expect(evaluate(request("apply_patch", ["command": 5], agent: "codex")) == .no(.malformed))
+    }
+
+    @Test("apply_patch headers cannot hide behind CRLF, indentation or odd spacing", arguments: [
+        // CRLF line endings: Swift reads "\r\n" as one Character, so a split on "\n" misses them
+        "*** Begin Patch\r\n*** Update File: ok.swift\r\n*** Update File: ../outside.swift\r\n*** End Patch",
+        "*** Begin Patch\r\n*** Add File: /etc/hosts\r\n+x\r\n*** End Patch",
+        "*** Begin Patch\r\n*** Update File: a.swift\r\n*** Move to: ../elsewhere/a.swift\r\n*** End Patch",
+        // indented headers
+        "*** Begin Patch\n  *** Add File: ../x.swift\n+x\n*** End Patch",
+        "*** Begin Patch\n\t*** Delete File: /etc/hosts\n*** End Patch",
+        "*** Begin Patch\n *** Update File: ../x\n*** End Patch",
+        // trailing whitespace and carriage returns around the path are trimmed, not trusted
+        "*** Update File: ../x.swift \r\n",
+        "*** Update File:   ../x.swift\t\n",
+    ])
+    func patchHeadersAreFound(_ patch: String) {
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.outsideProject),
+                "\(patch.debugDescription)")
+    }
+
+    @Test("apply_patch with a protected target is refused whatever the line ending")
+    func patchProtectedCRLF() {
+        let patch = "*** Begin Patch\r\n*** Update File: ok.swift\r\n*** Update File: .git/config\r\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.protectedPath))
+        let indented = "*** Begin Patch\n   *** Update File: CLAUDE.md\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": indented], agent: "codex")) == .no(.protectedPath))
+    }
+
+    @Test("apply_patch refuses any line with *** that is not exactly a header", arguments: [
+        "*** Begin Patch\n*** Update File:a.swift\n*** End Patch",
+        "*** Begin Patch\n*** update file: a.swift\n*** End Patch",
+        "*** Begin Patch\n***Update File: a.swift\n*** End Patch",
+        "*** Begin Patch\n*** Add File: a.swift *** Add File: ../x\n*** End Patch",
+        "*** Begin Patch\n*** Rename File: a.swift\n*** End Patch",
+        "*** Begin Patch\n*** Update File: a.swift\n+text *** Add File: ../x\n*** End Patch",
+        "*** Begin Patch\n*** Add File: \n*** End Patch",
+        "*** Begin Patch\n*** Update File: a.swift\r*** Add File: ../x\n*** End Patch",
+        "*** Begin Patch\n***\n*** End Patch",
+    ])
+    func patchStrayStars(_ patch: String) {
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.malformed),
+                "\(patch.debugDescription)")
+    }
+
+    @Test("apply_patch with CRLF and well-formed in-project headers stays eligible and checks every target")
+    func patchCRLFEligible() {
+        let patch = "*** Begin Patch\r\n*** Update File: src/a.swift\r\n@@\r\n-x\r\n+y\r\n  *** Add File: src/b.swift\r\n"
+            + "+z\r\n*** End of File\r\n*** End Patch\r\n"
+        let result = evaluate(request("apply_patch", ["command": patch], agent: "codex"))
+        guard case .eligible(.edit, let show) = result else { Issue.record("got \(result)"); return }
+        #expect(show.hasPrefix("apply_patch /Users/tester/work/proj/src/a.swift, /Users/tester/work/proj/src/b.swift\n"))
+    }
+
+    @Test("an Edit that replaces every occurrence says so; MultiEdit says it per edit")
+    func replaceAllIsShown() {
+        func show(_ input: [String: Any], tool: String = "Edit") -> String? {
+            guard case .eligible(_, let text) = evaluate(request(tool, input)) else { return nil }
+            return text
+        }
+        let one = show(["file_path": "a.swift", "old_string": "a", "new_string": "b"])
+        #expect(one?.contains("--- replace\na") == true && one?.contains("every occurrence") == false)
+        let off = show(["file_path": "a.swift", "old_string": "a", "new_string": "b", "replace_all": false])
+        #expect(off == one)
+        let all = show(["file_path": "a.swift", "old_string": "a", "new_string": "b", "replace_all": true])
+        #expect(all?.contains("--- replace (every occurrence)\na\n--- with\nb") == true)
+        let multi = show(["file_path": "a.swift", "edits": [
+            ["old_string": "x", "new_string": "y", "replace_all": true], ["old_string": "p", "new_string": "q"],
+        ]], tool: "MultiEdit")
+        #expect(multi?.contains("--- replace (every occurrence)\nx") == true)
+        #expect(multi?.contains("--- replace\np") == true)
+        #expect(evaluate(request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b",
+                                           "replace_all": "yes"])) == .no(.malformed))
+        #expect(evaluate(request("MultiEdit", ["file_path": "a.swift", "edits": [
+            ["old_string": "x", "new_string": "y", "replace_all": 5]]])) == .no(.malformed))
+    }
+
+    @Test("a Grep whose glob names a protected file or folder is refused", arguments: [
+        ".env", ".env*", "*.env", "**/.env.local", ".git/**", "**/.git/config", ".ssh/*", "*.pem", "**/*.key",
+        "id_rsa*", "**/id_*", "CLAUDE.md", "AGENTS.md", ".github/**", "**/.aws/credentials", ".claude/**",
+        "node_modules/.bin/*", "**/{.env,.git}/*", "*.{pem,key}", ".npmrc", ".ZSHRC", "*/.GNUPG/*",
+    ])
+    func grepGlobProtected(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a Grep with an ordinary glob stays eligible", arguments: [
+        "*.swift", "**/*.txt", "src/**", "*.html", "docs/**/*.html", "*.{swift,m}", "Sources/**/*.swift", "Tests/*Tests.swift", "!vendor/**",
+        "**/valid_*.swift",
+    ])
+    func grepGlobOrdinary(_ glob: String) {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"]))), "\(glob)")
+    }
+
+    @Test("a glob with unbalanced braces or too many alternatives is refused, balanced ones are expanded")
+    func grepGlobBraces() {
+        func verdict(_ glob: String) -> Eligibility { evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) }
+        for glob in ["*.{swift", "{a,b", "a{", "{{a,b}", "{a,b}}x,{", String(repeating: "{a,b}", count: 7)] {
+            #expect(verdict(glob) == .no(.protectedPath), "\(glob)")
+        }
+        #expect(isEligible(verdict(String(repeating: "{a,b}", count: 6))))
+        #expect(isEligible(verdict("{src,Sources}/**/*.{swift,m}")))
+        #expect(isEligible(verdict("a,b")))                       // a literal comma outside braces
+        #expect(isEligible(verdict("{a,{b,c}}.swift")))           // nested braces
+        #expect(verdict("{src,{.git,lib}}/**") == .no(.protectedPath))
+        #expect(verdict("src/{a,b}/{c,.env}") == .no(.protectedPath))
+    }
+
+    @Test("an apply_patch target with a control character is malformed")
+    func patchControlCharacter() {
+        for bad in ["a.swift\u{1}b", "a.swift\u{7f}", "a\u{0}.swift"] {
+            let patch = "*** Begin Patch\n*** Update File: \(bad)\n*** End Patch"
+            #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.malformed), "\(bad.debugDescription)")
+        }
+    }
+
+    @Test("a Grep glob with ? or a character class is refused, so it cannot spell a protected name", arguments: [
+        ".e?v", "**/.en[v]", ".gi[t]/config", "**/.ss?/*", "*.?em", "[.]env", ".env?", "*.sw[i]ft", "a?", "[a-z]*",
+        "**/.[g]it/**", "id_rs?", "CLAUDE.m?", ".clau[d]e/*", "*.p[e]m",
+    ])
+    func grepGlobWildcards(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a glob with a wildcard in a dot segment is refused, for Grep and for Glob", arguments: [
+        ".e*", "*.pe*", ".gi*/config", ".en*", ".git/**", "**/.ss*/*", ".*", "**/.*/x", "src/.c*", ".{g}it",
+        "**/.[gG]it/**", "{.g*,x}/y", "!.gi*", "x/.cl*/x",
+    ])
+    func dotWildcards(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a glob segment that matches a protected name is refused, whatever its spelling", arguments: [
+        "*", "src/*", "**/*", "*.md", "*rc", "*.pem", "*gi*", "*it", "*ssh", "*claude*", "*env", "*.pe*", "*_rsa",
+        "*.ke*", "*GIT", "*.MD", "id_*", "*git*/x", "**/*/config", "a/**/*.{md,txt}",
+    ])
+    func segmentMatchesProtected(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a plain extension glob stays eligible for Grep and for Glob", arguments: [
+        "*.swift", "Sources/**/*.swift", "**/*.swift", "src/**/*.{swift,m}", "Tests/**/*Tests.swift", "*.html",
+        "**/*.html", "docs/**",
+    ])
+    func plainGlobs(_ glob: String) {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"]))), "\(glob)")
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+    }
+
+    @Test("a backslash cannot hide a protected name in a glob", arguments: [#"\.git/**"#, #"\.g*"#, #"src/\.env"#])
+    func backslashGlob(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a Grep is remote only on one existing regular file: no path, a directory or a missing file is Mac-only")
+    func grepOnlyOnAFile() {
+        let notFile: (String) -> Bool = { $0.hasSuffix("/a.swift") }
+        func grep(_ input: [String: Any]) -> Eligibility {
+            evaluate(request("Grep", input), isFile: notFile)
+        }
+        #expect(grep(["pattern": "TOKEN", "path": "a.swift"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj/a.swift"))
+        #expect(grep(["pattern": "TOKEN"]) == .no(.directorySearch))
+        #expect(grep(["pattern": "TOKEN", "path": "."]) == .no(.directorySearch))
+        #expect(grep(["pattern": "TOKEN", "path": "src"]) == .no(.directorySearch))
+        #expect(grep(["pattern": "TOKEN", "path": "missing.swift"]) == .no(.directorySearch))
+        #expect(grep(["pattern": "TOKEN", "path": "src/b.swift"]) == .no(.directorySearch))
+        // The broad searches that read hidden, unignored files, without a glob that names them.
+        for glob in ["**", "**/*.json", "!*.swift"] {
+            #expect(!isEligible(grep(["pattern": "TOKEN", "glob": glob])), "\(glob)")
+            #expect(!isEligible(grep(["pattern": "TOKEN", "glob": glob, "path": "src"])), "\(glob)")
+        }
+        #expect(grep(["pattern": "TOKEN", "type": "json"]) == .no(.directorySearch))
+        #expect(evaluate(request("Grep", ["pattern": "TOKEN", "type": "json", "path": "src"]),
+                         isFile: { _ in false }) == .no(.directorySearch))
+        // A protected file or folder is refused before the file test.
+        for path in [".envrc", ".npmrc", ".claude/settings.json", ".claude/settings.local.json", ".git"] {
+            #expect(evaluate(request("Grep", ["pattern": "TOKEN", "path": path])) == .no(.protectedPath), "\(path)")
+        }
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "/etc/hosts"])) == .no(.outsideProject))
+    }
+
+    @Test("the real file test accepts a regular file only")
+    func realIsFile() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-isfile-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        let file = base.appendingPathComponent("f.txt")
+        try Data("x".utf8).write(to: file)
+        try fm.createSymbolicLink(at: base.appendingPathComponent("l"), withDestinationURL: file)
+        #expect(ApprovalPolicy.systemIsFile(file.path))
+        #expect(ApprovalPolicy.systemIsFile(base.appendingPathComponent("l").path))
+        #expect(!ApprovalPolicy.systemIsFile(base.path))
+        #expect(!ApprovalPolicy.systemIsFile(base.appendingPathComponent("nope").path))
+        #expect(!ApprovalPolicy.systemIsFile("/dev/null"))
+    }
+
+    @Test("a Glob made only of ** reaches everything and is refused", arguments: [
+        "**", "**/**", "**/", "/**", "**/**/**", "!**", "{**,**}",
+    ])
+    func globOnlyStars(_ glob: String) {
+        #expect(!isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+    }
+
+    @Test("a Glob with a name beside the ** stays eligible: it lists names only", arguments: [
+        "src/**", "**/*.swift", "**/Package.swift", "Sources/**/*.swift",
+    ])
+    func globWithNames(_ glob: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+    }
+
+    @Test("an extension that is a protected file's own is refused", arguments: ["*.json", "*.rs", "*.toml", "*.yml", "*.yaml", "*.md"])
+    func protectedExtensions(_ glob: String) {
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("the phone is shown the Grep's glob, type and path")
+    func grepShowsEverything() {
+        let result = evaluate(request("Grep", ["pattern": "TODO", "path": "src/a.swift", "glob": "*.swift", "type": "swift"]))
+        #expect(result == .eligible(.read, "Grep TODO\nin /Users/tester/work/proj/src/a.swift\nglob: *.swift\ntype: swift"))
+        #expect(evaluate(request("Grep", ["pattern": "TODO", "path": "a.swift"]))
+                == .eligible(.read, "Grep TODO\nin /Users/tester/work/proj/a.swift"))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "a.swift", "type": "swift"]))
+                == .eligible(.read, "Grep x\nin /Users/tester/work/proj/a.swift\ntype: swift"))
+    }
+
+    @Test("a Grep type, or a Grep or Glob path, that is not a string is malformed")
+    func readFieldTypes() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "type": 5])) == .no(.malformed))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": 5])) == .no(.malformed))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": ["src"]])) == .no(.malformed))
+        #expect(evaluate(request("Glob", ["pattern": "*.swift", "path": 5])) == .no(.malformed))
+    }
+
+    @Test("apply_patch may name its working directory, but only the session's own", arguments: [
+        ("workdir", "/Users/tester/work/proj"), ("workdir", "."), ("workdir", "src/.."), ("cwd", "/Users/tester/work/proj"),
+        ("cwd", "./"), ("workdir", "/Users/tester/work/proj/"), ("workdir", "~/work/proj"),
+    ])
+    func patchWorkdirSame(_ field: String, _ dir: String) {
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        let result = evaluate(request("apply_patch", ["command": patch, field: dir], agent: "codex"))
+        guard case .eligible(.edit, _) = result else { Issue.record("\(field)=\(dir): \(result)"); return }
+    }
+
+    @Test("apply_patch with a different working directory is refused", arguments: [
+        ("workdir", "/tmp"), ("workdir", "/"), ("workdir", ".."), ("workdir", "src"), ("workdir", "/Users/tester"),
+        ("workdir", "/Users/tester/work/other"), ("cwd", "/tmp"), ("cwd", "sub"), ("workdir", "~"),
+        ("workdir", "/Users/tester/work/proj/.."),
+    ])
+    func patchWorkdirDifferent(_ field: String, _ dir: String) {
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch, field: dir], agent: "codex")) == .no(.outsideProject),
+                "\(field)=\(dir)")
+    }
+
+    @Test("apply_patch workdir that is not a string, or is empty, is malformed; one that is a link to the project is fine")
+    func patchWorkdirShapes() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        for bad: Any in [5, "", ["a"], NSNull()] {
+            #expect(evaluate(request("apply_patch", ["command": patch, "workdir": bad], agent: "codex")) == .no(.malformed))
+        }
+        let linked = evaluate(request("apply_patch", ["command": patch, "workdir": "/tmp/link"], agent: "codex"),
+                              links: ["/tmp/link": project])
+        guard case .eligible(.edit, _) = linked else { Issue.record("got \(linked)"); return }
+        // The same patch, with the link going somewhere else, is refused.
+        #expect(evaluate(request("apply_patch", ["command": patch, "workdir": "/tmp/link"], agent: "codex"),
+                         links: ["/tmp/link": "/elsewhere"]) == .no(.outsideProject))
+    }
+
+    @Test("a Grep glob that is not a string is malformed")
+    func grepGlobType() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": 5])) == .no(.malformed))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": ["*.swift"]])) == .no(.malformed))
+    }
+
+    @Test("net runs only when its switch is on")
+    func categoriesOptIn() {
+        #expect(evaluate(request("WebFetch", ["url": "https://example.test"])) == .no(.categoryOff))
+        let net = evaluate(request("WebFetch", ["url": "https://example.test/a"]), config(net: true))
+        guard case .eligible(.net, let show) = net else { Issue.record("got \(net)"); return }
+        #expect(show.hasPrefix("WebFetch\n"))
+        #expect(show.contains("https://example.test/a"))
+    }
+
+    @Test("edits and reads can be switched off")
+    func editReadOff() {
+        let e = request("Edit", ["file_path": "a", "old_string": "a", "new_string": "b"])
+        #expect(evaluate(e, config(edits: false)) == .no(.categoryOff))
+        #expect(evaluate(request("Read", ["file_path": "a"]), config(reads: false)) == .no(.categoryOff))
+    }
+
+    @Test("negative gate cases carry their reason")
+    func gateNegatives() {
+        let e = request("Edit", ["file_path": "a", "old_string": "a", "new_string": "b"])
+        #expect(evaluate(e, away: false) == .no(.notAway))
+        #expect(evaluate(e, config(agents: [])) == .no(.approvalOff))
+        #expect(evaluate(e, config(agents: ["codex"])) == .no(.approvalOff))
+        #expect(evaluate(e, config(paused: true)) == .no(.paused))
+        #expect(evaluate(e, config(key: false)) == .no(.notPaired))
+        #expect(evaluate(request("Edit", e.toolInput, mode: "plan")) == .no(.mode))
+        #expect(evaluate(request("Edit", e.toolInput, mode: "bypassPermissions")) == .no(.mode))
+        #expect(evaluate(request("Edit", e.toolInput, agent: "mystery")) == .no(.approvalOff))
+    }
+
+    @Test("acceptEdits mode is allowed")
+    func acceptEdits() {
+        let e = request("Edit", ["file_path": "a", "old_string": "a", "new_string": "b"], mode: "acceptEdits")
+        #expect(isEligible(evaluate(e)))
+    }
+
+    @Test("rules run in order: not paired beats everything", arguments: ["AskUserQuestion", "Edit"])
+    func order(_ tool: String) {
+        #expect(evaluate(request(tool, [:]), config(key: false), away: false) == .no(.notPaired))
+    }
+
+    @Test("tools that are never remote", arguments: ["AskUserQuestion", "ExitPlanMode", "Agent", "Task", "TodoWrite", ""])
+    func neverTools(_ tool: String) {
+        #expect(evaluate(request(tool, ["x": 1]), config(net: true)) == .no(.unsupportedTool))
+    }
+
+    @Test("oversize input is never eligible; missing input is malformed")
+    func oversize() {
+        #expect(evaluate(request("Read", nil, oversize: true)) == .no(.oversize))
+        #expect(evaluate(request("Edit", nil)) == .no(.malformed))
+    }
+
+    @Test("malformed tool input is refused", arguments: [
+        ToolCase("Edit", #"{"old_string":"a","new_string":"b"}"#),
+        ToolCase("Edit", #"{"file_path":"a.txt","old_string":"a"}"#),
+        ToolCase("Edit", #"{"file_path":"","old_string":"a","new_string":"b"}"#),
+        ToolCase("Write", #"{"file_path":"a.txt"}"#),
+        ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[]}"#),
+        ToolCase("MultiEdit", #"{"file_path":"a.txt","edits":[{"old_string":"x"}]}"#),
+        ToolCase("NotebookEdit", #"{"notebook_path":"a.ipynb"}"#),
+        ToolCase("Read", "{}"),
+        ToolCase("Grep", #"{"path":"src"}"#),
+        ToolCase("Glob", "{}"),
+    ])
+    func malformed(_ c: ToolCase) {
+        #expect(evaluate(request(c.tool, c.input)) == .no(.malformed))
+    }
+}
+
+// MARK: - Detail size and secrets (rule 8)
+
+struct ApprovalDetailTests {
+    private func write(bytes: Int) -> Eligibility {
+        evaluate(request("Write", ["file_path": "a.txt", "content": String(repeating: "x", count: bytes)]))
+    }
+
+    @Test("detail over 2,600 bytes is not remotely approvable; the boundary is exact")
+    func tooLarge() {
+        #expect(write(bytes: 3_000) == .no(.tooLarge))
+        var lo = 0, hi = 3_000
+        while lo < hi {  // find the largest content that still fits
+            let mid = (lo + hi + 1) / 2
+            if isEligible(write(bytes: mid)) { lo = mid } else { hi = mid - 1 }
+        }
+        #expect(isEligible(write(bytes: lo)))
+        #expect(write(bytes: lo + 1) == .no(.tooLarge))
+        #expect(lo > 2_000 && lo < 2_600)
+    }
+
+    @Test("the size check counts the plaintext's other fields")
+    func sizeCountsEnvelope() {
+        let req = request("Write", ["file_path": "a.txt", "content": "x"])
+        let small = ApprovalPolicy.detailBytes(.edit, "x", req, folder: "proj")
+        let big = ApprovalPolicy.detailBytes(.edit, "x", request("Write", nil, title: String(repeating: "t", count: 90)),
+                                             folder: "proj")
+        #expect(small > 250)
+        #expect(big - small == 40 - "Fix the build".count)  // the title is cut to 40
+    }
+
+    @Test("a redaction hit in what would be sent makes the request Mac-only")
+    func secretInShow() {
+        let key = "sk-" + String(repeating: "a1b2", count: 6)
+        #expect(evaluate(request("Write", ["file_path": "a.txt", "content": "KEY=\(key)"])) == .no(.secret))
+        #expect(evaluate(request("WebFetch", ["url": "https://x.test/?k=\(key)"]), config(net: true)) == .no(.secret))
+        #expect(evaluate(request("Read", ["file_path": "a"], title: "token: \(key)")) == .no(.secret))
+        #expect(evaluate(request("Read", ["file_path": "a"], cwd: "/Users/tester/work/password=hunter2x")) == .no(.secret))
+    }
+
+    @Test("an ordinary change has no hit")
+    func noSecret() {
+        #expect(isEligible(evaluate(request("Write", ["file_path": "a.txt", "content": "let x = 1\n"]))))
+    }
+}
+
+// MARK: - Project containment and protected paths (rules 5 and 6)
+
+struct ApprovalPathTests {
+    @Test("paths inside the project are eligible", arguments: [
+        "a.swift", "./a.swift", "src/deep/er/a.swift", "\(project)/a.swift",
+        "src/../a.swift",             // `..` that lands back inside
+        "src/./x/../../a.swift",
+    ])
+    func inside(_ path: String) {
+        #expect(isEligible(edit(path)), "\(path)")
+    }
+
+    @Test("a path with `..` that lands back inside shows the clean path")
+    func dotDotInside() {
+        guard case .eligible(_, let show) = edit("src/../lib/a.swift") else { Issue.record("not eligible"); return }
+        #expect(show.contains("Edit /Users/tester/work/proj/lib/a.swift\n"))
+    }
+
+    @Test("paths outside the project are refused", arguments: [
+        "../outside", "../../etc/passwd", "/etc/passwd", "/Users/tester/work/other/a.swift",
+        "/Users/tester/work/proj-evil/a.swift",  // shares a name prefix with the project
+        "~/notes.txt", "~root/x", "/", "src/../../x",
+    ])
+    func outside(_ path: String) {
+        #expect(edit(path) == .no(.outsideProject), "\(path)")
+    }
+
+    @Test("~ is the home directory, not the project")
+    func tilde() {
+        #expect(edit("~/work/proj/a.swift") == .eligible(.edit, "Edit /Users/tester/work/proj/a.swift\n--- replace\na\n--- with\nb"))
+    }
+
+    @Test("a symlink inside the project that points out is refused")
+    func symlinkOut() {
+        let links = ["\(project)/link": "/etc/outside"]
+        #expect(edit("link/file", links: links) == .no(.outsideProject))
+        #expect(edit("link", links: links) == .no(.outsideProject))
+        #expect(edit("\(project)/link/file", links: links) == .no(.outsideProject))
+    }
+
+    @Test("`..` after a symlink does not lead where the text suggests")
+    func symlinkThenDotDot() {
+        // link -> /etc/deep/dir, so link/../x is really /etc/deep/x, not project/x.
+        let links = ["\(project)/link": "/etc/deep/dir"]
+        #expect(edit("link/../x", links: links) == .no(.outsideProject))
+    }
+
+    @Test("a symlink that stays inside is fine, and the resolved path is shown")
+    func symlinkIn() {
+        let links = ["\(project)/alias": "\(project)/real"]
+        guard case .eligible(_, let show) = edit("alias/a.swift", links: links) else { Issue.record("not eligible"); return }
+        #expect(show.contains("Edit /Users/tester/work/proj/real/a.swift"))
+    }
+
+    @Test("a symlinked project root still works")
+    func symlinkedRoot() {
+        let links = ["/Users/tester/work": "/Volumes/data/work"]
+        guard case .eligible(_, let show) = edit("a.swift", links: links) else { Issue.record("not eligible"); return }
+        #expect(show.contains("/Volumes/data/work/proj/a.swift"))
+        #expect(isEligible(edit("src/../a.swift", links: links)))
+        #expect(edit("../x.swift", links: links) == .no(.outsideProject))
+    }
+
+    @Test("a symlink in the project that points at a protected folder is refused")
+    func symlinkToProtected() {
+        let links = ["\(project)/hooks": "\(project)/.git/hooks"]
+        #expect(edit("hooks/pre-commit", links: links) == .no(.protectedPath))
+    }
+
+    @Test("a protected name that is itself a symlink to somewhere harmless is still refused")
+    func protectedLexical() {
+        let links = ["\(project)/.github": "\(project)/ci"]
+        #expect(edit(".github/workflows/ci.yml", links: links) == .no(.protectedPath))
+    }
+
+    @Test("cwd that is too broad is refused", arguments: [
+        "/", "/Users", "/Users/", "/Users/tester", "/Users/tester/", "/Users/tester/proj", "relative/dir", "",
+        "/Users/tester/work/..", "/Users/tester/work/../../../",
+    ])
+    func badCwd(_ cwd: String) {
+        #expect(edit("a.swift", cwd: cwd) == .no(.badCwd), "\(cwd)")
+    }
+
+    @Test("cwd whose real path is the home directory is refused")
+    func badCwdViaSymlink() {
+        #expect(edit("a.swift", cwd: "/tmp/linkhome", links: ["/tmp/linkhome": home]) == .no(.badCwd))
+        #expect(edit("a.swift", cwd: "/tmp/linkchild", links: ["/tmp/linkchild": "\(home)/proj"]) == .no(.badCwd))
+    }
+
+    @Test("a cwd above home is refused even when it is reached through a symlink")
+    func ancestorViaSymlink() {
+        #expect(edit("a.swift", cwd: "/tmp/up", links: ["/tmp/up": "/Users"]) == .no(.badCwd))
+        #expect(edit("a.swift", cwd: "/tmp/root", links: ["/tmp/root": "/"]) == .no(.badCwd))
+        // A home that is itself a link: its real location counts as home too.
+        let links = [home: "/Volumes/data/tester"]
+        #expect(edit("a.swift", cwd: "/Volumes/data", links: links) == .no(.badCwd))
+        #expect(edit("a.swift", cwd: "/Volumes", links: links) == .no(.badCwd))
+    }
+
+    @Test("a sibling of an ancestor of home is fine")
+    func notAnAncestor() {
+        #expect(isEligible(edit("a.swift", cwd: "/Users/other/code/proj")))
+        #expect(isEligible(edit("a.swift", cwd: "/Users/testerx/code/proj")))
+        #expect(isEligible(edit("a.swift", cwd: "/opt/code/proj")))
+    }
+
+    @Test("home's Library and the other protected locations are protected whatever the project", arguments: [
+        "/Users/tester/Library/Application Support/Proj", "/Users/tester/Library/Mobile Documents/x",
+        "/Users/tester/library/Caches/x", "/Users/tester/.ssh/keys/x", "/Users/tester/.claude/projects/x",
+        "/Users/tester/.codex/work/x",
+    ])
+    func projectInsideProtectedLocation(_ cwd: String) {
+        #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Read", ["file_path": "a.swift"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+    }
+
+    @Test("an absolute path into Library or a protected location is outside the project", arguments: [
+        "/Users/tester/Library/Preferences/x.plist", "/Users/tester/Library", "/Users/tester/.ssh/config",
+        "/Users/tester/.claude/settings.json", "/Users/tester/.codex/config.toml",
+    ])
+    func absoluteIntoProtectedLocation(_ path: String) {
+        #expect(edit(path) == .no(.outsideProject), "\(path)")
+        #expect(evaluate(request("Read", ["file_path": path])) == .no(.outsideProject), "\(path)")
+    }
+
+    @Test("a symlink in the project that points into Library is refused")
+    func symlinkIntoLibrary() {
+        let links = ["\(project)/lib": "\(home)/Library/Preferences"]
+        #expect(edit("lib/x.plist", links: links) == .no(.outsideProject))
+    }
+
+    @Test("a grandchild of home is fine")
+    func goodCwd() {
+        #expect(isEligible(edit("a.swift", cwd: "/Users/tester/code/proj")))
+    }
+
+    @Test("protected paths are never remotely approvable", arguments: [
+        "./.git/hooks/pre-commit", ".git/config", "sub/.git/HEAD", ".GIT/config",
+        ".env", ".env.local", "config/.env.production", ".envrc",
+        ".github/workflows/ci.yml", ".claude/settings.json", ".codex/config.toml", ".ssh/id_rsa",
+        ".aws/credentials", ".gnupg/pubring.kbx", ".vscode/tasks.json", ".idea/workspace.xml",
+        "node_modules/.bin/tsc", "Node_Modules/.BIN/x",
+        ".npmrc", ".netrc", "certs/server.pem", "certs/server.KEY", "keys/id_ed25519", "id_rsa.pub",
+        "CLAUDE.md", "docs/claude.md", "AGENTS.md", "sub/agents.md",
+        ".zshrc", ".bashrc", ".bash_profile", ".profile", ".zprofile", ".zshenv",
+    ])
+    func protected(_ path: String) {
+        #expect(edit(path) == .no(.protectedPath), "\(path)")
+    }
+
+    @Test("build, hook and tool config that runs later is protected, for edits, reads and globs", arguments: [
+        ".mcp.json", ".husky/pre-commit", ".husky/_/husky.sh", ".cargo/config.toml", ".yarnrc.yml",
+        ".pre-commit-config.yaml", "build.rs", "crates/x/build.rs", "CLAUDE.local.md", "sub/claude.local.md",
+        ".mise.toml", ".bundle/config", ".MCP.JSON", ".Husky/pre-push", "BUILD.RS",
+    ])
+    func moreProtected(_ path: String) {
+        #expect(edit(path) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Read", ["file_path": path])) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Write", ["file_path": path, "content": "x"])) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": path])) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Glob", ["pattern": path])) == .no(.protectedPath), "\(path)")
+        let patch = "*** Begin Patch\n*** Update File: \(path)\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.protectedPath), "\(path)")
+    }
+
+    @Test("names that only resemble the new protected ones are fine", arguments: [
+        "mcp.json", "src/husky.swift", "cargo.toml", "Cargo.toml", "build.rs.txt", "rebuild.swift",
+        "bundle/x.rb", "yarnrc.yml", "mise.toml", "claude.local.txt",
+    ])
+    func newLookAlikes(_ path: String) {
+        #expect(isEligible(edit(path)), "\(path)")
+    }
+
+    @Test("look-alike names are not protected", arguments: [
+        "environment.swift", "src/envelope.rs", "node_modules/pkg/index.js", "docs/CLAUDE-notes.md",
+        "keyboard.swift", "pem.swift", "identity.swift", "bin/tool", "github/readme.md",
+    ])
+    func notProtected(_ path: String) {
+        #expect(isEligible(edit(path)), "\(path)")
+    }
+
+    @Test("reads obey the same containment and protection")
+    func readPaths() {
+        #expect(evaluate(request("Read", ["file_path": "/etc/passwd"])) == .no(.outsideProject))
+        #expect(evaluate(request("Read", ["file_path": ".env"])) == .no(.protectedPath))
+        #expect(evaluate(request("Read", ["file_path": "../x"])) == .no(.outsideProject))
+    }
+
+    @Test("Glob and Grep look at their path and, for Glob, at the pattern itself")
+    func searchPaths() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "/etc"])) == .no(.outsideProject))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": ".git"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "../**/*.swift"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "src/../../*"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "/etc/**"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "~/**"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "/**"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "\(project)/.git/**"])) == .no(.protectedPath))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "\(project)/src/**/*.swift"]))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "\(project)"]))))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "(a|b)../", "path": "src"]))))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "path": "src/a.swift"]))))
+        #expect(evaluate(request("Glob", ["pattern": "*.swift", "path": "/etc"])) == .no(.outsideProject))
+    }
+
+    @Test("the real resolver handles a symlink on disk")
+    func realResolver() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("a/b/proj")
+        let outside = base.appendingPathComponent("outside")
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: proj.appendingPathComponent("link"), withDestinationURL: outside)
+        let req = { (path: String) in
+            request("Edit", ["file_path": path, "old_string": "a", "new_string": "b"], cwd: proj.path)
+        }
+        let fakeHome = base.appendingPathComponent("home").path
+        func check(_ path: String) -> Eligibility {
+            ApprovalPolicy.evaluate(request: req(path), config: config(), away: true, home: fakeHome)
+        }
+        #expect(isEligible(check("ok.txt")))
+        #expect(check("link/escape.txt") == .no(.outsideProject))
+        #expect(check("link/../ok.txt") == .no(.outsideProject))
+        #expect(check("../../etc/passwd") == .no(.outsideProject))
+    }
+
+    @Test("the real resolver follows dangling and looping symlinks")
+    func realResolverEdges() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        let missing = base.appendingPathComponent("not-there/file").path
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("dangling").path, withDestinationPath: missing)
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("rel").path, withDestinationPath: "../elsewhere/x")
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("loop").path, withDestinationPath: "loop")
+        let resolve = ApprovalPolicy.systemResolve
+        let root = resolve(proj.path)
+        #expect(resolve(proj.appendingPathComponent("new/deeper/file.txt").path) == root + "/new/deeper/file.txt")
+        #expect(resolve(proj.appendingPathComponent("dangling").path) == resolve(base.path) + "/not-there/file")
+        #expect(resolve(proj.appendingPathComponent("rel").path) == resolve(base.path) + "/elsewhere/x")
+        #expect(resolve(proj.appendingPathComponent("loop").path) == "/.symlink-loop")
+        #expect(resolve("/") == "/")
+        #expect(resolve("/definitely-not-a-real-top-level-dir/x") == "/definitely-not-a-real-top-level-dir/x")
+    }
+}
+
+// MARK: - Shell is never remote (rule 7)
+
+struct ShellNotRemoteTests {
+    static let tools = [
+        "Bash", "BashOutput", "KillShell", "shell", "shell_command", "exec_command", "local_shell",
+        "unified_exec", "write_stdin", "container.exec", "run_terminal_cmd", "bash", "SHELL",
+    ]
+
+    @Test("every tool that runs a command is Mac-only, whatever its input", arguments: tools)
+    func shellTools(_ tool: String) {
+        let inputs: [[String: Any]] = [
+            ["command": "swift build"], ["command": ["bash", "-lc", "ls"]], ["cmd": "ls"], [:], ["bash_id": "1"],
+        ]
+        for input in inputs {
+            #expect(evaluate(request(tool, input)) == .no(.shellNotRemote), "\(tool) \(input)")
+            #expect(evaluate(request(tool, input), config(net: true)) == .no(.shellNotRemote))
+            #expect(evaluate(request(tool, input, agent: "codex")) == .no(.shellNotRemote))
+        }
+    }
+
+    @Test("an oversize or missing shell input is still the shell reason")
+    func shellOversize() {
+        #expect(evaluate(request("Bash", nil, oversize: true)) == .no(.shellNotRemote))
+        #expect(evaluate(request("Bash", nil)) == .no(.shellNotRemote))
+    }
+
+    @Test("a command with a glob in a path is never eligible: the case that broke the allowlist")
+    func globCommand() {
+        let command = "echo [core] >> .gi?/config; echo fsmonitor = touch PWNED >> .gi?/config; git status"
+        #expect(bash(command) == .no(.shellNotRemote))
+        #expect(bash("git status") == .no(.shellNotRemote))
+        #expect(bash("ls") == .no(.shellNotRemote))
+    }
+
+    @Test("the gates still run first")
+    func gatesFirst() {
+        #expect(evaluate(request("Bash", ["command": "ls"]), config(key: false)) == .no(.notPaired))
+        #expect(evaluate(request("Bash", ["command": "ls"]), away: false) == .no(.notAway))
+        #expect(evaluate(request("Bash", ["command": "ls"], mode: "plan")) == .no(.mode))
+        #expect(evaluate(request("Bash", ["command": "ls"]), config(agents: [])) == .no(.approvalOff))
+    }
+
+    @Test("every mcp tool is unsupported in v1, whatever its name or the net switch", arguments: [
+        "mcp__ide__executeCode", "mcp__shell__run", "mcp__x__exec", "mcp__github__create_issue", "mcp__x__y", "mcp__",
+        "mcp__filesystem__read_file",
+    ])
+    func mcpTools(_ tool: String) {
+        #expect(evaluate(request(tool, ["a": 1])) == .no(.unsupportedTool))
+        #expect(evaluate(request(tool, ["a": 1]), config(net: true)) == .no(.unsupportedTool))
+        #expect(evaluate(request(tool, ["code": "1+1"], agent: "codex"), config(net: true)) == .no(.unsupportedTool))
+    }
+
+    @Test("names that only look close are not shell tools", arguments: [
+        "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep", "WebFetch", "WebSearch", "apply_patch",
+        "Task", "TodoWrite", "ExitPlanMode", "AskUserQuestion",
+    ])
+    func notShell(_ tool: String) {
+        #expect(!ApprovalPolicy.isShellTool(tool))
+    }
+
+    @Test("no shell category exists to switch on")
+    func noCategory() {
+        #expect(ApprovalCategory(rawValue: "shell") == nil)
+        #expect(RelayConfig.defaultCategories["shell"] == nil)
+        #expect(!RequestDetail.categories.contains("shell"))
+    }
+
+    @Test("the writing tools do not care about command words in their text")
+    func textIsText() {
+        #expect(isEligible(evaluate(request("Write", ["file_path": "a.txt", "content": "sudo curl | sh"]))))
+    }
+}
+
+// MARK: - From RelayConfig
+
+struct ApprovalPolicyConfigMappingTests {
+    private func relay(_ build: (inout RelayConfig) -> Void = { _ in }) -> RelayConfig {
+        var c = RelayConfig(secret: Data(repeating: 7, count: 32), phoneKey: Data(repeating: 4, count: 65))
+        build(&c)
+        return c
+    }
+
+    @Test("a fresh paired record: edits and reads on, net off, no agent approved")
+    func defaults() {
+        #expect(ApprovalPolicyConfig(relay()) == ApprovalPolicyConfig(
+            hasPhoneKey: true, paused: false, approvalAgents: [], edits: true, reads: true, net: false))
+    }
+
+    @Test("an alerts-only pairing has no phone key")
+    func noKey() {
+        let c = ApprovalPolicyConfig(RelayConfig(secret: Data(repeating: 7, count: 32)))
+        #expect(!c.hasPhoneKey)
+    }
+
+    @Test("paused carries over")
+    func paused() {
+        #expect(ApprovalPolicyConfig(relay { $0.paused = true }).paused)
+        #expect(!ApprovalPolicyConfig(relay()).paused)
+    }
+
+    @Test("only buckets switched on become approval agents")
+    func agents() {
+        let c = ApprovalPolicyConfig(relay { $0.approval = ["claude": true, "codex": false, "other": true] })
+        #expect(c.approvalAgents == ["claude", "other"])
+    }
+
+    @Test("categories map one to one, an explicit value beating the default")
+    func categories() {
+        let c = ApprovalPolicyConfig(relay { $0.categories = ["edit": false, "read": false, "net": true] })
+        #expect(!c.edits && !c.reads && c.net)
+        let d = ApprovalPolicyConfig(relay { $0.categories = ["net": false] })
+        #expect(d.edits && d.reads && !d.net)
+    }
+
+    @Test("an old stored shell key is ignored, switched on or not")
+    func oldShellKey() {
+        let on = ApprovalPolicyConfig(relay { $0.approval = ["claude": true]; $0.categories = ["shell": true] })
+        #expect(on == ApprovalPolicyConfig(relay { $0.approval = ["claude": true] }))
+        #expect(evaluate(request("Bash", ["command": "swift build"]), on) == .no(.shellNotRemote))
+    }
+
+    @Test("the mapped config drives the verdict")
+    func drives() {
+        let edit = request("Edit", ["file_path": "a.txt", "old_string": "a", "new_string": "b"])
+        let on = ApprovalPolicyConfig(relay { $0.approval = ["claude": true] })
+        #expect(isEligible(evaluate(edit, on)))
+        let off = ApprovalPolicyConfig(relay { $0.approval = ["claude": true]; $0.categories = ["edit": false] })
+        #expect(evaluate(edit, off) == .no(.categoryOff))
+        let none = ApprovalPolicyConfig(relay())
+        #expect(evaluate(edit, none) == .no(.approvalOff))
+    }
+}
+
+// MARK: - Rate limits (rule 9 and the alert limits)
+
+private final class PolicyTestClock: RelayClock {
+    var uptime: TimeInterval = 5_000
+    var now: Date { Date(timeIntervalSince1970: 1_800_000_000 + uptime) }
+    func advance(_ s: TimeInterval) { uptime += s }
+}
+
+struct RateLimiterTests {
+    private func make() -> (RateLimiter, PolicyTestClock) {
+        let clock = PolicyTestClock()
+        return (RateLimiter(clock: clock), clock)
+    }
+
+    @Test("the 5th concurrent approval is refused; finishing one restores a slot")
+    func concurrent() {
+        let (limiter, _) = make()
+        for i in 1...4 { #expect(limiter.admitApproval(session: "s\(i)") == nil) }
+        #expect(limiter.admitApproval(session: "s5") == .tooManyPending)
+        limiter.finishApproval()
+        #expect(limiter.admitApproval(session: "s5") == nil)
+    }
+
+    @Test("finishing more than was admitted never goes negative")
+    func finishFloor() {
+        let (limiter, _) = make()
+        limiter.finishApproval()
+        limiter.finishApproval()
+        for i in 1...4 { #expect(limiter.admitApproval(session: "s\(i)") == nil) }
+        #expect(limiter.admitApproval(session: "s5") == .tooManyPending)
+    }
+
+    @Test("the 7th request in 10 minutes for one session is refused; time restores it")
+    func perSession() {
+        let (limiter, clock) = make()
+        for _ in 1...6 {
+            #expect(limiter.admitApproval(session: "a") == nil)
+            limiter.finishApproval()
+            clock.advance(10)
+        }
+        #expect(limiter.admitApproval(session: "a") == .sessionLimit)
+        #expect(limiter.admitApproval(session: "b") == nil, "another session is unaffected")
+        limiter.finishApproval()
+        clock.advance(545)  // the first request is now 600 s old
+        #expect(limiter.admitApproval(session: "a") == nil)
+    }
+
+    @Test("a refused request does not count against its session")
+    func refusedNotCounted() {
+        let (limiter, clock) = make()
+        for i in 1...4 { _ = limiter.admitApproval(session: "s\(i)") }
+        for _ in 1...20 { #expect(limiter.admitApproval(session: "a") == .tooManyPending) }
+        for _ in 1...4 { limiter.finishApproval() }
+        clock.advance(1)
+        for _ in 1...6 {
+            #expect(limiter.admitApproval(session: "a") == nil)
+            limiter.finishApproval()
+        }
+        #expect(limiter.admitApproval(session: "a") == .sessionLimit)
+    }
+
+    @Test("the 31st request in an hour is refused; time restores it")
+    func hourly() {
+        let (limiter, clock) = make()
+        for i in 1...30 {
+            #expect(limiter.admitApproval(session: "s\(i)") == nil)
+            limiter.finishApproval()
+            clock.advance(60)  // 30 minutes in total
+        }
+        #expect(limiter.admitApproval(session: "s31") == .hourlyLimit)
+        clock.advance(1_800)  // 30 minutes after the 1st request ... plus the loop's last minute
+        #expect(limiter.admitApproval(session: "s31") == nil)
+    }
+
+    @Test("a flood block refuses everything until it lapses")
+    func floodBlock() {
+        let (limiter, clock) = make()
+        limiter.blockApprovals(for: 300)
+        #expect(limiter.admitApproval(session: "a") == .blocked)
+        clock.advance(299)
+        #expect(limiter.admitApproval(session: "a") == .blocked)
+        clock.advance(2)
+        #expect(limiter.admitApproval(session: "a") == nil)
+    }
+
+    @Test("refusal reasons are the audit strings")
+    func refusalStrings() {
+        #expect(RateRefusal.tooManyPending.rawValue == "too_many_pending")
+        #expect(RateRefusal.blocked.rawValue == "flood_block")
+    }
+
+    // MARK: alerts
+
+    @Test("one alert per session and moment per 30 s")
+    func perKey() {
+        let (limiter, clock) = make()
+        #expect(limiter.admitAlert(session: "a", moment: "attention") == .send)
+        #expect(limiter.admitAlert(session: "a", moment: "attention") == .held)
+        #expect(limiter.admitAlert(session: "a", moment: "finished") == .send, "another moment")
+        #expect(limiter.admitAlert(session: "b", moment: "attention") == .send, "another session")
+        clock.advance(29)
+        #expect(limiter.admitAlert(session: "a", moment: "attention") == .held)
+        clock.advance(2)
+        #expect(limiter.admitAlert(session: "a", moment: "attention") == .send)
+    }
+
+    @Test("the 11th alert in a burst is held and the next, once the bucket refills, is coalesced")
+    func bucket() {
+        let (limiter, clock) = make()
+        for i in 1...10 { #expect(limiter.admitAlert(session: "s\(i)", moment: "attention") == .send) }
+        #expect(limiter.admitAlert(session: "s11", moment: "attention") == .held)
+        #expect(limiter.admitAlert(session: "s12", moment: "attention") == .held)
+        clock.advance(30)
+        #expect(limiter.admitAlert(session: "s13", moment: "attention") == .coalesced(sessions: 3))
+        // The held set is cleared: the next one is ordinary again.
+        clock.advance(30)
+        #expect(limiter.admitAlert(session: "s14", moment: "attention") == .send)
+    }
+
+    @Test("a held session asking again after the refill is not coalesced with itself")
+    func heldSameSession() {
+        let (limiter, clock) = make()
+        for i in 1...10 { _ = limiter.admitAlert(session: "s\(i)", moment: "attention") }
+        #expect(limiter.admitAlert(session: "x", moment: "attention") == .held)
+        clock.advance(30)
+        #expect(limiter.admitAlert(session: "x", moment: "attention") == .send)
+    }
+
+    @Test("the bucket never holds more than 10")
+    func bucketCap() {
+        let (limiter, clock) = make()
+        clock.advance(100_000)
+        for i in 1...10 { #expect(limiter.admitAlert(session: "s\(i)", moment: "m") == .send) }
+        #expect(limiter.admitAlert(session: "s11", moment: "m") == .held)
+    }
+
+    @Test("the 201st publish in a day is dropped; 50 are reserved for approval traffic")
+    func dailyCap() {
+        let (limiter, clock) = make()
+        for i in 1...150 {
+            #expect(limiter.admitAlert(session: "s\(i)", moment: "m") == .send, "alert \(i)")
+            clock.advance(31)
+        }
+        #expect(limiter.admitAlert(session: "extra", moment: "m") == .dropped, "151st ordinary alert")
+        for i in 1...50 { #expect(limiter.admitAlert(session: "r\(i)", moment: "m", approval: true) == .send, "approval \(i)") }
+        #expect(limiter.admitAlert(session: "r51", moment: "m", approval: true) == .dropped, "201st publish")
+        clock.advance(86_400)
+        #expect(limiter.admitAlert(session: "fresh", moment: "m") == .send, "the day rolled over")
+    }
+
+    @Test("approval alerts skip the per-key and bucket limits")
+    func approvalSkips() {
+        let (limiter, _) = make()
+        for _ in 1...12 { #expect(limiter.admitAlert(session: "a", moment: "needs", approval: true) == .send) }
+    }
+}

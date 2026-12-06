@@ -17,7 +17,7 @@ physical one-time setup steps in section 9.
   signing key on the phone. The Mac verifies an ECDSA signature bound to the exact request. The
   relay can drop or delay messages; it cannot forge, alter or replay a decision.
 - **Posture:** alerts on once paired; remote approval off until switched on per agent; shell
-  commands off even then until switched on separately; nothing is ever auto-allowed.
+  commands are never remotely approvable in v1 (answer on the Mac); nothing is ever auto-allowed.
 - **Dropped:** iMessage (both directions), ntfy action buttons, free-text replies, Stop-hook
   injection, tmux send-keys.
 - **The lead's proposal, challenged:** the "ntfy action button carries a MAC" idea is not
@@ -165,8 +165,8 @@ E elevation of privilege. "->" gives the control and where it is specified.
   encrypted; requests containing a detected secret are never sent (3.4).
 - D: reply floods, relay down, stream stalls -> parser limits, flood cut-out, 5 s publish
   timeout, always fall through to the local prompt (3.5, 3.8).
-- E: approving more than intended -> category policy, project containment, hard denylist,
-  show-all-or-nothing (3.8).
+- E: approving more than intended -> category policy, project containment, no remote
+  shell, show-all-or-nothing (3.8).
 
 **Keychain item (pairing and posture)**
 - T: T6 flipping approval on or repointing the server with `defaults write` -> posture is not in
@@ -228,7 +228,7 @@ E elevation of privilege. "->" gives the control and where it is specified.
 | Topic leaks | Attacker can read ciphertext and send junk; junk is ignored or cut off as a flood. |
 | QR leaks after pairing | Attacker can decrypt request details until re-pairing; cannot approve. |
 | Replay | A request id is consumed by its first valid reply and dies at expiry. |
-| Phishing-style approval | Shell and network off by default; project containment; full text or no remote approval; risk label on the page; rate limit. Residual risk 1. |
+| Phishing-style approval | No remote shell; network off by default; project containment; full text or no remote approval; risk label on the page; rate limit. Residual risk 1. |
 | Lost or stolen phone | Unpair on the Mac kills it instantly; exposure is limited to pending eligible requests. |
 | Local user or process | 0600/0700 files, peer checks, posture and secrets in the Keychain. |
 | Compromised agent forging events | Alerts only, rate-limited; cannot obtain a decision for a real request. |
@@ -257,7 +257,7 @@ signature the relay never holds.
 | Away threshold | 3 minutes idle, or screen locked, or display asleep | Keychain item |
 | Session name on lock screen | off | Keychain item |
 | Remote approval, per agent | off | Keychain item |
-| Categories when approval is on | edits inside the project: on; reads inside the project: on; shell: off; network and MCP: off | Keychain item |
+| Categories when approval is on | edits inside the project: on; reads inside the project: on; network (`WebFetch`, `WebSearch`): off; no shell switch; MCP tools are never remote | Keychain item |
 | Paused (kill switch) | false | Keychain item |
 
 Nothing about the relay is stored in `UserDefaults` or a file (2.4, Keychain item).
@@ -305,21 +305,41 @@ page's host. It is rendered with `CIQRCodeGenerator` into the pairing sheet in t
 
 **Flow.**
 
-1. User chooses Settings > Phone > Pair. The Mac generates `S`, holds it **in memory only**,
-   subscribes to `topic-reply`, and shows the QR. While the QR is visible the panel's
+1. User chooses Settings > Phone > Pair. The Mac generates `S` and a 32-byte nonce `nMac`, holds
+   both **in memory only**, subscribes to `topic-reply`, posts a **commitment** to `topic-data`
+   (below), and shows the QR. While the QR is visible the panel's
    `sharingType` is `.none`. The sheet closes itself after 120 s; closing discards `S`.
 2. The phone's camera opens the URL. The page derives the keys and topic names, generates the
-   key pair, stores `{pid, server, token, topics, K_enc, K_ack, key pair}` in IndexedDB (derived
-   keys imported non-extractable; `S` itself is not stored), and immediately calls
-   `history.replaceState` to remove the fragment.
-3. The page posts a hello to `topic-reply`:
-   `{"v":1,"t":"hello","p":<pid>,"box":<AES-GCM(K_enc, {"pub":<base64url X9.63>}, aad "bellhop-v1|<pid>|hello")>}`.
-4. Both sides compute a six-digit code: the first four bytes, big-endian, of
-   `SHA256("bellhop-sas-v1" || S || pub)`, modulo 1,000,000, zero-padded. The page shows it; the
-   Mac shows "Does your phone show 597 115?" with Confirm and Cancel.
+   key pair, and immediately calls `history.replaceState` to remove the fragment. Nothing is
+   stored yet: the keys stay in memory until step 5. If a record for the same `pid` already
+   exists the page stops with "This Mac is already paired. Remove it first" and never overwrites it.
+3. **Commit, hello, reveal.** The six-digit code must not be something either side can search
+   for, because whoever holds the QR (and controls the relay) knows every key the Mac and the
+   page use to talk. So neither side chooses its half after seeing the other's:
+   - The Mac, at step 1, posts a commitment box (kind `commit`, bare box on `topic-data`):
+     `{"c":hex(SHA256("bellhop-commit-v1" || nMac))}`.
+   - The page reads exactly one commitment from `topic-data` (none: it waits and offers
+     "Try again"; more than one distinct value: it stops with "More than one Mac answered").
+     It then posts its hello to `topic-reply` with a fresh 32-byte `nPhone`:
+     `{"v":1,"t":"hello","p":<pid>,"box":<AES-GCM(K_enc, {"n":<base64url nPhone>,"pub":<base64url X9.63>}, aad "bellhop-v1|<pid>|hello")>}`.
+   - The Mac, on the first valid hello, posts the reveal (kind `reveal`, bare box on `topic-data`):
+     `{"n":<base64url nMac>}`. The page checks `SHA256("bellhop-commit-v1" || nMac)` against the
+     commitment it saw first and stops with "did not check out" on any mismatch.
+4. Both sides compute the code from the four values: the first four bytes, big-endian, of
+   `SHA256("bellhop-sas-v2" || nMac || nPhone || pub)`, modulo 1,000,000, zero-padded. The page
+   shows it and two buttons, "They match" and "They differ". The Mac shows "Does your phone show
+   576 511?" with Confirm and Cancel. **The page stores the pairing record only after "They
+   match"** (a `put` that cannot replace an existing `pid`).
+   **No retry after the hello.** Once the page has sent its hello, the relay knows its key and
+   nonce. If the reveal never comes and the person were offered "try again" with the same values,
+   an attacker who withheld it could by then have searched for a commitment that makes both codes
+   agree. So after the hello any failure ends pairing ("Pairing interrupted. Start again from
+   your Mac."), the page wipes its nonce and key, and the next attempt is a new QR, a new key pair
+   and a new nonce. Only the wait for the commitment may be retried, and a second, different
+   commitment for the same QR ends pairing too.
 5. On Confirm the Mac writes the Keychain item and sends a test alert. A second, different hello
    before Confirm aborts pairing with "More than one device answered. Start again." Cancel or
-   timeout discards `S`.
+   timeout discards `S` and `nMac`.
 6. The page then shows two steps: install ntfy; "Subscribe in ntfy" (an `ntfy://` link) with a
    "Copy topic" fallback (N11).
 
@@ -362,22 +382,35 @@ Published as ntfy JSON to the server root:
 ```
 body = base64url( nonce(12) || AES-256-GCM(K_enc, plaintext, aad "bellhop-v1|<pid>|req") || tag(16) )
 plaintext = {"v":1,"t":"req","rid":…,"sid":…,"agent":…,"title":…,"where":…,
-             "tool":…,"cat":"edit|read|shell|net","show":…,"digest":…,"exp":…}
+             "tool":…,"cat":"edit|read|net","show":…,"digest":…,"exp":…}
 ```
 
-- `show` is the **complete** decision-relevant text: for shell, the whole command; for an edit,
+A request on topic-data is the bare base64url box only; any `{`-prefixed body on topic-data is an ack or is ignored.
+
+- `show` is the **complete** decision-relevant text: for an edit,
   the resolved path, the operation, and the whole new text; for a read, the path or pattern.
 - **Show all or nothing** (architect decided, because a user must never approve text they were
   not shown): if the plaintext would exceed 2,600 bytes, the request is not remotely approvable.
 - `digest` is the SHA-256, lowercase hex, of `tool_input` re-serialised with
   `JSONSerialization` options `[.sortedKeys, .withoutEscapingSlashes]`.
 - `exp` is the Mac's expiry as Unix seconds (display only on the phone).
+- **`ct`** is not sent: it is the SHA-256, lowercase hex, of the **exact plaintext bytes** above,
+  computed by whoever holds them. The Mac computes it when it seals and stores it in the pending
+  table; the page computes it from the bytes it decrypts. The reply signature covers it (3.5), so
+  an approval is valid only for the text the Mac sealed. Everyone holding the QR can seal a box,
+  so without `ct` a re-sealed request with harmless `show` text, the same `rid`, `sid`, `digest`
+  and `exp`, would have carried a real approval for a different command.
+- A page that opens two boxes with the **same `rid` and different plaintexts** shows neither and
+  marks the request "Conflicting request. Answer it on your Mac." It cannot be answered.
 
 **Redaction (`Redactor`, pure).** Applied to anything that may leave the Mac. Patterns, in order:
 PEM blocks; `Authorization:` headers; URL userinfo (`://user:pass@`); `key=value` or `key: value`
 where the key matches `pass(word)?|secret|token|api[_-]?key|auth|credential|private[_-]?key`;
-known token shapes (`sk-`, `sk-ant-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `AKIA`,
-`ASIA`, `xox[abprs]-`, `AIza`, `tk_`, three-part `eyJ…` JWTs); and any run of 32 or more
+known token shapes (`sk-`, `sk-ant-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `glpat-`,
+`AKIA`, `ASIA`, `xox[abprs]-`, `AIza`, `tk_`, three-part `eyJ…` JWTs); Slack and Discord webhook
+URLs; command-line credentials (`-u user:pass`, `--user user:pass`, `--password value`,
+`-p<password>`); any pure-hex run of 64 or more characters, with or without `0x` (hex tops out
+at 4.0 bits per character, so the entropy rule cannot see it); and any run of 32 or more
 characters from `[A-Za-z0-9+/=_-]` whose Shannon entropy is at least 4.0 bits per character.
 
 architect decided: **a redaction hit makes the request Mac-only** (alert text "needs you at the
@@ -400,13 +433,14 @@ that could include one uses `.private`.
 `sig` = ECDSA P-256 with SHA-256, raw `r||s`, over the UTF-8 bytes of:
 
 ```
-bellhop-reply-v1\n<pid>\n<rid>\n<d>\n<sid>\n<digest>\n<exp>
+bellhop-reply-v2\n<pid>\n<rid>\n<d>\n<sid>\n<digest>\n<exp>\n<ct>
 ```
 
-`sid`, `digest` and `exp` are not transmitted in the reply. The page takes them from the
-decrypted request; the Mac takes them from its own pending table. A reply therefore verifies only
-for this pairing, this request, this decision, this session, this exact tool input and this
-expiry.
+`sid`, `digest`, `exp` and `ct` (3.4) are not transmitted in the reply. The page takes them from
+the decrypted request (`ct` from the exact bytes it decrypted); the Mac takes them from its own
+pending table (`ct` from the plaintext it sealed). A reply therefore verifies only for this
+pairing, this request, this decision, this session, this exact tool input, this expiry and this
+exact displayed text.
 
 **Verification on the Mac, in this order; the first failure rejects and audits with that reason:**
 
@@ -454,7 +488,7 @@ from the repo's `/docs` folder (setup step 9.1). No build step, no dependencies,
   hides expired and acknowledged ones, and lists the rest. `#r=` just selects one. So the page
   works from a bookmark even if a tap does not deliver the fragment (N10).
 - Request view: agent, session title, folder, a category label ("Edits a file in the project",
-  "Runs a shell command"), the full `show` text in a scrolling monospaced block, a countdown,
+  "Reads a file in the project"), the full `show` text in a scrolling monospaced block, a countdown,
   and two buttons. **Approve is disabled until the text block has been scrolled to its end**
   and for the first 1.5 s (architect decided: because the realistic failure is approving without
   reading).
@@ -525,30 +559,58 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
    display asleep, or `CGEventSource.secondsSinceLastEventType(.combinedSessionState, …)` at
    least the threshold. No Accessibility or Input Monitoring permission is used.
 3. `permission_mode` is `default` or `acceptEdits`.
-4. The tool maps to an enabled category:
+4. The tool maps to an enabled category (a command-running tool never does; see rule 7):
 
 | Category | Tools | Default | Extra rule |
 |---|---|---|---|
 | `edit` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch` | on | every target path inside the project and not protected |
-| `read` | `Read`, `Glob`, `Grep` | on | path inside the project |
-| `shell` | `Bash`, Codex shell | **off** | hard denylist |
-| `net` | `WebFetch`, `WebSearch`, any `mcp__*` | **off** | none |
-| none | everything else, including `AskUserQuestion`, `ExitPlanMode`, `Agent`/`Task` | never | not configurable |
+| `read` | `Read`, `Glob`, `Grep` | on | path inside the project; a `Grep` only on one existing regular file (rule 6) |
+| `net` | `WebFetch`, `WebSearch` | **off** | none |
+| none | everything else, including every `mcp__*` tool (unknown semantics: `mcp__ide__executeCode` runs code), `AskUserQuestion`, `ExitPlanMode`, `Agent`/`Task` | never | not configurable |
 
 5. **Project containment (not configurable):** each path is made absolute against `cwd`,
    standardised, symlinks resolved, and must lie inside the resolved `cwd`. `cwd` itself must not
-   be `/`, the home directory, or a direct child of the home directory.
+   be the home directory, **any ancestor of it** (`/`, `/Users`), or a direct child of the home
+   directory; this is checked on the path as written and as it resolves, for `cwd` and for home.
 6. **Protected paths (not configurable), never remotely approvable:** any component named
    `.git`, `.claude`, `.codex`, `.ssh`, `.aws`, `.gnupg`, `.github`, `.vscode`, `.idea`,
-   `node_modules/.bin`; file names `.env*`, `.envrc`, `.npmrc`, `.netrc`, `*.pem`, `*.key`,
-   `id_*`, `CLAUDE.md`, `AGENTS.md`, shell rc files.
-7. **Shell hard denylist (when `shell` is on; a seat belt, not a guarantee):** the command
-   contains `sudo`, `doas`, `su `, `security `, `launchctl`, `osascript`, `defaults write`,
-   `crontab`, `chmod`/`chown` on a path outside the project, `curl`/`wget`/`nc`/`ssh`/`scp`,
-   a pipe into `sh`/`bash`/`zsh`/`python`/`node`, `eval`, backticks or `$(…)`, `>` or `>>` to a
-   path outside the project, `rm` with a path outside the project, `git push`, `git config`,
-   or any path under `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex`. The settings caption for
-   the shell switch says: "A command can be dangerous without looking it. Read every one."
+   `.husky`, `.cargo`, `.bundle`, `node_modules/.bin`; file names `.env*`, `.envrc`, `.npmrc`,
+   `.netrc`, `*.pem`, `*.key`, `id_*`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`,
+   `.yarnrc.yml`, `.pre-commit-config.yaml`, `build.rs`, `.mise.toml`, shell rc files (the last group
+   are files something runs later); and **everything under `~/Library`, `~/.ssh`,
+   `~/.claude` and `~/.codex`** whatever the project is. A `Grep` `glob` or a `Glob` `pattern` is
+   refused when it: names any of these (including inside `{a,b}` alternatives); contains `\`, `?`
+   or `[`; has a segment that starts with `.` and contains `*`, `?`, `[` or `{` (`.e*`, `.gi*/config`,
+   `**/.ss*/*`); or has any segment that, read as an `fnmatch` pattern with a leading dot not
+   special, matches a protected name (`*.pe*` matches `.pem`; a bare `*` matches everything, so it
+   is refused; so are `*.json`, `*.rs`, `*.toml`, `*.yml`, `*.yaml` and `*.md`). A bare `**` segment
+   only recurses and is skipped, so `*.swift` and `Sources/**/*.swift` stay eligible, but a glob
+   whose segments are all `**` (`**`, `**/**`, `{**,**}`) reaches everything and is refused. `Glob`
+   exposes file names only, never contents. **A `Grep` is remotely eligible only when `path` is
+   given and resolves to one existing, non-protected regular file.** A directory or recursive
+   search (no `path`; `**`, `**/*.json`, `!*.swift`, `type`) would read hidden, unignored protected
+   files (`.envrc`, `.npmrc`, `.claude/settings*.json`) while the phone shows only the pattern, so
+   it is refused with reason `directory_search` and answered on the Mac. Its `glob`, `type` and
+   `path` are all part of the text the phone shows. An
+   `Edit`'s text includes whether it replaces every occurrence (`replace_all`). Codex
+   `apply_patch` is read line by line on `\n` alone, each line trimmed of whitespace and `\r`;
+   any line containing `***` that is not exactly `*** Begin Patch`, `*** End Patch`,
+   `*** End of File` or an `*** Add File:`/`*** Update File:`/`*** Delete File:`/`*** Move to:`
+   header makes the request ineligible, and every header's target is checked. A `workdir` or `cwd`
+   in the payload must resolve to the session's own directory, or the request is ineligible.
+7. **Shell commands are never remotely approvable in v1; answer on the Mac.** Any tool that
+   runs or drives a command (Claude `Bash`, `BashOutput`, `KillShell`; Codex `shell`,
+   `shell_command`, `exec_command`, `local_shell`, `write_stdin`, unified exec; and any other
+   tool whose name says it runs a command) is ineligible with reason `shell_not_remote`, whatever
+   its input and whatever the settings. The phone never sees it, there is no shell switch, and
+   the user answers at the Mac. Decided after three security reviews of a command checker, each of
+   which found a new way past it: the first needed a denylist, the second replaced it with an
+   allowlist, the third ran code with `echo [core] >> .gi?/config` (a shell glob spells a
+   protected path without writing it), and further holes were open in abbreviated long options
+   (`--exec` as `--ex`), combined short flags and `go -toolexec`. Globs, option abbreviation and
+   flag combining defeat any static check of a command line, and a project's `make` or `npm run`
+   runs whatever its files say, so a checker can only be a guess. Not building one removes the
+   class. A stored `shell` key in an older record still decodes and is never read.
 8. No redaction hit (3.4) and the detail fits (3.4).
 9. **Rate limits:** at most 4 pending at once; 6 per session per 10 minutes; 30 per hour in
    total; not blocked by a flood (3.5).
@@ -756,8 +818,8 @@ a project-local settings file or a temporary `CODEX_HOME`.
 - **Spec:**
   - Settings > Phone: paired state and Pair/Re-pair/Unpair; pause switch; the alert grid (agent
     by moment); "Only when I'm away" and the threshold; "Session name on lock screen" with its
-    caption; per-agent "Approve from phone" with the four category switches and the shell
-    caption; "Show Phone Relay Log". Read the existing settings views first and match them.
+    caption; per-agent "Approve from phone" with the three category switches (edits, reads,
+    network) and no shell switch; "Show Phone Relay Log". Read the existing settings views first and match them.
   - Pairing sheet: QR, countdown, the comparison code with Confirm/Cancel, "Set up by hand".
     `sharingType = .none` while visible. Snapshot mode renders a fixed placeholder pattern and
     the code `000 000`; it never generates `S`.
@@ -795,9 +857,14 @@ secrets.
 | Box: plaintext `{"v":1,"t":"req","rid":"AAECAwQFBgcICQoLDA0ODw"}`, nonce `000102030405060708090a0b`, aad `bellhop-v1|2f250188ab592766|req` | `AAECAwQFBgcICQoLX9Cs9i7SPLxs3dl08iwDlxF7iwTrw8BO34Xf9LvyFY87EVCl3mY9AYDRSXiFrvj2VHaHqSLhmXb5Ymm0FVR-nA` |
 | Ack MAC over `bellhop-ack-v1\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\napplied` | `kj2tK4yTxNC6R2SgQXMmddLlo5GRz980iG4pvU1QoCo` |
 | Digest of `{"command":"swift build"}` | `fd1c157696e244f51fc014c5adb8facb307c83a62d0eeee2b3bce56804f02473` |
-| Phone public key (X9.63, base64url) | `BEfkPMF8eGH3fLHnOAhO5NByK4dSjQVhzPTqP3tdTIHo5OTZtgmJ_2lVwtm0YaOrdyam1R_vSSoG6DliHJ-HQfU` |
-| Signature over `bellhop-reply-v1\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\nallow\n01a24721-2116-74f2-9ae4-2f61b5d05648\n<digest above>\n1796472000` | `ub2U-368oBajnCYBbNT3FW_FYewm629wPidnaHkBrUKT1NXd_TuxdpsItnp5xPx6WzFI-zWNM3mYzq6CXDKGeA` must **verify** |
-| Comparison code for that `S` and public key | `597115` |
+| `ct` of the box plaintext above (SHA-256 hex of its bytes) | `0153e2d843de64488a0fafa5f0223e96142fb5ba2b456fa86a29159e98b2bfbb` |
+| Phone public key (X9.63, base64url) | `BKj7e2OSpZh7jVtS6X-gFBBwdp7YMtmR7DbC9B8NUnRBF_mtQ6pXEz69SEEfANb0SAwGRGHfg7QPHQIpwPsVAA4` |
+| Signature over `bellhop-reply-v2\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\nallow\n01a24721-2116-74f2-9ae4-2f61b5d05648\n<digest above>\n1796472000\n<ct above>` | `4hcCNxq4H5labadV7Fmws6obgkRmS2b9EeuZZI3Bhq7DRmiIU08AKgSZ8ArzaVJI6GVT9keQOPbB7rWPD6W_4g` must **verify**, and must fail if `ct` is any other value |
+| `nMac` = bytes `20 21 … 3f`; commitment `hex(SHA256("bellhop-commit-v1" \|\| nMac))` | `fe9503d62f1f2788680b2a092d63da88f14992c1a16ed469fcf8f7639eabe41e` |
+| Comparison code for `nMac`, `nPhone` = bytes `40 41 … 5f`, and the public key above | `576511` |
+| Commit box (`{"c":<commitment>}`, kind `commit`, same nonce as the box row) | `AAECAwQFBgcICQoLX9C59i7BdvshytNl5H9A0ww_y1q32cxUrqao1sq8dq1PRVeNpQ80fPCpQAWi6Lu6fYyJfHayQhSMxriuAJAgMHcEMIWyDb8UqdG3nf0ZHHXQS69UYMVg0Q` |
+| Reveal box (`{"n":<base64url nMac>}`, kind `reveal`, same nonce) | `AAECAwQFBgcICQoLX9C09i7BWd1dlqov0SU43F42sj7gk7YvrrHWzbv9CaM0Rn24xAQdCa-mNk224Irhc8uQvyk_WyA6K5lh5ghuNP1P3Q` |
+| Hello box (`{"n":<base64url nPhone>,"pub":<public key above>}`, kind `hello`, same nonce) | `AAECAwQFBgcICQoLX9C09i7BQdtevLJm0g8g3lkQqjj_ra4pr4vOhrjXEaU3I2W6x28FC6jxLga5vYLnc8vBajD-RlXQ3JzSXJR8Z1k1JevrX_c_yzy1VatcYg98_KGLDJl2_G_Unar25iJZN9P_oO0p_MYXpABGvOkdS4joCeXRLpQUpofDyRJdFU7OMKPFDpI6Sf9rGzIJtKa0KYp3bzVXACqGa6c0QAGkfkLjGg` |
 
 Swift verifies the signature vector; JavaScript also signs with a fresh key and verifies its own
 output, and the two suites share every other row.
@@ -811,6 +878,7 @@ output, and the two suites share every other row.
 | signature valid for `deny`, field says `allow` | `bad_sig` |
 | **wrong session**: valid signature made with another `sid` | `bad_sig` |
 | **changed command**: same `rid`, pending entry has a different digest | `bad_sig` |
+| **re-sealed text**: same `rid`, `sid`, digest and `exp`, but the phone signed a different `ct` than the pending entry holds | `bad_sig` |
 | **replayed reply**: same line twice | second is `replay` |
 | **expired**: clock one second past expiry | `expired` |
 | unknown `rid`; other pairing's `p` | `unknown_rid`; `wrong_pairing` |
@@ -819,13 +887,30 @@ output, and the two suites share every other row.
 ### 6.3 Policy and redaction (R2)
 
 - Positive: an `Edit` inside the project while away with approval on is eligible; a `Read` too.
-- Negative, each with its reason: not away; approval off; paused; no phone key; `Bash` with shell
-  off; `WebFetch`; `mcp__x__y`; `AskUserQuestion`; `permission_mode` `plan`; oversize input;
+- Negative, each with its reason: not away; approval off; paused; no phone key; `WebFetch`; `mcp__ide__executeCode`, `mcp__shell__run`, `mcp__github__create_issue` and a benign `mcp__x__y`, each `unsupported_tool` even with net on; `AskUserQuestion`; `permission_mode` `plan`; oversize input;
   detail over 2,600 bytes.
 - Adversarial paths: `../outside`; absolute path outside; a symlink inside the project pointing
   out; `cwd` equal to home; `./.git/hooks/pre-commit`; `.env.local`; `.github/workflows/ci.yml`;
   `CLAUDE.md`; a path with `..` that lands back inside (eligible).
-- Shell denylist (shell on): one case per pattern in 3.8 rule 7, plus `swift build` (eligible).
+- Shell is never remote: every command-running tool name (`Bash`, `BashOutput`, `KillShell`,
+  `shell`, `shell_command`, `exec_command`, `local_shell`, `unified_exec`, `write_stdin`) gives
+  `shell_not_remote` for any input, oversize or missing input, and any config, after the gates; the
+  glob-in-a-path command that ran code in review three; names that merely look close are not shell
+  tools; there is no `shell` category, default or audit value; an old
+  stored `shell` key decodes and is ignored; the page refuses a request whose `cat` is `shell`.
+- Globs: refused, for `Grep` `glob` and `Glob` `pattern`: `.e*`, `*.pe*`, `.gi*/config`, `.en*`,
+  `.git/**`, `**/.ss*/*`, `*`, `*.md`, `*rc`, any `\`, `?` or `[`; eligible: `*.swift`,
+  `Sources/**/*.swift`, `src/**/*.{swift,m}`, `*.html`; `Glob` of only `**` forms refused;
+  `*.json`, `*.rs`, `*.toml`, `*.md` refused.
+- `Grep`: no `path`, a directory, a missing file and a `path` that is a protected file are all
+  refused (`.envrc`, `.npmrc`, `.claude/settings.json`); broad globs with or without a `path`;
+  one existing regular file is eligible; the real `stat` test accepts a file or a link to one only.
+- Newly protected, each refused for `Edit`, `Write`, `Read`, `Grep`, `Glob` and `apply_patch`,
+  in any case: `.mcp.json`, `.husky/*`, `.cargo/*`, `.yarnrc.yml`, `.pre-commit-config.yaml`,
+  `build.rs`, `CLAUDE.local.md`, `.mise.toml`, `.bundle/*`; look-alikes stay eligible.
+- Patch and path hardening: `apply_patch` with CRLF, indented, mis-spaced and run-together headers,
+  and with a `workdir` or `cwd` other than the session's; a `cwd` of `/Users`; a project or path under
+  `~/Library`; `Grep` with a protected `glob` (also spelled with `?`, `[` or a wildcard dot segment); `Edit` with `replace_all`.
 - Redactor: one positive per pattern in 3.4; negatives: a 40-character English sentence, a UUID,
   a short hex colour, a file path. A hit makes the request ineligible with reason `secret`.
 - Rate limiter: 5th concurrent, 7th in 10 minutes for one session, 31st in an hour are refused;
@@ -895,7 +980,7 @@ A small fake app (a script listening on `decide.sock`) stands in for Bellhop.
 | 2 | Where the phone-side code lives | architect decided: a static page on the project's GitHub Pages, because it adds no trusted party beyond the one shipping the binary and needs no app store (3.6). |
 | 3 | Lock-screen content | architect decided: fixed generic strings; session name opt-in, because ntfy has no encryption (N2). |
 | 4 | Posture storage | architect decided: Keychain, because same-user processes can write `defaults` (2.4). |
-| 5 | Shell commands | architect decided: off by default with a second switch, because no denylist can make an arbitrary command safe to approve on a phone. |
+| 5 | Shell commands | architect decided: never remotely approvable in v1, because no denylist or allowlist can make an arbitrary command safe to approve on a phone (three review rounds each found a bypass). |
 | 6 | Wait length | architect decided: 300 s Claude, 120 s Codex, because Claude's prompt stays live (C4) and Codex's behaviour is unverified (X5). |
 | 7 | Reply stream lifetime | architect decided: on demand, because an always-open stream is a standing parser of hostile input and standing metadata. |
 | 8 | Deny from the lock screen | architect decided: no, because a relay-forgeable deny is a second, weaker decision path for little gain. |
@@ -930,7 +1015,7 @@ something on a phone that you would have refused at your desk.
 
 1. **Approving a harmful request because it looks harmless** (a malicious repo steering the
    agent). Reduced by: off by default; edits and reads inside the project only by default; shell
-   and network behind separate switches; protected paths; full text or no remote approval; the
+   never remote and network behind its own switch; protected paths; full text or no remote approval; the
    read-to-the-end gate; rate limits. Not removed: an edit to an ordinary project file can still
    plant something that runs later. If in doubt, deny and look at the Mac.
 2. **The Remote page's host serving bad code.** It could sign approvals for eligible pending
@@ -943,7 +1028,13 @@ something on a phone that you would have refused at your desk.
    Bellhop. The design avoids making it easier (posture and keys in the Keychain, peer checks).
 5. **The QR being captured during the two-minute pairing window by someone who also controls
    the relay.** They could try to pair their own device; the six-digit check is the defence.
-   A QR captured later cannot approve anything, but can read request details until you re-pair.
+   Because they hold `S` they can read and forge every box, so the code is built so that no one
+   can search for it: the Mac commits to `nMac` before it sees the phone's key, the phone picks
+   `nPhone` after seeing the commitment, and the Mac reveals `nMac` last. Whoever sits between
+   them has one try at a one-in-a-million match, and a wrong guess is a visible mismatch. The page
+   stores nothing until you press "They match". A QR captured later cannot approve anything,
+   but can read request details until you re-pair, and can re-seal requests; it cannot make a
+   re-sealed one approvable, because the signature covers the exact sealed text (`ct`).
 6. **Metadata.** The relay operator (and Google and Apple when using ntfy.sh) learns that you
    use Bellhop, when sessions want you, how often you approve, and your IP addresses. Self-hosting
    ntfy reduces what ntfy.sh sees to a topic hash and a message id.
