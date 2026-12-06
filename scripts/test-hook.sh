@@ -76,7 +76,8 @@ print(json.dumps({"session_id":"sess-1","hook_event_name":"PostToolUse","cwd":"/
  "tool_name":"Bash","tool_input":{"command":big,"nested":{"a":{"b":{"c":{"d":{"e":"deep"}}}}},"list":list(range(50))},
  "tool_response":{"stdout":"HUGE"*1000},
  "last_assistant_message":big,"prompt":"short"}))')
-out="$(BELLHOP_PID=4242 TERM_PROGRAM=TestTerm "$HOOK" <<<"$PAYLOAD" 2>"$T/stderr")"; rc=$?
+out="$(BELLHOP_PID=4242 TERM_PROGRAM=TestTerm BELLHOP_TEST_UNLISTED=fixture \
+  "$HOOK" <<<"$PAYLOAD" 2>"$T/stderr")"; rc=$?
 wait_lines 1 || bad "envelope received"
 check "exit code 0" test $rc -eq 0
 check "stdout empty" test -z "$out"
@@ -86,7 +87,9 @@ check "envelope: pid (BELLHOP_PID override)" test "$(q 1 "d['pid']")" = "4242"
 check "envelope: tty key present" test "$(q 1 "'tty' in d")" = "True"
 check "envelope: ts is recent" python3 -I -c "import json,time;d=json.loads(open('$OUT').read().splitlines()[0]);assert abs(time.time()-d['ts'])<30"
 check "envelope: env forwarded" test "$(q 1 "d['env'].get('TERM_PROGRAM')")" = "TestTerm"
-check "envelope: env only has whitelisted keys" test "$(q 1 "set(d['env']) <= {'TERM_PROGRAM','TERM_PROGRAM_VERSION','__CFBundleIdentifier','ITERM_SESSION_ID','TMUX','TMUX_PANE','WEZTERM_PANE','KITTY_WINDOW_ID','GHOSTTY_RESOURCES_DIR','CLAUDE_CODE_ENTRYPOINT'}")" = "True"
+check "envelope: env only has whitelisted keys" test "$(q 1 "set(d['env']).issubset((
+  'TERM_PROGRAM', 'TERM_PROGRAM_VERSION', '__CFBundleIdentifier', 'ITERM_SESSION_ID', 'TMUX',
+  'TMUX_PANE', 'WEZTERM_PANE', 'KITTY_WINDOW_ID', 'GHOSTTY_RESOURCES_DIR', 'CLAUDE_CODE_ENTRYPOINT'))")" = "True"
 check "envelope: event preserved" test "$(q 1 "d['event']['session_id'],d['event']['hook_event_name'],d['event']['cwd']")" = "sess-1 PostToolUse /tmp/p"
 check "tool_response stripped" test "$(q 1 "'tool_response' in d['event']")" = "False"
 check "no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"

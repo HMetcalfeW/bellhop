@@ -333,8 +333,8 @@ private struct Rig {
         let session = try #require(rig.store.sessions["c"])
         rig.controller.jump(session)
         #expect(rig.controller.ui.mode == .collapsed, "the island closes at once")
-        await rig.turn()
         #expect(rig.jumps.value.isEmpty, "deferred: origin metadata is still being read")
+        // Complete the mocked lookup before yielding to the real jump timeout.
         rig.jobs.value.forEach { $0() }
         #expect(rig.jumps.value.map(\.id) == ["c"])
         #expect(rig.jumps.value.first?.originator == "codex-tui", "it jumps with what the lookup found")
