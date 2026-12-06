@@ -120,8 +120,7 @@ import Testing
 
         #expect(s.phase == .working)
         #expect(RowText.activity(s) == RowText.Activity(verb: "2 agents working"))
-        #expect(s.phase.tintHex == Theme.skyHex)  // blue, not the your-turn green
-        #expect(s.phase.swatch.name == Theme.blueHour.name)
+        #expect(s.phase.tintHex == Theme.workingHex)  // blue, not the your-turn green
         #expect(RowText.headerRight(sessions) == RowText.HeaderCount(text: "1 working", phase: .working))
         #expect(store.runningSubagentTotal == 2)
         #expect(RowText.headerLeft(sessionCount: sessions.count, agents: store.runningSubagentTotal) == "1 session · 2 agents")
@@ -292,13 +291,6 @@ import Testing
         #expect(RowText.sectionTitle(.error) == "Needs you")
         #expect(RowText.sectionTitle(.idle) == "Your turn")
         #expect(!"\(groups[0].sessions.count)".hasPrefix("0"))
-    }
-
-    @Test func metaIsDimmerAtRestBrighterOnHoverAndLiftedForIncreasedContrast() {
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: false) == 0.5)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: false) == 0.6)
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: true) == 0.65)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: true) == 0.65)
     }
 
     // MARK: Row freeze

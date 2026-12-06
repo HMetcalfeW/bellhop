@@ -172,13 +172,8 @@ enum RowText {
 
     // MARK: Meta
 
-    static func metaOpacity(hot: Bool, increasedContrast: Bool) -> Double {
-        if increasedContrast { return 0.65 }
-        return hot ? 0.6 : 0.5
-    }
-
     /// What a live row shows after its title and harness: folder and branch, each only when it
-    /// varies. The agent badge on the tile is not repeated here.
+    /// varies. The harness icon on the mark is not repeated here.
     static func liveMeta(_ m: SessionLabels.Meta?) -> String {
         [m?.folder, m?.branch].compactMap { $0 }.joined(separator: " · ")
     }

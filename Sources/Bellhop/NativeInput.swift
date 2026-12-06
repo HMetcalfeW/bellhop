@@ -158,7 +158,7 @@ struct SearchField: NSViewRepresentable {
         f.placeholderAttributedString = NSAttributedString(
             string: placeholder,
             attributes: [
-                .foregroundColor: NSColor.white.withAlphaComponent(0.35),
+                .foregroundColor: NSColor.white.withAlphaComponent(Theme.text3.normal),
                 .font: NSFont.systemFont(ofSize: 12),
             ]
         )
@@ -198,7 +198,7 @@ final class SearchTextField: NSTextField {
         usesSingleLineMode = true
         lineBreakMode = .byTruncatingTail
         font = .systemFont(ofSize: 12)
-        textColor = NSColor.white.withAlphaComponent(0.9)
+        textColor = NSColor.white.withAlphaComponent(Theme.text1.normal)
     }
 
     override func becomeFirstResponder() -> Bool {
