@@ -284,6 +284,36 @@ private let notchBody = [
         #expect(Metrics.historyRow == 30)
     }
 
+    /// A solid, saturated square standing in for an installed brand icon (never a real logo).
+    private func orangeIcon() -> NSImage {
+        NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor(srgbRed: 0.85, green: 0.45, blue: 0.2, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+    }
+
+    private func renderIcon(_ icon: some View) throws -> Pixels {
+        let view = icon.padding(8).background(Color.black).environment(\.bellhopSnapshot, true)
+        return Pixels(try #require(Snapshot.render(view)))
+    }
+
+    @Test(arguments: [true, false])
+    func anInstalledIconIsDrawnInGreyAndNeverAddsHue(fullBleed: Bool) throws {
+        let icons = AgentIcons()
+        icons.enabled = true
+        icons.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: fullBleed), agent: "claude")
+        let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: icons))
+        let all = CGRect(x: 0, y: 0, width: 48, height: 48)
+        #expect(px.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "the icon carries colour")
+        // The stand-in really is coloured, so the check above could have failed.
+        let plain = try renderIcon(Image(nsImage: orangeIcon()).resizable().frame(width: 32, height: 32))
+        #expect(!plain.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty)
+        // Without an installed icon the tile is neutral too.
+        let bare = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: AgentIcons()))
+        #expect(bare.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty)
+    }
+
     @Test(arguments: [(SettingsRoute.main, PickerTab.builtin), (.picker(SoundSlot(bucket: "codex", moment: .finished)), .builtin),
                       (.clip(SoundSlot(bucket: "codex", moment: .finished)), .builtin)])
     func theSettingsSurfaceIsFlatBlack(route: SettingsRoute, tab: PickerTab) throws {

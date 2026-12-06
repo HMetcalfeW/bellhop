@@ -200,6 +200,25 @@ import Testing
         #expect(Metrics.frameSize(.peek, ui, sessions, []).width == 480 + 2 * Metrics.ear(.peek))
     }
 
+    @Test func theRecoveryNoticeAddsItsHeightToTheExpandedBody() {
+        let sessions = store(2).ordered
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        let plain = Metrics.bodySize(.expanded, ui, sessions, [])
+        ui.jumpRecovery = JumpRecovery(sessionID: sessions[0].id, issue: .tabUnavailable)
+        let withNotice = Metrics.bodySize(.expanded, ui, sessions, [])
+        #expect(withNotice.height == plain.height + Metrics.jumpRecoveryHeight)
+        #expect(withNotice.width == plain.width)
+        // It never pushes the body past the fixed maximum.
+        let many = store(12).ordered
+        #expect(Metrics.bodySize(.expanded, ui, many, []).height <= 37 + Metrics.maxList + Metrics.footer)
+        // A collapsed island ignores it.
+        ui.jumpRecovery = nil
+        let collapsed = Metrics.bodySize(.collapsed, ui, sessions, [])
+        ui.jumpRecovery = JumpRecovery(sessionID: sessions[0].id, issue: .tabUnavailable)
+        #expect(Metrics.bodySize(.collapsed, ui, sessions, []) == collapsed)
+    }
+
     @Test func collapsedWingsAreFortyFourPointsEach() {
         let sessions = store(3).ordered
         let ui = IslandUI()

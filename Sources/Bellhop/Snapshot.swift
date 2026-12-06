@@ -51,7 +51,8 @@ enum Snapshot {
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
-                Shot(name: "11-jump-recovery-tab", store: full, history: recent, mode: .expanded, recovery: .tabUnavailable),
+                Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
+                Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
             ]
             for shot in shots {

@@ -117,6 +117,11 @@ final class AgentIcons {
     func resolveNow(agent: String) {
         entries[agent] = .some(AgentIcon.resolve(agent: agent))
     }
+
+    /// Puts a found icon in the cache, for tests; nil forgets it.
+    func inject(_ found: AgentIcon.Found?, agent: String) {
+        entries[agent] = found.map { .some($0) }
+    }
 }
 
 // MARK: - Mark
@@ -126,9 +131,10 @@ final class AgentIcons {
 struct HarnessIcon: View {
     let agent: String
     var size: CGFloat = 32
+    var icons: AgentIcons = .shared
 
     var body: some View {
-        let icon = AgentIcons.shared.found(agent: agent)
+        let icon = icons.found(agent: agent)
         Group {
             if let icon, icon.fullBleed {
                 Image(nsImage: icon.image)

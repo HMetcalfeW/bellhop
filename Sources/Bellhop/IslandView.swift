@@ -691,7 +691,8 @@ private struct JumpRecoveryNotice: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.text1)
             HStack(spacing: 8) {
-                if canRetry { action("Retry jump", .retryJump) }
+                if issue == .codexTerminalClosed, canRetry { action("Resume in Terminal", .resumeClosedSession) }
+                if canRetry, issue != .codexCommandMissing { action("Retry jump", .retryJump) }
                 if issue == .automationDenied { action("Open Automation Settings", .automationSettings) }
                 Spacer(minLength: 0)
                 action("Dismiss", .dismissJumpRecovery)
@@ -699,7 +700,6 @@ private struct JumpRecoveryNotice: View {
         }
         .padding(.horizontal, 20)
         .frame(height: Metrics.jumpRecoveryHeight)
-        .overlay(alignment: .top) { Hairline(leading: 10) }
     }
 
     private func action(_ label: String, _ target: IslandTarget) -> some View {
@@ -710,6 +710,7 @@ private struct JumpRecoveryNotice: View {
             .padding(.horizontal, 7)
             .frame(height: 25)
             .background(HoverFill(hot: hot, radius: 8))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
             .islandTarget(target)
     }
 }

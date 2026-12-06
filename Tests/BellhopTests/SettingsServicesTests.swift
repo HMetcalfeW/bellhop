@@ -388,6 +388,20 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.settingsOpen && rig.ui.mode == .expanded)
     }
 
+    @Test func resumeInTerminalIsInertWhileSettingsAreOpen() {
+        let rig = Rig()
+        var resumed: [String] = []
+        rig.controller.runResumeClosed = { session, _ in resumed.append(session.id) }
+        rig.controller.codexAvailable = { true }
+        rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.resumeClosedSession)
+        #expect(resumed.isEmpty)
+        #expect(rig.ui.jumpRecovery?.issue == .codexTerminalClosed)
+        #expect(rig.ui.settingsOpen && rig.ui.mode == .expanded)
+    }
+
     @Test func recoveryStillWorksWhenSettingsAreClosed() {
         let rig = Rig()
         rig.store.ingest(envelope("SessionStart", session: "s1"))
@@ -489,7 +503,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 /// panel cannot become key, so key promotion is read from `keyAllowed` and `keyRequests`.
 @MainActor
 @Suite struct SettingsWindowTests {
-    private struct Rig {
+    @MainActor private struct Rig {
         let controller: IslandController
         let pointer = PointerBox()
         let output = RecordingOutput()
@@ -517,7 +531,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         }
 
         /// Far from every screen: the pointer is outside the island.
-        static let farAway = NSPoint(x: -5000, y: -5000)
+        nonisolated static let farAway = NSPoint(x: -5000, y: -5000)
         var away: NSPoint { Self.farAway }
         /// A point in the island's header band, inside the body.
         var inside: NSPoint { NSPoint(x: panel.frame.midX, y: panel.frame.maxY - 8) }
