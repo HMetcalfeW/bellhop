@@ -13,12 +13,16 @@ enum IslandTarget: Hashable {
     case showMore          // expands the history list
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
 
+    case retryJump
+    case automationSettings
+    case dismissJumpRecovery
+
     /// Whether this target is a row of the scrolling list, so a row scrolled out of view cannot
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
         case .jump, .resume, .installHooks, .showMore: true
-        case .open: false
+        case .open, .retryJump, .automationSettings, .dismissJumpRecovery: false
         case .settings(let action): action.inList
         }
     }
