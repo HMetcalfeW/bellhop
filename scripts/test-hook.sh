@@ -606,13 +606,22 @@ def handle(c):
                "allowdeny": [b'{"d":"allow"}\n', b'{"d":"deny"}\n'], "allowallow": [b'{"d":"allow"}\n', b'{"d":"allow"}\n'],
                "allowdeny1": [b'{"d":"allow"}\n{"d":"deny"}\n'], "allowjunk": [b'{"d":"allow"}\nxx'],
                "allowjunk2": [b'{"d":"allow"}\n', b'x']}
+    # The app's contract: one reply line, then close. The cases below break it on purpose.
     if mode == "silent":
         time.sleep(60)
+    elif mode == "allowhold":    # a reply line, then never a close
+        c.sendall(b'{"d":"allow"}\n'); time.sleep(60)
+    elif mode == "allowlate":    # a byte long after the old 100 ms drain
+        c.sendall(b'{"d":"allow"}\n'); time.sleep(0.5)
+        try: c.sendall(b'x')
+        except OSError: pass
+    elif mode == "allowshut":    # EOF by half-close; the socket itself stays open a moment
+        c.sendall(b'{"d":"allow"}\n'); c.shutdown(socket.SHUT_WR); time.sleep(0.3)
     elif mode != "close":
-        for r in replies.get(mode, []):
+        for i, r in enumerate(replies.get(mode, [])):
+            if i: time.sleep(0.03)
             try: c.sendall(r)
             except OSError: pass
-            time.sleep(0.03)
     c.close()
 while True:
     c, _ = s.accept()
@@ -657,6 +666,28 @@ for mode in none garbage extra twice close spaced upper noeol huge allowdeny all
   await_as $mode await
   check "await, fake answers '$mode': stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
 done
+# The reply counts only as one line followed by EOF. 'allowlate' sends its byte 500 ms in, past
+# the old 100 ms drain; 'allowhold' never closes, so the waiter must give up at its EOF window.
+echo allow > "$DMODE"
+out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
+set -- $out_ms
+check "await, fake answers allow and closes: the answer does not wait for the EOF window (took $1 ms)" test "$2" = "0" -a "$(cat "$T/o")" = "$ALLOW_JSON" -a "$1" -lt 1500
+await_as allowlate await
+check "await, fake answers 'allowlate' (byte after 500 ms): stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
+await_as allowlate codex-await
+check "codex-await, fake answers 'allowlate': stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
+await_as allowshut await
+check "await, fake answers allow then shutdown(SHUT_WR): exact allow JSON" test "$AOUT" = "$ALLOW_JSON" -a $ARC -eq 0
+await_as allowshut codex-await
+check "codex-await, fake answers allow then shutdown(SHUT_WR): exact allow JSON" test "$AOUT" = "$ALLOW_JSON" -a $ARC -eq 0
+echo allowhold > "$DMODE"
+out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
+set -- $out_ms
+check "await, fake answers 'allowhold' (never closes): no answer at the 2 s EOF window, not the alarm (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 8000
+echo allowhold > "$DMODE"
+out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" codex-await)
+set -- $out_ms
+check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 8000
 
 echo "== await: the request on the wire"
 : > "$DOUT"
