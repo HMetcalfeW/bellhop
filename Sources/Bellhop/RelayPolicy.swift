@@ -361,7 +361,8 @@ enum ProtectedPaths {
     private static func segments(of glob: String) -> [String] {
         var text = Substring(glob)
         while text.hasPrefix("!") { text = text.dropFirst() }
-        return text.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        // `.` and empty segments select nothing, so `./**` and `**/.` are as bare as `**`.
+        return text.split(separator: "/", omittingEmptySubsequences: true).map(String.init).filter { $0 != "." }
     }
 
     /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance or the result would pass

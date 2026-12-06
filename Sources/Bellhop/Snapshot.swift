@@ -12,8 +12,7 @@ enum Snapshot {
             try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
             for old in ["4-empty-no-hooks.png"] { try? FileManager.default.removeItem(at: out.appendingPathComponent(old)) }
 
-            AgentIcons.shared.enabled = localIcons
-            if localIcons { for agent in ["claude", "codex"] { AgentIcons.shared.resolveNow(agent: agent) } }
+            configureIcons(localIcons: localIcons)
 
             let full = demoStore()
             let working = demoStore(only: ["d1"])
@@ -95,6 +94,12 @@ enum Snapshot {
             writeSettingsShots(out)
             print("Wrote snapshots to \(out.path)")
         }
+    }
+
+    /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
+    @MainActor static func configureIcons(localIcons: Bool, icons: AgentIcons = .shared) {
+        icons.enabled = localIcons
+        if localIcons { for agent in ["claude", "codex"] { icons.resolveNow(agent: agent) } }
     }
 
     @MainActor static func write(_ view: some View, _ url: URL) {

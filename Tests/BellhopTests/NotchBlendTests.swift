@@ -89,7 +89,17 @@ private func store(_ phases: [Phase]) -> SessionStore {
 
 @MainActor
 private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = false,
-                    history entries: [HistoryEntry] = [], historyOpen: Bool = false) throws -> Pixels {
+                    history entries: [HistoryEntry] = [], historyOpen: Bool = false,
+                    installedIcon: AgentIcon.Found? = nil) throws -> Pixels {
+    // The rows draw `AgentIcons.shared`: pin it so a real Claude install never leaks into a render.
+    let priorEnabled = AgentIcons.shared.enabled
+    let priorIcon = AgentIcons.shared.cached(agent: "claude")
+    AgentIcons.shared.enabled = installedIcon != nil
+    AgentIcons.shared.inject(installedIcon, agent: "claude")
+    defer {
+        AgentIcons.shared.inject(priorIcon, agent: "claude")
+        AgentIcons.shared.enabled = priorEnabled
+    }
     let ui = IslandUI()
     ui.notch = notch
     ui.mode = mode
@@ -269,6 +279,49 @@ private let notchBody = [
         #expect(peekStrays.isEmpty, "peek: \(peekStrays.count) coloured pixels outside the dot, first \(peekStrays.prefix(3))")
     }
 
+    /// With an installed icon the rule widens by exactly one thing: the icon's own tile.
+    @Test(arguments: [true, false])
+    func hueAppearsOnlyInsideStateDotsAndInstalledIconTiles(fullBleed: Bool) throws {
+        let phases: [Phase] = [.attention, .error, .yourTurn, .working, .idle]
+        let s = store(phases)
+        let sessions = s.ordered
+        let px = try render(s, mode: .expanded, installedIcon: AgentIcon.Found(image: orangeIcon(), fullBleed: fullBleed))
+        let (left, size) = body(.expanded, sessions)
+        let dots = dotCentres(sessions, left: left, top: notch.height + Metrics.listPadTop, indent: 20, groups: true)
+        // The dot sits 29 pt into a 32 pt tile; an app icon overdraws its tile by 1.6 pt a side.
+        let tiles = dots.map { CGRect(x: $0.x - 29 - 2, y: $0.y - 29 - 2, width: 36, height: 36) }
+        let listAndFooter = CGRect(x: left, y: notch.height, width: size.width, height: size.height - notch.height - 22)
+        let outside = px.chroma(in: listAndFooter, over: 24, awayFrom: dots, radius: 5)
+            .filter { p in !tiles.contains { $0.contains(p) } }
+        #expect(outside.isEmpty, "\(outside.count) coloured pixels outside a dot or icon tile, first \(outside.prefix(3))")
+        // The icons really are drawn in colour: every tile holds some.
+        for tile in tiles {
+            #expect(!px.chroma(in: tile, over: 24, awayFrom: [], radius: 0).isEmpty, "no colour in the tile at \(tile)")
+        }
+        // The header still carries only its one dot.
+        let header = CGRect(x: left, y: 0, width: size.width, height: notch.height)
+        let inHeader = px.chroma(in: header, over: 24, awayFrom: [], radius: 0)
+        let xs = inHeader.map(\.x), ys = inHeader.map(\.y)
+        #expect(max((xs.max() ?? 0) - (xs.min() ?? 0), (ys.max() ?? 0) - (ys.min() ?? 0)) <= 8)
+    }
+
+    /// `--snapshot` (without `--local-icons`) must never pick up an installed icon, so committed
+    /// screenshots carry no third-party logo. Uses the same setup `Snapshot.run` calls.
+    @Test func theSnapshotPathUsesFallbackGlyphsNeverAnInstalledIcon() throws {
+        let icons = AgentIcons()
+        icons.enabled = true
+        icons.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: false), agent: "claude")
+        #expect(icons.found(agent: "claude") != nil, "the seam is live before the setup")
+
+        Snapshot.configureIcons(localIcons: false, icons: icons)
+
+        #expect(!icons.enabled)
+        #expect(icons.found(agent: "claude") == nil, "icons are off in snapshots")
+        // And the mark really is the neutral fallback tile, not the cached icon.
+        let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: icons))
+        #expect(px.chroma(in: CGRect(x: 0, y: 0, width: 48, height: 48), over: 24, awayFrom: [], radius: 0).isEmpty)
+    }
+
     @Test func aHistoryRowHasNoStateColour() throws {
         let entries = Array(Snapshot.demoHistory().prefix(5))
         let px = try render(SessionStore(), mode: .expanded, history: entries, historyOpen: true)
@@ -299,19 +352,35 @@ private let notchBody = [
     }
 
     @Test(arguments: [true, false])
-    func anInstalledIconIsDrawnInGreyAndNeverAddsHue(fullBleed: Bool) throws {
+    func anInstalledIconKeepsItsOwnColour(fullBleed: Bool) throws {
         let icons = AgentIcons()
         icons.enabled = true
         icons.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: fullBleed), agent: "claude")
         let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: icons))
         let all = CGRect(x: 0, y: 0, width: 48, height: 48)
-        #expect(px.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "the icon carries colour")
-        // The stand-in really is coloured, so the check above could have failed.
+        #expect(!px.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "the icon was drawn grey")
+        // The centre is the stand-in's orange (217, 115, 51), not dimmed, tinted or desaturated.
+        let mid = px.rgba(48, 48)
+        #expect(abs(Int(mid.r) - 217) <= 4 && abs(Int(mid.g) - 115) <= 4 && abs(Int(mid.b) - 51) <= 4, "centre is \(mid)")
+        #expect(mid.a == 255)
+        // The same colour as the bare image: the icon adds no grading of its own.
         let plain = try renderIcon(Image(nsImage: orangeIcon()).resizable().frame(width: 32, height: 32))
-        #expect(!plain.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty)
-        // Without an installed icon the tile is neutral too.
-        let bare = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: AgentIcons()))
-        #expect(bare.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty)
+        let ref = plain.rgba(48, 48)
+        #expect(abs(Int(mid.r) - Int(ref.r)) <= 2 && abs(Int(mid.g) - Int(ref.g)) <= 2 && abs(Int(mid.b) - Int(ref.b)) <= 2)
+    }
+
+    @Test func theFallbackTileIsNeutralWithNoIconInstalled() throws {
+        let all = CGRect(x: 0, y: 0, width: 48, height: 48)
+        for agent in ["claude", "codex", "other"] {
+            let bare = try renderIcon(HarnessIcon(agent: agent, size: 32, icons: AgentIcons()))
+            #expect(bare.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "\(agent) fallback carries colour")
+        }
+        // Disabled icons (snapshots) fall back too, even with one cached.
+        let off = AgentIcons()
+        off.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: true), agent: "claude")
+        off.enabled = false
+        let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: off))
+        #expect(px.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty)
     }
 
     @Test(arguments: [(SettingsRoute.main, PickerTab.builtin), (.picker(SoundSlot(bucket: "codex", moment: .finished)), .builtin),

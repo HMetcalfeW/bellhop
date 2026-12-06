@@ -315,6 +315,7 @@ struct ApprovalGateTests {
 
     @Test("a Glob made only of ** reaches everything and is refused", arguments: [
         "**", "**/**", "**/", "/**", "**/**/**", "!**", "{**,**}",
+        "./**", "**/.", "**/./**", ".", "./", "./.", "**/./**/.", "{./**,**/.}", "//**//",
     ])
     func globOnlyStars(_ glob: String) {
         #expect(!isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
@@ -322,6 +323,7 @@ struct ApprovalGateTests {
 
     @Test("a Glob with a name beside the ** stays eligible: it lists names only", arguments: [
         "src/**", "**/*.swift", "**/Package.swift", "Sources/**/*.swift",
+        "./src/**", "src/./*.swift", "./**/*.swift", "**/./Package.swift",
     ])
     func globWithNames(_ glob: String) {
         #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")

@@ -31,9 +31,9 @@ Architect decisions (each `architect decided`, reason given; none needs Hunter):
 
 | # | Decision | Why |
 |---|---|---|
-| A1 | **Hue appears only inside state dots**, plus the one count beside the collapsed dot. No tinted text, tile, row, link or button anywhere else. | It is the whole direction in one checkable rule, and a pixel test can hold it (section 6). Measured on the final renders: every coloured pixel in the open island lies inside a dot. |
+| A1 | **Hue appears only in state dots and in installed provider icons**, plus the one count beside the collapsed dot. No tinted text, tile, row, link or button anywhere else. Fallback glyphs stay monochrome. *2026-12-06 owner decision: provider icons in full colour.* Supersedes the original "only inside state dots". | It is the whole direction in one checkable rule, and a pixel test can hold it (section 6). Measured on the final renders: every coloured pixel in the open island lies inside a dot. |
 | A2 | In a live row the dot sits on the harness icon's bottom-trailing corner (8 pt, 2 pt black ring). The state label on the right stays, in neutral grey. | Tried five placements (section 8). The corner dot keeps colour at the left edge where the eye scans, needs no layout change, and is the system's own idiom (a status dot on an icon). A dot beside the right-hand label does not fit `permission` in the 64 pt column; a leading gutter dot costs 12 pt of title width. |
-| A3 | Installed app icons are drawn **desaturated** (`.grayscale(1)`). | Rule A1. Claude's icon is terracotta, a few steps from the needs-you amber; a column of them reads as five alerts and hides the amber dot (stand-in render `v2-E-color`). The icon stays recognisable by shape. One modifier; see risk R1. |
+| A3 | ~~Installed app icons are drawn desaturated (`.grayscale(1)`).~~ **Superseded 2026-12-06 (owner decision: provider icons in full colour):** installed icons are drawn in their own colours, with no grading, tint or added dimming. | The owner: "The Claude code icon is gray and not orange; we should use the actual provider ICON." The original reasoning (terracotta sits a few steps from the needs-you amber) is accepted as a cost; the state dot keeps its black ring on the icon's corner. See risk R1. |
 | A4 | The icon lookup no longer falls back to the **host** app. Order: the agent's app(s), then its editor extension, then the fallback glyph. | The mark now means "harness". A Terminal or iTerm icon on a Claude row would mislabel it and make Claude and Codex rows identical. |
 | A5 | Fallback glyphs: Claude `asterisk`, Codex `chevron.left.forwardslash.chevron.right`, anything else `terminal`. `sparkle` is removed. | The sparkle is the stock "AI" mark the owner is reacting to. |
 | A6 | State hues are Apple's dark system colours, except green: `#3CE480` instead of systemGreen `#30D158`. | systemGreen against systemRed is ΔE 14.7 under deuteranopia; the existing test floor is 25. `#3CE480` is the nearest green (ΔE 13 from systemGreen) that clears it (27.1). The other four are exact. |
@@ -203,8 +203,8 @@ tertiary (no blue). Label secondary: SF Pro 11 for an agent, SF Mono 10.5 for a 
 One view, `HarnessIcon(agent:size:)`, used by live rows (32), history rows (16) and settings if it
 ever needs one.
 
-- Installed app icon: drawn at size × 1.12 (the existing margin compensation), `.grayscale(1)`.
-- Installed extension icon: drawn at size, clipped to radius size × 0.25, `.grayscale(1)`.
+- Installed app icon: drawn at size × 1.12 (the existing margin compensation), in full colour.
+- Installed extension icon: drawn at size, clipped to radius size × 0.25, in full colour.
 - Nothing installed, icons disabled (snapshots), or still resolving: `fill.raised` tile with the
   fallback glyph (A5) in `text.primary`.
 - No stroke, no shadow, no gradient, no badge.
@@ -363,7 +363,7 @@ Positive:
 
 Negative:
 
-- `hueAppearsOnlyInsideStateDots` (expanded with all five phases; peek): every pixel inside the
+- `hueAppearsOnlyInsideStateDots` (expanded with all five phases; peek; fallback glyphs, no icon installed), and `hueAppearsOnlyInsideStateDotsAndInstalledIconTiles` (an orange stand-in injected: colour is also allowed inside each icon's tile, nowhere else): every pixel inside the
   island body with chroma (max − min channel) above 24 lies within 5 pt of a dot centre. The
   prototype measures exactly this: clusters only at the header dot and at x = 49 pt on each row.
 - `systemGreenWouldNotSeparateFromRed`: ΔE under deuteranopia between `30D158` and `FF453A` is
@@ -421,10 +421,10 @@ with any argument other than `--snapshot <dir>`; anything else launches the app.
 
 ## 7. Risks
 
-- **R1. Desaturated brand icons.** Not rendered with real icons (snapshots may not read them);
-  judged from grey stand-ins (`extra-installed-icons-standin.png`). If the owner wants colour, it
-  is one modifier in `HarnessIcon`, but then test `hueAppearsOnlyInsideStateDots` holds only for
-  fallback glyphs, which is what it renders anyway.
+- **R1. Brand icons in colour.** *2026-12-06 owner decision: provider icons in full colour*; the
+  `.grayscale(1)` modifier is gone. A terracotta Claude icon beside the amber needs-you dot is the
+  accepted cost. Snapshots and committed renders still use the fallback glyphs, never an installed
+  icon (`theSnapshotPathUsesFallbackGlyphsNeverAnInstalledIcon`).
 - **R2. Merge order.** `SettingsIslandFrame` uses `PanelSurface` and `SurfaceModel`, which this
   package deletes. If `feat/settings-views` merges after this package without section 5.14
   applied, the build breaks at that one call. Whoever merges second applies 5.14.
