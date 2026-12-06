@@ -182,14 +182,16 @@ final class SessionStore {
                         current.model = model
                         self.modelRevision[id] = revision
                     }
-                    if let originator = foundDetails.originator,
+                    if foundDetails.originator != nil || foundDetails.launchCwd != nil,
                        revision > (self.originatorRevision[id] ?? 0) {
-                        current.originator = originator
+                        if let originator = foundDetails.originator { current.originator = originator }
+                        if let launchCwd = foundDetails.launchCwd { current.launchCwd = launchCwd }
                         self.originatorRevision[id] = revision
                     }
                 }
                 if current.branch != self.sessions[id]?.branch || current.foundTitle != self.sessions[id]?.foundTitle ||
-                    current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator {
+                    current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator ||
+                    current.launchCwd != self.sessions[id]?.launchCwd {
                     self.sessions[id] = current
                 }
             }
@@ -271,7 +273,8 @@ final class SessionStore {
         guard !sweeping else { return }
         let tracked = sessions.values.filter(Liveness.tracksTUI)
         guard !tracked.isEmpty else { return }
-        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin, pinned: tuiPins[$0.id]) }
+        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.tuiCwd, alsoIn: $0.otherTuiCwds, origin: $0.origin,
+                                                      pinned: tuiPins[$0.id]) }
         let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
         let sources = codexSources
         let deliver = metadataDelivery
@@ -320,7 +323,7 @@ final class SessionStore {
     /// thread O goes, silently, when all hold: O is waiting (your turn, ready) and pinned (by proof
     /// or by the creation window, never by the lone guess) to a TUI that is the only one in its
     /// directory, and another interactive CLI thread in that directory was created after that TUI
-    /// started and has an event later than O's last. A working or needs-you row is never superseded.
+    /// started, has an event later than O's last, and is not pinned to some other TUI. A working or needs-you row is never superseded.
     /// `codex exec`, the desktop app and the VS Code extension run threads of their own there, so
     /// they say nothing about the TUI.
     private func removeSupersededThreads(sole: Set<String>, stamps: [String: Date]) {
@@ -329,7 +332,8 @@ final class SessionStore {
                   old.phase == .yourTurn || old.phase == .idle else { continue }
             let newer = sessions.values.contains { other in
                 other.id != id && Liveness.isInteractiveCLIThread(other)
-                    && other.cwd == old.cwd && other.updatedAt > old.updatedAt
+                    && other.tuiCwd == old.tuiCwd && other.updatedAt > old.updatedAt
+                    && (tuiPins[other.id] == nil || tuiPins[other.id] == tuiPins[id])
                     && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > started } ?? false)
             }
             if newer { remove(id) }
