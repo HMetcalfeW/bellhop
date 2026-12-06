@@ -19,6 +19,9 @@ enum Await {
     /// The longest `session_id`, `cwd` and the like that is sent; a longer one is never eligible.
     static let fieldLimit = 4096
     static let replyLimit = 1024
+    /// How long after the reply line the app has to close the connection. It closes at once; this
+    /// only bounds a stalled or misbehaving peer.
+    static let replyEOFWindowMs: Int32 = 2000
 
     static let selfAlarm: [String: Int] = ["claude": 310, "codex": 130]
     static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
@@ -271,9 +274,12 @@ enum Await {
         }
     }
 
-    /// The one reply line (newline dropped). Nil on EOF, error, too much, or any byte after the
-    /// line, either already read or arriving within a short window: `allow` then `deny` is no answer.
-    static func readReply(_ fd: Int32, limit: Int = replyLimit, drain: Int32 = 100) -> Data? {
+    /// The one reply line (newline dropped). The app writes one reply line and closes the
+    /// connection, so a reply counts only if EOF follows the newline within `eofWindow`. Nil on EOF
+    /// before a line, an error or reset, too much, any byte after the line (already read or
+    /// arriving later: `allow` then `deny` is no answer), or no EOF in time. The window is a total
+    /// deadline, so EINTR and partial waits cannot stretch it.
+    static func readReply(_ fd: Int32, limit: Int = replyLimit, eofWindow: Int32 = replyEOFWindowMs) -> Data? {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 256)
         while data.count <= limit {
@@ -282,18 +288,27 @@ enum Await {
             if n <= 0 { return nil }
             data.append(contentsOf: chunk[0..<n])
             guard let newline = data.firstIndex(of: 0x0A) else { continue }
-            guard data.index(after: newline) == data.endIndex else { return nil }
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            while true {
-                let ready = poll(&pfd, 1, drain)
-                if ready < 0 && errno == EINTR { continue }
-                if ready == 0 { break }
-                let more = read(fd, &chunk, chunk.count)
-                if more == 0 { break }
-                return nil  // more bytes, or a reset
-            }
+            guard data.index(after: newline) == data.endIndex, awaitEOF(fd, window: eofWindow) else { return nil }
             return Data(data[data.startIndex..<newline])
         }
         return nil
+    }
+
+    /// True only if `read` returns 0 within `window` milliseconds. Any byte, error or timeout is false.
+    private static func awaitEOF(_ fd: Int32, window: Int32) -> Bool {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(window, 0)) * 1_000_000
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var chunk = [UInt8](repeating: 0, count: 16)
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { return false }
+            let remaining = Int32(min((deadline - now + 999_999) / 1_000_000, UInt64(Int32.max)))
+            let ready = poll(&pfd, 1, remaining)
+            if ready < 0 { if errno == EINTR { continue } else { return false } }
+            if ready == 0 { return false }
+            let n = read(fd, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
+            return n == 0
+        }
     }
 }
