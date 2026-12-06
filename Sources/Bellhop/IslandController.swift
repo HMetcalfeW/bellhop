@@ -107,6 +107,12 @@ final class IslandController: NSObject {
         Jumper.jump(to: session, completion: completion)
     }
     var runResume: (HistoryEntry) -> Void = { Jumper.resume($0) }
+    /// Resumes a live Codex row whose terminal closed, after looking for its TUI once more.
+    var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
+        Jumper.resumeClosed(session, completion: completion)
+    }
+    /// Whether there is a codex command to resume with.
+    var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
     /// Opens the Automation pane of System Settings and says whether it was handed over.
     var openAutomationSettings: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// Runs a delayed close. Tests replace it to fire the close without waiting.
@@ -370,14 +376,24 @@ final class IslandController: NSObject {
         case .resumeClosedSession:
             guard let recovery = ui.jumpRecovery, recovery.issue == .codexTerminalClosed,
                   let s = store.sessions[recovery.sessionID] else { return }
+            guard codexAvailable() else {
+                JumpLog.notice("jump session=\(s.id): no codex command to resume with")
+                ui.jumpRecovery = JumpRecovery(sessionID: s.id, issue: .codexCommandMissing)
+                return
+            }
             JumpLog.notice("jump session=\(s.id): resuming a closed Codex terminal")
-            let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.cwd, title: s.title ?? "", lastActive: s.updatedAt,
-                                     origin: s.origin, originator: s.originator)
             jumpAttempt = nil
             ui.jumpRecovery = nil
             set(.collapsed)
             // One runloop turn later, so the close spring commits first.
-            DispatchQueue.main.async { [runResume] in runResume(entry) }
+            DispatchQueue.main.async { [weak self] in
+                self?.runResumeClosed(s) { issue in
+                    // Nothing was resumed: put the notice back, now saying why.
+                    guard let self, let issue, self.ui.jumpRecovery == nil else { return }
+                    self.ui.jumpRecovery = JumpRecovery(sessionID: s.id, issue: issue)
+                    if self.ui.mode == .collapsed { self.set(.expanded, opener: .jumpRecovery) }
+                }
+            }
         case .automationSettings:
             guard ui.jumpRecovery?.issue == .automationDenied else { return }
             if openAutomationSettings(Self.automationSettings) { set(.collapsed) }

@@ -265,7 +265,8 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         let rec = JumpRecorder()
         var io = rec.io
         io.locateCodex = { _, _, _, done in done(nil) }  // no TUI: never the machine's real process table
-        let s = live("019a-b", agent: "codex", tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"])
+        var s = live("019a-b", agent: "codex", tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"])
+        s.originator = "codex-tui"
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: s, io: io) { outcomes.append($0) }
         #expect(outcomes == [.codexTerminalClosed])
@@ -390,6 +391,8 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         rec.finishRun(2)
         rec.finishRun(3)
         #expect(outcomes == [nil], "the app is in front: nothing to recover")
+        let all = rec.traces.joined(separator: "\n")
+        #expect(all.contains("tmux switch-client exit=1") && all.contains("tmux focused=false host=ok issue=none"))
     }
 
     @Test func tmuxPaneMissWithNoHostAppReportsThePane() {

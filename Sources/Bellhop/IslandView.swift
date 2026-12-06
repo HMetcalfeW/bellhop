@@ -672,8 +672,8 @@ private struct JumpRecoveryNotice: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white)
             HStack(spacing: 8) {
-                if issue == .codexTerminalClosed { action("Resume in new tab", .resumeClosedSession) }
-                if canRetry { action("Retry jump", .retryJump) }
+                if issue == .codexTerminalClosed { action("Resume in Terminal", .resumeClosedSession) }
+                if canRetry, issue != .codexCommandMissing { action("Retry jump", .retryJump) }
                 if issue == .automationDenied { action("Open Automation Settings", .automationSettings) }
                 Spacer(minLength: 0)
                 action("Dismiss", .dismissJumpRecovery)

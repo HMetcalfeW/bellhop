@@ -121,6 +121,8 @@ private struct Rig {
     var jumps: Box<[String]>
     let jumpCompletions = Box<[(JumpIssue?) -> Void]>([])
     var resumes: Box<[String]>
+    let closedResumes = Box<[String]>([])
+    let closedResumeCompletions = Box<[(JumpIssue?) -> Void]>([])
     var hookRuns: Box<[String]>
     var pendingHookCompletions: Box<[() -> Void]>
     var menus: Box<[NSMenu]>
@@ -154,6 +156,13 @@ private struct Rig {
             jumpCompletions.value.append(completion)
         }
         controller.runResume = { resumes.value.append($0.id) }
+        let closedResumes = self.closedResumes
+        let closedResumeCompletions = self.closedResumeCompletions
+        controller.runResumeClosed = { session, completion in
+            closedResumes.value.append(session.id)
+            closedResumeCompletions.value.append(completion)
+        }
+        controller.codexAvailable = { true }
         controller.runHooks = { command, completion in
             hookRuns.value.append(command)
             pending.value.append(completion)
@@ -404,7 +413,45 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.jumpRecovery == nil)
         #expect(rig.controller.ui.mode == .collapsed)
         await rig.turn()
-        #expect(rig.resumes.value == [id])
+        #expect(rig.closedResumes.value == [id])
+        #expect(rig.resumes.value.isEmpty)
+    }
+
+    @Test func resumeThatFindsSeveralTUIsSwitchesTheNoticeToTabNotFound() async {
+        let rig = Rig()
+        let id = "01a24790-0000-7000-8000-000000000000"
+        rig.store.ingest(agentEnvelope("SessionStart", session: id, agent: "codex"))
+        rig.controller.perform(.jump(id))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.codexTerminalClosed)
+        rig.controller.perform(.resumeClosedSession)
+        await rig.turn()
+        rig.closedResumeCompletions.value[0](.codexTabNotFound)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .codexTabNotFound)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.resumes.value.isEmpty)
+    }
+
+    @Test func resumeWithNoCodexCommandKeepsTheNoticeAndSaysSo() async {
+        let rig = Rig()
+        rig.controller.codexAvailable = { false }
+        let id = "01a24790-0000-7000-8000-000000000000"
+        rig.store.ingest(agentEnvelope("SessionStart", session: id, agent: "codex"))
+        rig.controller.perform(.jump(id))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.codexTerminalClosed)
+
+        rig.controller.perform(.resumeClosedSession)
+        await rig.turn()
+        #expect(rig.closedResumes.value.isEmpty)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .codexCommandMissing)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == id)
+
+        rig.controller.perform(.resumeClosedSession)  // only the closed notice carries this action
+        #expect(rig.closedResumes.value.isEmpty)
+        rig.controller.perform(.dismissJumpRecovery)
+        #expect(rig.controller.ui.jumpRecovery == nil)
     }
 
     @Test func closedCodexTerminalRetryRunsTheLookupAgain() async {

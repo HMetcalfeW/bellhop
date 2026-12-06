@@ -27,8 +27,9 @@ enum CodexTerminals {
         /// A session that is running now, with the origin its rollout gave. Exact proof first; for
         /// a CLI session also the cwd and start-time heuristic, and the one TUI left in its directory.
         case live(CodexOrigin)
-        /// A jump to a live session. Like `live`, but never the lone-TUI guess: with the session's
-        /// own TUI gone, the one left in its directory belongs to another thread.
+        /// A jump to a live session: exact proof and, for a CLI session, the start-time window. The
+        /// caller settles what is left with `candidates`, because a TUI that holds no rollout fd
+        /// (`/new`, the resume picker, a slow first prompt) is told only by where it runs.
         case jump(CodexOrigin)
         /// A past thread: only exact proof (argv or an open rollout) may focus a TUI, because
         /// the thread is usually closed and a guess lands on an unrelated live TUI.
@@ -72,6 +73,24 @@ enum CodexTerminals {
     /// The terminal running the TUI of this thread, or nil when no TUI can be tied to it.
     static func locate(threadID: String, cwd: String, lookup: Lookup, sources: Sources = .live) -> Terminal? {
         guard let tui = pick(threadID: threadID, cwd: cwd, lookup: lookup, from: sources.processes()) else { return nil }
+        return terminal(of: tui, sources: sources)
+    }
+
+    /// Every TUI that could be this thread's, for the jump that exact proof and the start window
+    /// could not settle: the ones in its directory whose argv does not name another thread.
+    static func candidateTerminals(threadID: String, cwd: String, sources: Sources = .live) -> [Terminal] {
+        candidates(threadID: threadID, cwd: cwd, from: sources.processes()).map { terminal(of: $0, sources: sources) }
+    }
+
+    static func candidates(threadID: String, cwd: String, from processes: [Proc]) -> [Proc] {
+        let id = threadID.lowercased()
+        let here = normalized(cwd)
+        return processes.filter(isTUI).filter {
+            normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) })
+        }
+    }
+
+    private static func terminal(of tui: Proc, sources: Sources) -> Terminal {
         let env = sources.environment(tui.pid) ?? [:]
         let ancestors = ProcessTree.ancestors(of: tui.pid, parents: sources.parents())
         let bundle = ancestors.lazy.compactMap { sources.appBundle($0) }.first ?? env["__CFBundleIdentifier"]
@@ -96,8 +115,7 @@ enum CodexTerminals {
         case .jump(.cli): loneAllowed = false
         default: return nil
         }
-        let here = normalized(cwd)
-        let candidates = tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
+        let candidates = Self.candidates(threadID: id, cwd: cwd, from: processes)
         if let created = creationTime(ofThread: id) {
             let earliest = created.addingTimeInterval(-startWindow)
             let latest = created.addingTimeInterval(startSlack)
