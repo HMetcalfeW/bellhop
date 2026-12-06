@@ -128,7 +128,10 @@ enum CodexTerminals {
     /// A thread whose TUI is being looked for.
     struct Probe: Equatable {
         var id: String
+        /// The directory the thread's TUI was launched in.
         var cwd: String
+        /// Other directories its TUI may be in, so a wrong `cwd` never hides a live TUI.
+        var alsoIn: [String] = []
         var origin: CodexOrigin
         /// The TUI an earlier sweep matched to this thread; from then on it is the only evidence.
         var pinned: Identity?
@@ -183,7 +186,7 @@ enum CodexTerminals {
         for probe in probes {
             let (verdict, tied) = judge(probe, present: present, tuis: tuis)
             verdicts[probe.id] = verdict
-            if let tied, isOnlyTUI(tied, inDirectory: probe.cwd, of: tuis) { sole.insert(probe.id) }
+            if let tied, isOnlyTUI(tied, inDirectories: [probe.cwd] + probe.alsoIn, of: tuis) { sole.insert(probe.id) }
         }
         return Sweep(verdicts: verdicts, soleTUI: sole)
     }
@@ -196,7 +199,7 @@ enum CodexTerminals {
             guard let named = exactProof(probe.id.lowercased(), in: tuis) else { return (.gone, nil) }
             return (.matched(named.identity, exact: true), named.identity)
         }
-        switch livenessMatch(threadID: probe.id, cwd: probe.cwd, origin: probe.origin, from: tuis) {
+        switch livenessMatch(threadID: probe.id, cwd: probe.cwd, alsoIn: probe.alsoIn, origin: probe.origin, from: tuis) {
         case .exact(let p)?: return (.matched(p.identity, exact: true), p.identity)
         case .window(let p)?: return (.matched(p.identity, exact: false), p.identity)
         case .lone?: return (.seen, nil)
@@ -204,9 +207,9 @@ enum CodexTerminals {
         }
     }
 
-    private static func isOnlyTUI(_ identity: Identity, inDirectory cwd: String, of tuis: [Proc]) -> Bool {
-        let here = normalized(cwd)
-        return tuis.filter { normalized($0.cwd) == here }.map(\.identity) == [identity]
+    private static func isOnlyTUI(_ identity: Identity, inDirectories cwds: [String], of tuis: [Proc]) -> Bool {
+        let here = Set(cwds.map(normalized))
+        return tuis.filter { here.contains(normalized($0.cwd)) }.map(\.identity) == [identity]
     }
 
     // MARK: Matching
@@ -241,11 +244,12 @@ enum CodexTerminals {
     /// closes. So it is stricter than a jump: exact proof; else, for a CLI thread with a
     /// UUIDv7 id, the one TUI in its directory that started in the creation window (two or more in
     /// the window cannot be told apart: no match); else the lone-TUI guess.
-    static func livenessMatch(threadID: String, cwd: String, origin: CodexOrigin, from tuis: [Proc]) -> Match? {
+    static func livenessMatch(threadID: String, cwd: String, alsoIn: [String] = [], origin: CodexOrigin,
+                              from tuis: [Proc]) -> Match? {
         let id = threadID.lowercased()
         if let proven = exactProof(id, in: tuis) { return .exact(proven) }
         guard origin == .cli, let created = creationTime(ofThread: id) else { return nil }
-        let here = sameDirectory(id, cwd: cwd, in: tuis)
+        let here = sameDirectory(id, cwds: [cwd] + alsoIn, in: tuis)
         let earliest = created.addingTimeInterval(-startWindow)
         let latest = created.addingTimeInterval(startSlack)
         let inWindow = here.filter { $0.started >= earliest && $0.started <= latest }
@@ -263,8 +267,12 @@ enum CodexTerminals {
 
     /// The TUIs in the directory whose argv does not name some other thread.
     private static func sameDirectory(_ id: String, cwd: String, in tuis: [Proc]) -> [Proc] {
-        let here = normalized(cwd)
-        return tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
+        sameDirectory(id, cwds: [cwd], in: tuis)
+    }
+
+    private static func sameDirectory(_ id: String, cwds: [String], in tuis: [Proc]) -> [Proc] {
+        let here = Set(cwds.map(normalized))
+        return tuis.filter { here.contains(normalized($0.cwd)) && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
     }
 
     private static func newest(_ procs: [Proc]) -> Proc? {
