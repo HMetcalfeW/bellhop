@@ -236,12 +236,28 @@ private final class Rig {
         #expect(rig.store.settings.enabled)
     }
 
-    @Test func statusLineFollowsTheRoute() {
+    @Test func theStatusLineIsEmptyOnEveryRouteAndTabUntilThereIsANotice() {
         let rig = Rig()
         rig.model.perform(.open)
-        #expect(rig.model.status == SettingsStatus(text: "Changes save as you make them.", isError: false))
+        #expect(rig.model.status == SettingsStatus(text: "", isError: false))
         rig.model.perform(.editSlot(codexFinished))
-        #expect(rig.model.status.text != "Changes save as you make them.")
+        for tab in [PickerTab.builtin, .files, .library("fake"), .search] {
+            rig.model.perform(.tab(tab))
+            #expect(rig.model.status.text.isEmpty, "\(tab)")
+        }
+    }
+
+    @Test func aNoticeIsTheStatusLineAndNavigationClearsIt() async {
+        let rig = Rig()
+        rig.net.offline = true
+        rig.openPicker()
+        rig.model.perform(.tab(.search))
+        rig.model.setQuery("x")
+        rig.model.perform(.submitSearch)
+        await rig.settle()
+        #expect(rig.model.status == SettingsStatus(text: SettingsRows.message(for: PreviewError.offline), isError: true))
+        rig.model.perform(.tab(.builtin))
+        #expect(rig.model.status.text.isEmpty)
     }
 
     @Test func environmentKeyDefaultsToNil() {
@@ -275,7 +291,8 @@ private final class Rig {
         rig.model.perform(.choose(.none))
         #expect(rig.store.settings.choice(bucket: "codex", moment: .finished) == SoundChoice.none)
         #expect(rig.player.previews == [.choice(.none, .finished)])
-        #expect(rig.model.row(for: codexFinished).tag == "None")
+        #expect(rig.model.row(for: codexFinished).sound == "None")
+        #expect(rig.model.row(for: codexFinished).detail.isEmpty)
     }
 
     @Test func resetReturnsToTheDefaultAndPreviewsIt() {
@@ -309,7 +326,7 @@ private final class Rig {
         rig.model.perform(.choose(.builtin("system/Gone")))
         let row = rig.model.row(for: codexFinished)
         #expect(row.missing)
-        #expect(row.tag == "Missing, using default")
+        #expect(row.detail == "Default · chosen sound missing")
         #expect(row.sound == "Pop")                              // the default's name
         rig.player.calls.removeAll()
         rig.model.perform(.playSlot(codexFinished))
@@ -321,10 +338,11 @@ private final class Rig {
         try rig.addClip("c1", onDisk: false)
         rig.openPicker()
         rig.model.perform(.choose(.clip("c1")))
-        #expect(rig.model.row(for: codexFinished).tag == "Missing, using default")
+        #expect(rig.model.row(for: codexFinished).detail == "Default · chosen sound missing")
+        #expect(rig.model.row(for: codexFinished).missing)
     }
 
-    @Test func rowTagsNameTheSource() throws {
+    @Test func rowDetailsNameTheSource() throws {
         let rig = Rig()
         try rig.addClip("f", origin: ClipOrigin(kind: .file, name: "a.wav"))
         try rig.addClip("p", origin: ClipOrigin(kind: .preview, track: "T", artist: "A"))
@@ -334,9 +352,35 @@ private final class Rig {
             $0.set(.clip("p"), bucket: "claude", moment: .finished)
             $0.set(.clip("t"), bucket: "claude", moment: .error)
         }
-        let tags = SoundMoment.allCases.map { rig.model.row(for: SoundSlot(bucket: "claude", moment: $0)).tag }
-        #expect(tags == ["Your file", "Apple Music preview", "Built-in clip"])
-        #expect(rig.model.row(for: codexFinished).tag == "Built-in")
+        let details = SoundMoment.allCases.map { rig.model.row(for: SoundSlot(bucket: "claude", moment: $0)).detail }
+        #expect(details == ["Your file", "A · Apple Music preview", "Built-in"])
+        #expect(rig.model.row(for: codexFinished).detail.isEmpty)    // a plain built-in tone has no meta
+    }
+
+    @Test func theSavedClipFilterMatchesTheNameAndTheMetaShown() throws {
+        let rig = Rig()
+        try rig.addClip("p", origin: ClipOrigin(kind: .preview, track: "T", artist: "Miles Davis"))
+        try rig.addClip("t", origin: ClipOrigin(kind: .tone, name: "Bell"))
+        try rig.addClip("f", origin: ClipOrigin(kind: .file, name: "a.wav"))
+        rig.openPicker()
+        rig.model.perform(.tab(.files))
+        rig.model.setQuery("miles")
+        #expect(rig.model.savedClips().map(\.id) == ["p"])             // found by its artist
+        rig.model.setQuery("your file")
+        #expect(rig.model.savedClips().map(\.id) == ["f"])
+        rig.model.setQuery("built-in clip")                            // the old tag is no longer shown
+        #expect(rig.model.savedClips().isEmpty)
+        rig.model.setQuery("clip t")                                   // the name still matches
+        #expect(rig.model.savedClips().map(\.id) == ["t"])
+        rig.model.setQuery("")
+        #expect(rig.model.savedClips().count == 3)
+    }
+
+    @Test func aWhitespaceOnlyArtistFallsBackLikeNone() throws {
+        let rig = Rig()
+        try rig.addClip("p", origin: ClipOrigin(kind: .preview, track: "T", artist: "  "))
+        rig.store.update { $0.set(.clip("p"), bucket: "claude", moment: .finished) }
+        #expect(rig.model.row(for: SoundSlot(bucket: "claude", moment: .finished)).detail == "Apple Music preview")
     }
 
     @Test func deletingAClipResetsItsSlotsAndRemovesTheFile() throws {
@@ -598,7 +642,7 @@ private final class Rig {
         let song = rig.song()
         await rig.openLibrary(songs: [song])
         rig.model.perform(.librarySong(song.id))
-        #expect(rig.model.songNote("fake", song) == "Finding preview...")
+        #expect(rig.model.songNote("fake", song) == "Finding preview…")
         await rig.settle()
         #expect(rig.model.route == .clip(codexFinished))
         let draft = try #require(rig.model.draft)
@@ -623,7 +667,7 @@ private final class Rig {
         await rig.settle()
         #expect(rig.model.route == .picker(codexFinished))
         #expect(rig.model.draft == nil)
-        #expect(rig.model.songNote("fake", song) == "No preview available")
+        #expect(rig.model.songNote("fake", song) == "No preview")
         #expect(rig.model.libraryState("fake").findingSong == nil)
     }
 
@@ -741,7 +785,7 @@ private final class Rig {
         #expect(try #require(rig.model.draft).origin.store == nil)
     }
 
-    @Test func noResultsIsANoticeNotAnError() async {
+    @Test func aSearchWithNoResultsRaisesNoNotice() async {
         let rig = Rig()
         rig.net.body = Data(PreviewFixtures.empty.utf8)
         rig.openPicker()
@@ -750,8 +794,9 @@ private final class Rig {
         rig.model.perform(.submitSearch)
         await rig.settle()
         #expect(rig.model.search.results.isEmpty)
-        #expect(rig.model.status.text == "No previews found for \"zzzz\".")
+        #expect(rig.model.status.text.isEmpty)        // the list says it once; no second notice
         #expect(!rig.model.status.isError)
+        #expect(rig.model.search.term == "zzzz")
     }
 
     @Test(arguments: [(429, PreviewError.rateLimited), (500, PreviewError.http(500)), (403, PreviewError.rateLimited)])
@@ -764,7 +809,25 @@ private final class Rig {
         rig.model.perform(.submitSearch)
         await rig.settle()
         #expect(rig.model.status == SettingsStatus(text: SettingsRows.message(for: error), isError: true))
+        #expect(rig.model.search.phase == .failed)
+        #expect(rig.model.search.results.isEmpty)
+    }
+
+    @Test func aFailedSearchClearsTheStaleResultsAndKeepsTheErrorInTheStatusLine() async {
+        let rig = Rig()
+        rig.openPicker()
+        rig.model.perform(.tab(.search))
+        rig.model.setQuery("come together")
+        rig.model.perform(.submitSearch)
+        await rig.settle()
+        #expect(rig.model.search.results.count == 3)
         #expect(rig.model.search.phase == .done)
+        rig.net.status = 500
+        rig.model.perform(.submitSearch)
+        await rig.settle()
+        #expect(rig.model.search.phase == .failed)
+        #expect(rig.model.search.results.isEmpty, "no stale results beside the error")
+        #expect(rig.model.status == SettingsStatus(text: SettingsRows.message(for: PreviewError.http(500)), isError: true))
     }
 
     @Test func offlineShowsInTheStatusLine() async {
@@ -833,7 +896,7 @@ private final class Rig {
 // MARK: - The clip editor
 
 @Suite struct SettingsDraftTests {
-    /// The editor on a source of `seconds`, reached through "Choose a file...".
+    /// The editor on a source of `seconds`, reached through "Choose a file…".
     private func editor(seconds: Double = 30, work: ((FakeWork) -> Void)? = nil) async throws -> Rig {
         let rig = Rig()
         rig.work.duration = seconds
@@ -858,7 +921,7 @@ private final class Rig {
         #expect(!d.isPreview)
         #expect(!d.showsOverview)
         #expect(d.waveform != nil && !d.loadingWaveform)
-        #expect(d.readout == "0:00.0 - 0:01.5 · 1.5 s")
+        #expect(SettingsRows.range(d.spec) == "0:00.0 \u{2013} 0:01.5")
     }
 
     @Test func aShortSourceClampsTheDefaults() async throws {
@@ -1028,7 +1091,7 @@ private final class Rig {
         #expect(rig.model.route == .main)
         #expect(rig.model.draft == nil)
         #expect(FileManager.default.fileExists(atPath: export.dest.path))
-        #expect(rig.model.row(for: codexFinished).tag == "Your file")
+        #expect(rig.model.row(for: codexFinished).detail == "Your file")
     }
 
     @Test func savingAToneClipCarriesAToneOrigin() async throws {
@@ -1044,7 +1107,7 @@ private final class Rig {
         #expect(clip.origin == ClipOrigin(kind: .tone, name: "Night Owl"))
         #expect(clip.name == "Night Owl (0:00)")
         #expect(rig.store.settings.choice(bucket: "codex", moment: .finished) == .clip("clip-1"))
-        #expect(rig.model.row(for: codexFinished).tag == "Built-in clip")
+        #expect(rig.model.row(for: codexFinished).detail == "Built-in")
     }
 
     @Test func savingASearchResultCarriesPreviewAttributionAndDeletesTheDownload() async throws {
@@ -1065,7 +1128,7 @@ private final class Rig {
         #expect(clip.origin.artist == "The Beatles")
         #expect(clip.origin.store == "https://music.apple.com/us/album/come-together/1?i=1001")
         #expect(clip.name == "Come Together (0:00)")
-        #expect(rig.model.row(for: codexFinished).tag == "Apple Music preview")
+        #expect(rig.model.row(for: codexFinished).detail == "The Beatles · Apple Music preview")
         #expect(!FileManager.default.fileExists(atPath: download.path))
     }
 
@@ -1345,10 +1408,49 @@ private final class Rig {
         #expect(SettingsRows.clock(t) == expected)
     }
 
-    @Test func readoutShowsTheWindowAndItsLength() {
-        #expect(SettingsRows.readout(ClipSpec(start: 42.3, length: 1.8, fade: 0.08)) == "0:42.3 - 0:44.1 · 1.8 s")
-        #expect(SettingsRows.readout(ClipSpec(start: 0, length: 3, fade: 0)) == "0:00.0 - 0:03.0 · 3.0 s")
-        #expect(SettingsRows.readout(ClipSpec(start: 59.5, length: 1, fade: 0)) == "0:59.5 - 1:00.5 · 1.0 s")
+    @Test func rangeShowsTheWindowWithAnEnDash() {
+        #expect(SettingsRows.range(ClipSpec(start: 42.3, length: 1.8, fade: 0.08)) == "0:42.3 \u{2013} 0:44.1")
+        #expect(SettingsRows.range(ClipSpec(start: 0, length: 3, fade: 0)) == "0:00.0 \u{2013} 0:03.0")
+        #expect(SettingsRows.range(ClipSpec(start: 59.5, length: 1, fade: 0)) == "0:59.5 \u{2013} 1:00.5")
+    }
+
+    @Test(arguments: [
+        (ClipOrigin(kind: .preview, track: "T", artist: "Miles Davis"), "Miles Davis · Apple Music preview"),
+        (ClipOrigin(kind: .preview, track: "T", artist: ""), "Apple Music preview"),
+        (ClipOrigin(kind: .preview, track: "T", artist: nil), "Apple Music preview"),
+        (ClipOrigin(kind: .preview, track: "T", artist: "   "), "Apple Music preview"),
+        (ClipOrigin(kind: .file, name: "a.wav"), "Your file"),
+        (ClipOrigin(kind: .file, name: "a.m4a", track: "So What", artist: "Miles Davis"), "Miles Davis"),
+        (ClipOrigin(kind: .file, name: "a.m4a", track: "So What", artist: " "), "Your file"),
+        (ClipOrigin(kind: .tone, name: "Bell"), "Built-in"),
+    ])
+    func sourceDetailNamesWhereAClipCameFrom(origin: ClipOrigin, expected: String) {
+        #expect(SettingsRows.sourceDetail(origin) == expected)
+    }
+
+    @Test func headingIsTheTrackOrTheFilesOwnName() {
+        func draft(_ origin: ClipOrigin, title: String) -> ClipDraft {
+            ClipDraft(slot: codexFinished, source: URL(fileURLWithPath: "/tmp/x.m4a"), duration: 30, origin: origin,
+                      title: title, saveName: title, spec: ClipSpec(start: 0, length: 1.5, fade: 0.08), disposable: false)
+        }
+        let preview = SettingsRows.heading(draft(
+            ClipOrigin(kind: .preview, track: "Blue in Green", artist: "Miles Davis"), title: "Blue in Green, Miles Davis"))
+        #expect(preview == ("Blue in Green", "Miles Davis · Apple Music preview", false))
+        let file = SettingsRows.heading(draft(ClipOrigin(kind: .file, name: "doorbell.wav"), title: "doorbell.wav"))
+        #expect(file == ("doorbell.wav", "Your file", true))
+        let song = SettingsRows.heading(draft(
+            ClipOrigin(kind: .file, name: "x.m4a", track: "So What", artist: "Miles Davis"), title: "So What, Miles Davis"))
+        #expect(song == ("So What", "Miles Davis", false))
+        let tone = SettingsRows.heading(draft(ClipOrigin(kind: .tone, name: "Night Owl"), title: "Night Owl"))
+        #expect(tone == ("Night Owl", "Built-in", false))
+    }
+
+    @Test func aSlotsAccessibilityLabelNamesTheSoundAndItsMeta() {
+        let row = SlotRow(slot: codexFinished, moment: "Finished", sound: "Blue in Green (0:42)",
+                          detail: "Miles Davis · Apple Music preview", missing: false)
+        #expect(row.accessibilityLabel == "Codex, Finished, Blue in Green (0:42), Miles Davis · Apple Music preview")
+        let tone = SlotRow(slot: codexFinished, moment: "Finished", sound: "Bottle", detail: "", missing: false)
+        #expect(tone.accessibilityLabel == "Codex, Finished, Bottle")
     }
 
     @Test func contextLabels() {
@@ -1386,8 +1488,14 @@ private final class Rig {
     }
 
     @Test func thePickerKeepsARoomyList() {
-        #expect(SettingsMetrics.pickerListHeight >= SettingsMetrics.rowHeight * 8)
+        #expect(SettingsMetrics.pickerListHeight >= SettingsMetrics.rowHeight * 12)
         #expect(SettingsMetrics.pickerListHeight < SettingsLayout.height)
+    }
+
+    @Test func theMainPageIsFourHundredFortyAndTheEditorLeavesRoomForANotice() {
+        #expect(SettingsMetrics.mainHeight == 440)
+        #expect(SettingsMetrics.clipHeight(showsOverview: true) + SettingsMetrics.statusHeight + SettingsMetrics.sectionGap
+                <= SettingsLayout.height)
     }
 }
 
@@ -1400,9 +1508,26 @@ private final class Rig {
             #expect(m.isShown)
         }
         let main = SettingsModel.demo(route: .main)
-        let tags = SoundAgent.buckets.flatMap { b in SoundMoment.allCases.map { main.row(for: SoundSlot(bucket: b, moment: $0)).tag } }
-        #expect(tags.contains("Apple Music preview") && tags.contains("Your file") && tags.contains("None"))
-        #expect(!tags.contains("Missing, using default"))
+        let rows = SoundAgent.buckets.flatMap { b in SoundMoment.allCases.map { main.row(for: SoundSlot(bucket: b, moment: $0)) } }
+        let details = rows.map(\.detail)
+        #expect(details.contains("Miles Davis · Apple Music preview") && details.contains("Your file"))
+        #expect(rows.contains { $0.sound == "None" && $0.detail.isEmpty })
+        #expect(rows.allSatisfy { !$0.missing })
+    }
+
+    @Test func everyDemoStateBuildsItsModel() {
+        #expect(SettingsDemoState.allCases.count == 22)
+        #expect(Set(SettingsDemoState.allCases.map(\.fileName)).count == 22)
+        for state in SettingsDemoState.allCases {
+            let m = SettingsModel.demo(state)
+            #expect(m.isShown, "\(state)")
+            #expect(m.route != nil, "\(state)")
+        }
+        #expect(SettingsModel.demo(.clipError).draft?.error != nil)
+        #expect(SettingsModel.demo(.clipLoading).draft?.loadingWaveform == true)
+        #expect(SettingsModel.demo(.searchNone).search.results.isEmpty)
+        #expect(SettingsModel.demo(.searchNone).status.text.isEmpty)
+        #expect(SettingsModel.demo(.mainOff).row(for: SoundSlot(bucket: "other", moment: .attention)).missing)
     }
 
     @Test func theBuiltInPageHasFixedTones() {
@@ -1415,7 +1540,7 @@ private final class Rig {
         let lib = SettingsModel.demo(route: .picker(codexFinished), tab: .library("appleMusic"))
         #expect(lib.libraryState("appleMusic").phase == .ready)
         #expect(lib.visibleSongs("appleMusic").count == 8)
-        #expect(lib.songNote("appleMusic", lib.visibleSongs("appleMusic")[5]) == "No preview available")
+        #expect(lib.songNote("appleMusic", lib.visibleSongs("appleMusic")[5]) == "No preview")
         let search = SettingsModel.demo(route: .picker(codexFinished), tab: .search)
         #expect(search.search.results.count == 4)
         #expect(search.query == "blue in green")
@@ -1426,7 +1551,7 @@ private final class Rig {
         let d = try #require(m.draft)
         #expect(d.waveform?.peaks.count == 1500)
         #expect(d.isPreview && d.storeLink != nil)
-        #expect(d.readout == "0:12.4 - 0:14.2 · 1.8 s")
+        #expect(SettingsRows.range(d.spec) == "0:12.4 \u{2013} 0:14.2")
         #expect(d.columns(60).contains { $0 > 0 })
     }
 

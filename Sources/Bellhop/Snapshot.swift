@@ -308,33 +308,25 @@ enum Snapshot {
 }
 
 extension Snapshot {
-    /// The five settings pages, each `SettingsView` in the island's surface at the settings size.
+    /// The settings pages and their states, each `SettingsView` in the island's surface at the settings size.
     @MainActor static func writeSettingsShots(_ out: URL) {
-        let slot = SoundSlot(bucket: "codex", moment: .finished)
-        let shots: [(name: String, route: SettingsRoute, tab: PickerTab)] = [
-            ("settings-main", .main, .builtin),
-            // Bottle is this slot's default, so the tone list shows a selected row.
-            ("settings-builtin", .picker(SoundSlot(bucket: "other", moment: .finished)), .builtin),
-            ("settings-library", .picker(slot), .library("appleMusic")),
-            ("settings-search", .picker(slot), .search),
-            ("settings-clip", .clip(slot), .builtin),
-        ]
-        for shot in shots {
+        for shot in SettingsDemoState.allCases {
             let ui = IslandUI()
             ui.notch = CGSize(width: 200, height: 37)
             ui.mode = .expanded
+            ui.hovered = shot.hover.map { .settings($0) }
             let frame = SettingsView.bodySize(notch: ui.notch)
             let w: CGFloat = 760
             let h = frame.height + 60
             let view = ZStack(alignment: .top) {
                 Backdrop().frame(width: w, height: h)
-                SettingsIslandFrame(model: SettingsModel.demo(route: shot.route, tab: shot.tab), ui: ui)
+                SettingsIslandFrame(model: SettingsModel.demo(shot), ui: ui)
                     .frame(width: w, height: h, alignment: .top)
             }
             .frame(width: w, height: h)
             .environment(\.colorScheme, .dark)
             .environment(\.bellhopSnapshot, true)
-            write(view, out.appendingPathComponent("\(shot.name).png"))
+            write(view, out.appendingPathComponent("\(shot.fileName).png"))
         }
     }
 }

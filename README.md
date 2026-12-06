@@ -112,7 +112,7 @@ Each slot takes a sound from one of these sources:
 - **Built-in**: the Classic sounds in `/System/Library/Sounds`, plus the alert tones and
   ringtones that ship with macOS. Those two are read from a private framework path that a macOS
   update can move; if it does, they disappear from the list and the Classic sounds remain.
-- **My files**: clips you saved, and "Choose a file..." for any audio file on this Mac. The
+- **My files**: clips you saved, and "Choose a file…" for any audio file on this Mac. The
   clip editor trims a file to up to 3 seconds with a start and a fade, and saves it as a
   clip. A file downloaded with DRM from Apple Music cannot be clipped; the editor says so.
 - **Apple Music**: your Music library, read on this Mac only when you open that tab. macOS asks
@@ -134,8 +134,8 @@ library is never uploaded. "Listen on Apple Music" opens the song's page in `mus
 your browser; Bellhop opens no other address.
 
 Apple offers these previews to promote its store, and keeping a trimmed one as a personal alert
-sound is outside what its terms describe. Clips made from them are tagged "Apple Music preview"
-and are for personal use only.
+sound is outside what its terms describe. Clips made from them are marked "Apple Music preview"
+beside the sound's name and are for personal use only.
 
 Mute everything from the right-click menu (Play Sounds). Esc closes the settings with the island,
 and the island keeps your place if the pointer strays: you return to the same page and clip.
