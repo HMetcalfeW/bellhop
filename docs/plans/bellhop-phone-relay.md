@@ -957,6 +957,8 @@ that listens, forks and execs the expected binary while the child answers gives 
 | `await`, fake answers `allow` | exact allow JSON, exit 0 |
 | `await`, fake answers `deny` | exact deny JSON, exit 0 |
 | `await`, fake answers `none`, garbage, `{"d":"allow","x":1}` twice, or closes | stdout empty, exit 0 |
+| `await` and `codex-await`: a reply line followed by any byte before EOF (`allow` then `deny`, `allow` twice, `allow` then junk, `allow` then a byte 500 ms later), or a reply line with no EOF within 2 s | stdout empty, exit 0; the held case gives up at about 2 s, not at the alarm |
+| `await` and `codex-await`: a reply line, then the app shuts down its write side | exact allow JSON |
 | `await`, no socket (**relay/app down**) | stdout empty, exit 0, under 100 ms |
 | `await`, peer is not the expected executable | stdout empty, exit 0 |
 | `await`, fake never answers (**hook timeout**; self-alarm shortened by a test-only env var honoured only with `BELLHOP_HOME`) | stdout empty, exit 0 at the alarm |
