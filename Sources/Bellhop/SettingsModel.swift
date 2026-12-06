@@ -58,7 +58,7 @@ struct SlotRow: Equatable {
     let slot: SoundSlot
     let moment: String      // "Needs you"
     let sound: String       // "Glass"
-    let tag: String         // "Built-in", "Your file", "Apple Music preview", ...
+    let detail: String      // what follows the sound: "Miles Davis · Apple Music preview", "" for a tone
     let missing: Bool
 }
 
@@ -90,7 +90,7 @@ struct LibraryState: Equatable {
 
     /// What an empty list says, when it has something to say.
     var placeholder: String? {
-        if phase == .loading || loading { return "Reading your library..." }
+        if phase == .loading || loading { return "Reading your library…" }
         guard phase == .ready else { return nil }
         if showsPlaylists { return playlists.isEmpty && openPlaylist == nil ? "No playlists" : nil }
         return songs.isEmpty ? "No songs in your library" : nil
@@ -126,7 +126,6 @@ struct ClipDraft: Equatable {
     var storeLink: String? { origin.store }
     var showsOverview: Bool { duration > Self.viewportSpan }
     var viewSpan: TimeInterval { min(duration, Self.viewportSpan) }
-    var readout: String { SettingsRows.readout(spec) }
 
     /// The selected window in the viewport, as fractions of its width (may run past 0...1).
     var windowFractions: (start: Double, end: Double) {
@@ -235,7 +234,7 @@ final class SettingsModel {
 
     var status: SettingsStatus {
         if let notice { return notice }
-        return SettingsStatus(text: SettingsRows.defaultStatus(route: route, tab: tab), isError: false)
+        return SettingsStatus(text: "", isError: false)
     }
 
     var tabs: [PickerTabItem] {
@@ -268,7 +267,7 @@ final class SettingsModel {
 
     /// Saved clips that match the field.
     func savedClips() -> [ClipMeta] {
-        store.settings.clips.filter { SettingsRows.matches($0.name + " " + SettingsRows.originTag($0.origin), query) }
+        store.settings.clips.filter { SettingsRows.matches($0.name + " " + SettingsRows.sourceDetail($0.origin), query) }
     }
 
     /// The "None" and "Default (...)" rows are hidden while the field filters.
@@ -283,7 +282,7 @@ final class SettingsModel {
         store.settings.choice(bucket: slot.bucket, moment: slot.moment) == c
     }
 
-    /// Longer than the 3 s cap: the row offers "Clip...".
+    /// Longer than the 3 s cap: the row offers "Clip…".
     func isLong(_ tone: Tone) -> Bool {
         if let known = toneLengths[tone.id] { return (known ?? 0) > SoundPlayer.maxDuration }
         let length = clips.length(tone.url)
@@ -301,11 +300,11 @@ final class SettingsModel {
         libraryState(libraryID).playlists.filter { SettingsRows.matches($0.name, query) }
     }
 
-    /// "Finding preview..." or "No preview available" for a song row.
+    /// "Finding preview…" or "No preview" for a song row.
     func songNote(_ libraryID: String, _ song: LibrarySong) -> String? {
         let s = libraryState(libraryID)
-        if s.findingSong == song.id { return "Finding preview..." }
-        return s.noPreview.contains(song.id) ? "No preview available" : nil
+        if s.findingSong == song.id { return "Finding preview…" }
+        return s.noPreview.contains(song.id) ? "No preview" : nil
     }
 
     // MARK: Actions
@@ -701,7 +700,6 @@ extension SettingsModel {
                 guard searchEpoch == epoch else { return }
                 search.results = found
                 search.phase = .done
-                if found.isEmpty { notice = SettingsStatus(text: "No previews found for \"\(term)\".", isError: false) }
             } catch {
                 guard searchEpoch == epoch else { return }
                 search.phase = .done
@@ -753,7 +751,7 @@ extension SettingsModel {
 // MARK: - Clip editor
 
 extension SettingsModel {
-    /// A file from disk (the chooser, or a tone's "Clip..."): inspect, then open the editor. A file
+    /// A file from disk (the chooser, or a tone's "Clip…"): inspect, then open the editor. A file
     /// that cannot be clipped opens the editor with its message and only Back.
     private func openFile(_ slot: SoundSlot, url: URL, origin: ClipOrigin, title: String, saveName: String) {
         opToken &+= 1
@@ -857,22 +855,7 @@ extension SettingsModel {
 // MARK: - Pure row text
 
 enum SettingsRows {
-    static let mainStatus = "Changes save as you make them."
     static let searchHint = "Bellhop sends only what you type here to Apple, when you press Return."
-
-    static func defaultStatus(route: SettingsRoute?, tab: PickerTab) -> String {
-        switch route {
-        case .picker:
-            switch tab {
-            case .builtin: return "Click a sound to use it and hear it."
-            case .files: return "Clips you make are kept here."
-            case .library: return "Pick a song to clip its Apple Music preview."
-            case .search: return "Results are Apple Music previews."
-            }
-        case .clip: return "Drag the window to choose the part to keep."
-        case .main, nil: return mainStatus
-        }
-    }
 
     static func sectionTitle(_ root: ToneRoot) -> String {
         root.key == "ring" ? "\(root.title) · first 3 s" : root.title
@@ -898,7 +881,7 @@ enum SettingsRows {
         let shown = gone ? SoundDefaults.choice(bucket: slot.bucket, moment: slot.moment) : choice
         return SlotRow(slot: slot, moment: slot.moment.label,
                        sound: soundName(shown, settings: settings, tones: tones),
-                       tag: gone ? "Missing, using default" : tag(choice, settings: settings),
+                       detail: gone ? missingDetail : detail(choice, settings: settings),
                        missing: gone)
     }
 
@@ -915,23 +898,34 @@ enum SettingsRows {
         }
     }
 
-    /// "Built-in", "Your file", "Apple Music preview", "None".
-    static func tag(_ c: SoundChoice, settings: SoundSettings) -> String {
-        switch c {
-        case .none: return "None"
-        case .builtin: return "Built-in"
-        case .clip(let id):
-            guard let meta = settings.clips.first(where: { $0.id == id }) else { return "Your clip" }
-            return originTag(meta.origin)
+    static let missingDetail = "Default · chosen sound missing"
+
+    /// What follows a sound's name on the main page: where a clip came from. Nothing for a tone.
+    static func detail(_ c: SoundChoice, settings: SoundSettings) -> String {
+        guard case .clip(let id) = c, let meta = settings.clips.first(where: { $0.id == id }) else { return "" }
+        return sourceDetail(meta.origin)
+    }
+
+    /// "Miles Davis · Apple Music preview", "Miles Davis", "Your file", "Built-in".
+    static func sourceDetail(_ o: ClipOrigin) -> String {
+        let artist = (o.artist ?? "").trimmingCharacters(in: .whitespaces)
+        switch o.kind {
+        case .preview: return artist.isEmpty ? "Apple Music preview" : "\(artist) · Apple Music preview"
+        case .file: return artist.isEmpty ? "Your file" : artist
+        case .tone: return "Built-in"
         }
     }
 
-    static func originTag(_ o: ClipOrigin) -> String {
-        switch o.kind {
-        case .file: "Your file"
-        case .preview: "Apple Music preview"
-        case .tone: "Built-in clip"
-        }
+    /// The clip editor's heading: the track and its artist, or the file's own name.
+    static func heading(_ d: ClipDraft) -> (title: String, meta: String, isFileName: Bool) {
+        let track = (d.origin.track ?? "").trimmingCharacters(in: .whitespaces)
+        if !track.isEmpty { return (track, sourceDetail(d.origin), false) }
+        return (d.title, sourceDetail(d.origin), d.origin.kind == .file)
+    }
+
+    /// `0:42.3 – 0:44.1`
+    static func range(_ s: ClipSpec) -> String {
+        "\(clock(s.start, tenths: true)) – \(clock(s.start + s.length, tenths: true))"
     }
 
     /// `m:ss`, or `m:ss.t` with tenths; floors, never rounds up.
@@ -940,12 +934,6 @@ enum SettingsRows {
         let seconds = total / 10, d = total % 10
         let base = "\(seconds / 60):" + String(format: "%02d", seconds % 60)
         return tenths ? "\(base).\(d)" : base
-    }
-
-    /// `0:42.3 - 0:44.1 · 1.8 s`
-    static func readout(_ s: ClipSpec) -> String {
-        "\(clock(s.start, tenths: true)) - \(clock(s.start + s.length, tenths: true)) · "
-            + String(format: "%.1f s", s.length)
     }
 
     /// An empty query matches everything; otherwise a case- and accent-insensitive substring.
@@ -980,40 +968,43 @@ enum SettingsRows {
 
 /// Heights the views and their tests share. The body is `SettingsLayout.height` tall.
 enum SettingsMetrics {
-    static let rowHeight: CGFloat = 30
+    static let rowHeight: CGFloat = 32
     static let playRowHeight: CGFloat = 40
-    static let tabRowHeight: CGFloat = 30
-    static let fieldRowHeight: CGFloat = 30
+    static let tabRowHeight: CGFloat = 32
+    static let fieldRowHeight: CGFloat = 40
+    static let fieldHeight: CGFloat = 28
     static let statusHeight: CGFloat = 28
     static let sectionHeaderHeight: CGFloat = 24
     static let sectionGap: CGFloat = 8
     static let pageInset: CGFloat = 8
 
-    static let titleHeight: CGFloat = 30
-    static let overviewHeight: CGFloat = 12
-    static let waveformHeight: CGFloat = 96
+    static let titleHeight: CGFloat = 48
+    static let overviewHeight: CGFloat = 16
+    static let waveformHeight: CGFloat = 112
     static let readoutHeight: CGFloat = 24
-    static let stripHeight: CGFloat = 36
-    static let buttonRowHeight: CGFloat = 36
+    static let stripHeight: CGFloat = 32
+    static let buttonGap: CGFloat = 16
+    static let buttonRowHeight: CGFloat = 28
 
     /// A fade shorter than this clicks (it does not meet the 20 ms criterion).
     static let minFade: Double = 0.08
 
-    /// Play row, three sections of three rows, and the status line.
+    /// Play row, a gap, and three sections of three rows. The status line takes no room until
+    /// it has something to say.
     static var mainHeight: CGFloat {
         let sections = CGFloat(SoundAgent.buckets.count)
         let perSection = sectionHeaderHeight + CGFloat(SoundMoment.allCases.count) * rowHeight
-        return pageInset * 2 + playRowHeight + sections * perSection + (sections - 1) * sectionGap + statusHeight
+        return pageInset * 2 + playRowHeight + sectionGap + sections * perSection + (sections - 1) * sectionGap
     }
 
-    /// What is left for the picker's list under the tab row and field row.
+    /// What is left for the picker's list under the tab row and field row, with no status line.
     static var pickerListHeight: CGFloat {
-        SettingsLayout.height - pageInset * 2 - tabRowHeight - fieldRowHeight - statusHeight
+        SettingsLayout.height - pageInset * 2 - tabRowHeight - fieldRowHeight
     }
 
     static func clipHeight(showsOverview: Bool) -> CGFloat {
-        pageInset * 2 + titleHeight + (showsOverview ? overviewHeight + sectionGap : 0) + waveformHeight
-            + readoutHeight + 2 * stripHeight + buttonRowHeight + statusHeight
+        pageInset * 2 + titleHeight + sectionGap + (showsOverview ? overviewHeight + sectionGap : 0) + waveformHeight
+            + readoutHeight + sectionGap + 2 * stripHeight + buttonGap + buttonRowHeight
     }
 }
 
@@ -1157,5 +1148,147 @@ extension SettingsModel {
         d.waveform = Waveform(duration: duration, peaks: peaks)
         d.loadingWaveform = false
         return d
+    }
+
+    /// One demo state per settings snapshot: fixed data, nothing read from this Mac, nothing played.
+    static func demo(_ state: SettingsDemoState) -> SettingsModel {
+        let slot = SoundSlot(bucket: "codex", moment: .finished)
+        let lib = "appleMusic"
+        func picker(_ tab: PickerTab) -> SettingsModel { demo(route: .picker(slot), tab: tab) }
+        func library(_ edit: (inout LibraryState) -> Void) -> SettingsModel {
+            let m = picker(.library(lib))
+            var s = m.libraryStates[lib] ?? LibraryState()
+            edit(&s)
+            m.libraryStates[lib] = s
+            return m
+        }
+        switch state {
+        case .main, .mainHover:
+            return demo(route: .main)
+        case .mainOff:
+            let m = demo(route: .main)
+            m.store.update {
+                $0.enabled = false
+                $0.set(.clip("gone"), bucket: "other", moment: .attention)
+            }
+            return m
+        case .mainLong:
+            let m = demo(route: .main)
+            m.store.update {
+                $0.clips.append(ClipMeta(
+                    id: "long", name: "Everything in Its Right Place (Live in Berlin, Remastered) (1:02)", file: "long.m4a",
+                    duration: 2.4, created: Date(timeIntervalSince1970: 786_000_000),
+                    origin: ClipOrigin(kind: .preview, track: "Everything in Its Right Place",
+                                       artist: "A Very Long Artist Name and Their Orchestra",
+                                       store: "https://music.apple.com/us/album/x/1")))
+                $0.set(.clip("long"), bucket: "claude", moment: .finished)
+            }
+            try? Data().write(to: m.store.clipsDir.appendingPathComponent("long.m4a"))
+            return m
+        case .builtin:
+            return demo(route: .picker(SoundSlot(bucket: "other", moment: .finished)), tab: .builtin)
+        case .builtinNoMatch:
+            let m = picker(.builtin)
+            m.query = "zz"
+            return m
+        case .files:
+            return picker(.files)
+        case .filesEmpty:
+            let m = picker(.files)
+            m.store.update { $0 = SoundSettings() }
+            return m
+        case .library:
+            return picker(.library(lib))
+        case .libraryPlaylists:
+            return library {
+                $0.showsPlaylists = true
+                $0.playlists = [("Late Night Jazz", 24), ("Focus", 112), ("Sunday Morning", 37), ("Favourites", 208)]
+                    .enumerated().map { LibraryPlaylist(id: "p\($0.offset)", name: $0.element.0, count: $0.element.1) }
+            }
+        case .libraryOpen:
+            return library {
+                $0.openPlaylist = LibraryPlaylist(id: "p0", name: "Late Night Jazz", count: 24)
+                $0.songs = Array($0.songs.prefix(5))
+                $0.findingSong = "demo-1"
+            }
+        case .libraryLoading:
+            return library { $0 = LibraryState(phase: .loading) }
+        case .libraryBlocked:
+            return library { $0 = LibraryState(phase: .blocked(MusicLibrary.deniedMessage, MusicLibrary.privacyAction)) }
+        case .search:
+            return picker(.search)
+        case .searchIdle:
+            let m = picker(.search)
+            m.query = ""
+            m.search = SearchState()
+            return m
+        case .searchNone:
+            let m = picker(.search)
+            m.query = "blue in grene"
+            m.search = SearchState(phase: .done, term: "blue in grene", results: [])
+            return m
+        case .searchError:
+            let m = picker(.search)
+            m.search.downloading = 101
+            m.notice = SettingsStatus(text: SettingsRows.message(for: PreviewError.offline), isError: true)
+            return m
+        case .clip:
+            return demo(route: .clip(slot))
+        case .clipLong:
+            let m = demo(route: .clip(slot))
+            if var d = m.draft {
+                d.duration = 214
+                d.viewportStart = 60
+                d.spec = ClipSpec(start: 71.2, length: 3.0, fade: 0.25)
+                d.origin = ClipOrigin(kind: .file, name: "field-recording-03.wav")
+                d.title = "field-recording-03.wav"
+                d.waveform = Waveform(duration: 214, peaks: (0..<214 * Waveform.rate).map { i in
+                    let t = Float(i) / Float(Waveform.rate)
+                    return min(1, max(0.04, (0.5 + 0.4 * sin(t * 0.21)) * (0.5 + 0.5 * abs(sin(t * 2.3)))))
+                })
+                m.draft = d
+            }
+            return m
+        case .clipLoading:
+            let m = demo(route: .clip(slot))
+            m.draft?.waveform = nil
+            m.draft?.loadingWaveform = true
+            return m
+        case .clipError:
+            let m = demo(route: .clip(slot))
+            m.draft?.error = .protected
+            m.draft?.origin = ClipOrigin(kind: .file, name: "03 So What.m4p", track: "So What", artist: "Miles Davis")
+            return m
+        case .clipNotice:
+            let m = demo(route: .clip(slot))
+            m.notice = SettingsStatus(text: ClipError.writeFailed.message, isError: true)
+            return m
+        }
+    }
+}
+
+/// The settings snapshots, one per state. The raw value is the file name after `settings-`.
+enum SettingsDemoState: String, CaseIterable {
+    case main, mainHover = "main-hover", mainOff = "main-off", mainLong = "main-long"
+    case builtin, builtinNoMatch = "builtin-nomatch"
+    case files, filesEmpty = "files-empty"
+    case library, libraryPlaylists = "library-playlists", libraryOpen = "library-open"
+    case libraryLoading = "library-loading", libraryBlocked = "library-blocked"
+    case search, searchIdle = "search-idle", searchNone = "search-none", searchError = "search-error"
+    case clip, clipLong = "clip-long", clipLoading = "clip-loading", clipError = "clip-error"
+    case clipNotice = "clip-notice"
+
+    var fileName: String { "settings-\(rawValue)" }
+
+    /// The control the pointer is over in the shot, if any.
+    var hover: SettingsAction? {
+        switch self {
+        case .mainHover: .playSlot(SoundSlot(bucket: "codex", moment: .finished))
+        case .builtin: .tab(.files)
+        case .files: .choose(.clip("demo-preview"))
+        case .library: .librarySong("demo-2")
+        case .clipLong: .saveDraft
+        default: nil
+        }
     }
 }
