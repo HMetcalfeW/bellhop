@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the whole suite: Swift Testing unit tests, then the hook end-to-end script.
+# Run the whole suite: Swift Testing unit tests, hook end-to-end and release packaging.
 #   scripts/test.sh            everything
 #   scripts/test.sh unit       Swift tests only
 #   scripts/test.sh hook       scripts/test-hook.sh only
@@ -25,4 +25,8 @@ fi
 if [ "$what" != unit ]; then
   swift build --product bellhop-hook
   scripts/test-hook.sh
+fi
+
+if [ "$what" = all ]; then
+  scripts/test-release.sh
 fi
