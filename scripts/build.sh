@@ -8,10 +8,7 @@ BIN="$(swift build -c release --show-bin-path)"
 
 APP=build/Bellhop.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN/Bellhop" "$BIN/bellhop-hook" "$APP/Contents/MacOS/"
-cp Resources/Info.plist "$APP/Contents/Info.plist"
-[ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+scripts/assemble-app.sh "$BIN" "$APP"
 
 # Prefer the stable local identity (see scripts/make-signing-identity.sh) so the designated
 # requirement, and therefore TCC grants, survive rebuilds. Fall back to ad-hoc.
