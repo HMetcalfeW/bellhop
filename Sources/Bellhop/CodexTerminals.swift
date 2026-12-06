@@ -25,8 +25,11 @@ enum CodexTerminals {
     /// What a lookup may rely on.
     enum Lookup: Equatable {
         /// A session that is running now, with the origin its rollout gave. Exact proof first; for
-        /// a CLI session also the cwd and start-time heuristic.
+        /// a CLI session also the cwd and start-time heuristic, and the one TUI left in its directory.
         case live(CodexOrigin)
+        /// A jump to a live session. Like `live`, but never the lone-TUI guess: with the session's
+        /// own TUI gone, the one left in its directory belongs to another thread.
+        case jump(CodexOrigin)
         /// A past thread: only exact proof (argv or an open rollout) may focus a TUI, because
         /// the thread is usually closed and a guess lands on an unrelated live TUI.
         case proofOnly
@@ -80,14 +83,19 @@ enum CodexTerminals {
     /// The TUI process for a thread. Exact proof first: the one whose argv names the thread, then
     /// the one holding the thread's rollout file open. Only a live CLI session goes on to guess:
     /// the TUI in its directory that started within `startWindow` before the thread was created
-    /// (or `startSlack` after), else the one TUI left in that directory. Anything else gets nil,
+    /// (or `startSlack` after), else, for a lookup that allows it, the one TUI left in that directory. Anything else gets nil,
     /// because a wrong tab is worse than falling back to the app.
     static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc]) -> Proc? {
         let id = threadID.lowercased()
         let tuis = processes.filter(isTUI)
         if let named = newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } }) { return named }
         if let holder = newest(tuis.filter { holdsRollout($0, thread: id) }) { return holder }
-        guard case .live(.cli) = lookup else { return nil }
+        let loneAllowed: Bool
+        switch lookup {
+        case .live(.cli): loneAllowed = true
+        case .jump(.cli): loneAllowed = false
+        default: return nil
+        }
         let here = normalized(cwd)
         let candidates = tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
         if let created = creationTime(ofThread: id) {
@@ -95,7 +103,7 @@ enum CodexTerminals {
             let latest = created.addingTimeInterval(startSlack)
             if let match = newest(candidates.filter { $0.started >= earliest && $0.started <= latest }) { return match }
         }
-        return candidates.count == 1 ? candidates[0] : nil
+        return loneAllowed && candidates.count == 1 ? candidates[0] : nil
     }
 
     private static func newest(_ procs: [Proc]) -> Proc? {

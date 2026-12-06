@@ -63,7 +63,8 @@ import Testing
     }
 
     @Test func onlyRowsAreKeyboardReachable() {
-        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore] { #expect(KeyPolicy.isRow(t)) }
+        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore,
+                  .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery] { #expect(KeyPolicy.isRow(t)) }
         for t in [IslandTarget.open, .settings(.open)] { #expect(!KeyPolicy.isRow(t)) }
     }
 
@@ -78,6 +79,9 @@ import Testing
         (.click, .peek, false),
         (.peek, .peek, false),
         (.hotKey, .peek, false),
+        (.jumpRecovery, .expanded, false),
+        (.jumpRecovery, .collapsed, false),
+        (.jumpRecovery, .peek, false),
     ])
     func keyEligibility(opener: Opener, mode: IslandMode, expected: Bool) {
         #expect(KeyPolicy.canBeKey(opener: opener, mode: mode) == expected)
@@ -338,10 +342,132 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
         rig.controller.hotKeyPressed()
         #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1", "the notice stays while the island stays open")
 
         rig.controller.hotKeyPressed()
         #expect(rig.controller.ui.mode == .collapsed)
-        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1")
+        #expect(rig.controller.ui.jumpRecovery == nil, "closing ends the notice")
+    }
+
+    @Test func passiveRecoveryClosesAfterItsDwellAndTheNoticeDoesNotReturn() async {
+        let rig = Rig()
+        var scheduled: [(delay: TimeInterval, work: DispatchWorkItem)] = []
+        rig.controller.scheduleClose = { scheduled.append(($0, $1)) }
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(scheduled.map(\.delay) == [Motion.jumpRecoveryDwell])
+
+        scheduled[0].work.perform()
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+
+        rig.controller.hotKeyPressed()
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery == nil, "the next open shows the list, not the old notice")
+    }
+
+    @Test func dismissClearsThePassiveNoticeAndCloses() async {
+        let rig = Rig()
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        rig.controller.perform(.dismissJumpRecovery)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func resumeClearsTheNotice() async {
+        let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.jumpRecovery != nil)
+        rig.controller.perform(.resume("h1"))
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func closedCodexTerminalNoticeResumesTheThreadInANewTab() async {
+        let rig = Rig()
+        rig.store.ingest(agentEnvelope("SessionStart", session: "01a24790-0000-7000-8000-000000000000", agent: "codex"))
+        let id = "01a24790-0000-7000-8000-000000000000"
+        rig.controller.perform(.jump(id))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.codexTerminalClosed)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .codexTerminalClosed)
+        #expect(rig.controller.ui.mode == .expanded)
+
+        rig.controller.perform(.resumeClosedSession)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        #expect(rig.controller.ui.mode == .collapsed)
+        await rig.turn()
+        #expect(rig.resumes.value == [id])
+    }
+
+    @Test func closedCodexTerminalRetryRunsTheLookupAgain() async {
+        let rig = Rig()
+        let id = "01a24790-0000-7000-8000-000000000000"
+        rig.store.ingest(agentEnvelope("SessionStart", session: id, agent: "codex"))
+        rig.controller.perform(.jump(id))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.codexTerminalClosed)
+        rig.controller.perform(.retryJump)
+        await rig.turn()
+        #expect(rig.jumps.value == [id, id])
+        #expect(rig.resumes.value.isEmpty)
+    }
+
+    @Test func resumeClosedSessionIsIgnoredForOtherIssues() async {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.controller.perform(.jump("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        rig.controller.perform(.resumeClosedSession)
+        await rig.turn()
+        #expect(rig.resumes.value.isEmpty)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .tabUnavailable)
+        #expect(rig.controller.ui.mode == .expanded)
+    }
+
+    @Test func automationSettingsOpensThePaneAndClosesTheNotice() async throws {
+        let rig = Rig()
+        var opened: [URL] = []
+        rig.controller.openAutomationSettings = { opened.append($0); return true }
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.automationDenied)
+        rig.controller.perform(.automationSettings)
+        #expect(opened.map(\.absoluteString).first?.contains("Privacy_Automation") == true)
+        #expect(opened.count == 1)
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+    }
+
+    @Test func automationSettingsStaysOpenWhenTheHandoffFails() async {
+        let rig = Rig()
+        rig.controller.openAutomationSettings = { _ in false }
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.automationDenied)
+        rig.controller.perform(.automationSettings)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .automationDenied)
+    }
+
+    @Test func automationSettingsIsIgnoredForOtherIssues() async {
+        let rig = Rig()
+        var opened: [URL] = []
+        rig.controller.openAutomationSettings = { opened.append($0); return true }
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        rig.controller.perform(.automationSettings)
+        #expect(opened.isEmpty)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .tabUnavailable)
     }
 
     @Test func staleJumpFailureCannotReplaceANewerJump() async {

@@ -672,6 +672,7 @@ private struct JumpRecoveryNotice: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white)
             HStack(spacing: 8) {
+                if issue == .codexTerminalClosed { action("Resume in new tab", .resumeClosedSession) }
                 if canRetry { action("Retry jump", .retryJump) }
                 if issue == .automationDenied { action("Open Automation Settings", .automationSettings) }
                 Spacer(minLength: 0)
@@ -680,6 +681,10 @@ private struct JumpRecoveryNotice: View {
         }
         .padding(.horizontal, 20)
         .frame(height: Metrics.jumpRecoveryHeight)
+        // A hairline sets the notice apart from the list it sits under.
+        .overlay(alignment: .top) {
+            Rectangle().fill(.white.opacity(0.12)).frame(height: 1).padding(.horizontal, 10)
+        }
     }
 
     private func action(_ label: String, _ target: IslandTarget) -> some View {

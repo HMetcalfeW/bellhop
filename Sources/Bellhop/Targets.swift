@@ -14,6 +14,7 @@ enum IslandTarget: Hashable {
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
 
     case retryJump
+    case resumeClosedSession  // reopens a live Codex row whose terminal is gone, in a new tab
     case automationSettings
     case dismissJumpRecovery
 
@@ -22,7 +23,7 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .resume, .installHooks, .showMore: true
-        case .open, .retryJump, .automationSettings, .dismissJumpRecovery: false
+        case .open, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery: false
         case .settings(let action): action.inList
         }
     }

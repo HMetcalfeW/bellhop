@@ -107,6 +107,12 @@ final class IslandController: NSObject {
         Jumper.jump(to: session, completion: completion)
     }
     var runResume: (HistoryEntry) -> Void = { Jumper.resume($0) }
+    /// Opens the Automation pane of System Settings and says whether it was handed over.
+    var openAutomationSettings: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    /// Runs a delayed close. Tests replace it to fire the close without waiting.
+    var scheduleClose: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
     /// Pops the settings menu up. Nil means under the gear; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
@@ -361,9 +367,20 @@ final class IslandController: NSObject {
         case .retryJump:
             guard let recovery = ui.jumpRecovery, let session = store.sessions[recovery.sessionID] else { return }
             jump(session)
+        case .resumeClosedSession:
+            guard let recovery = ui.jumpRecovery, recovery.issue == .codexTerminalClosed,
+                  let s = store.sessions[recovery.sessionID] else { return }
+            JumpLog.notice("jump session=\(s.id): resuming a closed Codex terminal")
+            let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.cwd, title: s.title ?? "", lastActive: s.updatedAt,
+                                     origin: s.origin, originator: s.originator)
+            jumpAttempt = nil
+            ui.jumpRecovery = nil
+            set(.collapsed)
+            // One runloop turn later, so the close spring commits first.
+            DispatchQueue.main.async { [runResume] in runResume(entry) }
         case .automationSettings:
             guard ui.jumpRecovery?.issue == .automationDenied else { return }
-            if NSWorkspace.shared.open(Self.automationSettings) { set(.collapsed) }
+            if openAutomationSettings(Self.automationSettings) { set(.collapsed) }
         case .dismissJumpRecovery:
             ui.jumpRecovery = nil
             if recoveryPresentation == .passive { set(.collapsed) }
@@ -456,6 +473,8 @@ final class IslandController: NSObject {
         if mode != .peek || wasPassive {
             recoveryPresentation = opener == .jumpRecovery ? .passive : nil
         }
+        // A peek that replaces the passive notice ends it: it must not come back when the peek opens.
+        if mode == .peek, wasPassive { ui.jumpRecovery = nil }
         collapseWork?.cancel()
         collapseWork = nil
         if mode != .peek {
@@ -517,6 +536,7 @@ final class IslandController: NSObject {
         ui.hovered = nil
         ui.historyExpanded = false
         ui.peekGeneration = 0
+        ui.jumpRecovery = nil
     }
 
     /// Milliseconds from the triggering event to the first main-queue turn after the mode flip.
@@ -543,7 +563,7 @@ final class IslandController: NSObject {
             }
         }
         collapseWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        scheduleClose(delay, work)
     }
 
     // MARK: Session transitions
