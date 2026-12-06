@@ -320,11 +320,12 @@ private struct Rig {
         #expect(rig.controller.ui.mode == .collapsed)
     }
 
-    @Test func aFuseThatFiresWhileThePointerHoldsThePeekChangesNothing() {
+    @Test func aFuseThatFiresWhileThePointerHoldsThePeekChangesNothing() throws {
         let rig = Rig()
         let scheduled = scheduledFuse(rig) { rig.ask("a", at: 1) }
+        let fuse = try #require(scheduled.first)
         rig.controller.ui.hovering = true
-        scheduled.first?.work.perform()
+        fuse.work.perform()
         #expect(rig.peeked == "a")
     }
 }

@@ -368,8 +368,9 @@ struct NtfyTransportTests {
         // The body is exactly the 4 KB cap and then never ends. Only a reader that stops at the cap can
         // return; one that waits for more runs into the deadline and throws .timedOut. The deadline
         // only has to outlast a stall of the runner, so the proof does not depend on how fast it is.
-        let (t, _) = try transport(host: "publish-cap.test", publishTimeout: 10) { _, _ in
-            .held(status: 200, bytes: 4_096, probe: probe)  // a literal, so this also pins the cap
+        #expect(NtfyTransport.maxPublishResponseBytes == 4_096)
+        let (t, _) = try transport(host: "publish-cap.test", publishTimeout: patientPublishTimeout) { _, _ in
+            .held(status: 200, bytes: 4_096, probe: probe)
         }
         try await t.publish(topic: "t1", json: [:])
         let cancelled = try await eventually { probe.stopped }
