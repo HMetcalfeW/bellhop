@@ -41,7 +41,7 @@ at a glance:
 
 The agent icon is read at runtime from the apps and editor extensions installed on your Mac
 (Claude, ChatGPT/Codex, their VS Code and Cursor extensions); nothing is bundled. Without one,
-a plain glyph shows (an asterisk for Claude, `</>` for Codex, a terminal for the rest). Icons keep their own colours; the only other colour is the state dot. Rows keep their order while the pointer is over the island. With
+a plain glyph shows (an asterisk for Claude, `</>` for Codex, a terminal for the rest). Icons keep their own colours; apart from them, colour appears only in the state dots. Rows keep their order while the pointer is over the island. With
 *Increase Contrast* on, text and the peek countdown get brighter; with *Reduce Motion* on, the
 collapsed island's pulsing dot holds still (the peek countdown still runs).
 

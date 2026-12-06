@@ -118,6 +118,9 @@ final class AgentIcons {
         entries[agent] = .some(AgentIcon.resolve(agent: agent))
     }
 
+    /// The cached entry whether or not icons are enabled, for tests.
+    func cached(agent: String) -> AgentIcon.Found? { entries[agent] ?? nil }
+
     /// Puts a found icon in the cache, for tests; nil forgets it.
     func inject(_ found: AgentIcon.Found?, agent: String) {
         entries[agent] = found.map { .some($0) }

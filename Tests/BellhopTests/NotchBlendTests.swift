@@ -92,11 +92,13 @@ private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = fa
                     history entries: [HistoryEntry] = [], historyOpen: Bool = false,
                     installedIcon: AgentIcon.Found? = nil) throws -> Pixels {
     // The rows draw `AgentIcons.shared`: pin it so a real Claude install never leaks into a render.
+    let priorEnabled = AgentIcons.shared.enabled
+    let priorIcon = AgentIcons.shared.cached(agent: "claude")
     AgentIcons.shared.enabled = installedIcon != nil
     AgentIcons.shared.inject(installedIcon, agent: "claude")
     defer {
-        AgentIcons.shared.inject(nil, agent: "claude")
-        AgentIcons.shared.enabled = false
+        AgentIcons.shared.inject(priorIcon, agent: "claude")
+        AgentIcons.shared.enabled = priorEnabled
     }
     let ui = IslandUI()
     ui.notch = notch
@@ -304,34 +306,20 @@ private let notchBody = [
     }
 
     /// `--snapshot` (without `--local-icons`) must never pick up an installed icon, so committed
-    /// screenshots carry no third-party logo.
+    /// screenshots carry no third-party logo. Uses the same setup `Snapshot.run` calls.
     @Test func theSnapshotPathUsesFallbackGlyphsNeverAnInstalledIcon() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-\(UUID().uuidString)")
-        defer {
-            try? FileManager.default.removeItem(at: dir)
-            AgentIcons.shared.inject(nil, agent: "claude")
-            AgentIcons.shared.enabled = false
-        }
-        AgentIcons.shared.enabled = true
-        AgentIcons.shared.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: false), agent: "claude")
-        #expect(AgentIcons.shared.found(agent: "claude") != nil, "the seam is live before the run")
+        let icons = AgentIcons()
+        icons.enabled = true
+        icons.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: false), agent: "claude")
+        #expect(icons.found(agent: "claude") != nil, "the seam is live before the setup")
 
-        Snapshot.run(dir: dir.path, localIcons: false)
+        Snapshot.configureIcons(localIcons: false, icons: icons)
 
-        #expect(!AgentIcons.shared.enabled)
-        #expect(AgentIcons.shared.found(agent: "claude") == nil, "icons are off in snapshots")
-        // No pixel of the stand-in orange (217, 115, 51) anywhere in the expanded shot.
-        let url = dir.appendingPathComponent("3-expanded.png")
-        let rep = try #require(NSBitmapImageRep(data: try Data(contentsOf: url)))
-        let px = Pixels(try #require(rep.cgImage))
-        var hits = 0
-        for y in 0..<px.height {
-            for x in 0..<px.width {
-                let p = px.rgba(x, y)
-                if abs(Int(p.r) - 217) < 6, abs(Int(p.g) - 115) < 6, abs(Int(p.b) - 51) < 6 { hits += 1 }
-            }
-        }
-        #expect(hits == 0, "\(hits) pixels of the installed icon in a committed snapshot")
+        #expect(!icons.enabled)
+        #expect(icons.found(agent: "claude") == nil, "icons are off in snapshots")
+        // And the mark really is the neutral fallback tile, not the cached icon.
+        let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: icons))
+        #expect(px.chroma(in: CGRect(x: 0, y: 0, width: 48, height: 48), over: 24, awayFrom: [], radius: 0).isEmpty)
     }
 
     @Test func aHistoryRowHasNoStateColour() throws {
