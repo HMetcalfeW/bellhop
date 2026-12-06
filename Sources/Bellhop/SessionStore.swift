@@ -288,12 +288,13 @@ final class SessionStore {
                     for id in stamps.keys { self?.tuiMisses[id] = nil }
                     return
                 }
-                self?.applySweep(swept, stamps: stamps, now: now)
+                self?.applySweep(swept, probes: probes, stamps: stamps, now: now)
             }
         }
     }
 
-    private func applySweep(_ swept: CodexTerminals.Sweep, stamps: [String: Date], now: Date) {
+    private func applySweep(_ swept: CodexTerminals.Sweep, probes: [CodexTerminals.Probe], stamps: [String: Date],
+                            now: Date) {
         for (id, stamp) in stamps {
             // An event since the look began says the session is in use.
             guard let s = sessions[id], s.updatedAt == stamp, let verdict = swept.verdicts[id] else {
@@ -316,25 +317,29 @@ final class SessionStore {
                 if Liveness.tuiGone(s, misses: nil, lastSeen: tuiSeenAt[id], now: now) { remove(id) }
             }
         }
-        removeSupersededThreads(sole: swept.soleTUI, stamps: stamps)
+        removeSupersededThreads(swept, probes: probes, stamps: stamps)
     }
 
-    /// `/new` or `/resume` inside a running TUI starts another thread in the same process. An older
-    /// thread O goes, silently, when all hold: O is waiting (your turn, ready) and pinned (by proof
-    /// or by the creation window, never by the lone guess) to a TUI that is the only one in its
-    /// directory, and another interactive CLI thread in that directory was created after that TUI
-    /// started, has an event later than O's last, and is not pinned to some other TUI. A working or needs-you row is never superseded.
-    /// `codex exec`, the desktop app and the VS Code extension run threads of their own there, so
-    /// they say nothing about the TUI.
-    private func removeSupersededThreads(sole: Set<String>, stamps: [String: Date]) {
-        for id in sole {
-            guard let old = sessions[id], old.updatedAt == stamps[id], let started = tuiPins[id]?.started,
+    /// `/new` or `/resume` can replace a waiting thread in its sole pinned TUI. The newer
+    /// interactive thread must have a later event and evidence that it shares that process.
+    private func removeSupersededThreads(_ swept: CodexTerminals.Sweep, probes: [CodexTerminals.Probe],
+                                         stamps: [String: Date]) {
+        guard !swept.soleTUI.isEmpty else { return }
+        // Metadata can change the matching directories or origin without advancing the hook time.
+        let current = Set(probes.compactMap { probe -> String? in
+            guard let s = sessions[probe.id], s.updatedAt == stamps[s.id], Liveness.tracksTUI(s),
+                  s.tuiCwd == probe.cwd, s.otherTuiCwds == probe.alsoIn, s.origin == probe.origin else { return nil }
+            return s.id
+        })
+        for id in swept.soleTUI {
+            guard current.contains(id), let old = sessions[id], let pin = tuiPins[id],
                   old.phase == .yourTurn || old.phase == .idle else { continue }
             let newer = sessions.values.contains { other in
-                other.id != id && Liveness.isInteractiveCLIThread(other)
+                other.id != id && current.contains(other.id) && Liveness.isInteractiveCLIThread(other)
                     && other.tuiCwd == old.tuiCwd && other.updatedAt > old.updatedAt
-                    && (tuiPins[other.id] == nil || tuiPins[other.id] == tuiPins[id])
-                    && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > started } ?? false)
+                    && swept.supersessionTUI[other.id] == pin
+                    && (tuiPins[other.id] == nil || tuiPins[other.id] == pin)
+                    && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > pin.started } ?? false)
             }
             if newer { remove(id) }
         }
