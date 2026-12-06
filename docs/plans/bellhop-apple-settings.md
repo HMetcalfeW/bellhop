@@ -821,6 +821,8 @@ app. Do not pass `--local-icons`. Logs go to the scratchpad.
   no hue. If the owner reads the on state as "disabled", the fix is the track's value, not a
   colour.
 
+- **R-F4 (later package):** Codex `codex-status` exits 1 for a partial install ("k/8 events installed"), which `CodexHookState` maps to Not installed with no Repair, unlike a partial Claude install. Fixing it needs CodexHooks.swift, which WP2 must not touch.
+
 ## 14. Evidence
 
 Under `/private/tmp/claude-501/s/244453768034/scratchpad/design-settings/` (not durable):

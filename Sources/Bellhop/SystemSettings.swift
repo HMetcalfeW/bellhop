@@ -20,40 +20,59 @@ enum HookCommand: Equatable {
     var statusText: String { self == .installing ? "Installing…" : "Removing…" }
 }
 
+/// Why a Claude hook command counts as failed.
+enum ClaudeFailure: Equatable {
+    /// `status` printed something that is not a status line.
+    case read
+    /// `install` or `uninstall` exited non-zero.
+    case update
+}
+
 /// What `bellhop-hook status` said about Claude Code's `~/.claude/settings.json`.
 enum ClaudeHookStatus: Equatable {
     /// Not asked yet, or the answer has not arrived.
     case unknown
     /// `count` of `total` events carry Bellhop's hook.
     case installed(count: Int, total: Int)
-    /// The command could not be run, exited unusually, or its output was not a status line.
-    case failed
+    /// A command failed. `last` is the count read before it, so the switch can stay as it was.
+    case failed(ClaudeFailure, last: Int?)
 
-    /// The number of events the installer writes (`Installer.events`); a count over it is not a status.
-    static let total = 13
-
-    /// Parses `Bellhop hooks: n/13 events installed`. The exit code is deliberately ignored when
+    /// Parses `Bellhop hooks: n/m events installed`. The exit code is deliberately ignored when
     /// the line parses: `status` exits 1 for "some but not all", which is a count, not a failure.
-    init(output: String, exitCode: Int32) {
-        guard let count = Self.count(in: output) else {
-            self = .failed
+    /// Output that does not parse (including the installer's `Could not parse ...settings.json`)
+    /// is a read failure; `previous` supplies the count to carry.
+    init(output: String, exitCode: Int32, previous: ClaudeHookStatus = .unknown) {
+        guard let (count, total) = Self.count(in: output) else {
+            self = .failed(.read, last: previous.lastCount)
             return
         }
-        self = .installed(count: count, total: Self.total)
+        self = .installed(count: count, total: total)
+    }
+
+    /// The status after an install or uninstall exited non-zero, keeping what was last read.
+    func afterUpdateFailure() -> ClaudeHookStatus { .failed(.update, last: lastCount) }
+
+    /// The count last read, through a failure.
+    var lastCount: Int? {
+        switch self {
+        case .installed(let count, _): count
+        case .failed(_, let last): last
+        case .unknown: nil
+        }
     }
 
     private static let prefix = "Bellhop hooks: "
     private static let suffix = " events installed"
 
-    private static func count(in output: String) -> Int? {
+    private static func count(in output: String) -> (Int, Int)? {
         for line in output.split(whereSeparator: \.isNewline) {
             let text = line.trimmingCharacters(in: .whitespaces)
             guard text.hasPrefix(prefix), text.hasSuffix(suffix) else { continue }
             let fraction = text.dropFirst(prefix.count).dropLast(suffix.count)
             let parts = fraction.split(separator: "/", omittingEmptySubsequences: false)
             guard parts.count == 2,
-                  let n = digits(parts[0]), let of = digits(parts[1]), of == total, n <= of else { return nil }
-            return n
+                  let n = digits(parts[0]), let of = digits(parts[1]), of > 0, n <= of else { return nil }
+            return (n, of)
         }
         return nil
     }
@@ -209,7 +228,7 @@ enum SystemRows {
 
     private static func failedAgents(_ state: SystemSettingsState) -> [HookAgent] {
         var agents: [HookAgent] = []
-        if state.claude == .failed { agents.append(.claude) }
+        if case .failed = state.claude { agents.append(.claude) }
         if state.codex == .error { agents.append(.codex) }
         return agents
     }
@@ -246,9 +265,10 @@ enum SystemRows {
         switch status {
         case .unknown:
             return checkingRow
-        case .failed:
-            return HookRowModel(status: "Couldn’t update settings.json", dot: .red, level: .secondary,
-                                switchOn: false, switchEnabled: true, offersRepair: true)
+        case .failed(let kind, let last):
+            return HookRowModel(status: kind == .read ? "Couldn’t read settings.json" : "Couldn’t update settings.json",
+                                dot: .red, level: .secondary,
+                                switchOn: (last ?? 0) > 0, switchEnabled: true, offersRepair: true)
         case .installed(let count, let total):
             if count <= 0 { return notInstalledRow }
             if count >= total {
@@ -349,6 +369,6 @@ extension SystemSettingsState {
     /// Claude's install is running.
     static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active,
                                              running: [.claude: .installing])
-    /// Claude's last command failed.
-    static let failed = SystemSettingsState(claude: .failed, codex: .active)
+    /// Claude's last update failed on a full install, so its switch stays on.
+    static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active)
 }

@@ -17,6 +17,8 @@ private func state(_ claude: ClaudeHookStatus, _ codex: CodexHookState,
 private let claudeAll = ClaudeHookStatus.installed(count: 13, total: 13)
 private let claudeNine = ClaudeHookStatus.installed(count: 9, total: 13)
 private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
+private let readFailed = ClaudeHookStatus.failed(.read, last: nil)
+private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 
 @Suite struct ClaudeHookStatusTests {
     @Test func thirteenOfThirteenParses() {
@@ -48,6 +50,7 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
         "garbled",
         "Bellhop hooks: 14/13 events installed\n",
         "Bellhop hooks: 13/12 events installed\n",
+        "Bellhop hooks: 0/0 events installed\n",
         "Bellhop hooks: -1/13 events installed\n",
         "Bellhop hooks: +9/13 events installed\n",
         "Bellhop hooks: x/13 events installed\n",
@@ -61,22 +64,41 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
         "Could not parse /Users/someone/.claude/settings.json\n",
     ])
     func emptyGarbledAndOutOfRangeOutputIsFailed(output: String) {
-        #expect(ClaudeHookStatus(output: output, exitCode: 0) == .failed)
-        #expect(ClaudeHookStatus(output: output, exitCode: 1) == .failed)
+        #expect(ClaudeHookStatus(output: output, exitCode: 0) == readFailed)
+        #expect(ClaudeHookStatus(output: output, exitCode: 1) == readFailed)
     }
 
     @Test func theHelpersAgreeWithTheCount() {
         #expect(claudeAll.isComplete && !claudeAll.isPartial && claudeAll.hasAny)
         #expect(!claudeNine.isComplete && claudeNine.isPartial && claudeNine.hasAny)
         #expect(!claudeNone.isComplete && !claudeNone.isPartial && !claudeNone.hasAny)
-        for status in [ClaudeHookStatus.unknown, .failed] {
+        for status in [ClaudeHookStatus.unknown, readFailed, updateFailed] {
             #expect(!status.isComplete && !status.isPartial && !status.hasAny)
         }
     }
 
-    @Test func theTotalMatchesTheInstallersEventList() {
-        // Installer.events lists 13 hook events (Sources/BellhopHook/Installer.swift:6).
-        #expect(ClaudeHookStatus.total == 13)
+    @Test func theTotalIsWhateverTheOutputSays() {
+        #expect(ClaudeHookStatus(output: "Bellhop hooks: 5/12 events installed\n", exitCode: 1)
+                == .installed(count: 5, total: 12))
+        #expect(ClaudeHookStatus(output: "Bellhop hooks: 14/14 events installed\n", exitCode: 0)
+                == .installed(count: 14, total: 14))
+        #expect(ClaudeHookStatus(output: "Bellhop hooks: 14/14 events installed\n", exitCode: 0).isComplete)
+    }
+
+    @Test func aReadFailureKeepsTheLastCount() {
+        let garbled = "Could not parse /Users/someone/.claude/settings.json\n"
+        #expect(ClaudeHookStatus(output: garbled, exitCode: 1, previous: claudeAll) == .failed(.read, last: 13))
+        #expect(ClaudeHookStatus(output: garbled, exitCode: 1, previous: .failed(.update, last: 9))
+                == .failed(.read, last: 9))
+        #expect(ClaudeHookStatus(output: garbled, exitCode: 1, previous: .unknown) == readFailed)
+    }
+
+    @Test func anUpdateFailureKeepsTheLastRead() {
+        #expect(claudeAll.afterUpdateFailure() == .failed(.update, last: 13))
+        #expect(claudeNone.afterUpdateFailure() == .failed(.update, last: 0))
+        #expect(ClaudeHookStatus.unknown.afterUpdateFailure() == updateFailed)
+        #expect(readFailed.afterUpdateFailure() == updateFailed)
+        #expect(ClaudeHookStatus.failed(.read, last: 9).afterUpdateFailure() == .failed(.update, last: 9))
     }
 }
 
@@ -95,7 +117,7 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
     }
 
     @Test func aFailedClaudeCommandIsRed() {
-        #expect(summary(.failed, .active) == HooksSummary(text: "Claude Code failed", dot: .red))
+        #expect(summary(updateFailed, .active) == HooksSummary(text: "Claude Code failed", dot: .red))
     }
 
     @Test func aCodexErrorIsRed() {
@@ -103,7 +125,7 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
     }
 
     @Test func bothFailedIsOneRedLine() {
-        #expect(summary(.failed, .error) == HooksSummary(text: "2 failed", dot: .red))
+        #expect(summary(updateFailed, .error) == HooksSummary(text: "2 failed", dot: .red))
     }
 
     @Test func codexNeedsReloadSaysRestartCodex() {
@@ -136,13 +158,13 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
 
     @Test func checkingBeatsAFailure() {
         #expect(summary(.unknown, .error).text == "Checking…")
-        #expect(summary(.failed, .unknown).text == "Checking…")
+        #expect(summary(updateFailed, .unknown).text == "Checking…")
     }
 
     @Test func failedBeatsRestartAndRepair() {
-        #expect(summary(.failed, .untrusted).text == "Claude Code failed")
+        #expect(summary(updateFailed, .untrusted).text == "Claude Code failed")
         #expect(summary(claudeNine, .error).text == "Codex failed")
-        #expect(summary(.failed, .needsReload).text == "Claude Code failed")
+        #expect(summary(updateFailed, .needsReload).text == "Claude Code failed")
     }
 
     @Test func restartBeatsRepair() {
@@ -249,9 +271,35 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
     }
 
     @Test func aFailedClaudeCommandIsRedWithRepair() {
-        #expect(row(.claude, .failed, .active) == HookRowModel(
+        #expect(row(.claude, updateFailed, .active) == HookRowModel(
             status: "Couldn’t update settings.json", dot: .red, level: .secondary,
             switchOn: false, switchEnabled: true, offersRepair: true))
+    }
+
+    @Test func aFailedUpdateOfAFullInstallKeepsTheSwitchOn() {
+        let r = row(.claude, claudeAll.afterUpdateFailure(), .active)
+        #expect(r.status == "Couldn’t update settings.json")
+        #expect(r.switchOn && r.switchEnabled && r.offersRepair && r.dot == .red)
+    }
+
+    @Test func aFailedUpdateOfAPartialInstallKeepsTheSwitchOn() {
+        #expect(row(.claude, claudeNine.afterUpdateFailure(), .active).switchOn)
+    }
+
+    @Test func aFailedUpdateWithNothingInstalledOrNoPriorReadIsOff() {
+        #expect(!row(.claude, claudeNone.afterUpdateFailure(), .active).switchOn)
+        #expect(!row(.claude, updateFailed, .active).switchOn)
+    }
+
+    @Test func aReadFailureSaysCouldntRead() {
+        let r = row(.claude, readFailed, .active)
+        #expect(r == HookRowModel(status: "Couldn’t read settings.json", dot: .red, level: .secondary,
+                                  switchOn: false, switchEnabled: true, offersRepair: true))
+        #expect(row(.claude, .failed(.read, last: 13), .active).switchOn)
+    }
+
+    @Test func readAndUpdateFailuresHaveDifferentWords() {
+        #expect(row(.claude, readFailed, .active).status != row(.claude, updateFailed, .active).status)
     }
 
     // Negatives.
@@ -259,7 +307,7 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
     @Test func aRunningCommandDisablesTheSwitchAndHidesRepair() {
         // Rows that would otherwise offer Repair.
         let repairable: [(HookAgent, ClaudeHookStatus, CodexHookState)] = [
-            (.claude, claudeNine, .active), (.claude, .failed, .active),
+            (.claude, claudeNine, .active), (.claude, updateFailed, .active), (.claude, readFailed, .active),
             (.codex, claudeAll, .untrusted), (.codex, claudeAll, .trustUnknown), (.codex, claudeAll, .error),
         ]
         for (agent, claude, codex) in repairable {
@@ -287,7 +335,7 @@ private let claudeNone = ClaudeHookStatus.installed(count: 0, total: 13)
     // Output paths: both agents by every state.
 
     static let claudeStates: [ClaudeHookStatus] = [
-        .unknown, .failed, claudeNone, .installed(count: 1, total: 13), claudeNine,
+        .unknown, readFailed, updateFailed, .failed(.update, last: 13), .failed(.read, last: 9), claudeNone, .installed(count: 1, total: 13), claudeNine,
         .installed(count: 12, total: 13), claudeAll,
     ]
     static let codexStates: [CodexHookState] = [
