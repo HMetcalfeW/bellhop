@@ -23,6 +23,7 @@ enum JumpLog {
         case .dismiss(let id)?: "dismiss(\(id))"
         case .settings?: "settings"
         case .retryJump?: "retryJump"
+        case .resumeClosedSession?: "resumeClosedSession"
         case .automationSettings?: "automationSettings"
         case .dismissJumpRecovery?: "dismissJumpRecovery"
         }
@@ -55,6 +56,11 @@ struct JumpIO {
     var locateCodex: (_ threadID: String, _ cwd: String, _ lookup: CodexTerminals.Lookup,
                       _ completion: @escaping (CodexTerminals.Terminal?) -> Void) -> Void
         = { _, _, _, completion in completion(nil) }
+    /// The TUIs in a session's directory; nil when the process table could not be read. Same
+    /// threading as `locateCodex`; without it there are none.
+    var codexNearby: (_ threadID: String, _ cwd: String,
+                      _ completion: @escaping (CodexTerminals.Nearby?) -> Void) -> Void
+        = { _, _, completion in completion(CodexTerminals.Nearby(candidates: [], namingOthers: 0)) }
     /// Where the route taken is recorded.
     var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
 
@@ -97,6 +103,12 @@ struct JumpIO {
                 let found = CodexTerminals.locate(threadID: id, cwd: cwd, lookup: lookup)
                 DispatchQueue.main.async { completion(found) }
             }
+        },
+        codexNearby: { id, cwd, completion in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = CodexTerminals.nearbyTerminals(threadID: id, cwd: cwd)
+                DispatchQueue.main.async { completion(found) }
+            }
         }
     )
 }
@@ -107,6 +119,9 @@ enum JumpIssue: Equatable {
     case paneUnavailable
     case threadUnavailable
     case appUnavailable
+    case codexTerminalClosed
+    case codexTabNotFound
+    case codexCommandMissing
 
     var message: String {
         switch self {
@@ -115,6 +130,9 @@ enum JumpIssue: Equatable {
         case .paneUnavailable: "Bellhop couldn’t select this session’s terminal pane."
         case .threadUnavailable: "Bellhop couldn’t open this Codex thread in VS Code."
         case .appUnavailable: "Bellhop couldn’t open an app for this session."
+        case .codexTerminalClosed: "This Codex session’s terminal is closed."
+        case .codexTabNotFound: "Couldn’t find this Codex session’s tab."
+        case .codexCommandMissing: "Couldn’t find the codex command."
         }
     }
 }
@@ -158,15 +176,91 @@ enum Jumper {
         // The hook envelope of a Codex session describes the app-server daemon, not the TUI, so
         // the TUI is looked up first; the envelope is only a fallback.
         io.trace("jump session=\(s.id) agent=codex origin=\(s.origin): looking for its TUI")
-        io.locateCodex(s.id, s.cwd, .live(s.origin)) { found in
-            guard let found else {
+        findTUI(for: s, io: io) { match in
+            switch match {
+            case .found(let found, let how):
+                io.trace("jump session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none")\(how)")
+                let target = terminalSession(for: s.id, cwd: s.cwd, found: found)
+                focusTerminal(of: target, io: io, completion: completion)
+            case .several(let count):
+                io.trace("jump session=\(s.id): route=codex-tui-ambiguous candidates=\(count)")
+                completion(.codexTabNotFound)
+            case .none:
+                // A CLI session whose TUI is gone has no tab to go to, and the app's own tab would be
+                // some other thread's: offer to reopen it instead of activating the app.
+                io.trace("jump session=\(s.id): route=codex-tui-missing")
+                completion(.codexTerminalClosed)
+            case .unjudged:
                 io.trace("jump session=\(s.id): no TUI found, using the session's own terminal")
-                return jumpToApp(s, io: io, completion: completion)
+                jumpToApp(s, io: io, completion: completion)
             }
-            io.trace("jump session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none")")
-            let target = terminalSession(for: s.id, cwd: s.cwd, found: found)
-            focusTerminal(of: target, io: io, completion: completion)
         }
+    }
+
+    private enum TUIMatch {
+        /// `how` says which rule found it, for the trace.
+        case found(CodexTerminals.Terminal, how: String)
+        case several(Int)
+        case none
+        /// No TUI found, and nothing known about the session that makes that mean anything.
+        case unjudged
+    }
+
+    /// Exact proof or the start window first; then the TUIs left in the session's directory: one is
+    /// its own, several (or only ones that name other threads) cannot be told apart, and no codex
+    /// TUI at all means its terminal is closed. Only a CLI
+    /// session with a recorded originator is judged that way; for any other a miss is just a miss.
+    private static func findTUI(for s: AgentSession, io: JumpIO, completion: @escaping (TUIMatch) -> Void) {
+        io.locateCodex(s.id, s.cwd, .jump(s.origin)) { found in
+            if let found { return completion(.found(found, how: "")) }
+            guard judgesMissingTUI(s) else { return completion(.unjudged) }
+            io.codexNearby(s.id, s.cwd) { nearby in
+                guard let nearby else { return completion(.unjudged) }
+                switch nearby.candidates.count {
+                case 1: completion(.found(nearby.candidates[0], how: " match=only-tui-in-directory"))
+                case 0 where nearby.namingOthers == 0: completion(.none)
+                // TUIs that name other threads may have moved on to this one: not provably closed.
+                case 0: completion(.several(nearby.namingOthers))
+                default: completion(.several(nearby.candidates.count))
+                }
+            }
+        }
+    }
+
+    private static func judgesMissingTUI(_ s: AgentSession) -> Bool {
+        s.originator != nil && s.origin == .cli && !isExec(s)
+    }
+
+    /// The Resume action of the "terminal is closed" notice. The lookup runs again first: a TUI that
+    /// has appeared since is focused, because resuming would start a second one on the same thread.
+    /// Several candidate TUIs cannot be told apart, so nothing is resumed: the caller is told to say so.
+    static func resumeClosed(_ s: AgentSession, io: JumpIO = .live, completion: @escaping (JumpIssue?) -> Void = { _ in }) {
+        guard validID(s.id) else {
+            io.log("not resuming a session with a bad id")
+            return completion(.codexTabNotFound)
+        }
+        findTUI(for: s, io: io) { match in
+            switch match {
+            case .found(let found, _):
+                io.trace("resume session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
+                focusTerminal(of: terminalSession(for: s.id, cwd: s.cwd, found: found), io: io, completion: completion)
+            case .several, .unjudged:
+                // Not provably closed (or the process table was unreadable): never start a second TUI.
+                io.trace("resume session=\(s.id): route=codex-tui-ambiguous, not resuming")
+                completion(.codexTabNotFound)
+            case .none:
+                io.trace("resume session=\(s.id): no TUI holds this thread, resuming")
+                let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.cwd, title: s.title ?? "", lastActive: s.updatedAt,
+                                         origin: s.origin, originator: s.originator)
+                resumeCodex(entry, io: io)
+                completion(nil)
+            }
+        }
+    }
+
+    /// `codex exec` runs without a TUI, so a missing TUI says nothing about its terminal.
+    private static func isExec(_ s: AgentSession) -> Bool {
+        s.originator?.lowercased().contains("exec") == true
     }
 
     /// A stand-in session whose terminal fields come from the TUI, never from a hook envelope.
@@ -206,7 +300,11 @@ enum Jumper {
         var hostIssue: JumpIssue?
         func finishIfReady() {
             guard let tmuxFocused, hostFinished else { return }
-            completion(tmuxFocused ? hostIssue : .paneUnavailable)
+            // A pane that was not selected is only a miss when no app came forward either.
+            let broughtForward = bundle != nil && hostIssue == nil
+            let issue = tmuxFocused || broughtForward ? hostIssue : (hostIssue ?? .paneUnavailable)
+            io.trace("jump session=\(s.id): tmux focused=\(tmuxFocused) host=\(hostIssue.map { "\($0)" } ?? "ok") issue=\(issue.map { "\($0)" } ?? "none")")
+            completion(issue)
         }
         focusTmux(s, io: io) { focused in
             tmuxFocused = focused
@@ -227,29 +325,25 @@ enum Jumper {
             !t.isEmpty && t.allSatisfy { $0.isLetter || $0.isNumber } ? t : nil
         }
         io.trace("jump session=\(s.id) bundle=\(bundle ?? "none") tty=\(tty ?? "none") tmux=\(inTmux)")
-        let fallback = {
-            io.trace("jump session=\(s.id): route=fallback-app bundle=\(bundle ?? "none")")
-            focusApp(bundle: bundle, cwd: s.cwd, io: io)
+        // Bringing the app forward is a success: only an app that cannot come forward is reported.
+        let fallback: (@escaping (JumpIssue?) -> Void) -> Void = { done in
+            bringAppForward(of: s, bundle: bundle, io: io) { opened in done(opened ? nil : .appUnavailable) }
         }
 
         switch bundle {
         case "com.apple.Terminal", "com.googlecode.iterm2":
-            if inTmux {
-                focusApp(bundle: bundle, cwd: s.cwd, io: io) { opened in
-                    completion(opened ? nil : .appUnavailable)
-                }
-                return
-            }
-            guard let tty else {
-                fallback()
-                completion(.tabUnavailable)
+            guard !inTmux, let tty else {
+                // No tty to select a tab by: the app is all there is to focus.
+                fallback(completion)
                 return
             }
             let terminal = bundle == terminalBundle
             let script = terminal ? terminalScript(tty) : itermScript(tty)
             let route = terminal ? "terminal-script" : "iterm-script"
             runScript(script, route: route, session: s.id, io: io) { issue in
-                if issue != nil { fallback() }
+                guard let issue else { return completion(nil) }
+                // The tab was not selected; the app still comes forward, and the notice reports the miss.
+                fallback { _ in }
                 completion(issue)
             }
         case "com.github.wez.wezterm":
@@ -257,35 +351,45 @@ enum Jumper {
                 io.trace("jump session=\(s.id): route=wezterm pane=\(pane)")
                 return ["cli", "activate-pane", "--pane-id", pane]
             }
-            focusHostPane(bundle: bundle, cwd: s.cwd, executables: weztermPaths, args: args, io: io, completion: completion)
+            focusHostPane(of: s, bundle: bundle, executables: weztermPaths, args: args, io: io, completion: completion)
         case "net.kovidgoyal.kitty":
             let args = s.env["KITTY_WINDOW_ID"].map { id in
                 io.trace("jump session=\(s.id): route=kitty window=\(id)")
                 return ["@", "focus-window", "--match", "id:\(id)"]
             }
-            focusHostPane(bundle: bundle, cwd: s.cwd, executables: kittyPaths, args: args, io: io, completion: completion)
+            focusHostPane(of: s, bundle: bundle, executables: kittyPaths, args: args, io: io, completion: completion)
         default:
-            focusApp(bundle: bundle, cwd: s.cwd, io: io) { opened in
-                completion(opened ? nil : .appUnavailable)
-            }
+            fallback(completion)
         }
     }
 
-    private static func focusHostPane(bundle: String?, cwd: String, executables: [String], args: [String]?, io: JumpIO,
-                                      completion: @escaping (JumpIssue?) -> Void) {
-        focusApp(bundle: bundle, cwd: cwd, io: io) { opened in
+    /// The pane CLI selects the pane inside the app, so the app comes forward first and the CLI's
+    /// own result is what counts. A missing pane variable or CLI, or a CLI that fails (kitty with
+    /// remote control off), leaves the app in front: that is traced, not reported.
+    private static func focusHostPane(of s: AgentSession, bundle: String?, executables: [String], args: [String]?,
+                                      io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
+        bringAppForward(of: s, bundle: bundle, io: io) { opened in
             // Try the pane even if app activation failed: its CLI can still select an open pane.
             guard let args, let bin = executables.first(where: io.isExecutable) else {
-                completion(opened ? .paneUnavailable : .appUnavailable)
+                io.trace("jump session=\(s.id): pane CLI unavailable, app opened=\(opened)")
+                completion(opened ? nil : .appUnavailable)
                 return
             }
             io.run(bin, args) { code, _ in
-                completion(!opened ? .appUnavailable : (code == 0 ? nil : .paneUnavailable))
+                io.trace("jump session=\(s.id): pane CLI exit=\(code) app opened=\(opened)")
+                completion(opened || code == 0 ? nil : .appUnavailable)
             }
         }
     }
 
-    /// Editors get their workspace folder; any other app is just brought forward.
+    private static func bringAppForward(of s: AgentSession, bundle: String?, io: JumpIO,
+                                        completion: @escaping (Bool) -> Void) {
+        io.trace("jump session=\(s.id): route=fallback-app bundle=\(bundle ?? "none")")
+        focusApp(bundle: bundle, cwd: s.cwd, io: io, completion: completion)
+    }
+
+    /// Editors get their workspace folder (that focuses the window that already has it); any
+    /// other app is just brought forward.
     private static func focusApp(bundle: String?, cwd: String, io: JumpIO, completion: ((Bool) -> Void)? = nil) {
         guard let bundle else {
             io.trace("focus: no app bundle known, nothing to bring forward")
@@ -338,7 +442,8 @@ enum Jumper {
             return
         }
         if h.agent == CodexHistory.agent, h.origin != .vscode {
-            // A still-open thread is focused only when a TUI is known to hold that exact thread.
+            // A thread that is still open in a terminal is focused, not resumed a second time, but only
+            // on exact proof that a TUI holds it: a closed thread must never focus an unrelated TUI.
             io.locateCodex(h.id, h.cwd, .proofOnly) { found in
                 guard let found else {
                     io.trace("resume session=\(h.id): no TUI holds this thread, resuming")
@@ -513,8 +618,10 @@ enum Jumper {
         """
     }
 
-    /// Runs the tab selector and reports a miss or an Automation denial. Every caller falls back to the app when it did not, so the trace says so. The script
-    /// itself is never logged, and the output only briefly: an error can quote part of it.
+    /// Runs a script that ends in `return true|false` through osascript and reports nil when it said
+    /// true, else a miss or an Automation denial. Every caller falls back to the app when it did
+    /// not, so the trace says so. The script itself is never logged, and the output only briefly:
+    /// an error can quote part of it.
     static func runScript(_ source: String, route: String, session: String, io: JumpIO,
                           completion: @escaping (JumpIssue?) -> Void) {
         io.run(osascript, ["-e", source]) { code, output in
@@ -548,15 +655,18 @@ enum Jumper {
         }
         io.trace("jump session=\(s.id): route=tmux pane=\(pane)")
         let commands = [["switch-client", "-t", pane], ["select-window", "-t", pane], ["select-pane", "-t", pane]]
-        runInOrder(bin, commands.map { ["-S", String(socket)] + $0 }[...], io: io, completion: completion)
+        runInOrder(bin, commands.map { ["-S", String(socket)] + $0 }[...], session: s.id, io: io, completion: completion)
     }
 
-    /// Run every command in sequence, even if an earlier one fails to focus the client.
-    private static func runInOrder(_ bin: String, _ commands: ArraySlice<[String]>, io: JumpIO,
+    /// Each command starts when the one before it has finished, without waiting on any thread.
+    private static func runInOrder(_ bin: String, _ commands: ArraySlice<[String]>, session: String, io: JumpIO,
                                    succeeded: Bool = true, completion: @escaping (Bool) -> Void) {
         guard let next = commands.first else { completion(succeeded); return }
         io.run(bin, next) { code, _ in
-            runInOrder(bin, commands.dropFirst(), io: io, succeeded: succeeded && code == 0, completion: completion)
+            // The tmux subcommand follows the `-S <socket>` pair.
+            io.trace("jump session=\(session): tmux \(next.dropFirst(2).first ?? "?") exit=\(code)")
+            runInOrder(bin, commands.dropFirst(), session: session, io: io,
+                       succeeded: succeeded && code == 0, completion: completion)
         }
     }
 }

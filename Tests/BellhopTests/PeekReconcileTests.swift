@@ -254,7 +254,11 @@ private struct Rig {
 
         rig.ask("urgent", at: 1)
         #expect(rig.peeked == "urgent")
-        #expect(rig.controller.ui.jumpRecovery?.sessionID == "source")
+        #expect(rig.controller.ui.jumpRecovery == nil, "the peek replaced the notice for good")
+
+        rig.answer("urgent", at: 2)
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
     }
 
     @Test func failedJumpWaitsForTheInterveningPeekToEnd() async throws {

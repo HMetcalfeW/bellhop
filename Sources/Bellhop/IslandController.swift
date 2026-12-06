@@ -128,6 +128,18 @@ final class IslandController: NSObject {
         Jumper.jump(to: session, completion: completion)
     }
     var runResume: (HistoryEntry) -> Void = { Jumper.resume($0) }
+    /// Resumes a live Codex row whose terminal closed, after looking for its TUI once more.
+    var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
+        Jumper.resumeClosed(session, completion: completion)
+    }
+    /// Whether there is a codex command to resume with.
+    var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
+    /// Opens the Automation pane of System Settings and says whether it was handed over.
+    var openAutomationSettings: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    /// Runs a delayed close. Tests replace it to fire the close without waiting.
+    var scheduleClose: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
@@ -417,9 +429,30 @@ final class IslandController: NSObject {
         case .retryJump:
             guard !ui.settingsOpen, let recovery = ui.jumpRecovery, let session = store.sessions[recovery.sessionID] else { return }
             jump(session)
+        case .resumeClosedSession:
+            guard !ui.settingsOpen, let recovery = ui.jumpRecovery, recovery.issue == .codexTerminalClosed,
+                  let s = store.sessions[recovery.sessionID] else { return }
+            guard codexAvailable() else {
+                JumpLog.notice("jump session=\(s.id): no codex command to resume with")
+                ui.jumpRecovery = JumpRecovery(sessionID: s.id, issue: .codexCommandMissing)
+                return
+            }
+            JumpLog.notice("jump session=\(s.id): resuming a closed Codex terminal")
+            jumpAttempt = nil
+            ui.jumpRecovery = nil
+            set(.collapsed)
+            // One runloop turn later, so the close spring commits first.
+            DispatchQueue.main.async { [weak self] in
+                self?.runResumeClosed(s) { issue in
+                    // Nothing was resumed: put the notice back, now saying why.
+                    guard let self, let issue, self.ui.jumpRecovery == nil else { return }
+                    self.ui.jumpRecovery = JumpRecovery(sessionID: s.id, issue: issue)
+                    if self.ui.mode == .collapsed { self.set(.expanded, opener: .jumpRecovery) }
+                }
+            }
         case .automationSettings:
             guard !ui.settingsOpen, ui.jumpRecovery?.issue == .automationDenied else { return }
-            if NSWorkspace.shared.open(Self.automationSettings) { set(.collapsed) }
+            if openAutomationSettings(Self.automationSettings) { set(.collapsed) }
         case .dismissJumpRecovery:
             guard !ui.settingsOpen else { return }
             ui.jumpRecovery = nil
@@ -514,6 +547,8 @@ final class IslandController: NSObject {
         if mode != .peek || wasPassive {
             recoveryPresentation = opener == .jumpRecovery ? .passive : nil
         }
+        // A peek that replaces the passive notice ends it: it must not come back when the peek opens.
+        if mode == .peek, wasPassive { ui.jumpRecovery = nil }
         collapseWork?.cancel()
         collapseWork = nil
         if mode != .peek {
@@ -578,6 +613,7 @@ final class IslandController: NSObject {
         ui.historyExpanded = false
         ui.historyOpen = false
         ui.peekGeneration = 0
+        ui.jumpRecovery = nil
     }
 
     /// Milliseconds from the triggering event to the first main-queue turn after the mode flip.
@@ -604,7 +640,7 @@ final class IslandController: NSObject {
             }
         }
         collapseWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        scheduleClose(delay, work)
     }
 
     // MARK: Session transitions
@@ -634,6 +670,16 @@ final class IslandController: NSObject {
             return
         }
         presentPeek(s, at: t)
+    }
+
+    /// A session left the store (dismissed or expired). A recovery notice for it has nothing left
+    /// to act on, so it goes; then the peek is reconciled.
+    func sessionRemoved(_ id: String) {
+        if ui.jumpRecovery?.sessionID == id {
+            ui.jumpRecovery = nil
+            if recoveryPresentation == .afterPeek { recoveryPresentation = nil }
+        }
+        reconcilePeek(after: id)
     }
 
     /// Keep another unresolved alert visible if the announced session resolves or disappears.
@@ -862,8 +908,9 @@ final class IslandController: NSObject {
     /// Delete on the highlighted live row. The highlight moves to the row that takes its place.
     private func removeHighlighted(among rows: [IslandTarget]) {
         guard let hovered = ui.hovered, let id = hovered.sessionID, rows.contains(.jump(id)) else { return }
-        // The notice's Retry button goes with the session it retries, so it cannot take the highlight.
-        let left = rows.filter { !($0 == .retryJump && ui.jumpRecovery?.sessionID == id) }
+        // The notice's Retry and Resume buttons go with the session they act on, so they cannot take the highlight.
+        let noticeButtons: [IslandTarget] = [.retryJump, .resumeClosedSession]
+        let left = rows.filter { !(noticeButtons.contains($0) && ui.jumpRecovery?.sessionID == id) }
         guard let from = left.firstIndex(of: .jump(id)) else { return }
         let neighbour = left.indices.contains(from + 1) ? left[from + 1] : (from > 0 ? left[from - 1] : nil)
         dismissSession(id)

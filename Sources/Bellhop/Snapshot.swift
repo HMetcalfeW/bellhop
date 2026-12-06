@@ -33,6 +33,7 @@ enum Snapshot {
                 var hover: IslandTarget? = nil
                 var historyOpen = false
                 var freezeBeforeQuestion = false
+                var recovery: JumpIssue? = nil
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -50,6 +51,9 @@ enum Snapshot {
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
+                Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
+                Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
+                Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
             ]
             for shot in shots {
                 let ui = IslandUI()
@@ -61,6 +65,9 @@ enum Snapshot {
                 ui.hovered = shot.hover
                 ui.historyOpen = shot.historyOpen
                 let sessions = shot.store.ordered
+                if let issue = shot.recovery, let first = sessions.first {
+                    ui.jumpRecovery = JumpRecovery(sessionID: first.id, issue: issue)
+                }
                 if shot.freezeBeforeQuestion {
                     let before = sessions.map { session in
                         var row = session

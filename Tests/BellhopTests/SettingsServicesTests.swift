@@ -388,6 +388,20 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.settingsOpen && rig.ui.mode == .expanded)
     }
 
+    @Test func resumeInTerminalIsInertWhileSettingsAreOpen() {
+        let rig = Rig()
+        var resumed: [String] = []
+        rig.controller.runResumeClosed = { session, _ in resumed.append(session.id) }
+        rig.controller.codexAvailable = { true }
+        rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.resumeClosedSession)
+        #expect(resumed.isEmpty)
+        #expect(rig.ui.jumpRecovery?.issue == .codexTerminalClosed)
+        #expect(rig.ui.settingsOpen && rig.ui.mode == .expanded)
+    }
+
     @Test func recoveryStillWorksWhenSettingsAreClosed() {
         let rig = Rig()
         rig.store.ingest(envelope("SessionStart", session: "s1"))

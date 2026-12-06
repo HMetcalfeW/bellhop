@@ -36,8 +36,12 @@ enum CodexTerminals {
     /// What a lookup may rely on.
     enum Lookup: Equatable {
         /// A session that is running now, with the origin its rollout gave. Exact proof first; for
-        /// a CLI session also the cwd and start-time heuristic.
+        /// a CLI session also the cwd and start-time heuristic, and the one TUI left in its directory.
         case live(CodexOrigin)
+        /// A jump to a live session: exact proof and, for a CLI session, the start-time window. The
+        /// caller settles what is left with `candidates`, because a TUI that holds no rollout fd
+        /// (`/new`, the resume picker, a slow first prompt) is told only by where it runs.
+        case jump(CodexOrigin)
         /// A past thread: only exact proof (argv or an open rollout) may focus a TUI, because
         /// the thread is usually closed and a guess lands on an unrelated live TUI.
         case proofOnly
@@ -86,6 +90,35 @@ enum CodexTerminals {
     static func locate(threadID: String, cwd: String, lookup: Lookup, sources: Sources = .live) -> Terminal? {
         guard let processes = sources.processes(),
               let tui = pick(threadID: threadID, cwd: cwd, lookup: lookup, from: processes) else { return nil }
+        return terminal(of: tui, sources: sources)
+    }
+
+    /// What runs in a thread's directory once exact proof and the start window have found nothing.
+    struct Nearby: Equatable {
+        /// TUIs whose argv does not name another thread: any of them could be the thread's.
+        var candidates: [Terminal]
+        /// TUIs whose argv names another thread. One started as `codex resume A` may have moved on
+        /// to this thread (`/new`, the picker), so they rule nothing out.
+        var namingOthers: Int
+    }
+
+    /// The TUIs in the thread's directory, for the jump that exact proof and the start window
+    /// could not settle. Nil when the process table could not be read, which says nothing about
+    /// whether any exist.
+    static func nearbyTerminals(threadID: String, cwd: String, sources: Sources = .live) -> Nearby? {
+        sources.processes().map { processes in
+            let here = candidates(threadID: threadID, cwd: cwd, from: processes)
+            let inDirectory = processes.filter(isTUI).filter { normalized($0.cwd) == normalized(cwd) }
+            return Nearby(candidates: here.map { terminal(of: $0, sources: sources) },
+                          namingOthers: inDirectory.count - here.count)
+        }
+    }
+
+    static func candidates(threadID: String, cwd: String, from processes: [Proc]) -> [Proc] {
+        sameDirectory(threadID.lowercased(), cwd: cwd, in: processes.filter(isTUI))
+    }
+
+    private static func terminal(of tui: Proc, sources: Sources) -> Terminal {
         let env = sources.environment(tui.pid) ?? [:]
         let ancestors = ProcessTree.ancestors(of: tui.pid, parents: sources.parents())
         let bundle = ancestors.lazy.compactMap { sources.appBundle($0) }.first ?? env["__CFBundleIdentifier"]
@@ -181,21 +214,26 @@ enum CodexTerminals {
     /// The TUI process for a thread. Exact proof first: the one whose argv names the thread, then
     /// the one holding the thread's rollout file open. Only a live CLI session goes on to guess:
     /// the TUI in its directory that started within `startWindow` before the thread was created
-    /// (or `startSlack` after), else the one TUI left in that directory. Anything else gets nil,
-    /// because a wrong tab is worse than falling back to the app. For a jump; whether a session is
-    /// still alive is decided by the stricter `livenessMatch`.
+    /// (or `startSlack` after), else, for a lookup that allows it, the one TUI left in that directory.
+    /// Anything else gets nil, because a wrong tab is worse than falling back to the app. For a
+    /// jump; whether a session is still alive is decided by the stricter `livenessMatch`.
     static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc]) -> Proc? {
         let id = threadID.lowercased()
         let tuis = processes.filter(isTUI)
         if let proven = exactProof(id, in: tuis) { return proven }
-        guard case .live(.cli) = lookup else { return nil }
+        let loneAllowed: Bool
+        switch lookup {
+        case .live(.cli): loneAllowed = true
+        case .jump(.cli): loneAllowed = false
+        default: return nil
+        }
         let candidates = sameDirectory(id, cwd: cwd, in: tuis)
         if let created = creationTime(ofThread: id) {
             let earliest = created.addingTimeInterval(-startWindow)
             let latest = created.addingTimeInterval(startSlack)
             if let match = newest(candidates.filter { $0.started >= earliest && $0.started <= latest }) { return match }
         }
-        return candidates.count == 1 ? candidates[0] : nil
+        return loneAllowed && candidates.count == 1 ? candidates[0] : nil
     }
 
     /// How a live thread is tied to a TUI for the "is it still running" check, where a wrong tie
