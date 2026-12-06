@@ -17,7 +17,7 @@ physical one-time setup steps in section 9.
   signing key on the phone. The Mac verifies an ECDSA signature bound to the exact request. The
   relay can drop or delay messages; it cannot forge, alter or replay a decision.
 - **Posture:** alerts on once paired; remote approval off until switched on per agent; shell
-  commands off even then until switched on separately; nothing is ever auto-allowed.
+  commands are never remotely approvable in v1 (answer on the Mac); nothing is ever auto-allowed.
 - **Dropped:** iMessage (both directions), ntfy action buttons, free-text replies, Stop-hook
   injection, tmux send-keys.
 - **The lead's proposal, challenged:** the "ntfy action button carries a MAC" idea is not
@@ -165,8 +165,8 @@ E elevation of privilege. "->" gives the control and where it is specified.
   encrypted; requests containing a detected secret are never sent (3.4).
 - D: reply floods, relay down, stream stalls -> parser limits, flood cut-out, 5 s publish
   timeout, always fall through to the local prompt (3.5, 3.8).
-- E: approving more than intended -> category policy, project containment, shell allowlist,
-  show-all-or-nothing (3.8).
+- E: approving more than intended -> category policy, project containment, no remote
+  shell, show-all-or-nothing (3.8).
 
 **Keychain item (pairing and posture)**
 - T: T6 flipping approval on or repointing the server with `defaults write` -> posture is not in
@@ -228,7 +228,7 @@ E elevation of privilege. "->" gives the control and where it is specified.
 | Topic leaks | Attacker can read ciphertext and send junk; junk is ignored or cut off as a flood. |
 | QR leaks after pairing | Attacker can decrypt request details until re-pairing; cannot approve. |
 | Replay | A request id is consumed by its first valid reply and dies at expiry. |
-| Phishing-style approval | Shell and network off by default; project containment; full text or no remote approval; risk label on the page; rate limit. Residual risk 1. |
+| Phishing-style approval | No remote shell; network off by default; project containment; full text or no remote approval; risk label on the page; rate limit. Residual risk 1. |
 | Lost or stolen phone | Unpair on the Mac kills it instantly; exposure is limited to pending eligible requests. |
 | Local user or process | 0600/0700 files, peer checks, posture and secrets in the Keychain. |
 | Compromised agent forging events | Alerts only, rate-limited; cannot obtain a decision for a real request. |
@@ -257,7 +257,7 @@ signature the relay never holds.
 | Away threshold | 3 minutes idle, or screen locked, or display asleep | Keychain item |
 | Session name on lock screen | off | Keychain item |
 | Remote approval, per agent | off | Keychain item |
-| Categories when approval is on | edits inside the project: on; reads inside the project: on; shell: off; network and MCP: off | Keychain item |
+| Categories when approval is on | edits inside the project: on; reads inside the project: on; network and MCP: off; there is no shell switch | Keychain item |
 | Paused (kill switch) | false | Keychain item |
 
 Nothing about the relay is stored in `UserDefaults` or a file (2.4, Keychain item).
@@ -382,12 +382,12 @@ Published as ntfy JSON to the server root:
 ```
 body = base64url( nonce(12) || AES-256-GCM(K_enc, plaintext, aad "bellhop-v1|<pid>|req") || tag(16) )
 plaintext = {"v":1,"t":"req","rid":…,"sid":…,"agent":…,"title":…,"where":…,
-             "tool":…,"cat":"edit|read|shell|net","show":…,"digest":…,"exp":…}
+             "tool":…,"cat":"edit|read|net","show":…,"digest":…,"exp":…}
 ```
 
 A request on topic-data is the bare base64url box only; any `{`-prefixed body on topic-data is an ack or is ignored.
 
-- `show` is the **complete** decision-relevant text: for shell, the whole command; for an edit,
+- `show` is the **complete** decision-relevant text: for an edit,
   the resolved path, the operation, and the whole new text; for a read, the path or pattern.
 - **Show all or nothing** (architect decided, because a user must never approve text they were
   not shown): if the plaintext would exceed 2,600 bytes, the request is not remotely approvable.
@@ -488,7 +488,7 @@ from the repo's `/docs` folder (setup step 9.1). No build step, no dependencies,
   hides expired and acknowledged ones, and lists the rest. `#r=` just selects one. So the page
   works from a bookmark even if a tap does not deliver the fragment (N10).
 - Request view: agent, session title, folder, a category label ("Edits a file in the project",
-  "Runs a shell command"), the full `show` text in a scrolling monospaced block, a countdown,
+  "Reads a file in the project"), the full `show` text in a scrolling monospaced block, a countdown,
   and two buttons. **Approve is disabled until the text block has been scrolled to its end**
   and for the first 1.5 s (architect decided: because the realistic failure is approving without
   reading).
@@ -559,13 +559,12 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
    display asleep, or `CGEventSource.secondsSinceLastEventType(.combinedSessionState, …)` at
    least the threshold. No Accessibility or Input Monitoring permission is used.
 3. `permission_mode` is `default` or `acceptEdits`.
-4. The tool maps to an enabled category:
+4. The tool maps to an enabled category (a command-running tool never does; see rule 7):
 
 | Category | Tools | Default | Extra rule |
 |---|---|---|---|
 | `edit` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch` | on | every target path inside the project and not protected |
 | `read` | `Read`, `Glob`, `Grep` | on | path inside the project |
-| `shell` | `Bash`, Codex shell | **off** | allowlist (rule 7) |
 | `net` | `WebFetch`, `WebSearch`, any `mcp__*` | **off** | none |
 | none | everything else, including `AskUserQuestion`, `ExitPlanMode`, `Agent`/`Task` | never | not configurable |
 
@@ -577,55 +576,33 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
    `.git`, `.claude`, `.codex`, `.ssh`, `.aws`, `.gnupg`, `.github`, `.vscode`, `.idea`,
    `node_modules/.bin`; file names `.env*`, `.envrc`, `.npmrc`, `.netrc`, `*.pem`, `*.key`,
    `id_*`, `CLAUDE.md`, `AGENTS.md`, shell rc files; and **everything under `~/Library`, `~/.ssh`,
-   `~/.claude` and `~/.codex`** whatever the project is. A `Grep` whose `glob` names any of
-   these (including inside `{a,b}` alternatives) is refused, as is one whose `path` does, and so is
-   any `glob` containing `?` or `[`; its `glob`, `type` and `path` are all part of the text the
-   phone shows. An
+   `~/.claude` and `~/.codex`** whatever the project is. A `Grep` `glob` or a `Glob` `pattern` is
+   refused when it: names any of these (including inside `{a,b}` alternatives); contains `\`, `?`
+   or `[`; has a segment that starts with `.` and contains `*`, `?`, `[` or `{` (`.e*`, `.gi*/config`,
+   `**/.ss*/*`); or has any segment that, read as an `fnmatch` pattern with a leading dot not
+   special, matches a protected name (`*.pe*` matches `.pem`; a bare `*` matches everything, so it
+   is refused). A bare `**` segment only recurses and is skipped, so `*.swift` and
+   `Sources/**/*.swift` stay eligible. A `Grep` whose `path` is protected is refused too; its `glob`,
+   `type` and `path` are all part of the text the phone shows. An
    `Edit`'s text includes whether it replaces every occurrence (`replace_all`). Codex
    `apply_patch` is read line by line on `\n` alone, each line trimmed of whitespace and `\r`;
    any line containing `***` that is not exactly `*** Begin Patch`, `*** End Patch`,
    `*** End of File` or an `*** Add File:`/`*** Update File:`/`*** Delete File:`/`*** Move to:`
    header makes the request ineligible, and every header's target is checked. A `workdir` or `cwd`
    in the payload must resolve to the session's own directory, or the request is ineligible.
-7. **Shell allowlist (when `shell` is on; a seat belt, not a guarantee).** A command is eligible
-   only if every part of it is understood; anything else is walked to the Mac. A list of bad
-   commands cannot work (a writer nobody listed, a path spelled `//x`, an option that moves the
-   program elsewhere), so the list is of good ones. The command is cut into pieces at `;`, `|`,
-   `&&`, `||` and `&`, and **every piece** must pass:
-   - **Head.** After optional `NAME=value` prefixes, the first word is a bare name from:
-     `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `find`, `stat`, `file`, `diff`, `echo`, `pwd`,
-     `which`, `true`; `mkdir`, `touch`, `cp`, `mv`, `rm`; `git` with `status`, `diff`, `log`, `show`,
-     `branch`, `add`, `commit`, `restore`, `switch`, `checkout`, `stash`, `fetch`, `pull`;
-     `swift` with `build` or `test`; `make`; `pytest`; `python -m pytest|unittest`; `npm` with `test`,
-     `run`, `ci`, `install`; `yarn` and `pnpm` with `test`, `run`, `install`, `build`, `lint`,
-     `check` (and `pnpm ci`), or alone; `cargo` with `build`, `test`, `check`, `clippy`, `fmt`;
-     `go` with `build`, `test`, `vet`. The subcommand comes first. A head with a `/` in it is
-     refused, so `./run.sh`, `scripts/x` and `/usr/bin/anything` never run; neither does any
-     shell, `env`, `time`, `sed`, `awk`, `sort`, `tar`, `chmod`, `tee`, `ln`, `curl`, or any
-     interpreter, with or without a script.
-   - **Prefixes.** Only `CI`, `DEBUG`, `NODE_ENV`, `FORCE_COLOR`, `NO_COLOR`, `RUST_BACKTRACE`,
-     `RUST_LOG`, `TERM`, `LANG`, `LC_ALL`, `V`, `VERBOSE` may be set. `PATH`, `DYLD_*`, `LD_*`,
-     `NODE_OPTIONS`, `PYTHON*`, `GIT_*` and everything else are refused.
-   - **Paths.** Every operand, every option value (`--out=x`, `-I/x`, `NAME=value`) and every
-     redirect target (`>`, `>>`, `>|`, `&>`, `>&file`, `<`; only `/dev/null`, `/dev/stdout` and
-     `/dev/stderr` are exempt) goes through the same resolver as rule 5 (normalised, symlinks
-     resolved) and must be **inside the project and not protected (rule 6)**. This covers reads
-     and writes alike, so `cat .env`, `cp x .git/hooks/pre-commit`, `> CLAUDE.md`, `mv x .envrc`,
-     `cat //etc/hosts` and `ls ~` are all refused. A token containing `://` is refused.
-   - **Options.** `-C`, `-f`, `-o`, `-d`, `-g`, `--file`, `--prefix`, `--manifest-path`,
-     `--package-path`, `--cwd`, `--dir`, `--directory`, `--makefile`, `--output`, `--git-dir`,
-     `--work-tree`, `--exec-path`, `--upload-pack`, `--receive-pack`, `--config-env`, `--config`,
-     `--pre`, `--hostname-bin`, `--global`, `--location`, `--userconfig`, `--globalconfig`,
-     `--registry` and `--exec` are refused on every command. `find` with `-delete`, `-exec`,
-     `-execdir`, `-ok`, `-okdir`, `-fprint*` or `-fls` is refused. `git -c` and `git -e` are refused
-     anywhere, global flags before the subcommand are limited to `--no-pager`, `-P` and
-     `--no-optional-locks`, and `git fetch`/`pull` take no `host:path` or `user@host`.
-   - **Syntax.** Anything that hides what runs is refused outright: any quote character, `\`,
-     `$`, backtick, `(`, `)`, `{`, `}`, `<<`, carriage return or line break, or a `<` or `>` form
-     that is not understood.
-   `make`, `npm run`, `yarn run` and the like run whatever the project's files say; that is the
-   normal reason to approve shell remotely and the user opts in. The settings caption for the
-   shell switch says: "A command can be dangerous without looking it. Read every one."
+7. **Shell commands are never remotely approvable in v1; answer on the Mac.** Any tool that
+   runs or drives a command (Claude `Bash`, `BashOutput`, `KillShell`; Codex `shell`,
+   `shell_command`, `exec_command`, `local_shell`, `write_stdin`, unified exec; and any other
+   tool whose name says it runs a command) is ineligible with reason `shell_not_remote`, whatever
+   its input and whatever the settings. The phone never sees it, there is no shell switch, and
+   the user answers at the Mac. Decided after three security reviews of a command checker, each of
+   which found a new way past it: the first needed a denylist, the second replaced it with an
+   allowlist, the third ran code with `echo [core] >> .gi?/config` (a shell glob spells a
+   protected path without writing it), and further holes were open in abbreviated long options
+   (`--exec` as `--ex`), combined short flags and `go -toolexec`. Globs, option abbreviation and
+   flag combining defeat any static check of a command line, and a project's `make` or `npm run`
+   runs whatever its files say, so a checker can only be a guess. Not building one removes the
+   class. A stored `shell` key in an older record still decodes and is never read.
 8. No redaction hit (3.4) and the detail fits (3.4).
 9. **Rate limits:** at most 4 pending at once; 6 per session per 10 minutes; 30 per hour in
    total; not blocked by a flood (3.5).
@@ -833,8 +810,8 @@ a project-local settings file or a temporary `CODEX_HOME`.
 - **Spec:**
   - Settings > Phone: paired state and Pair/Re-pair/Unpair; pause switch; the alert grid (agent
     by moment); "Only when I'm away" and the threshold; "Session name on lock screen" with its
-    caption; per-agent "Approve from phone" with the four category switches and the shell
-    caption; "Show Phone Relay Log". Read the existing settings views first and match them.
+    caption; per-agent "Approve from phone" with the three category switches (edits, reads,
+    network) and no shell switch; "Show Phone Relay Log". Read the existing settings views first and match them.
   - Pairing sheet: QR, countdown, the comparison code with Confirm/Cancel, "Set up by hand".
     `sharingType = .none` while visible. Snapshot mode renders a fixed placeholder pattern and
     the code `000 000`; it never generates `S`.
@@ -902,23 +879,23 @@ output, and the two suites share every other row.
 ### 6.3 Policy and redaction (R2)
 
 - Positive: an `Edit` inside the project while away with approval on is eligible; a `Read` too.
-- Negative, each with its reason: not away; approval off; paused; no phone key; `Bash` with shell
-  off; `WebFetch`; `mcp__x__y`; `AskUserQuestion`; `permission_mode` `plan`; oversize input;
+- Negative, each with its reason: not away; approval off; paused; no phone key; `WebFetch`; `mcp__x__y`; `AskUserQuestion`; `permission_mode` `plan`; oversize input;
   detail over 2,600 bytes.
 - Adversarial paths: `../outside`; absolute path outside; a symlink inside the project pointing
   out; `cwd` equal to home; `./.git/hooks/pre-commit`; `.env.local`; `.github/workflows/ci.yml`;
   `CLAUDE.md`; a path with `..` that lands back inside (eligible).
-- Shell allowlist (shell on): eligible: `swift test`, `make`, `npm test`, `git status`,
-  `git add Sources/x.swift`, `rg foo Sources`, `cat README.md`, and one case per listed head.
-  Refused, one case each: every unlisted program; every listed one given a path outside the
-  project or a protected path (`.git/hooks/*`, `.claude/*`, `CLAUDE.md`, `.envrc`, `.env*`) as
-  operand, option value or redirect target, for reads and writes; slash tricks (`//`, `/./`, `~`);
-  `PATH=`, `DYLD_*`, `LD_*`, `NODE_OPTIONS`, `PYTHON*`, `GIT_*` prefixes; every refused option;
-  `find` actions; `git -C`/`-c`/`--git-dir`/`--work-tree`; runners with another subcommand; every
-  quote form, `\`, `$`, backtick, CR and LF, parentheses and braces, here-documents.
+- Shell is never remote: every command-running tool name (`Bash`, `BashOutput`, `KillShell`,
+  `shell`, `shell_command`, `exec_command`, `local_shell`, `unified_exec`, `write_stdin`) gives
+  `shell_not_remote` for any input, oversize or missing input, and any config, after the gates; the
+  glob-in-a-path command that ran code in review three; names that merely look close are not shell
+  tools; `mcp__*` stays a net tool; there is no `shell` category, default or audit value; an old
+  stored `shell` key decodes and is ignored; the page refuses a request whose `cat` is `shell`.
+- Globs: refused, for `Grep` `glob` and `Glob` `pattern`: `.e*`, `*.pe*`, `.gi*/config`, `.en*`,
+  `.git/**`, `**/.ss*/*`, `*`, `*.md`, `*rc`, any `\`, `?` or `[`; eligible: `*.swift`,
+  `Sources/**/*.swift`, `src/**/*.{swift,m}`, `*.json`.
 - Patch and path hardening: `apply_patch` with CRLF, indented, mis-spaced and run-together headers,
   and with a `workdir` or `cwd` other than the session's; a `cwd` of `/Users`; a project or path under
-  `~/Library`; `Grep` with a protected `glob` (also spelled with `?` or `[`); `Edit` with `replace_all`.
+  `~/Library`; `Grep` with a protected `glob` (also spelled with `?`, `[` or a wildcard dot segment); `Edit` with `replace_all`.
 - Redactor: one positive per pattern in 3.4; negatives: a 40-character English sentence, a UUID,
   a short hex colour, a file path. A hit makes the request ineligible with reason `secret`.
 - Rate limiter: 5th concurrent, 7th in 10 minutes for one session, 31st in an hour are refused;
@@ -988,7 +965,7 @@ A small fake app (a script listening on `decide.sock`) stands in for Bellhop.
 | 2 | Where the phone-side code lives | architect decided: a static page on the project's GitHub Pages, because it adds no trusted party beyond the one shipping the binary and needs no app store (3.6). |
 | 3 | Lock-screen content | architect decided: fixed generic strings; session name opt-in, because ntfy has no encryption (N2). |
 | 4 | Posture storage | architect decided: Keychain, because same-user processes can write `defaults` (2.4). |
-| 5 | Shell commands | architect decided: off by default with a second switch, because no denylist can make an arbitrary command safe to approve on a phone. |
+| 5 | Shell commands | architect decided: never remotely approvable in v1, because no denylist or allowlist can make an arbitrary command safe to approve on a phone (three review rounds each found a bypass). |
 | 6 | Wait length | architect decided: 300 s Claude, 120 s Codex, because Claude's prompt stays live (C4) and Codex's behaviour is unverified (X5). |
 | 7 | Reply stream lifetime | architect decided: on demand, because an always-open stream is a standing parser of hostile input and standing metadata. |
 | 8 | Deny from the lock screen | architect decided: no, because a relay-forgeable deny is a second, weaker decision path for little gain. |
@@ -1023,7 +1000,7 @@ something on a phone that you would have refused at your desk.
 
 1. **Approving a harmful request because it looks harmless** (a malicious repo steering the
    agent). Reduced by: off by default; edits and reads inside the project only by default; shell
-   and network behind separate switches; protected paths; full text or no remote approval; the
+   never remote and network behind its own switch; protected paths; full text or no remote approval; the
    read-to-the-end gate; rate limits. Not removed: an edit to an ordinary project file can still
    plant something that runs later. If in doubt, deny and look at the Mac.
 2. **The Remote page's host serving bad code.** It could sign approvals for eligible pending

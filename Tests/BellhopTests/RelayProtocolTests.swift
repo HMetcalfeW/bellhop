@@ -286,7 +286,7 @@ private enum Fix {
 
     func detail(show: String = "swift build") -> RequestDetail {
         RequestDetail(rid: RelayVectors.rid, sid: "sess-1", agent: "claude", title: "Fix tests", place: "bellhop",
-                      tool: "Bash", cat: "shell", show: show, digest: RelayVectors.toolInputDigest,
+                      tool: "Edit", cat: "edit", show: show, digest: RelayVectors.toolInputDigest,
                       exp: RelayVectors.exp)
     }
 
@@ -332,6 +332,8 @@ private enum Fix {
         #expect(parse(missing) == nil)
         var badCat = obj; badCat["cat"] = "root"
         #expect(parse(badCat) == nil)
+        var shellCat = obj; shellCat["cat"] = "shell"   // no request is ever in this category
+        #expect(parse(shellCat) == nil)
         var badV = obj; badV["v"] = 2
         #expect(parse(badV) == nil)
         var badT = obj; badT["t"] = "ack"
@@ -446,13 +448,13 @@ private enum Fix {
         var c = RelayConfig(secret: RelayVectors.secret, phoneKey: RelayTestPhone().publicKey)
         c.alerts = ["codex": ["finished": false]]
         c.approval = ["claude": true]
-        c.categories = ["shell": true, "edit": false]
+        c.categories = ["net": true, "edit": false]
         c.token = "tk_test"
         c.paused = true
         #expect(!c.alertEnabled(bucket: "codex", moment: "finished"))
         #expect(c.alertEnabled(bucket: "codex", moment: "error"))
         #expect(c.approvalEnabled(bucket: "claude") && !c.approvalEnabled(bucket: "codex"))
-        #expect(c.categoryEnabled("shell") && !c.categoryEnabled("edit"))
+        #expect(c.categoryEnabled("net") && !c.categoryEnabled("edit"))
         #expect(c.canApprove)
         let back = try JSONDecoder().decode(RelayConfig.self, from: JSONEncoder().encode(c))
         #expect(back == c)
@@ -463,6 +465,15 @@ private enum Fix {
         let c = try JSONDecoder().decode(RelayConfig.self, from: Data(json.utf8))
         #expect(c == RelayConfig(secret: RelayVectors.secret))
         #expect(throws: (any Error).self) { try JSONDecoder().decode(RelayConfig.self, from: Data("{}".utf8)) }
+    }
+
+    @Test func configKeepsAnOldShellSwitchWithoutReadingIt() throws {
+        let json = #"{"secret":"\#(RelayVectors.secret.base64EncodedString())","categories":{"shell":true,"edit":false}}"#
+        let c = try JSONDecoder().decode(RelayConfig.self, from: Data(json.utf8))
+        #expect(c.categories == ["shell": true, "edit": false])
+        #expect(!c.categoryEnabled("edit") && !c.categoryEnabled("net"))
+        let policy = ApprovalPolicyConfig(c)
+        #expect(!policy.edits && policy.reads && !policy.net)
     }
 
     @Test func configWithBadSecretHasNoKeys() {

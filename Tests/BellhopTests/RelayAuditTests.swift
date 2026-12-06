@@ -33,7 +33,7 @@ struct RelayAuditTests {
         defer { cleanup() }
         let ok = audit.log(RelayAuditEntry(
             .replyAccepted, agent: "claude", sid: "01a24721-2116-74f2-9ae4-2f61b5d05648",
-            rid: "AAECAwQFBgcICQoLDA0ODw", tool: "Bash", cat: "shell",
+            rid: "AAECAwQFBgcICQoLDA0ODw", tool: "Edit", cat: "edit",
             digest: "fd1c157696e244f51fc014c5adb8facb307c83a62d0eeee2b3bce56804f02473",
             decision: "allow", reason: "ok", ms: 1234))
         #expect(ok)
@@ -132,6 +132,15 @@ struct RelayAuditTests {
         #expect(entry["cat"] == nil)
         #expect(entry["decision"] == nil)
         #expect(entry["ms"] as? Int == 0)
+    }
+
+    @Test("the shell category and reason are not categories: a shell request is never logged as one")
+    func shellIsNotACategory() throws {
+        defer { cleanup() }
+        audit.log(RelayAuditEntry(.approvalSkipped, tool: "Bash", cat: "shell", reason: "shell_not_remote"))
+        let entry = try #require(try lines(audit).first)
+        #expect(entry["cat"] == nil)
+        #expect(entry["reason"] as? String == "shell_not_remote")
     }
 
     @Test("at 1 MB the log rotates to relay-audit.1.jsonl, replacing an older one")

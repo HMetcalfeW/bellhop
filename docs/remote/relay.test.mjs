@@ -456,11 +456,12 @@ test("parseFragment rejects malformed and hostile fragments", () => {
 test("parseRequest accepts a complete request and rejects the rest", () => {
   const req = {
     v: 1, t: "req", rid: RID, sid: V.sid, agent: "Claude", title: "t", where: "~/p",
-    tool: "Bash", cat: "shell", show: "swift build", digest: V.digest, exp: 1796472000,
+    tool: "Edit", cat: "edit", show: "swift build", digest: V.digest, exp: 1796472000,
   };
   assert.equal(parseRequest(JSON.stringify(req)).show, "swift build");
   const bad = [
     { ...req, cat: "root" },
+    { ...req, cat: "shell" },  // shell commands are never sent to the phone
     { ...req, exp: "1796472000" },
     { ...req, exp: 1.5 },
     { ...req, rid: "bad rid" },
@@ -479,7 +480,7 @@ test("parseRequest accepts a complete request and rejects the rest", () => {
 test("sortData takes a request only as the bare box; a wrapper is ignored", async () => {
   const req = {
     v: 1, t: "req", rid: RID, sid: V.sid, agent: "Claude", title: "t", where: "~/p",
-    tool: "Bash", cat: "shell", show: "swift build", digest: V.digest, exp: 1796472000,
+    tool: "Edit", cat: "edit", show: "swift build", digest: V.digest, exp: 1796472000,
   };
   const box = await sealBox(derived.kEnc, PID, "req", JSON.stringify(req), NONCE);
   const pairing = { pid: PID, kEnc: derived.kEnc, kAck: derived.kAck };
@@ -496,7 +497,7 @@ test("sortData takes a request only as the bare box; a wrapper is ignored", asyn
 
 const sampleRequest = (over = {}) => ({
   v: 1, t: "req", rid: RID, sid: V.sid, agent: "Claude", title: "t", where: "~/p",
-  tool: "Bash", cat: "shell", show: "swift build", digest: V.digest, exp: 1796472000, ...over,
+  tool: "Edit", cat: "edit", show: "swift build", digest: V.digest, exp: 1796472000, ...over,
 });
 
 test("sortData: ct is the SHA-256 of the exact plaintext, and it is what the page signs", async () => {

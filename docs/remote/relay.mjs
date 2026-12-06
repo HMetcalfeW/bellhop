@@ -424,7 +424,6 @@ export async function verifyAck(kAck, pid, ack) {
 const CATEGORY_LABELS = {
   edit: "Edits a file in the project",
   read: "Reads a file in the project",
-  shell: "Runs a shell command",
   net: "Uses the network or an outside tool",
 };
 

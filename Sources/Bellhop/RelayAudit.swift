@@ -102,7 +102,7 @@ final class RelayAudit: @unchecked Sendable {
         if let sid = clean(entry.sid, allowed: idChars, limit: 8, prefix: true) { object["sid"] = sid }
         if let rid = clean(entry.rid, allowed: idChars, limit: 32) { object["rid"] = rid }
         if let tool = entry.tool { object["tool"] = toolLabel(tool) }
-        if let cat = entry.cat, ["edit", "read", "shell", "net"].contains(cat) { object["cat"] = cat }
+        if let cat = entry.cat, ["edit", "read", "net"].contains(cat) { object["cat"] = cat }
         if let digest = clean(entry.digest, allowed: hexChars, limit: 8, prefix: true) { object["digest"] = digest }
         if let decision = entry.decision, ["allow", "deny", "none"].contains(decision) { object["decision"] = decision }
         if let reason = clean(entry.reason, allowed: reasonChars, limit: 32) { object["reason"] = reason }

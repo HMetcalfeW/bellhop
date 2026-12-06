@@ -12,8 +12,10 @@ import Foundation
 struct RelayConfig: Codable, Equatable {
     static let defaultServer = "https://ntfy.sh"
     static let defaultPageURL = "https://hmetcalfew.github.io/bellhop/remote/"
-    /// Categories that are on until the user switches them off; shell and net are off.
-    static let defaultCategories: [String: Bool] = ["edit": true, "read": true, "shell": false, "net": false]
+    /// Categories that are on until the user switches them off; net is off. There is no shell
+    /// category: shell commands are never approved remotely (plan 3.8 rule 7). A stored record may
+    /// still carry a `shell` key; it decodes, and nothing reads it.
+    static let defaultCategories: [String: Bool] = ["edit": true, "read": true, "net": false]
 
     var secret: Data                       // S, 32 bytes
     var phoneKey: Data?                    // X9.63, 65 bytes; nil for alerts-only (manual) pairing
@@ -151,7 +153,7 @@ struct AlertMessage: Equatable {
 
 struct RequestDetail: Codable, Equatable {
     static let maxPlaintext = 2600
-    static let categories: Set<String> = ["edit", "read", "shell", "net"]
+    static let categories: Set<String> = ["edit", "read", "net"]
 
     var v = 1
     var t = "req"
