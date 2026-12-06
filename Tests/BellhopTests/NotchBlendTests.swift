@@ -33,6 +33,21 @@ private struct Pixels {
         return (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3])
     }
 
+    /// Pixels in `rect` (points, top-left origin) whose colour is more than `limit` apart in chroma
+    /// (largest less smallest channel) and farther than `radius` points from every dot in `dots`.
+    func chroma(in rect: CGRect, over limit: Int, awayFrom dots: [CGPoint], radius: CGFloat) -> [CGPoint] {
+        var bad: [CGPoint] = []
+        for y in Int(rect.minY * scale)..<Int(rect.maxY * scale) {
+            for x in Int(rect.minX * scale)..<Int(rect.maxX * scale) {
+                let p = rgba(x, y)
+                guard Int(max(p.r, p.g, p.b)) - Int(min(p.r, p.g, p.b)) > limit else { continue }
+                let at = CGPoint(x: (CGFloat(x) + 0.5) / scale, y: (CGFloat(y) + 0.5) / scale)
+                if !dots.contains(where: { hypot($0.x - at.x, $0.y - at.y) <= radius }) { bad.append(at) }
+            }
+        }
+        return bad
+    }
+
     /// Pixels in `rect` (points, top-left origin) that are not opaque #000000.
     func notBlack(in rect: CGRect) -> [String] {
         var bad: [String] = []
@@ -47,34 +62,42 @@ private struct Pixels {
 }
 
 @MainActor
-private func store(_ phase: Phase) -> SessionStore {
+private func store(_ phase: Phase) -> SessionStore { store([phase]) }
+
+/// One session per phase, "n1", "n2", ...: each in its own state.
+@MainActor
+private func store(_ phases: [Phase]) -> SessionStore {
     let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
     let now = Date().timeIntervalSince1970
-    func send(_ name: String, _ extra: [String: Any] = [:]) {
-        var ev: [String: Any] = ["session_id": "n1", "hook_event_name": name, "cwd": "/tmp/site"]
-        for (k, v) in extra { ev[k] = v }
-        store.ingest(["ts": now - 30, "event": ev], replay: true)
-    }
-    send("SessionStart", ["source": "startup", "session_title": "Notch check"])
-    switch phase {
-    case .idle: break
-    case .working: send("UserPromptSubmit", ["prompt": "go"])
-    case .attention: send("PreToolUse", askQuestion)
-    case .yourTurn: send("Stop", ["last_assistant_message": "Done."])
-    case .error: send("StopFailure", ["error": "rate limited"])
+    for (i, phase) in phases.enumerated() {
+        func send(_ name: String, _ extra: [String: Any] = [:]) {
+            var ev: [String: Any] = ["session_id": "n\(i + 1)", "hook_event_name": name, "cwd": "/tmp/site"]
+            for (k, v) in extra { ev[k] = v }
+            store.ingest(["ts": now - 30, "event": ev], replay: true)
+        }
+        send("SessionStart", ["source": "startup", "session_title": "Notch check \(i + 1)"])
+        switch phase {
+        case .idle: break
+        case .working: send("UserPromptSubmit", ["prompt": "go"])
+        case .attention: send("PreToolUse", askQuestion)
+        case .yourTurn: send("Stop", ["last_assistant_message": "Done."])
+        case .error: send("StopFailure", ["error": "rate limited"])
+        }
     }
     return store
 }
 
 @MainActor
-private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = false) throws -> Pixels {
+private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = false,
+                    history entries: [HistoryEntry] = [], historyOpen: Bool = false) throws -> Pixels {
     let ui = IslandUI()
     ui.notch = notch
     ui.mode = mode
     ui.peekID = "n1"
     ui.peekGeneration = 1
     ui.hovering = hovering
-    let history = HistoryStore(preview: [])
+    ui.historyOpen = historyOpen
+    let history = HistoryStore(preview: entries)
     let view = ZStack(alignment: .top) {
         Color(red: 1, green: 0, blue: 0).frame(width: canvas.width, height: canvas.height)
         IslandView(store: store, history: history, ui: ui)
@@ -153,10 +176,137 @@ private let notchBody = [
         #expect(below == (255, 0, 0, 255), "nothing is drawn under the collapsed island")
     }
 
-    @Test func theNeedsYouPaletteEndsInAPlainGradientNotAStripOfDigits() {
-        #expect(!SurfaceModel.drawsFloorTexture(Theme.kyotoAmber))
-        for swatch in [Theme.blueHour, Theme.jade, Theme.ember, Theme.graphite] {
-            #expect(SurfaceModel.drawsFloorTexture(swatch))
+    // MARK: Quiet style
+
+    /// The island body's left edge in the canvas, and its size, for a mode with the given sessions.
+    private func body(_ mode: IslandMode, _ sessions: [AgentSession]) -> (left: CGFloat, size: CGSize) {
+        let ui = IslandUI()
+        ui.notch = notch
+        ui.mode = mode
+        ui.peekID = "n1"
+        let size = Metrics.bodySize(mode, ui, sessions, [])
+        return ((canvas.width - size.width) / 2, size)
+    }
+
+    @Test(arguments: Phase.allCases)
+    func aLiveRowDrawsItsStateDotOnTheIconCorner(phase: Phase) throws {
+        let s = store(phase)
+        let px = try render(s, mode: .expanded)
+        let left = body(.expanded, s.ordered).left
+        // The icon sits 20 pt in (list inset, row inset); its top is the header, list pad, section
+        // header and the row's 11 pt padding plus the 2 pt nudge down. The dot is centred 3 pt
+        // inside the icon's bottom-trailing corner.
+        let x = left + 20 + 32 - 3
+        let y = notch.height + Metrics.listPadTop + Metrics.sectionHeader + 11 + 2 + 32 - 3
+        let got = px.rgba(Int(x * scale), Int(y * scale))
+        let want = ColorMath.rgb(phase.tintHex)
+        func off(_ have: UInt8, _ want: Double) -> Int { abs(Int(have) - Int((want * 255).rounded())) }
+        // ImageRenderer's colour management moves a saturated sRGB colour by up to 5 of 255 on
+        // the way to these pixels, so "the phase's colour" is held to 6.
+        let worst = max(off(got.r, want.r), off(got.g, want.g), off(got.b, want.b))
+        #expect(worst <= 6, "\(phase): \(got) at (\(x), \(y)), \(worst) off")
+    }
+
+    @Test(arguments: Phase.allCases, [IslandMode.peek, .expanded])
+    func theOpenSurfaceIsFlatBlack(phase: Phase, mode: IslandMode) throws {
+        let s = store(phase)
+        let px = try render(s, mode: mode)
+        let (left, size) = body(mode, s.ordered)
+        // The strip just inside the body's left edge, clear of the rows, from the notch down.
+        let strip = CGRect(x: left + 2, y: notch.height, width: 6, height: size.height - notch.height - 22)
+        #expect(px.notBlack(in: strip).isEmpty, "\(phase) \(mode): \(px.notBlack(in: strip).count) pixels in the strip")
+        if mode == .expanded {
+            // The footer, where the old horizon glowed, between the bottom corners.
+            let footer = CGRect(x: left + 22, y: size.height - 17, width: size.width - 44, height: 16)
+            #expect(px.notBlack(in: footer).isEmpty, "\(phase): \(px.notBlack(in: footer).count) pixels in the footer")
+        }
+    }
+
+    /// Where each live row's state dot is, in the canvas.
+    private func dotCentres(_ sessions: [AgentSession], left: CGFloat, top: CGFloat, indent: CGFloat,
+                            groups: Bool) -> [CGPoint] {
+        let labels = RowLabels(sessions)
+        var y = top
+        var centres: [CGPoint] = []
+        for g in Metrics.groups(sessions) {
+            if groups { y += Metrics.sectionHeader }
+            for s in g.sessions {
+                centres.append(CGPoint(x: left + indent + 29, y: y + 11 + 2 + 29))
+                y += Metrics.rowHeight(s, labels: labels)
+            }
+            y += Metrics.sectionGap
+        }
+        return centres
+    }
+
+    @Test func hueAppearsOnlyInsideStateDots() throws {
+        let phases: [Phase] = [.attention, .error, .yourTurn, .working, .idle]
+        let s = store(phases)
+        let sessions = s.ordered
+        // Expanded: a dot on each row's icon, and one beside the header count.
+        let px = try render(s, mode: .expanded)
+        let (left, size) = body(.expanded, sessions)
+        let rows = dotCentres(sessions, left: left, top: notch.height + Metrics.listPadTop, indent: 20, groups: true)
+        #expect(rows.count == 5)
+        let header = CGRect(x: left, y: 0, width: size.width, height: notch.height)
+        let listAndFooter = CGRect(x: left, y: notch.height, width: size.width, height: size.height - notch.height - 22)
+        let strays = px.chroma(in: listAndFooter, over: 24, awayFrom: rows, radius: 5)
+        #expect(strays.isEmpty, "expanded: \(strays.count) coloured pixels outside a dot, first \(strays.prefix(3))")
+        // The header's only colour is one 6 pt dot: every coloured pixel sits within a small box.
+        let inHeader = px.chroma(in: header, over: 24, awayFrom: [], radius: 0)
+        #expect(!inHeader.isEmpty, "the header carries a dot")
+        let xs = inHeader.map(\.x), ys = inHeader.map(\.y)
+        let spread = max((xs.max() ?? 0) - (xs.min() ?? 0), (ys.max() ?? 0) - (ys.min() ?? 0))
+        #expect(spread <= 8, "the header's colour spans \(spread) pt: more than one 6 pt dot")
+
+        // Peek: the one row's icon dot, and nothing in the band above it (no dot beside the state word).
+        let one = store(.attention)
+        let ppx = try render(one, mode: .peek)
+        let (pleft, psize) = body(.peek, one.ordered)
+        let peekDot = [CGPoint(x: pleft + 20 + 29, y: notch.height + 11 + 2 + 29)]
+        let peekStrays = ppx.chroma(in: CGRect(x: pleft, y: 0, width: psize.width, height: psize.height - 22),
+                                    over: 24, awayFrom: peekDot, radius: 5)
+        #expect(peekStrays.isEmpty, "peek: \(peekStrays.count) coloured pixels outside the dot, first \(peekStrays.prefix(3))")
+    }
+
+    @Test func aHistoryRowHasNoStateColour() throws {
+        let entries = Array(Snapshot.demoHistory().prefix(5))
+        let px = try render(SessionStore(), mode: .expanded, history: entries, historyOpen: true)
+        let ui = IslandUI()
+        ui.notch = notch
+        ui.mode = .expanded
+        ui.historyOpen = true
+        let size = Metrics.bodySize(.expanded, ui, [], entries)
+        let left = (canvas.width - size.width) / 2
+        // The whole list, header band included: there are no sessions, so no dot anywhere.
+        let all = CGRect(x: left, y: 0, width: size.width, height: size.height - 22)
+        #expect(px.chroma(in: all, over: 6, awayFrom: [], radius: 0).isEmpty)
+        #expect(Metrics.historyRow == 30)
+    }
+
+    @Test(arguments: [(SettingsRoute.main, PickerTab.builtin), (.picker(SoundSlot(bucket: "codex", moment: .finished)), .builtin),
+                      (.clip(SoundSlot(bucket: "codex", moment: .finished)), .builtin)])
+    func theSettingsSurfaceIsFlatBlack(route: SettingsRoute, tab: PickerTab) throws {
+        let ui = IslandUI()
+        ui.notch = notch
+        ui.mode = .expanded
+        let view = ZStack(alignment: .top) {
+            Color(red: 1, green: 0, blue: 0).frame(width: canvas.width, height: canvas.height)
+            SettingsIslandFrame(model: SettingsModel.demo(route: route, tab: tab), ui: ui)
+                .frame(width: canvas.width, height: canvas.height, alignment: .top)
+        }
+        .frame(width: canvas.width, height: canvas.height)
+        .environment(\.colorScheme, .dark)
+        .environment(\.bellhopSnapshot, true)
+        let px = Pixels(try #require(Snapshot.render(view)))
+        let size = SettingsView.bodySize(notch: notch)
+        let left = (canvas.width - size.width) / 2
+        // Both side strips, clear of the content, and the foot's right half, where the old gradient rose.
+        let leftStrip = CGRect(x: left + 2, y: notch.height, width: 6, height: size.height - notch.height - 22)
+        let rightStrip = CGRect(x: left + size.width - 8, y: notch.height, width: 6, height: size.height - notch.height - 22)
+        let foot = CGRect(x: left + size.width - 200, y: size.height - 17, width: 200 - 22, height: 16)
+        for (name, rect) in [("left", leftStrip), ("right", rightStrip), ("foot", foot)] {
+            #expect(px.notBlack(in: rect).isEmpty, "\(route) \(name): \(px.notBlack(in: rect).count) pixels")
         }
     }
 }

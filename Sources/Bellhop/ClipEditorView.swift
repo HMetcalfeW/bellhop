@@ -1,7 +1,7 @@
 import SwiftUI
 
 // The clip editor: the part of a sound to keep. The waveform shows the 30 s viewport with the
-// selected window tinted; drags go straight to the model through transparent AppKit strips.
+// selected window lit in white; drags go straight to the model through transparent AppKit strips.
 
 struct ClipEditorView: View {
     let model: SettingsModel
@@ -48,20 +48,19 @@ private struct ClipEditorPage: View {
             WaveformView(model: model, draft: draft)
                 .frame(height: SettingsMetrics.waveformHeight)
             Text(draft.readout)
-                .font(Theme.mono(11))
-                .foregroundStyle(.white.opacity(0.7))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(Theme.text2)
                 .frame(maxWidth: .infinity, minHeight: SettingsMetrics.readoutHeight,
                        maxHeight: SettingsMetrics.readoutHeight, alignment: .center)
         }
     }
 
     private var controls: some View {
-        let tint = SettingsTint.moment(draft.slot.moment)
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             StripRow(label: "Length", value: String(format: "%.1f s", draft.spec.length),
-                     fraction: draft.lengthFraction, tint: tint, onDrag: model.dragLength)
+                     fraction: draft.lengthFraction, onDrag: model.dragLength)
             StripRow(label: "Fade", value: String(format: "%.2f s", draft.spec.fade),
-                     fraction: draft.fadeFraction, tint: tint, onDrag: model.dragFade)
+                     fraction: draft.fadeFraction, onDrag: model.dragFade)
         }
     }
 }
@@ -75,23 +74,16 @@ private struct ClipTitleLine: View {
         HStack(spacing: 10) {
             Text(draft.title)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.95))
+                .foregroundStyle(Theme.text1)
                 .lineLimit(1)
                 .layoutPriority(1)
             if draft.isPreview {
                 Text("Apple Music preview")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.42))
+                    .foregroundStyle(Theme.text3)
                     .lineLimit(1)
                 if let link = draft.storeLink {
-                    let hot = ui.isHot(.openStore(link))
-                    Text("Listen on Apple Music")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.mint.opacity(hot ? 1 : 0.8))
-                        .underline(hot)
-                        .padding(.horizontal, 6)
-                        .frame(height: 24)
-                        .contentShape(Rectangle())
+                    LinkLabel(text: "Listen on Apple Music", hot: ui.isHot(.openStore(link)))
                         .settingsTarget(.openStore(link))
                 }
             }
@@ -108,7 +100,7 @@ private struct ClipErrorBox: View {
     var body: some View {
         Text(message)
             .font(.system(size: 12))
-            .foregroundStyle(SettingsTint.coral)
+            .foregroundStyle(Theme.text1)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 10)
             .padding(.top, 8)
@@ -124,12 +116,11 @@ private struct WaveformView: View {
     @Environment(\.bellhopSnapshot) private var snapshot
 
     var body: some View {
-        let tint = SettingsTint.moment(draft.slot.moment)
         ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.05))
-            Canvas { ctx, size in drawWaveform(&ctx, size, tint: tint) }
+            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.fillHover)
+            Canvas { ctx, size in drawWaveform(&ctx, size) }
             if draft.loadingWaveform {
-                Text("Reading...").font(.system(size: 11)).foregroundStyle(.white.opacity(0.45))
+                Text("Reading...").font(.system(size: 11)).foregroundStyle(Theme.text3)
             }
         }
         .overlay {
@@ -139,7 +130,10 @@ private struct WaveformView: View {
         .accessibilityLabel("Clip window")
     }
 
-    private func drawWaveform(_ ctx: inout GraphicsContext, _ size: CGSize, tint: Color) {
+    private func drawWaveform(_ ctx: inout GraphicsContext, _ size: CGSize) {
+        let increased = ctx.environment.colorSchemeContrast == .increased
+        let lit = Theme.text1.color(increased: increased)
+        let dim = Theme.text4.color(increased: increased)
         let pitch: CGFloat = 4
         let count = max(1, Int(size.width / pitch))
         let columns = draft.columns(count)
@@ -147,7 +141,7 @@ private struct WaveformView: View {
         let x0 = min(max(w.start, 0), 1) * size.width
         let x1 = min(max(w.end, 0), 1) * size.width
         if x1 > x0 {
-            ctx.fill(Path(CGRect(x: x0, y: 0, width: x1 - x0, height: size.height)), with: .color(tint.opacity(0.14)))
+            ctx.fill(Path(CGRect(x: x0, y: 0, width: x1 - x0, height: size.height)), with: .color(Theme.fillWindow))
         }
         let mid = size.height / 2
         let slot = size.width / CGFloat(count)
@@ -156,11 +150,11 @@ private struct WaveformView: View {
             let half = max(1, CGFloat(peak) * (size.height / 2 - 6))
             let inside = x >= x0 && x <= x1
             let bar = Path(roundedRect: CGRect(x: x - 1, y: mid - half, width: 2, height: half * 2), cornerRadius: 1)
-            ctx.fill(bar, with: .color(inside ? tint : .white.opacity(0.28)))
+            ctx.fill(bar, with: .color(inside ? lit : dim))
         }
         guard x1 > x0 else { return }
         for x in [x0, x1] {
-            ctx.fill(Path(CGRect(x: x - 1, y: 0, width: 2, height: size.height)), with: .color(tint.opacity(0.9)))
+            ctx.fill(Path(CGRect(x: x - 1, y: 0, width: 2, height: size.height)), with: .color(lit))
         }
     }
 }
@@ -182,44 +176,44 @@ private struct OverviewStrip: View {
     }
 
     private func draw(_ ctx: inout GraphicsContext, _ size: CGSize) {
+        let increased = ctx.environment.colorSchemeContrast == .increased
         let count = max(1, Int(size.width / 3))
         let slot = size.width / CGFloat(count)
         let v = draft.viewportFractions
         let x0 = min(max(v.start, 0), 1) * size.width
         let x1 = min(max(v.end, 0), 1) * size.width
         ctx.fill(Path(roundedRect: CGRect(x: x0, y: 0, width: max(0, x1 - x0), height: size.height), cornerRadius: 3),
-                 with: .color(.white.opacity(0.14)))
+                 with: .color(Theme.fillStrong))
         for (i, peak) in draft.columns(count, overview: true).enumerated() {
             let half = max(0.5, CGFloat(peak) * size.height / 2)
             let x = (CGFloat(i) + 0.5) * slot
             ctx.fill(Path(CGRect(x: x - 0.75, y: size.height / 2 - half, width: 1.5, height: half * 2)),
-                     with: .color(.white.opacity(0.4)))
+                     with: .color(Theme.text3.color(increased: increased)))
         }
     }
 }
 
 // MARK: - Strips and buttons
 
-/// "Length  ---o---  1.8 s": a label, a drag strip and the value (a duration, so mono).
+/// "Length  ---o---  1.8 s": a label, a drag strip and the value (a duration, in tabular digits).
 private struct StripRow: View {
     let label: String
     let value: String
     let fraction: Double
-    let tint: Color
     let onDrag: (DragPhase, CGFloat) -> Void
 
     var body: some View {
         HStack(spacing: 10) {
             Text(label)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.42))
+                .foregroundStyle(Theme.text3)
                 .frame(width: 50, alignment: .leading)
-            SettingsDragStrip(fraction: fraction, tint: tint, onDrag: onDrag)
+            SettingsDragStrip(fraction: fraction, onDrag: onDrag)
                 .frame(height: 24)
                 .accessibilityLabel(label)
             Text(value)
-                .font(Theme.mono(10.5))
-                .foregroundStyle(.white.opacity(0.7))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(Theme.text2)
                 .frame(width: 50, alignment: .trailing)
         }
         .padding(.horizontal, 10)
@@ -232,7 +226,6 @@ private struct ClipButtons: View {
     let draft: ClipDraft
 
     var body: some View {
-        let tint = SettingsTint.moment(draft.slot.moment)
         let playHot = ui.isHot(.playDraft)
         let saveHot = ui.isHot(.saveDraft)
         HStack(spacing: 10) {
@@ -240,20 +233,20 @@ private struct ClipButtons: View {
                 Image(systemName: "play.fill").font(.system(size: 9))
                 Text("Play").font(.system(size: 12, weight: .semibold))
             }
-            .foregroundStyle(.white.opacity(0.9))
+            .foregroundStyle(Theme.text1)
             .padding(.horizontal, 14)
             .frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(playHot ? 0.16 : 0.1)))
+            .background(HoverFill(hot: playHot, radius: 8))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
             .contentShape(Rectangle())
-            .animation(Motion.rowHover, value: playHot)
             .settingsTarget(.playDraft)
             Spacer(minLength: 0)
             Text(SettingsRows.useLabel(draft.slot))
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(tint)
+                .foregroundStyle(Color.black)
                 .padding(.horizontal, 14)
                 .frame(height: 28)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tint.opacity(saveHot ? 0.26 : 0.16)))
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(saveHot ? AnyShapeStyle(Color.white) : AnyShapeStyle(Theme.text1)))
                 .contentShape(Rectangle())
                 .animation(Motion.rowHover, value: saveHot)
                 .settingsTarget(.saveDraft)

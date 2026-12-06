@@ -3,7 +3,7 @@ import CoreImage
 import SwiftUI
 
 /// `Bellhop --snapshot <dir>` renders each island state over a fake menu bar to PNG, for design
-/// review without needing screen-recording permission. Agent badges use the fallback glyphs;
+/// review without needing screen-recording permission. Harness icons use the fallback glyphs;
 /// `--local-icons` reads the icons installed on this Mac instead (never commit those).
 enum Snapshot {
     static func run(dir: String, localIcons: Bool = CommandLine.arguments.contains("--local-icons")) {
@@ -13,7 +13,7 @@ enum Snapshot {
             for old in ["4-empty-no-hooks.png"] { try? FileManager.default.removeItem(at: out.appendingPathComponent(old)) }
 
             AgentIcons.shared.enabled = localIcons
-            if localIcons { for agent in ["claude", "codex"] { AgentIcons.shared.resolveNow(agent: agent, env: demoEnv) } }
+            if localIcons { for agent in ["claude", "codex"] { AgentIcons.shared.resolveNow(agent: agent) } }
 
             let full = demoStore()
             let working = demoStore(only: ["d1"])
@@ -33,6 +33,7 @@ enum Snapshot {
                 var hover: IslandTarget? = nil
                 var historyOpen = false
                 var freezeBeforeQuestion = false
+                var recovery: JumpIssue? = nil
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -50,6 +51,8 @@ enum Snapshot {
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
+                Shot(name: "11-jump-recovery-tab", store: full, history: recent, mode: .expanded, recovery: .tabUnavailable),
+                Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
             ]
             for shot in shots {
                 let ui = IslandUI()
@@ -61,6 +64,9 @@ enum Snapshot {
                 ui.hovered = shot.hover
                 ui.historyOpen = shot.historyOpen
                 let sessions = shot.store.ordered
+                if let issue = shot.recovery, let first = sessions.first {
+                    ui.jumpRecovery = JumpRecovery(sessionID: first.id, issue: issue)
+                }
                 if shot.freezeBeforeQuestion {
                     let before = sessions.map { session in
                         var row = session
@@ -122,7 +128,7 @@ enum Snapshot {
         let legend = StateLegend().environment(\.bellhopSnapshot, true)
         guard let normal = render(legend), let deut = deuteranopia(normal) else { return }
         let label = { (text: String) in
-            Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
+            Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text3)
         }
         let both = VStack(alignment: .leading, spacing: 0) {
             label("Normal vision").padding([.leading, .top], 20)
@@ -332,71 +338,54 @@ extension Snapshot {
     }
 }
 
-/// Every state as an emoji tile, as the agent glyph alone and as the combined mark, plus the
-/// fallback emoji and the no-icon glyph.
+/// Each harness by each state: the 32 pt mark with its dot, the state's name under it; then the
+/// three 16 pt history icons.
 struct MarkSheet: View {
+    static let agents = ["claude", "codex", "other"]
+    static let phases: [Phase] = [.attention, .yourTurn, .working, .error, .idle]
+
     var body: some View {
-        let phases: [Phase] = [.working, .attention, .yourTurn, .idle, .error]
-        let emojis = ["⚡", "🧰", "🧪", "🪴", "🔧"]
         VStack(alignment: .leading, spacing: 18) {
-            ForEach(["emoji", "agent", "combo"], id: \.self) { style in
+            ForEach(Self.agents, id: \.self) { agent in
                 HStack(spacing: 0) {
-                    Text(style).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
+                    Text(agent).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text3)
                         .frame(width: 70, alignment: .leading)
-                    ForEach(Array(phases.enumerated()), id: \.offset) { i, p in
+                    ForEach(Self.phases, id: \.self) { phase in
                         VStack(spacing: 8) {
-                            ZStack(alignment: .leading) {
-                                RowWash(phase: p).frame(width: 130, height: 56)
-                                mark(style, p, emojis[i], agent: i == 2 ? "codex" : "claude").padding(.leading, 10)
-                            }
-                            Text(p.legend).font(.system(size: 11, weight: .medium)).foregroundStyle(p.tint)
+                            HarnessMark(phase: phase, agent: agent)
+                            Text(phase.legend).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text2)
                         }
-                        .frame(width: 140)
+                        .frame(width: 110)
                     }
                 }
             }
             HStack(spacing: 24) {
-                Text("fallbacks").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
-                    .frame(width: 70, alignment: .leading)
-                ForEach(TaskEmoji.fallback, id: \.self) { e in
-                    TaskMark(phase: .idle, emoji: e, agent: "claude", env: Snapshot.demoEnv, showsBadge: false)
+                Text("history").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text3)
+                    .frame(width: 46, alignment: .leading)
+                ForEach(Self.agents, id: \.self) { agent in
+                    HarnessIcon(agent: agent, size: 16).opacity(0.7)
                 }
-                AgentGlyph(agent: "claude", env: [:], size: 32)
-                Text("no icon found").font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
             }
         }
         .padding(24)
-        .background(Color.black)
+        .background(Theme.surface)
         .environment(\.colorScheme, .dark)
-    }
-
-    @ViewBuilder
-    private func mark(_ style: String, _ phase: Phase, _ emoji: String, agent: String) -> some View {
-        switch style {
-        case "emoji": TaskMark(phase: phase, emoji: emoji, agent: agent, env: Snapshot.demoEnv, showsBadge: false)
-        case "agent": AgentGlyph(agent: agent, env: Snapshot.demoEnv, size: 32)
-        default: TaskMark(phase: phase, emoji: emoji, agent: agent, env: Snapshot.demoEnv)
-        }
     }
 }
 
-/// The five states side by side: tile, the 5 pt wing dot, the row wash and the state word.
+/// The five states side by side: the mark with its dot, the 6 pt dot beside the state's name and
+/// hex, and the 5 pt wing dots.
 struct StateLegend: View {
     var body: some View {
-        let states: [(Phase, String)] = [(.attention, "🧰"), (.yourTurn, "🧪"), (.working, "⚡"), (.error, "🔧"), (.idle, "🪴")]
         HStack(spacing: 14) {
-            ForEach(Array(states.enumerated()), id: \.offset) { _, st in
-                let (p, e) = st
+            ForEach(MarkSheet.phases, id: \.self) { p in
                 VStack(alignment: .leading, spacing: 10) {
-                    ZStack(alignment: .leading) {
-                        RowWash(phase: p).frame(width: 150, height: 58)
-                        TaskMark(phase: p, emoji: e, agent: "none", env: [:], showsBadge: false).padding(.leading, 10)
-                    }
+                    HarnessMark(phase: p, agent: "claude").padding(.leading, 10)
                     HStack(spacing: 8) {
-                        Circle().fill(p.tint).frame(width: 5, height: 5)
-                        Text(p.legend).font(.system(size: 11, weight: .medium)).foregroundStyle(p.tint)
+                        Circle().fill(p.tint).frame(width: 6, height: 6)
+                        Text(p.legend).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text2)
                         Spacer(minLength: 0)
-                        Text(p.swatch.name).font(.system(size: 10)).foregroundStyle(.white.opacity(0.38))
+                        Text(p.tintHex).font(.system(size: 10)).foregroundStyle(Theme.text3)
                     }
                     .padding(.horizontal, 10)
                 }
@@ -405,15 +394,15 @@ struct StateLegend: View {
         }
         .overlay(alignment: .bottomTrailing) {
             HStack(spacing: 4) {
-                Text("wing dots at 5 pt:").font(.system(size: 10)).foregroundStyle(.white.opacity(0.38))
-                ForEach([Phase.attention, .yourTurn, .working, .error, .idle], id: \.self) { q in
+                Text("wing dots at 5 pt:").font(.system(size: 10)).foregroundStyle(Theme.text3)
+                ForEach(MarkSheet.phases, id: \.self) { q in
                     Circle().fill(q.tint).frame(width: 5, height: 5)
                 }
             }
             .offset(y: 22)
         }
         .padding(EdgeInsets(top: 14, leading: 20, bottom: 36, trailing: 20))
-        .background(Color.black)
+        .background(Theme.surface)
         .environment(\.colorScheme, .dark)
     }
 }

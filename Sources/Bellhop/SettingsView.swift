@@ -3,21 +3,18 @@ import SwiftUI
 // The settings view that replaces the session list: a per-agent by per-moment grid of sounds, the
 // picker for one slot, and (ClipEditorView.swift) the clip editor. Everything it shows comes from
 // `SettingsModel`; every tap is a `SettingsAction` and every drag a model method, so this file
-// holds layout and drawing only. The type follows the island: SF 13 semibold titles, SF 12 rows,
-// SF 11 semibold at 0.42 for headers and tags, mono only for durations and times.
+// holds layout and drawing only. It wears the island's quiet style: flat black, white text at
+// four levels, one hover fill, and hue only in the three moment dots.
 
 // MARK: - Tints and the click-target seam
 
 enum SettingsTint {
-    static let cream = Color(hex: "F3E3B8")
-    static let coral = Color(hex: "F28B7A")
-
-    /// Needs you orange, finished cream, error coral.
+    /// The state colours: needs you, your turn (a finished session), error. Only a slot's dot wears one.
     static func moment(_ m: SoundMoment) -> Color {
         switch m {
-        case .attention: Theme.amber
-        case .finished: cream
-        case .error: coral
+        case .attention: Phase.attention.tint
+        case .finished: Phase.yourTurn.tint
+        case .error: Phase.error.tint
         }
     }
 }
@@ -121,18 +118,18 @@ struct SettingsHeader: View {
                 Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
                 Text("Sounds").font(.system(size: 12, weight: .semibold))
             }
-            .foregroundStyle(.white.opacity(hot ? 0.95 : 0.7))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .padding(.horizontal, 8)
             .frame(height: 28)
+            .background(HoverFill(hot: hot, radius: 8))
             .contentShape(Rectangle())
-            .animation(Motion.rowHover, value: hot)
             .accessibilityLabel("Back")
             .settingsTarget(.back)
             .padding(.leading, -8)  // the glyph, not the hit target, sits on the header's margin
             Spacer(minLength: ui.notch.width + 16)
             Text(SettingsRows.headerContext(model.route))
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(Theme.text2)
                 .lineLimit(1)
         }
         .padding(.leading, 20)
@@ -143,14 +140,14 @@ struct SettingsHeader: View {
 
 // MARK: - Shared pieces
 
-/// An uppercase-free section header: SF 11 semibold at 0.42.
+/// An uppercase-free section header: SF 11 semibold, tertiary.
 struct SettingsSectionHeader: View {
     let title: String
 
     var body: some View {
         Text(title)
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.42))
+            .foregroundStyle(Theme.text3)
             .padding(.horizontal, 10)
             .padding(.bottom, 3)
             .frame(maxWidth: .infinity, minHeight: SettingsMetrics.sectionHeaderHeight,
@@ -158,7 +155,7 @@ struct SettingsSectionHeader: View {
     }
 }
 
-/// The 28 pt line at the foot of every page; errors are coral.
+/// The 28 pt line at the foot of every page; an error is primary, not tinted.
 struct SettingsStatusLine: View {
     let model: SettingsModel
 
@@ -166,7 +163,7 @@ struct SettingsStatusLine: View {
         let status = model.status
         Text(status.text)
             .font(.system(size: 11))
-            .foregroundStyle(status.isError ? SettingsTint.coral : .white.opacity(0.42))
+            .foregroundStyle(status.isError ? Theme.text1 : Theme.text3)
             .lineLimit(2)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: SettingsMetrics.statusHeight,
@@ -174,30 +171,18 @@ struct SettingsStatusLine: View {
     }
 }
 
-/// The row's hover fill: white 0.07, radius 10.
-struct SettingsRowFill: View {
-    let hot: Bool
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(.white.opacity(hot ? 0.07 : 0))
-            .animation(Motion.rowHover, value: hot)
-    }
-}
-
 /// A horizontal track with a knob: the look of the volume, length and fade strips. Drawing only.
 struct StripTrack: View {
     let fraction: Double
-    var tint: Color = .white
 
     var body: some View {
         GeometryReader { g in
             let f = min(max(fraction, 0), 1)
             let knob: CGFloat = 12
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.14)).frame(height: 4)
-                Capsule().fill(tint.opacity(0.75)).frame(width: max(0, (g.size.width - knob) * f + knob / 2), height: 4)
-                Circle().fill(.white).frame(width: knob, height: knob)
+                Capsule().fill(Theme.fillStrong).frame(height: 4)
+                Capsule().fill(Theme.text2).frame(width: max(0, (g.size.width - knob) * f + knob / 2), height: 4)
+                Circle().fill(Color.white).frame(width: knob, height: knob)
                     .offset(x: (g.size.width - knob) * f)
             }
             .frame(maxHeight: .infinity)
@@ -209,12 +194,11 @@ struct StripTrack: View {
 /// ImageRenderer cannot draw, so snapshots get the drawing alone.
 struct SettingsDragStrip: View {
     let fraction: Double
-    var tint: Color = .white
     let onDrag: (DragPhase, CGFloat) -> Void
     @Environment(\.bellhopSnapshot) private var snapshot
 
     var body: some View {
-        StripTrack(fraction: fraction, tint: tint)
+        StripTrack(fraction: fraction)
             .overlay {
                 if !snapshot { DragStrip(onDrag: onDrag).nativeRegion(.drag) }
             }
@@ -250,39 +234,37 @@ struct SettingsNote: View {
     var body: some View {
         Text(text)
             .font(.system(size: 12))
-            .foregroundStyle(.white.opacity(0.5))
+            .foregroundStyle(Theme.text3)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: SettingsMetrics.rowHeight, alignment: .leading)
     }
 }
 
-/// "✓" in the moment's tint, or the space it would take.
+/// "✓" in primary, or the space it would take.
 private struct CheckSlot: View {
     let shown: Bool
-    let tint: Color
 
     var body: some View {
         Image(systemName: "checkmark")
             .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(tint)
+            .foregroundStyle(Theme.text1)
             .opacity(shown ? 1 : 0)
             .frame(width: 14)
     }
 }
 
-/// A small text link: mint, underlined when the pointer is over it.
-private struct LinkLabel: View {
+/// A small text link: secondary, primary over the hover fill when the pointer is over it.
+struct LinkLabel: View {
     let text: String
     let hot: Bool
-    var tint: Color = Theme.mint
 
     var body: some View {
         Text(text)
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(tint.opacity(hot ? 1 : 0.8))
-            .underline(hot)
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .padding(.horizontal, 6)
             .frame(height: 24)
+            .background(HoverFill(hot: hot, radius: 6))
             .contentShape(Rectangle())
     }
 }
@@ -329,29 +311,29 @@ private struct PlaySoundsRow: View {
         HStack(spacing: 10) {
             Text("Play sounds")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.95))
+                .foregroundStyle(Theme.text1)
             Text(on ? "On" : "Off")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(on ? Theme.mint : .white.opacity(0.55))
+                .foregroundStyle(on ? Theme.text1 : Theme.text3)
                 .frame(width: 40, height: 22)
-                .background(Capsule().fill((on ? Theme.mint : .white).opacity(hot ? 0.22 : 0.12)))
+                .background(Capsule().fill(Theme.fillHover).opacity(hot ? 1 : 0).animation(Motion.rowHover, value: hot))
+                .background(Capsule().fill(on ? Theme.fillStrong : Theme.fillHover))
                 .padding(.vertical, 3)
                 .contentShape(Rectangle())
-                .animation(Motion.rowHover, value: hot)
                 .accessibilityLabel(on ? "Sounds on" : "Sounds off")
                 .settingsTarget(.toggleEnabled)
             Spacer(minLength: 12)
             HStack(spacing: 8) {
                 Image(systemName: on ? "speaker.wave.2.fill" : "speaker.slash.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(Theme.text3)
                     .frame(width: 18)
                 SettingsDragStrip(fraction: model.displayVolume, onDrag: model.dragVolume)
                     .frame(width: 170, height: 24)
                     .accessibilityLabel("Volume")
                 Text("\(percent)%")
                     .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(Theme.text3)
                     .frame(width: 34, alignment: .trailing)
             }
             .opacity(on ? 1 : 0.4)
@@ -361,7 +343,7 @@ private struct PlaySoundsRow: View {
     }
 }
 
-/// One moment of one agent: tint dot, moment, sound, source tag, and its own play glyph.
+/// One moment of one agent: state dot, moment, sound, source tag, and its own play glyph.
 private struct SlotRowView: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -374,20 +356,20 @@ private struct SlotRowView: View {
         let silent = model.settings.choice(bucket: row.slot.bucket, moment: row.slot.moment) == .none
         ZStack(alignment: .trailing) {
             HStack(spacing: 10) {
-                Circle().fill(SettingsTint.moment(row.slot.moment)).frame(width: 7, height: 7)
+                Circle().fill(SettingsTint.moment(row.slot.moment)).frame(width: 6, height: 6)
                 Text(row.moment)
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(Theme.text1)
                     .frame(width: 70, alignment: .leading)
                 Text(row.sound)
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(Theme.text2)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 if !silent {
                     Text(row.tag)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(row.missing ? Theme.amber.opacity(0.85) : .white.opacity(0.42))
+                        .foregroundStyle(row.missing ? Theme.text1 : Theme.text3)
                         .lineLimit(1)
                 }
                 Color.clear.frame(width: 26)  // room for the play glyph
@@ -395,7 +377,7 @@ private struct SlotRowView: View {
             .padding(.leading, 10)
             .padding(.trailing, 4)
             .frame(height: SettingsMetrics.rowHeight)
-            .background(SettingsRowFill(hot: hot))
+            .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
             .accessibilityLabel("\(SoundAgent.label(row.slot.bucket)), \(row.moment)")
             .settingsTarget(.editSlot(row.slot))
@@ -403,10 +385,11 @@ private struct SlotRowView: View {
             if !silent {
                 Image(systemName: "play.fill")
                     .font(.system(size: 9))
-                    .foregroundStyle(.white.opacity(playHot ? 0.95 : 0.5))
+                    .foregroundStyle(playHot ? Theme.text1 : Theme.text3)
+                    .frame(width: 22, height: 22)
+                    .background(HoverDisc(hot: playHot))
                     .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
-                    .animation(Motion.rowHover, value: playHot)
                     .accessibilityLabel("Play \(row.moment) sound")
                     .settingsTarget(.playSlot(row.slot))
                     .padding(.trailing, 4)
@@ -424,7 +407,7 @@ struct SettingsPickerPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PickerTabsRow(model: model, ui: ui, slot: slot)
+            PickerTabsRow(model: model, ui: ui)
             FilterFieldRow(model: model, ui: ui)
             PickerList(model: model, ui: ui, slot: slot)
                 .frame(height: SettingsMetrics.pickerListHeight, alignment: .top)
@@ -444,7 +427,6 @@ struct SettingsPickerPage: View {
 private struct PickerTabsRow: View {
     let model: SettingsModel
     let ui: IslandUI
-    let slot: SoundSlot
 
     var body: some View {
         HStack(spacing: 2) {
@@ -453,11 +435,12 @@ private struct PickerTabsRow: View {
                 let hot = ui.isHot(.tab(item.tab))
                 Text(item.title)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(selected ? SettingsTint.moment(slot.moment) : .white.opacity(hot ? 0.8 : 0.5))
+                    .foregroundStyle(selected ? Theme.text1 : (hot ? Theme.text2 : Theme.text3))
                     .padding(.horizontal, 10)
+                    .frame(height: SettingsMetrics.tabRowHeight - 6)
+                    .background(HoverFill(hot: hot, radius: 8))
                     .frame(height: SettingsMetrics.tabRowHeight)
                     .contentShape(Rectangle())
-                    .animation(Motion.rowHover, value: hot)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .settingsTarget(.tab(item.tab))
             }
@@ -501,24 +484,18 @@ private struct FilterFieldRow: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.4))
+                .foregroundStyle(Theme.text3)
             field
             if searching {
                 let hot = ui.isHot(.submitSearch)
-                Text("Search")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.mint.opacity(hot ? 1 : 0.8))
-                    .underline(hot)
-                    .padding(.horizontal, 6)
-                    .frame(height: 24)
-                    .contentShape(Rectangle())
+                LinkLabel(text: "Search", hot: hot)
                     .settingsTarget(.submitSearch)
             }
         }
         .padding(.leading, 10)
         .padding(.trailing, searching ? 4 : 10)
         .frame(height: 26)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.white.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillHover))
         .frame(height: SettingsMetrics.fieldRowHeight)
     }
 
@@ -528,7 +505,7 @@ private struct FilterFieldRow: View {
             let empty = model.query.isEmpty
             Text(empty ? placeholder : model.query)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(empty ? 0.35 : 0.9))
+                .foregroundStyle(empty ? Theme.text3 : Theme.text1)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
@@ -561,7 +538,6 @@ private struct PickerList: View {
 /// A row that assigns a choice. `trailing` is drawn over the row's right edge and is its own target.
 private struct ChoiceRow<Trailing: View>: View {
     let ui: IslandUI
-    let slot: SoundSlot
     let title: String
     let selected: Bool
     let action: SettingsAction
@@ -571,23 +547,22 @@ private struct ChoiceRow<Trailing: View>: View {
 
     var body: some View {
         let hot = ui.isHot(action) || extraHot.contains { ui.isHot($0) }
-        let tint = SettingsTint.moment(slot.moment)
         ZStack(alignment: .trailing) {
             HStack(spacing: 6) {
-                CheckSlot(shown: selected, tint: tint)
+                CheckSlot(shown: selected)
                 Text(title)
                     .font(.system(size: 12))
-                    .foregroundStyle(selected ? tint : .white.opacity(0.9))
+                    .foregroundStyle(Theme.text1)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 if let secondary {
-                    Text(secondary).font(.system(size: 11)).foregroundStyle(.white.opacity(0.35)).lineLimit(1)
+                    Text(secondary).font(.system(size: 11)).foregroundStyle(Theme.text3).lineLimit(1)
                 }
             }
             .padding(.leading, 6)
             .padding(.trailing, 10)
             .frame(height: SettingsMetrics.rowHeight)
-            .background(SettingsRowFill(hot: hot))
+            .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
             .accessibilityLabel(title)
             .settingsTarget(action)
@@ -606,9 +581,9 @@ private struct BuiltinList: View {
     var body: some View {
         VStack(spacing: 0) {
             if model.showsFixedRows {
-                ChoiceRow(ui: ui, slot: slot, title: "None", selected: model.isTicked(.none, in: slot),
+                ChoiceRow(ui: ui, title: "None", selected: model.isTicked(.none, in: slot),
                           action: .choose(.none)) { EmptyView() }
-                ChoiceRow(ui: ui, slot: slot, title: "Default (\(model.defaultName(for: slot)))",
+                ChoiceRow(ui: ui, title: "Default (\(model.defaultName(for: slot)))",
                           selected: usesDefault, action: .resetSlot(slot)) { EmptyView() }
             }
             SettingsList {
@@ -635,7 +610,7 @@ private struct ToneRow: View {
         let hot = ui.isHot(.choose(.builtin(tone.id))) || ui.isHot(.clipTone(tone.id))
         // Reading the length opens the file, so only the row under the pointer asks.
         let offersClip = hot && model.isLong(tone)
-        ChoiceRow(ui: ui, slot: slot, title: tone.name, selected: model.isTicked(.builtin(tone.id), in: slot),
+        ChoiceRow(ui: ui, title: tone.name, selected: model.isTicked(.builtin(tone.id), in: slot),
                   action: .choose(.builtin(tone.id)), extraHot: [.clipTone(tone.id)],
                   secondary: offersClip || tone.group.isEmpty ? nil : tone.group) {
             if offersClip {
@@ -657,13 +632,13 @@ private struct FilesList: View {
         SettingsList {
             let hot = ui.isHot(.chooseFile)
             HStack(spacing: 8) {
-                Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).frame(width: 14)
-                Text("Choose a file...").font(.system(size: 12)).foregroundStyle(.white.opacity(0.9))
+                Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(Theme.text3).frame(width: 14)
+                Text("Choose a file...").font(.system(size: 12)).foregroundStyle(Theme.text1)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 6)
             .frame(height: SettingsMetrics.rowHeight)
-            .background(SettingsRowFill(hot: hot))
+            .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
             .settingsTarget(.chooseFile)
 
@@ -690,28 +665,27 @@ private struct SavedClipRow: View {
         let hot = ui.isHot(.choose(choice)) || ui.isHot(.deleteClip(meta.id))
             || meta.origin.store.map { ui.isHot(.openStore($0)) } == true
         let selected = model.isSelected(choice, in: slot)
-        let tint = SettingsTint.moment(slot.moment)
         ZStack(alignment: .trailing) {
             HStack(spacing: 6) {
-                CheckSlot(shown: selected, tint: tint)
+                CheckSlot(shown: selected)
                 Text(meta.name)
                     .font(.system(size: 12))
-                    .foregroundStyle(selected ? tint : .white.opacity(0.9))
+                    .foregroundStyle(Theme.text1)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Text(SettingsRows.originTag(meta.origin))
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.42))
+                    .foregroundStyle(Theme.text3)
                     .lineLimit(1)
                 Text(String(format: "%.1f s", meta.duration))
-                    .font(Theme.mono(10.5))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(Theme.text3)
                 Color.clear.frame(width: hot ? 56 : 0)  // room for Delete
             }
             .padding(.leading, 6)
             .padding(.trailing, 10)
             .frame(height: SettingsMetrics.rowHeight)
-            .background(SettingsRowFill(hot: hot))
+            .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
             .accessibilityLabel(meta.name)
             .settingsTarget(.choose(choice))
@@ -721,7 +695,7 @@ private struct SavedClipRow: View {
                         LinkLabel(text: "Listen on Apple Music", hot: ui.isHot(.openStore(store)))
                             .settingsTarget(.openStore(store))
                     }
-                    LinkLabel(text: "Delete", hot: ui.isHot(.deleteClip(meta.id)), tint: SettingsTint.coral)
+                    LinkLabel(text: "Delete", hot: ui.isHot(.deleteClip(meta.id)))
                         .settingsTarget(.deleteClip(meta.id))
                 }
             }
@@ -793,7 +767,7 @@ private struct LibrarySwitchRow: View {
                 switchItem("Playlists", chevron: true, selected: false, action: .libraryPlaylists)
                 Text(open.name)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(Theme.text1)
                     .lineLimit(1)
                     .padding(.leading, 4)
             } else {
@@ -815,11 +789,10 @@ private struct LibrarySwitchRow: View {
             if chevron { Image(systemName: "chevron.left").font(.system(size: 9, weight: .semibold)) }
             Text(title).font(.system(size: 11, weight: .semibold))
         }
-        .foregroundStyle(selected ? .white.opacity(0.95) : .white.opacity(hot ? 0.8 : 0.5))
+        .foregroundStyle(selected ? Theme.text1 : (hot ? Theme.text2 : Theme.text3))
         .padding(.horizontal, 8)
         .frame(height: 24)
         .contentShape(Rectangle())
-        .animation(Motion.rowHover, value: hot)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .settingsTarget(action)
     }
@@ -834,7 +807,7 @@ private struct BlockedLibrary: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(why)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(Theme.text2)
                 .fixedSize(horizontal: false, vertical: true)
             if let action {
                 LinkLabel(text: action.label, hot: ui.isHot(.libraryAction(action.id)))
@@ -842,7 +815,7 @@ private struct BlockedLibrary: View {
                     .padding(.leading, -6)
                 if action.textPrompt != nil {
                     Text("Type it in the field above, then press Return.")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.42))
+                        .font(.system(size: 11)).foregroundStyle(Theme.text3)
                 }
             }
         }
@@ -862,21 +835,21 @@ private struct SongRow: View {
         HStack(spacing: 8) {
             Text(song.title)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(Theme.text1)
                 .lineLimit(1)
                 .layoutPriority(1)
             Text(song.artist)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(Theme.text3)
                 .lineLimit(1)
             Spacer(minLength: 8)
             if let note {
-                Text(note).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.42)).lineLimit(1)
+                Text(note).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text3).lineLimit(1)
             }
         }
         .padding(.horizontal, 10)
         .frame(height: SettingsMetrics.rowHeight)
-        .background(SettingsRowFill(hot: hot))
+        .background(HoverFill(hot: hot))
         .contentShape(Rectangle())
         .accessibilityLabel("\(song.title), \(song.artist)")
         .settingsTarget(.librarySong(song.id))
@@ -890,13 +863,13 @@ private struct PlaylistRow: View {
     var body: some View {
         let hot = ui.isHot(.libraryPlaylist(list.id))
         HStack(spacing: 8) {
-            Text(list.name).font(.system(size: 12)).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
+            Text(list.name).font(.system(size: 12)).foregroundStyle(Theme.text1).lineLimit(1)
             Spacer(minLength: 8)
-            Text("\(list.count)").font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.42))
+            Text("\(list.count)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.text3)
         }
         .padding(.horizontal, 10)
         .frame(height: SettingsMetrics.rowHeight)
-        .background(SettingsRowFill(hot: hot))
+        .background(HoverFill(hot: hot))
         .contentShape(Rectangle())
         .settingsTarget(.libraryPlaylist(list.id))
     }
@@ -910,10 +883,10 @@ private struct LoadMoreRow: View {
         let hot = ui.isHot(.libraryMore)
         Text(loading ? "Reading..." : "Load more")
             .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Theme.mint.opacity(hot ? 1 : 0.8))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: SettingsMetrics.rowHeight, alignment: .leading)
-            .background(SettingsRowFill(hot: hot))
+            .background(HoverFill(hot: hot))
             .contentShape(Rectangle())
             .settingsTarget(.libraryMore)
     }
@@ -932,7 +905,7 @@ private struct SearchResultsList: View {
             case .idle:
                 Text(SettingsRows.searchHint)
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(Theme.text3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10)
                     .padding(.top, 10)
@@ -963,22 +936,22 @@ private struct SearchResultRow: View {
         HStack(spacing: 8) {
             Text(track.title)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(Theme.text1)
                 .lineLimit(1)
                 .layoutPriority(1)
             Text(track.artist)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(Theme.text3)
                 .lineLimit(1)
             Spacer(minLength: 8)
             Text(downloading ? "Downloading..." : "Apple Music preview")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.42))
+                .foregroundStyle(Theme.text3)
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .frame(height: SettingsMetrics.rowHeight)
-        .background(SettingsRowFill(hot: hot))
+        .background(HoverFill(hot: hot))
         .contentShape(Rectangle())
         .accessibilityLabel("\(track.title), \(track.artist), Apple Music preview")
         .settingsTarget(.searchResult(track.id))
@@ -1001,12 +974,9 @@ struct SettingsIslandFrame: View {
             .environment(\.settingsModel, model)
             .frame(width: size.width, height: size.height, alignment: .top)
             .padding(.horizontal, ear)
-            .background(
-                PanelSurface(phase: .idle, band: SurfaceModel.bandHeight(body: size.height),
-                             floor: 0, strength: SurfaceModel.emptyStrength)
-            )
+            .background(Theme.surface)
             .clipShape(shape)
-            .background(shape.fill(Color.black))
+            .background(shape.fill(Theme.surface))
             .shadow(color: .black.opacity(0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
             .coordinateSpace(name: IslandSpace.name)
     }

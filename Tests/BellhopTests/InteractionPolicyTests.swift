@@ -371,7 +371,6 @@ import Testing
         #expect(Motion.breatheLow == 0.5)
         #expect(Motion.breatheHigh == 1.0)
         #expect(Motion.breathePeriod == 1.6)
-        #expect(Motion.breathePhase == 0.2)
         #expect(Motion.quietAge == 900)
     }
 
@@ -443,7 +442,7 @@ import Testing
 @Suite struct PeekFuseTests {
     @Test func replacementUnderHoverWaitsAtFullScaleUntilResume() throws {
         let view = FuseLayer.FuseView(frame: CGRect(x: 0, y: 0, width: 200, height: 2))
-        var input = FuseLayer(hexes: ["FFFFFF", "FFFFFF"], duration: Motion.peekNeedsYou, paused: true)
+        var input = FuseLayer(hex: "FFFFFF", duration: Motion.peekNeedsYou, paused: true)
         view.configure(input)
         let bar = try #require(view.layer?.sublayers?.first)
         #expect(bar.animation(forKey: "fuse") == nil)
@@ -462,5 +461,66 @@ import Testing
         #expect(animation.duration == remaining)
         #expect((animation.fromValue as? NSNumber)?.doubleValue == 1)
         #expect((animation.toValue as? NSNumber)?.doubleValue == 0)
+    }
+
+    /// The layer's grey as 0...255 when all three channels agree, else nil.
+    private static func grey(_ layer: CALayer) -> Int? {
+        guard let c = layer.backgroundColor?.components, c.count >= 3 else { return nil }
+        let r = Int((c[0] * 255).rounded()), g = Int((c[1] * 255).rounded()), b = Int((c[2] * 255).rounded())
+        return r == g && g == b ? r : nil
+    }
+
+    @Test func theFuseIsOneFlatColourAndFollowsItsHex() throws {
+        let view = FuseLayer.FuseView(frame: CGRect(x: 0, y: 0, width: 200, height: 2))
+        var input = FuseLayer(hex: Theme.text4.hexOnBlack(increased: false), duration: Motion.peekNeedsYou, paused: false)
+        view.configure(input)
+        let bar = try #require(view.layer?.sublayers?.first)
+        #expect(!(bar is CAGradientLayer))
+        #expect(Self.grey(bar) == 0x47)
+        // Increase Contrast lifts the colour without restarting the countdown.
+        let running = bar.animation(forKey: "fuse")
+        input.hex = Theme.text4.hexOnBlack(increased: true)
+        view.configure(input)
+        #expect(Self.grey(bar) == 0x75)
+        #expect(bar.animation(forKey: "fuse") === running)
+    }
+}
+
+/// The collapsed island's needs-you or error dot is the one thing in the island that moves.
+@MainActor
+@Suite struct PulseTests {
+    private func dot(_ c: SignalDot) throws -> CALayer {
+        let view = SignalDot.SignalDotView(frame: CGRect(x: 0, y: 0, width: 6, height: 6))
+        view.configure(c)
+        return try #require(view.layer?.sublayers?.first)
+    }
+
+    @Test func aPulsingDotThatMayAnimateFadesBetweenOneAndHalf() throws {
+        let layer = try dot(SignalDot(hex: Phase.attention.tintHex, diameter: 6, pulses: true, animating: true))
+        let a = try #require(layer.animation(forKey: "pulse") as? CABasicAnimation)
+        #expect(a.keyPath == "opacity")
+        #expect((a.fromValue as? NSNumber)?.doubleValue == Motion.breatheHigh)
+        #expect((a.toValue as? NSNumber)?.doubleValue == Motion.breatheLow)
+        #expect(a.autoreverses)
+        #expect(a.repeatCount == .infinity)
+        #expect(a.duration * 2 == Motion.breathePeriod)
+    }
+
+    @Test func aDotThatDoesNotPulseHasNoAnimation() throws {
+        let layer = try dot(SignalDot(hex: Phase.working.tintHex, diameter: 6, pulses: false, animating: true))
+        #expect(layer.animationKeys() == nil)
+    }
+
+    @Test func aPulsingDotIsStaticWhenAnimationIsOff() throws {
+        let view = SignalDot.SignalDotView(frame: CGRect(x: 0, y: 0, width: 6, height: 6))
+        var input = SignalDot(hex: Phase.error.tintHex, diameter: 6, pulses: true, animating: true)
+        view.configure(input)
+        let layer = try #require(view.layer?.sublayers?.first)
+        #expect(layer.animation(forKey: "pulse") != nil)
+        // Reduce Motion, or an occluded window, switches animation off: the dot stays at full opacity.
+        input.animating = false
+        view.configure(input)
+        #expect(layer.animationKeys() == nil)
+        #expect(layer.opacity == 1)
     }
 }

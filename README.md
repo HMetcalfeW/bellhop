@@ -8,42 +8,43 @@ asking. Click a session to jump straight to its terminal tab.
 
 ## States
 
-Colour follows meaning, and each state also has its own texture (after Damir Sokolovsky's
-*textured gradients* set), so the notch reads at a glance and still works without colour:
+The island is flat black with white text in four levels, in the spirit of the macOS system UI.
+Colour appears in one place only, a small dot that says what state a session is in, so it reads
+at a glance:
 
-| State     | Colour       | Texture    | Meaning                                              |
-|-----------|--------------|------------|------------------------------------------------------|
-| needs you | amber        | digits     | a question, a permission prompt, a plan to approve   |
-| your turn | green (jade) | film grain | the agent finished; waiting for your next prompt     |
-| working   | blue         | hatching   | thinking, running tools, or waiting on subagents     |
-| error     | red (ember)  | cross-hatch | the turn failed (API error, etc.)                   |
-| ready     | graphite     | flow lines | session open, nothing asked yet                      |
+| State     | Dot            | Meaning                                              |
+|-----------|----------------|------------------------------------------------------|
+| needs you | amber          | a question, a permission prompt, a plan to approve   |
+| your turn | green          | the agent finished; waiting for your next prompt     |
+| working   | blue           | thinking, running tools, or waiting on subagents     |
+| error     | red            | the turn failed (API error, etc.)                    |
+| ready     | grey           | session open, nothing asked yet                      |
 
 ![collapsed](docs/screens/1-collapsed.png)
 
 - **Collapsed**: wings either side of the notch, 44 pt each. Left: one dot per live session
   (at most four, most urgent first). Right: a dot and one number for the most urgent class:
-  needs you (pulsing amber), else your turn (green), else working (blue). The dominant state
-  also lights a thin rim under the wings. When nothing is working or needs you and every
+  needs you (pulsing amber), else your turn (green), else working (blue). When nothing is working or needs you and every
   finished session is older than 15 minutes, the wings hide and you see the bare notch.
 - **Peek**: when a session needs you or finishes, the island drops down for a few seconds
   (needs you and errors 6 s, done 3 s; a thin line along the bottom counts it down) with a
   sound (see [Sounds](#sounds)). Hovering it holds it open.
 - **Expanded**: click the notch, hover it, or press the hot key. The header counts sessions
   and running subagents ("5 sessions · 3 agents"). Rows lead with the session's title; folder
-  and branch show only where they differ between rows. Each row has a tile with an emoji for
-  the task (picked from the title and first prompt) in the state's colour and texture, and
-  the agent's icon as a badge. A question shows its options (`1 Global   2 This project`),
+  and branch show only where they differ between rows. Each row leads with the agent's own icon
+  (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
   a permission prompt the exact command, and running subagents and background shells sit on
   one line under the row. **Recent** lists past sessions, newest first; **Show more** lists
   twenty.
 
 ![peek](docs/screens/2-peek-question.png)
 
-The agent badge is read at runtime from the apps and editor extensions installed on your Mac
+The agent icon is read at runtime from the apps and editor extensions installed on your Mac
 (Claude, ChatGPT/Codex, their VS Code and Cursor extensions); nothing is bundled. Without one,
-a plain glyph shows. Rows keep their order while the pointer is over the island. With
-*Increase Contrast* on, the glows and textures turn off; with *Reduce Motion* on, decorative motion stops (the peek countdown still runs).
+a plain glyph shows (an asterisk for Claude, `</>` for Codex, a terminal for the rest). Icons are drawn in grey so colour
+stays reserved for state. Rows keep their order while the pointer is over the island. With
+*Increase Contrast* on, text and the peek countdown get brighter; with *Reduce Motion* on, the
+collapsed island's pulsing dot holds still (the peek countdown still runs).
 
 ## Install
 
@@ -183,9 +184,9 @@ flags that make it work. Snapshots use the fallback agent glyphs, so no third-pa
 ends up in `docs/screens`; add `--local-icons` to render this Mac's real icons (do not commit
 those).
 
-`Sources/Bellhop/Theme.swift` holds the palettes and texture renderers; `IslandView.swift` the
-layout; `RowText.swift` the words and counts on every row; `Marks.swift` the emoji tile, agent
-badge and glows; `Motion.swift` every timing and the Core Animation layers; `Session.swift`
+`Sources/Bellhop/Theme.swift` holds every colour, text level and fill; `IslandView.swift` the
+layout; `RowText.swift` the words and counts on every row; `Marks.swift` the harness icon, state
+dot and hover fill; `Motion.swift` every timing and the Core Animation layers; `Session.swift`
 the hook → state rules.
 
 ## Known limits
