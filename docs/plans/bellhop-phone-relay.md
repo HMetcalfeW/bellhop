@@ -347,7 +347,10 @@ page's host. It is rendered with `CIQRCodeGenerator` into the pairing sheet in t
 account `pairing`, value = JSON `RelayConfig` (`S`, phone public key, and every setting in 3.1).
 The app reads it once at launch and after each of its own writes, and holds it in memory, so a
 locked screen never blocks a read. Unit tests use an in-memory `SecretStore`; no test touches a
-Keychain.
+Keychain. The item is written with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and no iCloud
+sync. On the file-based login keychain that accessibility class has limited effect; the
+data-protection keychain (`kSecUseDataProtectionKeychain`) would enforce it but needs entitlements
+an ad-hoc build lacks. Accepted residual (section 10, item 8).
 
 **Manual pairing (alerts only).** If the page host is unreachable, the sheet's "Set up by hand"
 shows the server and alert topic as text. No phone key exists, so approval stays unavailable.
@@ -472,6 +475,9 @@ The page polls `topic-data` three times over six seconds and shows "Applied on y
 - **Subscription on demand:** the Mac holds the `topic-reply` stream (`/json?since=30s`) only
   while a request is pending or pairing is in progress, plus 30 s. Alerts-only users never hold
   a connection. If the stream cannot be opened within 5 s, the request is answered "none".
+  "Opened" means the transport yielded ntfy's `open` event line (`keepalive` lines are dropped by
+  the transport; `open` is not). The coordinator treats an `open` line as the signal and never
+  parses it as a reply. The transport buffers at most the newest 64 lines for a slow consumer.
 
 architect decided: **yes, replies are authenticated end to end with the relay untrusted**; the
 relay is trusted for availability and sees metadata, nothing more.
@@ -789,7 +795,8 @@ a project-local settings file or a temporary `CODEX_HOME`.
 - **Owns:** `Sources/Bellhop/KeychainSecretStore.swift`, `NtfyTransport.swift`,
   `SystemPresence.swift`; `Tests/BellhopTests/NtfyTransportTests.swift`.
 - **Spec:** 3.3 storage; 3.4 transport hygiene; 3.5 stream handling (line splitting, 4,096-byte
-  line cap, `keepalive` and `open` skipped, reconnect not attempted: the coordinator decides);
+  line cap, `keepalive` skipped, `open` passed through as the "stream is up" signal for the 5 s
+  open check, reconnect not attempted: the coordinator decides);
   3.8 rule 2. `NtfyTransport` takes a `URLSessionConfiguration` so tests install a `URLProtocol`
   stub; it refuses non-`https` URLs and redirects.
 - **Acceptance:** stubbed tests for publish body shape, bearer header only when a token is set,
@@ -1040,6 +1047,10 @@ something on a phone that you would have refused at your desk.
    ntfy reduces what ntfy.sh sees to a topic hash and a message id.
 7. **Availability.** The relay, the push services, the page host or iOS storage eviction can each
    stop alerts or approvals. The result is always the same: the agent waits at its normal prompt.
+8. **Keychain accessibility class.** `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` has
+   limited effect on the file-based login keychain without `kSecUseDataProtectionKeychain`, which
+   needs entitlements an ad-hoc build lacks. The item is still protected by the login keychain's
+   own lock and per-app access control. Accepted.
 
 **What you are trusting.**
 
