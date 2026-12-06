@@ -148,6 +148,7 @@ private struct Rig {
     var jumps: Box<[String]>
     let jumpCompletions = Box<[(JumpIssue?) -> Void]>([])
     var resumes: Box<[String]>
+    let resumeCompletions = Box<[(JumpIssue?) -> Void]>([])
     let closedResumes = Box<[String]>([])
     let closedResumeCompletions = Box<[(JumpIssue?) -> Void]>([])
     var hookRuns: Box<[String]>
@@ -182,7 +183,11 @@ private struct Rig {
             jumps.value.append(session.id)
             jumpCompletions.value.append(completion)
         }
-        controller.runResume = { resumes.value.append($0.id) }
+        let resumeCompletions = self.resumeCompletions
+        controller.runResume = { entry, completion in
+            resumes.value.append(entry.id)
+            resumeCompletions.value.append(completion)
+        }
         let closedResumes = self.closedResumes
         let closedResumeCompletions = self.closedResumeCompletions
         controller.runResumeClosed = { session, completion in
@@ -577,7 +582,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.jumpRecovery?.issue == .automationDenied)
     }
 
-    @Test func resumeClosesFirstAndRunsOnTheNextTurn() async {
+    @Test func resumeClosesFirstAndRunsOnTheNextTurn() async throws {
         let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
         let rig = Rig(history: [entry])
         rig.controller.perform(.resume("h1"))
@@ -585,6 +590,108 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.resumes.value.isEmpty)
         await rig.turn()
         #expect(rig.resumes.value == ["h1"])
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](nil)
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+    }
+
+    @Test(arguments: [JumpIssue.codexCommandMissing, .terminalLaunchFailed])
+    func failedRecentResumeReopensTheIslandAndCanBeRetried(_ issue: JumpIssue) async throws {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](issue)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.issue == issue)
+        #expect(rig.controller.ui.jumpRecovery?.isRecent == true)
+        rig.controller.sessionRemoved(entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        rig.controller.perform(.retryJump)
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        await rig.turn()
+        #expect(rig.resumes.value == [entry.id, entry.id])
+    }
+
+    @Test func aNewerLiveJumpWinsOverAnOlderRecentResume() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        try #require(rig.jumpCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](.terminalLaunchFailed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1")
+        #expect(rig.controller.ui.jumpRecovery?.isRecent == false)
+    }
+
+    @Test func retryJumpsToARecentSessionThatBecameLive() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](.terminalLaunchFailed)
+        rig.store.ingest(envelope("SessionStart", session: entry.id))
+        rig.controller.perform(.retryJump)
+        await rig.turn()
+        #expect(rig.resumes.value == [entry.id])
+        #expect(rig.jumps.value == [entry.id])
+    }
+
+    @Test func aNewerRecentResumeSupersedesAnOlderClosedCodexResume() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        let id = "01a24790-0000-7000-8000-000000000000"
+        rig.store.ingest(agentEnvelope("SessionStart", session: id, agent: "codex"))
+        rig.controller.perform(.jump(id))
+        await rig.turn()
+        try #require(rig.jumpCompletions.value.count == 1)
+        rig.jumpCompletions.value[0](.codexTerminalClosed)
+        rig.controller.perform(.resumeClosedSession)
+        await rig.turn()
+        try #require(rig.closedResumeCompletions.value.count == 1)
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.closedResumeCompletions.value[0](.terminalLaunchFailed)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        rig.resumeCompletions.value[0](.automationDenied)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .automationDenied)
+    }
+
+    @Test func anOlderRecentResumeQueuedInTheSameTurnDoesNotLaunch() async {
+        let first = HistoryEntry(id: "h1", agent: "claude", cwd: "/tmp", title: "t", lastActive: t0)
+        let second = HistoryEntry(id: "h2", agent: "claude", cwd: "/tmp", title: "u", lastActive: t0)
+        let rig = Rig(history: [first, second])
+        rig.controller.perform(.resume(first.id))
+        rig.controller.perform(.resume(second.id))
+        await rig.turn()
+        #expect(rig.resumes.value == [second.id])
+    }
+
+    @Test func aNewerRecentResumeWinsOverAnOlderLiveJump() async throws {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.jump(liveSession("s1"))
+        await rig.turn()
+        rig.controller.perform(.resume(entry.id))
+        await rig.turn()
+        try #require(rig.resumeCompletions.value.count == 1)
+        try #require(rig.jumpCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](.terminalLaunchFailed)
+        rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+        #expect(rig.controller.ui.jumpRecovery?.issue == .terminalLaunchFailed)
     }
 
     @Test func resumeOfAnUnknownEntryDoesNothing() async {

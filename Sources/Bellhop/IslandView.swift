@@ -11,6 +11,7 @@ struct IslandReport: Equatable {
 struct JumpRecovery {
     let sessionID: String
     let issue: JumpIssue
+    var isRecent = false
 }
 
 @Observable
@@ -387,8 +388,12 @@ struct IslandView: View {
                     .environment(\.settingsModel, ui.settingsModel)
                     .transition(.reveal)
             } else {
+                let canRetryRecent = ui.jumpRecovery.map { recovery in
+                    recovery.isRecent && (store.sessions[recovery.sessionID] != nil
+                                          || history.entries.contains { $0.id == recovery.sessionID })
+                } ?? false
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
-                             ui: ui, agents: store.runningSubagentTotal)
+                             ui: ui, agents: store.runningSubagentTotal, canRetryRecent: canRetryRecent)
                     .transition(.reveal)
             }
         }
@@ -606,6 +611,7 @@ struct ExpandedView: View {
     var historyTotal = 0
     let ui: IslandUI
     var agents = 0
+    var canRetryRecent = false
     @Environment(\.bellhopSnapshot) private var snapshot
 
     var body: some View {
@@ -629,8 +635,8 @@ struct ExpandedView: View {
                 }
             )
             if let recovery = ui.jumpRecovery {
-                JumpRecoveryNotice(issue: recovery.issue, ui: ui,
-                                   canRetry: sessions.contains { $0.id == recovery.sessionID })
+                JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: recovery.isRecent
+                                   ? canRetryRecent : sessions.contains { $0.id == recovery.sessionID })
             }
             Color.clear.frame(height: Metrics.footer)
         }
@@ -681,18 +687,25 @@ struct ExpandedView: View {
 }
 
 private struct JumpRecoveryNotice: View {
-    let issue: JumpIssue
+    let recovery: JumpRecovery
     let ui: IslandUI
     let canRetry: Bool
+    var issue: JumpIssue { recovery.issue }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(issue.message)
+            Text(recovery.isRecent && issue == .codexCommandMissing
+                 ? "Install the Codex CLI, then try again."
+                 : issue.message)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.text1)
             HStack(spacing: 8) {
-                if issue == .codexTerminalClosed, canRetry { action("Resume in Terminal", .resumeClosedSession) }
-                if canRetry, issue != .codexCommandMissing { action("Retry jump", .retryJump) }
+                if recovery.isRecent {
+                    if canRetry, issue != .invalidSessionID { action("Try Again", .retryJump) }
+                } else if canRetry {
+                    if issue == .codexTerminalClosed { action("Resume in Terminal", .resumeClosedSession) }
+                    if issue != .codexCommandMissing { action("Retry jump", .retryJump) }
+                }
                 if issue == .automationDenied { action("Open Automation Settings", .automationSettings) }
                 Spacer(minLength: 0)
                 action("Dismiss", .dismissJumpRecovery)
