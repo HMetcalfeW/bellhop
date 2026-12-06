@@ -40,10 +40,18 @@ final class SessionStore {
     @ObservationIgnored private var dismissed: Set<String> = []
     /// Per Codex session, the exact TUI process (pid and start time) a sweep first matched to it.
     /// From then on that process is the only evidence of the session being alive.
-    @ObservationIgnored private var tuiPins: [String: CodexTerminals.Identity] = [:]
+    @ObservationIgnored private var tuiPins: [String: TUIPin] = [:]
+    /// When a sweep last guessed an unpinned session's TUI to be there; restarts its grace.
+    @ObservationIgnored private var tuiSeenAt: [String: Date] = [:]
     /// Per pinned session: consecutive sweeps that found its process gone.
     @ObservationIgnored private var tuiMisses: [String: Int] = [:]
     @ObservationIgnored private var sweeping = false
+
+    private struct TUIPin {
+        var identity: CodexTerminals.Identity
+        /// Proof (argv or rollout), not the creation-window match.
+        var exact: Bool
+    }
     /// What the Codex TUI check reads; tests replace it.
     @ObservationIgnored var codexSources: CodexTerminals.Sources = .live
 
@@ -269,59 +277,66 @@ final class SessionStore {
         guard !sweeping else { return }
         let tracked = sessions.values.filter(Liveness.tracksTUI)
         guard !tracked.isEmpty else { return }
-        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin, pinned: tuiPins[$0.id]) }
+        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin, pinned: tuiPins[$0.id]?.identity) }
         let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
         let sources = codexSources
         let deliver = metadataDelivery
         sweeping = true
         metadataWork {
-            let verdicts = CodexTerminals.sweep(probes, sources: sources)
+            let swept = CodexTerminals.sweep(probes, sources: sources)
             deliver { [weak self] in
                 self?.sweeping = false
-                guard let verdicts else {
+                guard let swept else {
                     // An unreadable table says nothing; it also breaks a run of misses.
                     for id in stamps.keys { self?.tuiMisses[id] = nil }
                     return
                 }
-                self?.applySweep(verdicts: verdicts, stamps: stamps, now: now)
+                self?.applySweep(swept, stamps: stamps, now: now)
             }
         }
     }
 
-    private func applySweep(verdicts: [String: CodexTerminals.Verdict], stamps: [String: Date], now: Date) {
+    private func applySweep(_ swept: CodexTerminals.Sweep, stamps: [String: Date], now: Date) {
         for (id, stamp) in stamps {
             // An event since the look began says the session is in use.
-            guard let s = sessions[id], s.updatedAt == stamp, let verdict = verdicts[id] else {
+            guard let s = sessions[id], s.updatedAt == stamp, let verdict = swept.verdicts[id] else {
                 tuiMisses[id] = nil
                 continue
             }
             switch verdict {
-            case .matched(let identity):
-                tuiPins[id] = identity
+            case .matched(let identity, let exact):
+                tuiPins[id] = TUIPin(identity: identity, exact: exact)
                 tuiMisses[id] = nil
             case .alive:
                 tuiMisses[id] = nil
+            case .seen:
+                tuiSeenAt[id] = now
+                tuiMisses[id] = nil
             case .gone:
                 tuiMisses[id, default: 0] += 1
-                if Liveness.tuiGone(s, misses: tuiMisses[id], now: now) { remove(id) }
+                if Liveness.tuiGone(s, misses: tuiMisses[id], lastSeen: nil, now: now) { remove(id) }
             case .unmatched:
-                if Liveness.tuiGone(s, misses: nil, now: now) { remove(id) }
+                if Liveness.tuiGone(s, misses: nil, lastSeen: tuiSeenAt[id], now: now) { remove(id) }
             }
         }
-        removeSupersededThreads()
+        removeSupersededThreads(sole: swept.soleTUI, stamps: stamps)
     }
 
-    /// `/new` or `/resume` inside a running TUI starts another thread in the same process. When a
-    /// newer thread is pinned to the same process, an older one that is waiting (your turn, ready)
-    /// is no longer that TUI's: it goes, silently. A working or waiting-on-you thread is left to
-    /// its own events.
-    private func removeSupersededThreads() {
-        let pinned = tuiPins.compactMap { id, identity in sessions[id].map { (identity, $0) } }
-        for group in Dictionary(grouping: pinned, by: \.0).values where group.count > 1 {
-            guard let newest = group.map(\.1.updatedAt).max() else { continue }
-            for (_, s) in group where s.updatedAt < newest && (s.phase == .yourTurn || s.phase == .idle) {
-                remove(s.id)
+    /// `/new` or `/resume` inside a running TUI starts another thread in the same process. An older
+    /// thread O goes, silently, when all hold: O is waiting (your turn, ready) and was pinned by
+    /// exact proof to a TUI that is the only one in its directory, and another Codex thread in
+    /// that directory was created after that TUI started and has an event later than O's last. A
+    /// working or needs-you row is never superseded, nor one whose pin was a guess.
+    private func removeSupersededThreads(sole: Set<String>, stamps: [String: Date]) {
+        for id in sole {
+            guard let old = sessions[id], old.updatedAt == stamps[id], let pin = tuiPins[id], pin.exact,
+                  old.phase == .yourTurn || old.phase == .idle else { continue }
+            let newer = sessions.values.contains { other in
+                other.id != id && other.agent == CodexHistory.agent && other.origin != .vscode
+                    && other.cwd == old.cwd && other.updatedAt > old.updatedAt
+                    && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > pin.identity.started } ?? false)
             }
+            if newer { remove(id) }
         }
     }
 
@@ -366,6 +381,7 @@ final class SessionStore {
         restored.remove(id)
         tuiPins[id] = nil
         tuiMisses[id] = nil
+        tuiSeenAt[id] = nil
         shellMisses[id] = nil
         branchRequests[id] = nil
         titleContexts[id] = nil
@@ -380,7 +396,10 @@ final class SessionStore {
 
 enum Liveness {
     static let idleExpiry: TimeInterval = 6 * 3600
-    /// How long after its last event a Codex session whose TUI was never found stays listed.
+    /// How long after its last event a Codex session whose TUI was never pinned stays listed.
+    /// A thread no sweep can tie to a TUI by argv or start time (`codex resume --last`, the
+    /// `/resume` picker) is one of these: it expires after this long waiting, and comes back with
+    /// its next prompt.
     static let tuiGrace: TimeInterval = 10 * 60
 
     /// Claude's pid is the session's own process. Codex's pid is a host shared by many threads,
@@ -410,15 +429,15 @@ enum Liveness {
     /// `ShellLiveness.missLimit`.
     static let tuiMissLimit = 2
 
-    /// Whether a TUI-tracked session is gone. `misses` is nil for a session no sweep has matched
-    /// to a TUI yet: it gets `tuiGrace` after the last event (the TUI may not be matchable), and
-    /// never while it is working or waiting on the owner (needs you, error). For a pinned session
-    /// `misses` counts the sweeps in a row that did not find its process, and only that decides,
-    /// whatever the phase: it is gone at `tuiMissLimit`.
-    static func tuiGone(_ s: AgentSession, misses: Int?, now: Date) -> Bool {
+    /// Whether a TUI-tracked session is gone. `misses` is nil for a session no sweep has pinned to
+    /// a TUI: it gets `tuiGrace` after its last event, or after the last sweep that guessed its TUI
+    /// was there (`lastSeen`), and never while it is working or waiting on the owner (needs you,
+    /// error). For a pinned session `misses` counts the sweeps in a row that did not find its
+    /// process, and only that decides, whatever the phase: it is gone at `tuiMissLimit`.
+    static func tuiGone(_ s: AgentSession, misses: Int?, lastSeen: Date? = nil, now: Date) -> Bool {
         if let misses { return misses >= tuiMissLimit }
         guard s.phase == .yourTurn || s.phase == .idle else { return false }
-        return now.timeIntervalSince(s.updatedAt) > tuiGrace
+        return now.timeIntervalSince(max(s.updatedAt, lastSeen ?? .distantPast)) > tuiGrace
     }
 
     static func processExists(_ pid: Int32) -> Bool {

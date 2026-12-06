@@ -77,8 +77,8 @@ enum CodexTerminals {
     /// How long after the thread's creation a TUI may have started and still be its TUI: the
     /// clocks of the two timestamps differ slightly.
     static let startSlack: TimeInterval = 5
-    /// How long after a thread's creation a TUI may have started and still be taken, by a guess,
-    /// as the thread's TUI when deciding whether the thread is alive.
+    /// How long after a thread's creation a TUI may have started and still be taken, by the
+    /// lone-TUI guess, as the thread's TUI when deciding whether the thread is alive.
     static let livenessStartLimit: TimeInterval = 10
     static let envKeys = ["TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "TERM_PROGRAM", "__CFBundleIdentifier"]
 
@@ -103,39 +103,77 @@ enum CodexTerminals {
 
     /// What one sweep learned about one thread.
     enum Verdict: Equatable {
-        /// A TUI was matched now: remember it.
-        case matched(Identity)
+        /// A TUI was matched with certainty now: pin it. `exact` is proof (argv or rollout); else
+        /// it was the one TUI in the directory that started when the thread was created.
+        case matched(Identity, exact: Bool)
         /// The pinned process is still in the table.
         case alive
+        /// A guess says a TUI is there (see `Match.lone`): alive this sweep, but never pinned.
+        case seen
         /// The pinned process is not in a readable table, and no exact proof names another TUI.
         case gone
         /// Never pinned and no TUI matches.
         case unmatched
     }
 
+    /// One look at the process table, answered for every probe.
+    struct Sweep: Equatable {
+        var verdicts: [String: Verdict]
+        /// Threads whose pinned or matched process is the only TUI in the thread's directory.
+        var soleTUI: Set<String>
+    }
+
+    /// How a thread was tied to a TUI when deciding whether it is alive.
+    enum Match: Equatable {
+        /// Its argv names the thread, or it holds the thread's rollout open.
+        case exact(Proc)
+        /// The one TUI in the thread's directory that started within `startWindow` before the
+        /// thread's creation (or `startSlack` after).
+        case window(Proc)
+        /// The only TUI in the directory, started no later than `livenessStartLimit` after the
+        /// thread's creation, with no lower bound (a `/new` in an old TUI). A guess: it keeps a
+        /// session alive for this sweep but never pins.
+        case lone(Proc)
+    }
+
     /// One read of the process table, answered for every probe. Nil when the table could not be
     /// read, so a failed read never counts as every TUI having gone. A pinned thread is alive while
     /// that exact process (pid and start time) is listed, whatever its argv shows now; the
     /// heuristic is never run again for it, only exact proof (the thread resumed in a new TUI).
-    /// An unpinned thread is matched with the rules of a jump, less the lone-TUI guess
-    /// (see `pick(forLiveness:)`).
-    static func sweep(_ probes: [Probe], sources: Sources = .live) -> [String: Verdict]? {
+    /// An unpinned thread is matched by `livenessMatch`.
+    static func sweep(_ probes: [Probe], sources: Sources = .live) -> Sweep? {
         guard let processes = sources.processes() else { return nil }
         let present = Set(processes.map(\.identity))
+        let tuis = processes.filter(isTUI)
         var verdicts: [String: Verdict] = [:]
+        var sole: Set<String> = []
         for probe in probes {
-            if let pin = probe.pinned, present.contains(pin) {
-                verdicts[probe.id] = .alive
-                continue
-            }
-            let lookup: Lookup = probe.pinned == nil ? .live(probe.origin) : .proofOnly
-            if let tui = pick(threadID: probe.id, cwd: probe.cwd, lookup: lookup, from: processes, forLiveness: true) {
-                verdicts[probe.id] = .matched(tui.identity)
-            } else {
-                verdicts[probe.id] = probe.pinned == nil ? .unmatched : .gone
-            }
+            let (verdict, tied) = judge(probe, present: present, tuis: tuis)
+            verdicts[probe.id] = verdict
+            if let tied, isOnlyTUI(tied, inDirectory: probe.cwd, of: tuis) { sole.insert(probe.id) }
         }
-        return verdicts
+        return Sweep(verdicts: verdicts, soleTUI: sole)
+    }
+
+    /// The verdict for one probe, and the process it is now tied to, if any.
+    private static func judge(_ probe: Probe, present: Set<Identity>, tuis: [Proc]) -> (Verdict, Identity?) {
+        if let pin = probe.pinned {
+            if present.contains(pin) { return (.alive, pin) }
+            // Its process is gone; only exact proof (resumed in another TUI) names a new one.
+            guard let named = exactProof(probe.id.lowercased(), in: tuis) else { return (.gone, nil) }
+            return (.matched(named.identity, exact: true), named.identity)
+        }
+        switch livenessMatch(threadID: probe.id, cwd: probe.cwd, origin: probe.origin, from: tuis) {
+        case .exact(let p)?: return (.matched(p.identity, exact: true), p.identity)
+        case .window(let p)?: return (.matched(p.identity, exact: false), p.identity)
+        case .lone?: return (.seen, nil)
+        case nil: return (.unmatched, nil)
+        }
+    }
+
+    private static func isOnlyTUI(_ identity: Identity, inDirectory cwd: String, of tuis: [Proc]) -> Bool {
+        let here = normalized(cwd)
+        return tuis.filter { normalized($0.cwd) == here }.map(\.identity) == [identity]
     }
 
     // MARK: Matching
@@ -144,32 +182,51 @@ enum CodexTerminals {
     /// the one holding the thread's rollout file open. Only a live CLI session goes on to guess:
     /// the TUI in its directory that started within `startWindow` before the thread was created
     /// (or `startSlack` after), else the one TUI left in that directory. Anything else gets nil,
-    /// because a wrong tab is worse than falling back to the app.
-    ///
-    /// `forLiveness` is for deciding whether a session is still alive, where a wrong match keeps
-    /// a dead session listed for good. The lone-TUI guess then needs the thread's creation time and
-    /// a TUI that started no more than `livenessStartLimit` after it: an unrelated TUI opened later
-    /// in the same directory is not this thread's.
-    static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc],
-                     forLiveness: Bool = false) -> Proc? {
+    /// because a wrong tab is worse than falling back to the app. For a jump; whether a session is
+    /// still alive is decided by the stricter `livenessMatch`.
+    static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc]) -> Proc? {
         let id = threadID.lowercased()
         let tuis = processes.filter(isTUI)
-        if let named = newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } }) { return named }
-        if let holder = newest(tuis.filter { holdsRollout($0, thread: id) }) { return holder }
+        if let proven = exactProof(id, in: tuis) { return proven }
         guard case .live(.cli) = lookup else { return nil }
-        let here = normalized(cwd)
-        let candidates = tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
-        let created = creationTime(ofThread: id)
-        if let created {
+        let candidates = sameDirectory(id, cwd: cwd, in: tuis)
+        if let created = creationTime(ofThread: id) {
             let earliest = created.addingTimeInterval(-startWindow)
             let latest = created.addingTimeInterval(startSlack)
             if let match = newest(candidates.filter { $0.started >= earliest && $0.started <= latest }) { return match }
         }
-        guard candidates.count == 1 else { return nil }
-        if forLiveness {
-            guard let created, candidates[0].started <= created.addingTimeInterval(livenessStartLimit) else { return nil }
-        }
-        return candidates[0]
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    /// How a live thread is tied to a TUI for the "is it still running" check, where a wrong tie
+    /// either keeps a dead session for good or, once pinned, removes a live one when the wrong TUI
+    /// closes. So it is stricter than a jump: exact proof; else, for a CLI thread with a
+    /// UUIDv7 id, the one TUI in its directory that started in the creation window (two or more in
+    /// the window cannot be told apart: no match); else the lone-TUI guess.
+    static func livenessMatch(threadID: String, cwd: String, origin: CodexOrigin, from tuis: [Proc]) -> Match? {
+        let id = threadID.lowercased()
+        if let proven = exactProof(id, in: tuis) { return .exact(proven) }
+        guard origin == .cli, let created = creationTime(ofThread: id) else { return nil }
+        let here = sameDirectory(id, cwd: cwd, in: tuis)
+        let earliest = created.addingTimeInterval(-startWindow)
+        let latest = created.addingTimeInterval(startSlack)
+        let inWindow = here.filter { $0.started >= earliest && $0.started <= latest }
+        if inWindow.count > 1 { return nil }
+        if let only = inWindow.first { return .window(only) }
+        guard here.count == 1, here[0].started <= created.addingTimeInterval(livenessStartLimit) else { return nil }
+        return .lone(here[0])
+    }
+
+    /// The TUI whose argv names the thread, else the one holding its rollout file open.
+    private static func exactProof(_ id: String, in tuis: [Proc]) -> Proc? {
+        newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } })
+            ?? newest(tuis.filter { holdsRollout($0, thread: id) })
+    }
+
+    /// The TUIs in the directory whose argv does not name some other thread.
+    private static func sameDirectory(_ id: String, cwd: String, in tuis: [Proc]) -> [Proc] {
+        let here = normalized(cwd)
+        return tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
     }
 
     private static func newest(_ procs: [Proc]) -> Proc? {
@@ -207,7 +264,7 @@ enum CodexTerminals {
         return parts.map(\.count) == [8, 4, 4, 4, 12] && parts.allSatisfy { $0.allSatisfy(\.isHexDigit) }
     }
 
-    private static func normalized(_ path: String) -> String {
+    static func normalized(_ path: String) -> String {
         (path as NSString).resolvingSymlinksInPath
     }
 

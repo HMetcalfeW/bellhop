@@ -54,17 +54,18 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(st.sessions["a"] != nil, "a live, working session was removed")
     }
 
-    // `codex resume old` then /new inside it: the old thread stays matched by argv forever. The
-    // new thread is proven on the same process by the rollout file it holds open.
+    // `codex resume old` then /new inside it: the old thread stays matched by argv forever. Real
+    // TUIs hold no rollout files open, so nothing but the process table and the events is known.
     @Test func resumedTUIKeepsOldThreadAliveAfterNew() {
         let table = Table()
-        table.procs = [tui(500, start: t0, argv: ["codex", "resume", "old"], holding: "new")]
+        let old = thread(at: at(-86_400), 1), new = thread(at: at(600), 2)
+        table.procs = [tui(500, start: at(-3600), argv: ["codex", "resume", old])]
         let st = makeStore(table)
-        st.ingest(agentEnvelope("Stop", session: "old", agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
-        st.ingest(agentEnvelope("Stop", session: "new", agent: "codex", ts: 2, pid: 900, cwd: "/work/app"))
-        for d in 1...3 { st.sweepCodexTerminals(now: at(Double(d) * 86_400)) }
-        #expect(st.sessions["old"] == nil, "stale your-turn row never leaves while the TUI runs another thread")
-        #expect(st.sessions["new"] != nil, "the thread the TUI is on stays")
+        st.ingest(agentEnvelope("Stop", session: old, agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
+        st.ingest(agentEnvelope("Stop", session: new, agent: "codex", ts: 700, pid: 900, cwd: "/work/app"))
+        st.sweepCodexTerminals(now: at(701))  // the sweep that follows `new`'s first event
+        #expect(st.sessions[old] == nil, "stale your-turn row never leaves while the TUI runs another thread")
+        #expect(st.sessions[new] != nil, "the thread the TUI is on stays")
     }
 
     // A dead thread whose directory holds one unrelated TUI is "found" and never expires.
@@ -211,21 +212,25 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
 @Suite struct CodexSupersededThreadTests {
     init() { _ = TestEnv.support }
 
-    private let old = thread(at: t0, 1)
+    private let old = thread(at: at(-86_400), 1)
     private let new = thread(at: at(600), 2)
+    /// `codex resume old`, the only TUI in the directory, started before `new` existed.
+    private var resumed: CodexTerminals.Proc { tui(500, start: at(-3600), argv: ["codex", "resume", old]) }
 
-    private func tuiOnNew(_ table: Table) {
-        table.procs = [tui(500, start: at(-3), argv: ["codex", "resume", old], holding: new)]
+    private func store(_ procs: [CodexTerminals.Proc], oldEvent: String = "Stop", newEvent: String = "Stop",
+                       newCwd: String = "/work/app", newTs: Double = 700) -> SessionStore {
+        let table = Table()
+        table.procs = procs
+        let store = makeStore(table)
+        store.ingest(event(oldEvent, old, ts: 1))
+        store.ingest(agentEnvelope(newEvent, session: new, agent: "codex", ts: newTs, pid: 900, cwd: newCwd))
+        return store
     }
 
-    @Test func theOlderThreadGoesSilentlyWhenANewerOneIsProvenOnTheSameProcess() {
-        let table = Table()
-        tuiOnNew(table)
-        let store = makeStore(table)
+    @Test func theOlderThreadGoesSilentlyWhenANewerOneAppearsInTheOnlyTUIsDirectory() {
+        let store = store([resumed])
         var removed: [String] = [], transitions = 0
         store.onRemove = { removed.append($0) }
-        store.ingest(event("Stop", old, ts: 1))
-        store.ingest(event("Stop", new, ts: 700))
         store.onTransition = { _, _ in transitions += 1 }
         store.sweepCodexTerminals(now: at(701))
         #expect(removed == [old])
@@ -233,29 +238,133 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(transitions == 0)
     }
 
+    @Test func aReadyOlderThreadGoesToo() {
+        let store = store([resumed], oldEvent: "SessionStart")
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] == nil)
+    }
+
     @Test func beforeTheNewerThreadExistsTheResumedOneStays() {
         let table = Table()
-        tuiOnNew(table)
+        table.procs = [resumed]
         let store = makeStore(table)
         store.ingest(event("Stop", old, ts: 1))
         for day in 1...3 { store.sweepCodexTerminals(now: at(Double(day) * 86_400)) }
         #expect(store.sessions[old] != nil)
     }
 
-    @Test func aWorkingOlderThreadIsLeftAlone() {
-        let table = Table()
-        tuiOnNew(table)
-        let store = makeStore(table)
-        store.ingest(event("UserPromptSubmit", old, ts: 1))
-        store.ingest(event("Stop", new, ts: 700))
+    @Test(arguments: ["UserPromptSubmit", "PermissionRequest"])
+    func aWorkingOrWaitingOnTheOwnerOlderThreadIsNeverSuperseded(event name: String) {
+        let store = store([resumed], oldEvent: name)
         store.sweepCodexTerminals(now: at(701))
         #expect(store.sessions[old] != nil)
     }
 
-    @Test func threadsOnDifferentProcessesDoNotSupersedeEachOther() {
+    @Test func aThreadWithNoLaterEventIsNotNewer() {
+        let store = store([resumed], newTs: 0.5)  // `new` last spoke before `old` did
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aThreadCreatedBeforeTheTUIStartedIsNotNewer() {
         let table = Table()
-        table.procs = [tui(500, start: at(-3), argv: ["codex", "resume", old]),
-                       tui(501, start: at(597), argv: ["codex", "resume", new])]
+        table.procs = [tui(500, start: at(1000), argv: ["codex", "resume", old])]  // `new` is older than it
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 1100))
+        store.sweepCodexTerminals(now: at(1101))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aNewerThreadInAnotherDirectoryDoesNotSupersede() {
+        let store = store([resumed], newCwd: "/work/other")
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aSecondTUIInTheDirectoryMeansNoSupersede() {
+        let store = store([resumed, tui(501, start: at(500))])
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aGuessedPinIsNeverSuperseded() {
+        // `old` was tied to its TUI by the creation window, not by proof.
+        let table = Table()
+        let oldID = thread(at: at(-86_400), 1)
+        table.procs = [tui(500, start: at(-86_400 - 3))]
+        let store = makeStore(table)
+        store.ingest(event("Stop", oldID, ts: 1))
+        store.ingest(event("Stop", new, ts: 700))
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[oldID] != nil)
+    }
+
+    @Test func aRolloutFdIsStillProofIfCodexEverHoldsOne() {
+        let table = Table()
+        table.procs = [tui(500, start: at(-3600), argv: ["codex"], holding: old)]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 700))
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] == nil)
+        #expect(store.sessions[new] != nil)
+    }
+}
+
+// MARK: - What a guess may and may not do
+
+@Suite struct CodexGuessTests {
+    init() { _ = TestEnv.support }
+
+    private let id = thread(at: t0)
+
+    // N3: two TUIs started 3 s apart, both in the thread's window. Taking the newest and pinning it
+    // forever removes a working session when the wrong one closes.
+    @Test func twoTUIsInTheWindowPinNothingAndAWorkingSessionIsKept() {
+        let table = Table()
+        let first = tui(500, start: at(-4)), second = tui(501, start: at(-1))
+        table.procs = [first, second]
+        let store = makeStore(table)
+        store.ingest(event("UserPromptSubmit", id, ts: 1))
+        for n in 0..<3 { store.sweepCodexTerminals(now: at(2 + Double(n))) }
+        #expect(store.sessions[id] != nil)
+        table.procs = []  // a "newest wins" guess would have pinned `second`, and removed the session as it closed
+        for n in 0..<4 { store.sweepCodexTerminals(now: at(10 + Double(n))) }
+        #expect(store.sessions[id] != nil, "never pinned, and working: nothing removes it")
+    }
+
+    @Test func twoTUIsInTheWindowLeaveAWaitingSessionToTheGrace() {
+        let table = Table()
+        table.procs = [tui(500, start: at(-4)), tui(501, start: at(-1))]
+        let store = makeStore(table)
+        store.ingest(event("Stop", id, ts: 1))
+        store.sweepCodexTerminals(now: at(2))
+        #expect(store.sessions[id] != nil)
+        store.sweepCodexTerminals(now: at(1 + Liveness.tuiGrace + 1))
+        #expect(store.sessions[id] == nil)
+    }
+
+    // N2: the lone-TUI guess says "alive now", nothing more.
+    @Test func theLoneGuessRestartsTheGraceButDoesNotPin() {
+        let table = Table()
+        table.procs = [tui(500, start: at(-3600))]
+        let store = makeStore(table)
+        store.ingest(event("Stop", id, ts: 1))
+        let g = Liveness.tuiGrace
+        store.sweepCodexTerminals(now: at(g + 100))  // 100 s past the grace: the guess keeps it
+        #expect(store.sessions[id] != nil)
+        table.procs = []
+        for n in 1...3 { store.sweepCodexTerminals(now: at(g + 100 + Double(n))) }
+        #expect(store.sessions[id] != nil, "not pinned: three misses in a row do not remove it")
+        store.sweepCodexTerminals(now: at(2 * g + 100 + 1))
+        #expect(store.sessions[id] == nil, "gone once the grace after the last sighting has passed")
+    }
+
+    @Test func aLoneGuessNeverSupersedesAnOlderThread() {
+        let table = Table()
+        let old = thread(at: at(-86_400), 1), new = thread(at: at(600), 2)
+        table.procs = [tui(500, start: at(-100_000))]  // plain `codex`: both threads can only be guessed
         let store = makeStore(table)
         store.ingest(event("Stop", old, ts: 1))
         store.ingest(event("Stop", new, ts: 700))

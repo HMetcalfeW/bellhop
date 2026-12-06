@@ -257,6 +257,17 @@ private final class Box<T> { var value: T; init(_ v: T) { value = v } }
         #expect(Liveness.tuiGone(s, misses: misses, now: t0.addingTimeInterval(since)) == gone)
     }
 
+    @Test func aSightingRestartsTheGraceOfAnUnpinnedSession() {
+        var s = session()
+        s.agent = "codex"
+        s.setPhase(.yourTurn, at: t0)
+        let seen = t0.addingTimeInterval(1000)
+        #expect(!Liveness.tuiGone(s, misses: nil, lastSeen: seen, now: seen.addingTimeInterval(Liveness.tuiGrace)))
+        #expect(Liveness.tuiGone(s, misses: nil, lastSeen: seen, now: seen.addingTimeInterval(Liveness.tuiGrace + 1)))
+        // A sighting does not matter to a pinned one.
+        #expect(Liveness.tuiGone(s, misses: 2, lastSeen: seen, now: seen))
+    }
+
     @Test func onlyTerminallessNonVSCodeCodexSessionsAreTUITracked() {
         var s = session()
         s.agent = "codex"
