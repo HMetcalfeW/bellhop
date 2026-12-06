@@ -1478,24 +1478,34 @@ private final class Rig {
 
 @Suite struct SettingsMetricsTests {
     @Test func theMainPageFitsWithoutScrolling() {
-        #expect(SettingsMetrics.mainHeight <= SettingsLayout.height)
+        #expect(SettingsMetrics.mainHeight + SettingsMetrics.pageFoot <= SettingsLayout.full)
         #expect(SettingsMetrics.mainHeight > 0)
     }
 
     @Test func theEditorFitsWithAndWithoutTheOverview() {
-        #expect(SettingsMetrics.clipHeight(showsOverview: true) <= SettingsLayout.height)
+        #expect(SettingsMetrics.clipHeight(showsOverview: true) <= SettingsLayout.full)
         #expect(SettingsMetrics.clipHeight(showsOverview: false) < SettingsMetrics.clipHeight(showsOverview: true))
     }
 
     @Test func thePickerKeepsARoomyList() {
         #expect(SettingsMetrics.pickerListHeight >= SettingsMetrics.rowHeight * 12)
-        #expect(SettingsMetrics.pickerListHeight < SettingsLayout.height)
+        #expect(SettingsMetrics.pickerListHeight < SettingsLayout.full)
+        // The segmented control and the field sit above it: the list starts at y 80.
+        #expect(SettingsMetrics.pickerListTop == 80)
     }
 
-    @Test func theMainPageIsFourHundredFortyAndTheEditorLeavesRoomForANotice() {
-        #expect(SettingsMetrics.mainHeight == 440)
-        #expect(SettingsMetrics.clipHeight(showsOverview: true) + SettingsMetrics.statusHeight + SettingsMetrics.sectionGap
-                <= SettingsLayout.height)
+    @Test func theMainPageIsFourHundredSeventyTwoAndTheFootMakesItTheFullBody() {
+        #expect(SettingsMetrics.mainHeight == 472)
+        #expect(SettingsMetrics.mainHeight + SettingsMetrics.pageFoot == SettingsLayout.full)
+        // The editor keeps room for a notice above its buttons.
+        #expect(SettingsMetrics.clipHeight(showsOverview: true) + SettingsMetrics.statusHeight <= SettingsLayout.full)
+    }
+
+    @Test func theTwoPageHeightsAre216And488() {
+        #expect(SettingsLayout.compact == 216)
+        #expect(SettingsLayout.full == 488)
+        #expect(SettingsLayout.height == SettingsLayout.full)
+        #expect(SettingsLayout.compact < SettingsLayout.full)
     }
 }
 
@@ -1516,8 +1526,8 @@ private final class Rig {
     }
 
     @Test func everyDemoStateBuildsItsModel() {
-        #expect(SettingsDemoState.allCases.count == 22)
-        #expect(Set(SettingsDemoState.allCases.map(\.fileName)).count == 22)
+        #expect(SettingsDemoState.allCases.count == 23)
+        #expect(Set(SettingsDemoState.allCases.map(\.fileName)).count == 23)
         for state in SettingsDemoState.allCases {
             let m = SettingsModel.demo(state)
             #expect(m.isShown, "\(state)")
@@ -1527,6 +1537,11 @@ private final class Rig {
         #expect(SettingsModel.demo(.clipLoading).draft?.loadingWaveform == true)
         #expect(SettingsModel.demo(.searchNone).search.results.isEmpty)
         #expect(SettingsModel.demo(.searchNone).status.text.isEmpty)
+        // A failed search: no list, no stale results, and the reason in the status line.
+        let failed = SettingsModel.demo(.searchFailed)
+        #expect(failed.search.phase == .failed && failed.search.results.isEmpty)
+        #expect(failed.status.isError && !failed.status.text.isEmpty)
+        #expect(failed.tab == .search)
         #expect(SettingsModel.demo(.mainOff).row(for: SoundSlot(bucket: "other", moment: .attention)).missing)
     }
 
@@ -1539,7 +1554,8 @@ private final class Rig {
     @Test func theLibraryAndSearchPagesHaveData() {
         let lib = SettingsModel.demo(route: .picker(codexFinished), tab: .library("appleMusic"))
         #expect(lib.libraryState("appleMusic").phase == .ready)
-        #expect(lib.visibleSongs("appleMusic").count == 8)
+        #expect(lib.visibleSongs("appleMusic").count == 11)
+        #expect(lib.libraryState("appleMusic").playlists.count == 6)
         #expect(lib.songNote("appleMusic", lib.visibleSongs("appleMusic")[5]) == "No preview")
         let search = SettingsModel.demo(route: .picker(codexFinished), tab: .search)
         #expect(search.search.results.count == 4)

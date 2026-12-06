@@ -48,6 +48,21 @@ private struct Pixels {
         return bad
     }
 
+    /// Pixels in `rect` (points, top-left origin) that are none of `allowed` (each channel within `tolerance`).
+    func outside(_ allowed: [(r: Int, g: Int, b: Int)], tolerance: Int = 3, in rect: CGRect) -> [String] {
+        var bad: [String] = []
+        for y in Int(rect.minY * scale)..<Int(rect.maxY * scale) {
+            for x in Int(rect.minX * scale)..<Int(rect.maxX * scale) {
+                let p = rgba(x, y)
+                let ok = p.a == 255 && allowed.contains {
+                    abs(Int(p.r) - $0.r) <= tolerance && abs(Int(p.g) - $0.g) <= tolerance && abs(Int(p.b) - $0.b) <= tolerance
+                }
+                if !ok { bad.append("(\(x),\(y))=\(p)") }
+            }
+        }
+        return bad
+    }
+
     /// Pixels in `rect` (points, top-left origin) that are not opaque #000000.
     func notBlack(in rect: CGRect) -> [String] {
         var bad: [String] = []
@@ -401,11 +416,21 @@ private let notchBody = [
         let size = SettingsView.bodySize(notch: notch)
         let left = (canvas.width - size.width) / 2
         // Both side strips, clear of the content, and the foot's right half, where the old gradient rose.
+        // The foot is the island's last 16 pt. The picker's list runs to the island's edge by design,
+        // so its foot holds rows; what it must not hold is a gradient (the rows are one flat fill).
         let leftStrip = CGRect(x: left + 2, y: notch.height, width: 6, height: size.height - notch.height - 22)
         let rightStrip = CGRect(x: left + size.width - 8, y: notch.height, width: 6, height: size.height - notch.height - 22)
-        let foot = CGRect(x: left + size.width - 200, y: size.height - 17, width: 200 - 22, height: 16)
-        for (name, rect) in [("left", leftStrip), ("right", rightStrip), ("foot", foot)] {
+        let foot = CGRect(x: left + size.width - 200, y: size.height - 16, width: 200 - 22, height: 15)
+        var regions = [("left", leftStrip), ("right", rightStrip)]
+        if case .picker = route {} else { regions.append(("foot", foot)) }
+        for (name, rect) in regions {
             #expect(px.notBlack(in: rect).isEmpty, "\(route) \(name): \(px.notBlack(in: rect).count) pixels")
+        }
+        // The picker's list runs to the island's edge, so its foot is rows: flat group fill, a row's
+        // hairline, or black. Anything between them is a fade or a gradient.
+        if case .picker = route {
+            let flat: [(r: Int, g: Int, b: Int)] = [(0, 0, 0), (28, 28, 30), (51, 51, 52)]
+            #expect(px.outside(flat, in: foot).isEmpty, "\(route) foot: \(px.outside(flat, in: foot).prefix(3))")
         }
     }
 }

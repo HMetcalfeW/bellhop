@@ -27,14 +27,16 @@ enum SettingsAction: Hashable {
     case playDraft, saveDraft
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
-    /// cannot be clicked. The gear, Back, tabs, the Songs/Playlists switch and buttons are not.
+    /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
+    /// and its second link (Disconnect, say) scroll with the songs, so `.libraryPlaylists` and
+    /// `.libraryAction` are rows.
     var inList: Bool {
         switch self {
         case .choose, .clipTone, .chooseFile, .deleteClip,
-             .libraryPlaylist, .libraryMore, .librarySong, .searchResult:
+             .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction, .searchResult:
             true
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
-             .librarySongs, .libraryPlaylists, .libraryAction,
+             .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft:
             false
         }
@@ -42,6 +44,10 @@ enum SettingsAction: Hashable {
 }
 
 enum SettingsLayout {
-    /// The settings body under the notch, the same for every route.
-    static let height: CGFloat = 480
+    /// The settings body under the notch for the short pages (the menu's: WP3).
+    static let compact: CGFloat = 216
+    /// The settings body under the notch for Sounds, the picker and the editor.
+    static let full: CGFloat = 488
+    /// Every route is still one height until the menu pages arrive.
+    static var height: CGFloat { full }
 }

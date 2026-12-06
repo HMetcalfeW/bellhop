@@ -294,11 +294,12 @@ private func unreadable(in dir: URL) -> [URL] {
 
     static let rows: [SettingsAction] = [
         .choose(.none), .choose(.builtin("system/Hero")), .clipTone("system/Hero"), .chooseFile,
-        .deleteClip("A"), .libraryPlaylist("P"), .libraryMore, .librarySong("S"), .searchResult(0),
+        .deleteClip("A"), .libraryPlaylists, .libraryPlaylist("P"), .libraryMore, .librarySong("S"), .libraryAction("x"),
+        .searchResult(0),
     ]
     static let controls: [SettingsAction] = [
         .open, .back, .toggleEnabled, .editSlot(slot), .playSlot(slot), .resetSlot(slot),
-        .tab(.builtin), .tab(.library("music")), .librarySongs, .libraryPlaylists, .libraryAction("x"),
+        .tab(.builtin), .tab(.library("music")), .librarySongs,
         .submitSearch, .openStore("u"), .playDraft, .saveDraft,
     ]
 
@@ -314,6 +315,6 @@ private func unreadable(in dir: URL) -> [URL] {
     }
 
     @Test func settingsBodyIsOneFixedHeight() {
-        #expect(SettingsLayout.height == 480)
+        #expect(SettingsLayout.height == 488)
     }
 }

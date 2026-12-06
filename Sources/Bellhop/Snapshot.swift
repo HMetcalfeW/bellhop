@@ -330,7 +330,8 @@ enum Snapshot {
 }
 
 extension Snapshot {
-    /// The settings pages and their states, each `SettingsView` in the island's surface at the settings size.
+    /// The settings pages and their states, each `SettingsView` in the island's surface at the settings size,
+    /// then the kit sheet: every piece of the settings kit once.
     @MainActor static func writeSettingsShots(_ out: URL) {
         for shot in SettingsDemoState.allCases {
             let ui = IslandUI()
@@ -350,6 +351,7 @@ extension Snapshot {
             .environment(\.bellhopSnapshot, true)
             write(view, out.appendingPathComponent("\(shot.fileName).png"))
         }
+        write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
     }
 }
 
