@@ -439,3 +439,159 @@ private func uuid7(at date: Date) -> String {
         #expect(lookup.calls.isEmpty)
     }
 }
+
+@Suite struct CodexTerminalsSweepTests {
+    private func sources(_ procs: [CodexTerminals.Proc]?, reads: Box? = nil) -> CodexTerminals.Sources {
+        CodexTerminals.Sources(processes: { reads?.n += 1; return procs }, parents: { [:] }, appBundle: { _ in nil }, environment: { _ in nil })
+    }
+
+    final class Box { var n = 0 }
+
+    @Test func reportsWhichThreadsHaveATUIFromOneRead() {
+        let reads = Box()
+        let probes = [
+            CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli),
+            CodexTerminals.Probe(id: threadA, cwd: "/elsewhere", origin: .unknown),
+            CodexTerminals.Probe(id: "019a-b", cwd: "/nowhere", origin: .cli),
+        ]
+        let first = tui(1, start: -2)
+        let second = tui(2, tty: "ttys004", start: 0, cwd: "/else", argv: ["codex", "resume", threadA])
+        let found = CodexTerminals.sweep(probes, sources: sources([first, second], reads: reads))?.verdicts
+        #expect(found == [threadB: .matched(first.identity, exact: false), threadA: .matched(second.identity, exact: true), "019a-b": .unmatched])
+        #expect(reads.n == 1)
+    }
+
+    @Test func noTUIAtAllMeansNothingMatches() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        #expect(CodexTerminals.sweep([probe], sources: sources([]))?.verdicts == [threadB: .unmatched])
+        // A daemon or a process without a terminal is not a TUI.
+        let daemon = tui(9, tty: "", start: -2, argv: ["codex", "app-server"])
+        #expect(CodexTerminals.sweep([probe], sources: sources([daemon]))?.verdicts == [threadB: .unmatched])
+    }
+
+    @Test func anUnreadableTableIsNotTheSameAsNoTUI() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        #expect(CodexTerminals.sweep([probe], sources: sources(nil))?.verdicts == nil)
+        #expect(CodexTerminals.locate(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), sources: sources(nil)) == nil)
+    }
+
+    @Test func anUnpinnedSweepUsesTheJumpsRules() {
+        // Same window as a jump: 10 s before the thread's creation counts, 12 s does not, and
+        // only a CLI session may be found by it.
+        let cli = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        let vscode = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .vscode)
+        let near = tui(1, start: -9)
+        #expect(CodexTerminals.sweep([cli], sources: sources([near]))?.verdicts == [threadB: .matched(near.identity, exact: false)])
+        #expect(CodexTerminals.sweep([cli], sources: sources([tui(1, start: -12), tui(2, tty: "ttys004", start: -3600)]))?.verdicts == [threadB: .unmatched])
+        #expect(CodexTerminals.sweep([vscode], sources: sources([tui(1, start: -2)]))?.verdicts == [threadB: .unmatched])
+        // An open rollout is proof whatever the origin or directory.
+        var holder = tui(3, tty: "ttys006", start: -7200, cwd: "/elsewhere")
+        holder.openFiles = [rollout(threadB)]
+        #expect(CodexTerminals.sweep([vscode], sources: sources([holder]))?.verdicts == [threadB: .matched(holder.identity, exact: true)])
+    }
+
+    @Test func noProbesNeedNoMatching() {
+        #expect(CodexTerminals.sweep([], sources: sources([]))?.verdicts == [:])
+    }
+
+    // MARK: Pinned
+
+    @Test func aPinnedThreadIsAliveWhileThatExactProcessIsListed() {
+        let pinned = tui(1, start: -2)
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli, pinned: pinned.identity)
+        // Other TUIs in the directory change nothing, and the heuristic is not re-run.
+        let crowd = [pinned, tui(2, tty: "ttys004", start: 600), tui(3, tty: "ttys005", start: -1)]
+        #expect(CodexTerminals.sweep([probe], sources: sources(crowd))?.verdicts == [threadB: .alive])
+        // Not even a cwd that no longer matches.
+        var moved = pinned
+        moved.cwd = "/somewhere/else"
+        #expect(CodexTerminals.sweep([probe], sources: sources([moved]))?.verdicts == [threadB: .alive])
+    }
+
+    @Test func aPinnedThreadIsGoneWhenItsProcessIsNotListedOrThePidWasReused() {
+        let pinned = tui(1, start: -2)
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli, pinned: pinned.identity)
+        #expect(CodexTerminals.sweep([probe], sources: sources([]))?.verdicts == [threadB: .gone])
+        var reused = pinned  // the same pid, started later: another process
+        reused.started = pinned.started.addingTimeInterval(3600)
+        #expect(CodexTerminals.sweep([probe], sources: sources([reused]))?.verdicts == [threadB: .gone])
+        // A TUI the heuristic would pick does not rescue it.
+        #expect(CodexTerminals.sweep([probe], sources: sources([tui(2, tty: "ttys004", start: -1)]))?.verdicts == [threadB: .gone])
+    }
+
+    @Test func aPinnedThreadResumedInANewTUIIsFoundByExactProof() {
+        let pinned = tui(1, start: -2)
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli, pinned: pinned.identity)
+        let resumed = tui(5, tty: "ttys007", start: 3600, argv: ["codex", "resume", threadB])
+        #expect(CodexTerminals.sweep([probe], sources: sources([resumed]))?.verdicts == [threadB: .matched(resumed.identity, exact: true)])
+    }
+
+    @Test func aProcessWhoseArgvCannotBeReadStillExists() {
+        let pinned = tui(1, start: -2)
+        var unreadable = pinned
+        unreadable.argv = []
+        unreadable.describable = false
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli, pinned: pinned.identity)
+        #expect(CodexTerminals.sweep([probe], sources: sources([unreadable]))?.verdicts == [threadB: .alive])
+        // But it is nobody's TUI: it cannot be matched.
+        let fresh = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        #expect(CodexTerminals.sweep([fresh], sources: sources([unreadable]))?.verdicts == [threadB: .unmatched])
+        #expect(!CodexTerminals.isTUI(unreadable))
+    }
+
+    // MARK: Liveness is stricter than a jump
+
+    @Test func theLoneTUIGuessKeepsAThreadAliveButNeverPinsIt() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        // Older than the thread, whatever by how much: a /new inside it.
+        #expect(CodexTerminals.sweep([probe], sources: sources([tui(1, start: -3600)]))?.verdicts == [threadB: .seen])
+        #expect(CodexTerminals.sweep([probe], sources: sources([tui(1, start: -12)]))?.verdicts == [threadB: .seen])
+        // Up to 10 s after the creation; later is an unrelated TUI.
+        #expect(CodexTerminals.sweep([probe], sources: sources([tui(2, start: 5.5)]))?.verdicts == [threadB: .seen])
+        #expect(CodexTerminals.sweep([probe], sources: sources([tui(2, start: 11)]))?.verdicts == [threadB: .unmatched])
+        // Jumps keep the guess.
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: [tui(2, start: 11)])?.pid == 2)
+    }
+
+    @Test func theLoneTUIGuessNeedsExactlyOneTUIInTheDirectory() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        let two = [tui(1, start: -3600), tui(2, tty: "ttys004", start: -7200)]
+        #expect(CodexTerminals.sweep([probe], sources: sources(two))?.verdicts == [threadB: .unmatched])
+        let other = [tui(1, start: -3600), tui(2, tty: "ttys004", start: -7200, cwd: "/elsewhere")]
+        #expect(CodexTerminals.sweep([probe], sources: sources(other))?.verdicts == [threadB: .seen])
+        let namesAnother = tui(3, start: -3600, argv: ["codex", "resume", threadA])
+        #expect(CodexTerminals.sweep([probe], sources: sources([namesAnother]))?.verdicts == [threadB: .unmatched])
+    }
+
+    @Test func theLoneTUIGuessNeedsACreationTimeForLiveness() {
+        let probe = CodexTerminals.Probe(id: "019a-b", cwd: "/work/app", origin: .cli)
+        #expect(CodexTerminals.sweep([probe], sources: sources([tui(1, start: 0)]))?.verdicts == ["019a-b": .unmatched])
+        #expect(CodexTerminals.pick(threadID: "019a-b", cwd: "/work/app", lookup: .live(.cli), from: [tui(1, start: 0)])?.pid == 1)
+    }
+
+    @Test func twoTUIsStartedTogetherCannotBeToldApartSoNeitherIsPinned() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        let pair = [tui(1, start: -4), tui(2, tty: "ttys004", start: -1)]  // 3 s apart, both in the window
+        #expect(CodexTerminals.sweep([probe], sources: sources(pair))?.verdicts == [threadB: .unmatched])
+        // A jump still takes the newest of them.
+        #expect(CodexTerminals.pick(threadID: threadB, cwd: "/work/app", lookup: .live(.cli), from: pair)?.pid == 2)
+        // One in the window and another long before it: the one in the window is it.
+        let one = tui(3, tty: "ttys005", start: -2)
+        let old = tui(4, tty: "ttys006", start: -3600)
+        #expect(CodexTerminals.sweep([probe], sources: sources([old, one]))?.verdicts == [threadB: .matched(one.identity, exact: false)])
+    }
+
+    @Test func aTUIIsTheSoleOneOnlyWhenNoOtherTUIIsInTheDirectory() {
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        let mine = tui(1, start: -2, argv: ["codex", "resume", threadB])
+        #expect(CodexTerminals.sweep([probe], sources: sources([mine]))?.soleTUI == [threadB])
+        let busy = [mine, tui(2, tty: "ttys004", start: 100)]
+        #expect(CodexTerminals.sweep([probe], sources: sources(busy))?.soleTUI == [])
+        let elsewhere = [mine, tui(2, tty: "ttys004", start: 100, cwd: "/elsewhere")]
+        #expect(CodexTerminals.sweep([probe], sources: sources(elsewhere))?.soleTUI == [threadB])
+        // A pinned thread counts too.
+        let pinned = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli, pinned: mine.identity)
+        #expect(CodexTerminals.sweep([pinned], sources: sources([mine]))?.soleTUI == [threadB])
+        #expect(CodexTerminals.sweep([pinned], sources: sources(busy))?.soleTUI == [])
+    }
+}

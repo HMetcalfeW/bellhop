@@ -108,6 +108,8 @@ private enum Files {
         ("codex-tui", CodexOrigin.cli), ("codex_cli_rs", .cli), ("codex-cli", .cli), ("Codex-TUI", .cli),
         ("codex_vscode", .vscode), ("codex-vscode", .vscode), ("VSCode", .vscode),
         ("codex_exec", .cli), ("Codex-Exec", .cli), ("", .unknown), ("something", .unknown),
+        // Only the codex exec originator is the CLI; a name that merely contains "exec" is not.
+        ("my_executor", .unknown), ("vendor-exec-runner", .unknown), ("codex_exec_rs", .cli),
     ])
     func originatorMapsToAnOrigin(_ originator: String, _ expected: CodexOrigin) {
         #expect(CodexOrigin(originator: originator) == expected)
@@ -368,6 +370,9 @@ private enum Files {
         _ = lookup
     }
 
+    // The deferral's timer fires on the main queue, so these run there too: `calls` and `jobs` are
+    // never touched from two threads.
+    @MainActor
     @Test func aJumpStuckBehindSlowOriginMetadataGoesAheadAfterTheLimit() async {
         var jobs: [() -> Void] = []
         let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
@@ -385,6 +390,7 @@ private enum Files {
         #expect(calls == 1)
     }
 
+    @MainActor
     @Test func aJumpDeliveredBeforeTheLimitRunsOnceAndAReplacedSessionNeverJumps() async throws {
         var jobs: [() -> Void] = []
         let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })

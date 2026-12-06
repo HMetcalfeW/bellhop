@@ -128,11 +128,17 @@ struct AgentSession: Identifiable, Equatable {
         cwd.isEmpty ? "session" : (cwd as NSString).lastPathComponent
     }
 
+    /// Whether the hook ran under a terminal. A Codex hook in the shared app-server daemon has none.
+    var hasTerminal: Bool {
+        guard let tty, !tty.isEmpty else { return false }
+        return !tty.allSatisfy { $0 == "?" }
+    }
+
     /// Where a Codex session runs. A session with a terminal and no rollout read yet is the CLI.
     var origin: CodexOrigin {
         guard agent == CodexHistory.agent else { return .unknown }
         let known = CodexOrigin(originator: originator)
-        guard known == .unknown, originator == nil, let tty, !tty.isEmpty, !tty.allSatisfy({ $0 == "?" }) else { return known }
+        guard known == .unknown, originator == nil, hasTerminal else { return known }
         return .cli
     }
 

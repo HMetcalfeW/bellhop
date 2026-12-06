@@ -39,7 +39,7 @@ import Testing
         #expect(InteractionPolicy.click(input(.peek, target: row, since: 0.1)) == .none)
     }
 
-    @Test(arguments: [IslandTarget.jump("a"), .resume("b"), .installHooks, .showMore, .settings(.open)])
+    @Test(arguments: [IslandTarget.jump("a"), .resume("b"), .installHooks, .showMore, .historyToggle, .dismiss("a"), .settings(.open)])
     func everyRowKindPerformsAfterTheGuard(target: IslandTarget) {
         #expect(InteractionPolicy.click(input(.expanded, target: target, since: 0.3)) == .perform(target))
         #expect(InteractionPolicy.click(input(.expanded, target: target, since: nil)) == .perform(target))
@@ -59,6 +59,24 @@ import Testing
         #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), since: 0.1)) == .none)
         #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), since: 0.3)) == .perform(.settings(.open)))
         #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), count: 2, since: 5)) == .perform(.settings(.open)))
+    }
+
+    @Test func theDismissButtonFollowsTheRowGuardAndTheClickCount() {
+        let x = IslandTarget.dismiss("a")
+        #expect(InteractionPolicy.click(input(.expanded, target: x, since: 0.1)) == .none)  // the 250 ms open guard
+        #expect(InteractionPolicy.click(input(.expanded, target: x, since: 0.24)) == .none)
+        #expect(InteractionPolicy.click(input(.expanded, target: x, count: 2, since: 5)) == .none)  // a double click
+        #expect(InteractionPolicy.click(input(.expanded, target: x, count: 3, since: 5)) == .none)
+        #expect(InteractionPolicy.click(input(.expanded, target: x, since: 0.26)) == .perform(x))
+        #expect(InteractionPolicy.click(input(.peek, target: x, since: 0.1)) == .none)
+        #expect(InteractionPolicy.click(input(.collapsed, target: x, since: 5)) == .expand)  // collapsed, any click opens
+    }
+
+    @Test func theHistoryToggleFollowsTheRowGuardAndTheClickCount() {
+        let t = IslandTarget.historyToggle
+        #expect(InteractionPolicy.click(input(.expanded, target: t, since: 0.1)) == .none)
+        #expect(InteractionPolicy.click(input(.expanded, target: t, count: 2, since: 5)) == .none)
+        #expect(InteractionPolicy.click(input(.expanded, target: t, since: 0.3)) == .perform(t))
     }
 
     @Test func doubleClickOnARowIsIgnored() {

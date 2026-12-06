@@ -11,6 +11,8 @@ enum KeyAction: Equatable {
     case activate
     /// Perform the nth live (jump) row, counting from zero: "1" is `jumpIndex(0)`.
     case jumpIndex(Int)
+    /// Remove the highlighted live session.
+    case remove
 }
 
 /// Pure keyboard decisions (plan 3.2). The controller reads keys and rows; this decides.
@@ -20,6 +22,8 @@ enum KeyPolicy {
     static let down = 125
     static let returnKey = 36
     static let enterKey = 76  // the keypad's
+    static let delete = 51  // the key labelled delete or backspace
+    static let forwardDelete = 117
 
     static func action(keyCode: Int, characters: String?) -> KeyAction {
         switch keyCode {
@@ -27,6 +31,7 @@ enum KeyPolicy {
         case up: return .move(-1)
         case down: return .move(1)
         case returnKey, enterKey: return .activate
+        case delete, forwardDelete: return .remove
         default: break
         }
         guard let characters, characters.count == 1, let digit = characters.first?.wholeNumberValue,
@@ -55,8 +60,8 @@ enum KeyPolicy {
     /// Whether the arrow keys can reach this row or recovery action.
     static func isRow(_ t: IslandTarget) -> Bool {
         switch t {
-        case .jump, .resume, .installHooks, .showMore, .retryJump, .automationSettings, .dismissJumpRecovery: true
-        case .open, .settings: false
+        case .jump, .resume, .installHooks, .showMore, .historyToggle, .retryJump, .automationSettings, .dismissJumpRecovery: true
+        case .open, .settings, .dismiss: false
         }
     }
 

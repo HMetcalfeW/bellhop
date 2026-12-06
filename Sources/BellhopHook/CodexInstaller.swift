@@ -100,7 +100,7 @@ enum CodexInstaller {
     }
 
     static func installedCount(_ doc: [String: Any]) -> Int {
-        Installer.installedEvents(in: doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex").count
+        Installer.installedEvents(in: doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex", exact: true).count
     }
 
     /// Writes `doc` unless it already equals what is on disk; backs the old file up first.

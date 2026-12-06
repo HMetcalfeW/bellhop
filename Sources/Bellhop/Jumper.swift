@@ -19,6 +19,8 @@ enum JumpLog {
         case .resume(let id)?: "resume(\(id))"
         case .installHooks?: "installHooks"
         case .showMore?: "showMore"
+        case .historyToggle?: "historyToggle"
+        case .dismiss(let id)?: "dismiss(\(id))"
         case .settings?: "settings"
         case .retryJump?: "retryJump"
         case .automationSettings?: "automationSettings"
