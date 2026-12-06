@@ -13,7 +13,7 @@ enum CodexOrigin: Equatable {
         if o.contains("vscode") {
             self = .vscode
         } else if o.hasPrefix("codex_cli") || o.hasPrefix("codex-cli") || o.hasSuffix("-tui") || o.hasSuffix("_tui")
-            || o.contains("exec") {
+            || o.hasPrefix("codex_exec") || o.hasPrefix("codex-exec") {
             self = .cli
         } else {
             self = .unknown

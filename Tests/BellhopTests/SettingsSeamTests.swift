@@ -60,7 +60,7 @@ private let sampleActions: [SettingsAction] = [
 
 @Suite struct TargetInListTests {
     @Test func sessionRowsAreInTheList() {
-        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore] { #expect(t.inList) }
+        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore, .historyToggle, .dismiss("a")] { #expect(t.inList) }
     }
 
     @Test func theNotchTargetIsNot() {
@@ -229,10 +229,11 @@ private let sampleActions: [SettingsAction] = [
         #expect(rig.controller.ui.mode == .expanded)
     }
 
-    @Test func withoutTheClosureTheGearStillOpensTheMenu() {
+    @Test func withoutTheClosureTheGearDoesNotPopTheMenu() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
-        #expect(rig.menus.value.count == 1)
+        #expect(rig.menus.value.isEmpty)
+        #expect(!rig.controller.ui.settingsOpen)
         #expect(rig.controller.ui.mode == .expanded)
     }
 

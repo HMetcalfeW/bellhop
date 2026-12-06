@@ -108,6 +108,8 @@ private enum Files {
         ("codex-tui", CodexOrigin.cli), ("codex_cli_rs", .cli), ("codex-cli", .cli), ("Codex-TUI", .cli),
         ("codex_vscode", .vscode), ("codex-vscode", .vscode), ("VSCode", .vscode),
         ("codex_exec", .cli), ("Codex-Exec", .cli), ("", .unknown), ("something", .unknown),
+        // Only the codex exec originator is the CLI; a name that merely contains "exec" is not.
+        ("my_executor", .unknown), ("vendor-exec-runner", .unknown), ("codex_exec_rs", .cli),
     ])
     func originatorMapsToAnOrigin(_ originator: String, _ expected: CodexOrigin) {
         #expect(CodexOrigin(originator: originator) == expected)
@@ -368,6 +370,9 @@ private enum Files {
         _ = lookup
     }
 
+    // The deferral's timer fires on the main queue, so these run there too: `calls` and `jobs` are
+    // never touched from two threads.
+    @MainActor
     @Test func aJumpStuckBehindSlowOriginMetadataGoesAheadAfterTheLimit() async {
         var jobs: [() -> Void] = []
         let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
@@ -385,6 +390,7 @@ private enum Files {
         #expect(calls == 1)
     }
 
+    @MainActor
     @Test func aJumpDeliveredBeforeTheLimitRunsOnceAndAReplacedSessionNeverJumps() async throws {
         var jobs: [() -> Void] = []
         let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
@@ -459,23 +465,36 @@ private enum Files {
         return rec
     }
 
-    @Test func aCLISessionWithoutATtyNeverOpensVSCode() {
-        let rec = recorder()
-        Jumper.jump(to: live(originator: "codex-tui", env: ["TERM_PROGRAM": "iTerm.app"]), io: rec.io)
-        #expect(rec.urls.isEmpty)
-        #expect(rec.apps.map(\.bundle) == ["com.googlecode.iterm2"])  // the terminal named by its env
+    private func io(_ rec: JumpRecorder, found: CodexTerminals.Terminal?) -> JumpIO {
+        var io = rec.io
+        io.locateCodex = { _, _, _, done in done(found) }
+        return io
     }
 
-    @Test func aCLISessionWithNoTerminalInfoActivatesTerminal() {
+    @Test func aCLISessionWithoutATUINeverOpensVSCodeOrTheApp() {
         let rec = recorder()
-        Jumper.jump(to: live(originator: "codex-tui"), io: rec.io)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(originator: "codex-tui", env: ["TERM_PROGRAM": "iTerm.app"]), io: io(rec, found: nil)) {
+            outcomes.append($0)
+        }
         #expect(rec.urls.isEmpty)
-        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
+        #expect(rec.apps.isEmpty)
+        #expect(outcomes == [.codexTerminalClosed])
     }
 
-    @Test func aCLISessionWithATtyStillTakesTheTerminalPath() {
+    @Test func aCLISessionWithNoTerminalInfoAndNoTUIOffersResume() {
         let rec = recorder()
-        Jumper.jump(to: live(originator: nil, tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(originator: "codex-tui"), io: io(rec, found: nil)) { outcomes.append($0) }
+        #expect(rec.urls.isEmpty)
+        #expect(rec.apps.isEmpty)
+        #expect(outcomes == [.codexTerminalClosed])
+    }
+
+    @Test func aCLISessionWithItsTUIFoundTakesTheTerminalPath() {
+        let rec = recorder()
+        let found = CodexTerminals.Terminal(pid: 9, tty: "ttys004", bundle: "com.apple.Terminal")
+        Jumper.jump(to: live(originator: nil, tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: io(rec, found: found))
         #expect(rec.urls.isEmpty)
         #expect(rec.runs.count == 1)
         #expect(rec.runs[0].args[1].contains("/dev/ttys004"))

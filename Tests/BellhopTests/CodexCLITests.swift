@@ -257,21 +257,29 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
     @Test func aCodexSessionWithATtyJumpsToItsTerminalNotVSCode() {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        Jumper.jump(to: codexSession(tty: "ttys007", env: ["TERM_PROGRAM": "iTerm.app"]), io: rec.io)
+        var io = rec.io
+        io.locateCodex = { _, _, _, done in
+            done(CodexTerminals.Terminal(pid: 9, tty: "ttys007", bundle: "com.googlecode.iterm2"))
+        }
+        Jumper.jump(to: codexSession(tty: "ttys007", env: ["TERM_PROGRAM": "iTerm.app"]), io: io)
         #expect(rec.urls.isEmpty)
         #expect(rec.runs.count == 1)
         #expect(rec.runs[0].args[1].contains("/dev/ttys007"))
         #expect(rec.runs[0].args[1].contains("iTerm"))
     }
 
-    @Test func aLiveCodexExecSessionWithoutATtyTakesTheTerminalPathNotVSCode() {
+    @Test func aLiveCodexExecSessionWithoutATUIActivatesTheTerminalNotVSCode() {
         var s = codexSession(tty: nil, env: [:])
         s.originator = "codex_exec"
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        Jumper.jump(to: s, io: rec.io)
+        var io = rec.io
+        io.locateCodex = { _, _, _, done in done(nil) }
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: s, io: io) { outcomes.append($0) }
         #expect(rec.urls.isEmpty)
         #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
+        #expect(outcomes == [nil])
     }
 
     @Test func aCodexSessionWithAnEmptyTtyStillOpensTheExtension() {

@@ -49,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         history.start()
         store.onRemove = { [weak self] id in
             self?.history.refresh(touched: id)
-            self?.island?.reconcilePeek(after: id)
+            self?.island?.sessionRemoved(id)
         }
 
         let island = IslandController(store: store, history: history)

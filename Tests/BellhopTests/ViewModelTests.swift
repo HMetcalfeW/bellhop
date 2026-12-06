@@ -120,8 +120,7 @@ import Testing
 
         #expect(s.phase == .working)
         #expect(RowText.activity(s) == RowText.Activity(verb: "2 agents working"))
-        #expect(s.phase.tintHex == Theme.skyHex)  // blue, not the your-turn green
-        #expect(s.phase.swatch.name == Theme.blueHour.name)
+        #expect(s.phase.tintHex == Theme.workingHex)  // blue, not the your-turn green
         #expect(RowText.headerRight(sessions) == RowText.HeaderCount(text: "1 working", phase: .working))
         #expect(store.runningSubagentTotal == 2)
         #expect(RowText.headerLeft(sessionCount: sessions.count, agents: store.runningSubagentTotal) == "1 session · 2 agents")
@@ -294,13 +293,6 @@ import Testing
         #expect(!"\(groups[0].sessions.count)".hasPrefix("0"))
     }
 
-    @Test func metaIsDimmerAtRestBrighterOnHoverAndLiftedForIncreasedContrast() {
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: false) == 0.5)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: false) == 0.6)
-        #expect(RowText.metaOpacity(hot: false, increasedContrast: true) == 0.65)
-        #expect(RowText.metaOpacity(hot: true, increasedContrast: true) == 0.65)
-    }
-
     // MARK: Row freeze
 
     private func sessions(_ ids: [(String, Phase)]) -> [AgentSession] {
@@ -471,12 +463,12 @@ import Testing
         let hist = (0..<3).map { HistoryEntry(id: "h\($0)", cwd: "/tmp/p", title: "T\($0)", lastActive: at(Double($0))) }
         func expected(_ groups: [SessionGroup], frozen: FrozenOrder? = nil) -> CGFloat {
             let blocks = groups.map { Metrics.sectionHeader + $0.sessions.map { Metrics.rowHeight($0, frozen: frozen) }.reduce(0, +) }
-                + [Metrics.sectionHeader + 3 * Metrics.historyRow]
+                + [Metrics.historyRow + 3 * Metrics.historyRow]  // the toggle row heads the open history
             return Metrics.listPadTop + blocks.reduce(0, +) + CGFloat(blocks.count - 1) * Metrics.sectionGap + Metrics.listPadBottom
         }
-        let live = Metrics.contentHeight(list, hist, hooksInstalled: true)
+        let live = Metrics.contentHeight(list, hist, hooksInstalled: true, historyOpen: true)
         #expect(live == expected(Metrics.groups(list)))
-        let literal: CGFloat = 4 + 106 + 104 + 84 + 116 + 18 + 6  // pad, four blocks, three gaps, pad
+        let literal: CGFloat = 4 + 106 + 104 + 84 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
         #expect(live == literal)
 
         // Frozen with the sections the rows had before their phases changed.
@@ -485,7 +477,7 @@ import Testing
         frozenSource[2].phase = .working
         let frozen = FrozenOrder(Metrics.groups(frozenSource))
         let held = Metrics.groups(list, frozen: frozen)
-        let frozenHeight = Metrics.contentHeight(list, hist, hooksInstalled: true, frozen: frozen)
+        let frozenHeight = Metrics.contentHeight(list, hist, hooksInstalled: true, historyOpen: true, frozen: frozen)
         #expect(frozenHeight == expected(held, frozen: frozen))
         #expect(frozenHeight < live)  // one section header fewer: the frozen grouping is what is laid out
     }
@@ -587,10 +579,84 @@ import Testing
 
     @Test func showMoreAddsARowToTheContentHeight() {
         let six = entries(6)
-        let collapsed = Metrics.contentHeight([], six, hooksInstalled: true)
-        let five = Metrics.contentHeight([], Array(six.prefix(5)), hooksInstalled: true)
+        let collapsed = Metrics.contentHeight([], six, hooksInstalled: true, historyOpen: true)
+        let five = Metrics.contentHeight([], Array(six.prefix(5)), hooksInstalled: true, historyOpen: true)
         #expect(collapsed == five + Metrics.historyRow)
-        #expect(Metrics.contentHeight([], six, hooksInstalled: true, historyExpanded: true) == five + Metrics.historyRow)
+        #expect(Metrics.contentHeight([], six, hooksInstalled: true, historyOpen: true, historyExpanded: true)
+                == five + Metrics.historyRow)
+    }
+
+    // MARK: History is hidden until asked for
+
+    private func live(_ n: Int) -> [AgentSession] { (0..<n).map { AgentSession(id: "s\($0)", at: at(0)) } }
+
+    @Test func hiddenHistoryCostsOneToggleRowWhateverItsLength() {
+        let ss = live(1)
+        let none = Metrics.contentHeight(ss, [], hooksInstalled: true)
+        for n in [1, 5, 6, 30] {
+            let hidden = Metrics.contentHeight(ss, entries(n), hooksInstalled: true)
+            #expect(hidden == none + Metrics.sectionGap + Metrics.historyRow, "\(n) entries")
+        }
+    }
+
+    @Test func noHistoryMeansNoToggleRowOpenOrShut() {
+        let ss = live(1)
+        let none = Metrics.contentHeight(ss, [], hooksInstalled: true)
+        #expect(Metrics.contentHeight(ss, [], hooksInstalled: true, historyOpen: true) == none)
+    }
+
+    @Test func openHistoryAddsItsRowsBelowTheToggle() {
+        let ss = live(1)
+        let hidden = Metrics.contentHeight(ss, entries(3), hooksInstalled: true)
+        let open = Metrics.contentHeight(ss, entries(3), hooksInstalled: true, historyOpen: true)
+        #expect(open == hidden + 3 * Metrics.historyRow)
+    }
+
+    @Test func theEmptyStateCarriesItsOwnButtonSoHiddenHistoryAddsNoRow() {
+        let bare = Metrics.contentHeight([], [], hooksInstalled: true)
+        #expect(Metrics.contentHeight([], entries(3), hooksInstalled: true) == bare)
+        // Open, the section header and the rows follow the empty line.
+        #expect(Metrics.contentHeight([], entries(3), hooksInstalled: true, historyOpen: true)
+                == bare + Metrics.sectionGap + Metrics.sectionHeader + 3 * Metrics.historyRow)
+    }
+
+    @Test func theToggleCountsPastSessionsLessLiveOnes() {
+        let store = HistoryStore(preview: entries(8))
+        #expect(Metrics.historyCount(store, []) == 8)
+        #expect(Metrics.historyCount(store, [AgentSession(id: "h1", at: at(0)), AgentSession(id: "h2", at: at(0))]) == 6)
+        #expect(Metrics.historyCount(HistoryStore(preview: []), []) == 0)
+    }
+
+    @Test func bodySizeFollowsTheUIsHistoryFlag() {
+        let ss = live(1)
+        let ui = IslandUI()
+        let hist = entries(3)
+        let hidden = Metrics.bodySize(.expanded, ui, ss, hist)
+        ui.historyOpen = true
+        #expect(Metrics.bodySize(.expanded, ui, ss, hist).height == hidden.height + 3 * Metrics.historyRow)
+    }
+
+    @Test func theRecoveryNoticeAndTheHistoryListAddUp() {
+        let ss = live(1)
+        let hist = entries(3)
+        let ui = IslandUI()
+        ui.historyOpen = true
+        let bare = Metrics.bodySize(.expanded, ui, ss, hist).height
+        ui.jumpRecovery = JumpRecovery(sessionID: "s0", issue: .tabUnavailable)
+        let both = Metrics.bodySize(.expanded, ui, ss, hist).height
+        #expect(both == bare + Metrics.jumpRecoveryHeight, "notice and open history stack")
+        // History hidden: the toggle row and the notice stack too.
+        ui.historyOpen = false
+        let hidden = Metrics.bodySize(.expanded, ui, ss, hist).height
+        ui.jumpRecovery = nil
+        #expect(hidden == Metrics.bodySize(.expanded, ui, ss, hist).height + Metrics.jumpRecoveryHeight)
+        // A list past the cap shares it with the notice: the island never outgrows the panel.
+        ui.historyOpen = true
+        ui.historyExpanded = true
+        ui.jumpRecovery = JumpRecovery(sessionID: "s0", issue: .tabUnavailable)
+        let crowd = live(8)
+        let full = Metrics.bodySize(.expanded, ui, crowd, entries(20)).height
+        #expect(full == ui.notch.height + Metrics.maxList + Metrics.footer)
     }
 
     @Test func recentMetaLeadsWithTheHarnessAndShowsTheFolderOnlyWhenItVaries() {
