@@ -3,98 +3,9 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-/// The identity mark (task emoji, agent icon) and the colour rules of design C.
+/// The harness mark and the colour rules of the quiet style.
 @Suite struct MarkTests {
     init() { _ = TestEnv.support }
-
-    // MARK: Task emoji
-
-    @Test func theRuleTableKeepsTheDesignOrder() {
-        #expect(TaskEmoji.rules.map(\.emoji)
-                == ["🔒", "🧪", "⚡", "🔧", "🚀", "♻️", "🎨", "📝", "🗄️", "🔌", "🧰", "🔍", "🔀", "🧠", "📱"])
-    }
-
-    @Test func theFirstMatchingRowWins() {
-        let cases: [(String, String)] = [
-            ("fix the flaky test", "🧪"),         // test before fix
-            ("rename the hook installer", "♻️"),  // rename before hook
-            ("why is the build slow", "⚡"),       // slow before build and why
-            ("stuck open after the menu", "🔧"),
-            ("secure the login token", "🔒"),     // security before everything
-            ("deploy the api server", "🚀"),      // deploy before api
-            ("landing page hero animation", "🎨"),
-            ("bump the toolchain", "🧰"),
-            ("merge the branch", "🔀"),
-            ("tighten the layout on mobile", "🎨"),  // layout (ui) before mobile
-            ("pricing table on mobile", "📱"),
-        ]
-        for (text, emoji) in cases { #expect(TaskEmoji.match(text) == emoji, "\(text)") }
-    }
-
-    @Test func keywordsMatchOnlyAtTheStartOfAWord() {
-        #expect(TaskEmoji.match("build the thing") == "🧰")        // "ui" inside "build" is not a match
-        #expect(TaskEmoji.match("ui polish") == "🎨")
-        #expect(TaskEmoji.match("the UI looks off") == "🎨")       // case-insensitive
-        #expect(TaskEmoji.match("run the tests") == "🧪")          // "test" prefixes "tests"
-        #expect(TaskEmoji.match("attestation") == nil)            // but "test" inside a word does not match
-        #expect(TaskEmoji.match("quick") == nil)
-        #expect(TaskEmoji.match("(fix) it") == "🔧")               // punctuation counts as a boundary
-        #expect(TaskEmoji.match("2fast") == nil)                  // a digit is part of a word
-        #expect(TaskEmoji.matchesWordStart(" a test", "test"))
-        #expect(!TaskEmoji.matchesWordStart(" latest", "test"))
-        #expect(TaskEmoji.matchesWordStart(" latest test", "test"))  // a later word start still counts
-    }
-
-    @Test func noMatchFallsBackToAStableHashOfTheId() {
-        #expect(TaskEmoji.stableHash("session-1") == 898_042)
-        #expect(TaskEmoji.stableHash("abc") == 544_136)
-        #expect(TaskEmoji.stableHash("") == 580_144)
-        #expect(TaskEmoji.fallbackEmoji("session-1") == TaskEmoji.fallback[2])
-        #expect(TaskEmoji.fallbackEmoji("abc") == TaskEmoji.fallback[0])
-        #expect(TaskEmoji.pick(title: nil, prompt: nil, id: "session-1") == TaskEmoji.fallback[2])
-        #expect(TaskEmoji.pick(title: "hello", prompt: "world", id: "session-1") == TaskEmoji.fallback[2])
-        for _ in 0..<3 { #expect(TaskEmoji.fallbackEmoji("0a1b2c3d") == TaskEmoji.fallback[5]) }
-        #expect(Set((0..<200).map { TaskEmoji.fallbackEmoji("id\($0)") }).count > 4)  // it spreads
-        #expect(TaskEmoji.fallback.count == 8)
-    }
-
-    @Test func aMatchBeatsTheFallbackWhateverTheId() {
-        #expect(TaskEmoji.pick(title: "Fix flaky test", prompt: nil, id: "session-1") == "🧪")
-        #expect(TaskEmoji.pick(title: nil, prompt: "deploy it", id: "abc") == "🚀")
-        #expect(TaskEmoji.pick(title: "nothing", prompt: "ship it", id: "abc") == "🚀")  // title plus prompt
-    }
-
-    @Test func theFirstRealPickIsPinnedForTheSession() {
-        let pins = EmojiPins()
-        #expect(pins.emoji(title: "Fix flaky test", prompt: nil, id: "s1") == "🧪")
-        // The title is refined to something that would pick another emoji; the pin holds.
-        #expect(pins.emoji(title: "Refactor the parser", prompt: nil, id: "s1") == "🧪")
-        #expect(pins.emoji(title: nil, prompt: nil, id: "s1") == "🧪")
-        // Another session is its own pin.
-        #expect(pins.emoji(title: "Refactor the parser", prompt: nil, id: "s2") == "♻️")
-    }
-
-    @Test func aFallbackIsNotPinned() {
-        let pins = EmojiPins()
-        #expect(pins.emoji(title: nil, prompt: nil, id: "s1") == TaskEmoji.fallbackEmoji("s1"))
-        #expect(pins.emoji(title: "Deploy it", prompt: nil, id: "s1") == "🚀")  // the title arrived later
-        #expect(pins.emoji(title: "Fix it", prompt: nil, id: "s1") == "🚀")
-    }
-
-    @Test func aSessionMatchesItsTitlesAndFirstPrompt() {
-        var s = AgentSession(id: "emoji-test-1", at: at(0))
-        #expect(s.emoji == TaskEmoji.fallbackEmoji("emoji-test-1"))
-        s.foundTitle = "Investigate p99 latency"
-        #expect(s.emoji == "⚡")
-        var t = AgentSession(id: "emoji-test-2", at: at(0))
-        t.firstPrompt = "please rename the flags"
-        #expect(t.emoji == "♻️")
-    }
-
-    @Test func aHistoryEntryNeverPins() {
-        let e = HistoryEntry(id: "h1", cwd: "/tmp", title: "Why is it stuck", lastActive: at(0))
-        #expect(e.emoji == "🔧")
-    }
 
     // MARK: Agent icon lookup
 
@@ -117,67 +28,62 @@ import Testing
         }
     }
 
-    @Test func theLookupOrderIsAppThenExtensionThenHost() {
-        #expect(AgentIcon.order(agent: "claude", host: "com.apple.Terminal")
-                == [.app("com.anthropic.claudefordesktop"), .extensionIcon("anthropic.claude-code-"), .app("com.apple.Terminal")])
-        #expect(AgentIcon.order(agent: "codex", host: "com.microsoft.VSCode")
-                == [.app("com.openai.codex"), .app("com.openai.chat"), .extensionIcon("openai.chatgpt-"), .app("com.microsoft.VSCode")])
-        #expect(AgentIcon.order(agent: "claude", host: nil).count == 2)
-        #expect(AgentIcon.order(agent: "other", host: "h") == [.app("h")])
-        #expect(AgentIcon.order(agent: "other", host: nil).isEmpty)
-        #expect(AgentIcon.order(agent: "claude", host: "").count == 2)
+    @Test func theLookupOrderIsTheAppsThenTheExtensionAndNeverTheHost() {
+        #expect(AgentIcon.order(agent: "claude") == [.app("com.anthropic.claudefordesktop"), .extensionIcon("anthropic.claude-code-")])
+        #expect(AgentIcon.order(agent: "codex")
+                == [.app("com.openai.codex"), .app("com.openai.chat"), .extensionIcon("openai.chatgpt-")])
+        #expect(AgentIcon.order(agent: "other").isEmpty)
+        #expect(AgentIcon.order(agent: "").isEmpty)
     }
 
     @Test func claudeTriesItsDesktopAppFirstAndStopsAtTheFirstHit() throws {
         let stub = Stub(apps: ["com.anthropic.claudefordesktop", "com.apple.Terminal"], extensions: ["anthropic.claude-code-"])
-        let found = try #require(AgentIcon.resolve(agent: "claude", host: "com.apple.Terminal", lookup: stub.lookup))
+        let found = try #require(AgentIcon.resolve(agent: "claude", lookup: stub.lookup))
         #expect(!found.fullBleed)
         #expect(stub.asked == ["app:com.anthropic.claudefordesktop"])
     }
 
-    @Test func claudeFallsToTheExtensionThenTheHost() throws {
+    @Test func claudeFallsToTheExtensionAndNotToTheHost() throws {
         let ext = Stub(extensions: ["anthropic.claude-code-"])
-        let viaExt = try #require(AgentIcon.resolve(agent: "claude", host: "com.apple.Terminal", lookup: ext.lookup))
+        let viaExt = try #require(AgentIcon.resolve(agent: "claude", lookup: ext.lookup))
         #expect(viaExt.fullBleed)  // extension icons are full-bleed squares
         #expect(ext.asked == ["app:com.anthropic.claudefordesktop", "ext:anthropic.claude-code-"])
 
+        // A Terminal icon on a Claude row would mislabel the harness, so an installed host is not used.
         let host = Stub(apps: ["com.apple.Terminal"])
-        let viaHost = try #require(AgentIcon.resolve(agent: "claude", host: "com.apple.Terminal", lookup: host.lookup))
-        #expect(!viaHost.fullBleed)
-        #expect(host.asked == ["app:com.anthropic.claudefordesktop", "ext:anthropic.claude-code-", "app:com.apple.Terminal"])
+        #expect(AgentIcon.resolve(agent: "claude", lookup: host.lookup) == nil)
+        #expect(host.asked == ["app:com.anthropic.claudefordesktop", "ext:anthropic.claude-code-"])
+        #expect(!host.asked.contains("app:com.apple.Terminal"))
     }
 
     @Test func codexTriesBothOpenAIAppsBeforeItsExtension() throws {
         let chat = Stub(apps: ["com.openai.chat"])
-        _ = try #require(AgentIcon.resolve(agent: "codex", host: "h", lookup: chat.lookup))
+        _ = try #require(AgentIcon.resolve(agent: "codex", lookup: chat.lookup))
         #expect(chat.asked == ["app:com.openai.codex", "app:com.openai.chat"])
 
         let none = Stub()
-        #expect(AgentIcon.resolve(agent: "codex", host: "h", lookup: none.lookup) == nil)
-        #expect(none.asked == ["app:com.openai.codex", "app:com.openai.chat", "ext:openai.chatgpt-", "app:h"])
+        #expect(AgentIcon.resolve(agent: "codex", lookup: none.lookup) == nil)
+        #expect(none.asked == ["app:com.openai.codex", "app:com.openai.chat", "ext:openai.chatgpt-"])
     }
 
-    @Test func nothingFoundMeansTheFallbackGlyph() {
+    @Test func anUnknownAgentAsksForNothingAndNothingFoundMeansTheFallbackGlyph() {
+        let all = Stub(apps: ["com.apple.Terminal", "com.anthropic.claudefordesktop"])
+        #expect(AgentIcon.resolve(agent: "other", lookup: all.lookup) == nil)
+        #expect(all.asked.isEmpty)
         let none = Stub()
-        #expect(AgentIcon.resolve(agent: "claude", host: nil, lookup: none.lookup) == nil)
-        #expect(AgentIcon.fallbackSymbol(agent: "claude") == "sparkle")
+        #expect(AgentIcon.resolve(agent: "claude", lookup: none.lookup) == nil)
+        #expect(AgentIcon.fallbackSymbol(agent: "claude") == "asterisk")
         #expect(AgentIcon.fallbackSymbol(agent: "codex") == "chevron.left.forwardslash.chevron.right")
-        #expect(AgentIcon.fallbackSymbol(agent: "anything") == "sparkle")
-    }
-
-    @Test func theHostIsTheBundleIdOrTheTermProgram() {
-        #expect(AgentIcon.host(env: ["__CFBundleIdentifier": "com.apple.Terminal", "TERM_PROGRAM": "vscode"]) == "com.apple.Terminal")
-        #expect(AgentIcon.host(env: ["TERM_PROGRAM": "Apple_Terminal"]) == Jumper.bundleID(forTermProgram: "Apple_Terminal"))
-        #expect(AgentIcon.host(env: [:]) == nil)
+        #expect(AgentIcon.fallbackSymbol(agent: "anything") == "terminal")
     }
 
     @Test func disabledIconsNeverResolveSoSnapshotsStayFree() {
         let icons = AgentIcons()
         icons.enabled = false
-        #expect(icons.found(agent: "claude", env: ["__CFBundleIdentifier": "com.apple.Terminal"]) == nil)
-        icons.resolveNow(agent: "none", env: [:])  // an agent nobody knows resolves to "nothing", not a crash
+        #expect(icons.found(agent: "claude") == nil)
+        icons.resolveNow(agent: "none")  // an agent nobody knows resolves to "nothing", not a crash
         icons.enabled = true
-        #expect(icons.found(agent: "none", env: [:]) == nil)
+        #expect(icons.found(agent: "none") == nil)
     }
 
     @Test func anExtensionIconComesFromItsPackageJSON() throws {
@@ -195,104 +101,46 @@ import Testing
         #expect(AgentIcon.extensionIcon(prefix: "anthropic.claude-code-", home: home.appendingPathComponent("nowhere").path) == nil)
     }
 
-    // MARK: Dominant state
+    // MARK: Tokens
 
-    private func list(_ phases: [Phase]) -> [AgentSession] {
-        phases.enumerated().map { i, p in
-            var s = AgentSession(id: "s\(i)", at: at(0))
-            s.phase = p
-            return s
-        }
-    }
-
-    @Test func theDominantStateFollowsTheRightWingPriority() {
-        let cases: [([Phase], Phase?)] = [
-            ([.idle, .working, .yourTurn, .error, .attention], .attention),
-            ([.idle, .working, .yourTurn, .error], .error),
-            ([.idle, .working, .yourTurn], .yourTurn),
-            ([.idle, .working], .working),
-            ([.idle], .idle),
-            ([], nil),
-        ]
-        for (phases, expected) in cases { #expect(Metrics.dominant(list(phases)) == expected, "\(phases)") }
-    }
-
-    @Test func eachStateHasItsOwnPaletteAndTint() {
-        #expect(Phase.allCases.map { $0.swatch.name } == ["Kyoto amber", "Ember", "Jade", "Blue hour", "Graphite"])
+    @Test func theFiveStateColoursAreTheTablesAndAllDistinct() {
+        #expect(Phase.attention.tintHex == "FF9F0A")
+        #expect(Phase.yourTurn.tintHex == "3CE480")
+        #expect(Phase.working.tintHex == "0A84FF")
+        #expect(Phase.error.tintHex == "FF453A")
+        #expect(Phase.idle.tintHex == "8E8E93")
         #expect(Set(Phase.allCases.map(\.tintHex)).count == 5)
-        #expect(Phase.working.tintHex == "5CB8F2")
-        #expect(Phase.attention.tintHex == "F5A23A")
-        #expect(Phase.yourTurn.tintHex == "7ED9A2")
-        #expect(Phase.error.tintHex == "E5484D")
-        #expect(Phase.idle.tintHex == "8C939D")
-        #expect(Phase.attention.swatch.texture == .digits)
-        #expect(Phase.working.swatch.texture == .hatching)
-        #expect(Phase.error.swatch.texture == .crossHatch)
-        #expect(Phase.yourTurn.swatch.texture == .filmGrain)
-        #expect(Phase.idle.swatch.texture == .flowLines)
     }
 
-    @Test func swatchStopsAreDerivedFromTheFiveColours() {
-        let s = Theme.kyotoAmber
-        #expect(s.hex.count == 5)
-        #expect(s.glowHex == ["F7C47E", "F08A2B", "C2561A", "5C2C0A", "1C1006"])
-        #expect(s.washHex == ["F08A2B", "C2561A", "5C2C0A"])
-        #expect(s.markStops.count == 4)
-        #expect(s.markTextureStrength == 0.4)
-        #expect(Theme.blueHour.markTextureStrength == 0.6)
-        #expect(Theme.graphite.markTextureStrength == 0.7)
-        #expect(Theme.jade.markTextureStrength == 0.2)
+    private func contrastOnBlack(_ alpha: Double) -> Double {
+        (ColorMath.luminance((alpha, alpha, alpha)) + 0.05) / 0.05
     }
 
-    // MARK: Contrast
-
-    @Test(arguments: Phase.allCases)
-    func textOverTheHorizonStaysLegible(phase: Phase) {
-        let s = phase.swatch
-        let l = ColorMath.luminance(SurfaceModel.horizonRGB(s, fromBottom: SurfaceModel.lastTextRowInset))
-        #expect(l <= 0.04, "\(s.name) horizon \(l)")
-        // Nowhere text can sit (from the last row up) is brighter.
-        for up in stride(from: SurfaceModel.lastTextRowInset, through: 240, by: 4) {
-            let there = ColorMath.luminance(SurfaceModel.horizonRGB(s, fromBottom: up))
-            #expect(there <= 0.04, "\(s.name) horizon at \(up) pt: \(there)")
+    @Test func eachTextLevelIsLegibleOnBlack() {
+        #expect(contrastOnBlack(Theme.text1.normal) >= 7)
+        #expect(contrastOnBlack(Theme.text2.normal) >= 7)
+        #expect(contrastOnBlack(Theme.text3.normal) >= 4.5)
+        // Increase Contrast lifts every level and brings tertiary to 7:1.
+        for level in [Theme.text1, Theme.text2, Theme.text3, Theme.text4] {
+            #expect(level.increased > level.normal)
         }
+        #expect(contrastOnBlack(Theme.text3.increased) >= 7)
+        #expect(Theme.text1.normal > Theme.text2.normal && Theme.text2.normal > Theme.text3.normal
+                && Theme.text3.normal > Theme.text4.normal)
     }
 
-    @Test(arguments: Phase.allCases)
-    func textOverARowWashStaysLegibleAtRestAndOnHover(phase: Phase) {
-        let s = phase.swatch
-        let rest = ColorMath.luminance(SurfaceModel.washRGB(s, dx: SurfaceModel.textSampleDX, hot: false))
-        let hot = ColorMath.luminance(SurfaceModel.washRGB(s, dx: SurfaceModel.textSampleDX, hot: true))
-        #expect(rest <= 0.04, "\(s.name) wash at rest \(rest)")
-        #expect(hot <= 0.055, "\(s.name) wash on hover \(hot)")
-        #expect(hot > rest)
+    @Test func aTextLevelPicksItsValueByContrast() {
+        #expect(Theme.text2.alpha(increased: false) == 0.60)
+        #expect(Theme.text2.alpha(increased: true) == 0.75)
+        #expect(Theme.text4.hexOnBlack(increased: false) == "474747")
+        #expect(Theme.text4.hexOnBlack(increased: true) == "757575")
     }
 
-    @Test func theTopOfTheIslandIsBlackWhereItMeetsTheCamera() {
-        for phase in Phase.allCases {
-            let top = SurfaceModel.horizonRGB(phase.swatch, fromBottom: SurfaceModel.horizonBandMax)
-            #expect(ColorMath.luminance(top) == 0, "\(phase)")
-        }
-        // A short list's band is shorter: it still starts clear at its own top.
-        let band = SurfaceModel.bandHeight(body: 200)
-        #expect(band == 90)
-        #expect(ColorMath.luminance(SurfaceModel.horizonRGB(Theme.jade, fromBottom: band, band: band)) == 0)
-        #expect(SurfaceModel.bandHeight(body: 1000) == 240)
-    }
-
-    @Test func aWashFadesToNothingWithDistance() {
-        let near = ColorMath.luminance(SurfaceModel.washRGB(Theme.blueHour, dx: 0, hot: false))
-        let mid = ColorMath.luminance(SurfaceModel.washRGB(Theme.blueHour, dx: 150, hot: false))
-        let far = ColorMath.luminance(SurfaceModel.washRGB(Theme.blueHour, dx: 400, hot: false))
-        #expect(near > mid)
-        #expect(mid > far)
-        #expect(far == 0)
-    }
-
-    @Test func theHoverWashIsOneAndAQuarterTimesStronger() {
-        #expect(SurfaceModel.washHotBoost == 1.25)
-        #expect(SurfaceModel.increasedContrastStrength == 0.5)
-        #expect(SurfaceModel.grainAmount <= 0.12)  // grain is the only texture allowed under text
+    @Test func systemGreenWouldNotSeparateFromRed() {
+        // The reason the green is moved: Apple's own green sits too near the red once colour is lost.
+        let dE = ColorMath.deltaE(ColorMath.deuteranopia(ColorMath.rgb("30D158")), ColorMath.deuteranopia(ColorMath.rgb("FF453A")))
+        #expect(dE < 25, "systemGreen vs red under deuteranopia: \(dE)")
+        #expect(Self.deuteranopiaDeltaE(.yourTurn, .error) >= 25)
     }
 
     @Test func colourMathMatchesKnownValues() {
@@ -338,14 +186,5 @@ import Testing
             let l = ColorMath.luminance(ColorMath.rgb(phase.tintHex))
             #expect((l + 0.05) / 0.05 >= 4.5, "\(phase) tint contrast on black")
         }
-    }
-
-    // MARK: Contrast of the panel
-
-    @Test func theFooterIsEighteenPointsAndHoldsOnlyTexture() {
-        #expect(Metrics.footer == 18)
-        #expect(SurfaceModel.floorHeight == 22)
-        // No row text can sit lower than the floor: the last text row's glyphs start above it.
-        #expect(SurfaceModel.lastTextRowInset > Metrics.footer)
     }
 }

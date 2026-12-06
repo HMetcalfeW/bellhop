@@ -46,10 +46,10 @@ enum Motion {
     static let rowHoverFade: Double = 0.12
     static let reorderDuration: Double = 0.25
     static let subagentFade: Double = 0.3
+    /// The one pulse: the collapsed needs-you or error dot, between these opacities, once per period.
     static let breatheLow: Double = 0.5
     static let breatheHigh: Double = 1.0
     static let breathePeriod: Double = 1.6
-    static let breathePhase: Double = 0.2
 
     // Collapse
     static let collapseExpanded: TimeInterval = 0.3
@@ -71,18 +71,6 @@ enum Motion {
     static let quietAge: TimeInterval = 15 * 60
     /// How often the island re-reads the clock for the quiet rule.
     static let quietCheck: TimeInterval = 30
-
-    // Surfaces and the CPU budget (design C): Canvas only for working tiles and needs-you digits.
-    static let horizonCrossfade: Double = 0.6
-    static let canvasInterval: TimeInterval = 1.0 / 24
-    static let digitsInterval: TimeInterval = 0.5
-    static let shimmerPeriod: Double = 3.2
-    static let shimmerBand: CGFloat = 120
-    /// Share of a working row's width the shimmer sweeps across.
-    static let shimmerSweep: CGFloat = 0.6
-    static let pulseRingScale: CGFloat = 2.3
-    static let pulseRingOpacity: Double = 0.6
-    static let shimmerAlpha: Double = 0.07
 
     // Animations built from the constants above.
     static var open: Animation { .spring(response: openResponse, dampingFraction: openDamping) }
@@ -145,9 +133,9 @@ struct OcclusionReader: NSViewRepresentable {
 
 // MARK: - Core Animation layers
 //
-// Breathing dots, the pulse ring, the wing rim, the working shimmer and the peek fuse run as
-// CABasicAnimations: the render server animates them, SwiftUI's `body` never re-runs. Snapshots
-// (ImageRenderer cannot draw AppKit views) use the static SwiftUI twins in Marks.swift.
+// The collapsed dot's pulse and the peek fuse run as CABasicAnimations: the render server
+// animates them, SwiftUI's `body` never re-runs. Snapshots (ImageRenderer cannot draw AppKit
+// views) use the static SwiftUI twins in Marks.swift.
 
 private func cgColor(_ hex: String, alpha: CGFloat = 1) -> CGColor {
     let c = ColorMath.rgb(hex)
@@ -161,29 +149,11 @@ private func withoutActions(_ body: () -> Void) {
     CATransaction.commit()
 }
 
-private func repeating(_ key: String, from: Any, to: Any, duration: Double, reverses: Bool, delay: Double = 0,
-                       on layer: CALayer, keyPath: String) {
-    let a = CABasicAnimation(keyPath: keyPath)
-    a.fromValue = from
-    a.toValue = to
-    a.duration = duration
-    a.autoreverses = reverses
-    a.repeatCount = .infinity
-    a.timingFunction = CAMediaTimingFunction(name: reverses ? .easeInEaseOut : .linear)
-    if delay > 0 {
-        a.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
-        a.fillMode = .backwards
-    }
-    layer.add(a, forKey: key)
-}
-
-/// A flat dot that can breathe (0.5 to 1.0) and carry a ring that swells and fades.
+/// A flat dot that can pulse (1.0 to 0.5 and back). Nothing else in the open island moves.
 struct SignalDot: NSViewRepresentable {
     var hex: String
     var diameter: CGFloat
-    /// nil: steady. Otherwise the phase offset in seconds.
-    var breatheDelay: Double?
-    var ring = false
+    var pulses = false
     var animating: Bool
 
     func makeNSView(context: Context) -> SignalDotView { SignalDotView() }
@@ -191,13 +161,11 @@ struct SignalDot: NSViewRepresentable {
 
     final class SignalDotView: NSView {
         private let dot = CALayer()
-        private let ringLayer = CALayer()
         private var config: SignalDot?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
             wantsLayer = true
-            layer?.addSublayer(ringLayer)
             layer?.addSublayer(dot)
         }
         required init?(coder: NSCoder) { nil }
@@ -206,109 +174,37 @@ struct SignalDot: NSViewRepresentable {
             super.layout()
             guard let c = config else { return }
             withoutActions {
-                let center = CGPoint(x: bounds.midX, y: bounds.midY)
-                for l in [dot, ringLayer] {
-                    l.bounds = CGRect(x: 0, y: 0, width: c.diameter, height: c.diameter)
-                    l.position = center
-                    l.cornerRadius = c.diameter / 2
-                }
+                dot.bounds = CGRect(x: 0, y: 0, width: c.diameter, height: c.diameter)
+                dot.position = CGPoint(x: bounds.midX, y: bounds.midY)
+                dot.cornerRadius = c.diameter / 2
             }
         }
 
         func configure(_ c: SignalDot) {
-            let changed = config.map { $0.hex != c.hex || $0.diameter != c.diameter || $0.breatheDelay != c.breatheDelay
-                || $0.ring != c.ring || $0.animating != c.animating } ?? true
+            let changed = config.map { $0.hex != c.hex || $0.diameter != c.diameter || $0.pulses != c.pulses
+                || $0.animating != c.animating } ?? true
             guard changed else { return }
             config = c
-            withoutActions {
-                dot.backgroundColor = cgColor(c.hex)
-                ringLayer.borderColor = cgColor(c.hex, alpha: Motion.pulseRingOpacity)
-                ringLayer.borderWidth = 1
-                ringLayer.isHidden = !c.ring
-            }
+            withoutActions { dot.backgroundColor = cgColor(c.hex) }
             needsLayout = true
             dot.removeAllAnimations()
-            ringLayer.removeAllAnimations()
-            guard c.animating else { return }
-            if let delay = c.breatheDelay {
-                repeating("breathe", from: Motion.breatheLow, to: Motion.breatheHigh, duration: Motion.breathePeriod / 2,
-                          reverses: true, delay: delay, on: dot, keyPath: "opacity")
-            }
-            if c.ring {
-                let scale = CABasicAnimation(keyPath: "transform.scale")
-                scale.fromValue = 1
-                scale.toValue = Motion.pulseRingScale
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 1
-                fade.toValue = 0
-                let group = CAAnimationGroup()
-                group.animations = [scale, fade]
-                group.duration = Motion.breathePeriod
-                group.repeatCount = .infinity
-                group.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                ringLayer.add(group, forKey: "pulse")
-            }
+            guard c.animating, c.pulses else { return }
+            let a = CABasicAnimation(keyPath: "opacity")
+            a.fromValue = Motion.breatheHigh
+            a.toValue = Motion.breatheLow
+            a.duration = Motion.breathePeriod / 2
+            a.autoreverses = true
+            a.repeatCount = .infinity
+            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            dot.add(a, forKey: "pulse")
         }
     }
 }
 
-/// A band of light sweeping the left 60 % of a working row.
-struct ShimmerLayer: NSViewRepresentable {
-    var hex: String
-    var animating: Bool
-
-    func makeNSView(context: Context) -> ShimmerView { ShimmerView() }
-    func updateNSView(_ view: ShimmerView, context: Context) { view.configure(self) }
-
-    final class ShimmerView: NSView {
-        private let band = CAGradientLayer()
-        private var config: ShimmerLayer?
-        private var laidOutWidth: CGFloat = 0
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            layer?.masksToBounds = true
-            band.startPoint = CGPoint(x: 0, y: 0.5)
-            band.endPoint = CGPoint(x: 1, y: 0.5)
-            layer?.addSublayer(band)
-        }
-        required init?(coder: NSCoder) { nil }
-
-        override func layout() {
-            super.layout()
-            withoutActions { band.frame = CGRect(x: -Motion.shimmerBand, y: 0, width: Motion.shimmerBand, height: bounds.height) }
-            if laidOutWidth != bounds.width {
-                laidOutWidth = bounds.width
-                restart()
-            }
-        }
-
-        func configure(_ c: ShimmerLayer) {
-            let colorChanged = config?.hex != c.hex
-            let animChanged = config?.animating != c.animating
-            config = c
-            if colorChanged {
-                withoutActions {
-                    band.colors = [cgColor(c.hex, alpha: 0), cgColor(c.hex, alpha: Motion.shimmerAlpha), cgColor(c.hex, alpha: 0)]
-                }
-            }
-            if animChanged { restart() }
-        }
-
-        private func restart() {
-            band.removeAllAnimations()
-            guard config?.animating == true, bounds.width > 0 else { return }
-            repeating("shimmer", from: 0, to: bounds.width * Motion.shimmerSweep + Motion.shimmerBand,
-                      duration: Motion.shimmerPeriod, reverses: false, on: band, keyPath: "transform.translation.x")
-        }
-    }
-}
-
-/// The peek's countdown: a 2 pt capsule of the state's gradient that shortens to nothing over
+/// The peek's countdown: a flat 2 pt capsule that shortens to nothing over
 /// `duration`. Hover pauses it; leaving resumes with at least `Motion.peekResumeMin` left.
 struct FuseLayer: NSViewRepresentable {
-    var hexes: [String]
+    var hex: String
     var duration: TimeInterval
     var paused: Bool
 
@@ -316,15 +212,13 @@ struct FuseLayer: NSViewRepresentable {
     func updateNSView(_ view: FuseView, context: Context) { view.configure(self) }
 
     final class FuseView: NSView {
-        private let bar = CAGradientLayer()
+        private let bar = CALayer()
         private var config: FuseLayer?
         private var scale: CGFloat = 1
 
         override init(frame: NSRect) {
             super.init(frame: frame)
             wantsLayer = true
-            bar.startPoint = CGPoint(x: 0, y: 0.5)
-            bar.endPoint = CGPoint(x: 1, y: 0.5)
             layer?.addSublayer(bar)
         }
         required init?(coder: NSCoder) { nil }
@@ -341,9 +235,10 @@ struct FuseLayer: NSViewRepresentable {
         func configure(_ c: FuseLayer) {
             let first = config == nil
             let wasPaused = config?.paused ?? false
+            let oldHex = config?.hex
             config = c
+            if first || c.hex != oldHex { withoutActions { bar.backgroundColor = cgColor(c.hex) } }
             if first {
-                withoutActions { bar.colors = c.hexes.map { cgColor($0) } }
                 if c.paused {
                     scale = 1
                     withoutActions { bar.transform = CATransform3DMakeScale(1, 1, 1) }

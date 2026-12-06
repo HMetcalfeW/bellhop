@@ -339,9 +339,9 @@ struct IslandView: View {
         return content(mode, sessions, hist, quiet: quiet)
             .frame(width: size.width, height: size.height, alignment: .top)
             .padding(.horizontal, ear)
-            .background(surface(mode, sessions, size, animate: animate))
+            .background(Theme.surface)
             .clipShape(shape)
-            .background(shape.fill(Color.black).padding(.horizontal, -grow))
+            .background(shape.fill(Theme.surface).padding(.horizontal, -grow))
             .shadow(color: .black.opacity(mode == .collapsed ? 0 : 0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
             .animation(spring, value: mode)
             .animation(spring, value: size)
@@ -366,25 +366,6 @@ struct IslandView: View {
             .onChange(of: mode) { _, new in
                 ui.frozen = new == .expanded && ui.hovering ? FrozenOrder(Metrics.groups(store.ordered)) : nil
             }
-    }
-
-    /// Black where the island meets the hardware; the dominant state's horizon below it.
-    @ViewBuilder
-    private func surface(_ mode: IslandMode, _ sessions: [AgentSession], _ size: CGSize, animate: Bool) -> some View {
-        switch mode {
-        case .collapsed:
-            Color.black
-        case .peek:
-            let phase = sessions.first { $0.id == ui.peekID }?.phase ?? .idle
-            PanelSurface(phase: phase, band: size.height - ui.notch.height, floor: 0, strength: SurfaceModel.peekStrength)
-        case .expanded:
-            let dominant = Metrics.dominant(sessions)
-            PanelSurface(
-                phase: dominant ?? .idle,
-                band: SurfaceModel.bandHeight(body: size.height),
-                strength: sessions.isEmpty ? SurfaceModel.emptyStrength : 1,
-                animated: animate && (dominant == .working || dominant == .attention))
-        }
     }
 
     @ViewBuilder
@@ -438,8 +419,8 @@ struct CollapsedView: View {
         HStack(spacing: 0) {
             if lit {
                 HStack(spacing: 4) {
-                    ForEach(Array(RowText.wingDots(sessions).enumerated()), id: \.offset) { i, phase in
-                        StateDot(phase: phase, diameter: 5, index: i)
+                    ForEach(Array(RowText.wingDots(sessions).enumerated()), id: \.offset) { _, phase in
+                        StateDot(phase: phase, diameter: 5)
                     }
                 }
                 .padding(.leading, 14)
@@ -460,7 +441,7 @@ struct RightWing: View {
     var body: some View {
         if let c = RowText.wingCount(sessions) {
             HStack(spacing: 5) {
-                StateDot(phase: c.phase, diameter: 6, ring: c.pulses)
+                StateDot(phase: c.phase, diameter: 6, pulses: c.pulses)
                 Text("\(c.count)")
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
                     .foregroundStyle(c.phase.tint)
@@ -481,12 +462,12 @@ struct HeaderBar: View {
         HStack(spacing: 0) {
             Text(RowText.headerLeft(sessionCount: sessions.count, agents: agents))
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(Theme.text1)
                 .lineLimit(1)
             Spacer(minLength: ui.notch.width + 16)
             HStack(spacing: 8) {
                 if let right = RowText.headerRight(sessions) {
-                    GradientWord(text: right.text, phase: right.phase)
+                    StateWord(text: right.text, phase: right.phase)
                 }
                 SettingsGear(hot: ui.hovered == .settings(.open))
             }
@@ -502,13 +483,13 @@ struct HeaderBar: View {
 /// controller pops up the Bellhop menu under it, and clicking it never closes the island.
 struct SettingsGear: View {
     let hot: Bool
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Image(systemName: "gearshape")
             .font(.system(size: 13))
-            .foregroundStyle(.white.opacity(hot ? 0.9 : (contrast == .increased ? 0.75 : 0.55)))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text3)
             .frame(width: 28, height: 28)
+            .background(HoverFill(hot: hot, radius: 8).frame(width: 24, height: 24))
             .contentShape(Rectangle())
             .animation(Motion.rowHover, value: hot)
             .accessibilityLabel("Settings")
@@ -529,7 +510,7 @@ struct PeekView: View {
         let band = RowText.peekBand(s, count: count)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                GradientWord(text: band.text, phase: band.phase)
+                StateWord(text: band.text, phase: band.phase, dot: false)
                 Spacer(minLength: ui.notch.width + 16)
                 if count <= 1 { Elapsed(since: s.phaseSince) }
             }
@@ -540,7 +521,7 @@ struct PeekView: View {
         }
         .background(Color.clear.islandTarget(.open))
         .overlay(alignment: .bottom) {
-            PeekFuse(phase: s.phase, duration: PeekClock.duration(for: s.phase), paused: ui.hovering)
+            PeekFuse(duration: PeekClock.duration(for: s.phase), paused: ui.hovering)
                 .id(FuseKey(id: s.id, generation: ui.peekGeneration))
                 .padding(.horizontal, 26)
                 .padding(.bottom, 3)
@@ -553,16 +534,21 @@ struct PeekView: View {
     }
 }
 
-/// Small state text filled with the palette's two brightest stops. Only on 12 pt+ semibold text.
-struct GradientWord: View {
+/// A state in words beside the camera, in primary white. The dot carries the hue; the peek's row
+/// already carries its own on the icon, so the peek leaves it out.
+struct StateWord: View {
     let text: String
     let phase: Phase
+    var dot = true
 
     var body: some View {
-        Text(text)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(LinearGradient(colors: [phase.tint, phase.swatch.washStops[0]], startPoint: .leading, endPoint: .trailing))
-            .lineLimit(1)
+        HStack(spacing: 6) {
+            if dot { StateDot(phase: phase, diameter: 6) }
+            Text(text)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.text1)
+                .lineLimit(1)
+        }
     }
 }
 
@@ -676,7 +662,7 @@ struct ExpandedView: View {
                         HistoryToggleRow(ui: ui, count: historyTotal, order: next)
                     }
                     ForEach(Array(recent.rows.enumerated()), id: \.element.id) { i, h in
-                        HistoryRow(entry: h, entries: recent.rows, ui: ui, order: next + i + 1, separator: i > 0)
+                        HistoryRow(entry: h, entries: recent.rows, ui: ui, order: next + i + 1)
                     }
                     if recent.more {
                         ShowMoreRow(ui: ui, order: next + recent.rows.count + 1)
@@ -703,7 +689,7 @@ private struct JumpRecoveryNotice: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(issue.message)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.text1)
             HStack(spacing: 8) {
                 if issue == .codexTerminalClosed, canRetry { action("Resume in Terminal", .resumeClosedSession) }
                 if canRetry, issue != .codexCommandMissing { action("Retry jump", .retryJump) }
@@ -714,19 +700,17 @@ private struct JumpRecoveryNotice: View {
         }
         .padding(.horizontal, 20)
         .frame(height: Metrics.jumpRecoveryHeight)
-        // A hairline sets the notice apart from the list it sits under.
-        .overlay(alignment: .top) {
-            Rectangle().fill(.white.opacity(0.12)).frame(height: 1).padding(.horizontal, 10)
-        }
     }
 
     private func action(_ label: String, _ target: IslandTarget) -> some View {
-        Text(label)
+        let hot = ui.hovered == target
+        return Text(label)
             .font(.system(size: 12))
-            .foregroundStyle(.white.opacity(0.9))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
             .padding(.horizontal, 7)
             .frame(height: 25)
-            .background(.white.opacity(ui.hovered == target ? 0.18 : 0.08), in: RoundedRectangle(cornerRadius: 5))
+            .background(HoverFill(hot: hot, radius: 8))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
             .islandTarget(target)
     }
 }
@@ -734,16 +718,15 @@ private struct JumpRecoveryNotice: View {
 struct SectionHeader: View {
     let title: String
     let count: Int
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.42))
+                .foregroundStyle(Theme.text3)
             Text("\(count)")
                 .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.white.opacity(contrast == .increased ? 0.55 : 0.25))
+                .foregroundStyle(Theme.text3)
             Spacer()
         }
         .padding(.horizontal, 10)
@@ -764,29 +747,30 @@ struct EmptyLine: View {
                 Text("No active sessions").font(.system(size: 12))
                 if !historyAvailable {
                     Text(". Start ").font(.system(size: 12))
-                    Text("claude").font(Theme.mono(11.5))
+                    Text("claude").font(Theme.mono(11))
                     Text(" in a terminal and it appears here.").font(.system(size: 12))
                 }
                 Spacer(minLength: 0)
                 if historyAvailable {
+                    let hot = ui.hovered == .historyToggle
                     Text(ui.historyOpen ? "Hide history" : "Show history")
                         .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(ui.hovered == .historyToggle ? 0.9 : 0.6))
-                        .underline(ui.hovered == .historyToggle)
+                        .foregroundStyle(hot ? Theme.text2 : Theme.text3)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
+                        .background(HoverFill(hot: hot, radius: 8))
                         .islandTarget(.historyToggle)
                 }
             }
-            .foregroundStyle(.white.opacity(0.6))
+            .foregroundStyle(Theme.text2)
             .padding(.horizontal, 10)
             .frame(height: Metrics.noticeRow)
             if !ui.hooksInstalled {
                 HStack(spacing: 0) {
                     Text("hooks: not installed · ")
-                        .foregroundStyle(.white.opacity(0.38))
+                        .foregroundStyle(Theme.text3)
                     Text("Install")
-                        .foregroundStyle(Theme.mint)
+                        .foregroundStyle(Theme.text1)
                         .underline(ui.hovered == .installHooks)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
@@ -827,7 +811,7 @@ struct Hairline: View {
     var trailing: CGFloat = 10
 
     var body: some View {
-        Rectangle().fill(.white.opacity(0.06)).frame(height: 0.5)
+        Rectangle().fill(Theme.hairline).frame(height: 0.5)
             .padding(.leading, leading).padding(.trailing, trailing)
     }
 }
@@ -839,7 +823,6 @@ struct SessionRow: View {
     var order = 0
     var animateIn = true
     var inPeek = false
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let s = session
@@ -851,9 +834,8 @@ struct SessionRow: View {
         let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek, labels: labels)
         let plan = RowMeasure.plan(s, labels: labels, peek: inPeek, frozen: ui.frozen)
         let fullTitle = labels.titles[s.id] ?? "New session"
-        let metaOpacity = RowText.metaOpacity(hot: hot, increasedContrast: contrast == .increased)
         HStack(alignment: .top, spacing: 12) {
-            TaskMark(phase: s.phase, emoji: s.emoji, agent: s.agent, env: s.env)
+            HarnessMark(phase: s.phase, agent: s.agent)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 0) {
@@ -862,23 +844,23 @@ struct SessionRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: RowText.metaGap) {
                     Text(fullTitle)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white.opacity(s.displayTitle == nil ? 0.6 : 0.95))
+                        .foregroundStyle(s.displayTitle == nil ? Theme.text2 : Theme.text1)
                         .lineLimit(1)
                         .truncationMode(labels.disambiguated.contains(s.id) ? .middle : .tail)
                         .layoutPriority(3)
                         .help(fullTitle)
                     if plan.placement == .inline {
-                        MetaText(text: plan.text, opacity: metaOpacity)
+                        MetaText(text: plan.text)
                     }
                     Spacer(minLength: 0)
                 }
                 .frame(height: 16)
                 if plan.placement == .below {
-                    MetaText(text: plan.text, opacity: metaOpacity)
+                    MetaText(text: plan.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .frame(height: Metrics.metaLine, alignment: .topLeading)
                 }
-                ActivityLine(activity: RowText.activity(s), tint: s.phase.tint)
+                ActivityLine(activity: RowText.activity(s))
                     .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
                     ActionLine(attention: a).frame(height: 16).padding(.top, compact ? 1 : 6)
@@ -892,15 +874,15 @@ struct SessionRow: View {
                 VStack(alignment: .trailing, spacing: 4) {
                     Text(s.pillLabel)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(s.phase.tint)
+                        .foregroundStyle(Theme.text2)
                         .lineLimit(1)
                         .frame(height: 16)
                     ZStack(alignment: .trailing) {
                         Elapsed(since: s.phaseSince).opacity(hot ? 0 : 1)
-                        HStack(spacing: 2) {
+                        HStack(spacing: 3) {
                             Text("Jump ↗")
                                 .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.6))
+                                .foregroundStyle(Theme.text2)
                                 .fixedSize()
                             DismissButton(hot: onDismiss, id: s.id, armed: hot)
                         }
@@ -914,10 +896,7 @@ struct SessionRow: View {
         .padding(.horizontal, 10)
         .padding(.vertical, compact ? 4 : 11)
         .frame(height: rowHeight)
-        .background {
-            RowWash(phase: s.phase, hot: hot, shimmers: s.phase == .working, rowHeight: rowHeight)
-                .padding(.vertical, 1.5)
-        }
+        .background(HoverFill(hot: hot).padding(.vertical, 1.5))
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.jump(s.id))
         .modifier(Stagger(index: animateIn ? order : -1000))
@@ -933,7 +912,6 @@ struct DismissButton: View {
     let id: String
     /// The row is hovered, so the × shows.
     let armed: Bool
-    @Environment(\.colorSchemeContrast) private var contrast
 
     /// Whether the × of session `id`'s row shows, and so is a click target: the pointer is on the
     /// row or on its ×, and on nothing else.
@@ -953,13 +931,12 @@ struct DismissButton: View {
 
     private var glyph: some View {
         Image(systemName: "xmark")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(.white.opacity(hot ? 0.95 : (contrast == .increased ? 0.75 : 0.5)))
-            .frame(width: 16, height: 16)
-            .background(Circle().fill(.white.opacity(hot ? 0.16 : 0)))
+            .font(.system(size: 8, weight: .bold))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            .frame(width: 18, height: 18)
+            .background(HoverDisc(hot: hot))
             .frame(width: 20, height: 22)
             .contentShape(Rectangle())
-            .animation(Motion.rowHover, value: hot)
             .accessibilityLabel("Remove session")
     }
 }
@@ -967,12 +944,11 @@ struct DismissButton: View {
 /// A row's harness, model, folder and branch in small proportional type.
 struct MetaText: View {
     let text: String
-    let opacity: Double
 
     var body: some View {
         Text(text)
             .font(.system(size: 11))
-            .foregroundStyle(.white.opacity(opacity))
+            .foregroundStyle(Theme.text3)
             .lineLimit(1)
             .truncationMode(.tail)
             .layoutPriority(1)
@@ -982,12 +958,11 @@ struct MetaText: View {
 /// Line two of a live row.
 struct ActivityLine: View {
     let activity: RowText.Activity
-    let tint: Color
 
     var body: some View {
         HStack(spacing: 6) {
             if let verb = activity.verb {
-                Text(verb).font(.system(size: 12)).foregroundStyle(tint).lineLimit(1).fixedSize()
+                Text(verb).font(.system(size: 12)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize()
             }
             if !activity.text.isEmpty {
                 Text(activity.text)
@@ -1000,12 +975,11 @@ struct ActivityLine: View {
         }
     }
 
-    private var color: Color {
+    private var color: TextLevel {
         switch activity.style {
-        case .normal: .white.opacity(0.6)
-        case .strong: .white.opacity(0.95)
-        case .dim: .white.opacity(0.4)
-        case .error: Theme.red.opacity(0.85)
+        case .normal: Theme.text2
+        case .strong, .error: Theme.text1
+        case .dim: Theme.text3
         }
     }
 }
@@ -1022,7 +996,7 @@ struct ChildLine: View {
                     .transition(.opacity)
             }
             if kids.overflow > 0 {
-                Text("+\(kids.overflow)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.38)).fixedSize()
+                Text("+\(kids.overflow)").font(.system(size: 11)).foregroundStyle(Theme.text3).fixedSize()
             }
             Spacer(minLength: 0)
         }
@@ -1038,13 +1012,13 @@ struct ChildItemView: View {
         HStack(spacing: 5) {
             Image(systemName: agent ? "arrow.triangle.branch" : "apple.terminal")
                 .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(agent ? Theme.sky.opacity(0.8) : .white.opacity(0.45))
+                .foregroundStyle(Theme.text3)
             Text(item.label)
                 .font(agent ? .system(size: 11) : Theme.mono(10.5))
-                .foregroundStyle(.white.opacity(0.55))
+                .foregroundStyle(Theme.text2)
                 .lineLimit(1)
                 .truncationMode(agent ? .tail : .middle)
-            Elapsed(since: item.since, size: 10, opacity: 0.3).fixedSize()
+            Elapsed(since: item.since, size: 10.5).fixedSize()
         }
         .layoutPriority(agent ? 1 : 0)
     }
@@ -1060,7 +1034,7 @@ struct ActionLine: View {
         } else if let d = attention.detail, !d.isEmpty {
             Text(d)
                 .font(attention.kind == .permission ? Theme.mono(10.5) : .system(size: 12))
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(Theme.text2)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1075,7 +1049,7 @@ struct OptionHints: View {
     var body: some View {
         Text(RowText.optionHintsText(options))
             .font(.system(size: 12))
-            .foregroundStyle(.white.opacity(0.75))
+            .foregroundStyle(Theme.text2)
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1087,8 +1061,6 @@ struct HistoryRow: View {
     let entries: [HistoryEntry]
     let ui: IslandUI
     var order = 0
-    var separator = false
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let hot = ui.hovered == .resume(entry.id)
@@ -1098,14 +1070,12 @@ struct HistoryRow: View {
             short: RowText.historyMetaShort(entry, relative: relative), width: Metrics.historyColumn,
             measureTitle: RowMeasure.historyTitle, measureMeta: RowMeasure.meta)
         HStack(spacing: 12) {
-            Text(entry.emoji)
-                .font(.system(size: 15))
-                .grayscale(hot ? 0 : 1)
-                .opacity(hot ? 1 : 0.7)
+            HarnessIcon(agent: entry.agent, size: 16)
+                .opacity(0.7)
                 .frame(width: Metrics.markColumn)
             Text(entry.title)
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(Theme.text2)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(3)
@@ -1114,20 +1084,16 @@ struct HistoryRow: View {
             ZStack(alignment: .trailing) {
                 Text(meta)
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(contrast == .increased ? 0.65 : 0.5))
+                    .foregroundStyle(Theme.text3)
                     .opacity(hot ? 0 : 1)
-                Text("Resume").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).opacity(hot ? 1 : 0)
+                Text("Resume").font(.system(size: 11)).foregroundStyle(Theme.text2).opacity(hot ? 1 : 0)
             }
             .lineLimit(1)
             .fixedSize()
         }
         .padding(.horizontal, 10)
         .frame(height: Metrics.historyRow)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.white.opacity(hot ? 0.07 : 0))
-        )
-        .overlay(alignment: .top) { if separator { Hairline(leading: Metrics.textInset) } }
+        .background(HoverFill(hot: hot))
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.resume(entry.id))
         .modifier(Stagger(index: order))
@@ -1168,17 +1134,13 @@ struct ShowMoreRow: View {
         HStack {
             Text("Show more")
                 .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(hot ? 0.8 : 0.5))
+                .foregroundStyle(hot ? Theme.text2 : Theme.text3)
                 .padding(.leading, Metrics.textInset - 10)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
         .frame(height: Metrics.historyRow)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.white.opacity(hot ? 0.07 : 0))
-        )
-        .overlay(alignment: .top) { Hairline(leading: Metrics.textInset) }
+        .background(HoverFill(hot: hot))
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.showMore)
         .modifier(Stagger(index: order))
@@ -1193,22 +1155,21 @@ struct HistoryToggleRow: View {
 
     var body: some View {
         let hot = ui.hovered == .historyToggle
-        HStack(spacing: 5) {
+        HStack(spacing: 0) {
             Text("History · \(count)")
-                .font(.system(size: 11, weight: .medium))
-            Image(systemName: ui.historyOpen ? "chevron.up" : "chevron.down")
-                .font(.system(size: 8, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(hot ? Theme.text2 : Theme.text3)
             Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(Theme.text3)
+                .rotationEffect(.degrees(ui.historyOpen ? 90 : 0))
         }
-        .foregroundStyle(.white.opacity(hot ? 0.85 : 0.5))
-        .padding(.leading, Metrics.textInset - 10)
         .padding(.horizontal, 10)
         .frame(height: Metrics.historyRow)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.white.opacity(hot ? 0.07 : 0))
-        )
+        .background(HoverFill(hot: hot))
         .animation(Motion.rowHover, value: hot)
+        .animation(Motion.rowHover, value: ui.historyOpen)
         .accessibilityLabel(ui.historyOpen ? "Hide history" : "Show history, \(count) sessions")
         .islandTarget(.historyToggle)
         .modifier(Stagger(index: order))
@@ -1217,16 +1178,13 @@ struct HistoryToggleRow: View {
 
 struct Elapsed: View {
     let since: Date
-    var size: CGFloat = 10.5
-    var opacity: Double = 0.38
-    @Environment(\.colorSchemeContrast) private var contrast
+    var size: CGFloat = 11
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { tl in
             Text(Self.format(tl.date.timeIntervalSince(since)))
-                .font(Theme.mono(size))
-                .foregroundStyle(.white.opacity(contrast == .increased ? max(opacity, 0.55) : opacity))
-                .monospacedDigit()
+                .font(.system(size: size).monospacedDigit())
+                .foregroundStyle(Theme.text3)
         }
     }
 

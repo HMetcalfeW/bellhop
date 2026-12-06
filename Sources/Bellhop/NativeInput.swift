@@ -155,10 +155,11 @@ struct SearchField: NSViewRepresentable {
     func updateNSView(_ f: SearchTextField, context: Context) {
         context.coordinator.parent = self
         if f.stringValue != text { f.stringValue = text }
+        f.textColor = SearchTextField.textColor(Theme.text1)
         f.placeholderAttributedString = NSAttributedString(
             string: placeholder,
             attributes: [
-                .foregroundColor: NSColor.white.withAlphaComponent(0.35),
+                .foregroundColor: SearchTextField.textColor(Theme.text3),
                 .font: NSFont.systemFont(ofSize: 12),
             ]
         )
@@ -188,6 +189,13 @@ struct SearchField: NSViewRepresentable {
 final class SearchTextField: NSTextField {
     var onFocus: (Bool) -> Void = { _ in }
 
+    /// White at a text level, lifted a step under Increase Contrast (the field is AppKit, so it
+    /// reads the system setting itself).
+    static func textColor(_ level: TextLevel,
+                          increased: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast) -> NSColor {
+        NSColor.white.withAlphaComponent(level.alpha(increased: increased))
+    }
+
     func applyIslandStyle() {
         isBordered = false
         isBezeled = false
@@ -198,7 +206,7 @@ final class SearchTextField: NSTextField {
         usesSingleLineMode = true
         lineBreakMode = .byTruncatingTail
         font = .systemFont(ofSize: 12)
-        textColor = NSColor.white.withAlphaComponent(0.9)
+        textColor = Self.textColor(Theme.text1)
     }
 
     override func becomeFirstResponder() -> Bool {

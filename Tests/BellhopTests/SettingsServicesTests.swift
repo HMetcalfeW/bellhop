@@ -503,7 +503,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 /// panel cannot become key, so key promotion is read from `keyAllowed` and `keyRequests`.
 @MainActor
 @Suite struct SettingsWindowTests {
-    private struct Rig {
+    @MainActor private struct Rig {
         let controller: IslandController
         let pointer = PointerBox()
         let output = RecordingOutput()
@@ -531,7 +531,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         }
 
         /// Far from every screen: the pointer is outside the island.
-        static let farAway = NSPoint(x: -5000, y: -5000)
+        nonisolated static let farAway = NSPoint(x: -5000, y: -5000)
         var away: NSPoint { Self.farAway }
         /// A point in the island's header band, inside the body.
         var inside: NSPoint { NSPoint(x: panel.frame.midX, y: panel.frame.maxY - 8) }
