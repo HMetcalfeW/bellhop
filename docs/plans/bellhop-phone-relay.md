@@ -257,7 +257,7 @@ signature the relay never holds.
 | Away threshold | 3 minutes idle, or screen locked, or display asleep | Keychain item |
 | Session name on lock screen | off | Keychain item |
 | Remote approval, per agent | off | Keychain item |
-| Categories when approval is on | edits inside the project: on; reads inside the project: on; network and MCP: off; there is no shell switch | Keychain item |
+| Categories when approval is on | edits inside the project: on; reads inside the project: on; network (`WebFetch`, `WebSearch`): off; no shell switch; MCP tools are never remote | Keychain item |
 | Paused (kill switch) | false | Keychain item |
 
 Nothing about the relay is stored in `UserDefaults` or a file (2.4, Keychain item).
@@ -564,9 +564,9 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
 | Category | Tools | Default | Extra rule |
 |---|---|---|---|
 | `edit` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch` | on | every target path inside the project and not protected |
-| `read` | `Read`, `Glob`, `Grep` | on | path inside the project |
-| `net` | `WebFetch`, `WebSearch`, any `mcp__*` | **off** | none |
-| none | everything else, including `AskUserQuestion`, `ExitPlanMode`, `Agent`/`Task` | never | not configurable |
+| `read` | `Read`, `Glob`, `Grep` | on | path inside the project; a `Grep` only on one existing regular file (rule 6) |
+| `net` | `WebFetch`, `WebSearch` | **off** | none |
+| none | everything else, including every `mcp__*` tool (unknown semantics: `mcp__ide__executeCode` runs code), `AskUserQuestion`, `ExitPlanMode`, `Agent`/`Task` | never | not configurable |
 
 5. **Project containment (not configurable):** each path is made absolute against `cwd`,
    standardised, symlinks resolved, and must lie inside the resolved `cwd`. `cwd` itself must not
@@ -574,16 +574,24 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
    directory; this is checked on the path as written and as it resolves, for `cwd` and for home.
 6. **Protected paths (not configurable), never remotely approvable:** any component named
    `.git`, `.claude`, `.codex`, `.ssh`, `.aws`, `.gnupg`, `.github`, `.vscode`, `.idea`,
-   `node_modules/.bin`; file names `.env*`, `.envrc`, `.npmrc`, `.netrc`, `*.pem`, `*.key`,
-   `id_*`, `CLAUDE.md`, `AGENTS.md`, shell rc files; and **everything under `~/Library`, `~/.ssh`,
+   `.husky`, `.cargo`, `.bundle`, `node_modules/.bin`; file names `.env*`, `.envrc`, `.npmrc`,
+   `.netrc`, `*.pem`, `*.key`, `id_*`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`,
+   `.yarnrc.yml`, `.pre-commit-config.yaml`, `build.rs`, `.mise.toml`, shell rc files (the last group
+   are files something runs later); and **everything under `~/Library`, `~/.ssh`,
    `~/.claude` and `~/.codex`** whatever the project is. A `Grep` `glob` or a `Glob` `pattern` is
    refused when it: names any of these (including inside `{a,b}` alternatives); contains `\`, `?`
    or `[`; has a segment that starts with `.` and contains `*`, `?`, `[` or `{` (`.e*`, `.gi*/config`,
    `**/.ss*/*`); or has any segment that, read as an `fnmatch` pattern with a leading dot not
    special, matches a protected name (`*.pe*` matches `.pem`; a bare `*` matches everything, so it
-   is refused). A bare `**` segment only recurses and is skipped, so `*.swift` and
-   `Sources/**/*.swift` stay eligible. A `Grep` whose `path` is protected is refused too; its `glob`,
-   `type` and `path` are all part of the text the phone shows. An
+   is refused; so are `*.json`, `*.rs`, `*.toml`, `*.yml`, `*.yaml` and `*.md`). A bare `**` segment
+   only recurses and is skipped, so `*.swift` and `Sources/**/*.swift` stay eligible, but a glob
+   whose segments are all `**` (`**`, `**/**`, `{**,**}`) reaches everything and is refused. `Glob`
+   exposes file names only, never contents. **A `Grep` is remotely eligible only when `path` is
+   given and resolves to one existing, non-protected regular file.** A directory or recursive
+   search (no `path`; `**`, `**/*.json`, `!*.swift`, `type`) would read hidden, unignored protected
+   files (`.envrc`, `.npmrc`, `.claude/settings*.json`) while the phone shows only the pattern, so
+   it is refused with reason `directory_search` and answered on the Mac. Its `glob`, `type` and
+   `path` are all part of the text the phone shows. An
    `Edit`'s text includes whether it replaces every occurrence (`replace_all`). Codex
    `apply_patch` is read line by line on `\n` alone, each line trimmed of whitespace and `\r`;
    any line containing `***` that is not exactly `*** Begin Patch`, `*** End Patch`,
@@ -879,7 +887,7 @@ output, and the two suites share every other row.
 ### 6.3 Policy and redaction (R2)
 
 - Positive: an `Edit` inside the project while away with approval on is eligible; a `Read` too.
-- Negative, each with its reason: not away; approval off; paused; no phone key; `WebFetch`; `mcp__x__y`; `AskUserQuestion`; `permission_mode` `plan`; oversize input;
+- Negative, each with its reason: not away; approval off; paused; no phone key; `WebFetch`; `mcp__ide__executeCode`, `mcp__shell__run`, `mcp__github__create_issue` and a benign `mcp__x__y`, each `unsupported_tool` even with net on; `AskUserQuestion`; `permission_mode` `plan`; oversize input;
   detail over 2,600 bytes.
 - Adversarial paths: `../outside`; absolute path outside; a symlink inside the project pointing
   out; `cwd` equal to home; `./.git/hooks/pre-commit`; `.env.local`; `.github/workflows/ci.yml`;
@@ -888,11 +896,18 @@ output, and the two suites share every other row.
   `shell`, `shell_command`, `exec_command`, `local_shell`, `unified_exec`, `write_stdin`) gives
   `shell_not_remote` for any input, oversize or missing input, and any config, after the gates; the
   glob-in-a-path command that ran code in review three; names that merely look close are not shell
-  tools; `mcp__*` stays a net tool; there is no `shell` category, default or audit value; an old
+  tools; there is no `shell` category, default or audit value; an old
   stored `shell` key decodes and is ignored; the page refuses a request whose `cat` is `shell`.
 - Globs: refused, for `Grep` `glob` and `Glob` `pattern`: `.e*`, `*.pe*`, `.gi*/config`, `.en*`,
   `.git/**`, `**/.ss*/*`, `*`, `*.md`, `*rc`, any `\`, `?` or `[`; eligible: `*.swift`,
-  `Sources/**/*.swift`, `src/**/*.{swift,m}`, `*.json`.
+  `Sources/**/*.swift`, `src/**/*.{swift,m}`, `*.html`; `Glob` of only `**` forms refused;
+  `*.json`, `*.rs`, `*.toml`, `*.md` refused.
+- `Grep`: no `path`, a directory, a missing file and a `path` that is a protected file are all
+  refused (`.envrc`, `.npmrc`, `.claude/settings.json`); broad globs with or without a `path`;
+  one existing regular file is eligible; the real `stat` test accepts a file or a link to one only.
+- Newly protected, each refused for `Edit`, `Write`, `Read`, `Grep`, `Glob` and `apply_patch`,
+  in any case: `.mcp.json`, `.husky/*`, `.cargo/*`, `.yarnrc.yml`, `.pre-commit-config.yaml`,
+  `build.rs`, `CLAUDE.local.md`, `.mise.toml`, `.bundle/*`; look-alikes stay eligible.
 - Patch and path hardening: `apply_patch` with CRLF, indented, mis-spaced and run-together headers,
   and with a `workdir` or `cwd` other than the session's; a `cwd` of `/Users`; a project or path under
   `~/Library`; `Grep` with a protected `glob` (also spelled with `?`, `[` or a wildcard dot segment); `Edit` with `replace_all`.

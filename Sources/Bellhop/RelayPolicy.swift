@@ -21,6 +21,7 @@ enum IneligibleReason: String, Error, Equatable {
     case outsideProject = "outside_project"
     case protectedPath = "protected_path"
     case shellNotRemote = "shell_not_remote"
+    case directorySearch = "directory_search"
     case secret
     case tooLarge = "too_large"
 }
@@ -82,6 +83,12 @@ enum ApprovalPolicy {
 
     static let systemResolve: (String) -> String = { realPath($0, depth: 0) }
 
+    /// True when `path` (already resolved) is a regular file that exists.
+    static let systemIsFile: (String) -> Bool = { path in
+        var info = stat()
+        return stat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }
+
     /// `realpath(3)` for a path that may not exist yet (a `Write` creates its file). Foundation's
     /// `resolvingSymlinksInPath` leaves a missing leaf's symlinked parent unresolved, which would
     /// let `link/new.txt` through, so this resolves the deepest ancestor that exists and appends
@@ -113,7 +120,8 @@ enum ApprovalPolicy {
     static func evaluate(
         request: ApprovalRequest, config: ApprovalPolicyConfig, away: Bool,
         home: String = NSHomeDirectory(),
-        resolve: @escaping (String) -> String = systemResolve
+        resolve: @escaping (String) -> String = systemResolve,
+        isFile: @escaping (String) -> Bool = systemIsFile
     ) -> Eligibility {
         if let reason = gate(request, config, away) { return .no(reason) }
         if isShellTool(request.toolName) { return .no(.shellNotRemote) }
@@ -125,7 +133,8 @@ enum ApprovalPolicy {
             return .no(.badCwd)
         }
         let target: ToolTarget
-        switch ToolTarget.extract(tool: request.toolName, category: category, input: input, paths: paths) {
+        switch ToolTarget.extract(tool: request.toolName, category: category, input: input,
+                              paths: paths, isFile: isFile) {
         case .failure(let reason): return .no(reason)
         case .success(let t): target = t
         }
@@ -147,7 +156,7 @@ enum ApprovalPolicy {
         case "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch": .edit
         case "Read", "Glob", "Grep": .read
         case "WebFetch", "WebSearch": .net
-        default: tool.hasPrefix("mcp__") ? .net : nil
+        default: nil
         }
     }
 
@@ -156,7 +165,7 @@ enum ApprovalPolicy {
     /// the user answers on the Mac. Matching is by name and errs wide: Claude `Bash`, `BashOutput`,
     /// `KillShell`; Codex `shell`, `shell_command`, `exec_command`, `local_shell`, `write_stdin`,
     /// unified exec; and anything else whose name says it runs or drives a command. An `mcp__` tool
-    /// is a network-category tool whatever its name.
+    /// is not judged by name: its meaning is unknown, so every one is `unsupportedTool`.
     static func isShellTool(_ tool: String) -> Bool {
         guard !tool.hasPrefix("mcp__") else { return false }
         let name = tool.lowercased()
@@ -296,11 +305,13 @@ struct ProjectPaths {
 enum ProtectedPaths {
     private static let directories: Set<String> = [
         ".git", ".claude", ".codex", ".ssh", ".aws", ".gnupg", ".github", ".vscode", ".idea",
+        ".husky", ".cargo", ".bundle",
     ]
     private static let names: Set<String> = [
         ".envrc", ".npmrc", ".netrc", "claude.md", "agents.md",
         ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zshenv",
         ".zprofile", ".zlogin", ".zlogout", ".cshrc", ".tcshrc", ".kshrc", ".inputrc",
+        ".mcp.json", ".yarnrc.yml", ".pre-commit-config.yaml", "build.rs", "claude.local.md", ".mise.toml",
     ]
 
     /// Directories of the home folder that no remote approval may touch.
@@ -329,6 +340,7 @@ enum ProtectedPaths {
     /// - uses `\`, `?` or `[`, or does not brace-expand to at most 64 variants;
     /// - has a segment that starts with `.` and holds `*`, `?`, `[` or `{`, since such a segment
     ///   chooses a hidden name by pattern;
+    /// - is empty of names (only `**` segments), so it reaches everything;
     /// - has a segment that, as an `fnmatch` pattern with the leading dot not special, matches a
     ///   protected name (`*` matches `.env`, `*.pe*` matches `.pem`). A bare `**` segment only
     ///   recurses and is skipped, so `Sources/**/*.swift` stays eligible; or
@@ -336,6 +348,7 @@ enum ProtectedPaths {
     static func globRefused(_ glob: String) -> Bool {
         if glob.contains(where: { "\\?[".contains($0) }) || mentions(glob) { return true }
         guard let variants = expandBraces(glob) else { return true }
+        if variants.contains(where: { segments(of: $0).allSatisfy { $0 == "**" } }) { return true }
         for candidate in [glob] + variants {
             for segment in segments(of: candidate) where segment != "**" {
                 if segment.hasPrefix("."), segment.contains(where: { "*?[{".contains($0) }) { return true }
@@ -396,10 +409,10 @@ struct ToolTarget {
     var show: String
 
     static func extract(tool: String, category: ApprovalCategory, input: [String: Any],
-                        paths: ProjectPaths) -> Result<ToolTarget, IneligibleReason> {
+                        paths: ProjectPaths, isFile: (String) -> Bool) -> Result<ToolTarget, IneligibleReason> {
         switch category {
         case .edit: return edit(tool, input, paths)
-        case .read: return read(tool, input, paths)
+        case .read: return read(tool, input, paths, isFile)
         case .net:
             return .success(ToolTarget(show: tool + "\n" + canonical(input)))
         }
@@ -520,8 +533,8 @@ struct ToolTarget {
 
     // MARK: read
 
-    private static func read(_ tool: String, _ input: [String: Any], _ paths: ProjectPaths)
-        -> Result<ToolTarget, IneligibleReason> {
+    private static func read(_ tool: String, _ input: [String: Any], _ paths: ProjectPaths,
+                             _ isFile: (String) -> Bool) -> Result<ToolTarget, IneligibleReason> {
         if tool == "Read" {
             switch resolved(input["file_path"] as? String, paths) {
             case .failure(let reason): return .failure(reason)
@@ -543,12 +556,17 @@ struct ToolTarget {
         if let value = input["path"] {
             guard let text = value as? String else { return .failure(.malformed) }
             searchPath = text
+        } else if tool == "Grep" {
+            return .failure(.directorySearch)
         }
         let base: String
         switch resolved(searchPath, paths) {
         case .failure(let reason): return .failure(reason)
         case .success(let p): base = p
         }
+        // A Grep over a directory reads every hidden, unignored file below it, protected ones
+        // included, while the phone shows only the pattern: it is remote only on one file.
+        if tool == "Grep", !isFile(base) { return .failure(.directorySearch) }
         if let reason = patternProblem(pattern, tool: tool, paths) { return .failure(reason) }
         return .success(ToolTarget(show: "\(tool) \(pattern)\nin \(base)\(extras)"))
     }
@@ -557,15 +575,16 @@ struct ToolTarget {
     private static func patternProblem(_ pattern: String, tool: String, _ paths: ProjectPaths) -> IneligibleReason? {
         guard tool == "Glob" else { return nil }
         if pattern.split(separator: "/").contains("..") { return .outsideProject }
-        if ProtectedPaths.globRefused(pattern) { return .protectedPath }
-        guard pattern.hasPrefix("/") || pattern.hasPrefix("~") else { return nil }
-        let literal = pattern.prefix { !"*?[{".contains($0) }
-        let dir = literal.hasSuffix("/") ? String(literal.dropLast()) : String(literal)
-        switch paths.check(dir.isEmpty ? "/" : dir) {
-        case .ok: return nil
-        case .outside: return .outsideProject
-        case .protected: return .protectedPath
+        if pattern.hasPrefix("/") || pattern.hasPrefix("~") {
+            let literal = pattern.prefix { !"*?[{".contains($0) }
+            let dir = literal.hasSuffix("/") ? String(literal.dropLast()) : String(literal)
+            switch paths.check(dir.isEmpty ? "/" : dir) {
+            case .ok: break
+            case .outside: return .outsideProject
+            case .protected: return .protectedPath
+            }
         }
+        return ProtectedPaths.globRefused(pattern) ? .protectedPath : nil
     }
 }
 
