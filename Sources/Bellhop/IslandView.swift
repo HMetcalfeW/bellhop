@@ -594,7 +594,8 @@ enum RowMeasure {
         let m = labels.metas[s.id]
         return RowText.metaPlan(
             title: labels.titles[s.id] ?? "New session", harness: s.harnessLabel, model: s.modelLabel,
-            folder: m?.folder, branch: m?.branch, width: peek ? Metrics.peekTextColumn : Metrics.textColumn,
+            folder: m?.folder, branch: m?.branch, keepsFolder: m?.distinguishesFolder == true,
+            width: peek ? Metrics.peekTextColumn : Metrics.textColumn,
             measureTitle: title, measureMeta: meta)
     }
 }
@@ -834,6 +835,7 @@ struct SessionRow: View {
         let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek, labels: labels)
         let plan = RowMeasure.plan(s, labels: labels, peek: inPeek, frozen: ui.frozen)
         let fullTitle = labels.titles[s.id] ?? "New session"
+        let metadata = MetaText(text: plan.text, fullFolder: plan.fullFolder)
         HStack(alignment: .top, spacing: 12) {
             HarnessMark(phase: s.phase, agent: s.agent)
                 .padding(.top, 2)
@@ -850,13 +852,14 @@ struct SessionRow: View {
                         .layoutPriority(3)
                         .help(fullTitle)
                     if plan.placement == .inline {
-                        MetaText(text: plan.text)
+                        // While placement is frozen, new folder context may need some of the title's width.
+                        metadata.layoutPriority(plan.fullFolder == nil ? 1 : 4)
                     }
                     Spacer(minLength: 0)
                 }
                 .frame(height: 16)
                 if plan.placement == .below {
-                    MetaText(text: plan.text)
+                    metadata
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .frame(height: Metrics.metaLine, alignment: .topLeading)
                 }
@@ -944,13 +947,22 @@ struct DismissButton: View {
 /// A row's harness, model, folder and branch in small proportional type.
 struct MetaText: View {
     let text: String
+    var fullFolder: String? = nil
 
+    @ViewBuilder
     var body: some View {
+        if let fullFolder {
+            label.truncationMode(.middle).help(fullFolder).accessibilityLabel(Text(text))
+        } else {
+            label.truncationMode(.tail)
+        }
+    }
+
+    private var label: some View {
         Text(text)
             .font(.system(size: 11))
             .foregroundStyle(Theme.text3)
             .lineLimit(1)
-            .truncationMode(.tail)
             .layoutPriority(1)
     }
 }
