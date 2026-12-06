@@ -533,14 +533,16 @@ private func uuid7(at date: Date) -> String {
         #expect(!rec.runs[0].args[1].contains("resume"))
     }
 
-    @Test func resumeClosedResumesWhenNoTUIIsFound() {
+    @Test func resumeClosedReportsTerminalFailureWhenNoTUIIsFound() throws {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         var issues: [JumpIssue?] = []
         Jumper.resumeClosed(liveCodex(origin: "codex-tui"), io: realIO(rec, [])) { issues.append($0) }
-        #expect(rec.runs.count == 1)
+        try #require(rec.runs.count == 1)
         #expect(rec.runs[0].args[1].contains("'/opt/homebrew/bin/codex' resume \(threadB)"))
-        #expect(issues == [nil])
+        #expect(issues.isEmpty)
+        rec.finishRun(0, code: 1)
+        #expect(issues == [.terminalLaunchFailed])
     }
 
     @Test func resumeClosedDoesNotResumeWhileATUIOnAnotherThreadMayHaveMovedOn() {
@@ -672,19 +674,23 @@ private func uuid7(at date: Date) -> String {
     }
 
     @Test(arguments: [CodexOrigin.cli, .unknown])
-    func aHistoryThreadWithARunningTUIIsFocusedNotResumed(_ origin: CodexOrigin) {
+    func aHistoryThreadWithARunningTUIReportsTheFocusResult(_ origin: CodexOrigin) throws {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         rec.handlers = ["vscode"]
         let lookup = Lookup()
-        Jumper.resume(past(origin), io: io(rec, lookup))
+        var issues: [JumpIssue?] = []
+        Jumper.resume(past(origin), io: io(rec, lookup)) { issues.append($0) }
         #expect(lookup.calls.map(\.id) == [threadB])
         #expect(rec.untouched)
         lookup.completions[0](iterm)
-        #expect(rec.runs.count == 1)
+        try #require(rec.runs.count == 1)
         #expect(rec.runs[0].args[1].contains("/dev/ttys003"))
         #expect(!rec.runs.contains { $0.args.joined().contains("resume") })
         #expect(rec.urls.isEmpty)
+        #expect(issues.isEmpty)
+        rec.finishRun(0, output: origin == .cli ? "true" : "false")
+        #expect(issues == [origin == .cli ? nil : .tabUnavailable])
     }
 
     @Test(arguments: [CodexOrigin.cli, .unknown])

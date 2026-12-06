@@ -33,6 +33,7 @@ enum Snapshot {
                 var historyOpen = false
                 var freezeBeforeQuestion = false
                 var recovery: JumpIssue? = nil
+                var recentRecovery = false
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -50,6 +51,8 @@ enum Snapshot {
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
+                Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
+                     recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
@@ -64,8 +67,9 @@ enum Snapshot {
                 ui.hovered = shot.hover
                 ui.historyOpen = shot.historyOpen
                 let sessions = shot.store.ordered
-                if let issue = shot.recovery, let first = sessions.first {
-                    ui.jumpRecovery = JumpRecovery(sessionID: first.id, issue: issue)
+                if let issue = shot.recovery,
+                   let id = shot.recentRecovery ? shot.history.entries.first?.id : sessions.first?.id {
+                    ui.jumpRecovery = JumpRecovery(sessionID: id, issue: issue, isRecent: shot.recentRecovery)
                 }
                 if shot.freezeBeforeQuestion {
                     let before = sessions.map { session in

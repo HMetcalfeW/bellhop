@@ -128,14 +128,16 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(outcomes == [.codexTerminalClosed], "the old behaviour, kept when the rollout could not be read")
     }
 
-    @Test func resumeStartsInTheLaunchDirectoryOnlyWhenNothingIsRunning() {
+    @Test func resumeStartsInTheLaunchDirectoryOnlyWhenNothingIsRunning() throws {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         var issues: [JumpIssue?] = []
         Jumper.resumeClosed(movedSession(), io: realIO(rec, [])) { issues.append($0) }
-        #expect(rec.runs.count == 1)
+        try #require(rec.runs.count == 1)
         #expect(rec.runs[0].args[1].contains("cd '/work' && '/opt/homebrew/bin/codex' resume \(thread)"))
         #expect(!rec.runs[0].args[1].contains("feature-map"))
+        #expect(issues.isEmpty)
+        rec.finishRun(0)
         #expect(issues == [nil])
     }
 
