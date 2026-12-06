@@ -190,6 +190,9 @@ private struct Rig {
             closedResumeCompletions.value.append(completion)
         }
         controller.codexAvailable = { true }
+        // No wall-clock timer closes the island here (the passive notice's dwell is 6 s): on a slow
+        // machine it would fire mid-test. A test that wants the close replaces this and fires it.
+        controller.scheduleClose = { _, _ in }
         controller.runHooks = { command, completion in
             hookRuns.value.append(command)
             pending.value.append(completion)

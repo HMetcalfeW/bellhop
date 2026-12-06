@@ -90,7 +90,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         var launched = false
         var doneAtReturn = true
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            launched = Run.detached("/bin/sleep", ["1"], queue: queue) { _, _ in
+            launched = Run.detached("/bin/sleep", ["3"], queue: queue) { _, _ in
                 flag.done = true
                 cont.resume()
             }
@@ -98,9 +98,10 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
             doneAtReturn = flag.done
         }
         #expect(launched)
-        #expect(elapsed < 0.5)
+        // The process takes 3 s, so a return that waited for it would take at least that; the slack is for a slow machine.
+        #expect(elapsed < 2.5)
         #expect(!doneAtReturn)
-        #expect(Date().timeIntervalSince(started) >= 0.9)  // the completion did wait for the process
+        #expect(Date().timeIntervalSince(started) >= 2.9)  // the completion did wait for the process
     }
 
     @Test func missingExecutableCompletesWithFailure() async {
