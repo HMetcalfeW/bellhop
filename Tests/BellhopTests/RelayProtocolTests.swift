@@ -345,7 +345,16 @@ private enum Fix {
 
     @Test func requestDetailOpenRejectsTamperAndWrongPairing() throws {
         let body = try detail().seal(keys: keys)
-        #expect(RequestDetail.open(String(body.dropLast(2)) + "AA", keys: keys) == nil)
+        #expect(RequestDetail.open(body, keys: keys) != nil)
+        // Flip one bit of the decoded bytes, so the tamper always changes the data (editing the
+        // base64 text can be a no-op on padding bits): nonce, ciphertext and tag each in turn.
+        let raw = try #require(Base64URL.decode(body))
+        for index in [0, 12, raw.count - 1] {
+            var bytes = raw
+            bytes[index] ^= 0x01
+            #expect(bytes != raw)
+            #expect(RequestDetail.open(Base64URL.encode(bytes), keys: keys) == nil)
+        }
         let other = try RelayKeys(secret: Data(repeating: 3, count: 32))
         #expect(RequestDetail.open(body, keys: other) == nil)
         // A box sealed as `hello` never opens as a request.

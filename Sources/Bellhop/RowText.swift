@@ -201,6 +201,7 @@ enum RowText {
     struct MetaPlan: Equatable {
         var parts: [String]
         var placement: MetaPlacement
+        var fullFolder: String? = nil
         /// A separator between every pair of parts, never a bare space.
         var text: String { parts.joined(separator: RowText.metaSeparator) }
     }
@@ -217,13 +218,15 @@ enum RowText {
     /// The title always wins its line. The full meta goes beside it when both fit; else the branch
     /// goes, then the folder; if `harness · model` still does not fit beside the title, the meta
     /// moves to its own line under it (again dropping branch, then folder, only to fit that line).
-    /// The harness and the model are never dropped. `width` is the text column; the measures give
+    /// The harness, model, and a folder needed to distinguish paths are never dropped.
+    /// `width` is the text column; the measures give
     /// the drawn width of a string in the title's and the meta's fonts.
     static func metaPlan(title: String, harness: String, model: String?, folder: String?, branch: String?,
-                         width: CGFloat, measureTitle: (String) -> CGFloat,
+                         keepsFolder: Bool = false, width: CGFloat, measureTitle: (String) -> CGFloat,
                          measureMeta: (String) -> CGFloat) -> MetaPlan {
         let full = metaParts(harness: harness, model: model, folder: folder, branch: branch)
-        let essential = metaParts(harness: harness, model: model, folder: nil, branch: nil)
+        let fullFolder = keepsFolder ? folder : nil
+        let essential = metaParts(harness: harness, model: model, folder: fullFolder, branch: nil)
         var choices = [full]
         for dropped in [metaParts(harness: harness, model: model, folder: folder, branch: nil), essential]
         where dropped != choices.last { choices.append(dropped) }
@@ -231,12 +234,14 @@ enum RowText {
         let titleWidth = measureTitle(title)
         for parts in choices {
             let text = parts.joined(separator: metaSeparator)
-            if titleWidth + metaGap + measureMeta(text) <= width { return MetaPlan(parts: parts, placement: .inline) }
+            if titleWidth + metaGap + measureMeta(text) <= width {
+                return MetaPlan(parts: parts, placement: .inline, fullFolder: fullFolder)
+            }
         }
         for parts in choices where measureMeta(parts.joined(separator: metaSeparator)) <= width {
-            return MetaPlan(parts: parts, placement: .below)
+            return MetaPlan(parts: parts, placement: .below, fullFolder: fullFolder)
         }
-        return MetaPlan(parts: essential, placement: .below)
+        return MetaPlan(parts: essential, placement: .below, fullFolder: fullFolder)
     }
 
     /// A Recent row's meta: the full text when it fits beside the title, else without the folder.
