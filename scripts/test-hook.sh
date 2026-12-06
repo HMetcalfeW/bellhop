@@ -601,13 +601,17 @@ def handle(c):
                "garbage": [b'this is not json\n'], "extra": [b'{"d":"allow","x":1}\n'],
                "twice": [b'{"d":"allow","x":1}\n', b'{"d":"allow","x":1}\n'],
                "spaced": [b'{"d": "allow"}\n'], "upper": [b'{"d":"ALLOW"}\n'],
-               "noeol": [b'{"d":"allow"}'], "huge": [b'x' * 5000 + b'\n']}
+               "noeol": [b'{"d":"allow"}'], "huge": [b'x' * 5000 + b'\n'],
+               "allowdeny": [b'{"d":"allow"}\n', b'{"d":"deny"}\n'], "allowallow": [b'{"d":"allow"}\n', b'{"d":"allow"}\n'],
+               "allowdeny1": [b'{"d":"allow"}\n{"d":"deny"}\n'], "allowjunk": [b'{"d":"allow"}\nxx'],
+               "allowjunk2": [b'{"d":"allow"}\n', b'x']}
     if mode == "silent":
         time.sleep(60)
     elif mode != "close":
         for r in replies.get(mode, []):
             try: c.sendall(r)
             except OSError: pass
+            time.sleep(0.03)
     c.close()
 while True:
     c, _ = s.accept()
@@ -648,7 +652,7 @@ check "await, fake answers allow: exit 0, stderr empty" test $ARC -eq 0 -a ! -s 
 await_as deny await
 check "await, fake answers deny: exact deny JSON" test "$AOUT" = "$DENY_JSON"
 check "await, fake answers deny: exit 0" test $ARC -eq 0
-for mode in none garbage extra twice close spaced upper noeol huge; do
+for mode in none garbage extra twice close spaced upper noeol huge allowdeny allowallow allowdeny1 allowjunk allowjunk2; do
   await_as $mode await
   check "await, fake answers '$mode': stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
 done
@@ -718,6 +722,51 @@ check "expected path given as a symlink to the peer: resolved, passes" test "$AO
 unset APP_PATH_OVERRIDE
 # BELLHOP_APP_PATH is only an override under BELLHOP_HOME; with it set (as here) it is honoured, so
 # the contrary case (variable ignored in a real session) cannot be driven without the real home.
+
+echo "== await: a process that listens, forks and execs the expected binary (listener is not the answerer)"
+# The kernel names the last process to touch the listening socket as the peer, which stays the
+# process that called listen() while the child waits in select(). Here the parent listens, forks,
+# then execs the expected executable (same pid, so pid, uid, pid version and path all check out)
+# while the child keeps the socket and answers allow. Only the listener-holder check stops it.
+cp /bin/sleep "$T/expected-app"; codesign -s - -f "$T/expected-app" >/dev/null 2>&1
+cat > "$T/execpeer.py" <<'PY'
+import os, select, socket, sys, time
+path, target, inherit, out, pids = sys.argv[1:6]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path); s.listen(8)
+if inherit == "1": s.set_inheritable(True)
+child = os.fork()
+if child == 0:
+    open(pids, "a").write("%d\n" % os.getpid())
+    while True:
+        # select() does not touch the socket, so the kernel keeps naming the listener (the parent)
+        # as the peer; the pause lets the hook read that before accept() changes it.
+        select.select([s], [], [])
+        time.sleep(0.3)
+        c, _ = s.accept()
+        line = b""
+        while not line.endswith(b"\n"):
+            b = c.recv(65536)
+            if not b: break
+            line += b
+        open(out, "ab").write(line + b"\n")
+        try: c.sendall(b'{"d":"allow"}\n')
+        except OSError: pass
+        c.close()
+open(pids, "a").write("%d\n" % os.getpid())
+os.execv(target, [target, "60"])
+PY
+for inherit in 0 1; do
+  rm -f "$DSOCK" "$T/exec.out" "$T/exec.pids"; : > "$T/exec.out"; : > "$T/exec.pids"
+  python3 -I "$T/execpeer.py" "$DSOCK" "$T/expected-app" $inherit "$T/exec.out" "$T/exec.pids" &
+  EXECPEER=$!
+  sleep 0.8
+  out="$(BELLHOP_APP_PATH="$T/expected-app" "$HOOK" await <<<"$PERM" 2>&1)"; rc=$?
+  check "exec after listen (listener inherited by the exec: $inherit): stdout empty, exit 0" test $rc -eq 0 -a -z "$out"
+  check "exec after listen (inherited $inherit): the answerer never saw the request" bash -c "! grep -q s-await '$T/exec.out'"
+  check "exec after listen (inherited $inherit): the parent really is the expected executable now" test "$(ps -o comm= -p $EXECPEER | sed 's|.*/||')" = "expected-app"
+  kill $EXECPEER $(cat "$T/exec.pids") 2>/dev/null; wait $EXECPEER 2>/dev/null; rm -f "$DSOCK"
+done
 
 echo "== await: no app, dead socket, silence"
 stop_fakeapp
@@ -1165,6 +1214,15 @@ for cmd in approve-install approve-uninstall; do
   check "corrupt hooks.json: $cmd codex leaves it untouched" cmp -s "$HJ" "$T/cx-broken.json"
 done
 
+# codex-install alone trusts an await entry that is already in hooks.json.
+rm -rf "$CX"; mkdir -p "$CX"; cp "$T/cx-seed.json" "$HJ"
+"$HOOK" approve-install codex >/dev/null 2>&1   # exit 4: no codex yet, so nothing is trusted
+: > "$TLOG"
+BELLHOP_CODEX="$T/fake-codex" FAKE_LOG="$TLOG" "$HOOK" codex-install >/dev/null 2>&1; rc=$?
+check "trust stand-in: codex-install trusts the ten fast-path commands and the await entry (11)" test $rc -eq 0 -a "$(grep -c . "$TLOG")" = "11"
+check "trust stand-in: one of them is the codex-await command" test "$(grep -c "bellhop-hook' codex-await$" "$TLOG")" = "1"
+BELLHOP_CODEX="$T/fake-codex" FAKE_LOG="$TLOG" "$HOOK" codex-status >"$T/o" 2>&1; rc=$?
+check "trust stand-in: codex-status exits 0 with the await entry trusted" test $rc -eq 0
 # With a stand-in app-server: trust covers the await entry and the fast path, exit follows the table.
 rm -rf "$CX"; mkdir -p "$CX"; cp "$T/cx-seed.json" "$HJ"
 : > "$TLOG"

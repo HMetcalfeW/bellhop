@@ -138,7 +138,15 @@ E elevation of privilege. "->" gives the control and where it is specified.
 
 **`bellhop-hook await` (new; `PermissionRequest` only; installed only when approval is on)**
 - S: a fake app answering "allow" on the socket path while Bellhop is not running -> the waiter
-  checks the peer's uid and executable path before believing any answer (3.7).
+  checks the peer's uid and executable path before believing any answer (3.7). The kernel's
+  `LOCAL_PEERPID` and `LOCAL_PEERTOKEN` name whoever called `listen()`, not whoever calls
+  `accept()`, so a same-user process can listen, fork, and `exec` the expected binary in the
+  parent while the child answers: pid, path, uid and pid version all pass. The waiter therefore
+  also requires that the only process holding a listening socket bound to `decide.sock` is the
+  token's process (checked before the request is sent and again before the reply is believed),
+  that the token is unchanged by the lookup, and that nothing follows the reply line.
+  This stops impersonation by a stale socket, another user, and the exec trick. A same-user
+  process can already edit the agent's hook config, so same-user malware stays out of scope (2.2).
 - T/E: emitting more than a bare allow or deny -> the output is one of two fixed byte strings;
   never `updatedInput`, `updatedPermissions` or `interrupt` (3.7).
 - D: hanging the agent -> the local prompt stays live while the hook waits (C4); hard self-alarm;
@@ -527,8 +535,12 @@ alarm, their 5 s (Codex 3 s) timeouts and their contract: exit 0, empty stdout, 
 1. `alarm(<self-alarm>)` with a handler that `_exit(0)`s. Ignore `SIGPIPE`.
 2. Read stdin. Not JSON, or not a `PermissionRequest` -> exit 0.
 3. Connect to `decide.sock`. Failure -> exit 0 (Bellhop not running).
-4. Check the peer: `getpeereid` uid equals `getuid()`, and `LOCAL_PEERPID` -> `proc_pidpath`
-   equals the `Bellhop` executable beside this binary (symlinks resolved). Mismatch -> exit 0.
+4. Check the peer: `getpeereid` uid equals `getuid()`; the `LOCAL_PEERTOKEN` audit token has
+   euid `getuid()`, the same pid as `LOCAL_PEERPID`, and `proc_pidpath_audittoken` equals the
+   `Bellhop` executable beside this binary (symlinks resolved; the call fails on a reused or
+   exec'd pid); the token is unchanged afterwards; and the token's process is the only one
+   holding a listening socket bound to `decide.sock` (the token names the listener, not the
+   answerer, see 2.4). Repeated before the reply is believed. Mismatch -> exit 0.
 5. Send one line: `{"v":1,"agent":…,"pid":…,"tty":…,"event":{session_id, cwd, permission_mode,
    tool_name, tool_input, agent_id}}`. `tool_input` is sent whole if its JSON is at most 64 KB;
    otherwise `"oversize":true` replaces it (never eligible).
@@ -537,7 +549,7 @@ alarm, their 5 s (Codex 3 s) timeouts and their contract: exit 0, empty stdout, 
      `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`
    - `{"d":"deny"}` -> print
      `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}`
-   - anything else, EOF, error -> print nothing.
+   - anything else, EOF, error, or any byte after the reply line (also within 100 ms) -> print nothing.
 7. Exit 0 always.
 
 **`decide.sock` in the app (`DecisionServer.swift`).** Same directory, mode 0600, created after
@@ -919,7 +931,14 @@ output, and the two suites share every other row.
 
 ### 6.4 Hook end to end (R4, `scripts/test-hook.sh`, hermetic under `BELLHOP_HOME`)
 
-A small fake app (a script listening on `decide.sock`) stands in for Bellhop.
+A small fake app (a script listening on `decide.sock`) stands in for Bellhop. `bellhop-hook` is an
+executable target, so the unit-test target cannot import `Await.swift`; its pure parts (reply
+parsing, the request line, the alarm and path rules) are covered only through this script, and
+the BELLHOP_HOME-gated override (`BELLHOP_APP_PATH`, `BELLHOP_AWAIT_ALARM` ignored without
+`BELLHOP_HOME`) cannot be driven without touching the real home. Accepted gap, no refactor.
+Extra cases: a reply followed by any further byte (`allow` then `deny`) gives no output; a process
+that listens, forks and execs the expected binary while the child answers gives no output
+(listener inherited by the exec or not); `codex-install` trusts an existing `codex-await` entry.
 
 | Case | Expect |
 |---|---|
@@ -1025,7 +1044,10 @@ something on a phone that you would have refused at your desk.
 3. **An unlocked phone in someone else's hands.** They can approve eligible pending requests
    until you unpair on the Mac. There is no biometric gate in v1.
 4. **Malware running as you on the Mac.** Out of scope: it can already approve anything without
-   Bellhop. The design avoids making it easier (posture and keys in the Keychain, peer checks).
+   Bellhop (it can edit the agent's hook config, 2.2). The design avoids making it easier
+   (posture and keys in the Keychain, peer checks). The waiter's peer check (3.7, 2.4) stops
+   impersonation by a stale socket or another user and the listen-fork-exec trick; it is not a
+   defence against code that already runs as you.
 5. **The QR being captured during the two-minute pairing window by someone who also controls
    the relay.** They could try to pair their own device; the six-digit check is the defence.
    Because they hold `S` they can read and forge every box, so the code is built so that no one

@@ -167,7 +167,7 @@ enum CodexInstaller {
     }
 
     /// `bellhop-hook approve-install codex`: adds the `codex-await` entry (timeout 140), then has
-    /// Codex trust it with the fast-path hooks. Exit codes as for `codex-install`.
+    /// Codex trust it (`CodexRPC.trustOurs` covers it and the fast-path hooks). Exit codes as for `codex-install`.
     static func approveInstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         var doc = existing
@@ -178,7 +178,7 @@ enum CodexInstaller {
 
         guard let codex = findCodex() else { return approveReport(.failure(TrustFailure(reason: "codex not found"))) }
         do {
-            return approveReport(.success(try trustApproval(codex: codex)))
+            return approveReport(.success(try CodexRPC.trustOurs(codex: codex, home: codexHome, config: configURL)))
         } catch {
             return approveReport(.failure(TrustFailure(reason: "\(error)")))
         }
@@ -200,34 +200,6 @@ enum CodexInstaller {
         return 0
     }
 
-    /// Trusts what is not trusted yet among the fast-path hooks and the approval hook, the way
-    /// `CodexRPC.trustOurs` does for the fast path alone, and returns the approval hooks as
-    /// re-listed (never empty).
-    static func trustApproval(codex: URL) throws -> [CodexHook] {
-        let rpc = try CodexRPC(codex: codex, home: codexHome)
-        defer { rpc.close() }
-        try rpc.handshake()
-        let approval = Installer.command(arguments: awaitArgument)
-        func ours(_ hooks: [CodexHook]) -> [CodexHook] {
-            hooks.filter { $0.isOurs || ($0.source == "user" && $0.command == approval) }
-        }
-        let listed = ours(try rpc.listHooks(home: codexHome))
-        let pending = listed.filter { !$0.isTrusted }
-        if !pending.isEmpty {
-            if FileManager.default.fileExists(atPath: configURL.path), !Installer.backUp(configURL) {
-                throw CodexRPCError.backup
-            }
-            let edits: [[String: Any]] = pending.map {
-                ["keyPath": "hooks.state", "mergeStrategy": "upsert", "value": [$0.key: ["trusted_hash": $0.currentHash]]]
-            }
-            _ = try rpc.call("config/batchWrite", ["edits": edits, "reloadUserConfig": true])
-        }
-        let after = ours(try rpc.listHooks(home: codexHome))
-        let granted = after.filter { $0.command == approval }
-        guard !granted.isEmpty, after.allSatisfy(\.isTrusted) else { throw CodexRPCError.notTrusted }
-        return granted
-    }
-
     /// The exit code `evaluate` gives (2 untrusted, 3 restart a running host, 4 trust unknown,
     /// 0 trusted) with a line about the approval hook alone.
     static func approveReport(_ trust: Result<[CodexHook], TrustFailure>) -> Int32 {
@@ -235,7 +207,8 @@ enum CodexInstaller {
         switch trust {
         case .failure(let f):
             (code, line) = (4, "Codex phone approval hook installed; trust unknown (\(f.reason))")
-        case .success(let hooks) where hooks.isEmpty || !hooks.allSatisfy(\.isTrusted):
+        case .success(let hooks) where !hooks.contains(where: { $0.command == Installer.command(arguments: awaitArgument) })
+            || !hooks.allSatisfy(\.isTrusted):
             (code, line) = (2, "Codex phone approval hook installed, untrusted; run bellhop-hook approve-install codex")
         case .success:
             if hasStaleHost() {

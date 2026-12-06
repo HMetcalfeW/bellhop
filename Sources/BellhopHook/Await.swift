@@ -35,13 +35,17 @@ enum Await {
         else { exit(0) }
 
         let supportDir = Installer.home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
-        guard let fd = connect(to: supportDir.appendingPathComponent("decide.sock").path) else { exit(0) }
-        guard peerIsExpected(fd, expected: expectedAppPath(environment: env)) else { exit(0) }
+        let socketPath = supportDir.appendingPathComponent("decide.sock").path
+        guard let fd = connect(to: socketPath) else { exit(0) }
+        let expected = expectedAppPath(environment: env)
+        guard let peer = verifiedPeer(fd, expected: expected, socketPath: socketPath) else { exit(0) }
 
         let (pid, tty) = agentProcess(environment: env)
         guard let line = request(agent: agent, pid: pid, tty: tty, payload: payload),
               writeAll(fd, line),
-              let reply = readLine(fd, limit: replyLimit),
+              let reply = readReply(fd),
+              // The owner may have changed while we waited (an exec, a swapped listener): check again.
+              peerStillExpected(peer, expected: expected, socketPath: socketPath),
               let output = output(forReply: reply)
         else { exit(0) }
         print(output)
@@ -164,17 +168,89 @@ enum Await {
         return fd
     }
 
-    /// True when the peer is this user's process whose executable is `expected` (both resolved).
-    static func peerIsExpected(_ fd: Int32, expected: String) -> Bool {
+    /// The peer of a connected socket, as the kernel names it: an audit token, which carries the
+    /// pid, the effective uid and a pid version that changes on every exec and is never reused.
+    struct Peer {
+        let token: audit_token_t
+        var euid: UInt32 { field(1) }
+        var pid: pid_t { pid_t(bitPattern: field(5)) }
+        var pidVersion: UInt32 { field(7) }
+        private func field(_ index: Int) -> UInt32 {
+            withUnsafeBytes(of: token) { $0.load(fromByteOffset: index * 4, as: UInt32.self) }
+        }
+    }
+
+    static func peerToken(_ fd: Int32) -> Peer? {
+        var token = audit_token_t()
+        var length = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, localPeerToken, &token, &length) == 0 else { return nil }
+        return Peer(token: token)
+    }
+
+    /// `LOCAL_PEERTOKEN` (sys/un.h), which the Swift overlay does not export.
+    static let localPeerToken: Int32 = 0x006
+
+    /// The peer if it is this user's own `expected` executable, and the only process that holds the
+    /// listening socket; else nil.
+    ///
+    /// What the kernel reports as the peer (`LOCAL_PEERPID`, `LOCAL_PEERTOKEN`) is whoever called
+    /// `listen`, not whoever calls `accept`. A same-user process can listen, fork, and `exec` the
+    /// expected binary in the parent while the child keeps answering: pid, path, uid and pid
+    /// version all name the genuine app. So the listener is also looked up by its bound name, and
+    /// any other process holding it fails the check.
+    static func verifiedPeer(_ fd: Int32, expected: String, socketPath: String) -> Peer? {
         var uid: uid_t = 0
         var gid: gid_t = 0
-        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { return false }
+        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid(),
+              let peer = peerToken(fd), peerStillExpected(peer, expected: expected, socketPath: socketPath)
+        else { return nil }
         var pid: pid_t = 0
         var length = socklen_t(MemoryLayout<pid_t>.size)
-        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0, pid > 0 else { return false }
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0, pid == peer.pid else { return nil }
+        // The token must be unchanged now that the path and the holders have been read.
+        guard let again = peerToken(fd), again.pid == peer.pid, again.pidVersion == peer.pidVersion else { return nil }
+        return peer
+    }
+
+    /// The checks that need only a token, so they can be repeated after the reply is in.
+    static func peerStillExpected(_ peer: Peer, expected: String, socketPath: String) -> Bool {
+        guard peer.euid == getuid(), peer.pid > 0 else { return false }
+        var token = peer.token
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
-        return resolved(String(cString: buffer)) == resolved(expected)
+        // Fails when the pid has been reused or exec'd since the token was taken.
+        guard proc_pidpath_audittoken(&token, &buffer, UInt32(buffer.count)) > 0,
+              resolved(String(cString: buffer)) == resolved(expected)
+        else { return false }
+        let holders = listenerHolders(of: socketPath)
+        return holders.contains(peer.pid) && holders.allSatisfy { $0 == peer.pid }
+    }
+
+    /// Pids of this user's processes that hold a listening Unix socket bound to `path`.
+    static func listenerHolders(of path: String) -> Set<pid_t> {
+        let target = resolved(path)
+        var pids = [pid_t](repeating: 0, count: 8192)
+        let bytes = proc_listpids(UInt32(PROC_UID_ONLY), getuid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard bytes > 0 else { return [] }
+        var holders = Set<pid_t>()
+        for pid in pids.prefix(Int(bytes) / MemoryLayout<pid_t>.size) where pid > 0 {
+            let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard size > 0 else { continue }
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.stride + 8)
+            let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * MemoryLayout<proc_fdinfo>.stride))
+            guard got > 0 else { continue }
+            for fdinfo in fds.prefix(Int(got) / MemoryLayout<proc_fdinfo>.stride)
+            where fdinfo.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+                var info = socket_fdinfo()
+                let n = proc_pidfdinfo(pid, fdinfo.proc_fd, PROC_PIDFDSOCKETINFO, &info, Int32(MemoryLayout<socket_fdinfo>.size))
+                guard n == Int32(MemoryLayout<socket_fdinfo>.size), info.psi.soi_family == AF_UNIX,
+                      info.psi.soi_options & Int16(SO_ACCEPTCONN) != 0
+                else { continue }
+                var name = info.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path
+                let bound = withUnsafeBytes(of: &name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+                if resolved(bound) == target { holders.insert(pid) }
+            }
+        }
+        return holders
     }
 
     private static func resolved(_ path: String) -> String {
@@ -195,8 +271,9 @@ enum Await {
         }
     }
 
-    /// One newline-terminated line (the newline is dropped), or nil on EOF, error or too much.
-    static func readLine(_ fd: Int32, limit: Int) -> Data? {
+    /// The one reply line (newline dropped). Nil on EOF, error, too much, or any byte after the
+    /// line, either already read or arriving within a short window: `allow` then `deny` is no answer.
+    static func readReply(_ fd: Int32, limit: Int = replyLimit, drain: Int32 = 100) -> Data? {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 256)
         while data.count <= limit {
@@ -204,7 +281,18 @@ enum Await {
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { return nil }
             data.append(contentsOf: chunk[0..<n])
-            if let newline = data.firstIndex(of: 0x0A) { return Data(data[data.startIndex..<newline]) }
+            guard let newline = data.firstIndex(of: 0x0A) else { continue }
+            guard data.index(after: newline) == data.endIndex else { return nil }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            while true {
+                let ready = poll(&pfd, 1, drain)
+                if ready < 0 && errno == EINTR { continue }
+                if ready == 0 { break }
+                let more = read(fd, &chunk, chunk.count)
+                if more == 0 { break }
+                return nil  // more bytes, or a reset
+            }
+            return Data(data[data.startIndex..<newline])
         }
         return nil
     }
