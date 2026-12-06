@@ -28,14 +28,15 @@ enum SettingsAction: Hashable {
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
-    /// scrolls with the songs, so `.libraryPlaylists` is one.
+    /// and its second link (Disconnect, say) scroll with the songs, so `.libraryPlaylists` and
+    /// `.libraryAction` are rows.
     var inList: Bool {
         switch self {
         case .choose, .clipTone, .chooseFile, .deleteClip,
-             .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult:
+             .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction, .searchResult:
             true
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
-             .librarySongs, .libraryAction,
+             .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft:
             false
         }

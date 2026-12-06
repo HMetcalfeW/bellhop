@@ -64,7 +64,22 @@ private final class BlockedLibrary: SongLibrary {
     func songs(playlist: String?, cursor: String?) async throws -> LibraryPage { LibraryPage(songs: [], next: nil) }
 }
 
-private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil) -> SettingsModel {
+/// A ready library with a second action, which the demo states never show.
+private final class DisconnectLibrary: SongLibrary {
+    let id = "ready"
+    let title = "Apple Music"
+    func access() async -> LibraryAccess { .ready(LibraryAction(id: "disconnect", label: "Disconnect", textPrompt: nil)) }
+    func perform(_ action: LibraryAction, text: String?) async {}
+    func playlists() async throws -> [LibraryPlaylist] { [] }
+    func songs(playlist: String?, cursor: String?) async throws -> LibraryPage {
+        LibraryPage(songs: (0..<12).map {
+            LibrarySong(id: "s\($0)", title: "Song \($0)", artist: "Artist", album: nil, durationMs: 1000, isrc: nil)
+        }, next: nil)
+    }
+}
+
+private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
+                      libraries: [SongLibrary] = [BlockedLibrary()]) -> SettingsModel {
     let dir = soundTempDir("settings-view")
     let tones = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff", "Pop.aiff"]))])
     let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil })
@@ -75,7 +90,7 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil) -> Settin
         length: { _ in 1 })
     return SettingsModel(
         store: store, tones: tones, player: SilentPlayer(), search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
-        libraries: [BlockedLibrary()], clips: work, previewsDir: dir.appendingPathComponent("previews"), effect: { _ in })
+        libraries: libraries, clips: work, previewsDir: dir.appendingPathComponent("previews"), effect: { _ in })
 }
 
 /// Whether the views draw this action's control as a row inside a scrolling list. The switch is
@@ -83,10 +98,10 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil) -> Settin
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
     case .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
-         .searchResult:
+         .libraryAction, .searchResult:
         true
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
-         .libraryAction, .submitSearch, .openStore, .playDraft, .saveDraft:
+         .submitSearch, .openStore, .playDraft, .saveDraft:
         false
     }
 }
@@ -210,7 +225,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             .playDraft, .saveDraft,
         ]
         for action in samples { #expect(action.inList == drawnAsListRow(action), "\(action)") }
-        #expect(samples.filter(\.inList).count == 11)
+        #expect(samples.filter(\.inList).count == 12)
     }
 
     // MARK: Pages and Back
@@ -228,19 +243,21 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         }
     }
 
-    @Test func backFromAnOpenPlaylistShowsPlaylistsAndFromPlaylistsTheSongs() async {
+    @Test func backFromAnOpenPlaylistShowsPlaylistsThenTheSongsThenTheMainPage() async {
         let m = SettingsModel.demo(.libraryOpen)
         #expect(m.backAction == .libraryPlaylists)
-        m.perform(m.backAction)
+        m.perform(.back)
         var state = m.libraryState("appleMusic")
         #expect(state.showsPlaylists && state.openPlaylist == nil, "Playlists")
         #expect(m.pageTitle == "Playlists")
         #expect(m.backAction == .librarySongs)
-        m.perform(m.backAction)
+        m.perform(.back)
         state = m.libraryState("appleMusic")
         #expect(!state.showsPlaylists && state.openPlaylist == nil, "the songs")
         #expect(m.pageTitle == "Sound")
         #expect(m.backAction == .back)
+        m.perform(.back)
+        #expect(m.route == .main)
         await m.settled()
     }
 
@@ -401,14 +418,51 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     }
 
     @Test func playlistsAndAnOpenPlaylistHaveNoSegmentsAndTheirFieldIsAtY8To36() throws {
-        for (state, back) in [(SettingsDemoState.libraryPlaylists, SettingsAction.librarySongs),
-                              (.libraryOpen, .libraryPlaylists)] {
+        for state in [SettingsDemoState.libraryPlaylists, .libraryOpen] {
             let c = controller(for: SettingsModel.demo(state))
             #expect(!c.ui.targets.contains { if case .settings(.tab) = $0.target { true } else { false } }, "\(state)")
             let field = try #require(c.ui.nativeRegions.first { $0.kind == .text }?.rect)
             #expect(field.minY >= 37 + 8 && field.maxY <= 37 + 36, "\(state): \(field)")
-            #expect(frame(of: back, in: c) != nil, "\(state): the disc sends \(back)")
+            #expect(frame(of: .back, in: c) != nil, "\(state): the disc sends Back")
         }
+    }
+
+    /// The header is never inside the list's region, so Back must not be a list row on any page:
+    /// a click on the disc's centre reaches the model, which takes the page's own step.
+    @Test(arguments: [SettingsDemoState.main, .builtin, .files, .library, .libraryPlaylists, .libraryOpen,
+                      .libraryBlocked, .search, .clip])
+    func theBackDiscIsHittableOnEveryPage(state: SettingsDemoState) throws {
+        let c = controller(for: SettingsModel.demo(state))
+        let disc = try #require(frame(of: .back, in: c), "\(state)")
+        #expect(c.ui.listRegion.map { !$0.contains(CGPoint(x: disc.midX, y: disc.midY)) } ?? true, "the disc is outside the list")
+        #expect(c.hit(CGPoint(x: disc.midX, y: disc.midY)) == .settings(.back), "\(state)")
+    }
+
+    @Test func aClickOnTheDiscInAnOpenPlaylistGoesUpToPlaylists() throws {
+        let model = SettingsModel.demo(.libraryOpen)
+        let c = controller(for: model)
+        let disc = try #require(frame(of: .back, in: c))
+        c.settingsAction = { model.perform($0) }
+        let target = try #require(c.hit(CGPoint(x: disc.midX, y: disc.midY)))
+        c.perform(target)
+        #expect(model.pageTitle == "Playlists")
+    }
+
+    @Test func theLibrarysSecondLinkScrollsWithTheSongsSoItIsClippedToTheList() async throws {
+        let model = rigModel(libraries: [DisconnectLibrary()])
+        model.perform(.open)
+        model.perform(.editSlot(slot))
+        model.perform(.tab(.library("ready")))
+        await model.settled()
+        let c = controller(for: model)
+        let region = try #require(c.ui.listRegion)
+        let link = try #require(frame(of: .libraryAction("disconnect"), in: c))
+        #expect(c.hit(CGPoint(x: link.midX, y: link.midY)) == .settings(.libraryAction("disconnect")))
+        let above = CGRect(x: link.minX, y: region.minY - 40, width: link.width, height: link.height)
+        c.ui.targets = c.ui.targets.map {
+            $0.target == .settings(.libraryAction("disconnect")) ? TargetFrame(target: $0.target, rect: above) : $0
+        }
+        #expect(c.hit(CGPoint(x: above.midX, y: above.midY)) == nil, "scrolled above the list it cannot be clicked")
     }
 
     @Test func thePlaylistsRowIsAbsentWhileTheFieldHoldsTextAndWhileTheLibraryIsNotReady() throws {

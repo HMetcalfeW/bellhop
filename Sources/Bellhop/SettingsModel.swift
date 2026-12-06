@@ -330,7 +330,10 @@ final class SettingsModel {
         case .back:
             switch route {
             case .clip(let slot): go(.picker(slot))
-            case .picker: go(.main)
+            case .picker:
+                // Out of an open playlist to Playlists, out of Playlists to the songs, then the main page.
+                let step = backAction
+                if step == .back { go(.main) } else { perform(step) }
             case .main:
                 go(nil)
                 isShown = false

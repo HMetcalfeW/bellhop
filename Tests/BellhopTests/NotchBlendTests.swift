@@ -48,6 +48,21 @@ private struct Pixels {
         return bad
     }
 
+    /// Pixels in `rect` (points, top-left origin) that are none of `allowed` (each channel within `tolerance`).
+    func outside(_ allowed: [(r: Int, g: Int, b: Int)], tolerance: Int = 3, in rect: CGRect) -> [String] {
+        var bad: [String] = []
+        for y in Int(rect.minY * scale)..<Int(rect.maxY * scale) {
+            for x in Int(rect.minX * scale)..<Int(rect.maxX * scale) {
+                let p = rgba(x, y)
+                let ok = p.a == 255 && allowed.contains {
+                    abs(Int(p.r) - $0.r) <= tolerance && abs(Int(p.g) - $0.g) <= tolerance && abs(Int(p.b) - $0.b) <= tolerance
+                }
+                if !ok { bad.append("(\(x),\(y))=\(p)") }
+            }
+        }
+        return bad
+    }
+
     /// Pixels in `rect` (points, top-left origin) that are not opaque #000000.
     func notBlack(in rect: CGRect) -> [String] {
         var bad: [String] = []
@@ -410,6 +425,12 @@ private let notchBody = [
         if case .picker = route {} else { regions.append(("foot", foot)) }
         for (name, rect) in regions {
             #expect(px.notBlack(in: rect).isEmpty, "\(route) \(name): \(px.notBlack(in: rect).count) pixels")
+        }
+        // The picker's list runs to the island's edge, so its foot is rows: flat group fill, a row's
+        // hairline, or black. Anything between them is a fade or a gradient.
+        if case .picker = route {
+            let flat: [(r: Int, g: Int, b: Int)] = [(0, 0, 0), (28, 28, 30), (51, 51, 52)]
+            #expect(px.outside(flat, in: foot).isEmpty, "\(route) foot: \(px.outside(flat, in: foot).prefix(3))")
         }
     }
 }

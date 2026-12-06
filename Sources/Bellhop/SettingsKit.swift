@@ -167,6 +167,7 @@ struct SettingsSwitch: View {
             .overlay(alignment: on ? .trailing : .leading) {
                 Circle().fill(Theme.knob).frame(width: 16, height: 16).padding(2)
             }
+            .compositingGroup()
             .opacity(dim ? 0.4 : 1)
             .animation(Motion.rowHover, value: on)
     }

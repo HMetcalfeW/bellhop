@@ -87,8 +87,9 @@ extension SettingsModel {
         }
     }
 
-    /// What the Back disc sends: out of an open playlist to Playlists, out of Playlists to the
-    /// songs, and everywhere else the one Back.
+    /// What Back does on this page: out of an open playlist to Playlists, out of Playlists to the
+    /// songs, and everywhere else `.back` itself. The disc always sends `.back` (a target that is
+    /// never a list row, so the list's clip cannot swallow it) and the model takes this step.
     var backAction: SettingsAction {
         if let library = shownLibrary {
             if library.openPlaylist != nil { return .libraryPlaylists }
@@ -171,11 +172,10 @@ struct SettingsHeader: View {
     let ui: IslandUI
 
     var body: some View {
-        let back = model.backAction
         HStack(spacing: 0) {
-            SettingsBackDisc(hot: ui.isHot(back))
+            SettingsBackDisc(hot: ui.isHot(.back))
                 .accessibilityLabel("Back")
-                .settingsTarget(back)
+                .settingsTarget(.back)
             Text(model.pageTitle)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.text1)
@@ -243,9 +243,10 @@ struct SettingsStatusLine: View {
     }
 }
 
-/// A title with its meta right after it on one baseline. The island's rule holds here too: a
-/// title is never cut by its meta. The meta is whole, or shortened to 160, 104 or 64 pt with an
-/// ellipsis, or not drawn; only then does the title itself truncate.
+/// A title with its meta right after it, both centred on the row (the mockup's alignment, a point
+/// lower than a shared baseline). The island's rule holds here too: a title is never cut by its
+/// meta. The meta is whole, or shortened to 160, 104 or 64 pt with an ellipsis, or not drawn; only
+/// then does the title itself truncate.
 struct TitleMeta: View {
     let title: String
     var meta: String = ""
