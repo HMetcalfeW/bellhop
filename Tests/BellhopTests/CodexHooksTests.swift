@@ -235,6 +235,42 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         #expect(fake.calls.count == 1)
     }
 
+    @Test func hooksAppearingBehindTheAppsBackSkipTheThrottle() {
+        let fake = FakeHookRunner()
+        let file = hooksFile(#"{"hooks":{}}"#)
+        let hooks = make(file, fake)
+        hooks.refresh()
+        #expect(hooks.state == .notInstalled)
+        #expect(fake.calls.isEmpty)
+        try? Data(installedJSON.utf8).write(to: file)  // installed from a terminal, inside the interval
+        hooks.refresh()
+        #expect(fake.calls == [["codex-status"]])
+        fake.answer(0, 0)
+        #expect(hooks.state == .active)
+    }
+
+    @Test func aFileThatMentionsUsButReportsNotInstalledStaysThrottled() {
+        let fake = FakeHookRunner()
+        let clock = FakeClock()
+        let hooks = make(hooksFile(installedJSON), fake, clock: clock)
+        hooks.refresh()
+        fake.answer(0, 1)  // an old-path entry: mentioned, yet not installed
+        #expect(hooks.state == .notInstalled)
+        clock.advance(CodexHooks.refreshInterval - 1)
+        hooks.refresh()
+        hooks.refresh()
+        #expect(fake.calls.count == 1, "the pre-check and the state have always agreed on the file, so no new process")
+    }
+
+    @Test func aFileWithoutHooksNeverSkipsTheThrottleForAnAgreeingState() {
+        let fake = FakeHookRunner()
+        let hooks = make(hooksFile(installedJSON), fake)
+        hooks.refresh()
+        fake.answer(0, 0)
+        hooks.refresh()
+        #expect(fake.calls.count == 1)  // state active and the file mentions us: they agree
+    }
+
     @Test func uninstallSuccessForcesTheRecheckInsideTheInterval() {
         let fake = FakeHookRunner()
         let file = hooksFile(installedJSON)

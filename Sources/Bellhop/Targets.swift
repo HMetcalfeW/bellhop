@@ -11,6 +11,8 @@ enum IslandTarget: Hashable {
     case resume(String)    // history session id
     case installHooks
     case showMore          // expands the history list
+    case historyToggle     // shows or hides the history list
+    case dismiss(String)   // removes a live session; the × on its row
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
 
     case retryJump
@@ -18,11 +20,19 @@ enum IslandTarget: Hashable {
     case automationSettings
     case dismissJumpRecovery
 
+    /// The live session a row, or its ×, stands for.
+    var sessionID: String? {
+        switch self {
+        case .jump(let id), .dismiss(let id): id
+        default: nil
+        }
+    }
+
     /// Whether this target is a row of the scrolling list, so a row scrolled out of view cannot
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
-        case .jump, .resume, .installHooks, .showMore: true
+        case .jump, .resume, .installHooks, .showMore, .historyToggle, .dismiss: true
         case .open, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery: false
         case .settings(let action): action.inList
         }

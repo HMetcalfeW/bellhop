@@ -9,6 +9,8 @@ enum TestEnv {
             .appendingPathComponent("bellhop-tests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         Paths.support = dir
+        // Never the live app's preview folder: `buildWindow()` clears it in the background.
+        SettingsServices.previewsDirectory = dir.appendingPathComponent("previews", isDirectory: true)
         return dir
     }()
 }

@@ -64,6 +64,8 @@ final class CodexHooks {
     private var generation = 0
     /// When the last status check started, or the last install or uninstall answered.
     private var lastRefresh: Date?
+    /// What the free pre-check saw at the last refresh; nil before one, or after an install answered.
+    private var mentionedAtLastCheck: Bool?
     /// Installs and uninstalls in flight; a refresh would bump `generation` and discard their result.
     private var operations = 0
 
@@ -94,15 +96,21 @@ final class CodexHooks {
     }
 
     /// Re-checks the hooks. Does nothing while an install or uninstall runs, and reuses the last
-    /// status check when it is under `refreshInterval` old unless `force`. The file pre-check is
-    /// free and always runs.
+    /// status check when it is under `refreshInterval` old unless `force`, or unless the file
+    /// pre-check now disagrees with the state: the file had no hooks last time (so the state is
+    /// "not installed") and mentions ours now. A file that mentions our binary but still reports
+    /// "not installed" (an entry from another app path) stays throttled. The pre-check is free and
+    /// always runs.
     func refresh(force: Bool = false) {
         guard operations == 0 else { return }
         guard Self.mentionsHook(at: hooksURL()) else {
+            mentionedAtLastCheck = false
             publish(.notInstalled, ifCurrent: begin())
             return
         }
-        if !force, let last = lastRefresh, now().timeIntervalSince(last) < Self.refreshInterval {
+        let appeared = mentionedAtLastCheck == false
+        mentionedAtLastCheck = true
+        if !force, !appeared, let last = lastRefresh, now().timeIntervalSince(last) < Self.refreshInterval {
             return
         }
         let mine = begin()
@@ -120,6 +128,7 @@ final class CodexHooks {
             guard let self else { return }
             self.operations -= 1
             self.lastRefresh = self.now()  // the exit code is a full status check
+            self.mentionedAtLastCheck = nil
             self.publish(CodexHookState(exitCode: code), ifCurrent: mine)
         }
     }

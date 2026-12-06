@@ -80,7 +80,7 @@ enum Installer {
             return 1
         }
         let hooks = settings["hooks"] as? [String: Any] ?? [:]
-        let installed = installedEvents(in: hooks, among: events)
+        let installed = installedEvents(in: hooks, among: events, exact: true)
         print("Bellhop hooks: \(installed.count)/\(events.count) events installed")
         return installed.count == events.count ? 0 : 1
     }
@@ -127,11 +127,19 @@ enum Installer {
         return hooks
     }
 
-    /// The events in `names` that have a Bellhop hook.
-    static func installedEvents(in hooks: [String: Any], among names: [String], arguments: String = "") -> [String] {
-        names.filter { name in
+    /// The events in `names` that have a Bellhop hook. With `exact`, only a hook whose command is
+    /// the one this binary would install counts, so an entry left by another app path is not
+    /// reported as installed (install and uninstall still treat it as ours and replace it).
+    static func installedEvents(in hooks: [String: Any], among names: [String], arguments: String = "",
+                                exact: Bool = false) -> [String] {
+        let current = command(arguments: arguments)
+        func counts(_ hook: Any) -> Bool {
+            guard exact else { return isOurs(hook, arguments: arguments) }
+            return (hook as? [String: Any])?["command"] as? String == current
+        }
+        return names.filter { name in
             (hooks[name] as? [Any] ?? []).contains { group in
-                ((group as? [String: Any])?["hooks"] as? [Any] ?? []).contains { isOurs($0, arguments: arguments) }
+                ((group as? [String: Any])?["hooks"] as? [Any] ?? []).contains(where: counts)
             }
         }
     }

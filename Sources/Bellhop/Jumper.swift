@@ -19,6 +19,8 @@ enum JumpLog {
         case .resume(let id)?: "resume(\(id))"
         case .installHooks?: "installHooks"
         case .showMore?: "showMore"
+        case .historyToggle?: "historyToggle"
+        case .dismiss(let id)?: "dismiss(\(id))"
         case .settings?: "settings"
         case .retryJump?: "retryJump"
         case .resumeClosedSession?: "resumeClosedSession"
@@ -54,10 +56,10 @@ struct JumpIO {
     var locateCodex: (_ threadID: String, _ cwd: String, _ lookup: CodexTerminals.Lookup,
                       _ completion: @escaping (CodexTerminals.Terminal?) -> Void) -> Void
         = { _, _, _, completion in completion(nil) }
-    /// The TUIs in a session's directory that could be its own (none names another thread). Same
-    /// threading as `locateCodex`; without it there are none.
+    /// The TUIs in a session's directory that could be its own (none names another thread); nil
+    /// when the process table could not be read. Same threading as `locateCodex`; without it there are none.
     var codexCandidates: (_ threadID: String, _ cwd: String,
-                          _ completion: @escaping ([CodexTerminals.Terminal]) -> Void) -> Void
+                          _ completion: @escaping ([CodexTerminals.Terminal]?) -> Void) -> Void
         = { _, _, completion in completion([]) }
     /// Where the route taken is recorded.
     var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
@@ -212,6 +214,7 @@ enum Jumper {
             if let found { return completion(.found(found, how: "")) }
             guard judgesMissingTUI(s) else { return completion(.unjudged) }
             io.codexCandidates(s.id, s.cwd) { candidates in
+                guard let candidates else { return completion(.unjudged) }
                 switch candidates.count {
                 case 0: completion(.none)
                 case 1: completion(.found(candidates[0], how: " match=only-tui-in-directory"))

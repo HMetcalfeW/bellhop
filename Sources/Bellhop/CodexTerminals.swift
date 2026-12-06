@@ -20,6 +20,17 @@ enum CodexTerminals {
         var cwd: String
         /// Paths of the files the process has open; only a rollout's name is ever looked at.
         var openFiles: [String] = []
+        /// False when the process is in the table but its argv could not be read, so it cannot
+        /// be matched to a thread. It still exists, and a pinned TUI that is one never counts as gone.
+        var describable = true
+
+        var identity: Identity { Identity(pid: pid, started: started) }
+    }
+
+    /// One exact process: a pid alone is reused, so the start time is part of it.
+    struct Identity: Hashable {
+        var pid: Int32
+        var started: Date
     }
 
     /// What a lookup may rely on.
@@ -48,7 +59,9 @@ enum CodexTerminals {
 
     /// Everything `locate` reads from the machine, so tests can feed fixtures.
     struct Sources {
-        var processes: () -> [Proc]
+        /// Every `codex` process with a terminal; nil when the process table could not be read,
+        /// which says nothing about whether a TUI exists.
+        var processes: () -> [Proc]?
         var parents: () -> [Int32: Int32]
         /// The bundle id of the GUI app with this pid, nil for anything else.
         var appBundle: (_ pid: Int32) -> String?
@@ -68,26 +81,27 @@ enum CodexTerminals {
     /// How long after the thread's creation a TUI may have started and still be its TUI: the
     /// clocks of the two timestamps differ slightly.
     static let startSlack: TimeInterval = 5
+    /// How long after a thread's creation a TUI may have started and still be taken, by the
+    /// lone-TUI guess, as the thread's TUI when deciding whether the thread is alive.
+    static let livenessStartLimit: TimeInterval = 10
     static let envKeys = ["TMUX", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "TERM_PROGRAM", "__CFBundleIdentifier"]
 
     /// The terminal running the TUI of this thread, or nil when no TUI can be tied to it.
     static func locate(threadID: String, cwd: String, lookup: Lookup, sources: Sources = .live) -> Terminal? {
-        guard let tui = pick(threadID: threadID, cwd: cwd, lookup: lookup, from: sources.processes()) else { return nil }
+        guard let processes = sources.processes(),
+              let tui = pick(threadID: threadID, cwd: cwd, lookup: lookup, from: processes) else { return nil }
         return terminal(of: tui, sources: sources)
     }
 
     /// Every TUI that could be this thread's, for the jump that exact proof and the start window
-    /// could not settle: the ones in its directory whose argv does not name another thread.
-    static func candidateTerminals(threadID: String, cwd: String, sources: Sources = .live) -> [Terminal] {
-        candidates(threadID: threadID, cwd: cwd, from: sources.processes()).map { terminal(of: $0, sources: sources) }
+    /// could not settle: the ones in its directory whose argv does not name another thread. Nil
+    /// when the process table could not be read, which says nothing about whether any exist.
+    static func candidateTerminals(threadID: String, cwd: String, sources: Sources = .live) -> [Terminal]? {
+        sources.processes().map { candidates(threadID: threadID, cwd: cwd, from: $0).map { terminal(of: $0, sources: sources) } }
     }
 
     static func candidates(threadID: String, cwd: String, from processes: [Proc]) -> [Proc] {
-        let id = threadID.lowercased()
-        let here = normalized(cwd)
-        return processes.filter(isTUI).filter {
-            normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) })
-        }
+        sameDirectory(threadID.lowercased(), cwd: cwd, in: processes.filter(isTUI))
     }
 
     private static func terminal(of tui: Proc, sources: Sources) -> Terminal {
@@ -97,31 +111,146 @@ enum CodexTerminals {
         return Terminal(pid: tui.pid, tty: tui.tty, bundle: bundle, env: env.filter { envKeys.contains($0.key) })
     }
 
+    /// A thread whose TUI is being looked for.
+    struct Probe: Equatable {
+        var id: String
+        var cwd: String
+        var origin: CodexOrigin
+        /// The TUI an earlier sweep matched to this thread; from then on it is the only evidence.
+        var pinned: Identity?
+    }
+
+    /// What one sweep learned about one thread.
+    enum Verdict: Equatable {
+        /// A TUI was matched with certainty now: pin it. `exact` is proof (argv or rollout); else
+        /// it was the one TUI in the directory that started when the thread was created.
+        case matched(Identity, exact: Bool)
+        /// The pinned process is still in the table.
+        case alive
+        /// A guess says a TUI is there (see `Match.lone`): alive this sweep, but never pinned.
+        case seen
+        /// The pinned process is not in a readable table, and no exact proof names another TUI.
+        case gone
+        /// Never pinned and no TUI matches.
+        case unmatched
+    }
+
+    /// One look at the process table, answered for every probe.
+    struct Sweep: Equatable {
+        var verdicts: [String: Verdict]
+        /// Threads whose pinned or matched process is the only TUI in the thread's directory.
+        var soleTUI: Set<String>
+    }
+
+    /// How a thread was tied to a TUI when deciding whether it is alive.
+    enum Match: Equatable {
+        /// Its argv names the thread, or it holds the thread's rollout open.
+        case exact(Proc)
+        /// The one TUI in the thread's directory that started within `startWindow` before the
+        /// thread's creation (or `startSlack` after).
+        case window(Proc)
+        /// The only TUI in the directory, started no later than `livenessStartLimit` after the
+        /// thread's creation, with no lower bound (a `/new` in an old TUI). A guess: it keeps a
+        /// session alive for this sweep but never pins.
+        case lone(Proc)
+    }
+
+    /// One read of the process table, answered for every probe. Nil when the table could not be
+    /// read, so a failed read never counts as every TUI having gone. A pinned thread is alive while
+    /// that exact process (pid and start time) is listed, whatever its argv shows now; the
+    /// heuristic is never run again for it, only exact proof (the thread resumed in a new TUI).
+    /// An unpinned thread is matched by `livenessMatch`.
+    static func sweep(_ probes: [Probe], sources: Sources = .live) -> Sweep? {
+        guard let processes = sources.processes() else { return nil }
+        let present = Set(processes.map(\.identity))
+        let tuis = processes.filter(isTUI)
+        var verdicts: [String: Verdict] = [:]
+        var sole: Set<String> = []
+        for probe in probes {
+            let (verdict, tied) = judge(probe, present: present, tuis: tuis)
+            verdicts[probe.id] = verdict
+            if let tied, isOnlyTUI(tied, inDirectory: probe.cwd, of: tuis) { sole.insert(probe.id) }
+        }
+        return Sweep(verdicts: verdicts, soleTUI: sole)
+    }
+
+    /// The verdict for one probe, and the process it is now tied to, if any.
+    private static func judge(_ probe: Probe, present: Set<Identity>, tuis: [Proc]) -> (Verdict, Identity?) {
+        if let pin = probe.pinned {
+            if present.contains(pin) { return (.alive, pin) }
+            // Its process is gone; only exact proof (resumed in another TUI) names a new one.
+            guard let named = exactProof(probe.id.lowercased(), in: tuis) else { return (.gone, nil) }
+            return (.matched(named.identity, exact: true), named.identity)
+        }
+        switch livenessMatch(threadID: probe.id, cwd: probe.cwd, origin: probe.origin, from: tuis) {
+        case .exact(let p)?: return (.matched(p.identity, exact: true), p.identity)
+        case .window(let p)?: return (.matched(p.identity, exact: false), p.identity)
+        case .lone?: return (.seen, nil)
+        case nil: return (.unmatched, nil)
+        }
+    }
+
+    private static func isOnlyTUI(_ identity: Identity, inDirectory cwd: String, of tuis: [Proc]) -> Bool {
+        let here = normalized(cwd)
+        return tuis.filter { normalized($0.cwd) == here }.map(\.identity) == [identity]
+    }
+
     // MARK: Matching
 
     /// The TUI process for a thread. Exact proof first: the one whose argv names the thread, then
     /// the one holding the thread's rollout file open. Only a live CLI session goes on to guess:
     /// the TUI in its directory that started within `startWindow` before the thread was created
-    /// (or `startSlack` after), else, for a lookup that allows it, the one TUI left in that directory. Anything else gets nil,
-    /// because a wrong tab is worse than falling back to the app.
+    /// (or `startSlack` after), else, for a lookup that allows it, the one TUI left in that directory.
+    /// Anything else gets nil, because a wrong tab is worse than falling back to the app. For a
+    /// jump; whether a session is still alive is decided by the stricter `livenessMatch`.
     static func pick(threadID: String, cwd: String, lookup: Lookup, from processes: [Proc]) -> Proc? {
         let id = threadID.lowercased()
         let tuis = processes.filter(isTUI)
-        if let named = newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } }) { return named }
-        if let holder = newest(tuis.filter { holdsRollout($0, thread: id) }) { return holder }
+        if let proven = exactProof(id, in: tuis) { return proven }
         let loneAllowed: Bool
         switch lookup {
         case .live(.cli): loneAllowed = true
         case .jump(.cli): loneAllowed = false
         default: return nil
         }
-        let candidates = Self.candidates(threadID: id, cwd: cwd, from: processes)
+        let candidates = sameDirectory(id, cwd: cwd, in: tuis)
         if let created = creationTime(ofThread: id) {
             let earliest = created.addingTimeInterval(-startWindow)
             let latest = created.addingTimeInterval(startSlack)
             if let match = newest(candidates.filter { $0.started >= earliest && $0.started <= latest }) { return match }
         }
         return loneAllowed && candidates.count == 1 ? candidates[0] : nil
+    }
+
+    /// How a live thread is tied to a TUI for the "is it still running" check, where a wrong tie
+    /// either keeps a dead session for good or, once pinned, removes a live one when the wrong TUI
+    /// closes. So it is stricter than a jump: exact proof; else, for a CLI thread with a
+    /// UUIDv7 id, the one TUI in its directory that started in the creation window (two or more in
+    /// the window cannot be told apart: no match); else the lone-TUI guess.
+    static func livenessMatch(threadID: String, cwd: String, origin: CodexOrigin, from tuis: [Proc]) -> Match? {
+        let id = threadID.lowercased()
+        if let proven = exactProof(id, in: tuis) { return .exact(proven) }
+        guard origin == .cli, let created = creationTime(ofThread: id) else { return nil }
+        let here = sameDirectory(id, cwd: cwd, in: tuis)
+        let earliest = created.addingTimeInterval(-startWindow)
+        let latest = created.addingTimeInterval(startSlack)
+        let inWindow = here.filter { $0.started >= earliest && $0.started <= latest }
+        if inWindow.count > 1 { return nil }
+        if let only = inWindow.first { return .window(only) }
+        guard here.count == 1, here[0].started <= created.addingTimeInterval(livenessStartLimit) else { return nil }
+        return .lone(here[0])
+    }
+
+    /// The TUI whose argv names the thread, else the one holding its rollout file open.
+    private static func exactProof(_ id: String, in tuis: [Proc]) -> Proc? {
+        newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } })
+            ?? newest(tuis.filter { holdsRollout($0, thread: id) })
+    }
+
+    /// The TUIs in the directory whose argv does not name some other thread.
+    private static func sameDirectory(_ id: String, cwd: String, in tuis: [Proc]) -> [Proc] {
+        let here = normalized(cwd)
+        return tuis.filter { normalized($0.cwd) == here && !$0.argv.contains(where: { names(otherThanThread: id, in: $0) }) }
     }
 
     private static func newest(_ procs: [Proc]) -> Proc? {
@@ -139,7 +268,7 @@ enum CodexTerminals {
 
     /// A `codex` process with a terminal that is not the app-server or its daemon.
     static func isTUI(_ p: Proc) -> Bool {
-        p.comm == "codex" && !p.tty.isEmpty
+        p.comm == "codex" && p.describable && !p.tty.isEmpty
             && !p.argv.contains { $0 == "app-server" || $0 == "daemon" || $0.hasPrefix("--listen") }
     }
 
@@ -159,22 +288,26 @@ enum CodexTerminals {
         return parts.map(\.count) == [8, 4, 4, 4, 12] && parts.allSatisfy { $0.allSatisfy(\.isHexDigit) }
     }
 
-    private static func normalized(_ path: String) -> String {
+    static func normalized(_ path: String) -> String {
         (path as NSString).resolvingSymlinksInPath
     }
 
     // MARK: The live process table
 
-    /// Every `codex` process that has a terminal. argv and directory are read only for those.
-    static func liveProcesses() -> [Proc] {
-        ProcessTree.kernelProcesses().compactMap { info in
-            guard commName(info) == "codex", let tty = ttyName(info), let argv = ProcessTree.arguments(of: info.kp_proc.p_pid)
-            else { return nil }
+    /// Every `codex` process. argv and directory are read only for those with a terminal; one
+    /// whose argv cannot be read is listed as not `describable`, so it still counts as existing.
+    static func liveProcesses() -> [Proc]? {
+        let table = ProcessTree.kernelProcesses()
+        guard !table.isEmpty else { return nil }
+        return table.compactMap { info in
+            guard commName(info) == "codex" else { return nil }
             let pid = info.kp_proc.p_pid
             let start = info.kp_proc.p_starttime
-            return Proc(pid: pid, tty: tty,
-                        started: Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000),
-                        argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
+            let started = Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000)
+            guard let tty = ttyName(info), let argv = ProcessTree.arguments(of: pid) else {
+                return Proc(pid: pid, tty: "", started: started, argv: [], cwd: "", describable: false)
+            }
+            return Proc(pid: pid, tty: tty, started: started, argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
                         openFiles: ProcessTree.openFilePaths(of: pid))
         }
     }

@@ -31,6 +31,7 @@ enum Snapshot {
                 var peek: String? = nil
                 var hooks = true
                 var hover: IslandTarget? = nil
+                var historyOpen = false
                 var freezeBeforeQuestion = false
                 var recovery: JumpIssue? = nil
             }
@@ -39,13 +40,16 @@ enum Snapshot {
                 Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
                 Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
+                Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
+                Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
                 Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded),
+                Shot(name: "4-empty-history-shown", store: empty, history: history, mode: .expanded, historyOpen: true),
                 Shot(name: "5-empty-no-hooks", store: empty, history: history, mode: .expanded, hooks: false),
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
                 Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
-                Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded),
+                Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
@@ -59,6 +63,7 @@ enum Snapshot {
                 ui.peekGeneration = 1
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
+                ui.historyOpen = shot.historyOpen
                 let sessions = shot.store.ordered
                 if let issue = shot.recovery, let first = sessions.first {
                     ui.jumpRecovery = JumpRecovery(sessionID: first.id, issue: issue)
@@ -87,6 +92,7 @@ enum Snapshot {
             }
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
+            writeSettingsShots(out)
             print("Wrote snapshots to \(out.path)")
         }
     }
@@ -297,6 +303,38 @@ enum Snapshot {
                     .fill(.black)
                     .frame(width: 200, height: 37)
             }
+        }
+    }
+}
+
+extension Snapshot {
+    /// The five settings pages, each `SettingsView` in the island's surface at the settings size.
+    @MainActor static func writeSettingsShots(_ out: URL) {
+        let slot = SoundSlot(bucket: "codex", moment: .finished)
+        let shots: [(name: String, route: SettingsRoute, tab: PickerTab)] = [
+            ("settings-main", .main, .builtin),
+            // Bottle is this slot's default, so the tone list shows a selected row.
+            ("settings-builtin", .picker(SoundSlot(bucket: "other", moment: .finished)), .builtin),
+            ("settings-library", .picker(slot), .library("appleMusic")),
+            ("settings-search", .picker(slot), .search),
+            ("settings-clip", .clip(slot), .builtin),
+        ]
+        for shot in shots {
+            let ui = IslandUI()
+            ui.notch = CGSize(width: 200, height: 37)
+            ui.mode = .expanded
+            let frame = SettingsView.bodySize(notch: ui.notch)
+            let w: CGFloat = 760
+            let h = frame.height + 60
+            let view = ZStack(alignment: .top) {
+                Backdrop().frame(width: w, height: h)
+                SettingsIslandFrame(model: SettingsModel.demo(route: shot.route, tab: shot.tab), ui: ui)
+                    .frame(width: w, height: h, alignment: .top)
+            }
+            .frame(width: w, height: h)
+            .environment(\.colorScheme, .dark)
+            .environment(\.bellhopSnapshot, true)
+            write(view, out.appendingPathComponent("\(shot.name).png"))
         }
     }
 }
