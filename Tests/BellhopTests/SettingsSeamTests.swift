@@ -229,10 +229,11 @@ private let sampleActions: [SettingsAction] = [
         #expect(rig.controller.ui.mode == .expanded)
     }
 
-    @Test func withoutTheClosureTheGearStillOpensTheMenu() {
+    @Test func withoutTheClosureTheGearDoesNotPopTheMenu() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
-        #expect(rig.menus.value.count == 1)
+        #expect(rig.menus.value.isEmpty)
+        #expect(!rig.controller.ui.settingsOpen)
         #expect(rig.controller.ui.mode == .expanded)
     }
 

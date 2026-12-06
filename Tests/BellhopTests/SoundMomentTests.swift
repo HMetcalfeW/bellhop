@@ -298,11 +298,12 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(c.hit(CGPoint(x: 20, y: 60)) == .jump("a"), "rows inside the list still hit")
     }
 
-    @Test func theGearOpensTheMenuWhileNothingHandlesSettings() throws {
+    @Test func theGearDoesNothingWhileNothingHandlesSettings() throws {
         let menus = Menus()
         let c = expanded(menus)
         c.perform(try #require(c.hit(CGPoint(x: 314, y: 18))))
-        #expect(menus.shown.count == 1)
+        #expect(menus.shown.isEmpty, "the menu belongs to right-click now")
+        #expect(c.ui.mode == .expanded)
     }
 
     @Test func theGearGoesToTheSettingsActionWhenWired() throws {
