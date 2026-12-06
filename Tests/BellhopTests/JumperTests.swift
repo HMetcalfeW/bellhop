@@ -116,6 +116,12 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(r.1.utf8.count == 300_000)
     }
 
+    @Test func capturesParentOutputWhenAChildKeepsStdoutOpen() async {
+        let r = await result("/bin/sh", ["-c", "printf parent; /bin/sleep 3 &"])
+        #expect(r.0 == 0)
+        #expect(r.1 == "parent")
+    }
+
     @Test func nilCompletionIsFine() {
         #expect(Run.detached("/usr/bin/true", [], completion: nil))
     }
