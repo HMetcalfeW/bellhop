@@ -163,6 +163,37 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m.values.compactMap(\.folder).sorted() == ["one", "three", "two"])
     }
 
+    @Test func distinctPathsWithTheSameBasenameShowTheirShortestSuffixes() {
+        let m = meta([row("a", cwd: "/work/api/src"), row("b", cwd: "/work/web/src"),
+                      row("c", cwd: "/work/docs")])
+        #expect(m["a"]?.folder == "api/src")
+        #expect(m["b"]?.folder == "web/src")
+        #expect(m["c"]?.folder == "docs")
+    }
+
+    @Test func aCommonPathStillShowsWhenAnotherPathHasTheSameBasename() {
+        let m = meta([row("a", cwd: "/one/api/src"), row("b", cwd: "/one/api/src/"),
+                      row("c", cwd: "/two/api/src"), row("d", cwd: "/work/src"), row("e", cwd: "")])
+        #expect(m["a"]?.folder == "one/api/src")
+        #expect(m["b"]?.folder == "one/api/src")
+        #expect(m["c"]?.folder == "two/api/src")
+        #expect(m["d"]?.folder == "work/src")
+        #expect(m["e"]?.folder == nil)
+    }
+
+    @Test func aShorterPathKeepsItsLeadingSlashWhenAllItsComponentsMatch() {
+        let m = meta([row("a", cwd: "/src"), row("b", cwd: "/work/src")])
+        #expect(m["a"]?.folder == "/src")
+        #expect(m["b"]?.folder == "work/src")
+    }
+
+    @Test func aTrailingSlashDoesNotCreateAnotherFolder() {
+        let m = meta([row("a", cwd: "/work/src"), row("b", cwd: "/work/src/"), row("c", cwd: "/work/docs")])
+        #expect(m["a"]?.folder == nil)
+        #expect(m["b"]?.folder == nil)
+        #expect(m["c"]?.folder == "docs")
+    }
+
     @Test func homeAndProjectsFoldersUseTheTildeForm() {
         let m = meta([row("a", cwd: "/Users/h"), row("b", cwd: "/Users/h/Projects")])
         #expect(m["a"]?.folder == "~")
@@ -535,13 +566,20 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     }
 
     @Test func seesARealChildWrapperCommandLine() throws {
-        let marker = "sleep 1; echo bellhop-wp7-probe"
+        // The shell blocks on its stdin, so it is alive however slow the machine is; closing the
+        // pipe in the defer lets it finish on its own. Nothing is signalled.
+        let marker = "read line; echo bellhop-wp7-probe"
         let child = Process()
+        let stdin = Pipe()
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
         child.arguments = ["-c", marker]
+        child.standardInput = stdin
         child.standardOutput = FileHandle.nullDevice
         try child.run()
-        defer { child.waitUntilExit() }  // lets it exit on its own; nothing is signalled
+        defer {
+            try? stdin.fileHandleForWriting.close()
+            child.waitUntilExit()
+        }
         let commands = ProcessTree.descendantCommands(of: getpid())
         #expect(commands.contains { $0.contains(marker) })
         let probe = try #require(ShellLiveness.probe(marker))
