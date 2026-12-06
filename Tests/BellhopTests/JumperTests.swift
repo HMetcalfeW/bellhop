@@ -90,7 +90,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         var launched = false
         var doneAtReturn = true
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            launched = Run.detached("/bin/sleep", ["1"], queue: queue) { _, _ in
+            launched = Run.detached("/bin/sleep", ["3"], queue: queue) { _, _ in
                 flag.done = true
                 cont.resume()
             }
@@ -98,9 +98,10 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
             doneAtReturn = flag.done
         }
         #expect(launched)
-        #expect(elapsed < 0.5)
+        // The process takes 3 s, so a return that waited for it would take at least that; the slack is for a slow machine.
+        #expect(elapsed < 2.5)
         #expect(!doneAtReturn)
-        #expect(Date().timeIntervalSince(started) >= 0.9)  // the completion did wait for the process
+        #expect(Date().timeIntervalSince(started) >= 2.9)  // the completion did wait for the process
     }
 
     @Test func missingExecutableCompletesWithFailure() async {
@@ -174,11 +175,24 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(!rec.runs[1].args[1].contains("in window 1"))
     }
 
-    @Test func aFailedScriptIsLoggedNotThrown() {
+    @Test(arguments: ["claude", "codex"])
+    func terminalResumeReportsDeliveryAndScriptErrors(_ agent: String) throws {
         let rec = JumpRecorder()
-        Jumper.resume(past("ab"), io: rec.io)
+        rec.codex = URL(fileURLWithPath: "/x/codex")
+        let entry = past("ab", agent: agent)
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(entry, io: rec.io) { outcomes.append($0) }
+        #expect(outcomes.isEmpty)
+        try #require(rec.runs.count == 1)
         rec.finishRun(0, code: 1, output: "boom")
-        #expect(rec.logs.count == 1)
+        Jumper.resume(entry, io: rec.io) { outcomes.append($0) }
+        try #require(rec.runs.count == 2)
+        rec.finishRun(1, code: 1, output: "Not authorized to send Apple events (-1743)")
+        Jumper.resume(entry, io: rec.io) { outcomes.append($0) }
+        try #require(rec.runs.count == 3)
+        rec.finishRun(2)
+        #expect(outcomes == [.terminalLaunchFailed, .automationDenied, nil])
+        #expect(rec.logs.count == 2)
     }
 
     @Test(arguments: ["", "../etc", "abc;rm -rf", "g1", "a b", "$(x)", "ab'cd", "ab\ncd"])
@@ -187,9 +201,11 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
             let rec = JumpRecorder()
             rec.handlers = ["vscode"]
             rec.codex = URL(fileURLWithPath: "/x/codex")
-            Jumper.resume(past(id, agent: agent), io: rec.io)
+            var outcomes: [JumpIssue?] = []
+            Jumper.resume(past(id, agent: agent), io: rec.io) { outcomes.append($0) }
             #expect(rec.untouched, "agent \(agent) id \(id.debugDescription)")
             #expect(rec.logs.count == 1)
+            #expect(outcomes == [.invalidSessionID])
         }
     }
 
@@ -199,16 +215,23 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(!Jumper.validID("xyz"))
     }
 
-    @Test func codexResumeUsesBothURLsWhenVSCodeHandlesThemAndNoBinaryExists() {
+    @Test(arguments: [false, true])
+    func codexResumeUsesTheThreadResultWhenVSCodeHandlesItAndNoBinaryExists(_ opened: Bool) throws {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io)
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io) { outcomes.append($0) }
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
         #expect(rec.runs.isEmpty)
-        rec.urlCompletions[0](true)
+        try #require(rec.urlCompletions.count == 1)
+        rec.urlCompletions[0](false)
         #expect(rec.urls.map(\.absoluteString) == [
             "vscode://file/work/my%20app", "vscode://openai.chatgpt/local/019a-b",
         ])
+        #expect(outcomes.isEmpty)
+        try #require(rec.urlCompletions.count == 2)
+        rec.urlCompletions[1](opened)
+        #expect(outcomes == [opened ? nil : .threadUnavailable])
     }
 
     @Test func codexResumeFallsBackToTheBundledBinaryInTerminal() {
@@ -224,9 +247,11 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
     @Test func codexResumeWithNoHandlerAndNoBinaryLogsAndStops() {
         let rec = JumpRecorder()
-        Jumper.resume(past("019a-b", agent: "codex"), io: rec.io)
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("019a-b", agent: "codex"), io: rec.io) { outcomes.append($0) }
         #expect(rec.untouched)
         #expect(rec.logs.count == 1)
+        #expect(outcomes == [.codexCommandMissing])
     }
 }
 

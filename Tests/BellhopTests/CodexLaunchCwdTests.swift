@@ -128,14 +128,16 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(outcomes == [.codexTerminalClosed], "the old behaviour, kept when the rollout could not be read")
     }
 
-    @Test func resumeStartsInTheLaunchDirectoryOnlyWhenNothingIsRunning() {
+    @Test func resumeStartsInTheLaunchDirectoryOnlyWhenNothingIsRunning() throws {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         var issues: [JumpIssue?] = []
         Jumper.resumeClosed(movedSession(), io: realIO(rec, [])) { issues.append($0) }
-        #expect(rec.runs.count == 1)
+        try #require(rec.runs.count == 1)
         #expect(rec.runs[0].args[1].contains("cd '/work' && '/opt/homebrew/bin/codex' resume \(thread)"))
         #expect(!rec.runs[0].args[1].contains("feature-map"))
+        #expect(issues.isEmpty)
+        rec.finishRun(0)
         #expect(issues == [nil])
     }
 
@@ -325,8 +327,9 @@ private func thread(at date: Date, _ tail: Int) -> String {
         CodexTerminals.Proc(pid: pid, tty: "ttys\(pid)", started: at(start), argv: argv, cwd: cwd)
     }
 
-    private func store(_ procs: [CodexTerminals.Proc], launch: [String: String]) -> SessionStore {
-        let s = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+    private func store(_ procs: [CodexTerminals.Proc], launch: [String: String],
+                       work: @escaping (@escaping () -> Void) -> Void = { $0() }) -> SessionStore {
+        let s = SessionStore(metadataWork: work, metadataDelivery: { $0() })
         s.codexSources = CodexTerminals.Sources(processes: { procs }, parents: { [:] }, appBundle: { _ in nil },
                                                 environment: { _ in nil })
         s.detailsLookup = { _, id, _ in TitleLookup.Details(originator: "codex_cli_rs", launchCwd: launch[id]) }
@@ -353,5 +356,52 @@ private func thread(at date: Date, _ tail: Int) -> String {
         s.sweepCodexTerminals(now: at(701))
         #expect(s.sessions[older] != nil, "its TUI X is alive")
         #expect(s.sessions[newer] != nil)
+    }
+
+    @Test(arguments: ["/work/other", ""])
+    func aResumePickerThreadInAnotherTUIDoesNotSupersede(processCwd: String) {
+        let x = proc(500, start: -3600, cwd: "/work/app", argv: ["codex", "resume", older])
+        let y = proc(501, start: -1800, cwd: processCwd, argv: ["codex"])
+        let s = store([x, y], launch: [older: "/work/app", newer: "/work/app"])
+        s.ingest(agentEnvelope("Stop", session: older, agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
+        s.ingest(agentEnvelope("Stop", session: newer, agent: "codex", ts: 700, pid: 900, cwd: "/work/other"))
+        s.sweepCodexTerminals(now: at(701))
+        #expect(Set(s.sessions.keys) == [older, newer])
+    }
+
+    @Test(arguments: [
+        ("/work/other", false, false),
+        ("", true, false),
+        ("", false, true),
+    ])
+    func aNewerExactMatchNeedsAnUnambiguousOlderTUI(processCwd: String, olderExact: Bool, keepsOlder: Bool) {
+        var x = olderExact
+            ? proc(500, start: -3600, cwd: "/work/app", argv: ["codex", "resume", older])
+            : proc(500, start: -86_401, cwd: "/work/app", argv: ["codex"])
+        x.openFiles = ["/home/.codex/sessions/rollout-2026-12-05T00-00-00-\(newer).jsonl"]
+        let y = proc(501, start: -86_402, cwd: processCwd, argv: ["codex"])
+        let s = store([x, y], launch: [older: "/work/app", newer: "/work/app"])
+        s.ingest(agentEnvelope("Stop", session: older, agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
+        s.ingest(agentEnvelope("Stop", session: newer, agent: "codex", ts: 700, pid: 900, cwd: "/work/other"))
+        s.sweepCodexTerminals(now: at(701))
+        #expect(s.sessions[newer] != nil)
+        #expect((s.sessions[older] != nil) == keepsOlder)
+    }
+
+    @Test func changedEventDirectoryMakesAnInFlightSweepIneligibleForSupersession() {
+        let x = proc(500, start: -3600, cwd: "/work/app", argv: ["codex", "resume", older])
+        let y = proc(501, start: -1800, cwd: "/work/other", argv: ["codex"])
+        var jobs: [() -> Void] = []
+        let s = store([x, y], launch: [older: "/work/app", newer: "/work/app"], work: { jobs.append($0) })
+        s.ingest(agentEnvelope("Stop", session: older, agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
+        s.ingest(agentEnvelope("Stop", session: newer, agent: "codex", ts: 700, pid: 900, cwd: "/work/app"))
+        jobs.removeFirst()()
+        jobs.removeFirst()()
+
+        s.sweepCodexTerminals(now: at(701))
+        s.ingest(agentEnvelope("Stop", session: newer, agent: "codex", ts: 700, pid: 900, cwd: "/work/other"))
+        jobs.removeFirst()()
+        jobs.removeFirst()()
+        #expect(Set(s.sessions.keys) == [older, newer])
     }
 }

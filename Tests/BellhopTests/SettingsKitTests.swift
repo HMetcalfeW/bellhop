@@ -146,8 +146,8 @@ private func whiteContrast(on hex: String) -> Double {
 
     @Test func aDimmedSwitchIsTheWholeSwitchAtFortyPercent() throws {
         let px = try kitSheet()
-        // Each part at 40 %: the track is graphite over the group (74), the knob white over that track (146).
-        #expect(px.isColour(530, 272, "929294", tolerance: 4), "knob \(px.at(530, 272))")
+        // The switch dims as one: the knob is white at 40 % over the group (119), not over its own track.
+        #expect(px.isColour(530, 272, "777777", tolerance: 4), "knob \(px.at(530, 272))")
         #expect(px.isColour(512, 272, "4A4A4B", tolerance: 5), "track \(px.at(512, 272))")
     }
 

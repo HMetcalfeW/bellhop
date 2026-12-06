@@ -33,12 +33,14 @@ enum Snapshot {
                 var historyOpen = false
                 var freezeBeforeQuestion = false
                 var recovery: JumpIssue? = nil
+                var recentRecovery = false
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
                 Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
                 Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
+                Shot(name: "3-expanded-distinct-folder-paths", store: demoMatchingFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
@@ -50,6 +52,8 @@ enum Snapshot {
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
+                Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
+                     recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
@@ -64,8 +68,9 @@ enum Snapshot {
                 ui.hovered = shot.hover
                 ui.historyOpen = shot.historyOpen
                 let sessions = shot.store.ordered
-                if let issue = shot.recovery, let first = sessions.first {
-                    ui.jumpRecovery = JumpRecovery(sessionID: first.id, issue: issue)
+                if let issue = shot.recovery,
+                   let id = shot.recentRecovery ? shot.history.entries.first?.id : sessions.first?.id {
+                    ui.jumpRecovery = JumpRecovery(sessionID: id, issue: issue, isRecent: shot.recentRecovery)
                 }
                 if shot.freezeBeforeQuestion {
                     let before = sessions.map { session in
@@ -233,6 +238,18 @@ enum Snapshot {
     }
 
     static let longTitle = "Refactor the Codex hook installer to preserve user hooks and back up config"
+
+    static func demoMatchingFolders() -> SessionStore {
+        let store = SessionStore()
+        let now = Date().timeIntervalSince1970
+        for (project, tty) in [("api", "ttys001"), ("web", "ttys002")] {
+            let cwd = demoRoot.appendingPathComponent("\(project)/src").path
+            store.ingest(["ts": now, "tty": tty, "env": demoEnv,
+                          "event": ["session_id": project, "hook_event_name": "SessionStart", "cwd": cwd,
+                                    "session_title": "Fix the parser", "model": "claude-sonnet-5-5"]], replay: true)
+        }
+        return store
+    }
 
     /// A title that fills the column, with folder and branch to fit beside it: the meta has to
     /// move under the title, and a plainly long one next to it.
