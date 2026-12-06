@@ -282,6 +282,53 @@ private struct Rig {
     }
 }
 
+// MARK: - The peek's fuse
+
+@MainActor
+@Suite struct PeekFuseScheduleTests {
+    private func scheduledFuse(_ rig: Rig, _ present: () -> Void) -> [(delay: TimeInterval, work: DispatchWorkItem)] {
+        var scheduled: [(delay: TimeInterval, work: DispatchWorkItem)] = []
+        rig.controller.scheduleClose = { scheduled.append(($0, $1)) }
+        present()
+        return scheduled
+    }
+
+    @Test func aQuestionAndAnErrorPeekForSixSecondsThenTheFuseCollapsesTheIsland() {
+        for (name, present, phase) in [
+            ("question", { (r: Rig) in r.ask("a", at: 1) }, Phase.attention),
+            ("error", { (r: Rig) in r.fail("a", at: 1) }, Phase.error),
+        ] {
+            let rig = Rig()
+            let scheduled = scheduledFuse(rig) { present(rig) }
+            #expect(rig.peeked == "a", "\(name)")
+            #expect(scheduled.map(\.delay) == [PeekClock.duration(for: phase)], "\(name)")
+            #expect(scheduled.first?.delay == 6, "\(name)")
+            scheduled.first?.work.perform()
+            #expect(rig.controller.ui.mode == .collapsed, "\(name): the fuse closes the peek")
+        }
+    }
+
+    @Test func aFinishedTurnPeeksForThreeSecondsAndTheFuseCollapsesTheIsland() {
+        let rig = Rig()
+        rig.start("a", at: 0)
+        rig.store.ingest(agentEnvelope("UserPromptSubmit", session: "a", ts: 1, extra: ["prompt": "go"]))
+        let scheduled = scheduledFuse(rig) { rig.store.ingest(agentEnvelope("Stop", session: "a", ts: 2)) }
+        #expect(rig.peeked == "a")
+        #expect(scheduled.map(\.delay) == [PeekClock.duration(for: .yourTurn)])
+        #expect(scheduled.first?.delay == 3)
+        scheduled.first?.work.perform()
+        #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func aFuseThatFiresWhileThePointerHoldsThePeekChangesNothing() {
+        let rig = Rig()
+        let scheduled = scheduledFuse(rig) { rig.ask("a", at: 1) }
+        rig.controller.ui.hovering = true
+        scheduled.first?.work.perform()
+        #expect(rig.peeked == "a")
+    }
+}
+
 // MARK: - onRemove
 
 @MainActor
