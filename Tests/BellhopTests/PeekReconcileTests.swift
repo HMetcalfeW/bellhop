@@ -25,6 +25,9 @@ private struct Rig {
         self.jobs = jobs
         self.jumps = jumps
         controller = IslandController(store: store, history: HistoryStore(preview: []))
+        // No wall-clock timer closes anything here (a peek's fuse is 3-6 s, the passive notice's 6 s):
+        // on a slow machine those would fire mid-test. Tests read `peekFuseArmed` or fire a close themselves.
+        controller.scheduleClose = { _, _ in }
         let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff"]))])
         let settings = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
                                           legacySound: { false })

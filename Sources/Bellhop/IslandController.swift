@@ -136,7 +136,7 @@ final class IslandController: NSObject {
     var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
     /// Opens the Automation pane of System Settings and says whether it was handed over.
     var openAutomationSettings: (URL) -> Bool = { NSWorkspace.shared.open($0) }
-    /// Runs a delayed close. Tests replace it to fire the close without waiting.
+    /// Runs a delayed close (the island's collapse and a peek's fuse). Tests replace it to fire the close without waiting.
     var scheduleClose: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -722,7 +722,7 @@ final class IslandController: NSObject {
             self.finishPeek()
         }
         peekWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+        scheduleClose(duration, work)
     }
 
     // MARK: Actions

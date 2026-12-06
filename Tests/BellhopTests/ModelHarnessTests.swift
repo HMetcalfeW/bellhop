@@ -370,6 +370,15 @@ private enum Files {
         _ = lookup
     }
 
+    /// Returns once the main queue has run every deferral timer: a later-deadline item on the same
+    /// queue runs after them, however slow the machine is (a fixed sleep only guessed at that).
+    @MainActor
+    private func pastDeferralTimers(of store: SessionStore) async {
+        await withCheckedContinuation { c in
+            DispatchQueue.main.asyncAfter(deadline: .now() + store.jumpDeferralLimit + 0.1) { c.resume() }
+        }
+    }
+
     // The deferral's timer fires on the main queue, so these run there too: `calls` and `jobs` are
     // never touched from two threads.
     @MainActor
@@ -391,7 +400,7 @@ private enum Files {
     }
 
     @MainActor
-    @Test func aJumpDeliveredBeforeTheLimitRunsOnceAndAReplacedSessionNeverJumps() async throws {
+    @Test func aJumpDeliveredBeforeTheLimitRunsOnceAndAReplacedSessionNeverJumps() async {
         var jobs: [() -> Void] = []
         let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
         store.jumpDeferralLimit = 0.05
@@ -401,14 +410,14 @@ private enum Files {
         #expect(store.deferJumpIfNeeded("a") { _ in calls += 1 })
         jobs[1]()
         #expect(calls == 1)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await pastDeferralTimers(of: store)
         #expect(calls == 1)  // the timer finds the jump already made
 
         store.ingest(agentEnvelope("Stop", session: "a", agent: "codex", ts: 2))
         #expect(store.deferJumpIfNeeded("a") { _ in calls += 1 })
         store.remove("a")
         store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 3))
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await pastDeferralTimers(of: store)
         #expect(calls == 1)  // the session was replaced, so there is nothing to jump to
     }
 }

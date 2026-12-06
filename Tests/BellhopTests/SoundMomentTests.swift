@@ -16,6 +16,8 @@ private struct Rig {
     init(mode: IslandMode = .collapsed, enabled: Bool = true) {
         _ = TestEnv.support
         controller = IslandController(store: store, history: HistoryStore(preview: []))
+        // No wall-clock timer closes the island here (a peek fuse is 3-6 s): a slow machine would fire it mid-test.
+        controller.scheduleClose = { _, _ in }
         let dir = soundToneRoot(["Glass.aiff", "Tink.aiff", "Basso.aiff", "Ping.aiff", "Pop.aiff",
                                  "Sosumi.aiff", "Submarine.aiff", "Bottle.aiff", "Funk.aiff"])
         let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: dir)])
