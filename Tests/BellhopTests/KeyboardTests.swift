@@ -640,6 +640,26 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         }
     }
 
+    @Test func deleteNeverMovesTheHighlightToTheRetryButtonOfTheRowItRemoved() {
+        let rig = rig(["a"])
+        rig.controller.ui.jumpRecovery = JumpRecovery(sessionID: "a", issue: .tabUnavailable)
+        rig.layout([.jump("a"), .retryJump, .dismissJumpRecovery])
+        rig.controller.ui.hovered = .jump("a")
+        rig.controller.key(keyCode: 51, characters: "\u{7F}")
+        #expect(rig.store.sessions["a"] == nil)
+        #expect(rig.controller.ui.hovered == .dismissJumpRecovery, "Retry goes with the session")
+    }
+
+    @Test func deleteMayLandOnTheRetryButtonOfAnotherSession() {
+        let rig = rig(["a", "b"])
+        rig.controller.ui.jumpRecovery = JumpRecovery(sessionID: "b", issue: .tabUnavailable)
+        rig.layout([.jump("a"), .retryJump])
+        rig.controller.ui.hovered = .jump("a")
+        rig.controller.key(keyCode: 51, characters: "\u{7F}")
+        #expect(rig.store.sessions["a"] == nil)
+        #expect(rig.controller.ui.hovered == .retryJump)
+    }
+
     @Test func deleteDoesNothingWhileCollapsed() {
         let rig = rig(["a"])
         rig.layout([.jump("a")])

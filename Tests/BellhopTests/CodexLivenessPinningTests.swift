@@ -21,11 +21,12 @@ private func tui(_ pid: Int32, start: Date, argv: [String] = ["codex"], cwd: Str
     return p
 }
 
-private func makeStore(_ table: Table) -> SessionStore {
+/// `originators` names the originator a thread reports; the rest are interactive CLI threads.
+private func makeStore(_ table: Table, originators: [String: String] = [:]) -> SessionStore {
     let s = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
     s.codexSources = CodexTerminals.Sources(processes: { table.procs }, parents: { [:] }, appBundle: { _ in nil },
                                             environment: { _ in nil })
-    s.detailsLookup = { _, _, _ in TitleLookup.Details(originator: "codex_cli_rs") }
+    s.detailsLookup = { _, id, _ in TitleLookup.Details(originator: originators[id] ?? "codex_cli_rs") }
     return s
 }
 
@@ -288,16 +289,54 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[old] != nil)
     }
 
-    @Test func aGuessedPinIsNeverSuperseded() {
-        // `old` was tied to its TUI by the creation window, not by proof.
+    // `codex`, then /new: the plain TUI has no UUID in its argv, so `old` is tied to it by the
+    // creation window alone, and that is enough.
+    @Test func aWindowPinIsSupersededByANewThreadInAPlainTUI() {
         let table = Table()
         let oldID = thread(at: at(-86_400), 1)
         table.procs = [tui(500, start: at(-86_400 - 3))]
         let store = makeStore(table)
-        store.ingest(event("Stop", oldID, ts: 1))
+        store.ingest(event("Stop", oldID, ts: -86_000))
+        store.sweepCodexTerminals(now: at(-85_999))  // the sweep that pins it
+        store.ingest(event("Stop", new, ts: 700))
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[oldID] == nil)
+        #expect(store.sessions[new] != nil)
+    }
+
+    @Test func aWorkingWindowPinnedThreadIsKept() {
+        let table = Table()
+        let oldID = thread(at: at(-86_400), 1)
+        table.procs = [tui(500, start: at(-86_400 - 3))]
+        let store = makeStore(table)
+        store.ingest(event("UserPromptSubmit", oldID, ts: -86_000))
+        store.sweepCodexTerminals(now: at(-85_999))
         store.ingest(event("Stop", new, ts: 700))
         store.sweepCodexTerminals(now: at(701))
         #expect(store.sessions[oldID] != nil)
+    }
+
+    // A run with no terminal of its own, the desktop app and the extension are threads in the same
+    // directory that are not this TUI's.
+    @Test(arguments: ["codex_exec", "codex-exec", "Codex Desktop", "codex_vscode", ""])
+    func aNewerThreadThatIsNotAnInteractiveCLIOneDoesNotSupersede(originator: String) {
+        let table = Table()
+        table.procs = [resumed]
+        let store = makeStore(table, originators: [new: originator])
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 700))
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil, "\(originator)")
+    }
+
+    @Test func aNewerThreadWithATerminalOfItsOwnDoesNotSupersede() {
+        let table = Table()
+        table.procs = [resumed]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(agentEnvelope("Stop", session: new, agent: "codex", ts: 700, pid: 901, tty: "ttys009", cwd: "/work/app"))
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil)
     }
 
     @Test func aRolloutFdIsStillProofIfCodexEverHoldsOne() {

@@ -702,9 +702,11 @@ final class IslandController: NSObject {
 
     /// Delete on the highlighted live row. The highlight moves to the row that takes its place.
     private func removeHighlighted(among rows: [IslandTarget]) {
-        guard let hovered = ui.hovered, let id = hovered.sessionID, rows.contains(.jump(id)),
-              let at = rows.firstIndex(of: .jump(id)) else { return }
-        let neighbour = rows.indices.contains(at + 1) ? rows[at + 1] : (at > 0 ? rows[at - 1] : nil)
+        guard let hovered = ui.hovered, let id = hovered.sessionID, rows.contains(.jump(id)) else { return }
+        // The notice's Retry button goes with the session it retries, so it cannot take the highlight.
+        let left = rows.filter { !($0 == .retryJump && ui.jumpRecovery?.sessionID == id) }
+        guard let from = left.firstIndex(of: .jump(id)) else { return }
+        let neighbour = left.indices.contains(from + 1) ? left[from + 1] : (from > 0 ? left[from - 1] : nil)
         dismissSession(id)
         guard let neighbour else { return }
         keyHighlighted = true

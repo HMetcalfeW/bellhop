@@ -40,18 +40,12 @@ final class SessionStore {
     @ObservationIgnored private var dismissed: Set<String> = []
     /// Per Codex session, the exact TUI process (pid and start time) a sweep first matched to it.
     /// From then on that process is the only evidence of the session being alive.
-    @ObservationIgnored private var tuiPins: [String: TUIPin] = [:]
+    @ObservationIgnored private var tuiPins: [String: CodexTerminals.Identity] = [:]
     /// When a sweep last guessed an unpinned session's TUI to be there; restarts its grace.
     @ObservationIgnored private var tuiSeenAt: [String: Date] = [:]
     /// Per pinned session: consecutive sweeps that found its process gone.
     @ObservationIgnored private var tuiMisses: [String: Int] = [:]
     @ObservationIgnored private var sweeping = false
-
-    private struct TUIPin {
-        var identity: CodexTerminals.Identity
-        /// Proof (argv or rollout), not the creation-window match.
-        var exact: Bool
-    }
     /// What the Codex TUI check reads; tests replace it.
     @ObservationIgnored var codexSources: CodexTerminals.Sources = .live
 
@@ -277,7 +271,7 @@ final class SessionStore {
         guard !sweeping else { return }
         let tracked = sessions.values.filter(Liveness.tracksTUI)
         guard !tracked.isEmpty else { return }
-        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin, pinned: tuiPins[$0.id]?.identity) }
+        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.cwd, origin: $0.origin, pinned: tuiPins[$0.id]) }
         let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
         let sources = codexSources
         let deliver = metadataDelivery
@@ -304,8 +298,8 @@ final class SessionStore {
                 continue
             }
             switch verdict {
-            case .matched(let identity, let exact):
-                tuiPins[id] = TUIPin(identity: identity, exact: exact)
+            case .matched(let identity, _):
+                tuiPins[id] = identity
                 tuiMisses[id] = nil
             case .alive:
                 tuiMisses[id] = nil
@@ -323,18 +317,20 @@ final class SessionStore {
     }
 
     /// `/new` or `/resume` inside a running TUI starts another thread in the same process. An older
-    /// thread O goes, silently, when all hold: O is waiting (your turn, ready) and was pinned by
-    /// exact proof to a TUI that is the only one in its directory, and another Codex thread in
-    /// that directory was created after that TUI started and has an event later than O's last. A
-    /// working or needs-you row is never superseded, nor one whose pin was a guess.
+    /// thread O goes, silently, when all hold: O is waiting (your turn, ready) and pinned (by proof
+    /// or by the creation window, never by the lone guess) to a TUI that is the only one in its
+    /// directory, and another interactive CLI thread in that directory was created after that TUI
+    /// started and has an event later than O's last. A working or needs-you row is never superseded.
+    /// `codex exec`, the desktop app and the VS Code extension run threads of their own there, so
+    /// they say nothing about the TUI.
     private func removeSupersededThreads(sole: Set<String>, stamps: [String: Date]) {
         for id in sole {
-            guard let old = sessions[id], old.updatedAt == stamps[id], let pin = tuiPins[id], pin.exact,
+            guard let old = sessions[id], old.updatedAt == stamps[id], let started = tuiPins[id]?.started,
                   old.phase == .yourTurn || old.phase == .idle else { continue }
             let newer = sessions.values.contains { other in
-                other.id != id && other.agent == CodexHistory.agent && other.origin != .vscode
+                other.id != id && Liveness.isInteractiveCLIThread(other)
                     && other.cwd == old.cwd && other.updatedAt > old.updatedAt
-                    && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > pin.identity.started } ?? false)
+                    && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > started } ?? false)
             }
             if newer { remove(id) }
         }
@@ -428,6 +424,14 @@ enum Liveness {
     /// Sweeps in a row that must miss a pinned TUI before its session goes, like
     /// `ShellLiveness.missLimit`.
     static let tuiMissLimit = 2
+
+    /// A Codex thread a person drives in a TUI: no terminal of its own (the shared daemon ran its
+    /// hooks), a CLI origin, and not a `codex exec` run, which shares that origin.
+    static func isInteractiveCLIThread(_ s: AgentSession) -> Bool {
+        guard tracksTUI(s), s.origin == .cli else { return false }
+        let o = s.originator?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        return !(o.hasPrefix("codex_exec") || o.hasPrefix("codex-exec"))
+    }
 
     /// Whether a TUI-tracked session is gone. `misses` is nil for a session no sweep has pinned to
     /// a TUI: it gets `tuiGrace` after its last event, or after the last sweep that guessed its TUI
