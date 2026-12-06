@@ -202,16 +202,19 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let controller: IslandController
         let menus = Box<[NSMenu]>([])
         let hookRuns = Box<[String]>([])
+        let jumps = Box<[String]>([])
         let output = RecordingOutput()
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
 
         var model: SettingsModel { controller.settingsModel! }
         var ui: IslandUI { controller.ui }
 
         init(wired: Bool = true) {
             _ = TestEnv.support
-            let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []))
+            let c = IslandController(store: store, history: HistoryStore(preview: []))
             controller = c
+            let jumps = jumps
+            c.runJump = { session, _ in jumps.value.append(session.id) }
             let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff"]))])
             let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
                                            legacySound: { true })
@@ -354,6 +357,33 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.mode == .expanded)
     }
 
+    // Jump recovery under settings.
+
+    @Test func recoveryRowsAndKeysAreInertWhileSettingsAreOpen() {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: .automationDenied)
+        rig.ui.targets = [TargetFrame(target: .retryJump, rect: CGRect(x: 10, y: 40, width: 100, height: 20))]
+
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.retryJump)
+        rig.controller.perform(.automationSettings)
+        rig.controller.perform(.dismissJumpRecovery)
+        rig.ui.hovered = .retryJump
+        rig.controller.handle(.activate)
+        #expect(rig.jumps.value.isEmpty, "Retry does nothing under settings")
+        #expect(rig.ui.jumpRecovery != nil, "Dismiss does nothing under settings")
+        #expect(rig.ui.settingsOpen && rig.ui.mode == .expanded)
+    }
+
+    @Test func recoveryStillWorksWhenSettingsAreClosed() {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: .tabUnavailable)
+        rig.controller.perform(.dismissJumpRecovery)
+        #expect(rig.ui.jumpRecovery == nil)
+    }
+
     @Test func aFocusedFieldTakesTheKeysEscapeExcepted() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
@@ -401,6 +431,15 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(ui.nativeRegions.map(\.kind) == [.drag], "the volume strip")
     }
 
+    @Test func aSilentSlotOffersNoPlayButton() {
+        let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .main))
+        let targets = ui.targets.map(\.target)
+        let silent = SoundSlot(bucket: "other", moment: .error)
+        #expect(targets.contains(.settings(.editSlot(silent))), "the row still opens its picker")
+        #expect(!targets.contains(.settings(.playSlot(silent))))
+        #expect(targets.contains(.settings(.playSlot(SoundSlot(bucket: "claude", moment: .attention)))))
+    }
+
     @Test func thePickerPublishesItsFieldAndListRegion() {
         let slot = SoundSlot(bucket: "codex", moment: .finished)
         let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .picker(slot), tab: .builtin))
@@ -429,5 +468,218 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(!ui.isHot(.toggleEnabled))
         ui.hovered = nil
         #expect(!ui.isHot(.back))
+    }
+}
+
+// MARK: - A real panel
+
+/// The panel and its hosted view as `show()` builds them, never ordered on screen. A headless
+/// panel cannot become key, so key promotion is read from `keyAllowed` and `keyRequests`.
+@MainActor
+@Suite struct SettingsWindowTests {
+    private struct Rig {
+        let controller: IslandController
+        let pointer = PointerBox()
+        let output = RecordingOutput()
+
+        var panel: IslandPanel { controller.islandPanel! }
+        var ui: IslandUI { controller.ui }
+        var model: SettingsModel { controller.settingsModel! }
+
+        init() {
+            _ = TestEnv.support
+            let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                     history: HistoryStore(preview: []))
+            controller = c
+            let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff"]))])
+            let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
+                                           legacySound: { true })
+            c.soundStore = store
+            c.soundLibrary = library
+            c.sounds = SoundPlayer(store: store, library: library, output: output)
+            let pointer = pointer
+            c.pointerLocation = { pointer.location }
+            c.buildWindow()
+            c.islandPanel?.ordersFront = false
+            pointer.location = away
+        }
+
+        /// Far from every screen: the pointer is outside the island.
+        static let farAway = NSPoint(x: -5000, y: -5000)
+        var away: NSPoint { Self.farAway }
+        /// A point in the island's header band, inside the body.
+        var inside: NSPoint { NSPoint(x: panel.frame.midX, y: panel.frame.maxY - 8) }
+
+        /// A window point for island coordinates `(x, y)` (top-left origin).
+        func windowPoint(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            let v = panel.contentView!
+            return v.convert(CGPoint(x: x, y: v.isFlipped ? y : v.bounds.height - y), to: nil)
+        }
+    }
+
+    private final class PointerBox { var location = Rig.farAway }
+
+    // Generous: other main-actor suites in the same run can hold the main queue for seconds.
+    private func eventually(_ timeout: TimeInterval = 10, _ done: () -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            if done() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return done()
+    }
+
+    // The model is built on the first gear press.
+
+    @Test func theModelIsBuiltOnTheFirstGearPressNotAtLaunch() {
+        let rig = Rig()
+        #expect(rig.controller.settingsModel == nil)
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        #expect(rig.controller.settingsModel != nil)
+        #expect(rig.ui.settingsOpen)
+        let first = rig.model
+        rig.controller.perform(.settings(.back))
+        rig.controller.perform(.settings(.open))
+        #expect(rig.model === first, "built once")
+    }
+
+    // Key promotion.
+
+    @Test func aGearClickOnAHoverOpenedIslandPromotesItToKey() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .hover)
+        #expect(!rig.panel.keyAllowed)
+        #expect(rig.panel.keyRequests == 0)
+        rig.controller.perform(.settings(.open))
+        #expect(rig.panel.keyAllowed, "a click-opened island may be key")
+        #expect(rig.panel.keyRequests == 1, "and the panel was asked to become key")
+        #expect(rig.panel.canBecomeKey)
+    }
+
+    @Test func aClickOpenedIslandIsAskedForKeyOnceByTheOpenItself() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.panel.keyAllowed && rig.panel.keyRequests == 1)
+        rig.controller.perform(.settings(.open))
+        #expect(rig.panel.keyRequests == 1, "already key-capable: no second request")
+    }
+
+    @Test func aPassiveJumpRecoveryOpenNeverPromotesToKey() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .jumpRecovery)
+        rig.controller.perform(.settings(.open))
+        #expect(rig.ui.settingsOpen)
+        #expect(!rig.panel.keyAllowed)
+        #expect(rig.panel.keyRequests == 0)
+    }
+
+    // A body click after the chooser took key.
+
+    @Test func aBodyClickAsksForKeyBackWhenSettingsAreOpenAndKeyWasLost() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        let before = rig.panel.keyRequests
+        #expect(!rig.panel.isKeyWindow, "headless: the panel is never actually key")
+        rig.controller.click(inWindow: rig.windowPoint(300, 200), timestamp: ProcessInfo.processInfo.systemUptime + 5, clickCount: 1)
+        #expect(rig.panel.keyRequests == before + 1)
+    }
+
+    @Test func aBodyClickDoesNotAskForKeyWhenSettingsAreClosedOrKeyIsNotAllowed() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        let before = rig.panel.keyRequests
+        rig.controller.click(inWindow: rig.windowPoint(300, 200), timestamp: 100, clickCount: 1)
+        #expect(rig.panel.keyRequests == before, "settings closed")
+
+        let hover = Rig()
+        hover.controller.set(.expanded, opener: .jumpRecovery)
+        hover.controller.perform(.settings(.open))
+        hover.controller.click(inWindow: hover.windowPoint(300, 200), timestamp: 100, clickCount: 1)
+        #expect(hover.panel.keyRequests == 0, "not key-capable")
+    }
+
+    // Native pass-through on the real host.
+
+    @Test func aMouseDownInATextRegionPassesThroughAndOutsideItDoesNot() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.ui.nativeRegions = [NativeRegion(kind: .text, rect: CGRect(x: 300, y: 100, width: 200, height: 24))]
+        #expect(rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 110)))
+        #expect(!rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 160)))
+        #expect(!rig.controller.passesToNativeView(inWindow: rig.windowPoint(100, 110)))
+    }
+
+    @Test func nothingPassesThroughWhileSettingsAreClosed() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.ui.nativeRegions = [NativeRegion(kind: .text, rect: CGRect(x: 300, y: 100, width: 200, height: 24))]
+        #expect(!rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 110)))
+    }
+
+    // Holds and the leave timer.
+
+    @Test func aHoldThatEndsWithThePointerOutsideCollapsesTheIsland() async {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.model.setTextFocused(true)
+        rig.pointer.location = rig.inside
+        rig.controller.refreshPointer()
+        #expect(rig.ui.hovering)
+
+        rig.pointer.location = rig.away
+        rig.controller.refreshPointer()
+        #expect(!rig.ui.hovering)
+        let closedWhileHeld = await eventually(0.8) { rig.ui.mode == .collapsed }
+        #expect(!closedWhileHeld, "text focus holds the island open")
+
+        rig.model.setTextFocused(false)
+        let closed = await eventually { rig.ui.mode == .collapsed }
+        #expect(closed, "the hold ended with the pointer outside: the leave timer ran")
+        #expect(!rig.ui.settingsOpen)
+    }
+
+    @Test func leavingWithoutAHoldClosesTheIsland() async {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.pointer.location = rig.inside
+        rig.controller.refreshPointer()
+        rig.pointer.location = rig.away
+        rig.controller.refreshPointer()
+        let closed = await eventually { rig.ui.mode == .collapsed }
+        #expect(closed)
+    }
+
+    // Losing key (Cmd-Tab) drops the field's hold.
+
+    @Test func resigningKeyEndsTheTextHoldAndTheLeaveCloseRuns() async {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.model.setTextFocused(true)
+        #expect(rig.model.holdsOpen)
+        rig.panel.resignKey()
+        #expect(!rig.model.textFocused)
+        #expect(!rig.model.holdsOpen)
+        let closed = await eventually { rig.ui.mode == .collapsed }
+        #expect(closed, "the pointer is away, so the island closes after Cmd-Tab")
+    }
+
+    @Test func resigningKeyKeepsADragHoldAndChangesNothingWithSettingsClosed() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.model.dragVolume(.began, 0.5)
+        rig.panel.resignKey()
+        #expect(rig.model.dragging, "only the text focus goes with key")
+
+        let plain = Rig()
+        plain.controller.set(.expanded, opener: .click)
+        plain.panel.resignKey()
+        #expect(plain.ui.mode == .expanded)
     }
 }

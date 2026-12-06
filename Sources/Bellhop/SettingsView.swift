@@ -212,15 +212,19 @@ struct SettingsDragStrip: View {
 struct SettingsList<Content: View>: View {
     @ViewBuilder let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
+    /// Room under the last row, so it does not sit against the status line.
+    static var bottomInset: CGFloat { 8 }
 
     var body: some View {
         if snapshot {
             VStack(spacing: 0) { content }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .clipped()
+                .padding(.bottom, Self.bottomInset)
         } else {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 0) { content }
+                    .padding(.bottom, Self.bottomInset)
             }
         }
     }
@@ -353,6 +357,8 @@ private struct SlotRowView: View {
     var body: some View {
         let hot = ui.isHot(.editSlot(row.slot)) || ui.isHot(.playSlot(row.slot))
         let playHot = ui.isHot(.playSlot(row.slot))
+        // A silent slot has nothing to play, and "None" is already the sound: not again as the tag.
+        let silent = model.settings.choice(bucket: row.slot.bucket, moment: row.slot.moment) == .none
         ZStack(alignment: .trailing) {
             HStack(spacing: 10) {
                 Circle().fill(SettingsTint.moment(row.slot.moment)).frame(width: 7, height: 7)
@@ -365,10 +371,12 @@ private struct SlotRowView: View {
                     .foregroundStyle(.white.opacity(0.65))
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                Text(row.tag)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(row.missing ? Theme.amber.opacity(0.85) : .white.opacity(0.42))
-                    .lineLimit(1)
+                if !silent {
+                    Text(row.tag)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(row.missing ? Theme.amber.opacity(0.85) : .white.opacity(0.42))
+                        .lineLimit(1)
+                }
                 Color.clear.frame(width: 26)  // room for the play glyph
             }
             .padding(.leading, 10)
@@ -379,15 +387,17 @@ private struct SlotRowView: View {
             .accessibilityLabel("\(SoundAgent.label(row.slot.bucket)), \(row.moment)")
             .settingsTarget(.editSlot(row.slot))
 
-            Image(systemName: "play.fill")
-                .font(.system(size: 9))
-                .foregroundStyle(.white.opacity(playHot ? 0.95 : 0.5))
-                .frame(width: 26, height: 26)
-                .contentShape(Rectangle())
-                .animation(Motion.rowHover, value: playHot)
-                .accessibilityLabel("Play \(row.moment) sound")
-                .settingsTarget(.playSlot(row.slot))
-                .padding(.trailing, 4)
+            if !silent {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.white.opacity(playHot ? 0.95 : 0.5))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+                    .animation(Motion.rowHover, value: playHot)
+                    .accessibilityLabel("Play \(row.moment) sound")
+                    .settingsTarget(.playSlot(row.slot))
+                    .padding(.trailing, 4)
+            }
         }
     }
 }
