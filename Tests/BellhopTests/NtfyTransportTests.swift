@@ -5,8 +5,21 @@ import Testing
 // URLProtocol stub keyed by host, so tests running in parallel never share a handler.
 // Nothing here touches the network.
 
+/// Lets a test see whether the transport stopped reading an endless body.
+private final class StubProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pushed = 0
+    private var halted = false
+    var bytesPushed: Int { lock.withLock { pushed } }
+    var stopped: Bool { lock.withLock { halted } }
+    func push(_ n: Int) { lock.withLock { pushed += n } }
+    func stop() { lock.withLock { halted = true } }
+}
+
 private enum StubReply {
     case response(status: Int, chunks: [Data])
+    /// Sends the headers, then `chunk` every `interval` seconds until the transport cancels.
+    case endless(status: Int, chunk: Data, interval: TimeInterval, probe: StubProbe)
     case redirect(to: URL)
     case fail(URLError.Code)
 }
@@ -43,6 +56,10 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
             let redirect = HTTPURLResponse(url: request.url!, statusCode: 302, httpVersion: "HTTP/1.1",
                                            headerFields: ["Location": to.absoluteString])!
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: to), redirectResponse: redirect)
+        case .endless(let status, let chunk, let interval, let probe):
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            runEndless(chunk: chunk, interval: interval, probe: probe)
         case .response(let status, let chunks):
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -51,7 +68,19 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override func stopLoading() {}
+    private var probe: StubProbe?
+    override func stopLoading() { probe?.stop() }
+
+    private func runEndless(chunk: Data, interval: TimeInterval, probe: StubProbe) {
+        self.probe = probe
+        DispatchQueue.global().async { [weak self] in
+            while !probe.stopped, let self {
+                self.client?.urlProtocol(self, didLoad: chunk)
+                probe.push(chunk.count)
+                Thread.sleep(forTimeInterval: interval)
+            }
+        }
+    }
 
     private func bodyData() -> Data {
         if let body = request.httpBody { return body }
@@ -76,13 +105,15 @@ private func stubbedConfig() -> URLSessionConfiguration {
 }
 
 private func transport(host: String, token: String? = nil, scheme: String = "https",
+                       publishTimeout: TimeInterval = NtfyTransport.publishTimeout,
                        _ handler: @escaping (URLRequest, Data) -> StubReply) throws -> (NtfyTransport, StubRecorder) {
     let recorder = StubRecorder()
     StubProtocol.register(host: host) { request, body in
         recorder.add(request, body)
         return handler(request, body)
     }
-    let t = try NtfyTransport(server: URL(string: "\(scheme)://\(host)")!, token: token, configuration: stubbedConfig())
+    let t = try NtfyTransport(server: URL(string: "\(scheme)://\(host)")!, token: token, configuration: stubbedConfig(),
+                               publishTimeout: publishTimeout)
     return (t, recorder)
 }
 
@@ -201,7 +232,7 @@ struct NtfyTransportTests {
         #expect(rec.requests.first?.request.value(forHTTPHeaderField: "Authorization") == nil)
     }
 
-    @Test func streamDeliversMessageLinesVerbatimAndSkipsKeepaliveAndOpen() async throws {
+    @Test func streamDeliversOpenAndMessageLinesVerbatimAndSkipsKeepalive() async throws {
         let open = #"{"id":"a","event":"open","topic":"bhreply"}"#
         let keep = #"{"id":"b","event":"keepalive","topic":"bhreply"}"#
         let msg1 = #"{"id":"c","event":"message","topic":"bhreply","message":"one"}"#
@@ -209,7 +240,7 @@ struct NtfyTransportTests {
         let (t, _) = try transport(host: "stream-skip.test") { _, _ in
             .response(status: 200, chunks: lines(open, keep, msg1, keep, msg2) + [Data("\n".utf8)])
         }
-        #expect(try await collect(t.stream(topic: "bhreply", since: "30s")) == [msg1, msg2])
+        #expect(try await collect(t.stream(topic: "bhreply", since: "30s")) == [open, msg1, msg2])
     }
 
     @Test func streamPassesUnparseableAndEventlessLinesToTheCoordinator() async throws {
@@ -279,6 +310,84 @@ struct NtfyTransportTests {
         await #expect(throws: NtfyError.invalidTopic) { _ = try await collect(t.stream(topic: "a/../b", since: "30s")) }
         await #expect(throws: NtfyError.invalidSince) { _ = try await collect(t.stream(topic: "bhreply", since: "30s&x=1")) }
         #expect(rec.requests.isEmpty)
+    }
+
+    // MARK: deadline, body cap, hygiene, bounded buffer
+
+    @Test func publishWithATricklingBodyEndsAtTheTotalDeadline() async throws {
+        let probe = StubProbe()
+        // Chunks arrive well inside the idle timeout, so only the overall deadline can end this.
+        let (t, _) = try transport(host: "publish-trickle.test", publishTimeout: 1) { _, _ in
+            .endless(status: 200, chunk: Data("x".utf8), interval: 0.1, probe: probe)
+        }
+        let start = Date()
+        await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
+        #expect(Date().timeIntervalSince(start) < 4)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(probe.stopped)
+    }
+
+    @Test func publishStopsReadingAnOversizeBody() async throws {
+        let probe = StubProbe()
+        let (t, _) = try transport(host: "publish-oversize.test") { _, _ in
+            .endless(status: 200, chunk: Data(repeating: 0x61, count: 1_024), interval: 0.001, probe: probe)
+        }
+        let start = Date()
+        try await t.publish(topic: "t1", json: [:])
+        #expect(Date().timeIntervalSince(start) < 3)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(probe.stopped)
+        #expect(probe.bytesPushed < 1_000_000)
+    }
+
+    @Test func requestTimeoutsAreSetPerCall() async throws {
+        let (t, rec) = try transport(host: "timeouts.test") { _, _ in .response(status: 200, chunks: []) }
+        try await t.publish(topic: "t1", json: [:])
+        _ = try await collect(t.stream(topic: "bhreply", since: "30s"))
+        let seen = rec.requests.map(\.request.timeoutInterval).sorted()
+        #expect(seen == [NtfyTransport.publishTimeout, NtfyTransport.streamIdleTimeout])
+    }
+
+    @Test func sessionConfigurationHasNoCookiesCacheOrCredentials() {
+        let base = stubbedConfig()
+        base.httpCookieStorage = HTTPCookieStorage.shared
+        base.urlCache = URLCache.shared
+        base.urlCredentialStorage = URLCredentialStorage.shared
+        base.httpShouldSetCookies = true
+        let c = NtfyTransport.makeConfiguration(base: base, timeout: 5, total: 5)
+        #expect(c.httpCookieStorage == nil)
+        #expect(c.httpShouldSetCookies == false)
+        #expect(c.urlCache == nil)
+        #expect(c.urlCredentialStorage == nil)
+        #expect(c.requestCachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(c.tlsMinimumSupportedProtocolVersion == .TLSv12)
+        #expect(c.timeoutIntervalForRequest == 5)
+        #expect(c.timeoutIntervalForResource == 5)
+        #expect(c.protocolClasses?.contains { $0 == StubProtocol.self } == true)
+        // The caller's configuration is not mutated.
+        #expect(base.httpCookieStorage != nil)
+    }
+
+    @Test func streamConfigurationKeepsTheLongResourceTimeout() {
+        let c = NtfyTransport.makeConfiguration(base: .ephemeral, timeout: NtfyTransport.streamIdleTimeout)
+        #expect(c.timeoutIntervalForRequest == NtfyTransport.streamIdleTimeout)
+        #expect(c.timeoutIntervalForResource > 3_600)
+    }
+
+    @Test func aFloodWithASlowConsumerKeepsOnlyTheNewest() async throws {
+        let total = 2_000
+        let flood = (0..<total).map { #"{"event":"message","n":\#($0)}"# }
+        let (t, rec) = try transport(host: "stream-flood.test") { _, _ in
+            .response(status: 200, chunks: lines(flood.joined(separator: "\n")) + [Data("\n".utf8)])
+        }
+        let stream = t.stream(topic: "bhreply", since: "30s")
+        // The consumer has not started; wait until the producer has read the whole body.
+        for _ in 0..<100 where rec.requests.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(800))
+        let got = try await collect(stream)
+        #expect(got.count <= NtfyTransport.streamBuffer)
+        #expect(got.last == flood.last)
+        #expect(!got.contains(flood[0]))
     }
 
     // MARK: line splitter and errors

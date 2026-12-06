@@ -18,20 +18,27 @@ final class NtfyTransport: AlertTransport {
     /// Longest line the stream will hand on; a longer one is dropped whole.
     static let maxLineBytes = 4_096
     static let publishTimeout: TimeInterval = 5
+    /// A publish answer is read only to see it end; ntfy's is small, so anything past this is cut off.
+    static let maxPublishResponseBytes = 4_096
+    /// A burst of lines with a slow consumer keeps only the newest, so memory stays bounded.
+    static let streamBuffer = 64
     /// ntfy sends a keepalive every 45 s; a stream silent for longer than this is dead.
     static let streamIdleTimeout: TimeInterval = 90
 
     private let server: URL
     private let token: String?
     private let configuration: URLSessionConfiguration
+    private let publishTimeout: TimeInterval
 
-    init(server: URL, token: String? = nil, configuration: URLSessionConfiguration = .ephemeral) throws {
+    init(server: URL, token: String? = nil, configuration: URLSessionConfiguration = .ephemeral,
+         publishTimeout: TimeInterval = NtfyTransport.publishTimeout) throws {
         guard server.scheme?.lowercased() == "https", let host = server.host, !host.isEmpty else {
             throw NtfyError.insecureURL
         }
         self.server = server
         self.token = (token?.isEmpty ?? true) ? nil : token
         self.configuration = configuration
+        self.publishTimeout = publishTimeout
     }
 
     func publish(topic: String, json: [String: Any]) async throws {
@@ -42,17 +49,24 @@ final class NtfyTransport: AlertTransport {
               let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
         else { throw NtfyError.invalidBody }
 
-        var request = makeRequest(url: server, timeout: Self.publishTimeout)
+        var request = makeRequest(url: server, timeout: publishTimeout)
         request.httpMethod = "POST"
         request.httpBody = data
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         let guardrail = RedirectGuard()
-        let session = makeSession(timeout: Self.publishTimeout, guardrail: guardrail)
-        defer { session.finishTasksAndInvalidate() }
+        let session = makeSession(timeout: publishTimeout, total: publishTimeout, guardrail: guardrail)
+        defer { session.invalidateAndCancel() }
         do {
-            let (_, response) = try await session.data(for: request)
+            let (bytes, response) = try await session.bytes(for: request)
             try Self.check(response, guardrail: guardrail)
+            // The answer is not used. Read a little so a slow or endless body still ends at the
+            // deadline, then stop; invalidateAndCancel drops whatever is left.
+            var seen = 0
+            for try await _ in bytes {
+                seen += 1
+                if seen >= Self.maxPublishResponseBytes { break }
+            }
         } catch {
             throw Self.map(error, guardrail: guardrail)
         }
@@ -72,7 +86,7 @@ final class NtfyTransport: AlertTransport {
         let request = makeRequest(url: url, timeout: Self.streamIdleTimeout)
         let guardrail = RedirectGuard()
         let session = makeSession(timeout: Self.streamIdleTimeout, guardrail: guardrail)
-        return AsyncThrowingStream { continuation in
+        return AsyncThrowingStream(Data.self, bufferingPolicy: .bufferingNewest(Self.streamBuffer)) { continuation in
             let task = Task {
                 defer { session.finishTasksAndInvalidate() }
                 do {
@@ -101,15 +115,25 @@ final class NtfyTransport: AlertTransport {
         return request
     }
 
-    private func makeSession(timeout: TimeInterval, guardrail: RedirectGuard) -> URLSession {
-        let config = configuration.copy() as! URLSessionConfiguration
+    private func makeSession(timeout: TimeInterval, total: TimeInterval? = nil, guardrail: RedirectGuard) -> URLSession {
+        let config = Self.makeConfiguration(base: configuration, timeout: timeout, total: total)
+        return URLSession(configuration: config, delegate: guardrail, delegateQueue: nil)
+    }
+
+    /// The hygiene of plan 3.4: no cookies, cache or stored credentials, a TLS floor, and an idle
+    /// timeout (`timeout`) plus an optional overall deadline (`total`). `base` keeps its protocol classes.
+    static func makeConfiguration(base: URLSessionConfiguration, timeout: TimeInterval,
+                                  total: TimeInterval? = nil) -> URLSessionConfiguration {
+        let config = (base.copy() as? URLSessionConfiguration) ?? .ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         config.urlCache = nil
+        config.urlCredentialStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = timeout
+        if let total { config.timeoutIntervalForResource = total }
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        return URLSession(configuration: config, delegate: guardrail, delegateQueue: nil)
+        return config
     }
 
     // MARK: - Helpers
@@ -144,11 +168,12 @@ final class NtfyTransport: AlertTransport {
         }
     }
 
-    /// `keepalive` and `open` carry nothing; everything else, even unparseable, goes to the coordinator.
+    /// `keepalive` carries nothing. `open` is passed on: it is the coordinator's proof that the
+    /// stream is up (the 5 s open check of plan 3.5). Everything else, even unparseable, goes through.
     private static func isHousekeeping(_ line: Data) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let event = object["event"] as? String else { return false }
-        return event == "keepalive" || event == "open"
+        return event == "keepalive"
     }
 }
 
