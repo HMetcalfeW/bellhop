@@ -82,9 +82,10 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil) -> Settin
 /// exhaustive on purpose: a new `SettingsAction` will not compile until someone decides.
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
-    case .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylist, .libraryMore, .librarySong, .searchResult:
+    case .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
+         .searchResult:
         true
-    case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs, .libraryPlaylists,
+    case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .libraryAction, .submitSearch, .openStore, .playDraft, .saveDraft:
         false
     }
@@ -100,7 +101,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     @Test func eachRouteRendersAnImageAtTheIslandSize() throws {
         let ui = notchUI()
         let body = SettingsView.bodySize(notch: ui.notch)
-        let expected = CGSize(width: body.width + 2 * Metrics.ear(.expanded), height: ui.notch.height + SettingsLayout.height)
+        let expected = CGSize(width: body.width + 2 * Metrics.ear(.expanded), height: ui.notch.height + SettingsLayout.full)
         let routes: [(String, SettingsRoute, PickerTab)] = [
             ("main", .main, .builtin),
             ("builtin", .picker(slot), .builtin),
@@ -123,18 +124,18 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let body = SettingsView.bodySize(notch: notchUI().notch)
         let px = try shot(state)
         #expect(CGFloat(px.width) == body.width + 2 * Metrics.ear(.expanded), "\(state) width")
-        #expect(CGFloat(px.height) == pxNotch.height + SettingsLayout.height, "\(state) height")
+        #expect(CGFloat(px.height) == pxNotch.height + SettingsLayout.full, "\(state) height")
     }
 
     @Test func theSettingsBodyIsTheExpandedWidthByTheSettingsHeight() {
         let size = SettingsView.bodySize(notch: CGSize(width: 200, height: 37))
-        #expect(size == CGSize(width: Metrics.expandedWidth, height: 37 + SettingsLayout.height))
-        #expect(SettingsView.bodySize(notch: CGSize(width: 200, height: 32)).height == 32 + SettingsLayout.height)
+        #expect(size == CGSize(width: Metrics.expandedWidth, height: 37 + SettingsLayout.full))
+        #expect(SettingsView.bodySize(notch: CGSize(width: 200, height: 32)).height == 32 + SettingsLayout.full)
     }
 
     @Test func everyRouteLaysOutAtTheSameHeight() {
         let ui = notchUI()
-        let want = ui.notch.height + SettingsLayout.height
+        let want = ui.notch.height + SettingsLayout.full
         let states: [(SettingsRoute, PickerTab)] = [
             (.main, .builtin), (.picker(slot), .builtin), (.picker(slot), .files),
             (.picker(slot), .library("appleMusic")), (.picker(slot), .search), (.clip(slot), .builtin),
@@ -148,8 +149,10 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     @Test func theMainPageIsAsTallAsSettingsMetricsSays() {
         let ui = notchUI()
         let page = SettingsMainPage(model: SettingsModel.demo(route: .main), ui: ui, height: nil)
-        #expect(hostedHeight(of: page, width: Metrics.expandedWidth) == SettingsMetrics.mainHeight)
-        #expect(SettingsMetrics.mainHeight <= SettingsLayout.height)
+        // The groups, then a 16 pt foot: the content is 472 and the page fills the 488 body.
+        #expect(hostedHeight(of: page, width: Metrics.expandedWidth) == SettingsMetrics.mainHeight + SettingsMetrics.pageFoot)
+        #expect(SettingsMetrics.mainHeight == 472)
+        #expect(SettingsMetrics.mainHeight + SettingsMetrics.pageFoot == SettingsLayout.full)
     }
 
     @Test func aNoticeAddsItsLineToTheMainPageAndNothingElseDoes() {
@@ -160,7 +163,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let model = SettingsModel.demo(.clipNotice)
         #expect(!model.status.text.isEmpty)
         let noted = hostedHeight(of: SettingsMainPage(model: model, ui: ui, height: nil), width: Metrics.expandedWidth)
-        #expect(bare == SettingsMetrics.mainHeight)
+        #expect(bare == SettingsMetrics.mainHeight + SettingsMetrics.pageFoot)
         #expect(noted == bare + SettingsMetrics.statusHeight)
     }
 
@@ -190,7 +193,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             renderer.scale = 1
             #expect(renderer.cgImage != nil)
             let view = SettingsView(ui: ui).environment(\.settingsModel, model)
-            #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.height)
+            #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.full)
         }
     }
 
@@ -207,12 +210,62 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             .playDraft, .saveDraft,
         ]
         for action in samples { #expect(action.inList == drawnAsListRow(action), "\(action)") }
-        #expect(samples.filter(\.inList).count == 10)
+        #expect(samples.filter(\.inList).count == 11)
+    }
+
+    // MARK: Pages and Back
+
+    @Test func theHeaderNamesThePageYouAreOn() {
+        #expect(SettingsModel.demo(route: .main).pageTitle == "Sounds")
+        #expect(SettingsModel.demo(route: .picker(slot)).pageTitle == "Sound")
+        #expect(SettingsModel.demo(route: .clip(slot)).pageTitle == "Clip")
+        #expect(SettingsModel.demo(.libraryPlaylists).pageTitle == "Playlists")
+        #expect(SettingsModel.demo(.libraryOpen).pageTitle == "Late Night Jazz")
+        // Anywhere else Back is the one Back.
+        for m in [SettingsModel.demo(route: .main), .demo(route: .picker(slot)), .demo(route: .clip(slot)),
+                  .demo(.library), .demo(.files), .demo(.search)] {
+            #expect(m.backAction == .back, "\(String(describing: m.route)) \(m.tab)")
+        }
+    }
+
+    @Test func backFromAnOpenPlaylistShowsPlaylistsAndFromPlaylistsTheSongs() async {
+        let m = SettingsModel.demo(.libraryOpen)
+        #expect(m.backAction == .libraryPlaylists)
+        m.perform(m.backAction)
+        var state = m.libraryState("appleMusic")
+        #expect(state.showsPlaylists && state.openPlaylist == nil, "Playlists")
+        #expect(m.pageTitle == "Playlists")
+        #expect(m.backAction == .librarySongs)
+        m.perform(m.backAction)
+        state = m.libraryState("appleMusic")
+        #expect(!state.showsPlaylists && state.openPlaylist == nil, "the songs")
+        #expect(m.pageTitle == "Sound")
+        #expect(m.backAction == .back)
+        await m.settled()
+    }
+
+    @Test func theSegmentedControlIsAbsentOnPlaylistsAndOnAnOpenPlaylistOnly() {
+        #expect(!SettingsModel.demo(.libraryPlaylists).showsSegments)
+        #expect(!SettingsModel.demo(.libraryOpen).showsSegments)
+        for m in [SettingsModel.demo(.library), .demo(.builtin), .demo(.files), .demo(.search), .demo(.libraryBlocked)] {
+            #expect(m.showsSegments, "\(m.tab)")
+        }
+    }
+
+    @Test func theCrumbShortensOtherAgentsAndNothingElse() {
+        let other = SoundSlot(bucket: "other", moment: .attention)
+        #expect(SettingsRows.crumb(other) == "Other agents · Needs you")
+        #expect(SettingsRows.crumb(other, short: true) == "Other · Needs you")
+        for bucket in ["claude", "codex"] {
+            let s = SoundSlot(bucket: bucket, moment: .finished)
+            #expect(SettingsRows.crumb(s, short: true) == SettingsRows.crumb(s))
+        }
+        #expect(SettingsRows.crumb(slot) == "Codex · Finished")
     }
 
     // MARK: Native regions (live drawing)
 
-    private var panel: CGSize { CGSize(width: Metrics.expandedWidth, height: 37 + SettingsLayout.height) }
+    private var panel: CGSize { CGSize(width: Metrics.expandedWidth, height: 37 + SettingsLayout.full) }
 
     private func live(_ model: SettingsModel) -> some View {
         SettingsView(ui: notchUI()).environment(\.settingsModel, model)
@@ -309,10 +362,86 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - 2)) == nil)
     }
 
+    /// The frame of the target for `action` on the page, in island coordinates.
+    private func frame(of action: SettingsAction, in c: IslandController) -> CGRect? {
+        c.ui.targets.first { $0.target == .settings(action) }?.rect
+    }
+
+    @Test func theMarkColumnPlaysAndTheRestOfTheRowEdits() throws {
+        let c = controller(for: SettingsModel.demo(route: .main))
+        let playable = SoundSlot(bucket: "codex", moment: .finished)
+        let row = try #require(frame(of: .editSlot(playable), in: c))
+        #expect(row.width == 540 && row.height == 32)
+        #expect(c.hit(CGPoint(x: row.minX + 17, y: row.midY)) == .settings(.playSlot(playable)), "x 10 to 44 plays")
+        #expect(c.hit(CGPoint(x: row.minX + 33, y: row.midY)) == .settings(.playSlot(playable)))
+        #expect(c.hit(CGPoint(x: row.minX + 36, y: row.midY)) == .settings(.editSlot(playable)), "x 46 on edits")
+        #expect(c.hit(CGPoint(x: row.maxX - 10, y: row.midY)) == .settings(.editSlot(playable)))
+        let play = try #require(frame(of: .playSlot(playable), in: c))
+        #expect(play.width == 34 && play.minX == row.minX && play.height == row.height)
+    }
+
+    @Test func aSilentSlotsMarkColumnEditsBecauseThereIsNothingToPlay() throws {
+        let c = controller(for: SettingsModel.demo(route: .main))
+        let silent = SoundSlot(bucket: "other", moment: .error)
+        let row = try #require(frame(of: .editSlot(silent), in: c))
+        #expect(frame(of: .playSlot(silent), in: c) == nil)
+        #expect(c.hit(CGPoint(x: row.minX + 17, y: row.midY)) == .settings(.editSlot(silent)))
+    }
+
+    @Test func theLibraryPageHasAPlaylistsRowAtY80AndNoSongsSwitchAndFourSegments() throws {
+        let c = controller(for: SettingsModel.demo(.library))
+        let playlists = try #require(frame(of: .libraryPlaylists, in: c))
+        #expect(playlists.minY == 37 + 80 && playlists.height == 32, "\(playlists)")
+        #expect(frame(of: .librarySongs, in: c) == nil, "the text switch is gone")
+        let tabs = c.ui.targets.filter { if case .settings(.tab) = $0.target { true } else { false } }
+        #expect(tabs.count == 4 && tabs.allSatisfy { $0.rect.height == 28 && $0.rect.minY == 37 + 8 })
+        let back = try #require(frame(of: .back, in: c))
+        #expect(back.width == 28 && back.height == 28, "the Back disc's target is 28 pt")
+        #expect(back.midX == playlists.minX - SettingsGrid.inset + 32, "the disc is centred on x 32 of the body, \(back)")
+    }
+
+    @Test func playlistsAndAnOpenPlaylistHaveNoSegmentsAndTheirFieldIsAtY8To36() throws {
+        for (state, back) in [(SettingsDemoState.libraryPlaylists, SettingsAction.librarySongs),
+                              (.libraryOpen, .libraryPlaylists)] {
+            let c = controller(for: SettingsModel.demo(state))
+            #expect(!c.ui.targets.contains { if case .settings(.tab) = $0.target { true } else { false } }, "\(state)")
+            let field = try #require(c.ui.nativeRegions.first { $0.kind == .text }?.rect)
+            #expect(field.minY >= 37 + 8 && field.maxY <= 37 + 36, "\(state): \(field)")
+            #expect(frame(of: back, in: c) != nil, "\(state): the disc sends \(back)")
+        }
+    }
+
+    @Test func thePlaylistsRowIsAbsentWhileTheFieldHoldsTextAndWhileTheLibraryIsNotReady() throws {
+        let typed = SettingsModel.demo(.library)
+        typed.setQuery("blue")
+        let c = controller(for: typed)
+        #expect(frame(of: .libraryPlaylists, in: c) == nil, "a filter narrows the songs only")
+        #expect(c.ui.targets.contains { $0.target == .settings(.librarySong("demo-0")) })
+
+        for state in [SettingsDemoState.libraryLoading, .libraryBlocked] {
+            let c = controller(for: SettingsModel.demo(state))
+            #expect(frame(of: .libraryPlaylists, in: c) == nil, "\(state)")
+        }
+    }
+
+    @Test func aPlaylistsRowScrolledOutOfViewCannotBeClicked() throws {
+        let c = controller(for: SettingsModel.demo(.library))
+        let region = try #require(c.ui.listRegion)
+        let row = try #require(frame(of: .libraryPlaylists, in: c))
+        #expect(c.hit(CGPoint(x: row.midX, y: row.midY)) == .settings(.libraryPlaylists), "in view it is a target")
+        // Scrolled up by a screen: its frame is above the list, over the field, which has no target.
+        let scrolled = CGRect(x: row.minX, y: region.minY - 36, width: row.width, height: row.height)
+        c.ui.targets = c.ui.targets.map { $0.target == .settings(.libraryPlaylists) ? TargetFrame(target: $0.target, rect: scrolled) : $0 }
+        #expect(c.hit(CGPoint(x: scrolled.midX, y: scrolled.midY)) == nil)
+        // The same frame under a control that is not a list row stays hittable.
+        c.ui.targets = c.ui.targets.map { $0.target == .settings(.libraryPlaylists) ? TargetFrame(target: .settings(.librarySongs), rect: scrolled) : $0 }
+        #expect(c.hit(CGPoint(x: scrolled.midX, y: scrolled.midY)) == .settings(.librarySongs))
+    }
+
     @Test func aNoticeTakesTheFootBackFromTheListAndTheMainPageHasNoList() throws {
         let c = controller(for: SettingsModel.demo(.searchError))       // a picker holding a notice
         let region = try #require(c.ui.listRegion)
-        let foot = SettingsMetrics.statusHeight + SettingsMetrics.pageInset
+        let foot = SettingsMetrics.statusHeight + SettingsMetrics.pageFoot
         #expect(abs(region.maxY - (bottom - foot)) < 0.5, "the list ends at \(region.maxY)")
         // Under the notice nothing is a list row any more.
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - 2)) == nil)
@@ -330,11 +459,15 @@ private let pxNotch = CGSize(width: 200, height: 37)
 
 /// A render at 1 pixel per point. The scans are `nonisolated` and run through `scan`, off the main
 /// actor, so the pixel work does not hold up the main-actor tests that follow.
-private struct Shot: Sendable {
+struct Shot: Sendable, CustomStringConvertible {
+    var description: String { "Shot(\(width)x\(height))" }
     let width: Int, height: Int
+    /// Pixels per point: 1 for the scans, 2 where a 0.5 pt rule has to show.
+    let scale: Int
     private let bytes: [UInt8]
 
-    init(_ image: CGImage) {
+    init(_ image: CGImage, scale: Int = 1) {
+        self.scale = scale
         let (w, h) = (image.width, image.height)
         var data = [UInt8](repeating: 0, count: w * h * 4)
         data.withUnsafeMutableBytes { raw in
@@ -350,8 +483,15 @@ private struct Shot: Sendable {
 
     /// The pixel at a point (top-left origin, in points).
     nonisolated func at(_ x: CGFloat, _ y: CGFloat) -> (r: Int, g: Int, b: Int) {
-        let i = (Int(y) * width + Int(x)) * 4
+        let i = (Int(y * CGFloat(scale)) * width + Int(x * CGFloat(scale))) * 4
         return (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+    }
+
+    /// Whether the pixel at a point is `hex`, each channel within `tolerance`.
+    nonisolated func isColour(_ x: CGFloat, _ y: CGFloat, _ hex: String, tolerance: Double = 2) -> Bool {
+        let c = at(x, y), want = ColorMath.rgb(hex)
+        return abs(Double(c.r) - want.r * 255) <= tolerance && abs(Double(c.g) - want.g * 255) <= tolerance
+            && abs(Double(c.b) - want.b * 255) <= tolerance
     }
 
     /// Points in `rect` whose largest channel less smallest is more than `limit`.
@@ -369,9 +509,26 @@ private struct Shot: Sendable {
         return best
     }
 
+    nonisolated func darkest(in rect: CGRect) -> Int {
+        var worst = 255
+        forEach(in: rect) { _, _, r, g, b in worst = min(worst, r, g, b) }
+        return worst
+    }
+
+    /// The first and last rows of column `x`, between `rows`, whose brightest channel is over `limit`.
+    nonisolated func litSpan(column x: Int, rows: Range<Int>, over limit: Int) -> ClosedRange<Int>? {
+        let lit = rows.filter { y in
+            let c = at(CGFloat(x), CGFloat(y))
+            return max(c.r, c.g, c.b) > limit
+        }
+        guard let first = lit.first, let last = lit.last else { return nil }
+        return first...last
+    }
+
     private nonisolated func forEach(in rect: CGRect, _ body: (Int, Int, Int, Int, Int) -> Void) {
-        for y in max(0, Int(rect.minY))..<min(height, Int(rect.maxY)) {
-            for x in max(0, Int(rect.minX))..<min(width, Int(rect.maxX)) {
+        let k = CGFloat(scale)
+        for y in max(0, Int(rect.minY * k))..<min(height, Int(rect.maxY * k)) {
+            for x in max(0, Int(rect.minX * k))..<min(width, Int(rect.maxX * k)) {
                 let i = (y * width + x) * 4
                 body(x, y, Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
             }
@@ -386,15 +543,19 @@ private struct Shot: Sendable {
 }
 
 /// Each state is rendered once for the whole run.
-@MainActor private var shotCache: [SettingsDemoState: Shot] = [:]
+@MainActor private var shotCache: [String: Shot] = [:]
 
-@MainActor private func shot(_ state: SettingsDemoState) throws -> Shot {
-    if let cached = shotCache[state] { return cached }
-    let view = frame(SettingsModel.demo(state), notchUI()).environment(\.colorScheme, .dark)
-    let renderer = ImageRenderer(content: view)
-    renderer.scale = 1
-    let made = Shot(try #require(renderer.cgImage, "\(state) did not render"))
-    shotCache[state] = made
+/// A demo state as the snapshots draw it, the pointer where the state puts it. `scale` 2 only for the
+/// rules: a 0.5 pt hairline is dropped from a render at 1 pixel per point.
+@MainActor private func shot(_ state: SettingsDemoState, scale: Int = 1) throws -> Shot {
+    let key = "\(state)@\(scale)"
+    if let cached = shotCache[key] { return cached }
+    let ui = notchUI()
+    ui.hovered = state.hover.map { .settings($0) }
+    let renderer = ImageRenderer(content: frame(SettingsModel.demo(state), ui).environment(\.colorScheme, .dark))
+    renderer.scale = CGFloat(scale)
+    let made = Shot(try #require(renderer.cgImage, "\(state) did not render"), scale: scale)
+    shotCache[key] = made
     return made
 }
 
@@ -402,20 +563,15 @@ private struct Shot: Sendable {
     init() { _ = TestEnv.support }
 
     private let ear = Metrics.ear(.expanded)
+    private let group = Theme.fillRaisedHex
     private var body: CGRect {
         let size = SettingsView.bodySize(notch: pxNotch)
         return CGRect(x: ear, y: 0, width: size.width, height: size.height)
     }
 
-    /// Where a main-page row's dot sits: the mark column's centre, 16 pt into the row.
+    /// Where a main-page row's dot sits: the mark column's centre at (28, 120 + 128 x section + 32 x row + 16).
     private func dot(section: Int, row: Int) -> CGPoint {
-        CGPoint(x: ear + 28, y: pxNotch.height + 56 + 128 * CGFloat(section) + 24 + 32 * CGFloat(row) + 16)
-    }
-
-    private func close(_ c: (r: Int, g: Int, b: Int), to hex: String) -> Bool {
-        let want = ColorMath.rgb(hex)
-        return abs(Double(c.r) - want.r * 255) <= 2 && abs(Double(c.g) - want.g * 255) <= 2
-            && abs(Double(c.b) - want.b * 255) <= 2
+        CGPoint(x: ear + 28, y: pxNotch.height + 120 + 128 * CGFloat(section) + 32 * CGFloat(row) + 16)
     }
 
     private func momentHex(_ m: SoundMoment) -> String {
@@ -431,14 +587,16 @@ private struct Shot: Sendable {
         for (section, _) in SoundAgent.buckets.enumerated() {
             for (row, moment) in SoundMoment.allCases.enumerated() {
                 let p = dot(section: section, row: row)
-                #expect(close(px.at(p.x, p.y), to: momentHex(moment)), "section \(section) row \(row) \(px.at(p.x, p.y))")
+                #expect(px.isColour(p.x, p.y, momentHex(moment)), "section \(section) row \(row) \(px.at(p.x, p.y))")
             }
         }
     }
 
-    /// Colour sits only in 6 pt dots: every coloured pixel in the island body lies within 5 pt of a dot.
-    @Test func hueAppearsOnlyInsideSettingsDotsOnTheMainPage() async throws {
-        let px = try shot(.main)
+    /// Colour sits only in 6 pt dots: every coloured pixel in the island body lies within 5 pt of a
+    /// dot. With a row highlighted its dot gives way to the play disc, so eight remain.
+    @Test(arguments: [(SettingsDemoState.main, 9), (.mainHover, 8), (.mainOff, 9), (.mainLong, 9)])
+    func hueAppearsOnlyInsideSettingsDotsOnTheMainPage(state: SettingsDemoState, lit expected: Int) async throws {
+        let px = try shot(state)
         let dots = SoundAgent.buckets.indices.flatMap { s in SoundMoment.allCases.indices.map { dot(section: s, row: $0) } }
         #expect(dots.count == 9)
         let body = self.body
@@ -446,44 +604,235 @@ private struct Shot: Sendable {
         let strays = coloured.filter { p in !dots.contains { hypot($0.x - p.x, $0.y - p.y) <= 5 } }
         #expect(strays.isEmpty, "\(strays.count) coloured pixels outside a dot, first \(strays.prefix(3))")
         let lit = dots.filter { d in coloured.contains { hypot(d.x - $0.x, d.y - $0.y) <= 5 } }
-        #expect(lit.count == 9, "nine dots, one per slot")
+        #expect(lit.count == expected, "\(state): \(expected) dots, one per slot that is not highlighted")
     }
 
     @Test(arguments: [
         SettingsDemoState.builtin, .builtinNoMatch, .files, .filesEmpty, .library, .libraryPlaylists, .libraryOpen,
-        .libraryLoading, .libraryBlocked, .search, .searchIdle, .searchNone, .searchError,
+        .libraryLoading, .libraryBlocked, .search, .searchIdle, .searchNone, .searchError, .searchFailed,
         .clip, .clipLong, .clipLoading, .clipError, .clipNotice,
     ])
     func theOtherPagesCarryExactlyOneDotAndItIsTheCrumbs(state: SettingsDemoState) async throws {
         let px = try shot(state)
         let body = self.body
         let coloured = await px.scan { $0.chroma(in: body, over: 24) }
-        #expect(!coloured.isEmpty, "\(state) has no dot")
+        try #require(!coloured.isEmpty, "\(state) has no dot")
         let xs = coloured.map(\.x), ys = coloured.map(\.y)
         let spread = max(xs.max()! - xs.min()!, ys.max()! - ys.min()!)
         #expect(spread <= 8, "\(state): the colour spans \(spread) pt, more than one 6 pt dot")
         #expect(ys.max()! < pxNotch.height, "\(state): the dot is not in the notch band")
         #expect(xs.min()! > body.midX, "\(state): the dot is not on the crumb's side")
         let centre = CGPoint(x: (xs.min()! + xs.max()!) / 2, y: (ys.min()! + ys.max()!) / 2)
-        #expect(close(px.at(centre.x, centre.y), to: Phase.yourTurn.tintHex), "\(state): the moment is Finished")
+        #expect(px.isColour(centre.x, centre.y, Phase.yourTurn.tintHex), "\(state): the moment is Finished")
     }
 
-    @Test func aSilentRowHasNothingLitAtItsRightEdge() async throws {
+    // MARK: The header band
+
+    @Test func theHeaderHasTheBackDiscAtTwentyAndATitleAtFiftySix() async throws {
         let px = try shot(.main)
-        // Other agents, Error: silent in the demo. A slot with a sound has a play glyph ending at x 540.
-        let silent = dot(section: 2, row: 2), live = dot(section: 0, row: 0), ear = self.ear
-        let (quiet, lit) = await px.scan { px in
-            (px.brightest(in: CGRect(x: ear + 500, y: silent.y - 12, width: 50, height: 24)),
-             px.brightest(in: CGRect(x: ear + 500, y: live.y - 12, width: 50, height: 24)))
+        let y = pxNotch.height / 2
+        #expect(px.isColour(ear + 21, y, group), "the disc starts at x 20, \(px.at(ear + 21, y))")
+        #expect(px.isColour(ear + 18, y, "000000"), "and nothing is left of it")
+        #expect(px.isColour(ear + 46, y, "000000"), "the disc ends at x 44")
+        let title = CGRect(x: ear + 56, y: 8, width: 116, height: 22)
+        let crumb = CGRect(x: ear + 396, y: 4, width: 144, height: 28)
+        let (lit, none) = await px.scan { ($0.brightest(in: title), $0.brightest(in: crumb)) }
+        #expect(lit > 200, "the title Sounds is primary, \(lit)")
+        #expect(none == 0, "the main page has no crumb")
+    }
+
+    @Test func theCrumbIsOnTheFarSideOfTheCameraInThePickerAndTheEditor() async throws {
+        for state in [SettingsDemoState.library, .clip] {
+            let px = try shot(state)
+            let crumb = CGRect(x: ear + 380, y: 4, width: 160, height: 28)
+            let near = CGRect(x: ear + 180, y: 0, width: 200, height: 37)
+            let (lit, camera) = await px.scan { ($0.brightest(in: crumb), $0.brightest(in: near)) }
+            #expect(lit > 120, "\(state): Codex, Finished sits right of the camera")
+            #expect(camera == 0, "\(state): and nothing is under the camera")
         }
-        #expect(quiet < 16, "a silent slot has no play glyph")
-        #expect(lit > 80, "the control: a slot with a sound does")
+    }
+
+    @Test func theBackDiscLightensUnderThePointer() throws {
+        let rest = try shot(.main), hot = try shot(.mainOff)
+        let y = pxNotch.height / 2
+        #expect(rest.isColour(ear + 22, y, group))
+        #expect(!hot.isColour(ear + 22, y, group), "a stacked highlight over the disc, \(hot.at(ear + 22, y))")
+    }
+
+    // MARK: Groups
+
+    /// Each sound shot and a row of it that is a plain group row: not highlighted, not a hairline.
+    private static let groupRows: [(SettingsDemoState, CGFloat)] = [
+        (.main, 28), (.mainHover, 28), (.mainOff, 28), (.mainLong, 28),
+        (.builtin, 96), (.files, 96), (.filesEmpty, 96), (.library, 96), (.libraryPlaylists, 92), (.libraryOpen, 92),
+        (.search, 128), (.searchError, 128),
+        (.clip, 216), (.clipLong, 240), (.clipLoading, 216), (.clipNotice, 216),
+    ]
+
+    @Test(arguments: groupRows)
+    func theGroupsFillIsTheRaisedGreyFromTenToFiveFifty(state: SettingsDemoState, y: CGFloat) throws {
+        let px = try shot(state)
+        let y = pxNotch.height + y
+        #expect(px.isColour(ear + 9, y, "000000"), "\(state): black just outside the left edge")
+        #expect(px.isColour(ear + 10, y, group), "\(state): the group starts at x 10, \(px.at(ear + 10, y))")
+        #expect(px.isColour(ear + 549, y, group), "\(state): the group ends at x 550, \(px.at(ear + 549, y))")
+        #expect(px.isColour(ear + 550, y, "000000"), "\(state): black just outside the right edge")
+    }
+
+    /// The rule is the last half point of a row: at 2 pixels per point, the pixel row at `bottom - 0.25`.
+    @Test func aHairlineSeparatesRowsAndNoneIsDrawnUnderAGroupsLastRow() throws {
+        let px = try shot(.main, scale: 2)
+        let x = ear + 300
+        let rule = { (bottom: CGFloat) in !px.isColour(x, bottom - 0.25, group) && px.isColour(x, bottom - 1, group) }
+        let none = { (bottom: CGFloat) in px.isColour(x, bottom - 0.25, group) }
+        // The master group: a rule under Play sounds, none under the volume row.
+        #expect(rule(pxNotch.height + 8 + 40), "a rule under Play sounds")
+        for section in 0..<3 {
+            let top = pxNotch.height + 120 + 128 * CGFloat(section)
+            #expect(rule(top + 32), "section \(section): a rule under row 0")
+            #expect(rule(top + 64), "section \(section): a rule under row 1")
+            #expect(none(top + 96), "section \(section): no rule under the last row")
+        }
+        let playlists = try shot(.libraryPlaylists, scale: 2)
+        let top = pxNotch.height + 44
+        #expect(!playlists.isColour(x, top + 64 - 0.25, group), "a rule under the second playlist")
+        #expect(playlists.isColour(x, top + 6 * 32 - 0.25, group), "no rule under the last playlist")
+    }
+
+    @Test func aHairlineStartsAtTheTextEdge() throws {
+        let px = try shot(.main, scale: 2)
+        // A slot row's rule starts at x 44, the master rows' at x 20: left of it the row is plain fill.
+        let rule = pxNotch.height + 120 + 32 - 0.25
+        #expect(px.isColour(ear + 30, rule, group), "no rule under the mark column")
+        #expect(!px.isColour(ear + 60, rule, group), "the rule runs under the text")
+        let master = pxNotch.height + 8 + 40 - 0.25
+        #expect(!px.isColour(ear + 24, master, group), "the master rule starts at x 20")
+        #expect(px.isColour(ear + 15, master, group))
+    }
+
+    // MARK: Slot rows
+
+    @Test func aHighlightedSlotRowHasNoHueInItsMarkColumnAndALitPlayGlyph() async throws {
+        let hover = try shot(.mainHover), rest = try shot(.main)
+        // Codex, Finished: the second section's second row.
+        let column = CGRect(x: ear + 10, y: pxNotch.height + 120 + 128 + 32, width: 34, height: 32)
+        let (hue, glyph) = await hover.scan { ($0.chroma(in: column, over: 24), $0.brightest(in: column)) }
+        #expect(hue.isEmpty, "the play disc is not a hue")
+        #expect(glyph > 200, "the play glyph is lit at the primary level, \(glyph)")
+        // The control: at rest the same column holds the moment's dot.
+        let dotted = await rest.scan { $0.chroma(in: column, over: 24) }
+        #expect(!dotted.isEmpty)
+    }
+
+    @Test func noRowDrawsAPlayGlyphAtItsRightEndOnlyAChevron() async throws {
+        let hover = try shot(.mainHover), rest = try shot(.main)
+        let end = CGRect(x: ear + 500, y: pxNotch.height + 120 + 128 + 32, width: 50, height: 32)
+        let (hot, quiet) = await (hover.scan { $0.brightest(in: end) }, rest.scan { $0.brightest(in: end) })
+        #expect(hot < 160, "the highlighted row's end is a chevron at the tertiary level, no play glyph, \(hot)")
+        #expect(quiet > 100, "the control: every row ends in a chevron, \(quiet)")
+    }
+
+    @Test func tertiaryTextInAHighlightedRowIsDrawnAtTheSecondaryLevel() async throws {
+        let hover = try shot(.mainHover), rest = try shot(.main)
+        // "Miles Davis . Apple Music preview" after Blue in Green (0:42), in Codex, Finished.
+        let meta = CGRect(x: ear + 262, y: pxNotch.height + 120 + 128 + 32 + 8, width: 160, height: 16)
+        let (hot, quiet) = await (hover.scan { $0.brightest(in: meta) }, rest.scan { $0.brightest(in: meta) })
+        #expect(hot >= quiet + 15, "the highlighted meta is \(hot), at rest \(quiet)")
+    }
+
+    // MARK: The switch
+
+    private var track: CGRect { CGRect(x: ear + 508, y: pxNotch.height + 18, width: 32, height: 20) }
+    private let switchMid = CGFloat(28)
+
+    @Test func theSwitchWhenOnIsAWhiteKnobAtTheRightOnAGraphiteTrack() async throws {
+        let px = try shot(.main)
+        let y = pxNotch.height + switchMid
+        #expect(px.isColour(ear + 530, y, "FFFFFF"), "the knob is white, at the right, \(px.at(ear + 530, y))")
+        #expect(px.isColour(ear + 512, y, Theme.fillSwitchOnHex), "the track is graphite, \(px.at(ear + 512, y))")
+        let track = self.track, knob = CGRect(x: ear + 526, y: y - 4, width: 8, height: 8)
+        let (hue, darkest) = await px.scan { ($0.chroma(in: track, over: 24), $0.darkest(in: knob)) }
+        #expect(hue.isEmpty, "the switch has no hue")
+        #expect(darkest >= 250, "no black pixel in the knob, \(darkest)")
+    }
+
+    @Test func theSwitchWhenOffIsAWhiteKnobAtTheLeftOnTheControlTrack() async throws {
+        let px = try shot(.mainOff)
+        let y = pxNotch.height + switchMid
+        #expect(px.isColour(ear + 518, y, "FFFFFF"), "the knob is white, at the left, \(px.at(ear + 518, y))")
+        #expect(px.isColour(ear + 534, y, Theme.fillControlHex), "the track is fillControl, \(px.at(ear + 534, y))")
+        let track = self.track, knob = CGRect(x: ear + 514, y: y - 4, width: 8, height: 8)
+        let (hue, darkest) = await px.scan { ($0.chroma(in: track, over: 24), $0.darkest(in: knob)) }
+        #expect(hue.isEmpty)
+        #expect(darkest >= 250, "no black pixel in the knob, \(darkest)")
+    }
+
+    @Test func switchingOffDimsTheVolumeRowAndSlashesItsSpeaker() async throws {
+        let on = try shot(.main), off = try shot(.mainOff)
+        // The strip's knob sits at 35 %: x 44 + 0.35 x (468 - 12) + 6, y 68 into the body.
+        let strip = CGRect(x: ear + 44, y: pxNotch.height + 60, width: 468, height: 16)
+        let (a, b) = await (on.scan { $0.brightest(in: strip) }, off.scan { $0.brightest(in: strip) })
+        #expect(a > 240 && b < 170, "the strip is lit when on (\(a)) and at 40 % when off (\(b))")
+    }
+
+    // MARK: Segments, the library and the editor
+
+    @Test func theSelectedSegmentIsFilledWithTheControlGrey() throws {
+        let px = try shot(.builtin)
+        let y = pxNotch.height + 22
+        #expect(px.isColour(ear + 16, y, Theme.fillControlHex), "Built-in is selected, \(px.at(ear + 16, y))")
+        #expect(px.isColour(ear + 156, y, group), "My files is not, \(px.at(ear + 156, y))")
+        let track = try shot(.library)
+        #expect(track.isColour(ear + 156, y, group) && track.isColour(ear + 16, y, group), "Apple Music is the selected one")
+        #expect(track.isColour(ear + 290, y, Theme.fillControlHex))
+    }
+
+    @Test func theLibraryPageOpensWithAPlaylistsGroupThenAGroupHeadedSongs() async throws {
+        let px = try shot(.library)
+        let x = ear + 300
+        #expect(px.isColour(x, pxNotch.height + 96, group), "the Playlists row is at y 80 to 112")
+        #expect(px.isColour(x, pxNotch.height + 79, "000000") && px.isColour(x, pxNotch.height + 116, "000000"),
+                "black above the row and in the gap under it")
+        let header = CGRect(x: ear + 20, y: pxNotch.height + 120, width: 40, height: 24)
+        #expect(await px.scan { $0.brightest(in: header) } > 100, "the header Songs sits over the second group")
+        #expect(px.isColour(x, pxNotch.height + 150, group), "the songs group starts at y 144")
+        #expect(px.isColour(x, pxNotch.height + 143, "000000"))
+    }
+
+    @Test func playlistsAndAnOpenPlaylistHaveNoSegmentedControlAndTheirFieldIsAtTheTop() throws {
+        for state in [SettingsDemoState.libraryPlaylists, .libraryOpen] {
+            let px = try shot(state)
+            let x = ear + 300
+            // The field is y 8 to 36; the segmented control's selected segment would be the control grey.
+            #expect(px.isColour(ear + 16, pxNotch.height + 22, group), "\(state): a field, not a selected segment")
+            #expect(px.isColour(x, pxNotch.height + 22, group))
+            #expect(px.isColour(x, pxNotch.height + 40, "000000"), "\(state): the list starts at y 44")
+            #expect(px.isColour(x, pxNotch.height + 92, group))
+        }
+    }
+
+    @Test(arguments: [SettingsDemoState.clip, .clipLong, .clipLoading, .clipNotice])
+    func theEditorsButtonsAreAtY444To472InEveryState(state: SettingsDemoState) async throws {
+        let px = try shot(state)
+        let notch = Int(pxNotch.height)
+        let column = Int(ear) + 540
+        let span = await px.scan { $0.litSpan(column: column, rows: (notch + 380)..<(notch + 488), over: 150) }
+        #expect(span == (notch + 444)...(notch + 471), "\(state): Use is 28 pt tall, 16 pt above the island's edge, \(String(describing: span))")
+        // Play, in the same row, on black.
+        #expect(px.isColour(ear + 16, pxNotch.height + 458, group), "\(state): Play")
+    }
+
+    @Test func aFailedExportShowsItsLineAboveTheButtonsAndMovesNothing() async throws {
+        let noted = try shot(.clipNotice), bare = try shot(.clip)
+        let line = CGRect(x: ear + 20, y: pxNotch.height + 408, width: 300, height: 28)
+        let (a, b) = await (noted.scan { $0.brightest(in: line) }, bare.scan { $0.brightest(in: line) })
+        #expect(a > 150 && b == 0, "the status line is at y 408 to 436 and only after the failure")
     }
 
     @Test func aLoadingWaveformHasNoBarsAndNoFrame() async throws {
         let loading = try shot(.clipLoading)
         let normal = try shot(.clip)
-        // The well: below the heading (8 + 48) and its 8 pt gap, 112 pt tall.
+        // The waveform: below the heading (8 + 48) and its 8 pt gap, 104 pt tall. The "Reading..." note is dimmer than any bar.
         let well = CGRect(x: ear + 10, y: pxNotch.height + 64, width: 540, height: SettingsMetrics.waveformHeight)
         let idle = await loading.scan { $0.brightest(in: well) }
         let loaded = await normal.scan { $0.brightest(in: well) }
@@ -498,7 +847,9 @@ private struct Shot: Sendable {
         let px = try shot(.clip)
         let window = CGRect(x: ear + 10 + 540 * 12.6 / 30, y: pxNotch.height + 64 + 40, width: 8, height: 30)
         let lit = Double(await px.scan { $0.brightest(in: window) })
-        #expect(abs(lit - Theme.text1.alpha(increased: false) * 255) <= 4, "a lit bar is \(lit)")
+        // Primary white over the clip window's tint on the group: a hair over the level on pure black.
+        let alpha = Theme.text1.alpha(increased: false)
+        #expect(abs(lit - (alpha * 255 + (1 - alpha) * 51)) <= 4, "a lit bar is \(lit)")
         #expect(Theme.text1.alpha(increased: true) * 255 > lit)
     }
 

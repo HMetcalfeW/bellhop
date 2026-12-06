@@ -332,10 +332,14 @@ private let notchBody = [
         let size = SettingsView.bodySize(notch: notch)
         let left = (canvas.width - size.width) / 2
         // Both side strips, clear of the content, and the foot's right half, where the old gradient rose.
+        // The foot is the island's last 16 pt. The picker's list runs to the island's edge by design,
+        // so its foot holds rows; what it must not hold is a gradient (the rows are one flat fill).
         let leftStrip = CGRect(x: left + 2, y: notch.height, width: 6, height: size.height - notch.height - 22)
         let rightStrip = CGRect(x: left + size.width - 8, y: notch.height, width: 6, height: size.height - notch.height - 22)
-        let foot = CGRect(x: left + size.width - 200, y: size.height - 17, width: 200 - 22, height: 16)
-        for (name, rect) in [("left", leftStrip), ("right", rightStrip), ("foot", foot)] {
+        let foot = CGRect(x: left + size.width - 200, y: size.height - 16, width: 200 - 22, height: 15)
+        var regions = [("left", leftStrip), ("right", rightStrip)]
+        if case .picker = route {} else { regions.append(("foot", foot)) }
+        for (name, rect) in regions {
             #expect(px.notBlack(in: rect).isEmpty, "\(route) \(name): \(px.notBlack(in: rect).count) pixels")
         }
     }
