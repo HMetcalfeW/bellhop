@@ -506,6 +506,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
 
         func gear() { controller.perform(.settings(.open)) }
+        /// The keyboard's highlight on a row, as the arrows leave it.
+        func light(_ action: SettingsAction) {
+            ui.hovered = .settings(action)
+            model.highlight(action)
+        }
         func go(_ kind: RootRowKind) { controller.perform(.settings(.openPage(kind))) }
         func press(_ action: KeyAction, times: Int = 1) { for _ in 0..<times { controller.handle(action) } }
         /// Answers the oldest unanswered hook command.
@@ -600,7 +605,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             rig.controller.perform(.settings(.toggleHook(.claude)))
             #expect(rig.runs.value == ["status"], "asking runs nothing")
             if byKey {
-                rig.ui.hovered = .settings(.toggleHook(.claude))
+                rig.light(.toggleHook(.claude))
                 rig.press(.activate)
             } else {
                 rig.controller.perform(.settings(.confirmHookOff(.claude)))
@@ -611,19 +616,17 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     @Test func repairRunsTheInstallAndCodexUsesItsOwnCommands() {
         let rig = Rig()
-        rig.model.updateSystem { $0 = .codexUntrusted }
         rig.gear()
         rig.go(.hooks)
         rig.model.updateSystem { $0 = .codexUntrusted }
         rig.controller.perform(.settings(.repairHook(.codex)))
-        #expect(rig.runs.value.last == "codex-install")
-        rig.answer(0)  // status
-        rig.answer(0)  // codex-install: exit 0 is a trusted, active install
-        #expect(rig.model.system.codex == .active)
+        #expect(rig.codexRuns.value.last == ["codex-install"], "through CodexHooks, like the right-click menu")
+        #expect(rig.runs.value == ["status"], "not through the Claude runner")
+        #expect(rig.model.system.codex == .active, "exit 0 is a trusted, active install")
         #expect(rig.model.system.running[.codex] == nil)
         rig.controller.perform(.settings(.toggleHook(.codex)))
         rig.controller.perform(.settings(.confirmHookOff(.codex)))
-        #expect(rig.runs.value.last == "codex-uninstall")
+        #expect(rig.codexRuns.value.last == ["codex-uninstall"])
     }
 
     // MARK: General and About
@@ -706,10 +709,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.route == .hooks)
         rig.press(.left)
         #expect(rig.model.route == .root)
-        rig.ui.hovered = .settings(.openPage(.about))
+        rig.light(.openPage(.about))
         rig.press(.right)
         #expect(rig.model.route == .about, "Right performs a row with a chevron")
-        rig.ui.hovered = .settings(.openRepository)
+        rig.light(.openRepository)
         rig.press(.right)
         #expect(rig.opened.value.isEmpty, "a row without a chevron ignores Right")
         rig.press(.space)
@@ -743,7 +746,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!rig.prefs.hover, "Space on a switch row is Return")
         rig.controller.perform(.settings(.back))
         rig.go(.sounds)
-        rig.ui.hovered = .settings(.editSlot(slot))
+        rig.light(.editSlot(slot))
         rig.press(.space)
         #expect(rig.model.route == .main, "Space on a slot plays it and does not open the picker")
         rig.press(.activate)

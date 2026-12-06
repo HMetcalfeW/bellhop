@@ -23,8 +23,9 @@ private let sampleActions: [SettingsAction] = [
     }
 
     @Test(arguments: sampleActions, [1, 2, 3])
-    func aSettingsTargetPerformsAtAnyClickCount(action: SettingsAction, count: Int) {
-        #expect(click(.settings(action), count: count) == .perform(.settings(action)))
+    func aSettingsTargetTakesOneClickAndOnlyAPlayRepeats(action: SettingsAction, count: Int) {
+        let expected: ClickAction = count == 1 || action.survivesRepeatedClicks ? .perform(.settings(action)) : .none
+        #expect(click(.settings(action), count: count) == expected)
     }
 
     @Test(arguments: sampleActions)

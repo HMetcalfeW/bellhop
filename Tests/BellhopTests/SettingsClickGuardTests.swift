@@ -1,0 +1,324 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import Bellhop
+
+@MainActor @Suite(.serialized) struct SettingsClickGuardTests {
+    final class Box<T> { var value: T; init(_ v: T) { value = v } }
+
+    struct Rig {
+        let c: IslandController
+        let runs = Box<[String]>([])
+        let completions = Box<[(Int32, String) -> Void]>([])
+        let quits = Box(0)
+        let codexRuns = Box<[String]>([])
+        var host: AnyObject?
+
+        init(codexExit: Int32 = 1) {
+            _ = TestEnv.support
+            let codexRuns = codexRuns
+            let codex = CodexHooks(binary: "/x/bellhop-hook",
+                                   hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+                                   runner: { _, args, completion in codexRuns.value.append(args.joined(separator: " ")); completion(codexExit, "") })
+            let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                     history: HistoryStore(preview: []), codexHooks: codex)
+            self.c = c
+            let (runs, completions, quits) = (runs, completions, quits)
+            c.runHooks = { cmd, done in runs.value.append(cmd); completions.value.append(done) }
+            c.general = fakeGeneralControls()
+            c.quitApp = { quits.value += 1 }
+            c.openExternal = { _ in }
+            c.scheduleClose = { _, _ in }
+            c.set(.expanded, opener: .click)
+            c.wireSettings()
+            let ui = c.ui
+            ui.notch = CGSize(width: 200, height: 37)
+            let size = Metrics.panelSize(notch: ui.notch)
+            let root = IslandView(store: c.store, history: c.history, ui: ui).frame(width: size.width, height: size.height)
+            let h = NSHostingView(rootView: root)
+            h.frame = CGRect(origin: .zero, size: size)
+            let window = NSWindow(contentRect: h.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = h
+            h.layoutSubtreeIfNeeded()
+            host = h
+        }
+
+        func settle(_ until: () -> Bool) {
+            let deadline = Date().addingTimeInterval(2)
+            while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        func rect(_ a: SettingsAction) -> CGRect? { c.ui.targets.first { $0.target == .settings(a) }?.rect }
+        /// What `click(inWindow:)` does for a point already in island coordinates.
+        func click(_ p: CGPoint, count: Int) {
+            let action = InteractionPolicy.click(ClickInput(shown: .expanded, target: c.hit(p), clickCount: count, sinceOpen: 5))
+            if case .perform(let t) = action { c.perform(t) }
+        }
+    }
+
+    @Test func doubleClickOnTheRootsAboutRowQuits() throws {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.settle { rig.rect(.openPage(.about)) != nil }
+        let about = try #require(rig.rect(.openPage(.about)))
+        let p = CGPoint(x: about.midX, y: about.minY + 6)
+        rig.click(p, count: 1)
+        #expect(rig.c.settingsModel?.route == .about)
+        rig.settle { rig.rect(.quit) != nil }
+        rig.click(p, count: 2)
+        #expect(rig.quits.value == 0, "a double-click on About must not quit")
+    }
+
+    @Test func doubleClickOnCodexSwitchWhileClaudeAsksUninstallsCodex() throws {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        let claude = try #require(rig.rect(.toggleHook(.claude)))
+        rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
+        #expect(rig.c.settingsModel?.confirmingHookOff == .claude)
+        rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        let codex = try #require(rig.rect(.toggleHook(.codex)))
+        let p = CGPoint(x: codex.midX, y: codex.midY)
+        rig.click(p, count: 1)
+        #expect(rig.c.settingsModel?.confirmingHookOff == .codex)
+        rig.settle { rig.rect(.confirmHookOff(.codex)) != nil }
+        rig.click(p, count: 2)
+        #expect(!rig.runs.value.contains("codex-uninstall") && !rig.codexRuns.value.contains("codex-uninstall"), "a double-click on a switch must not confirm Turn Off")
+    }
+
+    @Test func doubleClickOnTheRootsHooksChevronInstallsCodex() throws {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.settle { rig.rect(.openPage(.hooks)) != nil }
+        let row = try #require(rig.rect(.openPage(.hooks)))
+        let p = CGPoint(x: row.maxX - 12, y: row.midY - 4)
+        rig.click(p, count: 1)
+        rig.settle { rig.rect(.toggleHook(.codex)) != nil }
+        rig.click(p, count: 2)
+        #expect(!rig.runs.value.contains("codex-install") && !rig.codexRuns.value.contains("codex-install"), "a double-click on the root row must not install")
+    }
+
+    @Test func installFinishingAsSettingsReopenLeavesTheRowStuck() {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.perform(.settings(.toggleHook(.claude)))
+        rig.completions.value.removeFirst()(0, "")       // install exits 0 -> status (thenEnd) asked
+        rig.c.set(.collapsed)                            // user closes the island
+        rig.c.set(.expanded, opener: .click)
+        rig.c.perform(.settings(.open))                  // and reopens settings: a second status
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")  // stale, dropped
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        #expect(rig.c.settingsModel!.system.running[.claude] == nil, "the Installing row must end")
+    }
+
+    @Test func aPointerRestingOnAnOffSwitchWithReturnOrSpaceInstallsNothing() throws {
+        for action in [KeyAction.activate, .space] {
+            let rig = Rig()
+            rig.c.perform(.settings(.open))
+            rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+            rig.c.perform(.settings(.openPage(.hooks)))
+            rig.c.ui.hovered = .settings(.toggleHook(.claude))  // what a resting pointer sets
+            rig.c.handle(action)
+            #expect(!rig.runs.value.contains("install"), "\(action)")
+        }
+    }
+
+    @Test func returnOnAKeyHighlightedSwitchStillWorksAndAHeldKeyDoesNot() throws {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.handle(.move(1))
+        rig.c.key(keyCode: KeyPolicy.returnKey, characters: "\r", isRepeat: true)
+        #expect(rig.c.settingsModel?.confirmingHookOff == nil, "auto-repeat is ignored")
+        rig.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        #expect(rig.c.settingsModel?.confirmingHookOff == .claude)
+        rig.c.key(keyCode: KeyPolicy.returnKey, characters: "\r", isRepeat: true)
+        #expect(!rig.runs.value.contains("uninstall"), "holding Return cannot open and then confirm")
+        rig.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        #expect(rig.runs.value.contains("uninstall"), "a deliberate press confirms")
+    }
+
+    @Test func repeatedArrowsStillMove() {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.c.key(keyCode: KeyPolicy.down, characters: nil, isRepeat: true)
+        rig.c.key(keyCode: KeyPolicy.down, characters: nil, isRepeat: true)
+        #expect(rig.c.ui.hovered == .settings(.openPage(.hooks)))
+    }
+
+    @Test func aDeliberateLaterClickOnTurnOffConfirms() throws {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        let claude = try #require(rig.rect(.toggleHook(.claude)))
+        rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
+        rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        let turnOff = try #require(rig.rect(.confirmHookOff(.claude)))
+        rig.click(CGPoint(x: turnOff.midX, y: turnOff.midY), count: 1)
+        #expect(rig.runs.value.contains("uninstall"))
+    }
+
+    @Test func installFinishingWhileTheStatusIsStaleStillEndsTheRow() {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.perform(.settings(.toggleHook(.claude)))
+        rig.completions.value.removeFirst()(0, "")
+        rig.c.set(.collapsed)
+        rig.c.set(.expanded, opener: .click)
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")  // stale, dropped
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        #expect(rig.c.settingsModel!.system.running[.claude] == nil)
+        #expect(rig.c.settingsModel!.system.claude == .installed(count: 13, total: 13))
+    }
+
+    @Test func aStatusAnswerWhileAnInstallIsStillRunningKeepsTheRow() {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.perform(.settings(.toggleHook(.claude)))
+        rig.c.set(.collapsed)
+        rig.c.set(.expanded, opener: .click)
+        rig.c.perform(.settings(.open))  // a status while the install itself has not returned
+        rig.completions.value.removeLast()(0, "Bellhop hooks: 0/13 events installed")
+        #expect(rig.c.settingsModel!.system.running[.claude] != nil)
+    }
+
+    @Test func codexFromThePageGoesThroughTheSharedCodexOperations() {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.perform(.settings(.toggleHook(.codex)))
+        #expect(rig.codexRuns.value.contains("codex-install"), "through CodexHooks, like the right-click menu")
+        #expect(!rig.runs.value.contains("codex-install"))
+        #expect(rig.c.settingsModel?.system.running[.codex] == nil, "a run that ends where it began still ends the row")
+        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.perform(.settings(.toggleHook(.codex)))
+        rig.c.perform(.settings(.confirmHookOff(.codex)))
+        #expect(rig.codexRuns.value.contains("codex-uninstall"))
+    }
+
+    @Test func aRepairThatEndsWhereItBeganStillEndsInstalling() {
+        let rig = Rig(codexExit: 2)  // codex-install exits 2: still untrusted
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.codexHooks.refresh(force: true)  // no hooks file: not installed
+        rig.c.settingsModel?.updateSystem { $0.codex = .untrusted }
+        rig.c.perform(.settings(.repairHook(.codex)))
+        rig.c.perform(.settings(.repairHook(.codex)))
+        #expect(rig.codexRuns.value.filter { $0 == "codex-install" }.count == 2, "the first ended, so a second may start")
+        #expect(rig.c.settingsModel?.system.running[.codex] == nil)
+    }
+
+    @Test func aFailingUninstallClearsRemoving() {
+        let rig = Rig(codexExit: 5)
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.settingsModel?.updateSystem { $0.codex = .active }
+        rig.c.perform(.settings(.toggleHook(.codex)))
+        rig.c.perform(.settings(.confirmHookOff(.codex)))
+        #expect(rig.codexRuns.value.contains("codex-uninstall"))
+        #expect(rig.c.settingsModel?.system.running[.codex] == nil)
+        #expect(rig.c.settingsModel?.system.codex == .error)
+    }
+
+    @Test func theTurnOffGuardRestartsWhenTheQuestionOpens() {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        rig.c.perform(.settings(.openPage(.hooks)))
+        RunLoop.main.run(until: Date().addingTimeInterval(Motion.rowClickGuard + 0.05))  // the page change is old
+        let turnOff = IslandTarget.settings(.confirmHookOff(.claude))
+        let uptime = { ProcessInfo.processInfo.systemUptime }
+        #expect(rig.c.settingsChangeSince(uptime(), for: turnOff)! > Motion.rowClickGuard, "only the page change so far")
+        rig.c.perform(.settings(.toggleHook(.claude)))
+        #expect(rig.c.settingsChangeSince(uptime(), for: turnOff)! < Motion.rowClickGuard,
+                "the question just opened: Turn Off ignores clicks for a moment")
+        #expect(rig.c.settingsChangeSince(uptime(), for: .settings(.cancelHookOff))! > Motion.rowClickGuard,
+                "only Turn Off carries the question's clock")
+    }
+
+    @Test func theGuardIsFreshAfterAPageChangeAndForTurnOffAfterTheQuestionMoves() {
+        let rig = Rig()
+        rig.c.perform(.settings(.open))
+        let now = ProcessInfo.processInfo.systemUptime
+        #expect(rig.c.settingsChangeSince(now + 5, for: .settings(.openPage(.about)))! > Motion.rowClickGuard)
+        #expect(rig.c.settingsChangeSince(now, for: .settings(.openPage(.about)))! < Motion.rowClickGuard)
+        #expect(rig.c.settingsChangeSince(now, for: nil)! < Motion.rowClickGuard)
+    }
+}
+
+@Suite struct SettingsClickPolicyTests {
+    private func input(_ target: IslandTarget, count: Int = 1, since: TimeInterval? = 5,
+                       change: TimeInterval? = nil) -> ClickInput {
+        ClickInput(shown: .expanded, target: target, clickCount: count, sinceOpen: since, sinceSettingsChange: change)
+    }
+
+    @Test(arguments: [SettingsAction.quit, .openPage(.about), .toggleHook(.codex), .confirmHookOff(.codex),
+                      .back, .toggleEnabled])
+    func aSecondClickOfADoubleClickNeverActs(action: SettingsAction) {
+        #expect(InteractionPolicy.click(input(.settings(action), count: 2)) == .none)
+        #expect(InteractionPolicy.click(input(.settings(action), count: 3)) == .none)
+        #expect(InteractionPolicy.click(input(.settings(action))) == .perform(.settings(action)))
+    }
+
+    @Test(arguments: [SettingsAction.playSlot(SoundSlot(bucket: "claude", moment: .attention)), .playDraft, .open])
+    func aPlayOrTheGearRepeatsOnAFastDoubleClick(action: SettingsAction) {
+        #expect(InteractionPolicy.click(input(.settings(action), count: 2)) == .perform(.settings(action)))
+    }
+
+    @Test func aClickRightAfterAPageChangeIsDropped() {
+        let t = IslandTarget.settings(.quit)
+        #expect(InteractionPolicy.click(input(t, change: 0.1)) == .none)
+        #expect(InteractionPolicy.click(input(t, change: Motion.rowClickGuard + 0.01)) == .perform(t))
+        #expect(InteractionPolicy.click(input(t, change: nil)) == .perform(t))
+    }
+}
+
+@Suite struct CodexHooksFinishTests {
+    private func hooks(exit: Int32, file: URL) -> CodexHooks {
+        CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, _, done in done(exit, "") })
+    }
+
+    @Test(arguments: [(0 as Int32, true), (1, true), (2, true), (5, false)])
+    func installAndUninstallEachFinishOnceWhateverTheOutcome(code: Int32, install: Bool) {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let h = hooks(exit: code, file: file)
+        var finished = 0
+        h.onFinish = { finished += 1 }
+        if install { h.install() } else { h.uninstall() }
+        #expect(finished == 1)
+    }
+
+    @Test func aStatusRefreshDoesNotFinishAnything() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let h = hooks(exit: 0, file: file)
+        var finished = 0
+        h.onFinish = { finished += 1 }
+        h.refresh(force: true)
+        #expect(finished == 0)
+    }
+
+    @Test func theMenuPathIsUnchangedWithNoCallbackSet() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let h = hooks(exit: 0, file: file)
+        var changes = 0
+        h.onChange = { changes += 1 }
+        h.install()
+        #expect(h.state == .active && changes == 1)
+    }
+}

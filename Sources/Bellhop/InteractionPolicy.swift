@@ -15,6 +15,9 @@ struct ClickInput {
     var clickCount: Int
     /// Event timestamp minus the moment the island opened (a peek appearing counts as an open).
     var sinceOpen: TimeInterval?
+    /// Time since the settings page changed or, for Turn Off, since its question opened or moved.
+    /// A click this soon is aimed at what was there before.
+    var sinceSettingsChange: TimeInterval?
 }
 
 enum InteractionPolicy {
@@ -23,10 +26,13 @@ enum InteractionPolicy {
         if i.shown == .collapsed { return .expand }
         guard let target = i.target else { return .none }
         if target == .open { return .expand }
-        // Settings controls survive fast repeated clicks (Play, rows); the guard still protects
-        // the gear from a click aimed at the notch.
-        if case .settings = target {
+        // A settings control takes one single click. A double-click's second click lands on whatever
+        // the first one brought under the pointer (a page, a question), so it never acts; nor does any
+        // click right after the page changed. The guard also protects the gear from a click aimed at the notch.
+        if case .settings(let action) = target {
+            if i.clickCount > 1, !action.survivesRepeatedClicks { return .none }
             if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
+            if let s = i.sinceSettingsChange, s < Motion.rowClickGuard { return .none }
             return .perform(target)
         }
         if i.clickCount > 1 { return .none }

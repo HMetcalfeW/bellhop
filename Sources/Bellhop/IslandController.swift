@@ -66,7 +66,7 @@ final class IslandPanel: NSPanel {
             if controller?.keyGoesToField(keyCode: Int(event.keyCode)) == true {
                 super.sendEvent(event)
             } else {
-                controller?.key(keyCode: Int(event.keyCode), characters: event.characters)
+                controller?.key(keyCode: Int(event.keyCode), characters: event.characters, isRepeat: event.isARepeat)
             }
         case .scrollWheel:
             super.sendEvent(event)
@@ -192,6 +192,13 @@ final class IslandController: NSObject {
     private(set) var peekClock = PeekClock()
     /// `systemUptime` of the last open, or of a peek appearing. The row click guard counts from it.
     private var openedAt: TimeInterval?
+    /// When the settings page last changed, and when the Turn Off question last opened or moved:
+    /// clicks aimed at what was there before are dropped for a moment.
+    private var settingsRouteChangedAt: TimeInterval?
+    private var hookQuestionChangedAt: TimeInterval?
+    /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
+    /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
+    private var claudeStatusEndsRunning = false
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
     private var triggerTime: TimeInterval?
     private var hasOpened = false
@@ -277,6 +284,9 @@ final class IslandController: NSObject {
             guard let self else { return }
             let state = self.codexHooks.state
             self.settingsModel?.updateSystem { $0.codex = state }
+        }
+        codexHooks.onFinish = { [weak self] in
+            self?.settingsModel?.updateSystem { $0.running[.codex] = nil }
         }
         let codex = codexHooks.state
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -414,7 +424,8 @@ final class IslandController: NSObject {
             shown: shown,
             target: shown == .collapsed ? nil : hit(p),
             clickCount: clickCount,
-            sinceOpen: openedAt.map { timestamp - $0 }
+            sinceOpen: openedAt.map { timestamp - $0 },
+            sinceSettingsChange: settingsChangeSince(timestamp, for: shown == .collapsed ? nil : hit(p))
         )
         let action = InteractionPolicy.click(input)
         JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
@@ -423,6 +434,15 @@ final class IslandController: NSObject {
         case .expand: set(.expanded, opener: .click)
         case .perform(let t): perform(t)
         }
+    }
+
+    /// How long before `timestamp` the page, or for Turn Off its question, last changed.
+    func settingsChangeSince(_ timestamp: TimeInterval, for target: IslandTarget?) -> TimeInterval? {
+        var changed = settingsRouteChangedAt
+        if target == .settings(.confirmHookOff(.claude)) || target == .settings(.confirmHookOff(.codex)) {
+            changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
+        }
+        return changed.map { timestamp - $0 }
     }
 
     func perform(_ t: IslandTarget) {
@@ -806,9 +826,12 @@ final class IslandController: NSObject {
         if settingsModel == nil { wireSettings() }
         guard let model = settingsModel else { return }
         let before = model.route
+        let asking = model.confirmingHookOff
         let height = frameSize.height
         model.perform(action)
+        if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.route != before {
+            settingsRouteChangedAt = now
             panel?.makeFirstResponder(nil)
             frameChanged(from: height)
         }
@@ -875,6 +898,7 @@ final class IslandController: NSObject {
     /// Settings became visible: both agents' hook status is read again, so the root's Hooks value
     /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
     private func refreshHookStatus() {
+        settingsModel?.updateSystem { $0.running[.codex] = nil }  // a Codex run that gave no new state is over
         readClaudeStatus(thenEnd: false)
         codexHooks.refresh(force: true)
     }
@@ -883,50 +907,45 @@ final class IslandController: NSObject {
     private func readClaudeStatus(thenEnd: Bool) {
         claudeEpoch += 1
         let epoch = claudeEpoch
+        if thenEnd { claudeStatusEndsRunning = true }
         runHooks("status") { [weak self] code, output in
             guard let self, self.claudeEpoch == epoch, let model = self.settingsModel else { return }
+            let ends = self.claudeStatusEndsRunning
+            self.claudeStatusEndsRunning = false
             model.updateSystem {
                 $0.claude = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
-                if thenEnd { $0.running[.claude] = nil }
+                if ends { $0.running[.claude] = nil }
             }
         }
     }
 
     /// An install or an uninstall from the Hooks page, through the same runner as the right-click menu.
     private func runHook(_ agent: HookAgent, _ command: HookCommand) {
-        let name: String
         switch (agent, command) {
-        case (.claude, .installing): name = "install"
-        case (.claude, .removing): name = "uninstall"
-        case (.codex, .installing): name = "codex-install"
-        case (.codex, .removing): name = "codex-uninstall"
+        case (.claude, .installing): runClaudeHook("install", command)
+        case (.claude, .removing): runClaudeHook("uninstall", command)
+        case (.codex, .installing):
+            codexHooks.install()
+        case (.codex, .removing):
+            codexHooks.uninstall()
         }
-        runHooks(name) { [weak self] code, _ in self?.hookFinished(agent, command, code: code) }
+    }
+
+    private func runClaudeHook(_ name: String, _ command: HookCommand) {
+        runHooks(name) { [weak self] code, _ in self?.hookFinished(.claude, command, code: code) }
     }
 
     private func hookFinished(_ agent: HookAgent, _ command: HookCommand, code: Int32) {
         guard let model = settingsModel else { return }
-        switch agent {
-        case .claude:
-            ui.hooksInstalled = Hooks.isInstalled()
-            guard code == 0 else {
-                model.updateSystem {
-                    $0.claude = $0.claude.afterUpdateFailure()
-                    $0.running[.claude] = nil
-                }
-                return
-            }
-            readClaudeStatus(thenEnd: true)
-        case .codex:
-            // `codex-install` exits with the status itself; `codex-uninstall` with 0 or an error.
-            let state: CodexHookState = command == .installing
-                ? CodexHookState(exitCode: code) : (code == 0 ? .notInstalled : .error)
+        ui.hooksInstalled = Hooks.isInstalled()
+        guard code == 0 else {
             model.updateSystem {
-                $0.codex = state
-                $0.running[.codex] = nil
+                $0.claude = $0.claude.afterUpdateFailure()
+                $0.running[.claude] = nil
             }
-            codexHooks.refresh(force: true)
+            return
         }
+        readClaudeStatus(thenEnd: true)
     }
 
     /// A hover-opened island becomes click-opened when settings open: it takes key, so the
@@ -1019,10 +1038,13 @@ final class IslandController: NSObject {
     }
 
     /// A key press while the panel is key. Keyboard performs skip the row click guard.
-    func key(keyCode: Int, characters: String?) {
+    func key(keyCode: Int, characters: String?, isRepeat: Bool = false) {
         // An island that never took key (a hover open) takes no keys, in settings or out of them.
         if let panel, !panel.keyAllowed { return }
-        handle(KeyPolicy.action(keyCode: keyCode, characters: characters))
+        let action = KeyPolicy.action(keyCode: keyCode, characters: characters)
+        // Holding Return must not open a row and then press what appears under it.
+        if isRepeat, action == .activate || action == .space || action == .right { return }
+        handle(action)
     }
 
     func handle(_ action: KeyAction) {
@@ -1085,8 +1107,10 @@ final class IslandController: NSObject {
         }
     }
 
+    /// The row the keyboard has highlighted. A pointer resting on a row does not count: Return and
+    /// Space act only on a row the arrows have lit.
     private func highlightedSettingsRow(_ model: SettingsModel) -> SettingsAction? {
-        guard case .settings(let a) = ui.hovered, model.keyRows.contains(a) else { return nil }
+        guard let a = model.keyFocus, model.keyRows.contains(a) else { return nil }
         return a
     }
 

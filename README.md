@@ -179,7 +179,7 @@ An island opened by hover never takes the keyboard.
 
 In the settings, **Esc** or **←** goes back one level (a focused search field gives up its focus
 first, and an open "turn off hooks?" question closes), **↑ ↓** move through the rows and scroll them
-into view, **Return** or **→** opens a row or presses its switch, and **Space** does what Return
+into view, **Return** opens a row or presses its switch (**→** on rows with a chevron), and **Space** does what Return
 does, except that on a sound slot it plays the sound. Digits and Delete do nothing there.
 
 ## How it works
