@@ -169,8 +169,9 @@ private let sampleActions: [SettingsAction] = [
     @Test func thePanelIsStillTheTallestListBodyAndFitsTheSettingsBody() {
         let n = notches[0]
         let panel = Metrics.panelSize(notch: n)
-        #expect(panel.height == n.height + Metrics.maxList + Metrics.footer + Metrics.shadowBelow)
-        #expect(SettingsLayout.height <= Metrics.maxList + Metrics.footer)
+        let listBody = Metrics.maxList + UsageStrip.height + Metrics.footer
+        #expect(panel.height == n.height + listBody + Metrics.shadowBelow)
+        #expect(SettingsLayout.height <= listBody)
     }
 }
 

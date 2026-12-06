@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import CoreImage
 import SwiftUI
 
@@ -34,6 +35,8 @@ enum Snapshot {
                 var historyOpen = false
                 var freezeBeforeQuestion = false
                 var recovery: JumpIssue? = nil
+                var finderQuery: String? = nil
+                var newTask = false
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -54,6 +57,8 @@ enum Snapshot {
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
+                Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
+                Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
             ]
             for shot in shots {
                 let ui = IslandUI()
@@ -64,6 +69,17 @@ enum Snapshot {
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
                 ui.historyOpen = shot.historyOpen
+                let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
+                if let query = shot.finderQuery {
+                    ui.finderOpen = true
+                    ui.finderQuery = query
+                    ui.newTaskModel = NewTaskModel()
+                }
+                if shot.newTask {
+                    ui.newTaskOpen = true
+                    ui.newTaskModel = .demo()
+                    ui.taskUsage = demoUsage(now: referenceDate)
+                }
                 let sessions = shot.store.ordered
                 if let issue = shot.recovery, let first = sessions.first {
                     ui.jumpRecovery = JumpRecovery(sessionID: first.id, issue: issue)
@@ -82,7 +98,8 @@ enum Snapshot {
                 let h = max(90, frame.height + 60)
                 let view = ZStack(alignment: .top) {
                     Backdrop().frame(width: w, height: h)
-                    IslandView(store: shot.store, history: shot.history, ui: ui)
+                    IslandView(store: shot.store, history: shot.history, ui: ui,
+                               referenceDate: shot.newTask ? referenceDate : nil)
                         .frame(width: w, height: h, alignment: .top)
                 }
                 .frame(width: w, height: h)
@@ -142,6 +159,18 @@ enum Snapshot {
     }
 
     // MARK: Demo data
+
+    private static func demoUsage(now: Date) -> TaskUsage {
+        let usage = TaskUsage()
+        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] {
+            let limits = [
+                LimitWindow(minutes: 300, used: used, reset: now.timeIntervalSince1970 + 8700),
+                LimitWindow(minutes: 10_080, used: used / 2, reset: now.timeIntervalSince1970 + 201_600)
+            ].compactMap { $0 }
+            usage.record(UsageReading(windows: limits, seenAt: now.addingTimeInterval(-120)), for: harness)
+        }
+        return usage
+    }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
     static var demoRoot: URL {

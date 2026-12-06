@@ -11,6 +11,19 @@ struct IslandReport: Equatable {
 struct JumpRecovery {
     let sessionID: String
     let issue: JumpIssue
+
+    func buttons(canRetry: Bool) -> [(label: String, target: IslandTarget)] {
+        var buttons: [(String, IslandTarget)] = []
+        if issue == .codexTerminalClosed, canRetry { buttons.append(("Resume in Terminal", .resumeClosedSession)) }
+        if canRetry, issue != .codexCommandMissing { buttons.append(("Retry jump", .retryJump)) }
+        if issue == .automationDenied { buttons.append(("Open Automation Settings", .automationSettings)) }
+        return buttons
+    }
+}
+
+struct IslandScrollRequest: Equatable {
+    let target: IslandTarget
+    let id = UUID()
 }
 
 @Observable
@@ -27,10 +40,23 @@ final class IslandUI {
     var historyOpen = false
     /// The history list shown past its default length (`.showMore`).
     var historyExpanded = false
+    var finderOpen = false
+    var finderQuery = "" {
+        didSet {
+            if oldValue != finderQuery {
+                hovered = nil
+                scrollRequest = nil
+            }
+        }
+    }
+    var scrollRequest: IslandScrollRequest?
     /// The settings view replaces the session list. The mode stays `.expanded`.
     var settingsOpen = false
     /// The settings state. Nil until the first gear press; the mount reads it from here.
     var settingsModel: SettingsModel?
+    var taskUsage: TaskUsage?
+    var newTaskOpen = false
+    var newTaskModel: NewTaskModel?
     var jumpRecovery: JumpRecovery?
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
@@ -102,6 +128,7 @@ enum Metrics {
     static let footer: CGFloat = 18
     static let maxList: CGFloat = 640
     static let jumpRecoveryHeight: CGFloat = 56
+    static let finderHeight: CGFloat = 366
 
     static let rowBase: CGFloat = 58
     /// A needs-you row with option hints or a command line.
@@ -116,7 +143,6 @@ enum Metrics {
     static let listPadTop: CGFloat = 4
     static let listPadBottom: CGFloat = 6
     static let historyLimit = 5
-    static let historyLimitExpanded = 20
     /// Width of the mark column plus its gap, and the text inset it gives: 10 + 32 + 12.
     static let markColumn: CGFloat = 32
     static let textInset: CGFloat = 54
@@ -187,7 +213,8 @@ enum Metrics {
     /// list knows to offer "Show more".
     static func historyShown(_ h: HistoryStore, _ ss: [AgentSession], expanded: Bool = false) -> [HistoryEntry] {
         let live = Set(ss.map(\.id))
-        return Array(h.entries.lazy.filter { !live.contains($0.id) }.prefix(expanded ? historyLimitExpanded : historyLimit + 1))
+        let recent = h.entries.lazy.filter { !live.contains($0.id) }
+        return expanded ? Array(recent) : Array(recent.prefix(historyLimit + 1))
     }
 
     /// How many past sessions there are to show: the history less what is live.
@@ -199,7 +226,7 @@ enum Metrics {
     /// The rows drawn, and whether "Show more" follows them.
     static func historyRows(_ hist: [HistoryEntry], expanded: Bool) -> (rows: [HistoryEntry], more: Bool) {
         expanded
-            ? (Array(hist.prefix(historyLimitExpanded)), false)
+            ? (hist, false)
             : (Array(hist.prefix(historyLimit)), hist.count > historyLimit)
     }
 
@@ -242,12 +269,15 @@ enum Metrics {
             let row = ss.first { $0.id == ui.peekID }.map { rowHeight($0, peek: true, labels: labels) } ?? rowBase
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
+            if ui.newTaskOpen { return CGSize(width: expandedWidth, height: n.height + NewTaskView.height) }
             // One fixed size for every settings route, whatever the sessions or history.
             if ui.settingsOpen { return CGSize(width: expandedWidth, height: n.height + SettingsLayout.height) }
+            if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + footer) }
             let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
                                   historyExpanded: ui.historyExpanded, frozen: ui.frozen)
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
-            return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + footer)
+            let usage = ui.taskUsage == nil ? 0 : UsageStrip.height
+            return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + usage + footer)
         }
     }
 
@@ -262,7 +292,7 @@ enum Metrics {
     static func panelSize(notch: CGSize) -> CGSize {
         CGSize(
             width: expandedWidth + 2 * ear(.expanded) + 2 * shadowSide,
-            height: notch.height + max(maxList + footer, SettingsLayout.height) + shadowBelow
+            height: notch.height + max(maxList + UsageStrip.height + footer, SettingsLayout.height, NewTaskView.height) + shadowBelow
         )
     }
 
@@ -310,13 +340,18 @@ struct IslandView: View {
     let store: SessionStore
     let history: HistoryStore
     let ui: IslandUI
+    var referenceDate: Date?
     @Environment(\.bellhopSnapshot) private var snapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // The clock only matters to the quiet rule; a slow tick re-reads it.
-        TimelineView(.periodic(from: .now, by: Motion.quietCheck)) { tl in
-            island(now: tl.date)
+        if let referenceDate {
+            island(now: referenceDate)
+        } else {
+            TimelineView(.periodic(from: .now, by: Motion.quietCheck)) { tl in
+                island(now: tl.date)
+            }
         }
     }
 
@@ -336,7 +371,7 @@ struct IslandView: View {
         let animate = !snapshot && !reduceMotion && !ui.occluded
         let quiet = RowText.isQuiet(sessions, now: now)
 
-        return content(mode, sessions, hist, quiet: quiet)
+        return content(mode, sessions, hist, quiet: quiet, now: now)
             .frame(width: size.width, height: size.height, alignment: .top)
             .padding(.horizontal, ear)
             .background(Theme.surface)
@@ -369,7 +404,7 @@ struct IslandView: View {
     }
 
     @ViewBuilder
-    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], quiet: Bool) -> some View {
+    private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], quiet: Bool, now: Date) -> some View {
         switch mode {
         case .collapsed:
             CollapsedView(sessions: sessions, ui: ui, quiet: quiet)
@@ -382,13 +417,17 @@ struct IslandView: View {
                     .transition(.reveal)
             }
         case .expanded:
-            if ui.settingsOpen {
+            if ui.newTaskOpen, let model = ui.newTaskModel, let usage = ui.taskUsage {
+                NewTaskView(ui: ui, model: model, usage: usage, now: now)
+                    .transition(.reveal)
+            } else if ui.settingsOpen {
                 SettingsView(ui: ui)
                     .environment(\.settingsModel, ui.settingsModel)
                     .transition(.reveal)
             } else {
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
-                             ui: ui, agents: store.runningSubagentTotal)
+                             ui: ui, agents: store.runningSubagentTotal, now: now,
+                             matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [])
                     .transition(.reveal)
             }
         }
@@ -468,6 +507,19 @@ struct HeaderBar: View {
             HStack(spacing: 8) {
                 if let right = RowText.headerRight(sessions) {
                     StateWord(text: right.text, phase: right.phase)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ui.hovered == .find || ui.finderOpen ? Theme.text1 : Theme.text2)
+                    .frame(width: 26, height: 28)
+                    .background(HoverFill(hot: ui.hovered == .find || ui.finderOpen, radius: 8))
+                    .help("Find sessions (⌘F)")
+                    .islandTarget(.find)
+                    .accessibilityLabel("Find sessions")
+                    .accessibilityHint("Command F")
+                if ui.newTaskModel != nil {
+                    NewTaskButton(hot: ui.hovered == .newTask(.open))
                 }
                 SettingsGear(hot: ui.hovered == .settings(.open))
             }
@@ -606,7 +658,8 @@ struct ExpandedView: View {
     var historyTotal = 0
     let ui: IslandUI
     var agents = 0
-    @Environment(\.bellhopSnapshot) private var snapshot
+    var now = Date()
+    var matches: [SessionMatch] = []
 
     var body: some View {
         let content = Metrics.contentHeight(sessions, history, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
@@ -615,22 +668,15 @@ struct ExpandedView: View {
         let height = min(content, maxHeight)
         VStack(spacing: 0) {
             HeaderBar(ui: ui, sessions: sessions, agents: agents)
-            Group {
-                if content > maxHeight && !snapshot {
-                    ScrollView(.vertical, showsIndicators: false) { list }
-                } else {
-                    list.frame(height: height, alignment: .top).clipped()
+            if ui.finderOpen {
+                SessionFinderView(ui: ui, results: matches)
+            } else {
+                IslandList(ui: ui, height: height) { list }
+                if let recovery = ui.jumpRecovery {
+                    JumpRecoveryNotice(recovery: recovery, ui: ui,
+                                       canRetry: sessions.contains { $0.id == recovery.sessionID })
                 }
-            }
-            .frame(height: height)
-            .background(
-                GeometryReader { g in
-                    Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
-                }
-            )
-            if let recovery = ui.jumpRecovery {
-                JumpRecoveryNotice(issue: recovery.issue, ui: ui,
-                                   canRetry: sessions.contains { $0.id == recovery.sessionID })
+                if let usage = ui.taskUsage { UsageStrip(usage: usage, now: now, ui: ui) }
             }
             Color.clear.frame(height: Metrics.footer)
         }
@@ -648,6 +694,7 @@ struct ExpandedView: View {
                     SectionHeader(title: g.title, count: g.sessions.count)
                     ForEach(Array(g.sessions.enumerated()), id: \.element.id) { i, s in
                         SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i)
+                            .id(IslandTarget.jump(s.id))
                     }
                 }
             }
@@ -660,16 +707,20 @@ struct ExpandedView: View {
                         SectionHeader(title: "Recent", count: recent.rows.count)
                     } else {
                         HistoryToggleRow(ui: ui, count: historyTotal, order: next)
+                            .id(IslandTarget.historyToggle)
                     }
                     ForEach(Array(recent.rows.enumerated()), id: \.element.id) { i, h in
                         HistoryRow(entry: h, entries: recent.rows, ui: ui, order: next + i + 1)
+                            .id(IslandTarget.resume(h.id))
                     }
                     if recent.more {
                         ShowMoreRow(ui: ui, order: next + recent.rows.count + 1)
+                            .id(IslandTarget.showMore)
                     }
                 }
             } else if !history.isEmpty, !sessions.isEmpty {
                 HistoryToggleRow(ui: ui, count: historyTotal, order: next)
+                    .id(IslandTarget.historyToggle)
             }
         }
         .animation(Motion.reorder, value: groups.flatMap { $0.sessions.map(\.id) })
@@ -680,20 +731,53 @@ struct ExpandedView: View {
     }
 }
 
+struct IslandList<Content: View>: View {
+    let ui: IslandUI
+    let height: CGFloat?
+    var firstMatch: IslandTarget?
+    @ViewBuilder let content: () -> Content
+    @Environment(\.bellhopSnapshot) private var snapshot
+
+    var body: some View {
+        Group {
+            if snapshot {
+                content().frame(height: height, alignment: .top).clipped()
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false, content: content)
+                        .scrollBounceBehavior(.basedOnSize)
+                        .onChange(of: ui.scrollRequest) { _, request in
+                            if let request { proxy.scrollTo(request.target) }
+                        }
+                        .onChange(of: ui.finderQuery) {
+                            if let firstMatch { proxy.scrollTo(firstMatch, anchor: .top) }
+                        }
+                }
+            }
+        }
+        .frame(height: height)
+        .background(
+            GeometryReader { g in
+                Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
+            }
+        )
+    }
+}
+
 private struct JumpRecoveryNotice: View {
-    let issue: JumpIssue
+    let recovery: JumpRecovery
     let ui: IslandUI
     let canRetry: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(issue.message)
+            Text(recovery.issue.message)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.text1)
             HStack(spacing: 8) {
-                if issue == .codexTerminalClosed, canRetry { action("Resume in Terminal", .resumeClosedSession) }
-                if canRetry, issue != .codexCommandMissing { action("Retry jump", .retryJump) }
-                if issue == .automationDenied { action("Open Automation Settings", .automationSettings) }
+                ForEach(recovery.buttons(canRetry: canRetry), id: \.target) { button in
+                    action(button.label, button.target)
+                }
                 Spacer(minLength: 0)
                 action("Dismiss", .dismissJumpRecovery)
             }
@@ -760,6 +844,7 @@ struct EmptyLine: View {
                         .padding(.vertical, 4)
                         .background(HoverFill(hot: hot, radius: 8))
                         .islandTarget(.historyToggle)
+                        .id(IslandTarget.historyToggle)
                 }
             }
             .foregroundStyle(Theme.text2)
@@ -775,6 +860,7 @@ struct EmptyLine: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
                         .islandTarget(.installHooks)
+                        .id(IslandTarget.installHooks)
                     Spacer()
                 }
                 .font(Theme.mono(10.5))

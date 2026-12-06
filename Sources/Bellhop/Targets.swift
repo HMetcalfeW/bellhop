@@ -12,8 +12,10 @@ enum IslandTarget: Hashable {
     case installHooks
     case showMore          // expands the history list
     case historyToggle     // shows or hides the history list
+    case find
     case dismiss(String)   // removes a live session; the × on its row
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
+    case newTask(NewTaskAction)
 
     case retryJump
     case resumeClosedSession  // reopens a live Codex row whose terminal is gone, in Terminal
@@ -33,7 +35,7 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .resume, .installHooks, .showMore, .historyToggle, .dismiss: true
-        case .open, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery: false
+        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask: false
         case .settings(let action): action.inList
         }
     }

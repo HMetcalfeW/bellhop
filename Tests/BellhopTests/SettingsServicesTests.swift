@@ -356,7 +356,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
     @Test func theRowKeysAreOffInSettings() {
         let rig = Rig()
-        rig.ui.targets = [TargetFrame(target: .installHooks, rect: CGRect(x: 10, y: 40, width: 300, height: 40))]
+        rig.ui.hooksInstalled = false
         rig.ui.hovered = .installHooks
 
         rig.controller.handle(.activate)
@@ -364,8 +364,15 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
         rig.controller.perform(.settings(.open))
         rig.ui.hovered = .installHooks
-        for action in [KeyAction.activate, .jumpIndex(0), .move(1)] { rig.controller.handle(action) }
-        #expect(rig.hookRuns.value == ["install"], "no row key reaches the list under settings")
+        rig.controller.handle(.activate)
+        #expect(rig.hookRuns.value == ["install"], "Return cannot activate a list row under settings")
+
+        rig.store.ingest(envelope("SessionStart", session: "first", ts: 1))
+        rig.store.ingest(envelope("SessionStart", session: "second", ts: 2))
+        rig.ui.hovered = .jump("first")
+        rig.controller.handle(.move(1))
+        #expect(rig.ui.hovered == .jump("first"), "arrows do not move the hidden list highlight")
+        rig.controller.handle(.jumpIndex(0))
         #expect(rig.ui.mode == .expanded)
     }
 

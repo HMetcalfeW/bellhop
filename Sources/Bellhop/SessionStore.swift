@@ -54,7 +54,7 @@ final class SessionStore {
     @ObservationIgnored private static let metadataQueue = DispatchQueue(label: "bellhop.metadata", qos: .utility)
     @ObservationIgnored private let metadataWork: (@escaping () -> Void) -> Void
     @ObservationIgnored private let metadataDelivery: (@escaping () -> Void) -> Void
-    @ObservationIgnored var branchLookup: (String) -> String? = Git.branch
+    @ObservationIgnored var branchLookup: ((String) -> String?)?
     @ObservationIgnored private var branchRequests: [String: UUID] = [:]
     @ObservationIgnored private var titleContexts: [String: UUID] = [:]
     @ObservationIgnored private var titleApplied: [String: Int] = [:]
@@ -76,7 +76,7 @@ final class SessionStore {
 
     var ordered: [AgentSession] {
         sessions.values.sorted {
-            $0.phase.rank != $1.phase.rank ? $0.phase.rank < $1.phase.rank : $0.startedAt < $1.startedAt
+            ($0.phase.rank, $0.startedAt, $0.id) < ($1.phase.rank, $1.startedAt, $1.id)
         }
     }
 
@@ -118,7 +118,10 @@ final class SessionStore {
 
         s.apply(name, ev, at: ts)
 
-        if s.cwd != oldCwd { s.branch = nil }
+        if s.cwd != oldCwd {
+            s.branch = nil
+            s.checkout = nil
+        }
         let refreshBranch = s.cwd != oldCwd || name == "SessionStart" || name == "Stop"
         let refreshTitle = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
         if sessions[id]?.agent != s.agent || titleContexts[id] == nil {
@@ -158,7 +161,9 @@ final class SessionStore {
         let deliver = metadataDelivery
         if details != nil { pendingDetails[id] = revision }
         metadataWork { [weak self] in
-            let foundBranch = branch ? branchLookup(cwd) : nil
+            let checkout = branch ? Git.checkout(for: cwd) : nil
+            var foundBranch = checkout?.branch
+            if branch, let branchLookup { foundBranch = branchLookup(cwd) }
             let foundTitle = lookup?(agent, id, transcriptPath)
             let foundDetails = details?(agent, id, transcriptPath)
             deliver { [weak self] in
@@ -168,6 +173,7 @@ final class SessionStore {
                 }
                 if let branchToken, self.branchRequests[id] == branchToken, current.cwd == cwd {
                     current.branch = foundBranch
+                    current.checkout = checkout
                 }
                 // An unrelated hook must not throw away a useful title. A newer nil or
                 // empty lookup also leaves the last successful lookup intact.
@@ -188,7 +194,8 @@ final class SessionStore {
                         self.originatorRevision[id] = revision
                     }
                 }
-                if current.branch != self.sessions[id]?.branch || current.foundTitle != self.sessions[id]?.foundTitle ||
+                if current.branch != self.sessions[id]?.branch || current.checkout != self.sessions[id]?.checkout ||
+                    current.foundTitle != self.sessions[id]?.foundTitle ||
                     current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator {
                     self.sessions[id] = current
                 }
@@ -450,6 +457,12 @@ enum Liveness {
 }
 
 enum Git {
+    struct Checkout: Equatable {
+        let path: String
+        let repository: String
+        let branch: String?
+    }
+
     /// The repository root containing `cwd`, if any.
     static func root(for cwd: String) -> URL? {
         guard !cwd.isEmpty else { return nil }
@@ -462,19 +475,34 @@ enum Git {
         return nil
     }
 
-    static func branch(for cwd: String) -> String? {
-        guard let root = root(for: cwd) else { return nil }
-        let git = root.appendingPathComponent(".git")
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: git.path, isDirectory: &isDir)
-        var head = git.appendingPathComponent("HEAD")
-        if !isDir.boolValue,  // worktree or submodule: .git is a file pointing elsewhere
-           let link = try? String(contentsOf: git, encoding: .utf8),
-           let r = link.range(of: "gitdir:") {
-            let dir = link[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-            head = URL(fileURLWithPath: dir, relativeTo: root).appendingPathComponent("HEAD")
+    static func checkout(for cwd: String) -> Checkout? {
+        var isDirectory: ObjCBool = false
+        guard cwd.hasPrefix("/"), FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory),
+              isDirectory.boolValue, let root = root(for: cwd)
+        else { return nil }
+        let marker = root.appendingPathComponent(".git", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: marker.path, isDirectory: &isDirectory) else { return nil }
+        if isDirectory.boolValue { return Checkout(path: root.path, repository: root.path, branch: branch(in: marker)) }
+        guard let link = read(marker), link.hasPrefix("gitdir:") else { return nil }
+        let pointer = link.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+        guard !pointer.isEmpty else { return nil }
+        let directory = URL(fileURLWithPath: pointer, isDirectory: true, relativeTo: root).standardizedFileURL
+        let common = read(directory.appendingPathComponent("commondir")).flatMap { path -> URL? in
+            guard !path.isEmpty else { return nil }
+            return URL(fileURLWithPath: path, isDirectory: true, relativeTo: directory).standardizedFileURL
         }
-        guard let ref = try? String(contentsOf: head, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let repository = common.map { $0.lastPathComponent == ".git" ? $0.deletingLastPathComponent() : $0 } ?? root
+        return Checkout(path: root.path, repository: repository.path, branch: branch(in: directory))
+    }
+
+    static func branch(for cwd: String) -> String? { checkout(for: cwd)?.branch }
+
+    private static func read(_ url: URL) -> String? {
+        (try? String(contentsOf: url, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func branch(in directory: URL) -> String? {
+        guard let ref = read(directory.appendingPathComponent("HEAD")), !ref.isEmpty else { return nil }
         if ref.hasPrefix("ref: refs/heads/") { return String(ref.dropFirst(16)) }
         return String(ref.prefix(7))
     }

@@ -113,6 +113,7 @@ struct AgentSession: Identifiable, Equatable {
     var lastPrompt: String?
     var lastMessage: String?
     var branch: String?
+    var checkout: Git.Checkout?
     var startedAt: Date
     var updatedAt: Date
     var phaseSince: Date

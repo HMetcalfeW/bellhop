@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import os
 import ServiceManagement
 import SwiftUI
@@ -61,12 +62,14 @@ final class IslandPanel: NSPanel {
                 controller?.click(inWindow: event.locationInWindow, timestamp: event.timestamp, clickCount: event.clickCount)
             }
         case .keyDown:
-            // While key, every key is ours: handled or swallowed, never passed on. The exception is
-            // a focused settings field, which gets everything but Esc.
-            if controller?.keyGoesToField(keyCode: Int(event.keyCode)) == true {
+            let code = Int(event.keyCode)
+            let action = KeyPolicy.action(keyCode: code, characters: event.charactersIgnoringModifiers,
+                                          modifiers: event.modifierFlags)
+            let composing = (firstResponder as? NSTextView)?.hasMarkedText() == true
+            if controller?.keyGoesToField(keyCode: code, action: action, composing: composing) == true {
                 super.sendEvent(event)
             } else {
-                controller?.key(keyCode: Int(event.keyCode), characters: event.characters)
+                controller?.handle(action)
             }
         case .scrollWheel:
             super.sendEvent(event)
@@ -122,6 +125,9 @@ final class IslandController: NSObject {
     let history: HistoryStore
     let ui = IslandUI()
     let codexHooks: CodexHooks
+    let taskUsage: TaskUsage
+    let newTaskModel = NewTaskModel()
+    var startTask: (TaskLaunch, @escaping (String?) -> Void) -> Void = TaskLauncher.start
 
     /// External actions, replaceable in tests. The defaults are the real, non-blocking ones.
     var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
@@ -143,6 +149,7 @@ final class IslandController: NSObject {
     var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
+    var openPhoneAlerts: (() -> Void)?
     /// Receives every `.settings` target. Nil until the window is built or `wireSettings()` runs; settings controls do nothing before.
     var settingsAction: ((SettingsAction) -> Void)?
     /// The settings state the island's settings view reads. Nil until the first gear press (or `wireSettings()`).
@@ -193,17 +200,24 @@ final class IslandController: NSObject {
     private var keyHighlighted = false
     private var lastPointer: CGPoint?
 
-    init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks()) {
+    init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage()) {
         self.store = store
         self.history = history
         self.codexHooks = codexHooks
+        self.taskUsage = taskUsage
         super.init()
+        newTaskModel.holdsChanged = { [weak self] in
+            guard let self, self.ui.newTaskOpen else { return }
+            self.holdsChanged()
+        }
     }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     func show() {
         ui.hooksInstalled = Hooks.isInstalled()
+        ui.taskUsage = taskUsage
+        ui.newTaskModel = newTaskModel
         codexHooks.refresh()
         buildWindow()
         panel.orderFrontRegardless()
@@ -318,7 +332,7 @@ final class IslandController: NSObject {
     /// Records the frame and effective mode for `mode` from `Metrics`, without waiting for the view.
     private func syncFrame(for mode: IslandMode) {
         let sessions = store.ordered
-        let hist = Metrics.historyShown(history, sessions)
+        let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         let effective = Metrics.effectiveMode(mode, peekID: ui.peekID, sessions)
         frameSize = Metrics.frameSize(effective, ui, sessions, hist)
         shown = effective
@@ -377,7 +391,7 @@ final class IslandController: NSObject {
             return
         }
         // Any click that is not on the field or a strip takes typing focus away from the field.
-        if ui.settingsOpen { takeSettingsFocus() }
+        if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
         triggerTime = timestamp
         defer { triggerTime = nil }
         let input = ClickInput(
@@ -396,6 +410,7 @@ final class IslandController: NSObject {
     }
 
     func perform(_ t: IslandTarget) {
+        if ui.finderOpen, t.inList, !keyRows().contains(t) { return }
         switch t {
         case .open:
             if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
@@ -416,16 +431,23 @@ final class IslandController: NSObject {
         case .installHooks:
             installHooks()
         case .showMore:
+            let selected = keyHighlighted && ui.hovered == .showMore
+            let next = selected ? Metrics.historyShown(history, store.ordered).dropFirst(Metrics.historyLimit).first : nil
             withAnimation(Motion.open) { ui.historyExpanded.toggle() }
+            if ui.historyExpanded, let next { selectWithKeyboard(.resume(next.id)) }
         case .historyToggle:
             withAnimation(Motion.open) {
                 ui.historyOpen.toggle()
                 if !ui.historyOpen { ui.historyExpanded = false }
             }
+        case .find:
+            setFinderOpen(!ui.finderOpen)
         case .dismiss(let id):
             dismissSession(id)
         case .settings(let action):
             settingsAction?(action)
+        case .newTask(let action):
+            performNewTask(action)
         case .retryJump:
             guard !ui.settingsOpen, let recovery = ui.jumpRecovery, let session = store.sessions[recovery.sessionID] else { return }
             jump(session)
@@ -564,6 +586,7 @@ final class IslandController: NSObject {
         if mode == .expanded && previous != .expanded {
             history.refresh()
             ui.hooksInstalled = Hooks.isInstalled()
+            if ui.taskUsage != nil { taskUsage.refresh() }
         }
         syncFrame(for: mode)
         if mode == .collapsed {
@@ -607,7 +630,12 @@ final class IslandController: NSObject {
         ui.listRegion = nil
         ui.nativeRegions = []
         ui.settingsOpen = false
+        ui.newTaskOpen = false
+        ui.finderOpen = false
+        ui.finderQuery = ""
+        ui.scrollRequest = nil
         panel?.makeFirstResponder(nil)  // before the close path hands key back
+        newTaskModel.focus(false)
         settingsModel?.islandClosed()
         ui.hovered = nil
         ui.historyExpanded = false
@@ -778,11 +806,62 @@ final class IslandController: NSObject {
     }
 
     private func setSettingsOpen(_ on: Bool) {
-        if on { promoteToClickOpened() }
+        if on {
+            setFinderOpen(false)
+            if ui.newTaskOpen { setNewTaskOpen(false) }
+            promoteToClickOpened()
+        }
         withAnimation(Motion.open) { ui.settingsOpen = on }
         panel?.makeFirstResponder(nil)
         syncFrame(for: ui.mode)
         refreshPointer()
+    }
+
+    private func setNewTaskOpen(_ open: Bool) {
+        if open {
+            setFinderOpen(false)
+            if ui.settingsOpen {
+                settingsModel?.islandClosed()
+                setSettingsOpen(false)
+            }
+            promoteToClickOpened()
+            newTaskModel.opened(sessions: store.ordered, history: history.entries)
+        }
+        panel?.makeFirstResponder(nil)
+        withAnimation(Motion.open) { ui.newTaskOpen = open }
+        if !open { newTaskModel.focus(false) }
+        syncFrame(for: ui.mode)
+        refreshPointer()
+    }
+
+    private func performNewTask(_ action: NewTaskAction) {
+        guard ui.mode == .expanded else { return }
+        switch action {
+        case .open:
+            guard ui.taskUsage != nil, !ui.newTaskOpen else { return }
+            setNewTaskOpen(true)
+            return
+        case .toggleClaudeUsage:
+            guard !ui.settingsOpen, !ui.newTaskOpen, !ui.finderOpen else { return }
+            taskUsage.toggleClaudeStatusLine()
+            return
+        default: break
+        }
+        guard ui.newTaskOpen else { return }
+        switch action {
+        case .back: setNewTaskOpen(false)
+        case .selectHarness(let harness): newTaskModel.select(harness)
+        case .recentFolder(let index): newTaskModel.selectRecent(index)
+        case .chooseFolder:
+            guard newTaskModel.beginChoosing() else { return }
+            SettingsServices.chooseFolder(above: panel) { [weak self] url in self?.newTaskModel.finishChoosing(url) }
+        case .launch:
+            newTaskModel.launch(using: startTask) { [weak self] in
+                guard let self, self.ui.newTaskOpen else { return }
+                self.set(.collapsed)
+            }
+        case .open, .toggleClaudeUsage: break
+        }
     }
 
     /// A hover-opened island becomes click-opened when settings open: it takes key, so the
@@ -807,9 +886,9 @@ final class IslandController: NSObject {
         }
     }
 
-    /// A body click while settings are open: typing focus leaves the field, and an island that is
+    /// A body click while a form is open: typing focus leaves the field, and an island that is
     /// allowed to be key but lost it (the file chooser took it) asks for it back, so Esc works.
-    private func takeSettingsFocus() {
+    private func takeFocusFromField() {
         guard let panel else { return }
         panel.makeFirstResponder(nil)
         if panel.keyAllowed, !panel.isKeyWindow { panel.makeKey() }
@@ -818,6 +897,11 @@ final class IslandController: NSObject {
     /// The panel lost key (Cmd-Tab, another app, the file chooser). The field cannot keep typing
     /// focus, so the hold ends and a pointer that is outside starts the leave timer.
     func panelResignedKey() {
+        if ui.finderOpen { setFinderOpen(false) }
+        if ui.newTaskOpen && newTaskModel.textFocused {
+            panel?.makeFirstResponder(nil)
+            newTaskModel.focus(false)
+        }
         guard ui.settingsOpen, let model = settingsModel, model.textFocused else { return }
         panel?.makeFirstResponder(nil)
         model.setTextFocused(false)
@@ -832,12 +916,14 @@ final class IslandController: NSObject {
     }
 
     private var leaveCloseMayStart: Bool {
-        SettingsServices.leaveCloseMayStart(
+        if ui.finderOpen || (ui.newTaskOpen && newTaskModel.holdsOpen) { return false }
+        return SettingsServices.leaveCloseMayStart(
             settingsOpen: ui.settingsOpen, holds: SettingsHolds(settingsModel), pointerInside: false)
     }
 
     private var outsideClickCloses: Bool {
-        SettingsServices.outsideClickCloses(settingsOpen: ui.settingsOpen, holds: SettingsHolds(settingsModel))
+        if ui.newTaskOpen && newTaskModel.choosing { return false }
+        return SettingsServices.outsideClickCloses(settingsOpen: ui.settingsOpen, holds: SettingsHolds(settingsModel))
     }
 
     /// Whether a mouse-down goes to the AppKit view under it (the field, a drag strip) instead of
@@ -845,15 +931,24 @@ final class IslandController: NSObject {
     func passesToNativeView(inWindow loc: NSPoint) -> Bool {
         guard shown == .expanded, let host else { return false }
         let p = host.islandPoint(fromWindow: loc)
-        guard let kind = SettingsServices.passThrough(settingsOpen: ui.settingsOpen, at: p, regions: ui.nativeRegions)
-        else { return false }
+        guard let kind = SettingsServices.passThrough(settingsOpen: ui.settingsOpen || ui.newTaskOpen || ui.finderOpen,
+                                                       at: p, regions: ui.nativeRegions),
+              kind == .text || ui.settingsOpen else { return false }
         if kind == .text { ensureKeyForTyping() } else { panel?.makeFirstResponder(nil) }
         return true
     }
 
-    /// Whether a key-down belongs to the focused settings field instead of the island.
-    func keyGoesToField(keyCode: Int) -> Bool {
-        SettingsServices.keyGoesToField(
+    /// Whether this key-down belongs to the native text editor.
+    func keyGoesToField(keyCode: Int, action: KeyAction? = nil, composing: Bool = false) -> Bool {
+        if ui.finderOpen {
+            switch action ?? KeyPolicy.action(keyCode: keyCode, characters: nil) {
+            case .find: return false
+            case .close, .move, .activate: return composing
+            case .none, .jumpIndex, .remove: return true
+            }
+        }
+        if ui.newTaskOpen { return newTaskModel.textFocused && keyCode != KeyPolicy.escape }
+        return SettingsServices.keyGoesToField(
             settingsOpen: ui.settingsOpen, textFocused: settingsModel?.textFocused ?? false, keyCode: keyCode)
     }
 
@@ -866,48 +961,89 @@ final class IslandController: NSObject {
         set(target, opener: .hotKey)
     }
 
-    /// The rows the keyboard can reach, top to bottom as laid out and visible in the list.
+    private func setFinderOpen(_ open: Bool) {
+        guard ui.finderOpen != open, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen else { return }
+        if open {
+            ensureKeyForTyping()
+            collapseWork?.cancel()
+        } else {
+            panel?.makeFirstResponder(nil)
+        }
+        keyHighlighted = false
+        ui.hovered = nil
+        ui.finderQuery = ""
+        ui.scrollRequest = nil
+        withAnimation(Motion.open) { ui.finderOpen = open }
+        syncFrame(for: ui.mode)
+        if !open { holdsChanged() }
+    }
+
+    /// The same groups and disclosure as the list, including rows outside its viewport.
     func keyRows() -> [IslandTarget] {
-        ui.targets
-            .filter { KeyPolicy.isRow($0.target) && (!$0.target.inList || (ui.listRegion?.intersects($0.rect) ?? true)) }
-            .sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
-            .map(\.target)
+        let sessions = store.ordered
+        if ui.finderOpen {
+            return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target)
+        }
+        let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
+        var rows = Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
+        if !hist.isEmpty { rows.append(.historyToggle) }
+        if sessions.isEmpty, !ui.hooksInstalled { rows.append(.installHooks) }
+        if ui.historyOpen {
+            let recent = Metrics.historyRows(hist, expanded: ui.historyExpanded)
+            rows += recent.rows.map { .resume($0.id) }
+            if recent.more { rows.append(.showMore) }
+        }
+        if let recovery = ui.jumpRecovery {
+            rows += recovery.buttons(canRetry: store.sessions[recovery.sessionID] != nil).map(\.target)
+            rows.append(.dismissJumpRecovery)
+        }
+        return rows
     }
 
     /// A key press while the panel is key. Keyboard performs skip the row click guard.
-    func key(keyCode: Int, characters: String?) {
-        handle(KeyPolicy.action(keyCode: keyCode, characters: characters))
+    func key(keyCode: Int, characters: String?, modifiers: NSEvent.ModifierFlags = []) {
+        handle(KeyPolicy.action(keyCode: keyCode, characters: characters, modifiers: modifiers))
     }
 
     func handle(_ action: KeyAction) {
         guard ui.mode == .expanded else { return }
-        if ui.settingsOpen {
-            // The row keys are off in settings; Esc still closes.
+        if ui.settingsOpen || ui.newTaskOpen {
+            // Forms handle their own input. Esc closes the island.
             if action == .close { set(.collapsed) }
             return
         }
         let rows = keyRows()
+        let hovered = ui.hovered.flatMap { rows.contains($0) ? $0 : nil }
+        let current = hovered ?? (ui.finderOpen ? rows.first : nil)
         switch action {
         case .none:
             break
         case .close:
-            set(.collapsed)
+            if ui.finderOpen { setFinderOpen(false) } else { set(.collapsed) }
+        case .find:
+            setFinderOpen(true)
         case .move(let delta):
-            guard let next = KeyPolicy.next(current: ui.hovered, order: rows, delta: delta) else { return }
-            keyHighlighted = true
-            ui.hovered = next
+            if let next = KeyPolicy.next(current: current, order: rows, delta: delta) { selectWithKeyboard(next) }
         case .activate:
-            if let t = ui.hovered, rows.contains(t) { perform(t) }
+            if let current { perform(current) }
         case .jumpIndex(let i):
-            if let t = KeyPolicy.jumpTarget(index: i, order: rows) { perform(t) }
+            if !ui.finderOpen, let t = KeyPolicy.jumpTarget(index: i, order: rows) { perform(t) }
         case .remove:
-            removeHighlighted(among: rows)
+            if !ui.finderOpen { removeHighlighted(among: rows) }
         }
+    }
+
+    private func selectWithKeyboard(_ target: IslandTarget) {
+        keyHighlighted = true
+        ui.hovered = target
+        if target.inList { ui.scrollRequest = IslandScrollRequest(target: target) }
     }
 
     /// Delete on the highlighted live row. The highlight moves to the row that takes its place.
     private func removeHighlighted(among rows: [IslandTarget]) {
         guard let hovered = ui.hovered, let id = hovered.sessionID, rows.contains(.jump(id)) else { return }
+        if let region = ui.listRegion,
+           !ui.targets.contains(where: { $0.target == .jump(id) && region.intersects($0.rect) }) { return }
         // The notice's Retry and Resume buttons go with the session they act on, so they cannot take the highlight.
         let noticeButtons: [IslandTarget] = [.retryJump, .resumeClosedSession]
         let left = rows.filter { !(noticeButtons.contains($0) && ui.jumpRecovery?.sessionID == id) }
@@ -915,8 +1051,7 @@ final class IslandController: NSObject {
         let neighbour = left.indices.contains(from + 1) ? left[from + 1] : (from > 0 ? left[from - 1] : nil)
         dismissSession(id)
         guard let neighbour else { return }
-        keyHighlighted = true
-        ui.hovered = neighbour
+        selectWithKeyboard(neighbour)
     }
 
     /// The user removes a session: no sound, and it stays gone until it is used again.
@@ -984,6 +1119,7 @@ final class IslandController: NSObject {
         item("Remove Codex Hooks", #selector(menuCodexUninstall), enabled: codex.installed)
         menu.addItem(.separator())
         item("Play Sounds", #selector(menuSound), on: soundStore.settings.enabled)
+        if openPhoneAlerts != nil { item("Phone Alerts…", #selector(menuPhoneAlerts)) }
         item("Open on Hover", #selector(menuHover), on: Prefs.hoverOpen)
         item("Open at Login", #selector(menuLogin), on: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
@@ -1007,6 +1143,8 @@ final class IslandController: NSObject {
     @objc private func menuCodexUninstall() { codexHooks.uninstall() }
 
     @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
+
+    @objc private func menuPhoneAlerts() { openPhoneAlerts?() }
 
     @objc private func menuHover() { Prefs.hoverOpen.toggle() }
 

@@ -14,6 +14,8 @@ struct HistoryEntry: Identifiable, Equatable {
     var originator: String?
     /// The model id: the transcript's newest assistant message, or the Codex thread's model.
     var model: String?
+    var branch: String?
+    var checkout: Git.Checkout?
 
     var harnessLabel: String { Harness.label(agent: agent, origin: origin) }
     var modelLabel: String? { ModelNames.display(model) }
@@ -105,7 +107,7 @@ final class HistoryStore {
         queue.async { [weak self] in
             let (claude, newCache) = Self.scan(root: root, cache: cache, touched: touched)
             let codex = db.map { CodexHistory.load(db: $0, limit: Self.limit) } ?? []
-            let merged = Self.merge(claude, codex, limit: Self.limit)
+            let merged = Self.withCheckouts(Self.merge(claude, codex, limit: Self.limit))
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.cache = newCache
@@ -118,6 +120,20 @@ final class HistoryStore {
     /// Mixed agents, newest first, capped.
     static func merge(_ a: [HistoryEntry], _ b: [HistoryEntry], limit: Int = limit) -> [HistoryEntry] {
         Array((a + b).sorted { $0.lastActive > $1.lastActive }.prefix(limit))
+    }
+
+    private static func withCheckouts(_ entries: [HistoryEntry]) -> [HistoryEntry] {
+        var checkouts: [String: Git.Checkout?] = [:]
+        return entries.map { entry in
+            var entry = entry
+            if let cached = checkouts[entry.cwd] {
+                entry.checkout = cached
+            } else {
+                entry.checkout = Git.checkout(for: entry.cwd)
+                checkouts[entry.cwd] = .some(entry.checkout)
+            }
+            return entry
+        }
     }
 
     /// Synchronous scan of `root` (one directory per project, one `.jsonl` per session).
@@ -172,6 +188,6 @@ final class HistoryStore {
         let head = Transcript.head(url)
         guard let title = Transcript.lastAITitle(url) ?? head.firstPrompt else { return nil }  // nothing was ever asked
         return HistoryEntry(id: id, cwd: head.cwd, title: AgentSession.clean(title), lastActive: mtime,
-                            model: Transcript.lastModel(url))
+                            model: Transcript.lastModel(url), branch: head.branch)
     }
 }

@@ -4,6 +4,7 @@ import Testing
 
 /// The panel is created once at `Metrics.panelSize` and never resized, so the island body plus
 /// its shadow must fit in it in every mode (plan 3.1.1). Any counter-example fails.
+@MainActor
 @Suite struct PanelGeometryTests {
     init() { _ = TestEnv.support }
 
@@ -17,14 +18,14 @@ import Testing
         }
     }
 
-    static let notches: [(CGSize, Bool)] = [
+    nonisolated static let notches: [(CGSize, Bool)] = [
         (CGSize(width: 200, height: 37), true),
         (CGSize(width: 180, height: 32), true),
         (CGSize(width: 232, height: 38), true),
         (CGSize(width: 180, height: 24), false),  // the no-notch pill
     ]
 
-    static let cases: [Case] = notches.flatMap { notch, has in
+    nonisolated static let cases: [Case] = notches.flatMap { notch, has in
         [0, 1, 12].flatMap { n in
             [IslandMode.collapsed, .peek, .expanded].map { Case(notch: notch, hasNotch: has, sessions: n, mode: $0) }
         }
@@ -33,7 +34,7 @@ import Testing
     /// `count` sessions; the first is a question with options, the second a permission with a
     /// command: the two tallest peek rows. The rest are working.
     private func store(_ count: Int) -> SessionStore {
-        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let store = SessionStore(metadataWork: { _ in }, metadataDelivery: { _ in })
         for i in 0..<count {
             let id = "s\(i)"
             let cwd = "/tmp/proj\(i % 5)"
@@ -122,6 +123,7 @@ import Testing
         let ui = IslandUI()
         ui.notch = notch
         ui.peekID = sessions.first?.id
+        ui.taskUsage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support)
         let panel = Metrics.panelSize(notch: notch)
         let expanded = Metrics.windowSize(for: Metrics.frameSize(.expanded, ui, sessions, hist), .expanded)
         // 12 sessions with history overflow the list, so the expanded body is at its cap.
@@ -143,7 +145,7 @@ import Testing
         let n = CGSize(width: 200, height: 37)
         let p = Metrics.panelSize(notch: n)
         #expect(p.width == Metrics.expandedWidth + 2 * Motion.earOpen + 2 * Metrics.shadowSide)
-        #expect(p.height == n.height + Metrics.maxList + Metrics.footer + Metrics.shadowBelow)
+        #expect(p.height == n.height + Metrics.maxList + UsageStrip.height + Metrics.footer + Metrics.shadowBelow)
         // A taller notch (or a different one) moves only what depends on it.
         let taller = Metrics.panelSize(notch: CGSize(width: 260, height: 50))
         #expect(taller.width == p.width)
@@ -180,7 +182,6 @@ import Testing
         #expect(Metrics.rowBase + Metrics.childLine == 78)
         #expect(Metrics.historyRow == 30)
         #expect(Metrics.historyLimit == 5)
-        #expect(Metrics.historyLimitExpanded == 20)
         #expect(Metrics.bottomRadius(.collapsed) == 9)
         #expect(Metrics.bottomRadius(.expanded) == 22)
         #expect(Metrics.bottomRadius(.peek) == 22)
@@ -229,12 +230,13 @@ import Testing
 
     @Test(arguments: notches)
     func theFullestExpandedIslandStillFitsThePanel(notch: CGSize, hasNotch: Bool) {
-        // Twelve rows, a history list expanded to twenty and a frozen order: the largest state there is.
+        // Twelve live rows plus the full history cache, with the live order frozen.
         let sessions = store(12).ordered
         let hist = Metrics.historyShown(history(30), sessions, expanded: true)
-        #expect(hist.count == 20)
+        #expect(hist.count == 30)
         let ui = IslandUI()
         ui.notch = notch
+        ui.historyOpen = true
         ui.historyExpanded = true
         ui.frozen = FrozenOrder(Metrics.groups(sessions))
         let panel = Metrics.panelSize(notch: notch)

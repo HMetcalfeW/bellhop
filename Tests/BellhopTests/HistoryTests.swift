@@ -68,6 +68,13 @@ import Testing
         #expect(e?.title == "Fix the bug")
     }
 
+    @Test func recordedBranchSurvivesADeletedWorkingDirectory() {
+        let entry = parse([F.user("Fix it", cwd: "/gone/worktree"), #"{"gitBranch":"feature/old"}"#])
+        #expect(entry?.cwd == "/gone/worktree")
+        #expect(entry?.branch == "feature/old")
+        #expect(entry?.checkout == nil)
+    }
+
     @Test func lastTitleWins() {
         #expect(parse([F.user("p", cwd: "/w"), F.aiTitle("A"), F.aiTitle("B")])?.title == "B")
     }
