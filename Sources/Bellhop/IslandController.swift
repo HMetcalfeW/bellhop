@@ -140,7 +140,14 @@ final class IslandController: NSObject {
     var scheduleClose: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
-    var runHooks: (_ command: String, _ completion: @escaping () -> Void) -> Void = Hooks.run
+    /// Runs a `bellhop-hook` subcommand; the completion gets its exit code and output.
+    var runHooks: (_ command: String, _ completion: @escaping (Int32, String) -> Void) -> Void = Hooks.run
+    /// The preferences the General page switches. Tests replace them so no login item or default is touched.
+    var general = GeneralControls.live
+    /// Opens a URL in the user's browser: only ever `AboutInfo.repositoryURL`, never a URL from data.
+    var openExternal: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Ends the app. Tests replace it.
+    var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
     /// Receives every `.settings` target. Nil until the window is built or `wireSettings()` runs; settings controls do nothing before.
@@ -192,6 +199,13 @@ final class IslandController: NSObject {
     /// until the pointer actually moves.
     private var keyHighlighted = false
     private var lastPointer: CGPoint?
+
+    /// A page change made the island shorter and the pointer is now outside it: leaving does not
+    /// close the island until the pointer has been inside again. A click outside, Esc and the hot
+    /// key still close it.
+    private(set) var leaveHeld = false
+    /// Bumped by each Claude `status` request, so only the latest answer is applied.
+    private var claudeEpoch = 0
 
     init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks()) {
         self.store = store
@@ -257,6 +271,20 @@ final class IslandController: NSObject {
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
         settingsAction = { [weak self] action in self?.performSettings(action) }
+        codexHooks.onChange = { [weak self] in
+            guard let self else { return }
+            let state = self.codexHooks.state
+            self.settingsModel?.updateSystem { $0.codex = state }
+        }
+        let codex = codexHooks.state
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        model.updateSystem {
+            $0.codex = codex
+            if let version { $0.version = version }
+            if let build { $0.build = build }
+        }
+        readGeneral()
     }
 
     /// Phase changes reach `transition`: the sound, the peek and the collapse of a stale peek.
@@ -474,7 +502,11 @@ final class IslandController: NSObject {
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
         lastPointer = p
-        if moved { keyHighlighted = false }
+        if moved {
+            keyHighlighted = false
+            settingsModel?.clearKeyFocus()
+        }
+        if inside { leaveHeld = false }
         if !keyHighlighted, ui.hovered != target { ui.hovered = target }
         // Outside the body the panel is click-through: clicks go to the app underneath.
         let ignores = SettingsServices.panelIgnoresMouse(pointerInside: inside, holds: SettingsHolds(settingsModel))
@@ -564,6 +596,7 @@ final class IslandController: NSObject {
         if mode == .expanded && previous != .expanded {
             history.refresh()
             ui.hooksInstalled = Hooks.isInstalled()
+            ui.historyOpen = general.keepHistoryOpen()
         }
         syncFrame(for: mode)
         if mode == .collapsed {
@@ -603,6 +636,7 @@ final class IslandController: NSObject {
 
     private func clearInteractionState() {
         keyHighlighted = false
+        leaveHeld = false
         ui.targets = []
         ui.listRegion = nil
         ui.nativeRegions = []
@@ -753,18 +787,31 @@ final class IslandController: NSObject {
     }
 
     func installHooks() {
-        runHooks("install") { [weak self] in self?.ui.hooksInstalled = Hooks.isInstalled() }
+        runHooks("install") { [weak self] _, _ in self?.ui.hooksInstalled = Hooks.isInstalled() }
     }
 
     // MARK: Settings
 
-    /// A settings control was clicked or pressed. A route change drops the field's keyboard focus.
+    /// A settings control was clicked or pressed. A route change drops the field's keyboard focus,
+    /// and one that makes the island shorter holds the leave rule until the pointer is inside again.
     private func performSettings(_ action: SettingsAction) {
         if settingsModel == nil { wireSettings() }
         guard let model = settingsModel else { return }
         let before = model.route
+        let height = frameSize.height
         model.perform(action)
-        if model.route != before { panel?.makeFirstResponder(nil) }
+        if model.route != before {
+            panel?.makeFirstResponder(nil)
+            frameChanged(from: height)
+        }
+    }
+
+    /// The frame is read from the layout constants at once, so a shrink is known before the view
+    /// reports it. A shorter island holds the leave rule; the pointer is read against the new body.
+    private func frameChanged(from height: CGFloat) {
+        syncFrame(for: ui.mode)
+        if frameSize.height < height { leaveHeld = true }
+        refreshPointer()
     }
 
     /// What the settings model asks of the window.
@@ -774,15 +821,104 @@ final class IslandController: NSObject {
         case .chooseFile: SettingsServices.chooseFile(above: panel) { [weak self] in self?.settingsModel?.fileChosen($0) }
         case .openURL(let url): SettingsServices.open(url)
         case .holdChanged: holdsChanged()
+        case .refreshHookStatus: refreshHookStatus()
+        case .runHook(let agent, let command): runHook(agent, command)
+        case .setLogin(let on): setLogin(on)
+        case .setHoverOpen(let on): general.setHoverOpen(on)
+        case .setKeepHistory(let on): general.setKeepHistoryOpen(on)
+        case .openRepository: openExternal(AboutInfo.repositoryURL)
+        case .quit: quitApp()
         }
     }
 
     private func setSettingsOpen(_ on: Bool) {
-        if on { promoteToClickOpened() }
+        let height = frameSize.height
+        if on {
+            promoteToClickOpened()
+            readGeneral()
+        }
         withAnimation(Motion.open) { ui.settingsOpen = on }
         panel?.makeFirstResponder(nil)
-        syncFrame(for: ui.mode)
-        refreshPointer()
+        frameChanged(from: height)
+    }
+
+    // MARK: Hooks and General
+
+    /// Reads the login item and the preferences the General page shows.
+    private func readGeneral() {
+        let login = general.loginEnabled(), hover = general.hoverOpen(), history = general.keepHistoryOpen()
+        settingsModel?.updateSystem {
+            $0.openAtLogin = login
+            $0.openOnHover = hover
+            $0.keepHistoryOpen = history
+        }
+    }
+
+    private func setLogin(_ on: Bool) {
+        do {
+            try general.setLogin(on)
+        } catch {
+            NSLog("Bellhop: login item: \(error)")
+        }
+        let actual = general.loginEnabled()
+        settingsModel?.updateSystem { $0.openAtLogin = actual }
+    }
+
+    /// Settings became visible: both agents' hook status is read again, so the root's Hooks value
+    /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
+    private func refreshHookStatus() {
+        readClaudeStatus(thenEnd: false)
+        codexHooks.refresh(force: true)
+    }
+
+    /// Asks Claude's `status`. Only the latest request's answer counts.
+    private func readClaudeStatus(thenEnd: Bool) {
+        claudeEpoch += 1
+        let epoch = claudeEpoch
+        runHooks("status") { [weak self] code, output in
+            guard let self, self.claudeEpoch == epoch, let model = self.settingsModel else { return }
+            model.updateSystem {
+                $0.claude = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
+                if thenEnd { $0.running[.claude] = nil }
+            }
+        }
+    }
+
+    /// An install or an uninstall from the Hooks page, through the same runner as the right-click menu.
+    private func runHook(_ agent: HookAgent, _ command: HookCommand) {
+        let name: String
+        switch (agent, command) {
+        case (.claude, .installing): name = "install"
+        case (.claude, .removing): name = "uninstall"
+        case (.codex, .installing): name = "codex-install"
+        case (.codex, .removing): name = "codex-uninstall"
+        }
+        runHooks(name) { [weak self] code, _ in self?.hookFinished(agent, command, code: code) }
+    }
+
+    private func hookFinished(_ agent: HookAgent, _ command: HookCommand, code: Int32) {
+        guard let model = settingsModel else { return }
+        switch agent {
+        case .claude:
+            ui.hooksInstalled = Hooks.isInstalled()
+            guard code == 0 else {
+                model.updateSystem {
+                    $0.claude = $0.claude.afterUpdateFailure()
+                    $0.running[.claude] = nil
+                }
+                return
+            }
+            readClaudeStatus(thenEnd: true)
+        case .codex:
+            // `codex-install` exits with the status itself; `codex-uninstall` with 0 or an error.
+            let state: CodexHookState = command == .installing
+                ? CodexHookState(exitCode: code) : (code == 0 ? .notInstalled : .error)
+            model.updateSystem {
+                $0.codex = state
+                $0.running[.codex] = nil
+            }
+            codexHooks.refresh(force: true)
+        }
     }
 
     /// A hover-opened island becomes click-opened when settings open: it takes key, so the
@@ -832,7 +968,7 @@ final class IslandController: NSObject {
     }
 
     private var leaveCloseMayStart: Bool {
-        SettingsServices.leaveCloseMayStart(
+        !leaveHeld && SettingsServices.leaveCloseMayStart(
             settingsOpen: ui.settingsOpen, holds: SettingsHolds(settingsModel), pointerInside: false)
     }
 
@@ -876,19 +1012,20 @@ final class IslandController: NSObject {
 
     /// A key press while the panel is key. Keyboard performs skip the row click guard.
     func key(keyCode: Int, characters: String?) {
+        // An island that never took key (a hover open) takes no keys, in settings or out of them.
+        if let panel, !panel.keyAllowed { return }
         handle(KeyPolicy.action(keyCode: keyCode, characters: characters))
     }
 
     func handle(_ action: KeyAction) {
         guard ui.mode == .expanded else { return }
         if ui.settingsOpen {
-            // The row keys are off in settings; Esc still closes.
-            if action == .close { set(.collapsed) }
+            handleSettingsKey(action)
             return
         }
         let rows = keyRows()
         switch action {
-        case .none:
+        case .none, .left, .right, .space:
             break
         case .close:
             set(.collapsed)
@@ -903,6 +1040,52 @@ final class IslandController: NSObject {
         case .remove:
             removeHighlighted(among: rows)
         }
+    }
+
+    /// Keys in settings (plan section 10). The rows are the model's, in layout order, so the
+    /// arrows reach rows that are scrolled out of view. Digits and Delete do nothing.
+    private func handleSettingsKey(_ action: KeyAction) {
+        guard let model = settingsModel else {
+            if action == .close { set(.collapsed) }
+            return
+        }
+        switch action {
+        case .none, .jumpIndex, .remove:
+            break
+        case .close:
+            // In a focused field Esc first drops the focus and keeps the text.
+            if model.textFocused {
+                panel?.makeFirstResponder(nil)
+                model.setTextFocused(false)
+            } else {
+                settingsBack(model)
+            }
+        case .left:
+            settingsBack(model)
+        case .move(let delta):
+            let current: SettingsAction? = if case .settings(let a) = ui.hovered { a } else { nil }
+            guard let next = KeyPolicy.step(current: current, order: model.keyRows, delta: delta) else { return }
+            keyHighlighted = true
+            ui.hovered = .settings(next)
+            model.highlight(next)
+        case .activate:
+            if let row = highlightedSettingsRow(model) { performSettings(model.activation(of: row)) }
+        case .space:
+            if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
+        case .right:
+            if let row = highlightedSettingsRow(model), row.hasChevron { performSettings(row) }
+        }
+    }
+
+    private func highlightedSettingsRow(_ model: SettingsModel) -> SettingsAction? {
+        guard case .settings(let a) = ui.hovered, model.keyRows.contains(a) else { return nil }
+        return a
+    }
+
+    /// Esc and Left: close a Hooks question, or go back one level (the root goes back to the sessions).
+    private func settingsBack(_ model: SettingsModel) {
+        guard let back = model.keyBack() else { return }
+        performSettings(back)
     }
 
     /// Delete on the highlighted live row. The highlight moves to the row that takes its place.
@@ -999,7 +1182,7 @@ final class IslandController: NSObject {
     @objc private func menuInstall() { installHooks() }
 
     @objc private func menuUninstall() {
-        runHooks("uninstall") { [weak self] in self?.ui.hooksInstalled = Hooks.isInstalled() }
+        runHooks("uninstall") { [weak self] _, _ in self?.ui.hooksInstalled = Hooks.isInstalled() }
     }
 
     @objc private func menuCodexInstall() { codexHooks.install() }
@@ -1033,6 +1216,32 @@ enum Prefs {
         get { UserDefaults.standard.object(forKey: "hoverOpen") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "hoverOpen") }
     }
+
+    /// Whether the history section starts open each time the island opens. Off unless switched on.
+    static var keepHistoryOpen: Bool {
+        get { UserDefaults.standard.bool(forKey: "keepHistoryOpen") }
+        set { UserDefaults.standard.set(newValue, forKey: "keepHistoryOpen") }
+    }
+}
+
+/// What the General page reads and writes, as closures so a test replaces the login item and the defaults.
+struct GeneralControls {
+    var loginEnabled: () -> Bool
+    var setLogin: (Bool) throws -> Void
+    var hoverOpen: () -> Bool
+    var setHoverOpen: (Bool) -> Void
+    var keepHistoryOpen: () -> Bool
+    var setKeepHistoryOpen: (Bool) -> Void
+
+    static let live = GeneralControls(
+        loginEnabled: { SMAppService.mainApp.status == .enabled },
+        setLogin: { on in
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        },
+        hoverOpen: { Prefs.hoverOpen },
+        setHoverOpen: { Prefs.hoverOpen = $0 },
+        keepHistoryOpen: { Prefs.keepHistoryOpen },
+        setKeepHistoryOpen: { Prefs.keepHistoryOpen = $0 })
 }
 
 enum Hooks {
@@ -1043,11 +1252,11 @@ enum Hooks {
     }
 
     /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
-    /// when it ends (whatever its exit status).
-    static func run(_ command: String, completion: @escaping () -> Void = {}) {
+    /// when it ends (whatever its exit status) with the exit code and the output.
+    static func run(_ command: String, completion: @escaping (Int32, String) -> Void = { _, _ in }) {
         Run.detached(Paths.hookBinary.path, [command]) { code, output in
             if code != 0 { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
-            completion()
+            completion(code, output)
         }
     }
 }

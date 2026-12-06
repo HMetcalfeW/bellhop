@@ -1,0 +1,1225 @@
+import AppKit
+import Foundation
+import SwiftUI
+import Testing
+@testable import Bellhop
+
+// The settings menu: its model (pages, Hooks, General, About, the keyboard), the controller that
+// runs what it asks for, and the pages as drawn. Everything is faked: no hook binary runs, no login
+// item or preference is touched, no panel is ordered on screen, and nothing reads ~/.claude or ~/.codex.
+
+/// A Codex checker that reads no real file and runs no real command, for rigs that open settings.
+func fakeCodexHooks() -> CodexHooks {
+    CodexHooks(binary: "/x/bellhop-hook",
+               hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+               runner: { _, _, completion in completion(1, "") })
+}
+
+/// The General page's controls on fakes: nothing reads or writes the login item or the preferences.
+func fakeGeneralControls() -> GeneralControls {
+    GeneralControls(loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
+                    keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in })
+}
+
+private let slot = SoundSlot(bucket: "codex", moment: .finished)
+private let notch = CGSize(width: 200, height: 37)
+
+private final class EffectLog {
+    var list: [SettingsEffect] = []
+    var hookRuns: [SettingsEffect] { list.filter { if case .runHook = $0 { true } else { false } } }
+}
+
+private final class SilentPlayer: SoundPreviewing {
+    func preview(_ c: SoundChoice, as moment: SoundMoment) {}
+    func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+    func stopPreview() {}
+}
+
+private final class FakeLibrary: SongLibrary {
+    let id = "fake"
+    let title = "Fake"
+    var lists: [LibraryPlaylist]
+    init(playlists: Int) {
+        lists = (0..<playlists).map { LibraryPlaylist(id: "p\($0)", name: "List \($0)", count: $0 + 1) }
+    }
+    func access() async -> LibraryAccess { .ready(nil) }
+    func perform(_ action: LibraryAction, text: String?) async {}
+    func playlists() async throws -> [LibraryPlaylist] { lists }
+    func songs(playlist: String?, cursor: String?) async throws -> LibraryPage {
+        LibraryPage(songs: (0..<3).map {
+            LibrarySong(id: "s\($0)", title: "Song \($0)", artist: "Artist", album: nil, durationMs: 1000, isrc: nil)
+        }, next: nil)
+    }
+}
+
+/// A model on fakes, with the effects it asks for recorded.
+private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2) -> SettingsModel {
+    let dir = soundTempDir("settings-menu")
+    let names = (0..<tones).map { String(format: "Tone%02d.aiff", $0) }
+    let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(names))])
+    let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil })
+    return SettingsModel(
+        store: store, tones: library, player: SilentPlayer(),
+        search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
+        libraries: [FakeLibrary(playlists: playlists)], previewsDir: dir.appendingPathComponent("previews"),
+        effect: { log.list.append($0) })
+}
+
+/// The model with settings open and the controller's reads answered.
+private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, tones: Int = 3,
+                    playlists: Int = 2) -> SettingsModel {
+    let model = menuModel(log, tones: tones, playlists: playlists)
+    model.perform(.open)
+    model.updateSystem { $0 = state }
+    return model
+}
+
+// MARK: - Pages and Back
+
+@Suite struct SettingsMenuNavigationTests {
+    @Test func openShowsTheRootAndAsksForBothStatuses() {
+        let log = EffectLog()
+        let model = menuModel(log)
+        model.perform(.open)
+        #expect(model.route == .root)
+        #expect(log.list == [.setOpen(true), .refreshHookStatus])
+    }
+
+    @Test func openingOntoAKeptPageAsksAgainButEnteringHooksAsksForNothing() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.hooks))
+        #expect(log.list == [.setOpen(true), .refreshHookStatus], "entering Hooks asks for nothing")
+        model.islandClosed()
+        #expect(model.route == .hooks && !model.isShown, "the place is kept")
+        model.perform(.open)
+        #expect(model.route == .hooks)
+        #expect(log.list.filter { $0 == .refreshHookStatus }.count == 2, "reopening onto Hooks reads again")
+    }
+
+    @Test(arguments: RootRowKind.allCases)
+    func eachRootRowOpensItsPageAndBackIsTheRoot(kind: RootRowKind) {
+        let model = opened(EffectLog())
+        model.perform(.openPage(kind))
+        #expect(model.route == kind.route)
+        model.perform(.back)
+        #expect(model.route == .root)
+    }
+
+    @Test func backFromTheRootClosesSettings() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.back)
+        #expect(model.route == nil && !model.isShown)
+        #expect(log.list.last == .setOpen(false))
+    }
+
+    @Test func aPageOpensOnlyFromTheRoot() {
+        let model = opened(EffectLog())
+        model.perform(.openPage(.hooks))
+        model.perform(.openPage(.about))
+        #expect(model.route == .hooks, "a stray openPage from another page does nothing")
+    }
+
+    @Test func backFromTheSoundsPagesWalksUpOneLevelAtATime() async {
+        let model = opened(EffectLog())
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(slot))
+        model.perform(.tab(.library("fake")))
+        await model.settled()
+        model.perform(.libraryPlaylist("p0"))
+        await model.settled()
+        #expect(model.backAction == .libraryPlaylists)
+        model.perform(model.backAction)
+        #expect(model.backAction == .librarySongs, "Playlists, then the songs")
+        model.perform(model.backAction)
+        #expect(model.backAction == .back)
+        model.perform(.back)
+        #expect(model.route == .main)
+        model.perform(.back)
+        #expect(model.route == .root)
+    }
+
+    @Test func noRouteIsShorterThanTheOneThatLeadsToIt() {
+        let routes: [SettingsRoute] = [.root, .main, .hooks, .general, .about, .picker(slot), .clip(slot)]
+        #expect(SettingsLayout.height(for: .root) == 216 && SettingsLayout.height(for: .main) == 488)
+        for route in routes where route != .root {
+            let parent: SettingsRoute = switch route {
+            case .clip: .picker(slot)
+            case .picker: .main
+            default: .root
+            }
+            #expect(SettingsLayout.height(for: route) >= SettingsLayout.height(for: parent), "\(route)")
+        }
+        for route in [SettingsRoute.hooks, .general, .about] { #expect(SettingsLayout.height(for: route) == 216) }
+    }
+
+    @Test func onlyBackShrinksTheIslandAndTheTransitionKnowsTheDirection() {
+        let model = opened(EffectLog())
+        model.perform(.openPage(.sounds))
+        #expect(!model.shrinking && model.direction.forward, "root to Sounds grows")
+        model.perform(.editSlot(slot))
+        #expect(!model.shrinking, "a page as tall keeps the height")
+        model.perform(.back)
+        #expect(!model.shrinking && !model.direction.forward, "Back is the other way")
+        model.perform(.back)
+        #expect(model.shrinking, "Sounds to the root shrinks")
+    }
+
+    @Test func thePageTransitionShiftsTwelvePointsTheRightWayAndNotAtAllUnderReduceMotion() {
+        #expect(PageShift.offset(forward: true, leaving: true) == -Motion.pageShift)
+        #expect(PageShift.offset(forward: true, leaving: false) == Motion.pageShift)
+        #expect(PageShift.offset(forward: false, leaving: true) == Motion.pageShift)
+        #expect(PageShift.offset(forward: false, leaving: false) == -Motion.pageShift)
+        let direction = PageDirection()
+        let still = PageShift(direction: direction, leaving: true, reduceMotion: true, away: true)
+        #expect(still.offset == 0, "Reduce Motion crossfades with no offset")
+        #expect(PageShift(direction: direction, leaving: true, reduceMotion: false, away: false).offset == 0)
+    }
+}
+
+// MARK: - Hooks
+
+@Suite struct SettingsHooksTests {
+    private func hooksPage(_ state: SystemSettingsState = .healthy) -> (SettingsModel, EffectLog) {
+        let log = EffectLog()
+        let model = opened(log, state)
+        model.perform(.openPage(.hooks))
+        return (model, log)
+    }
+
+    @Test func aSwitchThatIsOffRunsTheInstallAndReadsInstallingUntilItReturns() {
+        let (model, log) = hooksPage(.nothingInstalled)
+        model.perform(.toggleHook(.claude))
+        #expect(log.hookRuns == [.runHook(.claude, .installing)])
+        #expect(SystemRows.hookRow(agent: .claude, model.systemState).status == "Installing…")
+        #expect(model.confirmingHookOff == nil, "switching on never asks")
+        model.perform(.toggleHook(.claude))
+        #expect(log.hookRuns.count == 1, "a dimmed switch is not a target")
+        model.updateSystem { $0.running[.claude] = nil; $0.claude = .installed(count: 13, total: 13) }
+        #expect(SystemRows.hookRow(agent: .claude, model.systemState).status == "13 of 13 events")
+    }
+
+    @Test func aSwitchThatIsOnRunsNothingAndOpensTheQuestionWithItsWords() {
+        let (model, log) = hooksPage()
+        model.perform(.toggleHook(.claude))
+        #expect(log.hookRuns.isEmpty)
+        #expect(model.confirmingHookOff == .claude)
+        let prompt = SystemRows.turnOffPrompt(agent: .claude)
+        #expect(prompt.question == "Turn off Claude Code hooks?")
+        #expect(prompt.consequence == "Bellhop will stop seeing Claude sessions.")
+        #expect(SystemRows.hookRow(agent: .claude, model.systemState).switchOn, "the hooks are still installed")
+    }
+
+    @Test func turnOffRunsTheUninstallAndTheRowReadsRemoving() {
+        let (model, log) = hooksPage()
+        model.perform(.toggleHook(.codex))
+        model.perform(.confirmHookOff(.codex))
+        #expect(log.hookRuns == [.runHook(.codex, .removing)])
+        #expect(model.confirmingHookOff == nil)
+        #expect(SystemRows.hookRow(agent: .codex, model.systemState).status == "Removing…")
+    }
+
+    @Test func turnOffNeedsTheQuestionToBeOpenForThatAgent() {
+        let (model, log) = hooksPage()
+        model.perform(.confirmHookOff(.claude))
+        model.perform(.toggleHook(.codex))
+        model.perform(.confirmHookOff(.claude))
+        #expect(log.hookRuns.isEmpty, "a Turn Off with no question for its agent runs nothing")
+    }
+
+    @Test func cancelASecondClickMovingTheHighlightAndBackEachCloseItWithNoCommand() {
+        let (model, log) = hooksPage()
+        let closers: [(String, () -> Void)] = [
+            ("Cancel", { model.perform(.cancelHookOff) }),
+            ("a second click", { model.perform(.toggleHook(.claude)) }),
+            ("the highlight moving", { model.highlight(.toggleHook(.codex)) }),
+            ("Left or Esc", { _ = model.keyBack() }),
+            ("Back", { model.perform(.back) }),
+        ]
+        for (name, close) in closers {
+            if model.route != .hooks { model.perform(.openPage(.hooks)) }
+            model.perform(model.confirmingHookOff == nil ? .toggleHook(.claude) : .cancelHookOff)
+            if model.confirmingHookOff == nil { model.perform(.toggleHook(.claude)) }
+            #expect(model.confirmingHookOff == .claude, Comment(rawValue: name))
+            close()
+            #expect(model.confirmingHookOff == nil, Comment(rawValue: name))
+        }
+        #expect(log.hookRuns.isEmpty)
+    }
+
+    @Test func leftWithTheQuestionOpenOnlyClosesItAndTheNextLeftGoesBack() {
+        let (model, _) = hooksPage()
+        model.perform(.toggleHook(.claude))
+        #expect(model.keyBack() == nil)
+        #expect(model.route == .hooks)
+        #expect(model.keyBack() == .back)
+    }
+
+    @Test func oneQuestionIsOpenAtATime() {
+        let (model, _) = hooksPage()
+        model.perform(.toggleHook(.claude))
+        model.perform(.toggleHook(.codex))
+        #expect(model.confirmingHookOff == .codex)
+    }
+
+    @Test func returnWithTheQuestionOpenIsTurnOffAndSpaceIsReturnOnAnyRowButASlot() {
+        let (model, _) = hooksPage()
+        #expect(model.activation(of: .toggleHook(.claude)) == .toggleHook(.claude), "no question: a click on the switch")
+        model.perform(.toggleHook(.claude))
+        #expect(model.activation(of: .toggleHook(.claude)) == .confirmHookOff(.claude))
+        #expect(model.spaceAction(of: .toggleHook(.claude)) == .confirmHookOff(.claude))
+        #expect(model.spaceAction(of: .editSlot(slot)) == .playSlot(slot))
+        #expect(model.activation(of: .editSlot(slot)) == .editSlot(slot))
+    }
+
+    @Test func repairRunsTheInstallAgainAndOnlyWhereItIsOffered() {
+        let (model, log) = hooksPage(.codexUntrusted)
+        model.perform(.repairHook(.claude))
+        #expect(log.hookRuns.isEmpty, "Claude is whole: nothing to repair")
+        model.perform(.repairHook(.codex))
+        #expect(log.hookRuns == [.runHook(.codex, .installing)])
+        model.perform(.repairHook(.codex))
+        #expect(log.hookRuns.count == 1, "not while it runs")
+    }
+
+    @Test func aCheckingSwitchIsDimmedAndDoesNothing() {
+        let (model, log) = hooksPage(.checking)
+        model.perform(.toggleHook(.claude))
+        #expect(log.hookRuns.isEmpty && model.confirmingHookOff == nil)
+    }
+
+    @Test func aFailedClaudeUpdateShowsTheFailedRowUntilTheNextStatus() {
+        let (model, _) = hooksPage()
+        model.updateSystem { $0.claude = $0.claude.afterUpdateFailure() }
+        let row = SystemRows.hookRow(agent: .claude, model.systemState)
+        #expect(row.status == "Couldn’t update settings.json" && row.offersRepair && row.switchOn)
+        #expect(SystemRows.rootRows(model.systemState).first { $0.kind == .hooks }?.value == "Claude Code failed")
+    }
+
+    @Test func theHooksActionsDoNothingOffThePage() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.toggleHook(.claude))
+        model.perform(.repairHook(.codex))
+        model.perform(.confirmHookOff(.claude))
+        #expect(log.hookRuns.isEmpty && model.confirmingHookOff == nil)
+    }
+
+    @Test func phoneApprovalsAreNotOnThePage() {
+        // The relay's approve-install and approve-uninstall come later, as their own page.
+        let names = [HookCommand.installing, .removing].map(\.statusText) + SystemRows.rootRows(.healthy).map(\.title)
+        #expect(!names.contains { $0.localizedCaseInsensitiveContains("approv") || $0.localizedCaseInsensitiveContains("phone") })
+    }
+}
+
+// MARK: - General, About, the root
+
+@Suite struct SettingsGeneralAboutTests {
+    @Test func theThreeSwitchesFlipTheirStateAndAskForTheNewValue() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.general))
+        let before = model.systemState
+        model.perform(.toggleLogin)
+        model.perform(.toggleHoverOpen)
+        model.perform(.toggleKeepHistory)
+        #expect(model.systemState.openAtLogin == !before.openAtLogin)
+        #expect(model.systemState.openOnHover == !before.openOnHover)
+        #expect(model.systemState.keepHistoryOpen == !before.keepHistoryOpen)
+        #expect(log.list.suffix(3) == [.setLogin(!before.openAtLogin), .setHoverOpen(!before.openOnHover),
+                                       .setKeepHistory(!before.keepHistoryOpen)])
+        model.perform(.toggleKeepHistory)
+        #expect(log.list.last == .setKeepHistory(before.keepHistoryOpen), "off again")
+    }
+
+    @Test func aboutAsksToOpenTheRepositoryAndToQuitAndNothingElseDoes() {
+        let log = EffectLog()
+        let model = opened(log)
+        for action in [SettingsAction.openRepository, .quit, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory] {
+            model.perform(action)
+        }
+        #expect(log.list == [.setOpen(true), .refreshHookStatus], "quitting is only reachable from About")
+        model.perform(.openPage(.about))
+        model.perform(.openRepository)
+        model.perform(.quit)
+        #expect(log.list.suffix(2) == [.openRepository, .quit])
+    }
+
+    @Test func theRepositoryIsHttpsOnGitHubAndTheAllowListStillRefusesIt() {
+        let url = AboutInfo.repositoryURL
+        #expect(url.scheme == "https" && url.host == "github.com")
+        #expect(!SettingsServices.isAllowed(url))
+        var opened = false
+        #expect(!SettingsServices.open(url, using: { _ in opened = true }))
+        #expect(!opened)
+    }
+
+    @Test func theRootHasFourRowsNoPhoneAndTheHooksValueIsAStatus() {
+        let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
+        let model = opened(EffectLog(), state)
+        let rows = SystemRows.rootRows(model.systemState)
+        #expect(rows.map(\.title) == ["Sounds", "Hooks", "General", "About"])
+        #expect(rows[1].value == "Claude Code needs repair" && rows[1].dot == .amber, "with the Hooks page never opened")
+        #expect(model.keyRows.count == 4)
+    }
+}
+
+// MARK: - The keyboard's rows
+
+@Suite struct SettingsKeyRowsTests {
+    @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
+        let model = opened(EffectLog())
+        #expect(model.keyRows == [.openPage(.sounds), .openPage(.hooks), .openPage(.general), .openPage(.about)])
+        model.perform(.openPage(.hooks))
+        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
+        model.perform(.back)
+        model.perform(.openPage(.general))
+        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory])
+        model.perform(.back)
+        model.perform(.openPage(.about))
+        #expect(model.keyRows == [.openRepository, .quit])
+    }
+
+    @Test func soundsListsPlaySoundsThenNineSlotsAndNoVolumeOrPlayTarget() {
+        let model = opened(EffectLog())
+        model.perform(.openPage(.sounds))
+        #expect(model.keyRows.count == 1 + 9)
+        #expect(model.keyRows.first == .toggleEnabled)
+        #expect(!model.keyRows.contains(.playSlot(slot)))
+    }
+
+    @Test func thePickerListsEveryRowWhetherOrNotItIsOnScreen() {
+        let model = opened(EffectLog(), tones: 40)
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(slot))
+        #expect(model.keyRows.count == 2 + 40, "None, Default and all forty tones")
+        #expect(!model.keyRows.contains { if case .tab = $0 { true } else { false } }, "segments are not rows")
+        model.setQuery("Tone1")
+        #expect(model.keyRows.count == 10, "a filter narrows the rows and hides the fixed two")
+    }
+
+    @Test func everyKeyRowIsARowAndNoControlIsAKeyRow() {
+        let model = opened(EffectLog(), tones: 5)
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(slot))
+        for action in model.keyRows { #expect(action.isRow, "\(action)") }
+        let notRows: [SettingsAction] = [.back, .open, .tab(.search), .repairHook(.codex), .cancelHookOff,
+                                         .confirmHookOff(.claude), .playDraft, .saveDraft, .openStore("x"),
+                                         .deleteClip("c"), .clipTone("t"), .playSlot(slot), .libraryAction("a")]
+        for action in notRows { #expect(!action.isRow, "\(action)") }
+    }
+
+    @Test func theLibraryHasAPlaylistsRowOnlyWhenItHasPlaylistsAndTheFieldIsEmpty() async {
+        for (playlists, expected) in [(2, true), (0, false)] {
+            let model = opened(EffectLog(), playlists: playlists)
+            model.perform(.openPage(.sounds))
+            model.perform(.editSlot(slot))
+            model.perform(.tab(.library("fake")))
+            await model.settled()
+            #expect(model.keyRows.contains(.libraryPlaylists) == expected, "\(playlists) playlists")
+            #expect(model.keyRows.contains(.librarySong("s0")))
+            model.setQuery("Song")
+            #expect(!model.keyRows.contains(.libraryPlaylists), "a filter hides the row")
+        }
+    }
+
+    @Test func highlightingARowRevealsItAndChangingTheTabThePageOrTheFieldClearsIt() {
+        let model = opened(EffectLog(), tones: 5)
+        model.perform(.openPage(.sounds))
+        model.perform(.editSlot(slot))
+        let row = model.keyRows[3]
+        model.highlight(row)
+        #expect(model.reveal == row && model.keyFocus == row)
+        model.setQuery("x")
+        #expect(model.reveal == nil, "the field's text clears it")
+        model.highlight(row)
+        model.perform(.tab(.files))
+        #expect(model.reveal == nil, "the tab clears it")
+        model.highlight(model.keyRows[0])
+        model.perform(.back)
+        #expect(model.reveal == nil && model.keyFocus == nil, "the page clears it")
+        model.highlight(.openPage(.hooks))
+        model.clearKeyFocus()
+        #expect(model.keyFocus == nil && model.reveal == .openPage(.hooks), "the pointer moving drops only the highlight")
+    }
+}
+
+// MARK: - The controller
+
+@MainActor
+@Suite struct SettingsMenuControllerTests {
+    private final class Box<T> { var value: T; init(_ v: T) { value = v } }
+
+    /// What the General page's fakes hold.
+    private final class Prefs_ {
+        var login = false, hover = true, history = false, loginFails = false
+    }
+
+    private struct Rig {
+        let controller: IslandController
+        let runs = Box<[String]>([])
+        let completions = Box<[(Int32, String) -> Void]>([])
+        let codexRuns = Box<[[String]]>([])
+        let prefs = Prefs_()
+        let opened = Box<[URL]>([])
+        let quits = Box<Int>(0)
+
+        var model: SettingsModel { controller.settingsModel! }
+        var ui: IslandUI { controller.ui }
+
+        init(codexMentionsHooks: Bool = false, codexExit: Int32 = 0) {
+            _ = TestEnv.support
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
+            if codexMentionsHooks { try? "{\"hooks\":\"'/x/bellhop-hook' codex\"}".write(to: file, atomically: true, encoding: .utf8) }
+            let codexRuns = codexRuns
+            let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, args, completion in
+                codexRuns.value.append(args)
+                completion(codexExit, "")
+            })
+            let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                     history: HistoryStore(preview: []), codexHooks: codex)
+            controller = c
+            let (runs, completions, prefs, opened, quits) = (runs, completions, prefs, opened, quits)
+            c.runHooks = { command, completion in
+                runs.value.append(command)
+                completions.value.append(completion)
+            }
+            c.general = GeneralControls(
+                loginEnabled: { prefs.login }, setLogin: { on in
+                    if prefs.loginFails { throw URLError(.cancelled) }
+                    prefs.login = on
+                },
+                hoverOpen: { prefs.hover }, setHoverOpen: { prefs.hover = $0 },
+                keepHistoryOpen: { prefs.history }, setKeepHistoryOpen: { prefs.history = $0 })
+            c.openExternal = { opened.value.append($0) }
+            c.quitApp = { quits.value += 1 }
+            let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic",
+                                                        url: soundToneRoot((0..<40).map { String(format: "T%02d.aiff", $0) }))])
+            let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
+                                           legacySound: { true })
+            c.soundStore = store
+            c.soundLibrary = library
+            c.sounds = SoundPlayer(store: store, library: library, output: RecordingOutput())
+            c.set(.expanded, opener: .click)
+            c.wireSettings()
+        }
+
+        func gear() { controller.perform(.settings(.open)) }
+        func go(_ kind: RootRowKind) { controller.perform(.settings(.openPage(kind))) }
+        func press(_ action: KeyAction, times: Int = 1) { for _ in 0..<times { controller.handle(action) } }
+        /// Answers the oldest unanswered hook command.
+        func answer(_ code: Int32, _ output: String = "") { completions.value.removeFirst()(code, output) }
+    }
+
+    // MARK: Reading the statuses
+
+    @Test func theGearReadsBothStatusesEvenInsideTheCodexInterval() {
+        let rig = Rig(codexMentionsHooks: true)
+        rig.controller.codexHooks.refresh()
+        #expect(rig.codexRuns.value.count == 1)
+        rig.gear()
+        #expect(rig.runs.value == ["status"])
+        #expect(rig.codexRuns.value.count == 2, "forced past the five-minute throttle")
+        rig.controller.perform(.settings(.back))
+        rig.gear()
+        #expect(rig.runs.value == ["status", "status"], "every time settings open")
+        rig.go(.hooks)
+        #expect(rig.runs.value.count == 2, "entering Hooks asks for nothing")
+    }
+
+    @Test func aPartialStatusReachesTheRootWithoutTheHooksPageEverOpening() {
+        let rig = Rig(codexMentionsHooks: true)
+        rig.gear()
+        #expect(SystemRows.rootRows(rig.model.systemState)[1].value == "Checking…", "until the first answers")
+        rig.answer(1, "Bellhop hooks: 9/13 events installed")
+        #expect(rig.model.system.claude == .installed(count: 9, total: 13))
+        #expect(rig.model.system.codex == .active, "Codex's answer came through onChange")
+        let hooks = SystemRows.rootRows(rig.model.systemState)[1]
+        #expect(hooks.value == "Claude Code needs repair" && hooks.dot == .amber)
+    }
+
+    @Test func aLaterReadKeepsTheLastValueOnScreenUntilTheNewOneArrives() {
+        let rig = Rig()
+        rig.gear()
+        rig.answer(0, "Bellhop hooks: 13/13 events installed")
+        rig.controller.perform(.settings(.back))
+        rig.gear()
+        #expect(rig.model.system.claude == .installed(count: 13, total: 13))
+        rig.answer(0, "garbled")
+        if case .failed(.read, let last) = rig.model.system.claude { #expect(last == 13) } else { Issue.record("not failed") }
+    }
+
+    @Test func onlyTheLatestStatusAnswerCounts() {
+        let rig = Rig()
+        rig.gear()
+        rig.controller.perform(.settings(.back))
+        rig.gear()
+        rig.answer(0, "Bellhop hooks: 13/13 events installed")  // the older request
+        #expect(rig.model.system.claude == .unknown)
+        rig.answer(1, "Bellhop hooks: 2/13 events installed")
+        #expect(rig.model.system.claude == .installed(count: 2, total: 13))
+    }
+
+    // MARK: Install, uninstall, repair
+
+    @Test func aSwitchOnRunsInstallThenAFreshStatus() {
+        let rig = Rig()
+        rig.gear()
+        rig.answer(0, "Bellhop hooks: 0/13 events installed")
+        rig.go(.hooks)
+        rig.controller.perform(.settings(.toggleHook(.claude)))
+        #expect(rig.runs.value == ["status", "install"])
+        #expect(SystemRows.hookRow(agent: .claude, rig.model.systemState).status == "Installing…")
+        rig.answer(0)
+        #expect(rig.runs.value.last == "status", "followed by a fresh status")
+        #expect(rig.model.system.running[.claude] != nil, "the row keeps its word until the status is in")
+        rig.answer(0, "Bellhop hooks: 13/13 events installed")
+        #expect(rig.model.system.running[.claude] == nil)
+        #expect(SystemRows.hookRow(agent: .claude, rig.model.systemState).status == "13 of 13 events")
+    }
+
+    @Test func aNonZeroInstallShowsTheFailedRowAndRunsNoStatus() {
+        let rig = Rig()
+        rig.gear()
+        rig.answer(0, "Bellhop hooks: 0/13 events installed")
+        rig.go(.hooks)
+        rig.controller.perform(.settings(.toggleHook(.claude)))
+        rig.answer(1, "boom")
+        #expect(rig.runs.value == ["status", "install"])
+        let row = SystemRows.hookRow(agent: .claude, rig.model.systemState)
+        #expect(row.status == "Couldn’t update settings.json" && row.dot == .red && row.offersRepair)
+    }
+
+    @Test func turnOffByClickAndByReturnBothRunTheUninstall() {
+        for byKey in [false, true] {
+            let rig = Rig()
+            rig.gear()
+            rig.answer(0, "Bellhop hooks: 13/13 events installed")
+            rig.go(.hooks)
+            rig.controller.perform(.settings(.toggleHook(.claude)))
+            #expect(rig.runs.value == ["status"], "asking runs nothing")
+            if byKey {
+                rig.ui.hovered = .settings(.toggleHook(.claude))
+                rig.press(.activate)
+            } else {
+                rig.controller.perform(.settings(.confirmHookOff(.claude)))
+            }
+            #expect(rig.runs.value == ["status", "uninstall"], byKey ? "Return" : "click")
+        }
+    }
+
+    @Test func repairRunsTheInstallAndCodexUsesItsOwnCommands() {
+        let rig = Rig()
+        rig.model.updateSystem { $0 = .codexUntrusted }
+        rig.gear()
+        rig.go(.hooks)
+        rig.model.updateSystem { $0 = .codexUntrusted }
+        rig.controller.perform(.settings(.repairHook(.codex)))
+        #expect(rig.runs.value.last == "codex-install")
+        rig.answer(0)  // status
+        rig.answer(0)  // codex-install: exit 0 is a trusted, active install
+        #expect(rig.model.system.codex == .active)
+        #expect(rig.model.system.running[.codex] == nil)
+        rig.controller.perform(.settings(.toggleHook(.codex)))
+        rig.controller.perform(.settings(.confirmHookOff(.codex)))
+        #expect(rig.runs.value.last == "codex-uninstall")
+    }
+
+    // MARK: General and About
+
+    @Test func theGeneralSwitchesWritePreferencesThroughTheFakes() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.general)
+        rig.controller.perform(.settings(.toggleHoverOpen))
+        rig.controller.perform(.settings(.toggleKeepHistory))
+        rig.controller.perform(.settings(.toggleLogin))
+        #expect(!rig.prefs.hover && rig.prefs.history && rig.prefs.login)
+        #expect(rig.model.system.openAtLogin)
+    }
+
+    @Test func aLoginItemThatCannotBeChangedRevertsTheSwitch() {
+        let rig = Rig()
+        rig.prefs.loginFails = true
+        rig.gear()
+        rig.go(.general)
+        rig.controller.perform(.settings(.toggleLogin))
+        #expect(!rig.model.system.openAtLogin, "the switch shows what the system says")
+    }
+
+    @Test func settingsReadTheCurrentPreferencesWhenTheyOpen() {
+        let rig = Rig()
+        rig.prefs.login = true
+        rig.prefs.history = true
+        rig.gear()
+        #expect(rig.model.system.openAtLogin && rig.model.system.keepHistoryOpen)
+    }
+
+    @Test func keepHistoryOpenStartsAFreshlyOpenedIslandWithHistoryOpen() {
+        let rig = Rig()
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(!rig.ui.historyOpen)
+        rig.prefs.history = true
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.ui.historyOpen)
+        rig.prefs.history = false
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(!rig.ui.historyOpen)
+    }
+
+    @Test func gitHubOpensTheConstantAndQuitIsOnlyReachableFromAbout() {
+        let rig = Rig()
+        rig.gear()
+        rig.controller.perform(.settings(.quit))
+        rig.controller.perform(.settings(.openRepository))
+        #expect(rig.quits.value == 0 && rig.opened.value.isEmpty, "not from the root")
+        rig.go(.about)
+        rig.controller.perform(.settings(.openRepository))
+        #expect(rig.opened.value == [AboutInfo.repositoryURL])
+        rig.controller.perform(.settings(.quit))
+        #expect(rig.quits.value == 1)
+    }
+
+    @Test func theRightClickMenuStillHasQuitAndTheHooks() {
+        let rig = Rig()
+        let titles = rig.controller.makeMenu().items.map(\.title)
+        #expect(titles.contains("Quit Bellhop") && titles.contains("Remove Claude Code Hooks"))
+    }
+
+    // MARK: Keys
+
+    @Test func downUpReturnRightAndLeftDoTheirThingOnTheRoot() {
+        let rig = Rig()
+        rig.gear()
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.sounds)), "with no highlight Down takes the first row")
+        rig.press(.move(1))
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.general)))
+        rig.press(.move(-1))
+        #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
+        rig.press(.activate)
+        #expect(rig.model.route == .hooks)
+        rig.press(.left)
+        #expect(rig.model.route == .root)
+        rig.ui.hovered = .settings(.openPage(.about))
+        rig.press(.right)
+        #expect(rig.model.route == .about, "Right performs a row with a chevron")
+        rig.ui.hovered = .settings(.openRepository)
+        rig.press(.right)
+        #expect(rig.opened.value.isEmpty, "a row without a chevron ignores Right")
+        rig.press(.space)
+        #expect(rig.opened.value == [AboutInfo.repositoryURL], "Space is Return there")
+    }
+
+    @Test func upOnTheFirstRowAndDownOnTheLastNeitherMoveNorWrap() {
+        let rig = Rig()
+        rig.gear()
+        rig.press(.move(1))
+        rig.press(.move(-1))
+        #expect(rig.ui.hovered == .settings(.openPage(.sounds)))
+        rig.press(.move(1), times: 8)
+        #expect(rig.ui.hovered == .settings(.openPage(.about)))
+    }
+
+    @Test func leftOnTheRootClosesSettingsAndNeverTheIsland() {
+        let rig = Rig()
+        rig.gear()
+        rig.press(.left)
+        #expect(!rig.ui.settingsOpen && rig.ui.mode == .expanded && rig.model.route == nil)
+    }
+
+    @Test func spaceTogglesASwitchRowAndPlaysASlotWithoutOpeningIt() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.general)
+        rig.press(.move(1))
+        rig.press(.move(1))
+        rig.press(.space)
+        #expect(!rig.prefs.hover, "Space on a switch row is Return")
+        rig.controller.perform(.settings(.back))
+        rig.go(.sounds)
+        rig.ui.hovered = .settings(.editSlot(slot))
+        rig.press(.space)
+        #expect(rig.model.route == .main, "Space on a slot plays it and does not open the picker")
+        rig.press(.activate)
+        #expect(rig.model.route == .picker(slot), "Return opens it")
+    }
+
+    @Test func digitsAndDeleteDoNothingInSettings() {
+        let rig = Rig()
+        rig.gear()
+        rig.press(.move(1))
+        let before = rig.ui.hovered
+        rig.press(.jumpIndex(0))
+        rig.press(.remove)
+        rig.press(.none)
+        #expect(rig.ui.hovered == before && rig.model.route == .root && rig.ui.mode == .expanded)
+    }
+
+    @Test func escapeInAFocusedFieldOnlyDropsTheFocusAndTheNextOneGoesBack() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.sounds)
+        rig.controller.perform(.settings(.editSlot(slot)))
+        rig.model.setQuery("glass")
+        rig.model.setTextFocused(true)
+        rig.press(.close)
+        #expect(!rig.model.textFocused && rig.model.query == "glass" && rig.model.route == .picker(slot))
+        rig.press(.close)
+        #expect(rig.model.route == .main)
+    }
+
+    @Test func downThirtyTimesHighlightsTheThirtiethRowAndRevealsIt() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.sounds)
+        rig.controller.perform(.settings(.editSlot(slot)))
+        let rows = rig.model.keyRows
+        #expect(rows.count == 42)
+        rig.press(.move(1), times: 30)
+        #expect(rig.ui.hovered == .settings(rows[29]))
+        #expect(rig.model.reveal == rows[29])
+    }
+
+    @Test func thePointerNeverSetsReveal() {
+        let rig = Rig()
+        rig.gear()
+        rig.go(.sounds)
+        rig.controller.perform(.settings(.editSlot(slot)))
+        rig.ui.hovered = .settings(rig.model.keyRows[20])
+        rig.controller.refreshPointer()
+        #expect(rig.model.reveal == nil)
+    }
+}
+
+// MARK: - The leave rule and the keys in a real panel
+
+@MainActor
+@Suite struct SettingsLeaveHeldTests {
+    private final class Pointer { var location = NSPoint(x: -5000, y: -5000) }
+
+    private struct Rig {
+        let controller: IslandController
+        let pointer = Pointer()
+        let closes = Box()
+
+        final class Box { var delays: [TimeInterval] = []; var works: [DispatchWorkItem] = [] }
+
+        var panel: IslandPanel { controller.islandPanel! }
+        var ui: IslandUI { controller.ui }
+        var model: SettingsModel { controller.settingsModel! }
+
+        init() {
+            _ = TestEnv.support
+            let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            controller = c
+            let pointer = pointer, closes = closes
+            c.pointerLocation = { pointer.location }
+            c.scheduleClose = { delay, work in
+                closes.delays.append(delay)
+                closes.works.append(work)
+            }
+            c.runHooks = { _, _ in }
+            c.general = GeneralControls(
+                loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
+                keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in })
+            let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff"]))])
+            let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
+                                           legacySound: { true })
+            c.soundStore = store
+            c.soundLibrary = library
+            c.sounds = SoundPlayer(store: store, library: library, output: RecordingOutput())
+            c.buildWindow()
+            c.islandPanel?.ordersFront = false
+            c.set(.expanded, opener: .click)
+        }
+
+        /// The pointer at island coordinates `(x, y)`, top-left origin; nil for far away.
+        func point(_ x: CGFloat?, _ y: CGFloat = 0) {
+            guard let x else {
+                pointer.location = NSPoint(x: -5000, y: -5000)
+                controller.refreshPointer()
+                return
+            }
+            pointer.location = NSPoint(x: panel.frame.minX + x, y: panel.frame.maxY - y)
+            controller.refreshPointer()
+        }
+
+        var centre: CGFloat { panel.frame.width / 2 }
+        func toSounds() {
+            controller.perform(.settings(.open))
+            controller.perform(.settings(.openPage(.sounds)))
+        }
+    }
+
+    @Test func aKeyboardBackFromSoundsWithThePointerBelowTheNewEdgeSchedulesNoClose() {
+        let rig = Rig()
+        rig.toSounds()
+        rig.point(rig.centre, 400)
+        #expect(rig.ui.hovering)
+        rig.controller.handle(.left)
+        #expect(rig.model.route == .root)
+        #expect(rig.controller.leaveHeld, "the island shrank under a pointer that is now outside")
+        #expect(rig.closes.works.isEmpty, "no collapse is scheduled")
+        rig.point(rig.centre, 410)
+        rig.point(rig.centre + 3, 420)
+        #expect(rig.closes.works.isEmpty, "further samples outside schedule none")
+        #expect(rig.ui.mode == .expanded)
+    }
+
+    @Test func oneSampleInsideClearsItAndTheNextLeaveClosesAfterTheUsualDelay() {
+        let rig = Rig()
+        rig.toSounds()
+        rig.point(rig.centre, 400)
+        rig.controller.handle(.left)
+        rig.point(rig.centre, 100)
+        #expect(!rig.controller.leaveHeld)
+        rig.point(rig.centre, 420)
+        #expect(rig.closes.delays == [Motion.collapseExpanded])
+    }
+
+    @Test func aTimerAlreadyRunningDoesNotCloseAHeldIsland() {
+        let rig = Rig()
+        rig.toSounds()
+        rig.point(rig.centre, 400)
+        rig.point(nil)
+        #expect(rig.closes.works.count == 1, "the pointer left the tall island, so a close was scheduled")
+        rig.controller.handle(.left)
+        #expect(rig.controller.leaveHeld)
+        rig.closes.works.forEach { $0.perform() }
+        #expect(rig.ui.mode == .expanded, "a held island ignores a timer that was already running")
+    }
+
+    @Test func aPointerBackWithThePointerOnTheDiscLeavesItClear() {
+        let rig = Rig()
+        rig.toSounds()
+        rig.point(rig.centre - 250, 18)
+        rig.controller.perform(.settings(.back))
+        #expect(rig.model.route == .root)
+        #expect(!rig.controller.leaveHeld)
+        rig.point(nil)
+        #expect(rig.closes.delays == [Motion.collapseExpanded], "the next leave closes as today")
+    }
+
+    @Test func aRouteChangeThatKeepsOrGrowsTheHeightNeverHoldsIt() {
+        let rig = Rig()
+        rig.controller.perform(.settings(.open))
+        rig.point(rig.centre, 100)
+        rig.controller.perform(.settings(.openPage(.sounds)))
+        rig.controller.perform(.settings(.editSlot(SoundSlot(bucket: "claude", moment: .attention))))
+        #expect(!rig.controller.leaveHeld)
+        rig.controller.perform(.settings(.back))
+        rig.controller.perform(.settings(.openPage(.hooks)))
+        #expect(!rig.controller.leaveHeld, "root to Hooks keeps the height")
+    }
+
+    @Test func leavingSettingsForAShorterListHoldsItToo() {
+        let rig = Rig()
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.sounds)))
+        rig.point(rig.centre, 230)
+        rig.controller.perform(.settings(.back))
+        #expect(!rig.controller.leaveHeld, "the root is tall enough to hold the pointer")
+        rig.controller.perform(.settings(.back))
+        #expect(!rig.ui.settingsOpen)
+        #expect(rig.controller.leaveHeld, "the empty session list is shorter than Sounds")
+    }
+
+    @Test func itDoesNotSurviveACollapse() {
+        let rig = Rig()
+        rig.toSounds()
+        rig.point(rig.centre, 400)
+        rig.controller.handle(.left)
+        #expect(rig.controller.leaveHeld)
+        rig.controller.set(.collapsed)
+        #expect(!rig.controller.leaveHeld)
+    }
+
+    @Test func theHotKeyAndAClickOutsideStillCloseAHeldIsland() {
+        let rig = Rig()
+        rig.toSounds()
+        rig.point(rig.centre, 400)
+        rig.controller.handle(.left)
+        #expect(rig.controller.leaveHeld)
+        rig.controller.hotKeyPressed()
+        #expect(rig.ui.mode == .collapsed)
+
+        rig.controller.set(.expanded, opener: .click)
+        rig.toSounds()
+        rig.point(rig.centre, 400)
+        rig.controller.handle(.left)
+        #expect(rig.controller.leaveHeld)
+        let v = rig.panel.contentView!
+        rig.controller.click(inWindow: v.convert(CGPoint(x: 4, y: v.isFlipped ? 4 : v.bounds.height - 4), to: nil),
+                             timestamp: 100, clickCount: 1)
+        #expect(rig.ui.mode == .collapsed, "a click outside closes whether or not the rule is held")
+    }
+
+    @Test func escOnTheSessionsClosesAHeldIsland() {
+        let rig = Rig()
+        rig.toSounds()
+        rig.point(rig.centre, 400)
+        rig.controller.handle(.left)
+        rig.controller.handle(.left)
+        #expect(!rig.ui.settingsOpen)
+        rig.controller.handle(.close)
+        #expect(rig.ui.mode == .collapsed)
+    }
+
+    @Test func aHoverOpenedIslandThatNeverTookKeyIgnoresEveryKey() {
+        let rig = Rig()
+        rig.controller.set(.collapsed)
+        rig.controller.set(.expanded, opener: .hover)
+        #expect(!rig.panel.keyAllowed)
+        rig.controller.perform(.settings(.open))  // the gear press would promote it; undo that for the test
+        rig.panel.keyAllowed = false
+        rig.controller.key(keyCode: KeyPolicy.down, characters: nil)
+        rig.controller.key(keyCode: KeyPolicy.left, characters: nil)
+        #expect(rig.ui.hovered == nil && rig.model.route == .root)
+    }
+
+    @Test func aKeyIsHandledWhenThePanelMayBeKey() {
+        let rig = Rig()
+        rig.controller.perform(.settings(.open))
+        #expect(rig.panel.keyAllowed)
+        rig.controller.key(keyCode: KeyPolicy.down, characters: nil)
+        #expect(rig.ui.hovered == .settings(.openPage(.sounds)))
+    }
+}
+
+// MARK: - Drawing
+
+@MainActor private func render(_ model: SettingsModel, hover: SettingsAction? = nil, scale: CGFloat = 1) throws -> Shot {
+    let ui = IslandUI()
+    ui.notch = notch
+    ui.mode = .expanded
+    ui.hovered = hover.map { .settings($0) }
+    let view = SettingsIslandFrame(model: model, ui: ui)
+        .environment(\.bellhopSnapshot, true)
+        .environment(\.colorScheme, .dark)
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = scale
+    return Shot(try #require(renderer.cgImage), scale: Int(scale))
+}
+
+@MainActor private var menuShots: [String: Shot] = [:]
+
+/// Each menu state is rendered once for the whole run.
+@MainActor private func shot(_ state: SettingsMenuDemoState) throws -> Shot {
+    if let cached = menuShots[state.rawValue] { return cached }
+    let made = try render(SettingsModel.demo(state), hover: state.hover)
+    menuShots[state.rawValue] = made
+    return made
+}
+
+@MainActor @Suite struct SettingsMenuDrawingTests {
+    init() { _ = TestEnv.support }
+    private let ear = Metrics.ear(.expanded)
+    private var body: CGRect { CGRect(x: ear + 10, y: notch.height, width: 540, height: 216) }
+
+    @Test(arguments: SettingsMenuDemoState.allCases)
+    func everyMenuStateRendersAtItsPagesHeight(state: SettingsMenuDemoState) throws {
+        let px = try shot(state)
+        #expect(CGFloat(px.width) == Metrics.expandedWidth + 2 * ear, "\(state)")
+        #expect(CGFloat(px.height) == notch.height + 216, "\(state)")
+    }
+
+    @Test func theHealthyRootHasExactlyTwoColouredRegionsTheTwoTiles() async throws {
+        let px = try shot(.root)
+        let ear = ear
+        #expect(px.isColour(ear + 22, notch.height + 28, "FF2D55", tolerance: 3), "Sounds is pink")
+        #expect(px.isColour(ear + 22, notch.height + 84, "5E5CE6", tolerance: 3), "Hooks is indigo")
+        let tiles = [CGRect(x: ear + 20, y: notch.height + 16, width: 24, height: 24),
+                     CGRect(x: ear + 20, y: notch.height + 72, width: 24, height: 24)]
+        let stray = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+                .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
+        }
+        #expect(stray.isEmpty, "colour outside the two tiles: \(stray.prefix(3))")
+    }
+
+    @Test func aCodexProblemAddsOneDotSizedRegionBesideTheHooksValue() async throws {
+        let px = try shot(.rootHooksProblem)
+        let ear = ear
+        let tiles = [CGRect(x: ear + 20, y: notch.height + 16, width: 24, height: 24),
+                     CGRect(x: ear + 20, y: notch.height + 72, width: 24, height: 24)]
+        let extra = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+                .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
+        }
+        let xs = extra.map(\.x), ys = extra.map(\.y)
+        #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
+        #expect(abs(ys.min()! - (notch.height + 84)) < 6, "on the Hooks row")
+        #expect(xs.min()! > ear + 300, "beside the value, not the tile")
+    }
+
+    @Test(arguments: [SettingsMenuDemoState.general, .about])
+    func generalAndAboutHaveNoHueAtAll(state: SettingsMenuDemoState) async throws {
+        let px = try shot(state)
+        let found = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+        }
+        #expect(found.isEmpty, "\(state): \(found.prefix(3))")
+    }
+
+    @Test(arguments: [SettingsMenuDemoState.hooks, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone])
+    func hooksPagesWithNothingWrongHaveNoHueAndShowGlyphTiles(state: SettingsMenuDemoState) async throws {
+        let px = try shot(state)
+        let ear = ear
+        let found = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+        }
+        #expect(found.isEmpty, "\(state): \(found.prefix(3))")
+        #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "\(state): a glyph tile on fillTile")
+    }
+
+    @Test func aHooksProblemHasOnlyItsDotAsHue() async throws {
+        let px = try shot(.hooksProblem)
+        let found = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+        }
+        let xs = found.map(\.x), ys = found.map(\.y)
+        #expect(!found.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one dot")
+    }
+
+    @Test func aRealProviderIconIsDrawnUnchangedAndEverythingElseStaysFree() async throws {
+        let icons = AgentIcons()
+        icons.enabled = true
+        let orange = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor(red: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        icons.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
+        let ui = IslandUI()
+        ui.notch = notch
+        ui.mode = .expanded
+        let model = SettingsModel.demo(.hooks)
+        let view = SettingsIslandFrame(ui: ui, route: .hooks) { SettingsHooksPage(model: model, ui: ui, icons: icons) }
+            .environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        let px = Shot(try #require(renderer.cgImage))
+        let ear = ear
+        #expect(px.chroma(in: CGRect(x: ear + 28, y: 28, width: 8, height: 8), over: 24).count == 64,
+                "chroma above 24 across the icon")
+        let icon = CGRect(x: ear + 20, y: 20, width: 24, height: 24)
+        let stray = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+                .filter { !icon.insetBy(dx: -1, dy: -1).contains($0) }
+        }
+        #expect(stray.isEmpty, "Codex has no icon installed and shows a glyph tile \(stray.prefix(3))")
+    }
+
+    @Test func thePointerNeverLightsAHooksRowButTheKeyboardDoes() async throws {
+        let healthy = SettingsModel.demo(.hooks)
+        let pointer = try render(healthy, hover: .toggleHook(.claude))
+        let row = CGPoint(x: ear + 200, y: notch.height + 20)
+        #expect(pointer.isColour(row.x, row.y, Theme.fillRaisedHex), "the pointer on the switch leaves the row alone")
+        healthy.highlight(.toggleHook(.claude))
+        let keys = try render(healthy)
+        #expect(!keys.isColour(row.x, row.y, Theme.fillRaisedHex), "the keyboard's highlight lights it")
+    }
+
+    @Test func theConfirmLineSitsUnderItsRowWithTheSwitchStillOn() throws {
+        let px = try shot(.hooksConfirm)
+        let ear = ear
+        // The Codex row is 56 pt lower than in the plain page: 8 + 48 + 56, its tile centred 24 into it.
+        #expect(px.isColour(ear + 22, notch.height + 8 + 48 + 56 + 24, "636366", tolerance: 3))
+        // Claude's switch is on: the graphite track, white knob at the right.
+        #expect(px.isColour(ear + 524, notch.height + 8 + 24, "FFFFFF", tolerance: 3))
+        #expect(px.isColour(ear + 508 + 4, notch.height + 8 + 24, "8E8E93", tolerance: 3))
+    }
+
+    @Test func theGearIsAGraphiteFreeDiscEndingAtX540() async throws {
+        let ui = IslandUI()
+        ui.notch = notch
+        let view = HeaderBar(ui: ui, sessions: [])
+            .frame(width: Metrics.expandedWidth, height: notch.height)
+            .background(Color.black)
+            .environment(\.bellhopSnapshot, true).environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        let px = Shot(try #require(renderer.cgImage))
+        let y = notch.height / 2
+        #expect(px.isColour(519, y - 6, Theme.fillRaisedHex), "the disc is fillRaised from x 516")
+        #expect(px.isColour(537, y - 6, Theme.fillRaisedHex), "and to x 540")
+        #expect(px.isColour(514, y, "000000") && px.isColour(542, y, "000000"), "black outside it")
+    }
+}
+
+// MARK: - The mount: scrolling a key's row into view, and the shadow's flattening
+
+@MainActor @Suite struct SettingsMenuMountTests {
+    init() { _ = TestEnv.support }
+
+    private func hosted(_ c: IslandController) -> NSHostingView<some View> {
+        let ui = c.ui
+        ui.notch = notch
+        let size = Metrics.panelSize(notch: ui.notch)
+        let root = IslandView(store: c.store, history: c.history, ui: ui).frame(width: size.width, height: size.height)
+        let host = NSHostingView(rootView: root)
+        host.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        return host
+    }
+
+    private func settle(_ until: () -> Bool) {
+        let deadline = Date().addingTimeInterval(3)
+        while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    // A headless hosting view runs layout but no scroll animation or display pass, so the scroll
+    // itself is checked by eye on the running app. What this pins is the mount: rows below the fold
+    // are not laid out (the list is lazy), yet a key reaches them and asks the list to reveal them.
+    @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() throws {
+        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+        c.runHooks = { _, _ in }
+        let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic",
+                                                    url: soundToneRoot((0..<40).map { String(format: "T%02d.aiff", $0) }))])
+        let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"), legacySound: { true })
+        c.soundStore = store
+        c.soundLibrary = library
+        c.sounds = SoundPlayer(store: store, library: library, output: RecordingOutput())
+        c.general = GeneralControls(loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
+                                    keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in })
+        c.set(.expanded, opener: .click)
+        c.wireSettings()
+        c.perform(.settings(.open))
+        c.perform(.settings(.openPage(.sounds)))
+        c.perform(.settings(.editSlot(SoundSlot(bucket: "codex", moment: .finished))))
+        let host = hosted(c)
+        settle { c.ui.listRegion != nil && !c.ui.targets.isEmpty }
+        _ = host
+        let rows = c.settingsModel!.keyRows
+        let target = rows[29]
+        #expect(rows.count == 42)
+        #expect(c.ui.targets.first { $0.target == .settings(target) } == nil, "the list is lazy: row 30 is not laid out")
+        for _ in 0..<30 { c.handle(.move(1)) }
+        #expect(c.ui.hovered == .settings(target), "the arrows reached it through the model, not the geometry")
+        #expect(c.settingsModel?.reveal == target)
+    }
+
+    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() {
+        // The island's shadow is drawn on the flattened island; the picker's AppKit field must survive it.
+        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                 history: HistoryStore(preview: []))
+        c.set(.expanded, opener: .click)
+        c.ui.settingsOpen = true
+        c.ui.settingsModel = SettingsModel.demo(route: .picker(slot), tab: .builtin)
+        let host = hosted(c)
+        settle { !c.ui.nativeRegions.isEmpty }
+        #expect(c.ui.nativeRegions.map(\.kind) == [.text])
+        func fields(_ v: NSView) -> Int { (v is NSTextField ? 1 : 0) + v.subviews.map(fields).reduce(0, +) }
+        #expect(fields(host) >= 1, "the text field is in the hierarchy")
+    }
+}

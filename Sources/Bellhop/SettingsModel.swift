@@ -44,6 +44,11 @@ enum SettingsEffect: Equatable {
     case chooseFile
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
+    case refreshHookStatus   // settings became visible: read both agents' hook status again
+    case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
+    case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool)   // General's switches
+    case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
+    case quit
 }
 
 // MARK: - State the views draw
@@ -177,6 +182,14 @@ final class SettingsModel {
     private(set) var draft: ClipDraft?
     private(set) var volumeDraft: Double?           // the volume while its strip is being dragged
 
+    // The menu
+    private(set) var system = SystemSettingsState()  // hooks, login, hover and history, as the controller last read them
+    private(set) var confirmingHookOff: HookAgent?   // the Hooks page's open "Turn off ...?" line
+    private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
+    private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
+    private(set) var shrinking = false               // the last page change made the island shorter
+    @ObservationIgnored let direction = PageDirection()
+
     let store: SoundSettingsStore
     let tones: SoundLibrary
     let libraries: [SongLibrary]
@@ -246,7 +259,7 @@ final class SettingsModel {
     var currentSlot: SoundSlot? {
         switch route {
         case .picker(let s), .clip(let s): s
-        case .main, nil: nil
+        case .root, .main, .hooks, .general, .about, nil: nil
         }
     }
 
@@ -317,6 +330,9 @@ final class SettingsModel {
             browse(a)
         case .submitSearch, .searchResult, .openStore: lookup(a)
         case .playDraft, .saveDraft: edit(a)
+        case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
+            menu(a)
         }
     }
 
@@ -325,13 +341,15 @@ final class SettingsModel {
         case .open:
             guard !isShown else { return }
             isShown = true
-            if route == nil { go(.main) }
+            if route == nil { go(.root) }
             effect(.setOpen(true))
+            effect(.refreshHookStatus)
         case .back:
             switch route {
             case .clip(let slot): go(.picker(slot))
             case .picker: go(.main)
-            case .main:
+            case .main, .hooks, .general, .about: go(.root)
+            case .root:
                 go(nil)
                 isShown = false
                 effect(.setOpen(false))
@@ -352,6 +370,7 @@ final class SettingsModel {
             tab = t
             query = ""
             notice = nil
+            reveal = nil
             if case .library(let id) = t { openLibrary(id) }
         default: break
         }
@@ -432,7 +451,10 @@ final class SettingsModel {
 
     // MARK: Native input
 
-    func setQuery(_ s: String) { query = s }
+    func setQuery(_ s: String) {
+        query = s
+        reveal = nil
+    }
 
     func setTextFocused(_ on: Bool) {
         guard on != textFocused else { return }
@@ -445,6 +467,9 @@ final class SettingsModel {
         textFocused = false
         dragging = false
         volumeDraft = nil
+        confirmingHookOff = nil
+        reveal = nil
+        keyFocus = nil
         isShown = false
     }
 
@@ -518,10 +543,15 @@ final class SettingsModel {
         if case .clip = route {
             if case .clip = r {} else { discardDraft() }
         }
+        shrinking = SettingsLayout.height(for: r) < SettingsLayout.height(for: route)
+        direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
         route = r
         opToken &+= 1
         query = ""
         notice = nil
+        confirmingHookOff = nil
+        reveal = nil
+        keyFocus = nil
         player.stopPreview()
         changeHolds { textFocused = false; dragging = false }
         volumeDraft = nil
@@ -565,6 +595,156 @@ final class SettingsModel {
     }
 }
 
+// MARK: - The menu: Hooks, General, About and the keyboard
+
+/// Which way the last page change went, read by the page transition when a view leaves. It is a
+/// reference so the leaving page, whose transition was built for the page before, still shifts the
+/// right way.
+final class PageDirection {
+    var forward = true
+}
+
+extension SettingsModel {
+    /// The hook, login, hover and history state the menu draws, with the sound switch read live.
+    var systemState: SystemSettingsState {
+        var state = system
+        state.soundsOn = store.settings.enabled
+        return state
+    }
+
+    /// The controller reports what it read: hook statuses, the login item, the preferences, the
+    /// bundle's version.
+    func updateSystem(_ change: (inout SystemSettingsState) -> Void) { change(&system) }
+
+    private func menu(_ a: SettingsAction) {
+        switch a {
+        case .openPage(let kind):
+            guard route == .root else { return }
+            go(kind.route)
+        case .toggleHook(let agent): toggleHook(agent)
+        case .confirmHookOff(let agent):
+            guard route == .hooks, confirmingHookOff == agent else { return }
+            confirmingHookOff = nil
+            startHook(agent, .removing)
+        case .cancelHookOff: confirmingHookOff = nil
+        case .repairHook(let agent):
+            guard route == .hooks, SystemRows.hookRow(agent: agent, systemState).offersRepair else { return }
+            confirmingHookOff = nil
+            startHook(agent, .installing)
+        case .toggleLogin:
+            guard route == .general else { return }
+            system.openAtLogin.toggle()
+            effect(.setLogin(system.openAtLogin))
+        case .toggleHoverOpen:
+            guard route == .general else { return }
+            system.openOnHover.toggle()
+            effect(.setHoverOpen(system.openOnHover))
+        case .toggleKeepHistory:
+            guard route == .general else { return }
+            system.keepHistoryOpen.toggle()
+            effect(.setKeepHistory(system.keepHistoryOpen))
+        case .openRepository:
+            guard route == .about else { return }
+            effect(.openRepository)
+        case .quit:
+            guard route == .about else { return }
+            effect(.quit)
+        default: break
+        }
+    }
+
+    /// A click on a hook's switch. Off installs; on asks first and runs nothing; a second click on
+    /// a switch that is asking closes the question. A switch that is dimmed is not a target.
+    private func toggleHook(_ agent: HookAgent) {
+        let row = SystemRows.hookRow(agent: agent, systemState)
+        guard route == .hooks, row.switchEnabled else { return }
+        if row.switchOn {
+            confirmingHookOff = confirmingHookOff == agent ? nil : agent
+        } else {
+            startHook(agent, .installing)
+        }
+    }
+
+    private func startHook(_ agent: HookAgent, _ command: HookCommand) {
+        guard system.running[agent] == nil else { return }
+        system.running[agent] = command
+        effect(.runHook(agent, command))
+    }
+
+    // MARK: Keyboard
+
+    /// Every row of the page in layout order, on screen or not: the list is lazy, so rows off
+    /// screen register no target and the order cannot come from geometry.
+    var keyRows: [SettingsAction] {
+        switch route {
+        case nil, .clip: []
+        case .root: RootRowKind.allCases.map { .openPage($0) }
+        case .main:
+            [.toggleEnabled] + SoundAgent.buckets.flatMap { bucket in
+                SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
+            }
+        case .hooks: HookAgent.allCases.map { .toggleHook($0) }
+        case .general: [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
+        case .about: [.openRepository, .quit]
+        case .picker(let slot): pickerKeyRows(slot)
+        }
+    }
+
+    private func pickerKeyRows(_ slot: SoundSlot) -> [SettingsAction] {
+        switch tab {
+        case .builtin:
+            let fixed: [SettingsAction] = showsFixedRows ? [.choose(.none), .resetSlot(slot)] : []
+            return fixed + toneSections().flatMap { $0.tones.map { SettingsAction.choose(.builtin($0.id)) } }
+        case .files:
+            return [.chooseFile] + savedClips().map { .choose(.clip($0.id)) }
+        case .library(let id):
+            let state = libraryState(id)
+            guard state.phase == .ready else { return [] }
+            if state.showsPlaylists { return visiblePlaylists(id).map { .libraryPlaylist($0.id) } }
+            let entry: [SettingsAction] = state.openPlaylist == nil && showsFixedRows && !state.playlists.isEmpty
+                ? [.libraryPlaylists] : []
+            let more: [SettingsAction] = state.next != nil ? [.libraryMore] : []
+            return entry + visibleSongs(id).map { .librarySong($0.id) } + more
+        case .search:
+            return search.phase == .done ? search.results.map { .searchResult($0.id) } : []
+        }
+    }
+
+    /// A key moved the highlight to `row`: the list scrolls to show it, and a Hooks question that
+    /// belongs to another row closes. The pointer never calls this.
+    func highlight(_ row: SettingsAction) {
+        keyFocus = row
+        reveal = row
+        if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
+    }
+
+    /// The pointer moved: the keyboard highlight is gone.
+    func clearKeyFocus() { keyFocus = nil }
+
+    /// What Return does on a highlighted row: its own action, except on a Hooks switch that is
+    /// asking, where it is "Turn Off".
+    func activation(of row: SettingsAction) -> SettingsAction {
+        if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
+        return row
+    }
+
+    /// What Space does: play a Sounds slot, and on any other row what Return does.
+    func spaceAction(of row: SettingsAction) -> SettingsAction {
+        if case .editSlot(let slot) = row { return .playSlot(slot) }
+        return activation(of: row)
+    }
+
+    /// Left and Esc: close an open Hooks question and nothing else, or else go back one level.
+    /// Returns the action to perform, nil when the question closed.
+    func keyBack() -> SettingsAction? {
+        if confirmingHookOff != nil {
+            confirmingHookOff = nil
+            return nil
+        }
+        return backAction
+    }
+}
+
 // MARK: - Library browsing
 
 extension SettingsModel {
@@ -596,6 +776,10 @@ extension SettingsModel {
             case .ready(let secondary):
                 update(id) { $0.phase = .ready; $0.secondary = secondary }
                 await fetchSongs(id, lib, playlist: nil, cursor: nil, epoch: epoch)
+                // The "Playlists" row only exists for a library that has some, so they are counted with it.
+                guard libraryEpochs[id] == epoch, let lists = try? await lib.playlists(),
+                      libraryEpochs[id] == epoch else { return }
+                update(id) { $0.playlists = lists }
             }
         }
     }
@@ -872,7 +1056,7 @@ enum SettingsRows {
     static func headerContext(_ route: SettingsRoute?) -> String {
         switch route {
         case .picker(let s), .clip(let s): context(s)
-        case .main, nil: ""
+        case .root, .main, .hooks, .general, .about, nil: ""
         }
     }
 
@@ -1162,6 +1346,14 @@ extension SettingsModel {
         return d
     }
 
+    /// One demo state per menu snapshot: the menu's pages with fixed hook states.
+    static func demo(_ state: SettingsMenuDemoState) -> SettingsModel {
+        let model = demo(route: state.route)
+        model.system = state.system
+        model.confirmingHookOff = state.confirming
+        return model
+    }
+
     /// One demo state per settings snapshot: fixed data, nothing read from this Mac, nothing played.
     static func demo(_ state: SettingsDemoState) -> SettingsModel {
         let slot = SoundSlot(bucket: "codex", moment: .finished)
@@ -1304,6 +1496,50 @@ enum SettingsDemoState: String, CaseIterable {
         case .library: .librarySong("demo-2")
         case .libraryPlaylists: .libraryPlaylist("p0")
         case .clipLong: .saveDraft
+        default: nil
+        }
+    }
+}
+
+/// The menu's snapshots, one per state. The raw value is the file name after `settings-`.
+enum SettingsMenuDemoState: String, CaseIterable {
+    case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
+    case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
+    case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
+    case general, about
+
+    var fileName: String { "settings-\(rawValue)" }
+
+    var route: SettingsRoute {
+        switch self {
+        case .root, .rootHover, .rootHooksProblem: .root
+        case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone: .hooks
+        case .general: .general
+        case .about: .about
+        }
+    }
+
+    var system: SystemSettingsState {
+        switch self {
+        case .rootHooksProblem, .hooksProblem: .codexUntrusted
+        case .hooksChecking: .checking
+        case .hooksRunning: .running
+        case .hooksNone: .nothingInstalled
+        case .general:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
+        case .root, .rootHover, .hooks, .hooksConfirm, .about: .healthy
+        }
+    }
+
+    /// The Hooks question open in the shot.
+    var confirming: HookAgent? { self == .hooksConfirm ? .claude : nil }
+
+    /// The control the pointer is over in the shot, if any.
+    var hover: SettingsAction? {
+        switch self {
+        case .rootHover: .openPage(.hooks)
+        case .general: .toggleHoverOpen
+        case .about: .openRepository
         default: nil
         }
     }

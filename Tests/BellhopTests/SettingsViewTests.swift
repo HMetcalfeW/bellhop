@@ -86,7 +86,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .searchResult:
         true
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
-         .libraryAction, .submitSearch, .openStore, .playDraft, .saveDraft:
+         .libraryAction, .submitSearch, .openStore, .playDraft, .saveDraft,
+         .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+         .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
         false
     }
 }
