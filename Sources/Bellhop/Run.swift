@@ -1,12 +1,10 @@
+import Darwin
 import Foundation
 
-/// The one way Bellhop starts an external program. Nothing here blocks the calling thread:
-/// the process is launched and a termination handler reports back.
+/// Starts external programs and reports their results without waiting on the caller’s thread.
 enum Run {
-    /// Launches `executable` and returns at once. When the process ends, `completion` gets the exit
-    /// status and the combined stdout and stderr, on `queue` (the main queue unless told otherwise).
-    /// A launch failure (no such executable, not executable) completes with status -1 and no output.
-    /// Returns whether the process was started.
+    /// Launches the executable and delivers its exit status and combined stdout and stderr on
+    /// the requested queue when the process exits. Returns false if it could not start.
     @discardableResult
     static func detached(_ executable: String, _ args: [String], queue: DispatchQueue = .main,
                          completion: ((Int32, String) -> Void)? = nil) -> Bool {
@@ -14,54 +12,56 @@ enum Run {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
         process.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
 
-        // The pipe is drained on its own thread so a chatty child can never fill it and stall.
-        let drained = DispatchGroup()
-        let output = Output()
-        process.terminationHandler = { finished in
-            // A grandchild that inherited the pipe can keep it open; do not wait for it forever.
-            _ = drained.wait(timeout: .now() + 1)
-            let status = finished.terminationStatus
-            let text = output.text
-            queue.async { completion?(status, text) }
-        }
-
-        drained.enter()
         do {
+            let capture = try makeCapture()
+            process.standardOutput = capture.writer
+            process.standardError = capture.writer
+            process.terminationHandler = { finished in
+                let status = finished.terminationStatus
+                let text = capturedText(from: capture.reader)
+                queue.async { completion?(status, text) }
+            }
             try process.run()
+            try? capture.writer.close()
+            return true
         } catch {
-            drained.leave()
             NSLog("Bellhop: could not start \(executable): \(error)")
             queue.async { completion?(-1, "") }
             return false
         }
-        // Our copy of the write end must close or the reader never sees end of file.
-        try? pipe.fileHandleForWriting.close()
-        let reader = pipe.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
-            output.set(reader.readDataToEndOfFile())
-            drained.leave()
-        }
-        return true
     }
 
-    private final class Output: @unchecked Sendable {
-        private let lock = NSLock()
-        private var data = Data()
-
-        func set(_ new: Data) {
-            lock.lock()
-            data = new
-            lock.unlock()
+    /// Use an unlinked, owner-only file so output can be read at process exit even if a
+    /// descendant still has stdout open. The reader and writer have independent offsets.
+    private static func makeCapture() throws -> (reader: FileHandle, writer: FileHandle) {
+        let template = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-output.XXXXXX")
+        var path = Array(template.path.utf8CString)
+        let descriptor = mkostemp(&path, O_CLOEXEC)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let writer = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let url = URL(fileURLWithPath: String(cString: path))
+        do {
+            let reader = try FileHandle(forReadingFrom: url)
+            try FileManager.default.removeItem(at: url)
+            return (reader, writer)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
         }
+    }
 
-        var text: String {
-            lock.lock()
-            defer { lock.unlock() }
+    private static func capturedText(from reader: FileHandle) -> String {
+        do {
+            // Snapshot the size before reading, in case a descendant is still writing.
+            let size = try reader.seekToEnd()
+            guard size > 0 else { return "" }
+            try reader.seek(toOffset: 0)
+            let data = try reader.read(upToCount: Int(clamping: size)) ?? Data()
             return String(decoding: data, as: UTF8.self)
+        } catch {
+            NSLog("Bellhop: could not read process output: \(error)")
+            return ""
         }
     }
 }

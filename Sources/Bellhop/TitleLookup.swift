@@ -28,10 +28,12 @@ enum TitleLookup {
     struct Details: Equatable {
         var model: String?
         var originator: String?
+        /// The directory the Codex TUI was launched in, from the rollout's `session_meta`.
+        var launchCwd: String?
     }
 
     /// Claude: the newest assistant model in the transcript tail. Codex: the thread's model and
-    /// the rollout's originator (the hook's own rollout path first, else the database's).
+    /// the rollout's originator and launch directory (the hook's own rollout path first, else the database's).
     /// Installed as `SessionStore.detailsLookup`.
     static func details(agent: String, id: String, transcriptPath: String?) -> Details? {
         details(agent: agent, id: id, transcriptPath: transcriptPath, db: CodexHistory.defaultDB)
@@ -48,9 +50,11 @@ enum TitleLookup {
             guard !id.isEmpty else { return nil }
             let row = CodexHistory.details(forThread: id, db: db)
             let hooked = transcriptPath.flatMap { $0.hasSuffix(".jsonl") ? $0 : nil }
-            let originator = CodexHistory.rolloutOriginator(path: hooked) ?? CodexHistory.rolloutOriginator(path: row?.rollout)
-            guard row?.model != nil || originator != nil else { return nil }
-            return Details(model: row?.model, originator: originator)
+            let metas = [CodexHistory.rolloutMeta(path: hooked), CodexHistory.rolloutMeta(path: row?.rollout)]
+            let originator = metas.lazy.compactMap(\.originator).first
+            let launchCwd = metas.lazy.compactMap(\.launchCwd).first
+            guard row?.model != nil || originator != nil || launchCwd != nil else { return nil }
+            return Details(model: row?.model, originator: originator, launchCwd: launchCwd)
         default:
             return nil
         }
