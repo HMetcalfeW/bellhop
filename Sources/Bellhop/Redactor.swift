@@ -25,6 +25,19 @@ enum Redactor {
         #"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{30,}"#,
         #"(?<![A-Za-z0-9])tk_[A-Za-z0-9]{16,}"#,
         #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
+        #"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{10,}"#,
+        // Incoming-webhook URLs: the URL is the credential.
+        #"(?i)hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]+"#,
+        #"(?i)discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+"#,
+        // Credentials on a command line: curl `-u user:pass` / `--user user:pass`, `--password value`,
+        // and a password glued to its flag as mysql takes it (`-pSECRET`). The `-p` alternatives that
+        // are really find/ls/npm options are left alone.
+        #"(?<![A-Za-z0-9_-])(?:-u|--user)(?:\s+|=)[^\s:]*:\S+"#,
+        #"(?i)(?<![A-Za-z0-9_-])--(?:password|passwd)\s+(?!-)\S+"#,
+        #"(?<![A-Za-z0-9_-])-p(?!rint|erm|rune|ath|arents|retty|ort|ython|ip\b|re\b|ackage)[^\s=-]\S*"#,
+        // Long pure-hex runs (with or without 0x): keys, hashes of secrets. Hex tops out at 4.0 bits
+        // per character, so the entropy rule below cannot see them.
+        #"(?<![A-Za-z0-9])(?:0[xX])?[0-9A-Fa-f]{64,}(?![A-Za-z0-9])"#,
     ].map { try! NSRegularExpression(pattern: $0) }
 
     private static let run = try! NSRegularExpression(pattern: #"[A-Za-z0-9+/=_-]{32,}"#)

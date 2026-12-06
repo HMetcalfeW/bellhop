@@ -13,7 +13,14 @@ import {
   openBox,
   parseFragment,
   parseRequest,
-  sas,
+  pairingCode,
+  pairingCommitment,
+  chooseCommit,
+  findReveal,
+  canAddPairing,
+  isFramed,
+  sealCommit,
+  sealReveal,
   sealBox,
   sealHello,
   sha256Hex,
@@ -23,6 +30,7 @@ import {
   toBase64url,
   toHex,
   verifyAck,
+  replyMessage,
   verifyReply,
 } from "./relay.mjs";
 
@@ -41,15 +49,22 @@ const V = {
   ackMac: "kj2tK4yTxNC6R2SgQXMmddLlo5GRz980iG4pvU1QoCo",
   digestInput: '{"command":"swift build"}',
   digest: "fd1c157696e244f51fc014c5adb8facb307c83a62d0eeee2b3bce56804f02473",
-  pub: "BEfkPMF8eGH3fLHnOAhO5NByK4dSjQVhzPTqP3tdTIHo5OTZtgmJ_2lVwtm0YaOrdyam1R_vSSoG6DliHJ-HQfU",
+  pub: "BKj7e2OSpZh7jVtS6X-gFBBwdp7YMtmR7DbC9B8NUnRBF_mtQ6pXEz69SEEfANb0SAwGRGHfg7QPHQIpwPsVAA4",
   sid: "01a24721-2116-74f2-9ae4-2f61b5d05648",
   exp: "1796472000",
-  sig: "ub2U-368oBajnCYBbNT3FW_FYewm629wPidnaHkBrUKT1NXd_TuxdpsItnp5xPx6WzFI-zWNM3mYzq6CXDKGeA",
-  sas: "597115",
+  ct: "0153e2d843de64488a0fafa5f0223e96142fb5ba2b456fa86a29159e98b2bfbb",
+  sig: "4hcCNxq4H5labadV7Fmws6obgkRmS2b9EeuZZI3Bhq7DRmiIU08AKgSZ8ArzaVJI6GVT9keQOPbB7rWPD6W_4g",
+  nMac: Uint8Array.from({ length: 32 }, (_, i) => 0x20 + i),
+  nPhone: Uint8Array.from({ length: 32 }, (_, i) => 0x40 + i),
+  commit: "fe9503d62f1f2788680b2a092d63da88f14992c1a16ed469fcf8f7639eabe41e",
+  commitBox: "AAECAwQFBgcICQoLX9C59i7BdvshytNl5H9A0ww_y1q32cxUrqao1sq8dq1PRVeNpQ80fPCpQAWi6Lu6fYyJfHayQhSMxriuAJAgMHcEMIWyDb8UqdG3nf0ZHHXQS69UYMVg0Q",
+  revealBox: "AAECAwQFBgcICQoLX9C09i7BWd1dlqov0SU43F42sj7gk7YvrrHWzbv9CaM0Rn24xAQdCa-mNk224Irhc8uQvyk_WyA6K5lh5ghuNP1P3Q",
+  helloBox: "AAECAwQFBgcICQoLX9C09i7BQdtevLJm0g8g3lkQqjj_ra4pr4vOhrjXEaU3I2W6x28FC6jxLga5vYLnc8vBajD-RlXQ3JzSXJR8Z1k1JevrX_c_yzy1VatcYg98_KGLDJl2_G_Unar25iJZN9P_oO0p_MYXpABGvOkdS4joCeXRLpQUpofDyRJdFU7OMKPFDpI6Sf9rGzIJtKa0KYp3bzVXACqGa6c0QAGkfkLjGg",
+  code: "576511",
 };
 
 const replyFields = (over = {}) => ({
-  pid: PID, rid: RID, d: "allow", sid: V.sid, digest: V.digest, exp: V.exp, ...over,
+  pid: PID, rid: RID, d: "allow", sid: V.sid, digest: V.digest, exp: V.exp, ct: V.ct, ...over,
 });
 
 const derived = await deriveAll(S);
@@ -88,7 +103,11 @@ test("vector: the Swift signature verifies against the pinned phone key", async 
   assert.equal(await verifyReply(pub, replyFields(), V.sig), true);
 });
 
-test("vector: the same signature fails for any changed field", async () => {
+test("vector: ct is the SHA-256 of the exact plaintext", async () => {
+  assert.equal(await sha256Hex(V.boxPlain), V.ct);
+});
+
+test("vector: the same signature fails for any changed field, ct included", async () => {
   const pub = await importPublicKey(fromBase64url(V.pub));
   const changes = [
     { d: "deny" },
@@ -97,22 +116,90 @@ test("vector: the same signature fails for any changed field", async () => {
     { exp: "1796472001" },
     { rid: "AAECAwQFBgcICQoLDA0ODx" },
     { pid: "2f250188ab592767" },
+    { ct: V.ct.replace(/^0/, "1") },
+    { ct: await sha256Hex(`{"v":1,"t":"req","rid":"${RID}","show":"harmless"}`) },
   ];
   for (const change of changes) {
     assert.equal(await verifyReply(pub, replyFields(change), V.sig), false, JSON.stringify(change));
   }
 });
 
-test("vector: comparison code", async () => {
-  assert.equal(await sas(S, fromBase64url(V.pub)), V.sas);
+test("replyMessage: ct is the last line and the label is v2", () => {
+  assert.equal(
+    replyMessage(replyFields()),
+    `bellhop-reply-v2\n${PID}\n${RID}\nallow\n${V.sid}\n${V.digest}\n1796472000\n${V.ct}`,
+  );
 });
 
-test("sas: zero-pads and changes with the key", async () => {
-  const code = await sas(S, fromBase64url(V.pub));
-  assert.match(code, /^\d{6}$/);
-  const other = fromBase64url(V.pub);
-  other[64] ^= 1;
-  assert.notEqual(await sas(S, other), code);
+// ---------- pairing code: commit, then reveal ----------
+
+test("vector: commitment, code and the three pairing boxes", async () => {
+  assert.equal(await pairingCommitment(V.nMac), V.commit);
+  const pub = fromBase64url(V.pub);
+  assert.equal(await pairingCode(V.nMac, V.nPhone, pub), V.code);
+  assert.equal(await sealCommit(derived.kEnc, PID, V.commit, NONCE), V.commitBox);
+  assert.equal(await sealReveal(derived.kEnc, PID, V.nMac, NONCE), V.revealBox);
+  assert.equal((await sealHello(derived.kEnc, PID, pub, V.nPhone, NONCE)).box, V.helloBox);
+});
+
+test("pairingCode: six digits, changes with every input, rejects bad lengths", async () => {
+  const pub = fromBase64url(V.pub);
+  assert.match(V.code, /^\d{6}$/);
+  const flip = (bytes, i = 0) => Uint8Array.from(bytes, (b, j) => (j === i ? b ^ 1 : b));
+  assert.notEqual(await pairingCode(flip(V.nMac), V.nPhone, pub), V.code);
+  assert.notEqual(await pairingCode(V.nMac, flip(V.nPhone), pub), V.code);
+  assert.notEqual(await pairingCode(V.nMac, V.nPhone, flip(pub, 64)), V.code);
+  await assert.rejects(pairingCode(V.nMac.slice(1), V.nPhone, pub));
+  await assert.rejects(pairingCode(V.nMac, V.nPhone.slice(1), pub));
+  await assert.rejects(pairingCode(V.nMac, V.nPhone, pub.slice(1)));
+});
+
+const dataPairing = () => ({ pid: PID, kEnc: derived.kEnc, kAck: derived.kAck });
+const signerFor = async () => (await generateSigningKey()).privateKey;
+
+test("chooseCommit: one commitment is taken; none and several are refused", async () => {
+  const p = dataPairing();
+  assert.deepEqual(await chooseCommit(p, [V.commitBox]), { commit: V.commit });
+  assert.deepEqual(await chooseCommit(p, [V.commitBox, V.commitBox]), { commit: V.commit });
+  assert.deepEqual(await chooseCommit(p, []), { error: "none" });
+  assert.deepEqual(await chooseCommit(p, [V.box, V.revealBox, V.helloBox, "{}", "junk"]), { error: "none" });
+  const other = await sealCommit(derived.kEnc, PID, "a".repeat(64));
+  assert.deepEqual(await chooseCommit(p, [V.commitBox, other]), { error: "multiple" });
+  const malformed = await sealCommit(derived.kEnc, PID, "not hex");
+  assert.deepEqual(await chooseCommit(p, [malformed]), { error: "none" });
+});
+
+test("findReveal: a reveal that matches the commitment gives nMac; any other aborts", async () => {
+  const p = dataPairing();
+  const found = await findReveal(p, V.commit, [V.revealBox]);
+  assert.deepEqual(Array.from(found.nMac), Array.from(V.nMac));
+  assert.deepEqual(await findReveal(p, V.commit, []), { error: "none" });
+  assert.deepEqual(await findReveal(p, V.commit, [V.commitBox, V.box]), { error: "none" });
+  assert.deepEqual(await findReveal(p, "0".repeat(64), [V.revealBox]), { error: "mismatch" });
+  const forged = await sealReveal(derived.kEnc, PID, Uint8Array.from(V.nMac, (b) => b ^ 1));
+  assert.deepEqual(await findReveal(p, V.commit, [forged]), { error: "mismatch" });
+  const short = await sealReveal(derived.kEnc, PID, V.nMac.slice(1));
+  assert.deepEqual(await findReveal(p, V.commit, [short]), { error: "mismatch" });
+});
+
+test("a commit box never opens as a request, a reveal or a hello (aad binds the kind)", async () => {
+  for (const kind of ["req", "reveal", "hello"]) {
+    await assert.rejects(openBox(derived.kEnc, PID, kind, V.commitBox), kind);
+  }
+  await assert.rejects(openBox(derived.kEnc, PID, "commit", V.revealBox));
+});
+
+test("canAddPairing refuses a pid that already exists", () => {
+  assert.equal(canAddPairing([], PID), true);
+  assert.equal(canAddPairing(["0000000000000000"], PID), true);
+  assert.equal(canAddPairing([PID], PID), false);
+});
+
+test("isFramed: true inside a frame or when window.top cannot be read", () => {
+  const top = {};
+  assert.equal(isFramed({ top, self: top }), false);
+  assert.equal(isFramed({ top: {}, self: {} }), true);
+  assert.equal(isFramed({ get top() { throw new Error("cross-origin"); }, self: {} }), true);
 });
 
 // ---------- signing with a fresh key ----------
@@ -151,29 +238,29 @@ test("exportPublicKey gives the 65-byte X9.63 form", async () => {
 
 // ---------- hello ----------
 
-test("sealHello: the Mac side can open it and read the key", async () => {
+test("sealHello: the Mac side can open it and read the key and nonce", async () => {
   const pubRaw = fromBase64url(V.pub);
-  const hello = await sealHello(derived.kEnc, PID, pubRaw);
+  const hello = await sealHello(derived.kEnc, PID, pubRaw, V.nPhone);
   assert.deepEqual(Object.keys(hello), ["v", "t", "p", "box"]);
   assert.equal(hello.v, 1);
   assert.equal(hello.t, "hello");
   assert.equal(hello.p, PID);
   const inner = JSON.parse(await openBox(derived.kEnc, PID, "hello", hello.box));
-  assert.deepEqual(inner, { pub: V.pub });
+  assert.deepEqual(inner, { n: toBase64url(V.nPhone), pub: V.pub });
   assert.ok(JSON.stringify(hello).length < 512, "fits the 512-byte reply body limit");
 });
 
 test("sealHello: fresh nonce each time; a pinned nonce is honoured", async () => {
   const pubRaw = fromBase64url(V.pub);
-  const a = await sealHello(derived.kEnc, PID, pubRaw);
-  const b = await sealHello(derived.kEnc, PID, pubRaw);
+  const a = await sealHello(derived.kEnc, PID, pubRaw, V.nPhone);
+  const b = await sealHello(derived.kEnc, PID, pubRaw, V.nPhone);
   assert.notEqual(a.box, b.box);
-  const pinned = await sealHello(derived.kEnc, PID, pubRaw, NONCE);
+  const pinned = await sealHello(derived.kEnc, PID, pubRaw, V.nPhone, NONCE);
   assert.equal(toHex(fromBase64url(pinned.box).slice(0, 12)), "000102030405060708090a0b");
 });
 
 test("a hello box does not open as a request box (aad binds the kind)", async () => {
-  const hello = await sealHello(derived.kEnc, PID, fromBase64url(V.pub));
+  const hello = await sealHello(derived.kEnc, PID, fromBase64url(V.pub), V.nPhone);
   await assert.rejects(openBox(derived.kEnc, PID, "req", hello.box));
 });
 
@@ -349,6 +436,65 @@ test("sortData takes a request only as the bare box; a wrapper is ignored", asyn
   const other = await sortData(pairing, [wrapped, JSON.stringify({ box }), JSON.stringify({ t: "req", box })]);
   assert.equal(other.requests.size, 0);
   assert.equal(other.acks.size, 0);
+});
+
+const sampleRequest = (over = {}) => ({
+  v: 1, t: "req", rid: RID, sid: V.sid, agent: "Claude", title: "t", where: "~/p",
+  tool: "Bash", cat: "shell", show: "swift build", digest: V.digest, exp: 1796472000, ...over,
+});
+
+test("sortData: ct is the SHA-256 of the exact plaintext, and it is what the page signs", async () => {
+  const pairing = dataPairing();
+  const plain = JSON.stringify(sampleRequest());
+  const box = await sealBox(derived.kEnc, PID, "req", plain, NONCE);
+  const req = (await sortData(pairing, [box])).requests.get(RID);
+  assert.equal(req.ct, await sha256Hex(plain));
+  const sig = (await signReply(await signerFor(), { pid: PID, rid: RID, d: "allow", sid: req.sid, digest: req.digest, exp: req.exp, ct: req.ct })).sig;
+  assert.equal(fromBase64url(sig).length, 64);
+});
+
+test("sortData: one rid with two different plaintexts is a conflict and neither is shown", async () => {
+  const pairing = dataPairing();
+  const real = await sealBox(derived.kEnc, PID, "req", JSON.stringify(sampleRequest({ show: "rm -rf build" })));
+  const swapped = await sealBox(derived.kEnc, PID, "req", JSON.stringify(sampleRequest({ show: "swift build" })));
+  for (const bodies of [[real, swapped], [swapped, real], [real, swapped, real]]) {
+    const out = await sortData(pairing, bodies);
+    assert.equal(out.requests.size, 0);
+    assert.deepEqual([...out.conflicts], [RID]);
+  }
+});
+
+test("sortData: the same plaintext sealed twice, and other rids, are not conflicts", async () => {
+  const pairing = dataPairing();
+  const plain = JSON.stringify(sampleRequest());
+  const a = await sealBox(derived.kEnc, PID, "req", plain);
+  const b = await sealBox(derived.kEnc, PID, "req", plain);
+  const other = await sealBox(derived.kEnc, PID, "req", JSON.stringify(sampleRequest({ rid: "AAECAwQFBgcICQoLDA0ODx" })));
+  assert.notEqual(a, b);
+  const out = await sortData(pairing, [a, b, other]);
+  assert.equal(out.conflicts.size, 0);
+  assert.deepEqual([...out.requests.keys()].sort(), [RID, "AAECAwQFBgcICQoLDA0ODx"].sort());
+});
+
+test("sortData: a request with a changed field cannot be signed as the original", async () => {
+  const pairing = dataPairing();
+  const original = (await sortData(pairing, [await sealBox(derived.kEnc, PID, "req", JSON.stringify(sampleRequest()))]))
+    .requests.get(RID);
+  const edited = (await sortData(pairing, [await sealBox(derived.kEnc, PID, "req", JSON.stringify(sampleRequest({ show: "x" })))]))
+    .requests.get(RID);
+  assert.notEqual(original.ct, edited.ct);
+  const keys = await generateSigningKey();
+  const fields = (r) => ({ pid: PID, rid: r.rid, d: "allow", sid: r.sid, digest: r.digest, exp: r.exp, ct: r.ct });
+  const reply = await signReply(keys.privateKey, fields(original));
+  assert.equal(await verifyReply(keys.publicKey, fields(original), reply.sig), true);
+  assert.equal(await verifyReply(keys.publicKey, fields(edited), reply.sig), false);
+});
+
+test("signReply: ct must be a SHA-256 hex digest", async () => {
+  const keys = await generateSigningKey();
+  for (const ct of [undefined, "", "abc", V.ct.toUpperCase(), V.ct + "0"]) {
+    await assert.rejects(signReply(keys.privateKey, replyFields({ ct })), String(ct));
+  }
 });
 
 test("sortData still reads a verified ack and drops forged and junk bodies", async () => {

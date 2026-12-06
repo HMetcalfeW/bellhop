@@ -305,21 +305,34 @@ page's host. It is rendered with `CIQRCodeGenerator` into the pairing sheet in t
 
 **Flow.**
 
-1. User chooses Settings > Phone > Pair. The Mac generates `S`, holds it **in memory only**,
-   subscribes to `topic-reply`, and shows the QR. While the QR is visible the panel's
+1. User chooses Settings > Phone > Pair. The Mac generates `S` and a 32-byte nonce `nMac`, holds
+   both **in memory only**, subscribes to `topic-reply`, posts a **commitment** to `topic-data`
+   (below), and shows the QR. While the QR is visible the panel's
    `sharingType` is `.none`. The sheet closes itself after 120 s; closing discards `S`.
 2. The phone's camera opens the URL. The page derives the keys and topic names, generates the
-   key pair, stores `{pid, server, token, topics, K_enc, K_ack, key pair}` in IndexedDB (derived
-   keys imported non-extractable; `S` itself is not stored), and immediately calls
-   `history.replaceState` to remove the fragment.
-3. The page posts a hello to `topic-reply`:
-   `{"v":1,"t":"hello","p":<pid>,"box":<AES-GCM(K_enc, {"pub":<base64url X9.63>}, aad "bellhop-v1|<pid>|hello")>}`.
-4. Both sides compute a six-digit code: the first four bytes, big-endian, of
-   `SHA256("bellhop-sas-v1" || S || pub)`, modulo 1,000,000, zero-padded. The page shows it; the
-   Mac shows "Does your phone show 597 115?" with Confirm and Cancel.
+   key pair, and immediately calls `history.replaceState` to remove the fragment. Nothing is
+   stored yet: the keys stay in memory until step 5. If a record for the same `pid` already
+   exists the page stops with "This Mac is already paired. Remove it first" and never overwrites it.
+3. **Commit, hello, reveal.** The six-digit code must not be something either side can search
+   for, because whoever holds the QR (and controls the relay) knows every key the Mac and the
+   page use to talk. So neither side chooses its half after seeing the other's:
+   - The Mac, at step 1, posts a commitment box (kind `commit`, bare box on `topic-data`):
+     `{"c":hex(SHA256("bellhop-commit-v1" || nMac))}`.
+   - The page reads exactly one commitment from `topic-data` (none: it waits and offers
+     "Try again"; more than one distinct value: it stops with "More than one Mac answered").
+     It then posts its hello to `topic-reply` with a fresh 32-byte `nPhone`:
+     `{"v":1,"t":"hello","p":<pid>,"box":<AES-GCM(K_enc, {"n":<base64url nPhone>,"pub":<base64url X9.63>}, aad "bellhop-v1|<pid>|hello")>}`.
+   - The Mac, on the first valid hello, posts the reveal (kind `reveal`, bare box on `topic-data`):
+     `{"n":<base64url nMac>}`. The page checks `SHA256("bellhop-commit-v1" || nMac)` against the
+     commitment it saw first and stops with "did not check out" on any mismatch.
+4. Both sides compute the code from the four values: the first four bytes, big-endian, of
+   `SHA256("bellhop-sas-v2" || nMac || nPhone || pub)`, modulo 1,000,000, zero-padded. The page
+   shows it and two buttons, "They match" and "They differ". The Mac shows "Does your phone show
+   576 511?" with Confirm and Cancel. **The page stores the pairing record only after "They
+   match"** (a `put` that cannot replace an existing `pid`).
 5. On Confirm the Mac writes the Keychain item and sends a test alert. A second, different hello
    before Confirm aborts pairing with "More than one device answered. Start again." Cancel or
-   timeout discards `S`.
+   timeout discards `S` and `nMac`.
 6. The page then shows two steps: install ntfy; "Subscribe in ntfy" (an `ntfy://` link) with a
    "Copy topic" fallback (N11).
 
@@ -374,12 +387,23 @@ A request on topic-data is the bare base64url box only; any `{`-prefixed body on
 - `digest` is the SHA-256, lowercase hex, of `tool_input` re-serialised with
   `JSONSerialization` options `[.sortedKeys, .withoutEscapingSlashes]`.
 - `exp` is the Mac's expiry as Unix seconds (display only on the phone).
+- **`ct`** is not sent: it is the SHA-256, lowercase hex, of the **exact plaintext bytes** above,
+  computed by whoever holds them. The Mac computes it when it seals and stores it in the pending
+  table; the page computes it from the bytes it decrypts. The reply signature covers it (3.5), so
+  an approval is valid only for the text the Mac sealed. Everyone holding the QR can seal a box,
+  so without `ct` a re-sealed request with harmless `show` text, the same `rid`, `sid`, `digest`
+  and `exp`, would have carried a real approval for a different command.
+- A page that opens two boxes with the **same `rid` and different plaintexts** shows neither and
+  marks the request "Conflicting request. Answer it on your Mac." It cannot be answered.
 
 **Redaction (`Redactor`, pure).** Applied to anything that may leave the Mac. Patterns, in order:
 PEM blocks; `Authorization:` headers; URL userinfo (`://user:pass@`); `key=value` or `key: value`
 where the key matches `pass(word)?|secret|token|api[_-]?key|auth|credential|private[_-]?key`;
-known token shapes (`sk-`, `sk-ant-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `AKIA`,
-`ASIA`, `xox[abprs]-`, `AIza`, `tk_`, three-part `eyJ…` JWTs); and any run of 32 or more
+known token shapes (`sk-`, `sk-ant-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `glpat-`,
+`AKIA`, `ASIA`, `xox[abprs]-`, `AIza`, `tk_`, three-part `eyJ…` JWTs); Slack and Discord webhook
+URLs; command-line credentials (`-u user:pass`, `--user user:pass`, `--password value`,
+`-p<password>`); any pure-hex run of 64 or more characters, with or without `0x` (hex tops out
+at 4.0 bits per character, so the entropy rule cannot see it); and any run of 32 or more
 characters from `[A-Za-z0-9+/=_-]` whose Shannon entropy is at least 4.0 bits per character.
 
 architect decided: **a redaction hit makes the request Mac-only** (alert text "needs you at the
@@ -402,13 +426,14 @@ that could include one uses `.private`.
 `sig` = ECDSA P-256 with SHA-256, raw `r||s`, over the UTF-8 bytes of:
 
 ```
-bellhop-reply-v1\n<pid>\n<rid>\n<d>\n<sid>\n<digest>\n<exp>
+bellhop-reply-v2\n<pid>\n<rid>\n<d>\n<sid>\n<digest>\n<exp>\n<ct>
 ```
 
-`sid`, `digest` and `exp` are not transmitted in the reply. The page takes them from the
-decrypted request; the Mac takes them from its own pending table. A reply therefore verifies only
-for this pairing, this request, this decision, this session, this exact tool input and this
-expiry.
+`sid`, `digest`, `exp` and `ct` (3.4) are not transmitted in the reply. The page takes them from
+the decrypted request (`ct` from the exact bytes it decrypted); the Mac takes them from its own
+pending table (`ct` from the plaintext it sealed). A reply therefore verifies only for this
+pairing, this request, this decision, this session, this exact tool input, this expiry and this
+exact displayed text.
 
 **Verification on the Mac, in this order; the first failure rejects and audits with that reason:**
 
@@ -539,17 +564,31 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
 
 5. **Project containment (not configurable):** each path is made absolute against `cwd`,
    standardised, symlinks resolved, and must lie inside the resolved `cwd`. `cwd` itself must not
-   be `/`, the home directory, or a direct child of the home directory.
+   be the home directory, **any ancestor of it** (`/`, `/Users`), or a direct child of the home
+   directory; this is checked on the path as written and as it resolves, for `cwd` and for home.
 6. **Protected paths (not configurable), never remotely approvable:** any component named
    `.git`, `.claude`, `.codex`, `.ssh`, `.aws`, `.gnupg`, `.github`, `.vscode`, `.idea`,
    `node_modules/.bin`; file names `.env*`, `.envrc`, `.npmrc`, `.netrc`, `*.pem`, `*.key`,
-   `id_*`, `CLAUDE.md`, `AGENTS.md`, shell rc files.
+   `id_*`, `CLAUDE.md`, `AGENTS.md`, shell rc files; and **everything under `~/Library`, `~/.ssh`,
+   `~/.claude` and `~/.codex`** whatever the project is. A `Grep` whose `glob` names any of
+   these (including inside `{a,b}` alternatives) is refused, as is one whose `path` does. An
+   `Edit`'s text includes whether it replaces every occurrence (`replace_all`). Codex
+   `apply_patch` is read line by line on `\n` alone, each line trimmed of whitespace and `\r`;
+   any line containing `***` that is not exactly `*** Begin Patch`, `*** End Patch`,
+   `*** End of File` or an `*** Add File:`/`*** Update File:`/`*** Delete File:`/`*** Move to:`
+   header makes the request ineligible, and every header's target is checked.
 7. **Shell hard denylist (when `shell` is on; a seat belt, not a guarantee):** the command
    contains `sudo`, `doas`, `su `, `security `, `launchctl`, `osascript`, `defaults write`,
    `crontab`, `chmod`/`chown` on a path outside the project, `curl`/`wget`/`nc`/`ssh`/`scp`,
-   a pipe into `sh`/`bash`/`zsh`/`python`/`node`, `eval`, backticks or `$(…)`, `>` or `>>` to a
-   path outside the project, `rm` with a path outside the project, `git push`, `git config`,
-   or any path under `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex`. The settings caption for
+   a pipe into `sh`/`bash`/`zsh`/`python`/`node`, `eval`, `>`, `>>`, `>|`, `&>` or `>&file` to a
+   path outside the project, `rm`, `mv`, `cp`, `ln`, `tee`, `install`, `rsync`, `dd of=` or a
+   `find` action (`-delete`, `-exec`, `-fprint`, ...) on a path outside the project, `git push`,
+   `git config`, `git -c`, or any path under `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex`.
+   **Whatever hides what runs is refused outright:** any quote character, `\`, `$`, backtick,
+   `(`, `)`, `{`, `}`, `<<`, carriage return or line break; a `cd`, `pushd` or `popd` word;
+   `xargs`, `exec`, `nohup`, `eval`, `ssh`, `scp`, `env <cmd>`, `time <cmd>`, a shell given
+   `-c`, `rsync -e`; and `python*`, `perl`, `ruby`, `node`, `bun`, `php`, `lua` handed an inline
+   program (`-c`, `-e`, `-E`, `-p`, `-r`, ...) or `awk` without `-f`. The settings caption for
    the shell switch says: "A command can be dangerous without looking it. Read every one."
 8. No redaction hit (3.4) and the detail fits (3.4).
 9. **Rate limits:** at most 4 pending at once; 6 per session per 10 minutes; 30 per hour in
@@ -797,9 +836,14 @@ secrets.
 | Box: plaintext `{"v":1,"t":"req","rid":"AAECAwQFBgcICQoLDA0ODw"}`, nonce `000102030405060708090a0b`, aad `bellhop-v1|2f250188ab592766|req` | `AAECAwQFBgcICQoLX9Cs9i7SPLxs3dl08iwDlxF7iwTrw8BO34Xf9LvyFY87EVCl3mY9AYDRSXiFrvj2VHaHqSLhmXb5Ymm0FVR-nA` |
 | Ack MAC over `bellhop-ack-v1\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\napplied` | `kj2tK4yTxNC6R2SgQXMmddLlo5GRz980iG4pvU1QoCo` |
 | Digest of `{"command":"swift build"}` | `fd1c157696e244f51fc014c5adb8facb307c83a62d0eeee2b3bce56804f02473` |
-| Phone public key (X9.63, base64url) | `BEfkPMF8eGH3fLHnOAhO5NByK4dSjQVhzPTqP3tdTIHo5OTZtgmJ_2lVwtm0YaOrdyam1R_vSSoG6DliHJ-HQfU` |
-| Signature over `bellhop-reply-v1\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\nallow\n01a24721-2116-74f2-9ae4-2f61b5d05648\n<digest above>\n1796472000` | `ub2U-368oBajnCYBbNT3FW_FYewm629wPidnaHkBrUKT1NXd_TuxdpsItnp5xPx6WzFI-zWNM3mYzq6CXDKGeA` must **verify** |
-| Comparison code for that `S` and public key | `597115` |
+| `ct` of the box plaintext above (SHA-256 hex of its bytes) | `0153e2d843de64488a0fafa5f0223e96142fb5ba2b456fa86a29159e98b2bfbb` |
+| Phone public key (X9.63, base64url) | `BKj7e2OSpZh7jVtS6X-gFBBwdp7YMtmR7DbC9B8NUnRBF_mtQ6pXEz69SEEfANb0SAwGRGHfg7QPHQIpwPsVAA4` |
+| Signature over `bellhop-reply-v2\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\nallow\n01a24721-2116-74f2-9ae4-2f61b5d05648\n<digest above>\n1796472000\n<ct above>` | `4hcCNxq4H5labadV7Fmws6obgkRmS2b9EeuZZI3Bhq7DRmiIU08AKgSZ8ArzaVJI6GVT9keQOPbB7rWPD6W_4g` must **verify**, and must fail if `ct` is any other value |
+| `nMac` = bytes `20 21 … 3f`; commitment `hex(SHA256("bellhop-commit-v1" \|\| nMac))` | `fe9503d62f1f2788680b2a092d63da88f14992c1a16ed469fcf8f7639eabe41e` |
+| Comparison code for `nMac`, `nPhone` = bytes `40 41 … 5f`, and the public key above | `576511` |
+| Commit box (`{"c":<commitment>}`, kind `commit`, same nonce as the box row) | `AAECAwQFBgcICQoLX9C59i7BdvshytNl5H9A0ww_y1q32cxUrqao1sq8dq1PRVeNpQ80fPCpQAWi6Lu6fYyJfHayQhSMxriuAJAgMHcEMIWyDb8UqdG3nf0ZHHXQS69UYMVg0Q` |
+| Reveal box (`{"n":<base64url nMac>}`, kind `reveal`, same nonce) | `AAECAwQFBgcICQoLX9C09i7BWd1dlqov0SU43F42sj7gk7YvrrHWzbv9CaM0Rn24xAQdCa-mNk224Irhc8uQvyk_WyA6K5lh5ghuNP1P3Q` |
+| Hello box (`{"n":<base64url nPhone>,"pub":<public key above>}`, kind `hello`, same nonce) | `AAECAwQFBgcICQoLX9C09i7BQdtevLJm0g8g3lkQqjj_ra4pr4vOhrjXEaU3I2W6x28FC6jxLga5vYLnc8vBajD-RlXQ3JzSXJR8Z1k1JevrX_c_yzy1VatcYg98_KGLDJl2_G_Unar25iJZN9P_oO0p_MYXpABGvOkdS4joCeXRLpQUpofDyRJdFU7OMKPFDpI6Sf9rGzIJtKa0KYp3bzVXACqGa6c0QAGkfkLjGg` |
 
 Swift verifies the signature vector; JavaScript also signs with a fresh key and verifies its own
 output, and the two suites share every other row.
@@ -813,6 +857,7 @@ output, and the two suites share every other row.
 | signature valid for `deny`, field says `allow` | `bad_sig` |
 | **wrong session**: valid signature made with another `sid` | `bad_sig` |
 | **changed command**: same `rid`, pending entry has a different digest | `bad_sig` |
+| **re-sealed text**: same `rid`, `sid`, digest and `exp`, but the phone signed a different `ct` than the pending entry holds | `bad_sig` |
 | **replayed reply**: same line twice | second is `replay` |
 | **expired**: clock one second past expiry | `expired` |
 | unknown `rid`; other pairing's `p` | `unknown_rid`; `wrong_pairing` |
@@ -828,6 +873,14 @@ output, and the two suites share every other row.
   out; `cwd` equal to home; `./.git/hooks/pre-commit`; `.env.local`; `.github/workflows/ci.yml`;
   `CLAUDE.md`; a path with `..` that lands back inside (eligible).
 - Shell denylist (shell on): one case per pattern in 3.8 rule 7, plus `swift build` (eligible).
+- Shell hardening: refused, one case each: every quote form (mid-word included), `\`, `$`, backtick,
+  CR and LF, parentheses and braces (functions, subshells, groups), here-documents, `cd`/`pushd`/`popd`,
+  each interpreter with each inline flag, `awk` without `-f`; eligible: the same interpreters running a
+  file. Writes: `mv`, `cp`, `ln`, `tee`, `install`, `rsync`, `dd of=`, `find -delete`/`-exec` and
+  redirects, each outside (refused) and inside (eligible) the project.
+- Patch and path hardening: `apply_patch` with CRLF, indented, mis-spaced and run-together headers;
+  a `cwd` of `/Users`; a project or path under `~/Library`; `Grep` with a protected `glob`;
+  `Edit` with `replace_all`.
 - Redactor: one positive per pattern in 3.4; negatives: a 40-character English sentence, a UUID,
   a short hex colour, a file path. A hit makes the request ineligible with reason `secret`.
 - Rate limiter: 5th concurrent, 7th in 10 minutes for one session, 31st in an hour are refused;
@@ -945,7 +998,13 @@ something on a phone that you would have refused at your desk.
    Bellhop. The design avoids making it easier (posture and keys in the Keychain, peer checks).
 5. **The QR being captured during the two-minute pairing window by someone who also controls
    the relay.** They could try to pair their own device; the six-digit check is the defence.
-   A QR captured later cannot approve anything, but can read request details until you re-pair.
+   Because they hold `S` they can read and forge every box, so the code is built so that no one
+   can search for it: the Mac commits to `nMac` before it sees the phone's key, the phone picks
+   `nPhone` after seeing the commitment, and the Mac reveals `nMac` last. Whoever sits between
+   them has one try at a one-in-a-million match, and a wrong guess is a visible mismatch. The page
+   stores nothing until you press "They match". A QR captured later cannot approve anything,
+   but can read request details until you re-pair, and can re-seal requests; it cannot make a
+   re-sealed one approvable, because the signature covers the exact sealed text (`ct`).
 6. **Metadata.** The relay operator (and Google and Apple when using ntfy.sh) learns that you
    use Bellhop, when sessions want you, how often you approve, and your IP addresses. Self-hosting
    ntfy reduces what ntfy.sh sees to a topic hash and a message id.

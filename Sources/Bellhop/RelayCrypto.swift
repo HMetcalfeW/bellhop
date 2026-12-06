@@ -90,7 +90,7 @@ struct RelayKeys {
 /// `base64url(nonce(12) || AES-256-GCM ciphertext || tag(16))`, associated data
 /// `bellhop-v1|<pid>|<kind>` (plan 3.4).
 enum RelayBox {
-    enum Kind: String { case req, hello }
+    enum Kind: String { case req, hello, commit, reveal }
 
     static func aad(pid: String, kind: Kind) -> Data { Data("bellhop-v1|\(pid)|\(kind.rawValue)".utf8) }
 
@@ -124,14 +124,35 @@ func canonicalDigest(_ toolInput: Any) -> String? {
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-/// The six-digit comparison code both sides show: first four bytes, big-endian, of
-/// `SHA256("bellhop-sas-v1" || S || pub)` modulo 1,000,000, zero-padded (plan 3.3 step 4).
-func sas(_ secret: Data, _ phonePublicKey: Data) -> String {
-    var input = Data("bellhop-sas-v1".utf8)
-    input.append(secret)
-    input.append(phonePublicKey)
-    let head = SHA256.hash(data: input).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-    return String(format: "%06d", head % 1_000_000)
+/// SHA-256, lowercase hex, of the exact plaintext bytes sealed into a request (plan 3.5 `ct`).
+/// The phone signs it, so the Mac accepts an approval only for the text it sealed.
+func contentDigest(_ plaintext: Data) -> String {
+    SHA256.hash(data: plaintext).map { String(format: "%02x", $0) }.joined()
+}
+
+/// The comparison code of plan 3.3 step 4, built so that neither side can grind it: the Mac
+/// commits to `nMac` before it sees the phone's key and nonce, and reveals `nMac` only afterwards.
+enum PairingCode {
+    static let nonceLength = 32
+
+    /// The Mac's commitment, lowercase hex.
+    static func commitment(_ nMac: Data) -> String {
+        contentDigest(Data("bellhop-commit-v1".utf8) + nMac)
+    }
+
+    /// The phone checks a revealed `nMac` against the commitment it saw first.
+    static func matches(commitment: String, nMac: Data) -> Bool {
+        nMac.count == nonceLength && self.commitment(nMac) == commitment
+    }
+
+    /// First four bytes, big-endian, of `SHA256("bellhop-sas-v2" || nMac || nPhone || pub)`,
+    /// modulo 1,000,000, zero-padded. Nil unless both nonces are 32 bytes and `pub` is 65.
+    static func code(nMac: Data, nPhone: Data, phoneKey: Data) -> String? {
+        guard nMac.count == nonceLength, nPhone.count == nonceLength, phoneKey.count == 65 else { return nil }
+        let input = Data("bellhop-sas-v2".utf8) + nMac + nPhone + phoneKey
+        let head = SHA256.hash(data: input).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        return String(format: "%06d", head % 1_000_000)
+    }
 }
 
 /// Acknowledgements on the data topic are authenticated with `K_ack` (plan 3.5).

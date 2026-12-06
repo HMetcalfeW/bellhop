@@ -202,8 +202,11 @@ struct ProjectPaths {
     /// `cwd` with symlinks resolved: the real project root.
     let root: String
     private let lexicalRoot: String
+    /// The home directory as written and as it resolves; the protected locations sit below both.
+    private let homes: Set<String>
 
-    /// Nil when `cwd` is not absolute, is `/`, the home directory, or a direct child of home.
+    /// Nil when `cwd` is not absolute, or is the home directory, any ancestor of it (`/`,
+    /// `/Users`), or a direct child of home.
     init?(cwd: String, home: String, resolve: @escaping (String) -> String) {
         guard cwd.hasPrefix("/") else { return nil }
         self.home = ProjectPaths.lexical(home, base: "/", home: home).path
@@ -211,9 +214,10 @@ struct ProjectPaths {
         let normalized = ProjectPaths.lexical(cwd, base: "/", home: home).path
         lexicalRoot = normalized
         root = resolve(normalized)
-        let homes: Set = [self.home, resolve(self.home)]
+        homes = [self.home, resolve(self.home)]
         for dir in [normalized, root] {
             if dir == "/" || homes.contains(dir) { return nil }
+            if homes.contains(where: { $0.hasPrefix(dir + "/") }) { return nil }
             if homes.contains(ProjectPaths.parent(of: dir)) { return nil }
         }
     }
@@ -250,6 +254,17 @@ struct ProjectPaths {
         return resolve(here) != expected
     }
 
+    /// `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex` and everything below them, whatever the project.
+    private func inProtectedLocation(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return homes.contains { home in
+            ProtectedPaths.homeLocations.contains { location in
+                let place = (home + "/" + location).lowercased()
+                return lower == place || lower.hasPrefix(place + "/")
+            }
+        }
+    }
+
     func isInside(_ resolved: String) -> Bool {
         resolved == root || resolved.hasPrefix(root + "/")
     }
@@ -266,6 +281,7 @@ struct ProjectPaths {
             let relative = full.dropFirst(base.count).split(separator: "/").map(String.init)
             if ProtectedPaths.contains(relative) { return .protected }
         }
+        if [resolved, path].contains(where: inProtectedLocation) { return .protected }
         return .ok(resolved)
     }
 }
@@ -279,6 +295,49 @@ enum ProtectedPaths {
         ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zshenv",
         ".zprofile", ".zlogin", ".zlogout", ".cshrc", ".tcshrc", ".kshrc", ".inputrc",
     ]
+
+    /// Directories of the home folder that no remote approval may touch.
+    static let homeLocations = ["Library", ".ssh", ".claude", ".codex"]
+
+    /// True when a Grep `glob` names a protected directory or file, so a search cannot be aimed at
+    /// one by pattern. Substring-based on purpose: it errs towards refusing.
+    static func mentions(_ glob: String) -> Bool {
+        guard let variants = expandBraces(glob.lowercased()) else { return true }
+        return variants.contains { variant in
+            if directories.contains(where: { variant.contains($0) }) { return true }
+            if variant.contains("node_modules/.bin") { return true }
+            if names.contains(where: { variant.contains($0) }) { return true }
+            if [".env", ".pem", ".key"].contains(where: { variant.contains($0) }) { return true }
+            return variant.range(of: #"(?:^|[/*?\[{,!])id_"#, options: .regularExpression) != nil
+        }
+    }
+
+    /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance or the result would pass
+    /// 64 variants: such a glob is refused rather than guessed at.
+    private static func expandBraces(_ glob: String) -> [String]? {
+        var index = glob.startIndex
+        func sequence(insideBraces: Bool) -> [String]? {
+            var out = [""]
+            while index < glob.endIndex {
+                let c = glob[index]
+                if insideBraces && (c == "," || c == "}") { return out }
+                index = glob.index(after: index)
+                guard c == "{" else { out = out.map { $0 + String(c) }; continue }
+                var alternatives: [String] = []
+                while true {
+                    guard let part = sequence(insideBraces: true), index < glob.endIndex else { return nil }
+                    alternatives += part
+                    let closer = glob[index]
+                    index = glob.index(after: index)
+                    if closer == "}" { break }
+                }
+                out = out.flatMap { head in alternatives.map { head + $0 } }
+                if out.count > 64 { return nil }
+            }
+            return insideBraces ? nil : out
+        }
+        return sequence(insideBraces: false)
+    }
 
     /// `relative` are the path components below the project root. Names compare lower-case:
     /// the default macOS volume is case-insensitive.
@@ -346,14 +405,13 @@ struct ToolTarget {
         case "Write":
             return input["content"] as? String
         case "Edit":
-            guard let old = input["old_string"] as? String, let new = input["new_string"] as? String else { return nil }
-            return replacement(old, new)
+            return replacement(input)
         case "MultiEdit":
             guard let edits = input["edits"] as? [[String: Any]], !edits.isEmpty else { return nil }
             var parts: [String] = []
             for edit in edits {
-                guard let old = edit["old_string"] as? String, let new = edit["new_string"] as? String else { return nil }
-                parts.append(replacement(old, new))
+                guard let part = replacement(edit) else { return nil }
+                parts.append(part)
             }
             return parts.joined(separator: "\n")
         case "NotebookEdit":
@@ -364,20 +422,40 @@ struct ToolTarget {
         }
     }
 
-    private static func replacement(_ old: String, _ new: String) -> String {
-        "--- replace\n\(old)\n--- with\n\(new)"
+    /// One replacement as the phone shows it. `replace_all` changes what the edit does, so it is
+    /// part of the text; a value that is not a boolean is malformed.
+    private static func replacement(_ edit: [String: Any]) -> String? {
+        guard let old = edit["old_string"] as? String, let new = edit["new_string"] as? String else { return nil }
+        var all = false
+        if let flag = edit["replace_all"] {
+            guard let value = flag as? Bool else { return nil }
+            all = value
+        }
+        return "--- replace\(all ? " (every occurrence)" : "")\n\(old)\n--- with\n\(new)"
     }
 
+    private static let patchHeaders = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
+    private static let patchMarkers: Set<String> = ["*** Begin Patch", "*** End Patch", "*** End of File"]
+
     /// Codex `apply_patch`: every `*** Add/Update/Delete File:` and `*** Move to:` target must pass.
+    /// Lines split on `\n` alone, over unicode scalars (Swift reads `\r\n` as one Character, which
+    /// would hide a header behind a carriage return), and each is trimmed of whitespace and `\r`.
+    /// A line that contains `***` and is not exactly a header or marker is refused, so no header
+    /// can slip past by being indented, mis-spaced or run together with other text.
     private static func patch(_ input: [String: Any], _ paths: ProjectPaths) -> Result<ToolTarget, IneligibleReason> {
         let text = (input["command"] ?? input["input"] ?? input["patch"]).flatMap(patchText)
         guard let text else { return .failure(.malformed) }
         var targets: [String] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            for marker in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
-            where line.hasPrefix(marker) {
-                targets.append(String(line.dropFirst(marker.count)).trimmingCharacters(in: .whitespaces))
+        for scalars in text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.contains("***"), !patchMarkers.contains(line) else { continue }
+            guard let marker = patchHeaders.first(where: line.hasPrefix) else { return .failure(.malformed) }
+            let target = String(line.dropFirst(marker.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty, !target.contains("***"),
+                  !target.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+                return .failure(.malformed)
             }
+            targets.append(target)
         }
         guard !targets.isEmpty else { return .failure(.malformed) }
         var shown: [String] = []
@@ -407,6 +485,10 @@ struct ToolTarget {
             }
         }
         guard let pattern = input["pattern"] as? String, !pattern.isEmpty else { return .failure(.malformed) }
+        if tool == "Grep", let glob = input["glob"] {
+            guard let glob = glob as? String else { return .failure(.malformed) }
+            if ProtectedPaths.mentions(glob) { return .failure(.protectedPath) }
+        }
         let base: String
         switch resolved((input["path"] as? String) ?? paths.root, paths) {
         case .failure(let reason): return .failure(reason)
@@ -451,7 +533,6 @@ enum ShellDenylist {
         #"(?:\d*|&)>>?\|?\s*([^\s;|&<>()]+)"#,
         #"\d*>&\s*([^\s;|&<>()0-9-][^\s;|&<>()]*)"#,
     ].map { try! NSRegularExpression(pattern: $0) }
-    private static let protectedLocations = ["Library", ".ssh", ".claude", ".codex"]
     /// Commands whose operands (after the mode or owner) are all paths that change.
     private static let pathCommands: Set<String> = ["rm", "chmod", "chown", "chgrp"]
     /// Commands that write, move or link: every path operand, and every path inside an option,
@@ -468,19 +549,70 @@ enum ShellDenylist {
     private static let runners: Set<String> = ["xargs", "exec", "nohup", "eval", "ssh", "scp"]
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"]
 
+    /// Quoting, escaping, expansion, substitution, grouping (so functions and subshells) and line
+    /// breaks are how a command hides what it runs from a text check. A command that needs any of
+    /// them is walked to the Mac. `\r` counts: a shell takes it as part of a word.
+    private static let forbiddenCharacters: Set<Character> = ["'", "\"", "\\", "$", "`", "(", ")", "{", "}"]
+    private static let directoryChangers: Set<String> = ["cd", "pushd", "popd"]
+
     static func denies(_ command: String, paths: ProjectPaths, home: String) -> Bool {
-        if ["`", "$(", ">(", "<("].contains(where: command.contains) { return true }
+        if command.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) { return true }
+        if command.contains(where: forbiddenCharacters.contains) || command.contains("<<") { return true }
         let whole = NSRange(location: 0, length: command.utf16.count)
         if wordPattern.firstMatch(in: command, range: whole) != nil { return true }
         if others.contains(where: { $0.firstMatch(in: command, range: whole) != nil }) { return true }
         if touchesProtectedLocation(command, home: home) { return true }
         if redirectTargets(command).contains(where: { leavesProject($0, paths) }) { return true }
-        return commandSegments(command).contains { segmentLeavesProject($0, paths) }
+        return commandSegments(command).contains { segmentIsRisky($0, paths) }
+    }
+
+    private static func segmentIsRisky(_ tokens: [String], _ paths: ProjectPaths) -> Bool {
+        // `cd` changes what every later relative path means, so the checks below would be moot.
+        if tokens.contains(where: { directoryChangers.contains($0) }) { return true }
+        return runsInlineProgram(tokens) || segmentLeavesProject(tokens, paths)
+    }
+
+    /// An interpreter handed its program on the command line (`python -c`, `perl -e`, `node -p`,
+    /// `php -r`, `ruby -e`, `lua -e`), or `awk` at all: its program is a positional word or a file.
+    private static func runsInlineProgram(_ tokens: [String]) -> Bool {
+        for (index, token) in tokens.enumerated() {
+            let name = (token as NSString).lastPathComponent.lowercased()
+            let args = tokens[(index + 1)...]
+            if ["awk", "gawk", "mawk", "nawk"].contains(name) {
+                return true
+            } else if let rule = interpreterFlags(name), args.contains(where: { rule.matches($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private struct InlineFlags {
+        let letters: String
+        var long: [String] = []
+
+        func matches(_ arg: String) -> Bool {
+            if long.contains(where: { arg == $0 || arg.hasPrefix($0 + "=") }) { return true }
+            guard arg.hasPrefix("-"), !arg.hasPrefix("--"), arg.count > 1,
+                  arg.dropFirst().allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return false }
+            return arg.dropFirst().contains(where: letters.contains)
+        }
+    }
+
+    private static func interpreterFlags(_ name: String) -> InlineFlags? {
+        func versioned(_ stem: String) -> Bool { name.range(of: "^\(stem)[0-9.]*$", options: .regularExpression) != nil }
+        if versioned("python") || versioned("pypy") { return InlineFlags(letters: "c") }
+        if versioned("perl") { return InlineFlags(letters: "eE") }
+        if versioned("ruby") { return InlineFlags(letters: "e") }
+        if ["node", "nodejs", "bun"].contains(name) { return InlineFlags(letters: "ep", long: ["--eval", "--print"]) }
+        if versioned("php") { return InlineFlags(letters: "rRBEF") }
+        if versioned("lua") || name == "luajit" { return InlineFlags(letters: "e", long: ["--execute"]) }
+        return nil
     }
 
     private static func touchesProtectedLocation(_ command: String, home: String) -> Bool {
         let lower = command.lowercased()
-        for dir in protectedLocations {
+        for dir in ProtectedPaths.homeLocations {
             for prefix in ["~/", "$home/", "${home}/", home.lowercased() + "/"]
             where lower.contains(prefix + dir.lowercased()) { return true }
         }
@@ -523,7 +655,8 @@ enum ShellDenylist {
         guard let head = words.first else { return false }
         let name = (head as NSString).lastPathComponent
         let rest = Array(words.dropFirst())
-        if runsAnother(name, rest) { return true }
+        if runsAnother(name, rest) || invokesProjectFile(head, paths) { return true }
+        if name == "sed" || name == "gsed", sedIsRisky(rest, paths) { return true }
         if pathCommands.contains(name) {
             var args = rest.filter { !$0.hasPrefix("-") || $0 == "-" }
             // chmod's first operand is the mode, chown's and chgrp's the owner or group.
@@ -547,10 +680,101 @@ enum ShellDenylist {
             return args.contains { !$0.hasPrefix("-") && $0.range(of: #"^[A-Za-z_][A-Za-z0-9_]*="#, options: .regularExpression) == nil }
         case "rsync":
             return args.contains { $0.hasPrefix("--rsh") || $0.range(of: #"^-[A-Za-z]*e"#, options: .regularExpression) != nil }
+        case "source", ".":
+            return !args.isEmpty
+        case _ where isScriptInterpreter(name):
+            return runsScriptFile(name, args)
         default:
+            // A shell given a file runs whatever the file holds, and the agent may have written it.
             return shells.contains(name)
-                && args.contains { $0.range(of: #"^-[A-Za-z]*c"#, options: .regularExpression) != nil }
+                && args.contains { !$0.hasPrefix("-") || $0.range(of: #"^-[A-Za-z]*c"#, options: .regularExpression) != nil }
         }
+    }
+
+    private static let safeModules: Set<String> = ["pytest", "unittest", "pip", "venv"]
+
+    private static func isScriptInterpreter(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if ["node", "nodejs", "bun", "deno", "luajit", "osascript"].contains(lower) { return true }
+        return lower.range(of: "^(?:python|pypy|ruby|perl|php|lua)[0-9.]*$", options: .regularExpression) != nil
+    }
+
+    /// An interpreter given a script file, or `-` (a program on stdin): the agent may have written
+    /// it. Only `python -m <module>` for `safeModules` is let through, and what follows the module
+    /// name belongs to the module. `node --version` and `python -V` carry no file and stay eligible.
+    private static func runsScriptFile(_ name: String, _ args: [String]) -> Bool {
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            index += 1
+            if arg.range(of: #"^-[A-Za-z]*m$"#, options: .regularExpression) != nil
+                || (arg.hasPrefix("-m") && arg.count > 2 && !arg.hasPrefix("--")) {
+                guard name.lowercased().hasPrefix("python") || name.lowercased().hasPrefix("pypy") else { return true }
+                let module = arg.hasPrefix("-m") && arg.count > 2 ? String(arg.dropFirst(2))
+                    : (index < args.count ? args[index] : "")
+                return !safeModules.contains(module)
+            }
+            if !arg.hasPrefix("-") || arg == "-" { return true }
+        }
+        return false
+    }
+
+    /// `./run.sh`, `scripts/x`, `../tool`, `/abs/path/in/the/project`: the agent could have written
+    /// the file. A program at an absolute path outside the project (`/usr/bin/swift`) is fine.
+    private static func invokesProjectFile(_ head: String, _ paths: ProjectPaths) -> Bool {
+        guard head.contains("/") else { return false }
+        guard head.hasPrefix("/") || head.hasPrefix("~") else { return true }
+        if case .outside = paths.check(head) { return false }
+        return true
+    }
+
+    /// `s/.../.../` with a delimiter-agnostic match; group 2 is its flags.
+    private static let sedSubstitution = try! NSRegularExpression(pattern: #"^s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1([A-Za-z0-9]*)"#)
+    /// An `e` (execute) or `w` (write a file) command, with or without an address.
+    private static let sedExecOrWrite = try! NSRegularExpression(
+        pattern: #"^(?:(?:[0-9]+|\$|/[^/]*/)(?:,(?:[0-9]+|\$|/[^/]*/))?)?!?[ew]"#)
+
+    /// `sed` runs a command (`e`, `s///e`), writes a file (`w`, `s///w`), reads its program from a
+    /// file (`-f`), or edits in place (`-i`) a path outside the project. Quotes are refused
+    /// elsewhere, so a script is one plain word: the first operand, or each `-e` value.
+    private static func sedIsRisky(_ args: [String], _ paths: ProjectPaths) -> Bool {
+        var scripts: [String] = []
+        var positionals: [String] = []
+        var inPlace = false
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            index += 1
+            if arg == "--" { positionals += args[index...]; break }
+            if arg.hasPrefix("--") {
+                if arg.hasPrefix("--file") { return true }
+                if arg.hasPrefix("--in-place") { inPlace = true }
+                if arg.hasPrefix("--expression=") { scripts.append(String(arg.dropFirst("--expression=".count))) }
+                if arg == "--expression", index < args.count { scripts.append(args[index]); index += 1 }
+                continue
+            }
+            guard arg.hasPrefix("-"), arg.count > 1 else { positionals.append(arg); continue }
+            var letters = arg.dropFirst()[...]
+            while let letter = letters.popFirst() {
+                if letter == "f" { return true }
+                if letter == "i" { inPlace = true; break }
+                guard letter == "e" else { continue }
+                if !letters.isEmpty { scripts.append(String(letters)) } else if index < args.count {
+                    scripts.append(args[index]); index += 1
+                }
+                break
+            }
+        }
+        var operands = positionals
+        if scripts.isEmpty, let first = positionals.first { scripts = [first]; operands = Array(positionals.dropFirst()) }
+        for script in scripts {
+            let range = NSRange(location: 0, length: script.utf16.count)
+            if sedExecOrWrite.firstMatch(in: script, range: range) != nil { return true }
+            if let match = sedSubstitution.firstMatch(in: script, range: range),
+               case let flags = (script as NSString).substring(with: match.range(at: 2)),
+               flags.contains("e") || flags.contains("w") { return true }
+        }
+        return inPlace && operands.contains { leavesProject($0, paths) }
     }
 
     /// Every operand, and the value inside every option (`--target-directory=/x`, `-t/x`).

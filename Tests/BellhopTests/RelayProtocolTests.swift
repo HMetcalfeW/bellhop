@@ -13,8 +13,9 @@ struct RelayTestPhone {
     let key = P256.Signing.PrivateKey()
     var publicKey: Data { key.publicKey.x963Representation }
 
-    func sign(pid: String, rid: String, d: String, sid: String, digest: String, exp: Int) -> Data {
-        let msg = Reply.signedMessage(pid: pid, rid: rid, decision: d, sid: sid, digest: digest, exp: exp)
+    func sign(pid: String, rid: String, d: String, sid: String, digest: String, exp: Int,
+              ct: String = RelayVectors.ct) -> Data {
+        let msg = Reply.signedMessage(pid: pid, rid: rid, decision: d, sid: sid, digest: digest, exp: exp, ct: ct)
         return (try! key.signature(for: msg)).rawRepresentation
     }
 }
@@ -30,8 +31,9 @@ private enum Fix {
     static func config(_ phone: RelayTestPhone?) -> RelayConfig { RelayConfig(secret: secret, phoneKey: phone?.publicKey) }
 
     static func pending(deadline: TimeInterval = 1300, state: PendingRequest.State = .waiting,
-                        sid: String = sid, digest: String = digest) -> [String: PendingRequest] {
-        [rid: PendingRequest(rid: rid, sid: sid, digest: digest, exp: exp, deadline: deadline, state: state)]
+                        sid: String = sid, digest: String = digest, ct: String = RelayVectors.ct)
+        -> [String: PendingRequest] {
+        [rid: PendingRequest(rid: rid, sid: sid, digest: digest, exp: exp, ct: ct, deadline: deadline, state: state)]
     }
 
     /// An ntfy stream line carrying `body` as its message.
@@ -47,8 +49,9 @@ private enum Fix {
     }
 
     static func signedLine(_ phone: RelayTestPhone, d: String = "allow", signedD: String? = nil, signedSid: String = sid,
-                           signedDigest: String = digest, p: String = pid) -> Data {
-        let sig = phone.sign(pid: pid, rid: rid, d: signedD ?? d, sid: signedSid, digest: signedDigest, exp: exp)
+                           signedDigest: String = digest, signedCt: String = RelayVectors.ct, p: String = pid) -> Data {
+        let sig = phone.sign(pid: pid, rid: rid, d: signedD ?? d, sid: signedSid, digest: signedDigest, exp: exp,
+                             ct: signedCt)
         return line(body(p: p, d: d, sig: Base64URL.encode(sig)))
     }
 }
@@ -121,6 +124,15 @@ private enum Fix {
         // The phone signed the request it was shown; the Mac's pending entry holds a different input.
         #expect(check(Fix.signedLine(phone), pending: Fix.pending(digest: other)) == .reject(.badSig))
         #expect(check(Fix.signedLine(phone, signedDigest: other)) == .reject(.badSig))
+    }
+
+    @Test func reSealedTextIsBadSig() {
+        // The phone signed what it was shown; the Mac sealed something else under the same rid.
+        let shown = contentDigest(Data("harmless".utf8))
+        #expect(check(Fix.signedLine(phone, signedCt: shown)) == .reject(.badSig))
+        #expect(check(Fix.signedLine(phone), pending: Fix.pending(ct: shown)) == .reject(.badSig))
+        #expect(check(Fix.signedLine(phone, signedCt: shown), pending: Fix.pending(ct: shown))
+                == .accept(rid: Fix.rid, decision: .allow))
     }
 
     @Test func changedExpiryIsBadSig() {
@@ -283,6 +295,17 @@ private enum Fix {
         #expect(RequestDetail.open(body, keys: keys) == detail())
     }
 
+    @Test func sealedCarriesTheDigestOfTheExactPlaintext() throws {
+        let sealed = try detail().sealed(keys: keys)
+        let plain = try RelayBox.open(sealed.box, key: keys.encKey, pid: keys.pid, kind: .req)
+        #expect(sealed.ct == contentDigest(plain))
+        #expect(RequestDetail.open(sealed.box, keys: keys) == detail())
+        // Different text under the same rid gets a different ct, so a reply for one cannot pass for the other.
+        #expect(try detail(show: "rm -rf build").sealed(keys: keys).ct != sealed.ct)
+        #expect(try detail().sealed(keys: keys).ct == sealed.ct)
+        #expect(throws: RelayError.tooLarge) { try detail(show: String(repeating: "a", count: 5000)).sealed(keys: keys) }
+    }
+
     @Test func requestDetailWireKeys() throws {
         let obj = try #require(JSONSerialization.jsonObject(with: detail().plaintext()) as? [String: Any])
         #expect(Set(obj.keys) == ["v", "t", "rid", "sid", "agent", "title", "where", "tool", "cat", "show",
@@ -334,33 +357,44 @@ private enum Fix {
         Fix.line(String(decoding: try hello.encoded(), as: UTF8.self), event: event)
     }
 
-    @Test func helloRoundTripYieldsThePhoneKey() throws {
+    static let nonce = Data(repeating: 9, count: 32)
+
+    @Test func helloRoundTripYieldsThePhoneKeyAndNonce() throws {
         let pub = RelayTestPhone().publicKey
-        let hello = try Hello.make(pid: keys.pid, phonePublicKey: pub, keys: keys)
+        let hello = try Hello.make(pid: keys.pid, phonePublicKey: pub, pairingNonce: Self.nonce, keys: keys)
         let parsed = try #require(Hello.parse(line: helloLine(hello)))
         #expect(parsed == hello)
-        #expect(parsed.phonePublicKey(keys: keys) == pub)
+        #expect(parsed.contents(keys: keys) == HelloContents(publicKey: pub, nonce: Self.nonce))
+        #expect(try hello.encoded().count < NtfyLine.maxBody)
     }
 
     @Test func helloRejections() throws {
         let pub = RelayTestPhone().publicKey
-        let hello = try Hello.make(pid: keys.pid, phonePublicKey: pub, keys: keys)
+        func make(_ key: Data, _ nonce: Data = Self.nonce) throws -> Hello {
+            try Hello.make(pid: keys.pid, phonePublicKey: key, pairingNonce: nonce, keys: keys)
+        }
+        let hello = try make(pub)
         #expect(Hello.parse(line: try helloLine(hello, event: "open")) == nil)
         #expect(Hello.parse(line: Data("junk".utf8)) == nil)
         #expect(Hello.parse(line: Fix.line(#"{"v":1,"t":"hello","p":"a","box":"b","x":1}"#)) == nil)
         #expect(Hello.parse(line: Fix.line(#"{"v":1,"t":"reply","p":"a","box":"b"}"#)) == nil)
 
-        // Another pairing's id, a tampered box, and a box that is not a public key all yield nothing.
+        // Another pairing's id, a tampered box, and a box that is not a key and nonce all yield nothing.
         let wrongPid = Hello(p: "0000000000000000", box: hello.box)
-        #expect(wrongPid.phonePublicKey(keys: keys) == nil)
-        #expect(Hello(p: keys.pid, box: String(hello.box.dropLast(2)) + "AA").phonePublicKey(keys: keys) == nil)
-        let short = try Hello.make(pid: keys.pid, phonePublicKey: Data(repeating: 4, count: 64), keys: keys)
-        #expect(short.phonePublicKey(keys: keys) == nil)
-        let offCurve = try Hello.make(pid: keys.pid, phonePublicKey: Data(repeating: 4, count: 65), keys: keys)
-        #expect(offCurve.phonePublicKey(keys: keys) == nil)
-        let notInner = Hello(p: keys.pid, box: try RelayBox.seal(Data(#"{"pub":1}"#.utf8), key: keys.encKey,
-                                                                   pid: keys.pid, kind: .hello))
-        #expect(notInner.phonePublicKey(keys: keys) == nil)
+        #expect(wrongPid.contents(keys: keys) == nil)
+        #expect(Hello(p: keys.pid, box: String(hello.box.dropLast(2)) + "AA").contents(keys: keys) == nil)
+        #expect(try make(Data(repeating: 4, count: 64)).contents(keys: keys) == nil)
+        #expect(try make(Data(repeating: 4, count: 65)).contents(keys: keys) == nil)
+        #expect(try make(pub, Data(repeating: 9, count: 31)).contents(keys: keys) == nil)
+        #expect(try make(pub, Data(repeating: 9, count: 33)).contents(keys: keys) == nil)
+        func inner(_ json: String) throws -> Hello {
+            Hello(p: keys.pid, box: try RelayBox.seal(Data(json.utf8), key: keys.encKey, pid: keys.pid, kind: .hello))
+        }
+        #expect(try inner(#"{"pub":1}"#).contents(keys: keys) == nil)
+        // A hello from before the nonce existed has no `n` and is refused.
+        #expect(try inner(#"{"pub":"\#(Base64URL.encode(pub))"}"#).contents(keys: keys) == nil)
+        #expect(try inner(#"{"pub":"\#(Base64URL.encode(pub))","n":"\#(Base64URL.encode(Self.nonce))","x":1}"#)
+            .contents(keys: keys) == nil)
     }
 
     // MARK: ack

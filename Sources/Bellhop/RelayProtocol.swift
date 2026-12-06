@@ -177,8 +177,21 @@ struct RequestDetail: Codable, Equatable {
         return data
     }
 
+    /// A sealed request and `ct`, the digest of the exact plaintext it holds. The coordinator
+    /// stores `ct` in `PendingRequest` and checks every reply against it.
+    struct Sealed: Equatable {
+        let box: String
+        let ct: String
+    }
+
+    func sealed(keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> Sealed {
+        let plain = try plaintext()
+        let box = try RelayBox.seal(plain, key: keys.encKey, pid: keys.pid, kind: .req, nonce: nonce)
+        return Sealed(box: box, ct: contentDigest(plain))
+    }
+
     func seal(keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> String {
-        try RelayBox.seal(plaintext(), key: keys.encKey, pid: keys.pid, kind: .req, nonce: nonce)
+        try sealed(keys: keys, nonce: nonce).box
     }
 
     static func parse(_ data: Data) -> RequestDetail? {
@@ -195,7 +208,13 @@ struct RequestDetail: Codable, Equatable {
     }
 }
 
-// MARK: - Hello (page to Mac; plan 3.3 step 3)
+// MARK: - Pairing messages (plan 3.3 steps 3 and 4)
+
+/// What the phone's hello carries: its public key and a fresh 32-byte nonce.
+struct HelloContents: Equatable {
+    let publicKey: Data
+    let nonce: Data
+}
 
 struct Hello: Codable, Equatable {
     var v = 1
@@ -203,11 +222,13 @@ struct Hello: Codable, Equatable {
     var p: String
     var box: String
 
-    private struct Inner: Codable { let pub: String }
+    private struct Inner: Codable { let pub: String; let n: String }
 
     /// What the page sends; used by tests and by the Mac when simulating a phone.
-    static func make(pid: String, phonePublicKey: Data, keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> Hello {
-        let inner = try StrictJSON.encode(Inner(pub: Base64URL.encode(phonePublicKey)))
+    static func make(pid: String, phonePublicKey: Data, pairingNonce: Data, keys: RelayKeys,
+                     nonce: AES.GCM.Nonce? = nil) throws -> Hello {
+        let inner = try StrictJSON.encode(Inner(pub: Base64URL.encode(phonePublicKey),
+                                                n: Base64URL.encode(pairingNonce)))
         let box = try RelayBox.seal(inner, key: keys.encKey, pid: pid, kind: .hello, nonce: nonce)
         return Hello(p: pid, box: box)
     }
@@ -221,15 +242,47 @@ struct Hello: Codable, Equatable {
         return h
     }
 
-    /// The phone's public key from a hello for this pairing, or nil if the pairing id differs, the
-    /// box does not open, or the key is not a valid P-256 point.
-    func phonePublicKey(keys: RelayKeys) -> Data? {
+    /// The phone's key and nonce from a hello for this pairing, or nil if the pairing id differs, the
+    /// box does not open, the key is not a valid P-256 point, or the nonce is not 32 bytes.
+    func contents(keys: RelayKeys) -> HelloContents? {
         guard p == keys.pid,
               let plain = try? RelayBox.open(box, key: keys.encKey, pid: keys.pid, kind: .hello),
-              let inner = StrictJSON.decode(Inner.self, from: plain, keys: ["pub"]),
+              let inner = StrictJSON.decode(Inner.self, from: plain, keys: ["pub", "n"]),
               let pub = Base64URL.decode(inner.pub), pub.count == 65,
-              (try? P256.Signing.PublicKey(x963Representation: pub)) != nil else { return nil }
-        return pub
+              (try? P256.Signing.PublicKey(x963Representation: pub)) != nil,
+              let nonce = Base64URL.decode(inner.n), nonce.count == PairingCode.nonceLength else { return nil }
+        return HelloContents(publicKey: pub, nonce: nonce)
+    }
+}
+
+/// The Mac's two messages to the page on the data topic, each its own box kind so neither can be
+/// read as a request: first the commitment (when the QR appears), then the reveal (after the hello).
+enum PairingHandshake {
+    private struct Commit: Codable { let c: String }
+    private struct Reveal: Codable { let n: String }
+
+    static func sealCommit(_ commitment: String, keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> String {
+        try RelayBox.seal(StrictJSON.encode(Commit(c: commitment)), key: keys.encKey, pid: keys.pid,
+                          kind: .commit, nonce: nonce)
+    }
+
+    static func openCommit(_ body: String, keys: RelayKeys) -> String? {
+        guard let plain = try? RelayBox.open(body, key: keys.encKey, pid: keys.pid, kind: .commit),
+              let c = StrictJSON.decode(Commit.self, from: plain, keys: ["c"]),
+              c.c.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+        return c.c
+    }
+
+    static func sealReveal(_ nMac: Data, keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> String {
+        try RelayBox.seal(StrictJSON.encode(Reveal(n: Base64URL.encode(nMac))), key: keys.encKey,
+                          pid: keys.pid, kind: .reveal, nonce: nonce)
+    }
+
+    static func openReveal(_ body: String, keys: RelayKeys) -> Data? {
+        guard let plain = try? RelayBox.open(body, key: keys.encKey, pid: keys.pid, kind: .reveal),
+              let r = StrictJSON.decode(Reveal.self, from: plain, keys: ["n"]),
+              let n = Base64URL.decode(r.n), n.count == PairingCode.nonceLength else { return nil }
+        return n
     }
 }
 
@@ -279,11 +332,12 @@ struct Reply: Codable, Equatable {
         return r
     }
 
-    /// The bytes the phone signs. `sid`, `digest` and `exp` never travel in the reply: the page takes
-    /// them from the decrypted request and the Mac from its own pending table.
+    /// The bytes the phone signs. `sid`, `digest`, `exp` and `ct` never travel in the reply: the page
+    /// takes them from the decrypted request (`ct` from the exact plaintext it opened) and the Mac
+    /// from its own pending table, so a reply verifies only for the text the Mac sealed.
     static func signedMessage(pid: String, rid: String, decision: String, sid: String, digest: String,
-                              exp: Int) -> Data {
-        Data("bellhop-reply-v1\n\(pid)\n\(rid)\n\(decision)\n\(sid)\n\(digest)\n\(exp)".utf8)
+                              exp: Int, ct: String) -> Data {
+        Data("bellhop-reply-v2\n\(pid)\n\(rid)\n\(decision)\n\(sid)\n\(digest)\n\(exp)\n\(ct)".utf8)
     }
 }
 
@@ -309,6 +363,7 @@ struct PendingRequest: Equatable {
     var sid: String
     var digest: String
     var exp: Int                           // Unix seconds; the value the phone signed
+    var ct: String                         // `contentDigest` of the sealed plaintext, from `RequestDetail.sealed`
     var deadline: TimeInterval             // `RelayClock.uptime` at which the request expires
     var state: State = .waiting
 }
@@ -336,7 +391,7 @@ enum ReplyVerifier {
               let raw = Base64URL.decode(reply.sig),
               let sig = try? P256.Signing.ECDSASignature(rawRepresentation: raw) else { return false }
         let message = Reply.signedMessage(pid: pid, rid: reply.rid, decision: reply.d, sid: entry.sid,
-                                          digest: entry.digest, exp: entry.exp)
+                                          digest: entry.digest, exp: entry.exp, ct: entry.ct)
         return key.isValidSignature(sig, for: message)
     }
 }

@@ -186,17 +186,23 @@ export async function sealBox(kEnc, pid, kind, plaintext, nonce = globalThis.cry
   return toBase64url(concat(nonce, sealed));
 }
 
-// Returns the plaintext as a string. Rejects if the box was altered, is for another pairing or
+// Returns the exact plaintext bytes. Rejects if the box was altered, is for another pairing or
 // another message kind, or is too short to hold a nonce and tag.
-export async function openBox(kEnc, pid, kind, body) {
+export async function openBoxBytes(kEnc, pid, kind, body) {
   const bytes = fromBase64url(body);
   if (bytes.length < 12 + 16) throw new Error("box too short");
-  const plain = await subtle().decrypt(
-    { name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: boxAad(pid, kind), tagLength: 128 },
-    kEnc,
-    bytes.slice(12),
+  return new Uint8Array(
+    await subtle().decrypt(
+      { name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: boxAad(pid, kind), tagLength: 128 },
+      kEnc,
+      bytes.slice(12),
+    ),
   );
-  return dec.decode(plain);
+}
+
+// The plaintext as a string (UTF-8, strictly decoded).
+export async function openBox(kEnc, pid, kind, body) {
+  return dec.decode(await openBoxBytes(kEnc, pid, kind, body));
 }
 
 // ---------- pairing ----------
@@ -213,32 +219,118 @@ export async function importPublicKey(raw) {
   return subtle().importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
 }
 
-// The hello object for topic-reply: {"v":1,"t":"hello","p":pid,"box":AES-GCM({"pub":...})}.
-export async function sealHello(kEnc, pid, publicKeyRaw, nonce) {
-  const plain = JSON.stringify({ pub: toBase64url(publicKeyRaw) });
+// The hello object for topic-reply:
+// {"v":1,"t":"hello","p":pid,"box":AES-GCM({"n":...,"pub":...})} (keys sorted, as Swift emits them). `nonce` pins the AES nonce in tests.
+export async function sealHello(kEnc, pid, publicKeyRaw, pairingNonce, nonce) {
+  const plain = JSON.stringify({ n: toBase64url(pairingNonce), pub: toBase64url(publicKeyRaw) });
   return { v: 1, t: "hello", p: pid, box: await sealBox(kEnc, pid, "hello", plain, nonce) };
 }
 
-// Six-digit comparison code: first four bytes, big-endian, of
-// SHA256("bellhop-sas-v1" || S || pub), modulo 1,000,000, zero-padded.
-export async function sas(secret, publicKeyRaw) {
+// ---------- pairing code (3.3 step 4) ----------
+// The Mac commits to a 32-byte nonce before it sees the phone's key, then reveals it. Neither
+// side can pick its half of the six digits after seeing the other's, so a holder of the QR who
+// controls the relay cannot search for a key that makes the codes agree.
+
+const PAIRING_NONCE_LENGTH = 32;
+
+export async function pairingCommitment(nMac) {
+  return sha256Hex(concat(enc.encode("bellhop-commit-v1"), nMac));
+}
+
+// Six digits: first four bytes, big-endian, of SHA256("bellhop-sas-v2" || nMac || nPhone || pub),
+// modulo 1,000,000, zero-padded.
+export async function pairingCode(nMac, nPhone, publicKeyRaw) {
+  if (nMac.length !== PAIRING_NONCE_LENGTH || nPhone.length !== PAIRING_NONCE_LENGTH || publicKeyRaw.length !== 65) {
+    throw new Error("bad pairing input");
+  }
   const digest = new Uint8Array(
-    await subtle().digest("SHA-256", concat(enc.encode("bellhop-sas-v1"), secret, publicKeyRaw)),
+    await subtle().digest("SHA-256", concat(enc.encode("bellhop-sas-v2"), nMac, nPhone, publicKeyRaw)),
   );
   const n = ((digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0;
   return String(n % 1_000_000).padStart(6, "0");
 }
 
-// ---------- reply and ack ----------
-
-export function replyMessage({ pid, rid, d, sid, digest, exp }) {
-  return `bellhop-reply-v1\n${pid}\n${rid}\n${d}\n${sid}\n${digest}\n${exp}`;
+export function sealCommit(kEnc, pid, commitment, nonce) {
+  return sealBox(kEnc, pid, "commit", JSON.stringify({ c: commitment }), nonce);
 }
 
-// Signs a decision. sid, digest and exp come from the decrypted request and are not sent;
-// the Mac checks the signature against its own copy. Returns the reply for topic-reply.
+export function sealReveal(kEnc, pid, nMac, nonce) {
+  return sealBox(kEnc, pid, "reveal", JSON.stringify({ n: toBase64url(nMac) }), nonce);
+}
+
+// Every distinct commitment on the data topic. Exactly one is acceptable.
+export async function readCommits(pairing, bodies) {
+  const found = new Set();
+  for (const body of bodies) {
+    if (body.trimStart().startsWith("{")) continue;
+    try {
+      const obj = JSON.parse(await openBox(pairing.kEnc, pairing.pid, "commit", body.trim()));
+      if (Object.keys(obj).length === 1 && /^[0-9a-f]{64}$/.test(obj.c)) found.add(obj.c);
+    } catch {
+      // Not a commitment for this pairing.
+    }
+  }
+  return found;
+}
+
+// The commitment to use, or why there is none: "none" yet, or "multiple" (more than one device
+// answered, so the pairing is abandoned).
+export async function chooseCommit(pairing, bodies) {
+  const found = await readCommits(pairing, bodies);
+  if (found.size === 0) return { error: "none" };
+  if (found.size > 1) return { error: "multiple" };
+  return { commit: [...found][0] };
+}
+
+// The revealed nonce of the first reveal on the topic: it must be 32 bytes and match `commit`.
+// `{nMac}` on success, `{error:"none"}` before any reveal, `{error:"mismatch"}` when it does not
+// check out (the pairing is abandoned).
+export async function findReveal(pairing, commit, bodies) {
+  for (const body of bodies) {
+    if (body.trimStart().startsWith("{")) continue;
+    let nMac;
+    try {
+      const obj = JSON.parse(await openBox(pairing.kEnc, pairing.pid, "reveal", body.trim()));
+      if (Object.keys(obj).length !== 1) continue;
+      nMac = fromBase64url(obj.n);
+    } catch {
+      continue;
+    }
+    if (nMac.length !== PAIRING_NONCE_LENGTH || (await pairingCommitment(nMac)) !== commit) {
+      return { error: "mismatch" };
+    }
+    return { nMac };
+  }
+  return { error: "none" };
+}
+
+// A pairing record is added only when no record for that pid exists: never an overwrite.
+export function canAddPairing(existingPids, pid) {
+  return !existingPids.includes(pid);
+}
+
+// The page refuses to run inside a frame: a framing page could click for the user. Cross-origin
+// access to window.top can throw, which also counts as framed.
+export function isFramed(win) {
+  try {
+    return win.top !== win.self;
+  } catch {
+    return true;
+  }
+}
+
+// ---------- reply and ack ----------
+
+export function replyMessage({ pid, rid, d, sid, digest, exp, ct }) {
+  return `bellhop-reply-v2\n${pid}\n${rid}\n${d}\n${sid}\n${digest}\n${exp}\n${ct}`;
+}
+
+// Signs a decision. sid, digest, exp and ct come from the decrypted request (ct is the SHA-256 of
+// its exact plaintext) and are not sent; the Mac checks the signature against its own copy.
+// Returns the reply for topic-reply.
 export async function signReply(privateKey, fields) {
   if (fields.d !== "allow" && fields.d !== "deny") throw new Error("decision must be allow or deny");
+  if (!/^[0-9a-f]{64}$/.test(fields.ct)) throw new Error("ct must be a SHA-256 hex digest");
   const sig = new Uint8Array(
     await subtle().sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, enc.encode(replyMessage(fields))),
   );
@@ -361,10 +453,14 @@ export async function poll(pairing, topic, since = "10m") {
 
 // Sorts data-topic bodies into requests that decrypt and acks that verify. A request is the bare
 // base64url box and nothing else (3.4): a body that starts with "{" can only be an ack, so a
-// wrapped request is ignored rather than parsed.
+// wrapped request is ignored rather than parsed. Each request carries `ct`, the SHA-256 of its
+// exact plaintext, which the reply signature covers. A rid that arrives with two different
+// plaintexts (someone holding the QR re-sealed it) is in `conflicts` and in neither map entry:
+// showing either text could mislead, so neither is shown.
 export async function sortData(pairing, bodies) {
   const requests = new Map();
   const acks = new Map();
+  const conflicts = new Set();
   for (const body of bodies) {
     if (body.trimStart().startsWith("{")) {
       try {
@@ -376,13 +472,18 @@ export async function sortData(pairing, bodies) {
       continue;
     }
     try {
-      const req = parseRequest(await openBox(pairing.kEnc, pairing.pid, "req", body.trim()));
+      const bytes = await openBoxBytes(pairing.kEnc, pairing.pid, "req", body.trim());
+      const req = parseRequest(dec.decode(bytes));
+      req.ct = await sha256Hex(bytes);
+      const seen = requests.get(req.rid);
+      if (seen && seen.ct !== req.ct) conflicts.add(req.rid);
       requests.set(req.rid, req);
     } catch {
       // Forged, altered or for another pairing: it does not decrypt, so it does not exist.
     }
   }
-  return { requests, acks };
+  for (const rid of conflicts) requests.delete(rid);
+  return { requests, acks, conflicts };
 }
 
 // Fetches the data topic and sorts it.
@@ -425,7 +526,8 @@ async function dbRun(mode, fn) {
   });
 }
 
-const savePairing = (record) => dbRun("readwrite", (s) => s.put(record));
+// `add`, never `put`: a record for an existing pid is refused, not overwritten.
+const addPairing = (record) => dbRun("readwrite", (s) => s.add(record));
 const allPairings = () => dbRun("readonly", (s) => s.getAll());
 const forgetPairing = (pid) => dbRun("readwrite", (s) => s.delete(pid));
 
@@ -470,53 +572,94 @@ function boot() {
     return showList(pairings);
   }
 
-  // ----- pairing (3.3 steps 2-4 and 6) -----
+  // ----- pairing (3.3 steps 2-6) -----
+  // Nothing is stored until the person confirms that the two numbers match.
+
+  const PAIR_POLLS = 8;
+  const PAIR_INTERVAL_MS = 1500;
 
   async function pair(route) {
     show("pairing");
     text("sas-code", "......");
     text("pair-status", "Pairing...");
-    $("pair-retry").hidden = true;
-    $("pair-steps").hidden = true;
+    for (const id of ["pair-retry", "pair-steps", "pair-confirm"]) $(id).hidden = true;
 
     const derived = await deriveAll(route.secret);
-    const keys = await generateSigningKey();
-    const publicRaw = await exportPublicKey(keys.publicKey);
-    const record = {
-      pid: derived.pid,
-      server: route.server,
-      token: route.token,
-      topics: derived.topics,
-      kEnc: derived.kEnc,
-      kAck: derived.kAck,
-      privateKey: keys.privateKey,
-      publicKey: keys.publicKey,
-      pairedAt: Date.now(),
-    };
-    await savePairing(record);
+    route.secret.fill(0);
     // The secret travels in the fragment: remove it from the address bar and history at once.
     history.replaceState(null, "", location.pathname + location.search);
 
-    const code = await sas(route.secret, publicRaw);
-    route.secret.fill(0);
-    text("sas-code", `${code.slice(0, 3)} ${code.slice(3)}`);
+    const existing = await allPairings().catch(() => []);
+    if (!canAddPairing(existing.map((p) => p.pid), derived.pid)) {
+      text("pair-status", "This Mac is already paired. Remove it first (Forget this Mac), then pair again.");
+      return;
+    }
 
-    const hello = await sealHello(derived.kEnc, derived.pid, publicRaw);
-    const send = async () => {
-      $("pair-retry").hidden = true;
-      text("pair-status", "Sending to your Mac...");
-      try {
-        await publish(record, record.topics.reply, hello);
-        text("pair-status", "Check that your Mac shows the same number, then press Confirm there.");
-        $("pair-steps").hidden = false;
-      } catch {
-        text("pair-status", "Could not reach the relay.");
-        $("pair-retry").hidden = false;
-      }
+    const keys = await generateSigningKey();
+    const publicRaw = await exportPublicKey(keys.publicKey);
+    const nPhone = globalThis.crypto.getRandomValues(new Uint8Array(32));
+    const link = {
+      pid: derived.pid, server: route.server, token: route.token, topics: derived.topics,
+      kEnc: derived.kEnc, kAck: derived.kAck,
     };
-    $("pair-retry").onclick = send;
+    const record = { ...link, privateKey: keys.privateKey, publicKey: keys.publicKey, pairedAt: Date.now() };
+    $("pair-retry").onclick = () => attempt();
     showNtfySteps(record);
-    await send();
+
+    const fail = (message, retry) => {
+      text("pair-status", message);
+      $("pair-retry").hidden = !retry;
+    };
+    const waitFor = async (find) => {
+      for (let i = 0; i < PAIR_POLLS; i++) {
+        const found = await find(await poll(link, link.topics.data, "5m"));
+        if (found.error !== "none") return found;
+        await sleep(PAIR_INTERVAL_MS);
+      }
+      return { error: "none" };
+    };
+
+    async function attempt() {
+      $("pair-retry").hidden = true;
+      try {
+        text("pair-status", "Waiting for your Mac...");
+        const chosen = await waitFor((bodies) => chooseCommit(link, bodies));
+        if (chosen.error === "multiple") return fail("More than one Mac answered. Start again from your Mac.", false);
+        if (chosen.error) return fail("Your Mac did not answer. Keep Bellhop's pairing sheet open.", true);
+
+        text("pair-status", "Sending to your Mac...");
+        await publish(link, link.topics.reply, await sealHello(derived.kEnc, derived.pid, publicRaw, nPhone));
+
+        text("pair-status", "Waiting for the code...");
+        const revealed = await waitFor((bodies) => findReveal(link, chosen.commit, bodies));
+        if (revealed.error === "mismatch") return fail("Your Mac's answer did not check out. Start again from your Mac.", false);
+        if (revealed.error) return fail("Your Mac did not answer. Keep Bellhop's pairing sheet open.", true);
+
+        const code = await pairingCode(revealed.nMac, nPhone, publicRaw);
+        text("sas-code", `${code.slice(0, 3)} ${code.slice(3)}`);
+        text("pair-status", "Does your Mac show the same number?");
+        $("pair-confirm").hidden = false;
+      } catch {
+        fail("Could not reach the relay.", true);
+      }
+    }
+
+    $("pair-match").onclick = async () => {
+      $("pair-confirm").hidden = true;
+      try {
+        await addPairing(record);
+      } catch {
+        return fail("This Mac is already paired. Remove it first (Forget this Mac), then pair again.", false);
+      }
+      text("pair-status", "Paired. Press Confirm on your Mac too.");
+      $("pair-steps").hidden = false;
+    };
+    $("pair-differ").onclick = () => {
+      $("pair-confirm").hidden = true;
+      text("sas-code", "......");
+      fail("Cancelled. Nothing was saved. Cancel on your Mac and start again.", false);
+    };
+    await attempt();
   }
 
   function showNtfySteps(record) {
@@ -548,17 +691,20 @@ function boot() {
     let failed = 0;
     for (const p of pairings) {
       try {
-        const { requests, acks } = await readData(p);
+        const { requests, acks, conflicts } = await readData(p);
         const now = Date.now() / 1000;
         for (const req of requests.values()) {
           if (acks.has(req.rid) || req.exp <= now) continue;
           shown.push({ pairing: p, req });
         }
+        for (const rid of conflicts) {
+          if (!acks.has(rid)) shown.push({ pairing: p, conflict: rid });
+        }
       } catch {
         failed += 1;
       }
     }
-    shown.sort((a, b) => a.req.exp - b.req.exp);
+    shown.sort((a, b) => (a.req?.exp ?? Infinity) - (b.req?.exp ?? Infinity));
     renderList(shown, pairings);
     text("list-status", failed ? "Could not reach the relay for some Macs." : "");
     $("list-empty").hidden = shown.length > 0 || failed > 0;
@@ -570,8 +716,17 @@ function boot() {
   function renderList(items, pairings) {
     const ul = $("pending");
     ul.replaceChildren();
-    for (const { pairing, req } of items) {
+    for (const { pairing, req, conflict } of items) {
       const li = document.createElement("li");
+      if (conflict) {
+        // Two different texts arrived for one request: neither is shown, and it cannot be answered.
+        const note = document.createElement("span");
+        note.className = "row-sub";
+        note.textContent = "Conflicting request. Answer it on your Mac.";
+        li.append(note);
+        ul.append(li);
+        continue;
+      }
       const open = document.createElement("button");
       open.type = "button";
       open.className = "row";
@@ -609,7 +764,11 @@ function boot() {
     text("list-status", "Looking for that request...");
     for (const p of pairings) {
       try {
-        const { requests, acks } = await readData(p);
+        const { requests, acks, conflicts } = await readData(p);
+        if (conflicts.has(rid)) {
+          await showList(pairings);
+          return text("list-status", "Conflicting request. Answer it on your Mac.");
+        }
         const req = requests.get(rid);
         if (req && !acks.has(rid) && req.exp > Date.now() / 1000) return showRequest(p, req, pairings);
       } catch {
@@ -677,7 +836,7 @@ function boot() {
       text("req-result", "Sending...");
       try {
         const reply = await signReply(pairing.privateKey, {
-          pid: pairing.pid, rid: req.rid, d, sid: req.sid, digest: req.digest, exp: req.exp,
+          pid: pairing.pid, rid: req.rid, d, sid: req.sid, digest: req.digest, exp: req.exp, ct: req.ct,
         });
         await publish(pairing, pairing.topics.reply, reply);
       } catch {
@@ -712,6 +871,8 @@ function boot() {
     text("req-result", "No confirmation from your Mac");
   }
 
+  // A framing page could click for the user: refuse to run at all.
+  if (isFramed(globalThis)) return show("unsupported");
   addEventListener("hashchange", start);
   start().catch(() => show("bad-link"));
 }

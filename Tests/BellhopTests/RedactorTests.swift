@@ -56,6 +56,68 @@ struct RedactorTests {
                  input: "/Users/x/proj/" + randomish + "/file", secret: randomish),
     ]
 
+    static let hex64 = String(repeating: "a1b2c3d4", count: 8)
+    static let hex96 = String(repeating: "0f1e2d3c", count: 12)
+
+    static let moreShapes: [Positive] = [
+        Positive(name: "GitLab token", input: "export X=" + fake("glpat-", "Ab3d", count: 5),
+                 secret: fake("glpat-", "Ab3d", count: 5)),
+        Positive(name: "GitLab token in a header", input: "curl -H PRIVATE-TOKEN:" + fake("glpat-", "Zx9_", count: 5),
+                 secret: fake("glpat-", "Zx9_", count: 5)),
+        Positive(name: "Slack webhook", input: "post to https://hooks." + "slack.com/services/T0123ABCD/B0123ABCD/abcdEFGH1234ijklMNOP now",
+                 secret: "T0123ABCD/B0123ABCD/abcdEFGH1234ijklMNOP"),
+        Positive(name: "Slack workflow webhook", input: "https://hooks." + "slack.com/workflows/T0123ABCD/A0123/456/abcdEFGH",
+                 secret: "T0123ABCD/A0123/456/abcdEFGH"),
+        Positive(name: "Discord webhook", input: "https://discord." + "com/api/webhooks/123456789012345678/abcDEF_ghi-JKL123",
+                 secret: "123456789012345678/abcDEF_ghi-JKL123"),
+        Positive(name: "discordapp webhook", input: "https://discordapp." + "com/api/v10/webhooks/123456789012345678/abcDEF_ghi-JKL123",
+                 secret: "abcDEF_ghi-JKL123"),
+        Positive(name: "curl -u user:pass", input: "curl -u alice:s3cretpw https://x.test", secret: "s3cretpw"),
+        Positive(name: "curl -u=user:pass", input: "curl -u=alice:s3cretpw https://x.test", secret: "s3cretpw"),
+        Positive(name: "curl --user user:pass", input: "curl --user alice:s3cretpw https://x.test", secret: "s3cretpw"),
+        Positive(name: "curl --user=user:pass", input: "curl --user=alice:s3cretpw https://x.test", secret: "s3cretpw"),
+        Positive(name: "curl -u quoted", input: "curl -u 'alice:s3cretpw' https://x.test", secret: "s3cretpw"),
+        Positive(name: "--password value", input: "tool --password hunter2pw --verbose", secret: "hunter2pw"),
+        Positive(name: "--password=value", input: "tool --password=hunter2pw --verbose", secret: "hunter2pw"),
+        Positive(name: "mysql -p<pw>", input: "mysql -u root -phunter2pw mydb", secret: "hunter2pw"),
+        Positive(name: "64 hex", input: "key " + hex64 + " end", secret: hex64),
+        Positive(name: "96 hex", input: hex96, secret: hex96),
+        Positive(name: "0x 64 hex", input: "key=0x" + hex64 + ";", secret: hex64),
+        Positive(name: "0X 64 hex upper", input: "0X" + hex64.uppercased(), secret: hex64.uppercased()),
+        Positive(name: "hex in a flag", input: "--key " + hex64, secret: hex64),
+    ]
+
+    @Test("each shape the review added is found and removed", arguments: moreShapes)
+    func findsMore(_ p: Positive) {
+        let result = Redactor.scrub(p.input)
+        #expect(result.hits >= 1, "\(p.name)")
+        #expect(!result.text.contains(p.secret), "\(p.name)")
+        #expect(result.text.contains(Redactor.mask), "\(p.name)")
+    }
+
+    @Test("commands and hex that are not credentials are left alone", arguments: [
+        "git push -u origin main", "git branch -u origin/main", "curl -u alice https://x.test", "ls -p", "find . -print",
+        "find . -perm 755 -prune", "find . -path ./x -prune", "npm install --save-dev x", "lsof -p 123",
+        "tail -n 5 -p", "tool --password", "tool --password --verbose",
+        "9fceb02d0ae598e95dc970b74767f19372d61af8",       // a 40-character git commit
+        "0x" + String(repeating: "ab", count: 31),         // 62 hex digits
+        String(repeating: "a1b2c3d", count: 9),            // 63 hex digits
+        "#ff8800", "deadbeef", "0xdeadbeef",
+        "https://hooks.example.test/services/a/b/c", "https://discord.com/channels/123/456",
+    ])
+    func moreLeavesAlone(_ text: String) {
+        let result = Redactor.scrub(text)
+        #expect(result.hits == 0, "\(text)")
+        #expect(result.text == text, "\(text)")
+    }
+
+    @Test("a hex run is not found inside a longer word")
+    func hexRunBoundaries() {
+        #expect(Redactor.scrub("x" + RedactorTests.hex64).hits == 0)
+        #expect(Redactor.scrub(RedactorTests.hex64 + "g").hits == 0)
+        #expect(Redactor.scrub(RedactorTests.hex64).hits == 1)
+    }
+
     @Test("each pattern in 3.4 is found and removed", arguments: positives)
     func finds(_ p: Positive) {
         let result = Redactor.scrub(p.input)

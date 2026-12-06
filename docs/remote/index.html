@@ -39,10 +39,14 @@
   <!-- Pairing: comparison code, then the ntfy setup steps (3.3 steps 3, 4, 6). -->
   <section id="pairing" hidden>
     <h2>Pairing</h2>
-    <p class="muted">Your Mac should show this number. Press Confirm there only if it matches.</p>
+    <p class="muted">Your Mac should show this same number. Nothing is saved until you say they match.</p>
     <p id="sas-code" class="code" aria-live="polite">......</p>
     <p id="pair-status" class="status" role="status"></p>
     <button id="pair-retry" type="button" class="btn neutral" hidden>Try again</button>
+    <div id="pair-confirm" hidden>
+      <button id="pair-match" type="button" class="btn accent">They match</button>
+      <button id="pair-differ" type="button" class="btn neutral">They differ</button>
+    </div>
 
     <div id="pair-steps" hidden>
       <h3>Get alerts</h3>

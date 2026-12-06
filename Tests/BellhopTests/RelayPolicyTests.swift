@@ -114,6 +114,126 @@ struct ApprovalGateTests {
         #expect(evaluate(request("apply_patch", ["command": 5], agent: "codex")) == .no(.malformed))
     }
 
+    @Test("apply_patch headers cannot hide behind CRLF, indentation or odd spacing", arguments: [
+        // CRLF line endings: Swift reads "\r\n" as one Character, so a split on "\n" misses them
+        "*** Begin Patch\r\n*** Update File: ok.swift\r\n*** Update File: ../outside.swift\r\n*** End Patch",
+        "*** Begin Patch\r\n*** Add File: /etc/hosts\r\n+x\r\n*** End Patch",
+        "*** Begin Patch\r\n*** Update File: a.swift\r\n*** Move to: ../elsewhere/a.swift\r\n*** End Patch",
+        // indented headers
+        "*** Begin Patch\n  *** Add File: ../x.swift\n+x\n*** End Patch",
+        "*** Begin Patch\n\t*** Delete File: /etc/hosts\n*** End Patch",
+        "*** Begin Patch\n *** Update File: ../x\n*** End Patch",
+        // trailing whitespace and carriage returns around the path are trimmed, not trusted
+        "*** Update File: ../x.swift \r\n",
+        "*** Update File:   ../x.swift\t\n",
+    ])
+    func patchHeadersAreFound(_ patch: String) {
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.outsideProject),
+                "\(patch.debugDescription)")
+    }
+
+    @Test("apply_patch with a protected target is refused whatever the line ending")
+    func patchProtectedCRLF() {
+        let patch = "*** Begin Patch\r\n*** Update File: ok.swift\r\n*** Update File: .git/config\r\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.protectedPath))
+        let indented = "*** Begin Patch\n   *** Update File: CLAUDE.md\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": indented], agent: "codex")) == .no(.protectedPath))
+    }
+
+    @Test("apply_patch refuses any line with *** that is not exactly a header", arguments: [
+        "*** Begin Patch\n*** Update File:a.swift\n*** End Patch",
+        "*** Begin Patch\n*** update file: a.swift\n*** End Patch",
+        "*** Begin Patch\n***Update File: a.swift\n*** End Patch",
+        "*** Begin Patch\n*** Add File: a.swift *** Add File: ../x\n*** End Patch",
+        "*** Begin Patch\n*** Rename File: a.swift\n*** End Patch",
+        "*** Begin Patch\n*** Update File: a.swift\n+text *** Add File: ../x\n*** End Patch",
+        "*** Begin Patch\n*** Add File: \n*** End Patch",
+        "*** Begin Patch\n*** Update File: a.swift\r*** Add File: ../x\n*** End Patch",
+        "*** Begin Patch\n***\n*** End Patch",
+    ])
+    func patchStrayStars(_ patch: String) {
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.malformed),
+                "\(patch.debugDescription)")
+    }
+
+    @Test("apply_patch with CRLF and well-formed in-project headers stays eligible and checks every target")
+    func patchCRLFEligible() {
+        let patch = "*** Begin Patch\r\n*** Update File: src/a.swift\r\n@@\r\n-x\r\n+y\r\n  *** Add File: src/b.swift\r\n"
+            + "+z\r\n*** End of File\r\n*** End Patch\r\n"
+        let result = evaluate(request("apply_patch", ["command": patch], agent: "codex"))
+        guard case .eligible(.edit, let show) = result else { Issue.record("got \(result)"); return }
+        #expect(show.hasPrefix("apply_patch /Users/tester/work/proj/src/a.swift, /Users/tester/work/proj/src/b.swift\n"))
+    }
+
+    @Test("an Edit that replaces every occurrence says so; MultiEdit says it per edit")
+    func replaceAllIsShown() {
+        func show(_ input: [String: Any], tool: String = "Edit") -> String? {
+            guard case .eligible(_, let text) = evaluate(request(tool, input)) else { return nil }
+            return text
+        }
+        let one = show(["file_path": "a.swift", "old_string": "a", "new_string": "b"])
+        #expect(one?.contains("--- replace\na") == true && one?.contains("every occurrence") == false)
+        let off = show(["file_path": "a.swift", "old_string": "a", "new_string": "b", "replace_all": false])
+        #expect(off == one)
+        let all = show(["file_path": "a.swift", "old_string": "a", "new_string": "b", "replace_all": true])
+        #expect(all?.contains("--- replace (every occurrence)\na\n--- with\nb") == true)
+        let multi = show(["file_path": "a.swift", "edits": [
+            ["old_string": "x", "new_string": "y", "replace_all": true], ["old_string": "p", "new_string": "q"],
+        ]], tool: "MultiEdit")
+        #expect(multi?.contains("--- replace (every occurrence)\nx") == true)
+        #expect(multi?.contains("--- replace\np") == true)
+        #expect(evaluate(request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b",
+                                           "replace_all": "yes"])) == .no(.malformed))
+        #expect(evaluate(request("MultiEdit", ["file_path": "a.swift", "edits": [
+            ["old_string": "x", "new_string": "y", "replace_all": 5]]])) == .no(.malformed))
+    }
+
+    @Test("a Grep whose glob names a protected file or folder is refused", arguments: [
+        ".env", ".env*", "*.env", "**/.env.local", ".git/**", "**/.git/config", ".ssh/*", "*.pem", "**/*.key",
+        "id_rsa*", "**/id_*", "CLAUDE.md", "AGENTS.md", ".github/**", "**/.aws/credentials", ".claude/**",
+        "node_modules/.bin/*", "**/{.env,.git}/*", "*.{pem,key}", ".npmrc", ".ZSHRC", "*/.GNUPG/*",
+    ])
+    func grepGlobProtected(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a Grep with an ordinary glob stays eligible", arguments: [
+        "*.swift", "**/*.md", "src/**", "*.{swift,m}", "Sources/**/*.swift", "Tests/*Tests.swift", "!vendor/**",
+        "**/valid_*.swift",
+    ])
+    func grepGlobOrdinary(_ glob: String) {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob]))), "\(glob)")
+    }
+
+    @Test("a glob with unbalanced braces or too many alternatives is refused, balanced ones are expanded")
+    func grepGlobBraces() {
+        func verdict(_ glob: String) -> Eligibility { evaluate(request("Grep", ["pattern": "x", "glob": glob])) }
+        for glob in ["*.{swift", "{a,b", "a{", "{{a,b}", "{a,b}}x,{", String(repeating: "{a,b}", count: 7)] {
+            #expect(verdict(glob) == .no(.protectedPath), "\(glob)")
+        }
+        #expect(isEligible(verdict(String(repeating: "{a,b}", count: 6))))
+        #expect(isEligible(verdict("{src,Sources}/**/*.{swift,m}")))
+        #expect(isEligible(verdict("a,b")))                       // a literal comma outside braces
+        #expect(isEligible(verdict("{a,{b,c}}.swift")))           // nested braces
+        #expect(verdict("{src,{.git,lib}}/**") == .no(.protectedPath))
+        #expect(verdict("src/{a,b}/{c,.env}") == .no(.protectedPath))
+    }
+
+    @Test("an apply_patch target with a control character is malformed")
+    func patchControlCharacter() {
+        for bad in ["a.swift\u{1}b", "a.swift\u{7f}", "a\u{0}.swift"] {
+            let patch = "*** Begin Patch\n*** Update File: \(bad)\n*** End Patch"
+            #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.malformed), "\(bad.debugDescription)")
+        }
+    }
+
+    @Test("a Grep glob that is not a string is malformed")
+    func grepGlobType() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": 5])) == .no(.malformed))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": ["*.swift"]])) == .no(.malformed))
+    }
+
     @Test("shell and net run only when their switch is on")
     func categoriesOptIn() {
         #expect(evaluate(request("Bash", ["command": "swift build"]), config(shell: false)) == .no(.categoryOff))
@@ -308,7 +428,10 @@ struct ApprovalPathTests {
         #expect(edit(".github/workflows/ci.yml", links: links) == .no(.protectedPath))
     }
 
-    @Test("cwd that is too broad is refused", arguments: ["/", "/Users/tester", "/Users/tester/", "/Users/tester/proj", "relative/dir", ""])
+    @Test("cwd that is too broad is refused", arguments: [
+        "/", "/Users", "/Users/", "/Users/tester", "/Users/tester/", "/Users/tester/proj", "relative/dir", "",
+        "/Users/tester/work/..", "/Users/tester/work/../../../",
+    ])
     func badCwd(_ cwd: String) {
         #expect(edit("a.swift", cwd: cwd) == .no(.badCwd), "\(cwd)")
     }
@@ -317,6 +440,48 @@ struct ApprovalPathTests {
     func badCwdViaSymlink() {
         #expect(edit("a.swift", cwd: "/tmp/linkhome", links: ["/tmp/linkhome": home]) == .no(.badCwd))
         #expect(edit("a.swift", cwd: "/tmp/linkchild", links: ["/tmp/linkchild": "\(home)/proj"]) == .no(.badCwd))
+    }
+
+    @Test("a cwd above home is refused even when it is reached through a symlink")
+    func ancestorViaSymlink() {
+        #expect(edit("a.swift", cwd: "/tmp/up", links: ["/tmp/up": "/Users"]) == .no(.badCwd))
+        #expect(edit("a.swift", cwd: "/tmp/root", links: ["/tmp/root": "/"]) == .no(.badCwd))
+        // A home that is itself a link: its real location counts as home too.
+        let links = [home: "/Volumes/data/tester"]
+        #expect(edit("a.swift", cwd: "/Volumes/data", links: links) == .no(.badCwd))
+        #expect(edit("a.swift", cwd: "/Volumes", links: links) == .no(.badCwd))
+    }
+
+    @Test("a sibling of an ancestor of home is fine")
+    func notAnAncestor() {
+        #expect(isEligible(edit("a.swift", cwd: "/Users/other/code/proj")))
+        #expect(isEligible(edit("a.swift", cwd: "/Users/testerx/code/proj")))
+        #expect(isEligible(edit("a.swift", cwd: "/opt/code/proj")))
+    }
+
+    @Test("home's Library and the other protected locations are protected whatever the project", arguments: [
+        "/Users/tester/Library/Application Support/Proj", "/Users/tester/Library/Mobile Documents/x",
+        "/Users/tester/library/Caches/x", "/Users/tester/.ssh/keys/x", "/Users/tester/.claude/projects/x",
+        "/Users/tester/.codex/work/x",
+    ])
+    func projectInsideProtectedLocation(_ cwd: String) {
+        #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Read", ["file_path": "a.swift"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+    }
+
+    @Test("an absolute path into Library or a protected location is outside the project", arguments: [
+        "/Users/tester/Library/Preferences/x.plist", "/Users/tester/Library", "/Users/tester/.ssh/config",
+        "/Users/tester/.claude/settings.json", "/Users/tester/.codex/config.toml",
+    ])
+    func absoluteIntoProtectedLocation(_ path: String) {
+        #expect(edit(path) == .no(.outsideProject), "\(path)")
+        #expect(evaluate(request("Read", ["file_path": path])) == .no(.outsideProject), "\(path)")
+    }
+
+    @Test("a symlink in the project that points into Library is refused")
+    func symlinkIntoLibrary() {
+        let links = ["\(project)/lib": "\(home)/Library/Preferences"]
+        #expect(edit("lib/x.plist", links: links) == .no(.outsideProject))
     }
 
     @Test("a grandchild of home is fine")
@@ -423,7 +588,7 @@ struct ShellDenylistTests {
         "rm -rf .build", "rm build/*.o", "echo hi > out.txt", "echo hi >> logs/out.txt",
         "swift build 2>&1 | tail -20", "make > /dev/null 2>&1", "chmod +x scripts/test.sh",
         "chmod -R u+w .", "FOO=1 swift build", "npm run lint && npm test", "cat Package.swift | head",
-        "grep -rn 'sync' Sources", "mkdir -p build/out",
+        "grep -rn sync Sources", "mkdir -p build/out",
     ])
     func eligible(_ command: String) {
         #expect(bash(command) == .eligible(.shell, command), "\(command)")
@@ -470,12 +635,12 @@ struct ShellDenylistTests {
     func quotes() {
         #expect(bash("rm -rf \"/tmp/x\"") == .no(.denylist))
         #expect(bash("echo x > \"/tmp/x\"") == .no(.denylist))
-        #expect(isEligible(bash("echo x > \"out.txt\"")))
+        #expect(bash("echo x > \"out.txt\"") == .no(.denylist))
     }
 
     @Test("words that only contain a denied word are fine", arguments: [
         "swift build --disable-sandbox", "make sync", "ls src/ssh.swift", "echo concurrent", "git commit -m wip",
-        "cat Sources/Bellhop/security.swift", "./scripts/test.sh unit",
+        "cat Sources/Bellhop/security.swift", "make test",
     ])
     func substrings(_ command: String) {
         #expect(isEligible(bash(command)), "\(command)")
@@ -487,9 +652,8 @@ struct ShellDenylistTests {
         "echo x | tee out.txt", "echo x | tee -a logs/out.txt", "echo x | tee", "install -m 755 a.sh bin/a.sh",
         "install -d build/out", "rsync -a src/ backup/", "rsync -a --exclude=*.o src/ backup/",
         "dd if=/dev/zero of=build/blob bs=1k count=1", "dd of=out.bin", "dd if=/etc/hosts of=out.txt",
-        "find . -name '*.o' -delete", "find . -exec rm {} \\;", "find src -type f -exec grep foo {} +",
-        "find . \\( -name a -o -name b \\) -delete", "find . -fprint found.txt", "find / -name x",
-        "find /tmp -name x", "(mv a b)", "mkdir out && { cp a out; }", "echo x >| out.txt", "echo x >& out.txt",
+        "find . -name *.o -delete", "find src -type f -delete", "find . -fprint found.txt", "find / -name x",
+        "find /tmp -name x", "mkdir out && cp a out", "echo x >| out.txt", "echo x >& out.txt",
         "make 2>&1", "make >&2", "echo x >&-",
     ])
     func writesInside(_ command: String) {
@@ -555,15 +719,154 @@ struct ShellDenylistTests {
     @Test("plain git, a bare env or time, and look-alikes stay eligible", arguments: [
         "git status", "git diff HEAD~1", "git -C sub status", "git --no-pager log", "git commit -c HEAD",
         "git log --exec-path-ish", "env", "env -i", "env FOO=1", "env A=1 B=2", "time", "rsync -a --exclude=x src/ dst/",
-        "rsync -a --delete src/ dst/", "rsync -avz src/ dst/", "bash script.sh", "sh ./run.sh", "bash --version",
-        "zsh --no-rcs", "echo xargs", "echo exec", "ls nohup.out", "cat time.txt", "swift test --filter time",
+        "rsync -a --delete src/ dst/", "rsync -avz src/ dst/", "bash --version",
+        "zsh --no-rcs", "bash", "sh", "source", ".", "echo xargs", "echo exec", "ls nohup.out", "cat time.txt", "swift test --filter time",
     ])
     func notRunners(_ command: String) {
         #expect(isEligible(bash(command)), "\(command)")
     }
 
+    @Test("syntax that hides what runs is refused outright", arguments: [
+        // quote characters, including mid-word
+        "r\"\"m -rf out", "c'u'rl x", "echo 'hi'", "echo \"hi\"", "git commit -m 'msg'", "ls \"a b\"", "'rm' x",
+        "echo x > 'out.txt'", "su''do ls",
+        // backslash
+        "\\rm out", "cu\\rl x", "echo a\\ b", "r\\m x",
+        // dollar and substitution
+        "echo $HOME", "echo ${IFS}", "echo $0", "echo $((1+1))", "echo $(whoami)", "echo `whoami`", "ls $PWD", "rm $X",
+        "$HOME/bin/tool", "echo $'a'", "echo $\"a\"",
+        // line breaks
+        "swift build\r\nrm -rf out", "swift build\nrm -rf out", "ls\rsudo ls", "ls\r", "ls\n", "swift build\r\n",
+        // grouping: subshells, functions, groups, process substitution
+        "(ls)", "(cd /; rm x)", "f(){ rm /x; }; f", "f () { ls; }", "{ ls; }", "{ ls; } > out.txt", "ls > >(tee x)",
+        "cat <(ls)", "ls ()", "ls {a,b}", "echo }", "echo {",
+        // here-documents and here-strings
+        "cat <<EOF", "cat <<< x", "cat << x", "python3 - <<X",
+    ])
+    func hidingSyntax(_ command: String) {
+        #expect(bash(command) == .no(.denylist), "\(command.debugDescription)")
+    }
+
+    @Test("a change of directory is refused wherever it appears", arguments: [
+        "cd ..", "cd .. && rm -rf x", "cd /tmp; ls", "ls; cd /", "true && cd /", "cd", "pushd /tmp", "popd",
+        "ls | cd x", "echo a || cd /", "ls & cd /", "swift build && cd .. && ls",
+    ])
+    func directoryChange(_ command: String) {
+        #expect(bash(command) == .no(.denylist), "\(command)")
+    }
+
+    @Test("an interpreter handed its program on the command line is refused", arguments: [
+        "python -c x", "python3 -c x", "python3.12 -c x", "python -Sc x", "python3 -c1", "python3 -I -c x", "pypy3 -c x",
+        "perl -e x", "perl -E x", "perl -pe x", "perl -lane x", "perl -i -pe x", "perl5.36 -e x", "ruby -e x", "ruby3.2 -e x",
+        "node -e x", "node -p x", "node --eval x", "node --print x", "node --eval=x", "node -pe x", "nodejs -e x",
+        "bun -e x", "php -r x", "php8.3 -r x", "php -R x", "php -B x", "lua -e x", "lua5.4 -e x", "luajit -e x",
+        "awk 1 file", "awk -F: x file", "gawk 1 file", "mawk 1 file", "nawk 1 file", "awk -e 1", "awk -f prog.awk -e 1",
+        "awk -f prog.awk file", "awk -f prog.awk -v x=1 file", "gawk --file prog.awk file", "echo hi | awk -f p.awk",
+        "/usr/bin/python3 -c x", "/usr/bin/perl -e x", "./node_modules/.bin/node -e x", "PYTHONPATH=. python3 -c x",
+        "true && python3 -c x", "make; node -e x", "echo hi | python3 -c x", "command python3 -c x",
+        "find . -name a -exec python3 -c x", "swift build && perl -e x", "osascript -e x",
+    ])
+    func inlineInterpreter(_ command: String) {
+        #expect(bash(command) == .no(.denylist), "\(command)")
+    }
+
+    @Test("an interpreter running a file, and look-alike names, stay eligible", arguments: [
+        "python3 -V", "python3 --version", "node -v", "node --version", "perl -v", "ruby -v", "php -v", "lua -v",
+        "bun --version", "deno --version", "ls cdrom", "echo cdx", "cat script.cd", "ls pythonic", "cat perl.txt", "ls awkward", "swift build -c release",
+    ])
+    func runningAFile(_ command: String) {
+        #expect(isEligible(bash(command)), "\(command)")
+    }
+
+    @Test("a shell or source given a file, and a program invoked by path in the project, are refused", arguments: [
+        "sh script.sh", "bash script.sh", "bash -x script.sh", "bash -e -u script.sh", "zsh run.zsh", "dash x", "ksh x",
+        "fish x.fish", "bash ./x", "sh -e x.sh", "/bin/bash x", "/bin/sh x.sh", "true && bash x.sh", "command bash x",
+        "make; sh x", "echo a | sh x",
+        "source env.sh", ". env.sh", ". ./env.sh", "source ./env.sh", "true && . x", "/usr/bin/source x",
+        "./run.sh", "./scripts/test.sh unit", "scripts/test.sh", "./a.out", "../tool", "../../x/y.sh", "bin/run",
+        "./node_modules/.bin/eslint", "command ./x", "FOO=1 ./x", "true && ./x", "echo hi | ./x", "make && ./build/app",
+        "/Users/tester/work/proj/build/app", "/Users/tester/work/proj/./x", "~/work/proj/run.sh", "build/x.sh arg",
+    ])
+    func projectFilesAreNotRun(_ command: String) {
+        #expect(bash(command) == .no(.denylist), "\(command)")
+    }
+
+    @Test("a program at an absolute path outside the project, a bare shell and task runners stay eligible", arguments: [
+        "/usr/bin/swift build", "/bin/ls -la", "/usr/bin/git status", "/opt/homebrew/bin/node --version", "~/.cargo/bin/cargo build",
+        "bash", "sh", "bash --version", "zsh --version", "source", ".", "swift build", "swift test --filter Foo",
+        "make", "make test", "make -j4 all", "npm test", "npm run build", "npm run lint -- --fix", "yarn test", "yarn build",
+        "pnpm lint", "pnpm run build", "cargo build", "cargo test", "gradle test", "xcodebuild test",
+        "git status && make test", "ls -la scripts", "cat scripts/test.sh",
+    ])
+    func taskRunners(_ command: String) {
+        #expect(isEligible(bash(command)), "\(command)")
+    }
+
+    @Test("sed that executes, writes, reads a program file or edits outside the project is refused", arguments: [
+        // `s` flags e and w
+        "sed s/a/b/e file", "sed s/a/b/w out.txt", "sed s/a/b/gw out", "sed s/a/b/ge", "sed s,a,b,e file", "sed s#a#b#e file",
+        "sed s/a/b/pe file", "sed s/a/b/2w out file",
+        // e and w commands, addressed or not
+        "sed e file", "sed ecmd", "sed 1e", "sed 1ecmd file", "sed /x/ecmd file", "sed $ecmd file", "sed 1,3w out file",
+        "sed w out file", "sed wout file", "sed 2!w out file", "sed /a/,/b/w out file",
+        // through -e and --expression, clustered or not
+        "sed -e s/a/b/e file", "sed --expression=s/a/b/e file", "sed --expression s/a/b/e file", "sed -ne s/a/b/e file",
+        "sed -es/a/b/e file", "sed -n -e 1p -e e file", "sed -e 1p -e wout file",
+        // a program file
+        "sed -f script.sed file", "sed -nf script.sed file", "sed --file=script.sed file", "sed --file script.sed file",
+        // in-place edits of a path outside the project
+        "sed -i s/a/b/ /etc/hosts", "sed -i.bak s/a/b/ ../x", "sed -ni s/a/b/ /tmp/x", "sed --in-place s/a/b/ /tmp/x",
+        "sed --in-place=.bak s/a/b/ /tmp/x", "sed -i s/a/b/ in.txt /tmp/x", "sed -i -e s/a/b/ /tmp/x",
+        "sed -i -- s/a/b/ /tmp/x", "sed -Ei s/a/b/ ~/x", "sed -i s/a/b/ ../../x", "/usr/bin/sed -i s/a/b/ /tmp/x",
+        "gsed -i s/a/b/ /tmp/x", "echo a | sed -i s/a/b/ /tmp/x", "FOO=1 sed s/a/b/e x",
+    ])
+    func riskySed(_ command: String) {
+        #expect(bash(command) == .no(.denylist), "\(command)")
+    }
+
+    @Test("ordinary sed, and in-place sed inside the project, stay eligible", arguments: [
+        "sed -n 1,5p README.md", "sed s/a/b/ file", "sed s/a/b/g file", "sed s/a/b/gI file", "sed -n /foo/p file",
+        "sed -e s/a/b/ -e s/c/d/ file", "sed -E s/a+/b/g file", "sed --expression=s/a/b/ file", "sed -n -e 1p file",
+        "sed -ne 1p file", "sed -n 1p error.log", "sed s/a/b/ warnings.txt", "sed --version", "sed 1d file",
+        "sed 2,4d file", "sed /x/d file",
+        "sed -i s/a/b/ src/x.swift", "sed -i.bak s/a/b/ src/x.swift", "sed -i -e s/a/b/ src/x.swift a.txt",
+        "sed --in-place=.bak s/a/b/ src/x.swift", "sed -ni 1p src/x.swift", "sed -i -- s/a/b/ src/x.swift",
+        "sed -n 1p /etc/hosts", "sed s/a/b/ ../x", "cat x | sed s/a/b/",
+    ])
+    func ordinarySed(_ command: String) {
+        #expect(isEligible(bash(command)), "\(command)")
+    }
+
+    @Test("an interpreter given a script file is refused", arguments: [
+        "python3 script.py", "python script.py", "python3.12 tools/gen.py --count 3", "python3 -u script.py", "pypy3 x.py",
+        "python3 -", "python3 - < x.py", "python3 -W ignore script.py", "python3 -B script.py",
+        "node app.js", "node script.js --port 3000", "node -r ./hook.js app.js", "node ./x.mjs", "nodejs app.js",
+        "bun run build", "bun test", "bun x.ts", "deno run x.ts", "deno test", "deno task dev",
+        "ruby build.rb", "ruby3.2 x.rb", "perl script.pl", "perl5.36 x.pl", "php artisan test", "php8.3 x.php",
+        "lua main.lua", "lua5.4 x.lua", "luajit x.lua",
+        "/usr/bin/python3 script.py", "FOO=1 python3 x.py", "true && node app.js", "make; python3 x.py", "command ruby x.rb",
+        "echo a | python3 x.py",
+        // -m is allowed only for the four modules
+        "python3 -m http.server", "python3 -m pdb x.py", "python3 -m pytest_evil", "python3 -m pip.evil", "python3 -m",
+        "python3 -m venv2 x", "python3 -m script", "python3 -mhttp.server", "python3 -Im http.server", "node -m pytest",
+        "ruby -m pytest", "python3 -m pytest2",
+    ])
+    func scriptFilesAreNotRun(_ command: String) {
+        #expect(bash(command) == .no(.denylist), "\(command)")
+    }
+
+    @Test("python -m pytest, unittest, pip and venv stay eligible", arguments: [
+        "python3 -m pytest", "python3 -m pytest tests/ -x", "python3 -m pytest -k name --maxfail=1", "python -m unittest",
+        "python3 -m unittest discover -s tests", "python3 -m pip install -r requirements.txt", "python3 -m pip list",
+        "python3 -m venv .venv", "python3.12 -m pytest", "python3 -mpytest", "python3 -Im pytest", "python3 -u -m pytest",
+        "pypy3 -m pytest", "PYTHONPATH=src python3 -m pytest", "python3 -m pytest && make test",
+    ])
+    func safePythonModules(_ command: String) {
+        #expect(isEligible(bash(command)), "\(command)")
+    }
+
     @Test("a name that only contains a write command is fine", arguments: [
-        "ls mv-notes", "cat cp.txt", "echo tee", "swift build --target dd", "git mv a b", "./scripts/install.sh",
+        "ls mv-notes", "cat cp.txt", "echo tee", "swift build --target dd", "git mv a b",
         "echo findings > notes.txt", "grep -rn rsync docs",
     ])
     func writeCommandNames(_ command: String) {

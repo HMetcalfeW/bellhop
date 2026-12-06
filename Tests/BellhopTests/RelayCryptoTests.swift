@@ -16,11 +16,19 @@ enum RelayVectors {
     static let rid = "AAECAwQFBgcICQoLDA0ODw"
     static let ackMac = "kj2tK4yTxNC6R2SgQXMmddLlo5GRz980iG4pvU1QoCo"
     static let toolInputDigest = "fd1c157696e244f51fc014c5adb8facb307c83a62d0eeee2b3bce56804f02473"
-    static let phoneKey = "BEfkPMF8eGH3fLHnOAhO5NByK4dSjQVhzPTqP3tdTIHo5OTZtgmJ_2lVwtm0YaOrdyam1R_vSSoG6DliHJ-HQfU"
+    static let phoneKey = "BKj7e2OSpZh7jVtS6X-gFBBwdp7YMtmR7DbC9B8NUnRBF_mtQ6pXEz69SEEfANb0SAwGRGHfg7QPHQIpwPsVAA4"
     static let sid = "01a24721-2116-74f2-9ae4-2f61b5d05648"
     static let exp = 1_796_472_000
-    static let signature = "ub2U-368oBajnCYBbNT3FW_FYewm629wPidnaHkBrUKT1NXd_TuxdpsItnp5xPx6WzFI-zWNM3mYzq6CXDKGeA"
-    static let sas = "597115"
+    /// SHA-256 of `boxPlaintext`: the `ct` the signature covers.
+    static let ct = "0153e2d843de64488a0fafa5f0223e96142fb5ba2b456fa86a29159e98b2bfbb"
+    static let signature = "4hcCNxq4H5labadV7Fmws6obgkRmS2b9EeuZZI3Bhq7DRmiIU08AKgSZ8ArzaVJI6GVT9keQOPbB7rWPD6W_4g"
+    static let nMac = Data(0x20..<0x40)
+    static let nPhone = Data(0x40..<0x60)
+    static let commitment = "fe9503d62f1f2788680b2a092d63da88f14992c1a16ed469fcf8f7639eabe41e"
+    static let code = "576511"
+    static let commitBox = "AAECAwQFBgcICQoLX9C59i7BdvshytNl5H9A0ww_y1q32cxUrqao1sq8dq1PRVeNpQ80fPCpQAWi6Lu6fYyJfHayQhSMxriuAJAgMHcEMIWyDb8UqdG3nf0ZHHXQS69UYMVg0Q"
+    static let revealBox = "AAECAwQFBgcICQoLX9C09i7BWd1dlqov0SU43F42sj7gk7YvrrHWzbv9CaM0Rn24xAQdCa-mNk224Irhc8uQvyk_WyA6K5lh5ghuNP1P3Q"
+    static let helloBox = "AAECAwQFBgcICQoLX9C09i7BQdtevLJm0g8g3lkQqjj_ra4pr4vOhrjXEaU3I2W6x28FC6jxLga5vYLnc8vBajD-RlXQ3JzSXJR8Z1k1JevrX_c_yzy1VatcYg98_KGLDJl2_G_Unar25iJZN9P_oO0p_MYXpABGvOkdS4joCeXRLpQUpofDyRJdFU7OMKPFDpI6Sf9rGzIJtKa0KYp3bzVXACqGa6c0QAGkfkLjGg"
 }
 
 @Suite struct RelayCryptoTests {
@@ -135,24 +143,79 @@ enum RelayVectors {
         #expect(canonicalDigest(value) == nil)
     }
 
-    // MARK: SAS
+    // MARK: pairing code (commit, then reveal)
 
-    @Test func sasMatchesVector() throws {
+    @Test func pairingVectorsMatch() throws {
         let pub = try #require(Base64URL.decode(RelayVectors.phoneKey))
-        #expect(pub.count == 65)
-        #expect(sas(RelayVectors.secret, pub) == RelayVectors.sas)
+        #expect(PairingCode.commitment(RelayVectors.nMac) == RelayVectors.commitment)
+        #expect(PairingCode.code(nMac: RelayVectors.nMac, nPhone: RelayVectors.nPhone, phoneKey: pub) == RelayVectors.code)
+        let nonce = try AES.GCM.Nonce(data: RelayVectors.boxNonce)
+        #expect(try PairingHandshake.sealCommit(RelayVectors.commitment, keys: keys, nonce: nonce) == RelayVectors.commitBox)
+        #expect(try PairingHandshake.sealReveal(RelayVectors.nMac, keys: keys, nonce: nonce) == RelayVectors.revealBox)
+        let hello = try Hello.make(pid: keys.pid, phonePublicKey: pub, pairingNonce: RelayVectors.nPhone, keys: keys,
+                                   nonce: nonce)
+        #expect(hello.box == RelayVectors.helloBox)
     }
 
-    @Test func sasIsSixDigitsAndDependsOnBothInputs() throws {
+    @Test func codeIsSixDigitsAndDependsOnEveryInput() throws {
         let pub = try #require(Base64URL.decode(RelayVectors.phoneKey))
-        var other = pub
-        other[10] ^= 1
-        #expect(sas(RelayVectors.secret, other) != RelayVectors.sas)
-        #expect(sas(Data(repeating: 9, count: 32), pub) != RelayVectors.sas)
-        for n in 0..<50 {
-            let code = sas(Data(repeating: UInt8(n), count: 32), pub)
-            #expect(code.count == 6 && code.allSatisfy(\.isNumber))
+        func code(_ a: Data = RelayVectors.nMac, _ b: Data = RelayVectors.nPhone, _ k: Data? = nil) -> String? {
+            PairingCode.code(nMac: a, nPhone: b, phoneKey: k ?? pub)
         }
+        func flipped(_ d: Data, _ i: Int = 0) -> Data { var x = d; x[i] ^= 1; return x }
+        #expect(code() == RelayVectors.code)
+        #expect(code(flipped(RelayVectors.nMac)) != RelayVectors.code)
+        #expect(code(RelayVectors.nMac, flipped(RelayVectors.nPhone)) != RelayVectors.code)
+        #expect(code(RelayVectors.nMac, RelayVectors.nPhone, flipped(pub, 64)) != RelayVectors.code)
+        for n in 0..<50 {
+            let c = try #require(code(Data(repeating: UInt8(n), count: 32)))
+            #expect(c.count == 6 && c.allSatisfy(\.isNumber))
+        }
+    }
+
+    @Test func codeRejectsWrongLengths() throws {
+        let pub = try #require(Base64URL.decode(RelayVectors.phoneKey))
+        #expect(PairingCode.code(nMac: RelayVectors.nMac.dropLast(), nPhone: RelayVectors.nPhone, phoneKey: pub) == nil)
+        #expect(PairingCode.code(nMac: RelayVectors.nMac, nPhone: RelayVectors.nPhone + [0], phoneKey: pub) == nil)
+        #expect(PairingCode.code(nMac: RelayVectors.nMac, nPhone: RelayVectors.nPhone, phoneKey: pub.dropLast()) == nil)
+    }
+
+    @Test func commitmentBindsTheNonce() {
+        #expect(PairingCode.matches(commitment: RelayVectors.commitment, nMac: RelayVectors.nMac))
+        var other = RelayVectors.nMac
+        other[31] ^= 1
+        #expect(!PairingCode.matches(commitment: RelayVectors.commitment, nMac: other))
+        #expect(!PairingCode.matches(commitment: RelayVectors.commitment, nMac: RelayVectors.nMac.dropLast()))
+        #expect(!PairingCode.matches(commitment: String(repeating: "0", count: 64), nMac: RelayVectors.nMac))
+    }
+
+    @Test func commitAndRevealRoundTripAndAreKindBound() throws {
+        #expect(PairingHandshake.openCommit(RelayVectors.commitBox, keys: keys) == RelayVectors.commitment)
+        #expect(PairingHandshake.openReveal(RelayVectors.revealBox, keys: keys) == RelayVectors.nMac)
+        // Neither opens as the other, as a request, or under another pairing.
+        #expect(PairingHandshake.openCommit(RelayVectors.revealBox, keys: keys) == nil)
+        #expect(PairingHandshake.openReveal(RelayVectors.commitBox, keys: keys) == nil)
+        #expect(RequestDetail.open(RelayVectors.commitBox, keys: keys) == nil)
+        let other = try RelayKeys(secret: Data(repeating: 3, count: 32))
+        #expect(PairingHandshake.openCommit(RelayVectors.commitBox, keys: other) == nil)
+        #expect(PairingHandshake.openCommit("junk", keys: keys) == nil)
+    }
+
+    @Test func malformedCommitAndRevealAreRefused() throws {
+        func seal(_ json: String, _ kind: RelayBox.Kind) throws -> String {
+            try RelayBox.seal(Data(json.utf8), key: keys.encKey, pid: keys.pid, kind: kind)
+        }
+        #expect(PairingHandshake.openCommit(try seal(#"{"c":"abc"}"#, .commit), keys: keys) == nil)
+        #expect(PairingHandshake.openCommit(try seal(#"{"c":"\#(String(repeating: "A", count: 64))"}"#, .commit), keys: keys) == nil)
+        #expect(PairingHandshake.openCommit(try seal(#"{"c":"\#(RelayVectors.commitment)","x":1}"#, .commit), keys: keys) == nil)
+        let short = Base64URL.encode(RelayVectors.nMac.dropLast())
+        #expect(PairingHandshake.openReveal(try seal(#"{"n":"\#(short)"}"#, .reveal), keys: keys) == nil)
+        #expect(PairingHandshake.openReveal(try seal(#"{"n":5}"#, .reveal), keys: keys) == nil)
+    }
+
+    @Test func contentDigestIsTheSHA256OfTheBytes() {
+        #expect(contentDigest(Data(RelayVectors.boxPlaintext.utf8)) == RelayVectors.ct)
+        #expect(contentDigest(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     }
 
     // MARK: ack MAC
@@ -187,10 +250,10 @@ enum RelayVectors {
         #expect(raw.count == 64)
         let message = Reply.signedMessage(pid: RelayVectors.pid, rid: RelayVectors.rid, decision: "allow",
                                           sid: RelayVectors.sid, digest: RelayVectors.toolInputDigest,
-                                          exp: RelayVectors.exp)
+                                          exp: RelayVectors.exp, ct: RelayVectors.ct)
         #expect(String(decoding: message, as: UTF8.self) ==
-            "bellhop-reply-v1\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\nallow\n"
-            + "01a24721-2116-74f2-9ae4-2f61b5d05648\n\(RelayVectors.toolInputDigest)\n1796472000")
+            "bellhop-reply-v2\n2f250188ab592766\nAAECAwQFBgcICQoLDA0ODw\nallow\n"
+            + "01a24721-2116-74f2-9ae4-2f61b5d05648\n\(RelayVectors.toolInputDigest)\n1796472000\n\(RelayVectors.ct)")
         #expect(key.isValidSignature(try P256.Signing.ECDSASignature(rawRepresentation: raw), for: message))
     }
 
@@ -199,15 +262,18 @@ enum RelayVectors {
         let key = try P256.Signing.PublicKey(x963Representation: pub)
         let sig = try P256.Signing.ECDSASignature(
             rawRepresentation: try #require(Base64URL.decode(RelayVectors.signature)))
-        func ok(decision: String = "allow", sid: String = RelayVectors.sid, exp: Int = RelayVectors.exp) -> Bool {
+        func ok(decision: String = "allow", sid: String = RelayVectors.sid, exp: Int = RelayVectors.exp,
+                ct: String = RelayVectors.ct) -> Bool {
             key.isValidSignature(sig, for: Reply.signedMessage(
                 pid: RelayVectors.pid, rid: RelayVectors.rid, decision: decision, sid: sid,
-                digest: RelayVectors.toolInputDigest, exp: exp))
+                digest: RelayVectors.toolInputDigest, exp: exp, ct: ct))
         }
         #expect(ok())
         #expect(!ok(decision: "deny"))
         #expect(!ok(sid: "other"))
         #expect(!ok(exp: RelayVectors.exp + 1))
+        #expect(!ok(ct: contentDigest(Data(#"{"v":1,"t":"req","rid":"x","show":"harmless"}"#.utf8))))
+        #expect(!ok(ct: ""))
     }
 
     // MARK: encodings
