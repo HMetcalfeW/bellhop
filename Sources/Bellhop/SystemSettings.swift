@@ -1,0 +1,374 @@
+import Carbon.HIToolbox
+import Foundation
+
+// The state and the words behind the settings menu's Hooks, General and About pages and the root's
+// four rows. Pure values and functions: nothing here reads a file, runs a command or draws.
+
+// MARK: - Agents and their hook status
+
+/// The two agents whose hooks Bellhop installs. The raw value is the harness name `AgentIcon` uses.
+enum HookAgent: String, CaseIterable, Equatable, Hashable {
+    case claude, codex
+
+    var name: String { self == .claude ? "Claude Code" : "Codex" }
+}
+
+/// A hook command in flight for one agent.
+enum HookCommand: Equatable {
+    case installing, removing
+
+    var statusText: String { self == .installing ? "Installing…" : "Removing…" }
+}
+
+/// Why a Claude hook command counts as failed.
+enum ClaudeFailure: Equatable {
+    /// `status` printed something that is not a status line.
+    case read
+    /// `install` or `uninstall` exited non-zero.
+    case update
+}
+
+/// What `bellhop-hook status` said about Claude Code's `~/.claude/settings.json`.
+enum ClaudeHookStatus: Equatable {
+    /// Not asked yet, or the answer has not arrived.
+    case unknown
+    /// `count` of `total` events carry Bellhop's hook.
+    case installed(count: Int, total: Int)
+    /// A command failed. `last` is the count read before it, so the switch can stay as it was.
+    case failed(ClaudeFailure, last: Int?)
+
+    /// Parses `Bellhop hooks: n/m events installed`. The exit code is deliberately ignored when
+    /// the line parses: `status` exits 1 for "some but not all", which is a count, not a failure.
+    /// Output that does not parse (including the installer's `Could not parse ...settings.json`)
+    /// is a read failure; `previous` supplies the count to carry.
+    init(output: String, exitCode: Int32, previous: ClaudeHookStatus = .unknown) {
+        guard let (count, total) = Self.count(in: output) else {
+            self = .failed(.read, last: previous.lastCount)
+            return
+        }
+        self = .installed(count: count, total: total)
+    }
+
+    /// The status after an install or uninstall exited non-zero, keeping what was last read.
+    func afterUpdateFailure() -> ClaudeHookStatus { .failed(.update, last: lastCount) }
+
+    /// The count last read, through a failure.
+    var lastCount: Int? {
+        switch self {
+        case .installed(let count, _): count
+        case .failed(_, let last): last
+        case .unknown: nil
+        }
+    }
+
+    private static let prefix = "Bellhop hooks: "
+    private static let suffix = " events installed"
+
+    private static func count(in output: String) -> (Int, Int)? {
+        for line in output.split(whereSeparator: \.isNewline) {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            guard text.hasPrefix(prefix), text.hasSuffix(suffix) else { continue }
+            let fraction = text.dropFirst(prefix.count).dropLast(suffix.count)
+            let parts = fraction.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let n = digits(parts[0]), let of = digits(parts[1]), of > 0, n <= of else { return nil }
+            return (n, of)
+        }
+        return nil
+    }
+
+    private static func digits(_ text: Substring) -> Int? {
+        text.isEmpty || !text.allSatisfy({ $0 >= "0" && $0 <= "9" }) ? nil : Int(text)
+    }
+
+    /// Every event is installed.
+    var isComplete: Bool {
+        if case .installed(let count, let total) = self { return count >= total }
+        return false
+    }
+
+    /// Some but not all events are installed.
+    var isPartial: Bool {
+        if case .installed(let count, let total) = self { return count > 0 && count < total }
+        return false
+    }
+
+    /// At least one event is installed.
+    var hasAny: Bool {
+        if case .installed(let count, _) = self { return count > 0 }
+        return false
+    }
+}
+
+// MARK: - State
+
+/// Everything the Hooks, General and About pages and the root need to say what they say.
+struct SystemSettingsState: Equatable {
+    var claude: ClaudeHookStatus = .unknown
+    var codex: CodexHookState = .unknown
+    /// The agents with a command running, and which. Normally at most one.
+    var running: [HookAgent: HookCommand] = [:]
+    var soundsOn = true
+    var openAtLogin = false
+    var openOnHover = true
+    var keepHistoryOpen = false
+    /// `CFBundleShortVersionString`, e.g. `0.1.0`.
+    var version = "0.1.0"
+    /// `CFBundleVersion`, e.g. `1`.
+    var build = "1"
+
+    func command(for agent: HookAgent) -> HookCommand? { running[agent] }
+}
+
+// MARK: - Row types
+
+/// A state's hue beside its words. Nothing is green or blue for being fine.
+enum StatusDot: Equatable {
+    case amber, red
+}
+
+/// How strongly a status line is drawn: a problem in secondary, a settled state in tertiary.
+enum HookStatusLevel: Equatable {
+    case secondary, tertiary
+}
+
+/// The colour of a root row's tile (8.1). The values live in the theme; this names which.
+enum SettingsTileKind: Equatable {
+    case sounds, hooks, neutral
+}
+
+enum RootRowKind: Equatable, CaseIterable {
+    case sounds, hooks, general, about
+}
+
+struct RootRow: Equatable {
+    var kind: RootRowKind
+    var title: String
+    var symbol: String
+    var tile: SettingsTileKind
+    var value: String?
+    var dot: StatusDot?
+}
+
+/// The value at the right of the root's Hooks row.
+struct HooksSummary: Equatable {
+    var text: String
+    var dot: StatusDot?
+}
+
+/// One agent's row on the Hooks page (8.5's table).
+struct HookRowModel: Equatable {
+    var status: String
+    var dot: StatusDot?
+    var level: HookStatusLevel
+    var switchOn: Bool
+    /// False while the status is unknown or a command runs: drawn at 40 % and not a target.
+    var switchEnabled: Bool
+    var offersRepair: Bool
+}
+
+/// The confirm line shown before a switch is turned off (8.5).
+struct TurnOffPrompt: Equatable {
+    var question: String
+    var consequence: String
+    var cancel = "Cancel"
+    var confirm = "Turn Off"
+}
+
+enum AboutInfo {
+    /// The https form of the repository's `origin` remote. A compile-time constant: the About row
+    /// opens this and never a URL taken from data, so the openURL allow-list is not involved.
+    static let repositoryURL = URL(string: "https://github.com/HMetcalfeW/bellhop")!
+    static let license = "MIT"
+}
+
+// MARK: - Rows and copy
+
+enum SystemRows {
+    // MARK: Root
+
+    static func rootRows(_ state: SystemSettingsState) -> [RootRow] {
+        let hooks = hooksSummary(state)
+        return [
+            RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
+                    value: state.soundsOn ? "On" : "Off", dot: nil),
+            RootRow(kind: .hooks, title: "Hooks", symbol: "link", tile: .hooks,
+                    value: hooks.text, dot: hooks.dot),
+            RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
+                    value: nil, dot: nil),
+            RootRow(kind: .about, title: "About", symbol: "info", tile: .neutral,
+                    value: state.version, dot: nil),
+        ]
+    }
+
+    /// 8.1's table, first match wins. `trustUnknown` counts as installed and fine here.
+    static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
+        if state.claude == .unknown || state.codex == .unknown {
+            return HooksSummary(text: "Checking…", dot: nil)
+        }
+        let failed = failedAgents(state)
+        if !failed.isEmpty {
+            let text = failed.count == 2 ? "2 failed" : "\(failed[0].name) failed"
+            return HooksSummary(text: text, dot: .red)
+        }
+        if state.codex == .needsReload {
+            return HooksSummary(text: "Restart Codex", dot: .amber)
+        }
+        let repair = repairAgents(state)
+        if !repair.isEmpty {
+            let text = repair.count == 2 ? "2 need repair" : "\(repair[0].name) needs repair"
+            return HooksSummary(text: text, dot: .amber)
+        }
+        let installed = installedAgents(state)
+        if installed.isEmpty {
+            return HooksSummary(text: "Not installed", dot: .amber)
+        }
+        return HooksSummary(text: installed.map(\.name).joined(separator: ", "), dot: nil)
+    }
+
+    private static func failedAgents(_ state: SystemSettingsState) -> [HookAgent] {
+        var agents: [HookAgent] = []
+        if case .failed = state.claude { agents.append(.claude) }
+        if state.codex == .error { agents.append(.codex) }
+        return agents
+    }
+
+    private static func repairAgents(_ state: SystemSettingsState) -> [HookAgent] {
+        var agents: [HookAgent] = []
+        if state.claude.isPartial { agents.append(.claude) }
+        if state.codex == .untrusted { agents.append(.codex) }
+        return agents
+    }
+
+    private static func installedAgents(_ state: SystemSettingsState) -> [HookAgent] {
+        var agents: [HookAgent] = []
+        if state.claude.isComplete { agents.append(.claude) }
+        if state.codex.installed { agents.append(.codex) }
+        return agents
+    }
+
+    // MARK: Hooks page
+
+    /// 8.5's table. A running command wins over the status it will replace.
+    static func hookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
+        if let command = state.command(for: agent) {
+            return HookRowModel(status: command.statusText, dot: nil, level: .tertiary,
+                                switchOn: command == .installing, switchEnabled: false, offersRepair: false)
+        }
+        switch agent {
+        case .claude: return claudeRow(state.claude)
+        case .codex: return codexRow(state.codex)
+        }
+    }
+
+    private static func claudeRow(_ status: ClaudeHookStatus) -> HookRowModel {
+        switch status {
+        case .unknown:
+            return checkingRow
+        case .failed(let kind, let last):
+            return HookRowModel(status: kind == .read ? "Couldn’t read settings.json" : "Couldn’t update settings.json",
+                                dot: .red, level: .secondary,
+                                switchOn: (last ?? 0) > 0, switchEnabled: true, offersRepair: true)
+        case .installed(let count, let total):
+            if count <= 0 { return notInstalledRow }
+            if count >= total {
+                return HookRowModel(status: "\(total) of \(total) events", dot: nil, level: .tertiary,
+                                    switchOn: true, switchEnabled: true, offersRepair: false)
+            }
+            return HookRowModel(status: "\(count) of \(total) events", dot: .amber, level: .secondary,
+                                switchOn: true, switchEnabled: true, offersRepair: true)
+        }
+    }
+
+    private static func codexRow(_ state: CodexHookState) -> HookRowModel {
+        switch state {
+        case .unknown:
+            return checkingRow
+        case .notInstalled:
+            return notInstalledRow
+        case .active:
+            return HookRowModel(status: "Trusted", dot: nil, level: .tertiary,
+                                switchOn: true, switchEnabled: true, offersRepair: false)
+        case .untrusted:
+            return HookRowModel(status: "Not trusted", dot: .amber, level: .secondary,
+                                switchOn: true, switchEnabled: true, offersRepair: true)
+        case .needsReload:
+            return HookRowModel(status: "Restart Codex to load them", dot: .amber, level: .secondary,
+                                switchOn: true, switchEnabled: true, offersRepair: false)
+        case .trustUnknown:
+            return HookRowModel(status: "Installed · trust not confirmed", dot: nil, level: .tertiary,
+                                switchOn: true, switchEnabled: true, offersRepair: true)
+        case .error:
+            return HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
+                                switchOn: false, switchEnabled: true, offersRepair: true)
+        }
+    }
+
+    private static let checkingRow = HookRowModel(
+        status: "Checking…", dot: nil, level: .tertiary, switchOn: false, switchEnabled: false, offersRepair: false)
+
+    private static let notInstalledRow = HookRowModel(
+        status: "Not installed", dot: nil, level: .tertiary, switchOn: false, switchEnabled: true, offersRepair: false)
+
+    static func turnOffPrompt(agent: HookAgent) -> TurnOffPrompt {
+        TurnOffPrompt(question: "Turn off \(agent.name) hooks?",
+                      consequence: "Bellhop will stop seeing \(agent == .claude ? "Claude" : "Codex") sessions.")
+    }
+
+    // MARK: About and General
+
+    /// `Version 0.1.0 (1)`; without a build number, `Version 0.1.0`.
+    static func versionLine(_ state: SystemSettingsState) -> String {
+        state.build.isEmpty ? "Version \(state.version)" : "Version \(state.version) (\(state.build))"
+    }
+
+    /// The hot key's caps in the system's order (control, option, shift, command, then the key).
+    static func hotKeyCaps(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> [String] {
+        modifierGlyphs(modifiers).map(\.glyph) + [keyName(keyCode)]
+    }
+
+    /// What VoiceOver reads for the caps: `Control Option B`.
+    static func hotKeyAccessibilityLabel(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
+        (modifierGlyphs(modifiers).map(\.name) + [keyName(keyCode)]).joined(separator: " ")
+    }
+
+    private static func modifierGlyphs(_ modifiers: UInt32) -> [(glyph: String, name: String)] {
+        let all: [(flag: Int, glyph: String, name: String)] = [
+            (controlKey, "⌃", "Control"), (optionKey, "⌥", "Option"),
+            (shiftKey, "⇧", "Shift"), (cmdKey, "⌘", "Command"),
+        ]
+        return all.filter { modifiers & UInt32($0.flag) != 0 }.map { ($0.glyph, $0.name) }
+    }
+
+    /// ANSI letter keys by virtual key code; anything else reads as `?`.
+    private static let letters: [Int: String] = [
+        kVK_ANSI_A: "A", kVK_ANSI_B: "B", kVK_ANSI_C: "C", kVK_ANSI_D: "D", kVK_ANSI_E: "E",
+        kVK_ANSI_F: "F", kVK_ANSI_G: "G", kVK_ANSI_H: "H", kVK_ANSI_I: "I", kVK_ANSI_J: "J",
+        kVK_ANSI_K: "K", kVK_ANSI_L: "L", kVK_ANSI_M: "M", kVK_ANSI_N: "N", kVK_ANSI_O: "O",
+        kVK_ANSI_P: "P", kVK_ANSI_Q: "Q", kVK_ANSI_R: "R", kVK_ANSI_S: "S", kVK_ANSI_T: "T",
+        kVK_ANSI_U: "U", kVK_ANSI_V: "V", kVK_ANSI_W: "W", kVK_ANSI_X: "X", kVK_ANSI_Y: "Y",
+        kVK_ANSI_Z: "Z",
+    ]
+
+    private static func keyName(_ keyCode: UInt32) -> String { letters[Int(keyCode)] ?? "?" }
+}
+
+// MARK: - Demo states
+
+extension SystemSettingsState {
+    /// Both agents installed and fine.
+    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active)
+    /// Claude fine, Codex installed but not trusted.
+    static let codexUntrusted = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .untrusted)
+    /// Claude with 9 of 13 events, Codex fine.
+    static let claudePartial = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
+    /// Neither agent installed.
+    static let nothingInstalled = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .notInstalled)
+    /// Nothing has answered yet.
+    static let checking = SystemSettingsState(claude: .unknown, codex: .unknown)
+    /// Claude's install is running.
+    static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active,
+                                             running: [.claude: .installing])
+    /// Claude's last update failed on a full install, so its switch stays on.
+    static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active)
+}

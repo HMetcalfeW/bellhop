@@ -247,6 +247,7 @@ assert c.startswith(\"'/\") and c.endswith(\"bellhop-hook'\"), c"
 "$HOOK" status >/dev/null; rc=$?
 check "status after install: exit 0" test $rc -eq 0
 check "status after install: 13/13" bash -c "'$HOOK' status | grep -q '13/13'"
+check "status after install prints exactly the line the app parses" bash -c "[ \"\$('$HOOK' status)\" = 'Bellhop hooks: 13/13 events installed' ]"
 
 cp "$SETTINGS" "$T/after1.json"
 sleep 1.1  # backups are stamped to the second
