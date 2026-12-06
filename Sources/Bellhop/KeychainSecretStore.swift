@@ -32,14 +32,22 @@ struct KeychainSecretStore: SecretStore {
     }
 
     func save(_ data: Data) throws {
-        let update = SecItemUpdate(identity as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let update = updateValue(data)
         if update == errSecSuccess { return }
         guard update == errSecItemNotFound else { throw KeychainError.status(update) }
         var add = identity
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(add as CFDictionary, nil)
-        guard status == errSecSuccess else { throw KeychainError.status(status) }
+        if status == errSecSuccess { return }
+        // Another writer added the item between our update and add; update it once more.
+        guard status == errSecDuplicateItem else { throw KeychainError.status(status) }
+        let retry = updateValue(data)
+        guard retry == errSecSuccess else { throw KeychainError.status(retry) }
+    }
+
+    private func updateValue(_ data: Data) -> OSStatus {
+        SecItemUpdate(identity as CFDictionary, [kSecValueData as String: data] as CFDictionary)
     }
 
     func delete() throws {

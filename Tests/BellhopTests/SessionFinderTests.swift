@@ -89,7 +89,16 @@ import Testing
         store.ingest(envelope("SessionStart", cwd: cwd.path))
         #expect(SessionMatch.find("named-repository feature/the-branch", live: store.ordered, history: []).map(\.target)
                 == [.jump("s1")])
+
+        let movedProject = base.appendingPathComponent("moved-repository")
+        let movedGit = movedProject.appendingPathComponent(".git")
+        try FileManager.default.createDirectory(at: movedGit, withIntermediateDirectories: true)
+        try movedGit.path.write(to: metadata.appendingPathComponent("commondir"), atomically: true, encoding: .utf8)
+        store.ingest(envelope("Stop", cwd: cwd.path))
+        #expect(store.sessions["s1"]?.branch == "feature/the-branch")
+        #expect(store.sessions["s1"]?.checkout?.repository == movedProject.path)
+
         store.ingest(envelope("Stop", cwd: base.path))
-        #expect(SessionMatch.find("named-repository", live: store.ordered, history: []).isEmpty)
+        #expect(SessionMatch.find("moved-repository", live: store.ordered, history: []).isEmpty)
     }
 }

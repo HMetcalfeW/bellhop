@@ -89,6 +89,9 @@ struct AgentSession: Identifiable, Equatable {
     var model: String?
     /// A Codex rollout's raw `originator`; nil until its first line has been read.
     var originator: String?
+    /// The directory a Codex TUI was launched in, from its rollout's `session_meta`; nil until read.
+    /// `cwd` follows the agent into other directories, the TUI's own never moves.
+    var launchCwd: String?
     var pid: Int32 = 0
     var tty: String?
     var env: [String: String] = [:]
@@ -123,6 +126,17 @@ struct AgentSession: Identifiable, Equatable {
         startedAt = ts
         updatedAt = ts
         phaseSince = ts
+    }
+
+    /// The directory a Codex TUI is looked for in: where it was launched, else the event's.
+    var tuiCwd: String {
+        guard let launchCwd, !launchCwd.isEmpty else { return cwd }
+        return launchCwd
+    }
+
+    /// Other directories the TUI may be in: the event's, when it differs from `tuiCwd`.
+    var otherTuiCwds: [String] {
+        cwd.isEmpty || cwd == tuiCwd ? [] : [cwd]
     }
 
     var project: String {

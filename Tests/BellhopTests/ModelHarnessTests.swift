@@ -223,7 +223,7 @@ private enum Files {
     @Test func liveLookupReadsTheModelAndOriginatorFromTheDatabaseAndRollout() {
         let (f, _) = fixture(originator: "codex-tui")
         let d = TitleLookup.details(agent: "codex", id: "t1", transcriptPath: nil, db: f.db)
-        #expect(d == TitleLookup.Details(model: "gpt-6.2-sol", originator: "codex-tui"))
+        #expect(d == TitleLookup.Details(model: "gpt-6.2-sol", originator: "codex-tui", launchCwd: "/w"))
     }
 
     @Test func liveLookupPrefersTheHookRolloutPathAndFallsBackToTheDatabaseOne() {
