@@ -555,7 +555,11 @@ alarm, their 5 s (Codex 3 s) timeouts and their contract: exit 0, empty stdout, 
      `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`
    - `{"d":"deny"}` -> print
      `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}`
-   - anything else, EOF, error, or any byte after the reply line (also within 100 ms) -> print nothing.
+   - anything else, EOF, error, or any byte after the reply line -> print nothing.
+   The reply counts only if it is exactly one line and the app then closes the connection: after
+   the newline the waiter reads until EOF. Any byte before EOF, a read error, or no EOF within
+   2 s (total deadline) -> print nothing. The app writes one reply line and closes at once, so
+   the answer is not delayed.
 7. Exit 0 always.
 
 **`decide.sock` in the app (`DecisionServer.swift`).** Same directory, mode 0600, created after
@@ -953,6 +957,8 @@ that listens, forks and execs the expected binary while the child answers gives 
 | `await`, fake answers `allow` | exact allow JSON, exit 0 |
 | `await`, fake answers `deny` | exact deny JSON, exit 0 |
 | `await`, fake answers `none`, garbage, `{"d":"allow","x":1}` twice, or closes | stdout empty, exit 0 |
+| `await` and `codex-await`: a reply line followed by any byte before EOF (`allow` then `deny`, `allow` twice, `allow` then junk, `allow` then a byte 500 ms later), or a reply line with no EOF within 2 s | stdout empty, exit 0; the held case gives up at about 2 s, not at the alarm |
+| `await` and `codex-await`: a reply line, then the app shuts down its write side | exact allow JSON |
 | `await`, no socket (**relay/app down**) | stdout empty, exit 0, under 100 ms |
 | `await`, peer is not the expected executable | stdout empty, exit 0 |
 | `await`, fake never answers (**hook timeout**; self-alarm shortened by a test-only env var honoured only with `BELLHOP_HOME`) | stdout empty, exit 0 at the alarm |
