@@ -672,6 +672,16 @@ final class IslandController: NSObject {
         presentPeek(s, at: t)
     }
 
+    /// A session left the store (dismissed or expired). A recovery notice for it has nothing left
+    /// to act on, so it goes; then the peek is reconciled.
+    func sessionRemoved(_ id: String) {
+        if ui.jumpRecovery?.sessionID == id {
+            ui.jumpRecovery = nil
+            if recoveryPresentation == .afterPeek { recoveryPresentation = nil }
+        }
+        reconcilePeek(after: id)
+    }
+
     /// Keep another unresolved alert visible if the announced session resolves or disappears.
     /// Only a fresh alert (see `PeekPolicy`) comes back; alerts that were waiting before the
     /// peek series began are not re-announced.

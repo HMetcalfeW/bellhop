@@ -459,6 +459,26 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.resumes.value.isEmpty)
     }
 
+    @Test func removingTheSessionTheNoticeIsForClearsTheNotice() async {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.onRemove = { controller.sessionRemoved($0) }
+        rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.store.ingest(envelope("SessionStart", session: "s2"))
+        rig.controller.perform(.jump("s1"))
+        await rig.turn()
+        rig.jumpCompletions.value[0](.codexTerminalClosed)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1")
+
+        rig.controller.dismissSession("s2")
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1", "another session's removal leaves it alone")
+        rig.controller.dismissSession("s1")
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        rig.controller.perform(.resumeClosedSession)
+        await rig.turn()
+        #expect(rig.closedResumes.value.isEmpty, "there is nothing left to resume")
+    }
+
     @Test func resumeWithNoCodexCommandKeepsTheNoticeAndSaysSo() async {
         let rig = Rig()
         rig.controller.codexAvailable = { false }

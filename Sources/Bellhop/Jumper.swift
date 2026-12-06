@@ -56,11 +56,11 @@ struct JumpIO {
     var locateCodex: (_ threadID: String, _ cwd: String, _ lookup: CodexTerminals.Lookup,
                       _ completion: @escaping (CodexTerminals.Terminal?) -> Void) -> Void
         = { _, _, _, completion in completion(nil) }
-    /// The TUIs in a session's directory that could be its own (none names another thread); nil
-    /// when the process table could not be read. Same threading as `locateCodex`; without it there are none.
-    var codexCandidates: (_ threadID: String, _ cwd: String,
-                          _ completion: @escaping ([CodexTerminals.Terminal]?) -> Void) -> Void
-        = { _, _, completion in completion([]) }
+    /// The TUIs in a session's directory; nil when the process table could not be read. Same
+    /// threading as `locateCodex`; without it there are none.
+    var codexNearby: (_ threadID: String, _ cwd: String,
+                      _ completion: @escaping (CodexTerminals.Nearby?) -> Void) -> Void
+        = { _, _, completion in completion(CodexTerminals.Nearby(candidates: [], namingOthers: 0)) }
     /// Where the route taken is recorded.
     var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
 
@@ -104,9 +104,9 @@ struct JumpIO {
                 DispatchQueue.main.async { completion(found) }
             }
         },
-        codexCandidates: { id, cwd, completion in
+        codexNearby: { id, cwd, completion in
             DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.candidateTerminals(threadID: id, cwd: cwd)
+                let found = CodexTerminals.nearbyTerminals(threadID: id, cwd: cwd)
                 DispatchQueue.main.async { completion(found) }
             }
         }
@@ -207,18 +207,21 @@ enum Jumper {
     }
 
     /// Exact proof or the start window first; then the TUIs left in the session's directory: one is
-    /// its own, several cannot be told apart, none means its terminal is closed. Only a CLI
+    /// its own, several (or only ones that name other threads) cannot be told apart, and no codex
+    /// TUI at all means its terminal is closed. Only a CLI
     /// session with a recorded originator is judged that way; for any other a miss is just a miss.
     private static func findTUI(for s: AgentSession, io: JumpIO, completion: @escaping (TUIMatch) -> Void) {
         io.locateCodex(s.id, s.cwd, .jump(s.origin)) { found in
             if let found { return completion(.found(found, how: "")) }
             guard judgesMissingTUI(s) else { return completion(.unjudged) }
-            io.codexCandidates(s.id, s.cwd) { candidates in
-                guard let candidates else { return completion(.unjudged) }
-                switch candidates.count {
-                case 0: completion(.none)
-                case 1: completion(.found(candidates[0], how: " match=only-tui-in-directory"))
-                default: completion(.several(candidates.count))
+            io.codexNearby(s.id, s.cwd) { nearby in
+                guard let nearby else { return completion(.unjudged) }
+                switch nearby.candidates.count {
+                case 1: completion(.found(nearby.candidates[0], how: " match=only-tui-in-directory"))
+                case 0 where nearby.namingOthers == 0: completion(.none)
+                // TUIs that name other threads may have moved on to this one: not provably closed.
+                case 0: completion(.several(nearby.namingOthers))
+                default: completion(.several(nearby.candidates.count))
                 }
             }
         }
@@ -234,21 +237,24 @@ enum Jumper {
     static func resumeClosed(_ s: AgentSession, io: JumpIO = .live, completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard validID(s.id) else {
             io.log("not resuming a session with a bad id")
-            return
+            return completion(.codexTabNotFound)
         }
         findTUI(for: s, io: io) { match in
-            if case .several(let count) = match {
-                io.trace("resume session=\(s.id): route=codex-tui-ambiguous candidates=\(count), not resuming")
-                return completion(.codexTabNotFound)
-            }
-            guard case .found(let found, _) = match else {
+            switch match {
+            case .found(let found, _):
+                io.trace("resume session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
+                focusTerminal(of: terminalSession(for: s.id, cwd: s.cwd, found: found), io: io, completion: completion)
+            case .several, .unjudged:
+                // Not provably closed (or the process table was unreadable): never start a second TUI.
+                io.trace("resume session=\(s.id): route=codex-tui-ambiguous, not resuming")
+                completion(.codexTabNotFound)
+            case .none:
                 io.trace("resume session=\(s.id): no TUI holds this thread, resuming")
                 let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.cwd, title: s.title ?? "", lastActive: s.updatedAt,
                                          origin: s.origin, originator: s.originator)
-                return resumeCodex(entry, io: io)
+                resumeCodex(entry, io: io)
+                completion(nil)
             }
-            io.trace("resume session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
-            focusTerminal(of: terminalSession(for: s.id, cwd: s.cwd, found: found), io: io) { _ in }
         }
     }
 

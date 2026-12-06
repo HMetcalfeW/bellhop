@@ -93,11 +93,25 @@ enum CodexTerminals {
         return terminal(of: tui, sources: sources)
     }
 
-    /// Every TUI that could be this thread's, for the jump that exact proof and the start window
-    /// could not settle: the ones in its directory whose argv does not name another thread. Nil
-    /// when the process table could not be read, which says nothing about whether any exist.
-    static func candidateTerminals(threadID: String, cwd: String, sources: Sources = .live) -> [Terminal]? {
-        sources.processes().map { candidates(threadID: threadID, cwd: cwd, from: $0).map { terminal(of: $0, sources: sources) } }
+    /// What runs in a thread's directory once exact proof and the start window have found nothing.
+    struct Nearby: Equatable {
+        /// TUIs whose argv does not name another thread: any of them could be the thread's.
+        var candidates: [Terminal]
+        /// TUIs whose argv names another thread. One started as `codex resume A` may have moved on
+        /// to this thread (`/new`, the picker), so they rule nothing out.
+        var namingOthers: Int
+    }
+
+    /// The TUIs in the thread's directory, for the jump that exact proof and the start window
+    /// could not settle. Nil when the process table could not be read, which says nothing about
+    /// whether any exist.
+    static func nearbyTerminals(threadID: String, cwd: String, sources: Sources = .live) -> Nearby? {
+        sources.processes().map { processes in
+            let here = candidates(threadID: threadID, cwd: cwd, from: processes)
+            let inDirectory = processes.filter(isTUI).filter { normalized($0.cwd) == normalized(cwd) }
+            return Nearby(candidates: here.map { terminal(of: $0, sources: sources) },
+                          namingOthers: inDirectory.count - here.count)
+        }
     }
 
     static func candidates(threadID: String, cwd: String, from processes: [Proc]) -> [Proc] {
