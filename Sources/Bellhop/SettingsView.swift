@@ -44,6 +44,19 @@ extension IslandUI {
     func isHot(_ action: SettingsAction) -> Bool { hovered == .settings(action) }
 }
 
+extension SettingsModel {
+    /// The slot has no choice of its own and plays its default.
+    func usesDefault(_ slot: SoundSlot) -> Bool {
+        settings.choices[slot.bucket]?[slot.moment.rawValue] == nil
+    }
+
+    /// The picker's check mark. A slot on its default ticks only the "Default" row, not the
+    /// tone that default happens to be.
+    func isTicked(_ c: SoundChoice, in slot: SoundSlot) -> Bool {
+        !usesDefault(slot) && isSelected(c, in: slot)
+    }
+}
+
 // MARK: - Root
 
 struct SettingsView: View {
@@ -588,14 +601,12 @@ private struct BuiltinList: View {
     let ui: IslandUI
     let slot: SoundSlot
 
-    private var usesDefault: Bool {
-        model.settings.choices[slot.bucket]?[slot.moment.rawValue] == nil
-    }
+    private var usesDefault: Bool { model.usesDefault(slot) }
 
     var body: some View {
         VStack(spacing: 0) {
             if model.showsFixedRows {
-                ChoiceRow(ui: ui, slot: slot, title: "None", selected: model.isSelected(.none, in: slot),
+                ChoiceRow(ui: ui, slot: slot, title: "None", selected: model.isTicked(.none, in: slot),
                           action: .choose(.none)) { EmptyView() }
                 ChoiceRow(ui: ui, slot: slot, title: "Default (\(model.defaultName(for: slot)))",
                           selected: usesDefault, action: .resetSlot(slot)) { EmptyView() }
@@ -624,7 +635,7 @@ private struct ToneRow: View {
         let hot = ui.isHot(.choose(.builtin(tone.id))) || ui.isHot(.clipTone(tone.id))
         // Reading the length opens the file, so only the row under the pointer asks.
         let offersClip = hot && model.isLong(tone)
-        ChoiceRow(ui: ui, slot: slot, title: tone.name, selected: model.isSelected(.builtin(tone.id), in: slot),
+        ChoiceRow(ui: ui, slot: slot, title: tone.name, selected: model.isTicked(.builtin(tone.id), in: slot),
                   action: .choose(.builtin(tone.id)), extraHot: [.clipTone(tone.id)],
                   secondary: offersClip || tone.group.isEmpty ? nil : tone.group) {
             if offersClip {

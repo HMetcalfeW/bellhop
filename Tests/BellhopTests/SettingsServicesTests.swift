@@ -187,6 +187,18 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(!FileManager.default.fileExists(atPath: gone.path))
     }
 
+    @Test func testsNeverClearTheLiveAppsPreviewFolder() throws {
+        _ = TestEnv.support
+        #expect(SettingsServices.previewsDirectory != MusicPreviewSearch.previewsDirectory)
+        #expect(SettingsServices.previewsDirectory.path.hasPrefix(TestEnv.support.path))
+        let dir = SettingsServices.previewsDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("x.m4a")
+        try Data([1]).write(to: file)
+        SettingsServices.clearPreviews()
+        #expect(!FileManager.default.fileExists(atPath: file.path), "the default is the redirected folder")
+    }
+
     @Test func theRegistrationPointHasTheAppleMusicLibrary() {
         #expect(SettingsServices.libraries().map(\.id) == ["appleMusic"])
     }
@@ -407,10 +419,10 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
         ui.settingsOpen = settingsOpen
+        ui.settingsModel = model
         let size = Metrics.panelSize(notch: ui.notch)
         let root = IslandView(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                               history: HistoryStore(preview: []), ui: ui)
-            .environment(\.settingsModel, model)
             .frame(width: size.width, height: size.height)
         let host = NSHostingView(rootView: root)
         host.frame = CGRect(origin: .zero, size: size)
@@ -544,6 +556,21 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.model === first, "built once")
     }
 
+    @Test func theSettingsPageDrawsWithItsModelAfterTheFirstGearPress() async {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.ui.settingsModel == nil, "nothing is built before the press")
+        rig.controller.perform(.settings(.open))
+        #expect(rig.ui.settingsModel === rig.controller.settingsModel)
+        let host = rig.panel.contentView!
+        let drew = await eventually {
+            host.layoutSubtreeIfNeeded()
+            return rig.ui.targets.map(\.target).contains(.settings(.back))
+        }
+        #expect(drew, "the mounted page received its model and published its controls")
+        #expect(!rig.ui.targets.map(\.target).contains(.settings(.open)), "the list's gear is gone")
+    }
+
     // Key promotion.
 
     @Test func aGearClickOnAHoverOpenedIslandPromotesItToKey() {
@@ -565,13 +592,41 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.panel.keyRequests == 1, "already key-capable: no second request")
     }
 
-    @Test func aPassiveJumpRecoveryOpenNeverPromotesToKey() {
+    @Test func aPassiveJumpRecoveryOpenTakesNoKeyButTheGearPressDoes() {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .jumpRecovery)
+        #expect(!rig.panel.keyAllowed, "the passive open itself never takes key")
+        #expect(rig.panel.keyRequests == 0)
         rig.controller.perform(.settings(.open))
         #expect(rig.ui.settingsOpen)
-        #expect(!rig.panel.keyAllowed)
-        #expect(rig.panel.keyRequests == 0)
+        #expect(rig.panel.keyAllowed, "the gear is an explicit click")
+        #expect(rig.panel.keyRequests == 1)
+    }
+
+    @Test func aClickInTheSearchFieldMakesThePanelKeyFirst() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        rig.ui.nativeRegions = [NativeRegion(kind: .text, rect: CGRect(x: 300, y: 100, width: 200, height: 24)),
+                                NativeRegion(kind: .drag, rect: CGRect(x: 300, y: 200, width: 200, height: 12))]
+        let field = rig.windowPoint(350, 110)
+
+        // Key allowed but lost (the file chooser took it): the click asks for it back.
+        var before = rig.panel.keyRequests
+        #expect(rig.controller.passesToNativeView(inWindow: field))
+        #expect(rig.panel.keyRequests == before + 1)
+
+        // Key not allowed at all: the click promotes first.
+        rig.panel.keyAllowed = false
+        before = rig.panel.keyRequests
+        #expect(rig.controller.passesToNativeView(inWindow: field))
+        #expect(rig.panel.keyAllowed)
+        #expect(rig.panel.keyRequests == before + 1)
+
+        // A drag strip has no caret to protect.
+        before = rig.panel.keyRequests
+        #expect(rig.controller.passesToNativeView(inWindow: rig.windowPoint(350, 205)))
+        #expect(rig.panel.keyRequests == before)
     }
 
     // A body click after the chooser took key.
@@ -593,11 +648,13 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.click(inWindow: rig.windowPoint(300, 200), timestamp: 100, clickCount: 1)
         #expect(rig.panel.keyRequests == before, "settings closed")
 
-        let hover = Rig()
-        hover.controller.set(.expanded, opener: .jumpRecovery)
-        hover.controller.perform(.settings(.open))
-        hover.controller.click(inWindow: hover.windowPoint(300, 200), timestamp: 100, clickCount: 1)
-        #expect(hover.panel.keyRequests == 0, "not key-capable")
+        let denied = Rig()
+        denied.controller.set(.expanded, opener: .click)
+        denied.controller.perform(.settings(.open))
+        denied.panel.keyAllowed = false
+        let requested = denied.panel.keyRequests
+        denied.controller.click(inWindow: denied.windowPoint(300, 200), timestamp: 100, clickCount: 1)
+        #expect(denied.panel.keyRequests == requested, "not key-capable")
     }
 
     // Native pass-through on the real host.
@@ -681,5 +738,33 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         plain.controller.set(.expanded, opener: .click)
         plain.panel.resignKey()
         #expect(plain.ui.mode == .expanded)
+    }
+}
+
+// MARK: - The picker's check mark
+
+@Suite struct SettingsTickTests {
+    private let slot = SoundSlot(bucket: "other", moment: .finished)
+
+    @Test func aSlotOnItsDefaultTicksNoToneRow() {
+        let model = SettingsModel.demo(route: .picker(slot))
+        #expect(model.usesDefault(slot))
+        #expect(!model.isTicked(.builtin("system/Bottle"), in: slot), "Bottle is the default, but only Default is ticked")
+        #expect(!model.isTicked(.none, in: slot))
+    }
+
+    @Test func anExplicitChoiceTicksItsOwnRowOnly() {
+        let model = SettingsModel.demo(route: .picker(slot))
+        model.perform(.choose(.builtin("system/Bottle")))
+        #expect(!model.usesDefault(slot), "an explicit pick of the same tone is no longer the default")
+        #expect(model.isTicked(.builtin("system/Bottle"), in: slot))
+        #expect(!model.isTicked(.builtin("system/Pop"), in: slot))
+    }
+
+    @Test func noneIsTickedOnlyWhenChosen() {
+        let silent = SoundSlot(bucket: "other", moment: .error)
+        let model = SettingsModel.demo(route: .picker(silent))
+        #expect(model.isTicked(.none, in: silent))
+        #expect(!model.isTicked(.builtin("system/Funk"), in: silent))
     }
 }

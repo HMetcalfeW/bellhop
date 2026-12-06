@@ -82,8 +82,11 @@ enum SettingsServices {
 
     // MARK: Previews folder
 
+    /// Where previews are downloaded and cleared. A variable so tests redirect it (`TestEnv`).
+    static var previewsDirectory = MusicPreviewSearch.previewsDirectory
+
     /// Empties the folder of downloaded previews. Called at launch: nothing in it survives a run.
-    static func clearPreviews(in dir: URL = MusicPreviewSearch.previewsDirectory) {
+    static func clearPreviews(in dir: URL = previewsDirectory) {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
         for name in names { try? fm.removeItem(at: dir.appendingPathComponent(name)) }

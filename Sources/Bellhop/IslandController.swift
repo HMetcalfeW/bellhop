@@ -232,7 +232,6 @@ final class IslandController: NSObject {
         return AnyView(
             IslandView(store: store, history: history, ui: ui)
                 .environment(\.islandPerform, perform)
-                .environment(\.settingsModel, settingsModel)
         )
     }
 
@@ -241,10 +240,11 @@ final class IslandController: NSObject {
     func wireSettings() {
         let model = SettingsModel(
             store: soundStore, tones: soundLibrary, player: sounds, search: MusicPreviewSearch(),
-            libraries: SettingsServices.libraries(), effect: { [weak self] in self?.runSettingsEffect($0) })
+            libraries: SettingsServices.libraries(), previewsDir: SettingsServices.previewsDirectory,
+            effect: { [weak self] in self?.runSettingsEffect($0) })
         settingsModel = model
+        ui.settingsModel = model  // the observed holder the mounted view reads
         settingsAction = { [weak self] action in self?.performSettings(action) }
-        host?.rootView = rootView()
     }
 
     /// Phase changes reach `transition`: the sound, the peek and the collapse of a stale peek.
@@ -733,12 +733,24 @@ final class IslandController: NSObject {
 
     /// A hover-opened island becomes click-opened when settings open: it takes key, so the
     /// search field can type. It is a click-opened island in every respect from then on.
-    /// A passive jump-recovery open is never promoted: it takes no keys and closes on its own.
+    /// A passive jump-recovery open takes no keys by itself, but the gear press is an explicit
+    /// click: from then on the island is click-opened and no longer passive.
     private func promoteToClickOpened() {
-        guard let panel, recoveryPresentation != .passive, !panel.keyAllowed,
-              KeyPolicy.canBeKey(opener: .click, mode: ui.mode) else { return }
+        guard let panel, !panel.keyAllowed, KeyPolicy.canBeKey(opener: .click, mode: ui.mode) else { return }
+        if recoveryPresentation == .passive { recoveryPresentation = nil }
         panel.keyAllowed = true
         panel.makeKey()
+    }
+
+    /// A click on the search field must make the panel key before the field gets it, so a caret
+    /// never shows in a panel that cannot take the keys.
+    private func ensureKeyForTyping() {
+        guard let panel else { return }
+        if !panel.keyAllowed {
+            promoteToClickOpened()
+        } else if !panel.isKeyWindow {
+            panel.makeKey()
+        }
     }
 
     /// A body click while settings are open: typing focus leaves the field, and an island that is
@@ -781,7 +793,7 @@ final class IslandController: NSObject {
         let p = host.islandPoint(fromWindow: loc)
         guard let kind = SettingsServices.passThrough(settingsOpen: ui.settingsOpen, at: p, regions: ui.nativeRegions)
         else { return false }
-        if kind != .text { panel?.makeFirstResponder(nil) }
+        if kind == .text { ensureKeyForTyping() } else { panel?.makeFirstResponder(nil) }
         return true
     }
 
