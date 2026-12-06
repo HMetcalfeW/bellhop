@@ -14,6 +14,10 @@ enum CodexInstaller {
         ("Interrupt", 3), ("SessionEnd", 3),
     ]
 
+    /// The phone-approval entry (3.7): its own PermissionRequest hook, kept apart from the fast path.
+    static let awaitArgument = "codex-await"
+    static let awaitTimeout = 140
+
     // MARK: Paths
 
     static var codexHome: URL {
@@ -133,7 +137,9 @@ enum CodexInstaller {
         guard let existing = load() else { return unparseable() }
         var doc = existing
         let stripped = Installer.strippingOurs(existing["hooks"] as? [String: Any] ?? [:], arguments: "codex")
-        doc["hooks"] = Installer.appendingOurs(to: stripped, events: events, command: Installer.command(arguments: "codex"))
+        let appended = Installer.appendingOurs(to: stripped, events: events, command: Installer.command(arguments: "codex"))
+        // An existing phone-approval entry stays, last, so re-adding our group does not move it.
+        doc["hooks"] = Installer.movingAwaitLast(appended, argument: awaitArgument)
         guard write(doc, over: existing) else { return 5 }
         print("Installed Bellhop hooks for \(events.count) Codex events → \(Installer.hookPath)")
 
@@ -148,7 +154,7 @@ enum CodexInstaller {
     static func uninstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
-        let stripped = Installer.strippingOurs(hooks, arguments: "codex")
+        let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
             print("No Bellhop hooks in \(hooksURL.path)")
             return 0
@@ -158,6 +164,61 @@ enum CodexInstaller {
         guard write(doc, over: existing) else { return 5 }
         print("Removed Bellhop hooks from \(hooksURL.path)")
         return 0
+    }
+
+    /// `bellhop-hook approve-install codex`: adds the `codex-await` entry (timeout 140), then has
+    /// Codex trust it (`CodexRPC.trustOurs` covers it and the fast-path hooks). Exit codes as for `codex-install`.
+    static func approveInstall() -> Int32 {
+        guard let existing = load() else { return unparseable() }
+        var doc = existing
+        doc["hooks"] = Installer.approvalHooks(
+            existing["hooks"] as? [String: Any] ?? [:], argument: awaitArgument, timeout: awaitTimeout, install: true)
+        guard write(doc, over: existing) else { return 5 }
+        print("Installed the phone approval hook for Codex → \(Installer.hookPath)")
+
+        guard let codex = findCodex() else { return approveReport(.failure(TrustFailure(reason: "codex not found"))) }
+        do {
+            return approveReport(.success(try CodexRPC.trustOurs(codex: codex, home: codexHome, config: configURL)))
+        } catch {
+            return approveReport(.failure(TrustFailure(reason: "\(error)")))
+        }
+    }
+
+    /// `bellhop-hook approve-uninstall codex`: removes only the `codex-await` entry.
+    static func approveUninstall() -> Int32 {
+        guard let existing = load() else { return unparseable() }
+        let hooks = existing["hooks"] as? [String: Any] ?? [:]
+        let stripped = Installer.approvalHooks(hooks, argument: awaitArgument, timeout: awaitTimeout, install: false)
+        if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
+            print("No phone approval hook in \(hooksURL.path)")
+            return 0
+        }
+        var doc = existing
+        doc["hooks"] = stripped
+        guard write(doc, over: existing) else { return 5 }
+        print("Removed the phone approval hook from \(hooksURL.path)")
+        return 0
+    }
+
+    /// The exit code `evaluate` gives (2 untrusted, 3 restart a running host, 4 trust unknown,
+    /// 0 trusted) with a line about the approval hook alone.
+    static func approveReport(_ trust: Result<[CodexHook], TrustFailure>) -> Int32 {
+        let (code, line): (Int32, String)
+        switch trust {
+        case .failure(let f):
+            (code, line) = (4, "Codex phone approval hook installed; trust unknown (\(f.reason))")
+        case .success(let hooks) where !hooks.contains(where: { $0.command == Installer.command(arguments: awaitArgument) })
+            || !hooks.allSatisfy(\.isTrusted):
+            (code, line) = (2, "Codex phone approval hook installed, untrusted; run bellhop-hook approve-install codex")
+        case .success:
+            if hasStaleHost() {
+                (code, line) = (3, "Codex phone approval hook installed, trusted; restart Codex (VS Code or terminal sessions)")
+            } else {
+                (code, line) = (0, "Codex phone approval hook installed, trusted")
+            }
+        }
+        print(line)
+        return code
     }
 
     static func status() -> Int32 {

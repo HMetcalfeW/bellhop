@@ -118,6 +118,9 @@ final class AgentIcons {
         entries[agent] = .some(AgentIcon.resolve(agent: agent))
     }
 
+    /// The cached entry whether or not icons are enabled, for tests.
+    func cached(agent: String) -> AgentIcon.Found? { entries[agent] ?? nil }
+
     /// Puts a found icon in the cache, for tests; nil forgets it.
     func inject(_ found: AgentIcon.Found?, agent: String) {
         entries[agent] = found.map { .some($0) }
@@ -126,8 +129,8 @@ final class AgentIcons {
 
 // MARK: - Mark
 
-/// The harness's own icon, in grey so hue stays reserved for state, or a monochrome glyph on a
-/// neutral tile when none is installed, icons are disabled (snapshots) or one is still resolving.
+/// The harness's own icon in its own colours, or a monochrome glyph on a neutral tile when none is
+/// installed, icons are disabled (snapshots) or one is still resolving.
 struct HarnessIcon: View {
     let agent: String
     var size: CGFloat = 32
@@ -143,7 +146,6 @@ struct HarnessIcon: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(width: size, height: size)
                     .clipShape(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
-                    .grayscale(1)
             } else if let icon {
                 // macOS app icons carry about 10 % transparent margin; draw larger so the
                 // squircle itself matches `size`.
@@ -152,7 +154,6 @@ struct HarnessIcon: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: size * 1.12, height: size * 1.12)
-                    .grayscale(1)
             } else {
                 RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
                     .fill(Theme.fillRaised)

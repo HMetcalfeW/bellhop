@@ -10,8 +10,12 @@ struct CodexHook {
     let currentHash: String
     let trustStatus: String
 
-    /// Only the exact command this install writes is trusted; a lookalike or planted entry is not.
-    var isOurs: Bool { source == "user" && command == Installer.command(arguments: "codex") }
+    /// Only the exact commands this install writes are trusted (the fast path and the phone-approval
+    /// entry); a lookalike or planted entry is not.
+    var isOurs: Bool {
+        source == "user" && (command == Installer.command(arguments: "codex")
+            || command == Installer.command(arguments: CodexInstaller.awaitArgument))
+    }
     var isTrusted: Bool { trustStatus == "trusted" }
 }
 
