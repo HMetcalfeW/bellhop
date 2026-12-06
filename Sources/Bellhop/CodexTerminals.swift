@@ -155,8 +155,12 @@ enum CodexTerminals {
     /// One look at the process table, answered for every probe.
     struct Sweep: Equatable {
         var verdicts: [String: Verdict]
-        /// Threads whose pinned or matched process is the only TUI in the thread's directory.
+        /// Threads whose pinned or matched process is the only TUI across their directories,
+        /// and agrees with the current supersession evidence.
         var soleTUI: Set<String>
+        /// A unique exact claimant or, if there is no claim and every TUI's cwd is readable,
+        /// the only TUI across the thread's directories. `/new` can leave the old id in its argv.
+        var supersessionTUI: [String: Identity]
     }
 
     /// How a thread was tied to a TUI when deciding whether it is alive.
@@ -181,14 +185,23 @@ enum CodexTerminals {
         guard let processes = sources.processes() else { return nil }
         let present = Set(processes.map(\.identity))
         let tuis = processes.filter(isTUI)
+        let allCwdsKnown = tuis.allSatisfy { !$0.cwd.isEmpty }
         var verdicts: [String: Verdict] = [:]
         var sole: Set<String> = []
+        var supersessionTUI: [String: Identity] = [:]
         for probe in probes {
             let (verdict, tied) = judge(probe, present: present, tuis: tuis)
             verdicts[probe.id] = verdict
-            if let tied, isOnlyTUI(tied, inDirectories: [probe.cwd] + probe.alsoIn, of: tuis) { sole.insert(probe.id) }
+            let only = onlyTUI(inDirectories: [probe.cwd] + probe.alsoIn, of: tuis)
+            let claims = exactClaimants(probe.id.lowercased(), in: tuis)
+            if claims.count == 1 {
+                supersessionTUI[probe.id] = claims.first
+            } else if claims.isEmpty, allCwdsKnown {
+                supersessionTUI[probe.id] = only
+            }
+            if let tied, tied == only, tied == supersessionTUI[probe.id] { sole.insert(probe.id) }
         }
-        return Sweep(verdicts: verdicts, soleTUI: sole)
+        return Sweep(verdicts: verdicts, soleTUI: sole, supersessionTUI: supersessionTUI)
     }
 
     /// The verdict for one probe, and the process it is now tied to, if any.
@@ -207,9 +220,10 @@ enum CodexTerminals {
         }
     }
 
-    private static func isOnlyTUI(_ identity: Identity, inDirectories cwds: [String], of tuis: [Proc]) -> Bool {
+    private static func onlyTUI(inDirectories cwds: [String], of tuis: [Proc]) -> Identity? {
         let here = Set(cwds.map(normalized))
-        return tuis.filter { here.contains(normalized($0.cwd)) }.map(\.identity) == [identity]
+        let inDirectories = tuis.filter { here.contains(normalized($0.cwd)) }
+        return inDirectories.count == 1 ? inDirectories[0].identity : nil
     }
 
     // MARK: Matching
@@ -261,8 +275,17 @@ enum CodexTerminals {
 
     /// The TUI whose argv names the thread, else the one holding its rollout file open.
     private static func exactProof(_ id: String, in tuis: [Proc]) -> Proc? {
-        newest(tuis.filter { $0.argv.contains { $0.lowercased() == id } })
+        newest(tuis.filter { namesThread(id, in: $0) })
             ?? newest(tuis.filter { holdsRollout($0, thread: id) })
+    }
+
+    /// Supersession removes a row, so conflicting argv or rollout claims cannot be ranked.
+    private static func exactClaimants(_ id: String, in tuis: [Proc]) -> Set<Identity> {
+        Set(tuis.lazy.filter { namesThread(id, in: $0) || holdsRollout($0, thread: id) }.map(\.identity))
+    }
+
+    private static func namesThread(_ id: String, in tui: Proc) -> Bool {
+        tui.argv.contains { $0.lowercased() == id }
     }
 
     /// The TUIs in the directory whose argv does not name some other thread.
