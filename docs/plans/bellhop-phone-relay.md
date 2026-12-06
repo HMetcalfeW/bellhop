@@ -165,7 +165,7 @@ E elevation of privilege. "->" gives the control and where it is specified.
   encrypted; requests containing a detected secret are never sent (3.4).
 - D: reply floods, relay down, stream stalls -> parser limits, flood cut-out, 5 s publish
   timeout, always fall through to the local prompt (3.5, 3.8).
-- E: approving more than intended -> category policy, project containment, hard denylist,
+- E: approving more than intended -> category policy, project containment, shell allowlist,
   show-all-or-nothing (3.8).
 
 **Keychain item (pairing and posture)**
@@ -330,6 +330,13 @@ page's host. It is rendered with `CIQRCodeGenerator` into the pairing sheet in t
    shows it and two buttons, "They match" and "They differ". The Mac shows "Does your phone show
    576 511?" with Confirm and Cancel. **The page stores the pairing record only after "They
    match"** (a `put` that cannot replace an existing `pid`).
+   **No retry after the hello.** Once the page has sent its hello, the relay knows its key and
+   nonce. If the reveal never comes and the person were offered "try again" with the same values,
+   an attacker who withheld it could by then have searched for a commitment that makes both codes
+   agree. So after the hello any failure ends pairing ("Pairing interrupted. Start again from
+   your Mac."), the page wipes its nonce and key, and the next attempt is a new QR, a new key pair
+   and a new nonce. Only the wait for the commitment may be retried, and a second, different
+   commitment for the same QR ends pairing too.
 5. On Confirm the Mac writes the Keychain item and sends a test alert. A second, different hello
    before Confirm aborts pairing with "More than one device answered. Start again." Cancel or
    timeout discards `S` and `nMac`.
@@ -558,7 +565,7 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
 |---|---|---|---|
 | `edit` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch` | on | every target path inside the project and not protected |
 | `read` | `Read`, `Glob`, `Grep` | on | path inside the project |
-| `shell` | `Bash`, Codex shell | **off** | hard denylist |
+| `shell` | `Bash`, Codex shell | **off** | allowlist (rule 7) |
 | `net` | `WebFetch`, `WebSearch`, any `mcp__*` | **off** | none |
 | none | everything else, including `AskUserQuestion`, `ExitPlanMode`, `Agent`/`Task` | never | not configurable |
 
@@ -571,25 +578,54 @@ The coordinator answers `{"d":"none"}` at once unless **every** rule passes:
    `node_modules/.bin`; file names `.env*`, `.envrc`, `.npmrc`, `.netrc`, `*.pem`, `*.key`,
    `id_*`, `CLAUDE.md`, `AGENTS.md`, shell rc files; and **everything under `~/Library`, `~/.ssh`,
    `~/.claude` and `~/.codex`** whatever the project is. A `Grep` whose `glob` names any of
-   these (including inside `{a,b}` alternatives) is refused, as is one whose `path` does. An
+   these (including inside `{a,b}` alternatives) is refused, as is one whose `path` does, and so is
+   any `glob` containing `?` or `[`; its `glob`, `type` and `path` are all part of the text the
+   phone shows. An
    `Edit`'s text includes whether it replaces every occurrence (`replace_all`). Codex
    `apply_patch` is read line by line on `\n` alone, each line trimmed of whitespace and `\r`;
    any line containing `***` that is not exactly `*** Begin Patch`, `*** End Patch`,
    `*** End of File` or an `*** Add File:`/`*** Update File:`/`*** Delete File:`/`*** Move to:`
-   header makes the request ineligible, and every header's target is checked.
-7. **Shell hard denylist (when `shell` is on; a seat belt, not a guarantee):** the command
-   contains `sudo`, `doas`, `su `, `security `, `launchctl`, `osascript`, `defaults write`,
-   `crontab`, `chmod`/`chown` on a path outside the project, `curl`/`wget`/`nc`/`ssh`/`scp`,
-   a pipe into `sh`/`bash`/`zsh`/`python`/`node`, `eval`, `>`, `>>`, `>|`, `&>` or `>&file` to a
-   path outside the project, `rm`, `mv`, `cp`, `ln`, `tee`, `install`, `rsync`, `dd of=` or a
-   `find` action (`-delete`, `-exec`, `-fprint`, ...) on a path outside the project, `git push`,
-   `git config`, `git -c`, or any path under `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex`.
-   **Whatever hides what runs is refused outright:** any quote character, `\`, `$`, backtick,
-   `(`, `)`, `{`, `}`, `<<`, carriage return or line break; a `cd`, `pushd` or `popd` word;
-   `xargs`, `exec`, `nohup`, `eval`, `ssh`, `scp`, `env <cmd>`, `time <cmd>`, a shell given
-   `-c`, `rsync -e`; and `python*`, `perl`, `ruby`, `node`, `bun`, `php`, `lua` handed an inline
-   program (`-c`, `-e`, `-E`, `-p`, `-r`, ...) or `awk` without `-f`. The settings caption for
-   the shell switch says: "A command can be dangerous without looking it. Read every one."
+   header makes the request ineligible, and every header's target is checked. A `workdir` or `cwd`
+   in the payload must resolve to the session's own directory, or the request is ineligible.
+7. **Shell allowlist (when `shell` is on; a seat belt, not a guarantee).** A command is eligible
+   only if every part of it is understood; anything else is walked to the Mac. A list of bad
+   commands cannot work (a writer nobody listed, a path spelled `//x`, an option that moves the
+   program elsewhere), so the list is of good ones. The command is cut into pieces at `;`, `|`,
+   `&&`, `||` and `&`, and **every piece** must pass:
+   - **Head.** After optional `NAME=value` prefixes, the first word is a bare name from:
+     `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `find`, `stat`, `file`, `diff`, `echo`, `pwd`,
+     `which`, `true`; `mkdir`, `touch`, `cp`, `mv`, `rm`; `git` with `status`, `diff`, `log`, `show`,
+     `branch`, `add`, `commit`, `restore`, `switch`, `checkout`, `stash`, `fetch`, `pull`;
+     `swift` with `build` or `test`; `make`; `pytest`; `python -m pytest|unittest`; `npm` with `test`,
+     `run`, `ci`, `install`; `yarn` and `pnpm` with `test`, `run`, `install`, `build`, `lint`,
+     `check` (and `pnpm ci`), or alone; `cargo` with `build`, `test`, `check`, `clippy`, `fmt`;
+     `go` with `build`, `test`, `vet`. The subcommand comes first. A head with a `/` in it is
+     refused, so `./run.sh`, `scripts/x` and `/usr/bin/anything` never run; neither does any
+     shell, `env`, `time`, `sed`, `awk`, `sort`, `tar`, `chmod`, `tee`, `ln`, `curl`, or any
+     interpreter, with or without a script.
+   - **Prefixes.** Only `CI`, `DEBUG`, `NODE_ENV`, `FORCE_COLOR`, `NO_COLOR`, `RUST_BACKTRACE`,
+     `RUST_LOG`, `TERM`, `LANG`, `LC_ALL`, `V`, `VERBOSE` may be set. `PATH`, `DYLD_*`, `LD_*`,
+     `NODE_OPTIONS`, `PYTHON*`, `GIT_*` and everything else are refused.
+   - **Paths.** Every operand, every option value (`--out=x`, `-I/x`, `NAME=value`) and every
+     redirect target (`>`, `>>`, `>|`, `&>`, `>&file`, `<`; only `/dev/null`, `/dev/stdout` and
+     `/dev/stderr` are exempt) goes through the same resolver as rule 5 (normalised, symlinks
+     resolved) and must be **inside the project and not protected (rule 6)**. This covers reads
+     and writes alike, so `cat .env`, `cp x .git/hooks/pre-commit`, `> CLAUDE.md`, `mv x .envrc`,
+     `cat //etc/hosts` and `ls ~` are all refused. A token containing `://` is refused.
+   - **Options.** `-C`, `-f`, `-o`, `-d`, `-g`, `--file`, `--prefix`, `--manifest-path`,
+     `--package-path`, `--cwd`, `--dir`, `--directory`, `--makefile`, `--output`, `--git-dir`,
+     `--work-tree`, `--exec-path`, `--upload-pack`, `--receive-pack`, `--config-env`, `--config`,
+     `--pre`, `--hostname-bin`, `--global`, `--location`, `--userconfig`, `--globalconfig`,
+     `--registry` and `--exec` are refused on every command. `find` with `-delete`, `-exec`,
+     `-execdir`, `-ok`, `-okdir`, `-fprint*` or `-fls` is refused. `git -c` and `git -e` are refused
+     anywhere, global flags before the subcommand are limited to `--no-pager`, `-P` and
+     `--no-optional-locks`, and `git fetch`/`pull` take no `host:path` or `user@host`.
+   - **Syntax.** Anything that hides what runs is refused outright: any quote character, `\`,
+     `$`, backtick, `(`, `)`, `{`, `}`, `<<`, carriage return or line break, or a `<` or `>` form
+     that is not understood.
+   `make`, `npm run`, `yarn run` and the like run whatever the project's files say; that is the
+   normal reason to approve shell remotely and the user opts in. The settings caption for the
+   shell switch says: "A command can be dangerous without looking it. Read every one."
 8. No redaction hit (3.4) and the detail fits (3.4).
 9. **Rate limits:** at most 4 pending at once; 6 per session per 10 minutes; 30 per hour in
    total; not blocked by a flood (3.5).
@@ -872,15 +908,17 @@ output, and the two suites share every other row.
 - Adversarial paths: `../outside`; absolute path outside; a symlink inside the project pointing
   out; `cwd` equal to home; `./.git/hooks/pre-commit`; `.env.local`; `.github/workflows/ci.yml`;
   `CLAUDE.md`; a path with `..` that lands back inside (eligible).
-- Shell denylist (shell on): one case per pattern in 3.8 rule 7, plus `swift build` (eligible).
-- Shell hardening: refused, one case each: every quote form (mid-word included), `\`, `$`, backtick,
-  CR and LF, parentheses and braces (functions, subshells, groups), here-documents, `cd`/`pushd`/`popd`,
-  each interpreter with each inline flag, `awk` without `-f`; eligible: the same interpreters running a
-  file. Writes: `mv`, `cp`, `ln`, `tee`, `install`, `rsync`, `dd of=`, `find -delete`/`-exec` and
-  redirects, each outside (refused) and inside (eligible) the project.
-- Patch and path hardening: `apply_patch` with CRLF, indented, mis-spaced and run-together headers;
-  a `cwd` of `/Users`; a project or path under `~/Library`; `Grep` with a protected `glob`;
-  `Edit` with `replace_all`.
+- Shell allowlist (shell on): eligible: `swift test`, `make`, `npm test`, `git status`,
+  `git add Sources/x.swift`, `rg foo Sources`, `cat README.md`, and one case per listed head.
+  Refused, one case each: every unlisted program; every listed one given a path outside the
+  project or a protected path (`.git/hooks/*`, `.claude/*`, `CLAUDE.md`, `.envrc`, `.env*`) as
+  operand, option value or redirect target, for reads and writes; slash tricks (`//`, `/./`, `~`);
+  `PATH=`, `DYLD_*`, `LD_*`, `NODE_OPTIONS`, `PYTHON*`, `GIT_*` prefixes; every refused option;
+  `find` actions; `git -C`/`-c`/`--git-dir`/`--work-tree`; runners with another subcommand; every
+  quote form, `\`, `$`, backtick, CR and LF, parentheses and braces, here-documents.
+- Patch and path hardening: `apply_patch` with CRLF, indented, mis-spaced and run-together headers,
+  and with a `workdir` or `cwd` other than the session's; a `cwd` of `/Users`; a project or path under
+  `~/Library`; `Grep` with a protected `glob` (also spelled with `?` or `[`); `Edit` with `replace_all`.
 - Redactor: one positive per pattern in 3.4; negatives: a 40-character English sentence, a UUID,
   a short hex colour, a file path. A hit makes the request ineligible with reason `secret`.
 - Rate limiter: 5th concurrent, 7th in 10 minutes for one session, 31st in an hour are refused;

@@ -304,6 +304,53 @@ export async function findReveal(pairing, commit, bodies) {
   return { error: "none" };
 }
 
+// One run of pairing on the phone: a fresh key pair and nonce, a single commitment, a single hello.
+// Once the hello is sent nothing may be retried in place: the relay has seen this key and nonce,
+// and if the Mac's reveal could be withheld and the person asked to "try again", an attacker could
+// search for a commitment that makes both codes agree. So after the hello a failure ends the
+// session, wipes the nonce, and the person starts again from the Mac (a fresh QR, so a fresh
+// secret, and a fresh `startPairing`). A second, different commitment is also fatal.
+export async function startPairing() {
+  const keys = await generateSigningKey();
+  const session = {
+    keys,
+    publicRaw: await exportPublicKey(keys.publicKey),
+    nPhone: globalThis.crypto.getRandomValues(new Uint8Array(PAIRING_NONCE_LENGTH)),
+    commit: null,
+    helloSent: false,
+    dead: false,
+    // Waiting for the first commitment may be retried; nothing else may.
+    canRetry() {
+      return !session.helloSent && !session.dead;
+    },
+    // The one commitment for this QR: `{commit}`, `{error:"none"}` or, if a second distinct value
+    // ever appears (now or on a later look), `{error:"multiple"}` and the session is over.
+    async takeCommit(link, bodies) {
+      if (session.dead) return { error: "dead" };
+      const found = await readCommits(link, bodies);
+      if (session.commit) found.add(session.commit);
+      if (found.size > 1) {
+        session.interrupt();
+        return { error: "multiple" };
+      }
+      if (found.size === 0) return { error: "none" };
+      session.commit = [...found][0];
+      return { commit: session.commit };
+    },
+    // Call before the hello is published: a publish that throws may still have been delivered.
+    markHelloSent() {
+      session.helloSent = true;
+    },
+    interrupt() {
+      session.dead = true;
+      session.nPhone.fill(0);
+      session.keys = null;
+      session.publicRaw = null;
+    },
+  };
+  return session;
+}
+
 // A pairing record is added only when no record for that pid exists: never an overwrite.
 export function canAddPairing(existingPids, pid) {
   return !existingPids.includes(pid);
@@ -595,20 +642,27 @@ function boot() {
       return;
     }
 
-    const keys = await generateSigningKey();
-    const publicRaw = await exportPublicKey(keys.publicKey);
-    const nPhone = globalThis.crypto.getRandomValues(new Uint8Array(32));
+    const session = await startPairing();
     const link = {
       pid: derived.pid, server: route.server, token: route.token, topics: derived.topics,
       kEnc: derived.kEnc, kAck: derived.kAck,
     };
-    const record = { ...link, privateKey: keys.privateKey, publicKey: keys.publicKey, pairedAt: Date.now() };
+    const record = {
+      ...link, privateKey: session.keys.privateKey, publicKey: session.keys.publicKey, pairedAt: Date.now(),
+    };
     $("pair-retry").onclick = () => attempt();
     showNtfySteps(record);
 
-    const fail = (message, retry) => {
+    const fail = (message) => {
       text("pair-status", message);
-      $("pair-retry").hidden = !retry;
+      $("pair-retry").hidden = !session.canRetry();
+    };
+    // After the hello nothing is retried: wipe the keys and send the person back to the Mac.
+    const interrupted = () => {
+      session.interrupt();
+      for (const id of ["pair-confirm", "pair-retry"]) $(id).hidden = true;
+      text("sas-code", "......");
+      text("pair-status", "Pairing interrupted. Start again from your Mac.");
     };
     const waitFor = async (find) => {
       for (let i = 0; i < PAIR_POLLS; i++) {
@@ -620,44 +674,49 @@ function boot() {
     };
 
     async function attempt() {
+      if (!session.canRetry()) return;
       $("pair-retry").hidden = true;
       try {
         text("pair-status", "Waiting for your Mac...");
-        const chosen = await waitFor((bodies) => chooseCommit(link, bodies));
-        if (chosen.error === "multiple") return fail("More than one Mac answered. Start again from your Mac.", false);
-        if (chosen.error) return fail("Your Mac did not answer. Keep Bellhop's pairing sheet open.", true);
+        const chosen = await waitFor((bodies) => session.takeCommit(link, bodies));
+        if (chosen.error === "multiple") return interrupted();
+        if (chosen.error) return fail("Your Mac did not answer. Keep Bellhop's pairing sheet open.");
+      } catch {
+        return fail("Could not reach the relay.");
+      }
 
+      try {
         text("pair-status", "Sending to your Mac...");
-        await publish(link, link.topics.reply, await sealHello(derived.kEnc, derived.pid, publicRaw, nPhone));
-
+        session.markHelloSent();
+        await publish(link, link.topics.reply, await sealHello(derived.kEnc, derived.pid, session.publicRaw, session.nPhone));
         text("pair-status", "Waiting for the code...");
-        const revealed = await waitFor((bodies) => findReveal(link, chosen.commit, bodies));
-        if (revealed.error === "mismatch") return fail("Your Mac's answer did not check out. Start again from your Mac.", false);
-        if (revealed.error) return fail("Your Mac did not answer. Keep Bellhop's pairing sheet open.", true);
-
-        const code = await pairingCode(revealed.nMac, nPhone, publicRaw);
+        const revealed = await waitFor((bodies) => findReveal(link, session.commit, bodies));
+        if (revealed.error) return interrupted();
+        const code = await pairingCode(revealed.nMac, session.nPhone, session.publicRaw);
         text("sas-code", `${code.slice(0, 3)} ${code.slice(3)}`);
         text("pair-status", "Does your Mac show the same number?");
         $("pair-confirm").hidden = false;
       } catch {
-        fail("Could not reach the relay.", true);
+        interrupted();
       }
     }
 
     $("pair-match").onclick = async () => {
       $("pair-confirm").hidden = true;
+      if (session.dead) return;
       try {
         await addPairing(record);
       } catch {
-        return fail("This Mac is already paired. Remove it first (Forget this Mac), then pair again.", false);
+        return fail("This Mac is already paired. Remove it first (Forget this Mac), then pair again.");
       }
       text("pair-status", "Paired. Press Confirm on your Mac too.");
       $("pair-steps").hidden = false;
     };
     $("pair-differ").onclick = () => {
+      session.interrupt();
       $("pair-confirm").hidden = true;
       text("sas-code", "......");
-      fail("Cancelled. Nothing was saved. Cancel on your Mac and start again.", false);
+      text("pair-status", "Cancelled. Nothing was saved. Cancel on your Mac and start again.");
     };
     await attempt();
   }

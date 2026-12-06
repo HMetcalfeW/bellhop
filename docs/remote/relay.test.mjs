@@ -19,6 +19,7 @@ import {
   findReveal,
   canAddPairing,
   isFramed,
+  startPairing,
   sealCommit,
   sealReveal,
   sealBox,
@@ -187,6 +188,61 @@ test("a commit box never opens as a request, a reveal or a hello (aad binds the 
     await assert.rejects(openBox(derived.kEnc, PID, kind, V.commitBox), kind);
   }
   await assert.rejects(openBox(derived.kEnc, PID, "commit", V.revealBox));
+});
+
+test("startPairing: every session has its own key pair and nonce", async () => {
+  const a = await startPairing();
+  const b = await startPairing();
+  assert.notEqual(toBase64url(a.nPhone), toBase64url(b.nPhone));
+  assert.notEqual(toBase64url(a.publicRaw), toBase64url(b.publicRaw));
+  assert.equal(a.nPhone.length, 32);
+  assert.equal(a.publicRaw.length, 65);
+  assert.equal(a.keys.privateKey.extractable, false);
+});
+
+test("startPairing: waiting for the commitment may be retried; after the hello nothing may", async () => {
+  const s = await startPairing();
+  const link = dataPairing();
+  assert.equal(s.canRetry(), true);
+  assert.deepEqual(await s.takeCommit(link, []), { error: "none" });
+  assert.equal(s.canRetry(), true);
+  assert.deepEqual(await s.takeCommit(link, [V.commitBox]), { commit: V.commit });
+  assert.equal(s.canRetry(), true);
+  s.markHelloSent();
+  assert.equal(s.canRetry(), false);
+  assert.equal(s.dead, false);
+});
+
+test("startPairing: interrupt wipes the nonce and the keys and ends the session", async () => {
+  const s = await startPairing();
+  const nonce = s.nPhone;
+  s.markHelloSent();
+  s.interrupt();
+  assert.equal(s.dead, true);
+  assert.deepEqual(Array.from(nonce), new Array(32).fill(0));
+  assert.equal(s.keys, null);
+  assert.equal(s.publicRaw, null);
+  assert.equal(s.canRetry(), false);
+  assert.deepEqual(await s.takeCommit(dataPairing(), [V.commitBox]), { error: "dead" });
+});
+
+test("startPairing: a second, different commitment ends the session, now or on a later look", async () => {
+  const link = dataPairing();
+  const other = await sealCommit(derived.kEnc, PID, "a".repeat(64));
+  const same = await startPairing();
+  assert.deepEqual(await same.takeCommit(link, [V.commitBox]), { commit: V.commit });
+  assert.deepEqual(await same.takeCommit(link, [V.commitBox, V.commitBox]), { commit: V.commit });
+
+  const together = await startPairing();
+  assert.deepEqual(await together.takeCommit(link, [V.commitBox, other]), { error: "multiple" });
+  assert.equal(together.dead, true);
+
+  // The relay shows one commitment first and only the attacker's on the next look.
+  const later = await startPairing();
+  assert.deepEqual(await later.takeCommit(link, [V.commitBox]), { commit: V.commit });
+  assert.deepEqual(await later.takeCommit(link, [other]), { error: "multiple" });
+  assert.equal(later.dead, true);
+  assert.equal(later.keys, null);
 });
 
 test("canAddPairing refuses a pid that already exists", () => {
