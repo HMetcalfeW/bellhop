@@ -163,6 +163,37 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m.values.compactMap(\.folder).sorted() == ["one", "three", "two"])
     }
 
+    @Test func distinctPathsWithTheSameBasenameShowTheirShortestSuffixes() {
+        let m = meta([row("a", cwd: "/work/api/src"), row("b", cwd: "/work/web/src"),
+                      row("c", cwd: "/work/docs")])
+        #expect(m["a"]?.folder == "api/src")
+        #expect(m["b"]?.folder == "web/src")
+        #expect(m["c"]?.folder == "docs")
+    }
+
+    @Test func aCommonPathStillShowsWhenAnotherPathHasTheSameBasename() {
+        let m = meta([row("a", cwd: "/one/api/src"), row("b", cwd: "/one/api/src/"),
+                      row("c", cwd: "/two/api/src"), row("d", cwd: "/work/src"), row("e", cwd: "")])
+        #expect(m["a"]?.folder == "one/api/src")
+        #expect(m["b"]?.folder == "one/api/src")
+        #expect(m["c"]?.folder == "two/api/src")
+        #expect(m["d"]?.folder == "work/src")
+        #expect(m["e"]?.folder == nil)
+    }
+
+    @Test func aShorterPathKeepsItsLeadingSlashWhenAllItsComponentsMatch() {
+        let m = meta([row("a", cwd: "/src"), row("b", cwd: "/work/src")])
+        #expect(m["a"]?.folder == "/src")
+        #expect(m["b"]?.folder == "work/src")
+    }
+
+    @Test func aTrailingSlashDoesNotCreateAnotherFolder() {
+        let m = meta([row("a", cwd: "/work/src"), row("b", cwd: "/work/src/"), row("c", cwd: "/work/docs")])
+        #expect(m["a"]?.folder == nil)
+        #expect(m["b"]?.folder == nil)
+        #expect(m["c"]?.folder == "docs")
+    }
+
     @Test func homeAndProjectsFoldersUseTheTildeForm() {
         let m = meta([row("a", cwd: "/Users/h"), row("b", cwd: "/Users/h/Projects")])
         #expect(m["a"]?.folder == "~")
