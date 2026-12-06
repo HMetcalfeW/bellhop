@@ -189,6 +189,15 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(CodexTerminals.sweep([probe], sources: sources([tui(70, start: 0, cwd: "/elsewhere")]))?.verdicts == [thread: .unmatched])
     }
 
+    @Test func aWindowPinWithAnotherTUIInTheEventDirectoryIsNotTheSoleTUI() {
+        let pinned = tui(70, start: 0)
+        let other = tui(71, start: -3600, cwd: worktree)
+        let probe = CodexTerminals.Probe(id: thread, cwd: launchDir, alsoIn: [worktree], origin: .cli)
+        let swept = CodexTerminals.sweep([probe], sources: sources([pinned, other]))
+        #expect(swept?.verdicts == [thread: .matched(pinned.identity, exact: false)])
+        #expect(swept?.soleTUI == [])
+    }
+
     private func store(_ procs: [CodexTerminals.Proc], launch: String?) -> SessionStore {
         let s = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         s.codexSources = sources(procs)
@@ -277,6 +286,13 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(details == TitleLookup.Details(originator: "codex-tui", launchCwd: "/Users/h/Projects"))
     }
 
+    @Test func aLaunchDirectoryThatIsNotAbsoluteIsIgnored() {
+        #expect(CodexHistory.rolloutMeta(path: file(meta(#""cwd":"relative/dir","originator":"codex-tui""#)))
+            == .init(originator: "codex-tui", launchCwd: nil))
+        #expect(CodexHistory.rolloutMeta(path: file(meta(#""cwd":"~/Projects""#))).launchCwd == nil)
+        #expect(CodexHistory.rolloutMeta(path: file(meta(#""cwd":"/abs""#))).launchCwd == "/abs")
+    }
+
     @Test func sessionDirectoriesFallBackToTheEventDirectory() {
         var s = AgentSession(id: "a", at: t0)
         s.cwd = worktree
@@ -287,5 +303,55 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(s.tuiCwd == launchDir && s.otherTuiCwds == [worktree])
         s.launchCwd = worktree
         #expect(s.otherTuiCwds.isEmpty)
+    }
+}
+
+// MARK: - Supersession by a newer thread in the same TUI
+
+/// A UUIDv7 whose time field is `date`.
+private func thread(at date: Date, _ tail: Int) -> String {
+    let hex = String(UInt64(date.timeIntervalSince1970 * 1000), radix: 16)
+    let padded = String(repeating: "0", count: 12 - hex.count) + hex
+    return "\(padded.prefix(8))-\(padded.suffix(4))-7000-8000-\(String(format: "%012d", tail))"
+}
+
+@Suite struct CodexLaunchCwdSupersessionTests {
+    init() { _ = TestEnv.support }
+
+    private let older = thread(at: at(-86_400), 1)
+    private let newer = thread(at: at(600), 2)
+
+    private func proc(_ pid: Int32, start: Double, cwd: String, argv: [String]) -> CodexTerminals.Proc {
+        CodexTerminals.Proc(pid: pid, tty: "ttys\(pid)", started: at(start), argv: argv, cwd: cwd)
+    }
+
+    private func store(_ procs: [CodexTerminals.Proc], launch: [String: String]) -> SessionStore {
+        let s = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        s.codexSources = CodexTerminals.Sources(processes: { procs }, parents: { [:] }, appBundle: { _ in nil },
+                                                environment: { _ in nil })
+        s.detailsLookup = { _, id, _ in TitleLookup.Details(originator: "codex_cli_rs", launchCwd: launch[id]) }
+        return s
+    }
+
+    @Test func aNewThreadWithTheSameLaunchDirectoryButAnotherEventDirectorySupersedes() {
+        let x = proc(500, start: -3600, cwd: "/work/app", argv: ["codex", "resume", older])
+        let s = store([x], launch: [older: "/work/app", newer: "/work/app"])
+        s.ingest(agentEnvelope("Stop", session: older, agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
+        s.ingest(agentEnvelope("Stop", session: newer, agent: "codex", ts: 700, pid: 900, cwd: "/work/app/sub"))
+        s.sweepCodexTerminals(now: at(701))
+        #expect(s.sessions[older] == nil)
+        #expect(s.sessions[newer] != nil)
+    }
+
+    @Test func aNewerThreadPinnedToAnotherTUIDoesNotSupersede() {
+        // B was created in /work/app, but runs in its own TUI Y in /work/other.
+        let x = proc(500, start: -3600, cwd: "/work/app", argv: ["codex", "resume", older])
+        let y = proc(501, start: 590, cwd: "/work/other", argv: ["codex", "resume", newer])
+        let s = store([x, y], launch: [older: "/work/app", newer: "/work/app"])
+        s.ingest(agentEnvelope("Stop", session: older, agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
+        s.ingest(agentEnvelope("Stop", session: newer, agent: "codex", ts: 700, pid: 900, cwd: "/work/other"))
+        s.sweepCodexTerminals(now: at(701))
+        #expect(s.sessions[older] != nil, "its TUI X is alive")
+        #expect(s.sessions[newer] != nil)
     }
 }

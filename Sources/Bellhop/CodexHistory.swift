@@ -117,7 +117,7 @@ enum CodexHistory {
 
     /// The originator and launch directory of a rollout's `session_meta` line, each found by marker
     /// in the same bounded first-line read. A value that is missing, empty, over its cap or holds a
-    /// JSON escape is nil.
+    /// JSON escape is nil, and so is a launch directory that is not an absolute path.
     static func rolloutMeta(path: String?) -> RolloutMeta {
         guard let path, !path.isEmpty,
               let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path))
@@ -127,7 +127,8 @@ enum CodexHistory {
         let line = data.prefix { $0 != UInt8(ascii: "\n") }
         guard let type = line.range(of: Data(#""type":"session_meta""#.utf8)) else { return RolloutMeta() }
         return RolloutMeta(originator: stringValue(of: "originator", in: line, after: type, limit: 64),
-                           launchCwd: stringValue(of: "cwd", in: line, after: type, limit: maxLaunchCwdLength))
+                           launchCwd: stringValue(of: "cwd", in: line, after: type, limit: maxLaunchCwdLength)
+                               .flatMap { $0.hasPrefix("/") ? $0 : nil })
     }
 
     private static func stringValue(of key: String, in line: Data, after type: Range<Data.Index>, limit: Int) -> String? {
