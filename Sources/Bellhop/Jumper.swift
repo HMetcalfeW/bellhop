@@ -210,11 +210,14 @@ enum Jumper {
     /// its own, several (or only ones that name other threads) cannot be told apart, and no codex
     /// TUI at all means its terminal is closed. Only a CLI
     /// session with a recorded originator is judged that way; for any other a miss is just a miss.
+    /// The directory is the one the TUI was launched in; the event's, which follows the agent
+    /// elsewhere, is tried after it, and closed is only said when neither has a TUI.
     private static func findTUI(for s: AgentSession, io: JumpIO, completion: @escaping (TUIMatch) -> Void) {
-        io.locateCodex(s.id, s.cwd, .jump(s.origin)) { found in
+        let directories = [s.tuiCwd] + s.otherTuiCwds
+        locate(s, in: directories[...], io: io) { found in
             if let found { return completion(.found(found, how: "")) }
             guard judgesMissingTUI(s) else { return completion(.unjudged) }
-            io.codexNearby(s.id, s.cwd) { nearby in
+            nearby(s, in: directories[...], io: io, gathered: CodexTerminals.Nearby(candidates: [], namingOthers: 0)) { nearby in
                 guard let nearby else { return completion(.unjudged) }
                 switch nearby.candidates.count {
                 case 1: completion(.found(nearby.candidates[0], how: " match=only-tui-in-directory"))
@@ -224,6 +227,28 @@ enum Jumper {
                 default: completion(.several(nearby.candidates.count))
                 }
             }
+        }
+    }
+
+    private static func locate(_ s: AgentSession, in directories: ArraySlice<String>, io: JumpIO,
+                               completion: @escaping (CodexTerminals.Terminal?) -> Void) {
+        guard let directory = directories.first else { return completion(nil) }
+        io.locateCodex(s.id, directory, .jump(s.origin)) { found in
+            if found != nil { return completion(found) }
+            locate(s, in: directories.dropFirst(), io: io, completion: completion)
+        }
+    }
+
+    /// The TUIs of every directory together; nil when any table read failed.
+    private static func nearby(_ s: AgentSession, in directories: ArraySlice<String>, io: JumpIO,
+                               gathered: CodexTerminals.Nearby, completion: @escaping (CodexTerminals.Nearby?) -> Void) {
+        guard let directory = directories.first else { return completion(gathered) }
+        io.codexNearby(s.id, directory) { found in
+            guard let found else { return completion(nil) }
+            var merged = gathered
+            merged.candidates += found.candidates.filter { new in !gathered.candidates.contains { $0.pid == new.pid } }
+            merged.namingOthers += found.namingOthers
+            nearby(s, in: directories.dropFirst(), io: io, gathered: merged, completion: completion)
         }
     }
 
@@ -250,7 +275,7 @@ enum Jumper {
                 completion(.codexTabNotFound)
             case .none:
                 io.trace("resume session=\(s.id): no TUI holds this thread, resuming")
-                let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.cwd, title: s.title ?? "", lastActive: s.updatedAt,
+                let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.tuiCwd, title: s.title ?? "", lastActive: s.updatedAt,
                                          origin: s.origin, originator: s.originator)
                 resumeCodex(entry, io: io)
                 completion(nil)

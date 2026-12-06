@@ -95,23 +95,46 @@ enum CodexHistory {
         return rows.first
     }
 
+    /// What a rollout's `session_meta` line says about where its thread began.
+    struct RolloutMeta: Equatable {
+        /// The raw `originator`.
+        var originator: String?
+        /// `payload.cwd`: the directory the thread's TUI was launched in. The hook envelope's `cwd`
+        /// follows the agent into other directories, so only this one says where the TUI runs.
+        var launchCwd: String?
+    }
+
+    static let maxLaunchCwdLength = 1024
+
     /// The raw `originator` of a rollout's `session_meta` line. Only the first
     /// `rolloutHeadSize` bytes, up to the first newline, are read, so the value is found by
     /// marker rather than by parsing: real first lines run past 28 KB (they embed the base
     /// instructions) with the originator in the first few hundred bytes. A missing file, a
     /// first line that is not `session_meta`, or an originator beyond the cap is nil.
     static func rolloutOriginator(path: String?) -> String? {
+        rolloutMeta(path: path).originator
+    }
+
+    /// The originator and launch directory of a rollout's `session_meta` line, each found by marker
+    /// in the same bounded first-line read. A value that is missing, empty, over its cap or holds a
+    /// JSON escape is nil.
+    static func rolloutMeta(path: String?) -> RolloutMeta {
         guard let path, !path.isEmpty,
               let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path))
-        else { return nil }
+        else { return RolloutMeta() }
         defer { try? fh.close() }
-        guard let data = try? fh.read(upToCount: rolloutHeadSize), !data.isEmpty else { return nil }
+        guard let data = try? fh.read(upToCount: rolloutHeadSize), !data.isEmpty else { return RolloutMeta() }
         let line = data.prefix { $0 != UInt8(ascii: "\n") }
-        guard let type = line.range(of: Data(#""type":"session_meta""#.utf8)),
-              let key = line.range(of: Data(#""originator":""#.utf8)), type.lowerBound < key.lowerBound
+        guard let type = line.range(of: Data(#""type":"session_meta""#.utf8)) else { return RolloutMeta() }
+        return RolloutMeta(originator: stringValue(of: "originator", in: line, after: type, limit: 64),
+                           launchCwd: stringValue(of: "cwd", in: line, after: type, limit: maxLaunchCwdLength))
+    }
+
+    private static func stringValue(of key: String, in line: Data, after type: Range<Data.Index>, limit: Int) -> String? {
+        guard let marker = line.range(of: Data("\"\(key)\":\"".utf8)), type.lowerBound < marker.lowerBound
         else { return nil }
-        let value = line[key.upperBound...].prefix { $0 != UInt8(ascii: "\"") && $0 != UInt8(ascii: "\\") }
-        guard line[value.endIndex...].first == UInt8(ascii: "\""), !value.isEmpty, value.count <= 64 else { return nil }
+        let value = line[marker.upperBound...].prefix { $0 != UInt8(ascii: "\"") && $0 != UInt8(ascii: "\\") }
+        guard line[value.endIndex...].first == UInt8(ascii: "\""), !value.isEmpty, value.count <= limit else { return nil }
         return String(data: value, encoding: .utf8)
     }
 
