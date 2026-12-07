@@ -1,0 +1,527 @@
+import Foundation
+
+// Smart Titles settings as data (docs/plans/bellhop-smart-titles.md section 5): the provider, the
+// model table and its cost line, the key and model-id checks, the stored preferences, the state
+// the pages draw and every string on them. No views, and no shared defaults object: the defaults
+// are injected, so a test never touches the owner's settings.
+
+enum SmartProvider: String, CaseIterable {
+    case off
+    case claudeAPI
+    case command
+}
+
+struct SmartBuiltInModel: Equatable {
+    let id: String
+    let name: String
+    /// List price in dollars per million tokens.
+    let inputPerMTok: Double
+    let outputPerMTok: Double
+
+    /// "Haiku 5.5": the name without the vendor.
+    var shortName: String { name.replacingOccurrences(of: "Claude ", with: "") }
+}
+
+enum SmartModels {
+    static let defaultID = ClaudeAPI.defaultModel
+    /// A typical title request: 650 tokens in, 80 out (plan section 11).
+    static let typicalInputTokens = 650.0
+    static let typicalOutputTokens = 80.0
+
+    static let builtIn: [SmartBuiltInModel] = [
+        SmartBuiltInModel(id: "claude-haiku-5-5", name: "Claude Haiku 5.5", inputPerMTok: 0.10, outputPerMTok: 0.50),
+        SmartBuiltInModel(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", inputPerMTok: 2, outputPerMTok: 10),
+        SmartBuiltInModel(id: "claude-opus-5-5", name: "Claude Opus 5.5", inputPerMTok: 4, outputPerMTok: 20),
+    ]
+
+    /// Dollars per 1,000 typical requests.
+    static func dollarsPer1000(_ model: SmartBuiltInModel) -> Double {
+        (typicalInputTokens * model.inputPerMTok + typicalOutputTokens * model.outputPerMTok) / 1_000
+    }
+
+    /// "Recommended · about 10¢ per 1,000 titles", "About $2 per 1,000 titles": one significant figure.
+    static func costLine(_ model: SmartBuiltInModel) -> String {
+        let dollars = dollarsPer1000(model)
+        let phrase: String
+        if dollars < 1 {
+            let cents = oneSignificantFigure(dollars * 100)
+            phrase = cents < 1 ? "under 1¢" : "about \(Int(cents.rounded()))¢"
+        } else {
+            phrase = "about $\(Int(oneSignificantFigure(dollars).rounded()))"
+        }
+        let line = phrase + " per 1,000 titles"
+        if model.id == defaultID { return "Recommended · " + line }
+        return line.prefix(1).uppercased() + line.dropFirst()
+    }
+
+    private static func oneSignificantFigure(_ value: Double) -> Double {
+        guard value > 0 else { return 0 }
+        let magnitude = pow(10, floor(log10(value)))
+        return (value / magnitude).rounded() * magnitude
+    }
+
+    /// `^[A-Za-z0-9][A-Za-z0-9._:@-]{0,79}$`, checked by hand because `$` in a regex also matches before a final newline.
+    static func isValidID(_ id: String) -> Bool {
+        let bytes = Array(id.utf8)
+        guard (1...80).contains(bytes.count), isAlphanumeric(bytes[0]) else { return false }
+        return bytes.dropFirst().allSatisfy { isAlphanumeric($0) || ".:_@-".utf8.contains($0) }
+    }
+
+    private static func isAlphanumeric(_ byte: UInt8) -> Bool {
+        (0x30...0x39).contains(byte) || (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte)
+    }
+
+    static func builtIn(id: String) -> SmartBuiltInModel? { builtIn.first { $0.id == id } }
+
+    /// The root row's value: "Haiku 5.5" for a built-in model, the id itself for any other.
+    static func shortName(_ id: String) -> String { builtIn(id: id)?.shortName ?? id }
+}
+
+enum SmartKey {
+    static let prefix = "sk-ant-"
+    static let lengths = 40...256
+
+    /// The shape of an Anthropic key: the prefix, 40 to 256 printable ASCII characters, no whitespace.
+    /// Only the shape: it says nothing about whether the key works.
+    static func isPlausible(_ text: String) -> Bool {
+        text.hasPrefix(prefix) && lengths.contains(text.utf8.count)
+            && text.utf8.allSatisfy { $0 > 0x20 && $0 < 0x7F }
+    }
+
+    /// The last four characters: all that is ever kept outside the Keychain.
+    static func hint(_ key: String) -> String { String(key.suffix(4)) }
+}
+
+/// What is kept in defaults: choices and a four-character key hint, never the key itself.
+struct SmartPrefs {
+    static let providerKey = "smart.provider"
+    static let modelKey = "smart.model"
+    static let commandPathKey = "smart.commandPath"
+    static let commandModelKey = "smart.commandModel"
+    static let keyHintKey = "smart.keyHint"
+    static let commandModelLimit = 80
+
+    let defaults: UserDefaults
+
+    init(defaults: UserDefaults) { self.defaults = defaults }
+
+    /// Off until the user chooses; an unknown stored value is Off too.
+    var provider: SmartProvider {
+        get { defaults.string(forKey: Self.providerKey).flatMap(SmartProvider.init(rawValue:)) ?? .off }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: Self.providerKey) }
+    }
+
+    /// The Claude model id; Haiku 5.5 when nothing valid is stored.
+    var model: String {
+        get {
+            guard let stored = defaults.string(forKey: Self.modelKey), SmartModels.isValidID(stored) else {
+                return SmartModels.defaultID
+            }
+            return stored
+        }
+        nonmutating set {
+            guard SmartModels.isValidID(newValue) else { return }
+            defaults.set(newValue, forKey: Self.modelKey)
+        }
+    }
+
+    var commandPath: String? {
+        get { defaults.string(forKey: Self.commandPathKey).flatMap { $0.isEmpty ? nil : $0 } }
+        nonmutating set {
+            guard let newValue, !newValue.isEmpty else { return defaults.removeObject(forKey: Self.commandPathKey) }
+            defaults.set(newValue, forKey: Self.commandPathKey)
+        }
+    }
+
+    /// The free text passed to the command as `model`: trimmed, one line, at most 80 characters.
+    var commandModel: String {
+        get { defaults.string(forKey: Self.commandModelKey) ?? "" }
+        nonmutating set {
+            let line = newValue.split(whereSeparator: \.isNewline).joined(separator: " ")
+                .trimmingCharacters(in: .whitespaces)
+            defaults.set(String(line.prefix(Self.commandModelLimit)), forKey: Self.commandModelKey)
+        }
+    }
+
+    /// Setting it keeps only the last four characters, so a full key handed in by mistake is not stored.
+    var keyHint: String? {
+        get { defaults.string(forKey: Self.keyHintKey).flatMap { $0.isEmpty ? nil : $0 } }
+        nonmutating set {
+            guard let newValue, !newValue.isEmpty else { return defaults.removeObject(forKey: Self.keyHintKey) }
+            defaults.set(SmartKey.hint(newValue), forKey: Self.keyHintKey)
+        }
+    }
+}
+
+// MARK: - State
+
+enum SmartKeyStatus: Equatable {
+    case none
+    case stored(hint: String)
+}
+
+enum SmartCommandStatus: Equatable {
+    case none
+    case chosen(fileName: String)
+    case notFound(fileName: String)
+    case notExecutable(fileName: String)
+}
+
+/// Why requests stopped, as the service reports it.
+enum SmartProblem: Equatable {
+    case keyRejected, modelNotFound, modelRejected, notResponding, dailyLimit
+}
+
+enum SmartTestState: Equatable {
+    case idle
+    case running
+    case passed(title: String, seconds: Double)
+    case failed(reason: String)
+}
+
+enum SmartModelListState: Equatable {
+    case notLoaded
+    case loaded([ClaudeModel])
+    case failed
+}
+
+struct SmartSettingsState: Equatable {
+    static let dailyCap = 500
+    static let otherModelCount = 4
+
+    var provider: SmartProvider = .off
+    var model: String = SmartModels.defaultID
+    var commandModel: String = ""
+    var keyStatus: SmartKeyStatus = .none
+    var commandStatus: SmartCommandStatus = .none
+    var problem: SmartProblem?
+    var test: SmartTestState = .idle
+    var requestsToday: Int = 0
+    var modelList: SmartModelListState = .notLoaded
+    /// True for a few seconds after "Paste Key" found no key on the clipboard.
+    var clipboardHadNoKey = false
+
+    init() {}
+
+    /// The stored choices; the key and command are read from `hasKey`-style facts by the caller.
+    init(prefs: SmartPrefs, commandStatus: (String) -> SmartCommandStatus = SmartSettingsState.checkCommand) {
+        provider = prefs.provider
+        model = prefs.model
+        commandModel = prefs.commandModel
+        keyStatus = prefs.keyHint.map { .stored(hint: $0) } ?? .none
+        self.commandStatus = prefs.commandPath.map(commandStatus) ?? .none
+    }
+
+    /// Looks at the file the same way a run does: it exists, is a regular file, is executable.
+    static func checkCommand(_ path: String) -> SmartCommandStatus {
+        let name = (path as NSString).lastPathComponent
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return .notFound(fileName: name)
+        }
+        return FileManager.default.isExecutableFile(atPath: path) ? .chosen(fileName: name) : .notExecutable(fileName: name)
+    }
+
+    var hasKey: Bool { if case .stored = keyStatus { return true } else { return false } }
+
+    var hasUsableCommand: Bool { if case .chosen = commandStatus { return true } else { return false } }
+
+    /// The chosen provider has what it needs: nothing is sent until this is true.
+    var isReady: Bool {
+        switch provider {
+        case .off: return false
+        case .claudeAPI: return hasKey
+        case .command: return hasUsableCommand
+        }
+    }
+
+    /// The service's problem, or the daily cap once it is reached.
+    var effectiveProblem: SmartProblem? {
+        problem ?? (requestsToday >= Self.dailyCap ? .dailyLimit : nil)
+    }
+
+    var isCustomModel: Bool { SmartModels.builtIn(id: model) == nil }
+
+    /// Models the key offers beyond the three built in: newest first, at most four.
+    var otherModels: [ClaudeModel] {
+        guard case .loaded(let models) = modelList else { return [] }
+        return Array(models.filter { SmartModels.builtIn(id: $0.id) == nil }
+            .sorted { $0.created > $1.created }.prefix(Self.otherModelCount))
+    }
+}
+
+// MARK: - Copy
+
+enum SmartTone: Equatable {
+    case neutral
+    case warning
+    case error
+}
+
+struct SmartLine: Equatable {
+    let text: String
+    let tone: SmartTone
+    init(_ text: String, _ tone: SmartTone = .neutral) {
+        self.text = text
+        self.tone = tone
+    }
+}
+
+struct SmartProviderRow: Equatable {
+    let provider: SmartProvider
+    let title: String
+    let detail: SmartLine
+    let selected: Bool
+    /// The trailing button's label; nil when the row has none.
+    let button: String?
+}
+
+enum SmartModelFieldKind: Equatable {
+    /// Claude API: the model's short name and a chevron to the Model page.
+    case picker(value: String)
+    /// Custom Command: free text passed to the command as `model`.
+    case field(placeholder: String, text: String)
+}
+
+struct SmartModelFieldRow: Equatable {
+    let label: String
+    let kind: SmartModelFieldKind
+    let dimmed: Bool
+    /// Set when the API refused the model: shown beside the value.
+    let problem: SmartLine?
+}
+
+struct SmartActionRow: Equatable {
+    let label: String
+    let value: SmartLine?
+    let enabled: Bool
+}
+
+struct SmartModelOptionRow: Equatable {
+    let id: String
+    let title: String
+    let detail: String
+    let selected: Bool
+    let dimmed: Bool
+}
+
+struct SmartModelIDRow: Equatable {
+    let label: String
+    let placeholder: String
+    let text: String
+    let status: SmartLine?
+}
+
+struct SmartSentRow: Equatable {
+    let title: String
+    let detail: String
+}
+
+/// Every string on the root row and the three pages, derived from one state.
+enum SmartCopy {
+    static let pageTitle = "Smart Titles"
+    static let providerFooter = "The one you pick writes session titles and sums up what agents ask. Bellhop sends it your prompts, those questions and an agent's last message when it stops, never tool output or files."
+    static let todayLabel = "Today"
+    static let whatGetsSentLabel = "What Gets Sent"
+    static let modelPageTitle = "Model"
+    static let otherModelsHeader = "Other models"
+    static let modelFooter = "Costs are rough, at list prices. Other models are billed at their own rates, which Bellhop doesn't know."
+    static let modelListFailedFooter = "Couldn't load the models for your key. The three above still work, or enter a model ID."
+    static let noKeyOnClipboard = "No key on the clipboard"
+    static let sentHeader = "Sent"
+    static let neverSentHeader = "Never sent"
+    static let sentFooter = "Claude API: sent to api.anthropic.com with your key and the model you pick. Custom Command: given to the program you chose, on this Mac."
+
+    static let sent: [SmartSentRow] = [
+        SmartSentRow(title: "Your first prompt", detail: "up to 600 characters"),
+        SmartSentRow(title: "Your latest prompt", detail: "up to 300 characters"),
+        SmartSentRow(title: "An agent's question and its choices", detail: "up to 1,200 characters"),
+        SmartSentRow(title: "The agent's last message when it stops", detail: "up to 1,200 characters"),
+    ]
+
+    static let neverSent: [SmartSentRow] = [
+        SmartSentRow(title: "Tool output, files, commands and plans", detail: ""),
+        SmartSentRow(title: "Text that looks like a secret", detail: "the request is skipped"),
+        SmartSentRow(title: "Protected paths (.env, .ssh, keys)", detail: "replaced with [path]"),
+    ]
+
+    // MARK: Root row
+
+    /// The Settings root row's value: a name, or a dot's reason.
+    static func rootValue(_ state: SmartSettingsState) -> SmartLine {
+        switch state.provider {
+        case .off:
+            return SmartLine("Off")
+        case .claudeAPI:
+            guard state.hasKey else { return SmartLine("Needs a key", .warning) }
+            if let problem = state.effectiveProblem { return SmartLine(problemText(problem), .error) }
+            return SmartLine(SmartModels.shortName(state.model))
+        case .command:
+            switch state.commandStatus {
+            case .none: return SmartLine("Needs a command", .warning)
+            case .notFound: return SmartLine("Not found", .error)
+            case .notExecutable: return SmartLine("Not executable", .error)
+            case .chosen:
+                if let problem = state.effectiveProblem { return SmartLine(problemText(problem), .error) }
+                return SmartLine("Custom")
+            }
+        }
+    }
+
+    static func problemText(_ problem: SmartProblem) -> String {
+        switch problem {
+        case .keyRejected: return "Key rejected"
+        case .modelNotFound: return "Model not found"
+        case .modelRejected: return "Model can't take this request"
+        case .notResponding: return "Not responding"
+        case .dailyLimit: return "Daily limit reached"
+        }
+    }
+
+    // MARK: The page
+
+    static func providerRows(_ state: SmartSettingsState) -> [SmartProviderRow] {
+        SmartProvider.allCases.map { provider in
+            let selected = state.provider == provider
+            switch provider {
+            case .off:
+                return SmartProviderRow(
+                    provider: provider, title: "Off",
+                    detail: SmartLine("Titles come from the agent or your first prompt"),
+                    selected: selected, button: nil)
+            case .claudeAPI:
+                return SmartProviderRow(provider: provider, title: "Claude API", detail: claudeDetail(state, selected: selected),
+                                        selected: selected, button: state.hasKey ? "Remove" : "Paste Key")
+            case .command:
+                return SmartProviderRow(provider: provider, title: "Custom Command", detail: commandDetail(state, selected: selected),
+                                        selected: selected, button: state.commandStatus == .none ? "Choose…" : "Change…")
+            }
+        }
+    }
+
+    private static func claudeDetail(_ state: SmartSettingsState, selected: Bool) -> SmartLine {
+        guard case .stored(let hint) = state.keyStatus else {
+            if state.clipboardHadNoKey { return SmartLine(noKeyOnClipboard, .warning) }
+            return selected ? SmartLine("Needs an API key", .warning) : SmartLine("No API key")
+        }
+        if state.problem == .keyRejected { return SmartLine("Key rejected", .error) }
+        return SmartLine("Key ends in \(hint)")
+    }
+
+    private static func commandDetail(_ state: SmartSettingsState, selected: Bool) -> SmartLine {
+        switch state.commandStatus {
+        case .none: return selected ? SmartLine("Needs a command", .warning) : SmartLine("None chosen")
+        case .chosen(let name): return SmartLine(name)
+        case .notFound: return SmartLine("Not found", .error)
+        case .notExecutable: return SmartLine("Not executable", .error)
+        }
+    }
+
+    /// The "Model" row of group 2. Dimmed when the provider is Off.
+    static func modelRow(_ state: SmartSettingsState) -> SmartModelFieldRow {
+        let dimmed = state.provider == .off
+        switch state.provider {
+        case .command:
+            return SmartModelFieldRow(label: "Model", kind: .field(placeholder: "Optional", text: state.commandModel),
+                                      dimmed: dimmed, problem: nil)
+        case .off, .claudeAPI:
+            let problem: SmartLine?
+            switch state.problem {
+            case .modelNotFound?, .modelRejected?:
+                problem = state.provider == .claudeAPI ? SmartLine(problemText(state.problem ?? .modelNotFound), .error) : nil
+            default: problem = nil
+            }
+            return SmartModelFieldRow(label: "Model", kind: .picker(value: SmartModels.shortName(state.model)),
+                                      dimmed: dimmed, problem: problem)
+        }
+    }
+
+    static func sendTestRow(_ state: SmartSettingsState) -> SmartActionRow {
+        let enabled = state.isReady && state.test != .running
+        switch state.test {
+        case .idle: return SmartActionRow(label: "Send Test Request", value: nil, enabled: enabled)
+        case .running: return SmartActionRow(label: "Send Test Request", value: SmartLine("Sending…"), enabled: false)
+        case .passed(let title, let seconds):
+            return SmartActionRow(label: "Send Test Request",
+                                  value: SmartLine("\"\(title)\" · \(String(format: "%.1f", seconds)) s"), enabled: enabled)
+        case .failed(let reason):
+            return SmartActionRow(label: "Send Test Request", value: SmartLine(reason, .error), enabled: enabled)
+        }
+    }
+
+    static func todayRow(_ state: SmartSettingsState) -> SmartActionRow {
+        let tone: SmartTone = state.requestsToday >= SmartSettingsState.dailyCap ? .error : .neutral
+        return SmartActionRow(label: todayLabel,
+                              value: SmartLine("\(state.requestsToday) of \(SmartSettingsState.dailyCap) requests", tone),
+                              enabled: false)
+    }
+
+    /// The Test row's short reason for a failed request.
+    static func reason(for failure: SmartFailure, timeout: Int) -> String {
+        switch failure {
+        case .keyRejected: return "Key rejected"
+        case .modelNotFound: return "Model not found"
+        case .modelRejected: return "Model can't take this request"
+        case .rateLimited: return "Rate limited"
+        case .server: return "Server error"
+        case .timedOut: return "Timed out after \(timeout) s"
+        case .transport: return "Couldn't reach the server"
+        case .badReply: return "Reply was not JSON"
+        case .refused: return "Request was declined"
+        case .truncated: return "Reply was cut off"
+        case .commandMissing: return "Command not found"
+        case .commandFailed: return "Command failed"
+        case .tooMuchOutput: return "Reply was too long"
+        case .commandError(let message): return String(message.prefix(CommandClassifier.errorLimit))
+        }
+    }
+
+    // MARK: The Model page
+
+    /// The three built-in rows. When a list loaded and lacks one, that row is dimmed.
+    static func builtInModelRows(_ state: SmartSettingsState) -> [SmartModelOptionRow] {
+        let listed: Set<String>? = {
+            guard case .loaded(let models) = state.modelList else { return nil }
+            return Set(models.map(\.id))
+        }()
+        return SmartModels.builtIn.map { model in
+            let missing = listed.map { !$0.contains(model.id) } ?? false
+            return SmartModelOptionRow(
+                id: model.id, title: model.name,
+                detail: missing ? "Not available to this key" : SmartModels.costLine(model),
+                selected: state.model == model.id, dimmed: missing)
+        }
+    }
+
+    static func otherModelRows(_ state: SmartSettingsState) -> [SmartModelOptionRow] {
+        state.otherModels.map {
+            SmartModelOptionRow(id: $0.id, title: $0.name, detail: $0.id, selected: state.model == $0.id, dimmed: false)
+        }
+    }
+
+    /// The Model ID field holds a typed id, not a built-in one or one the list shows.
+    static func modelIDRow(_ state: SmartSettingsState) -> SmartModelIDRow {
+        let listed = state.otherModels.contains { $0.id == state.model }
+        let typed = state.isCustomModel && !listed
+        var status: SmartLine?
+        if typed, state.problem == .modelNotFound { status = SmartLine("Not found", .error) }
+        if typed, state.problem == .modelRejected { status = SmartLine("Can't take this request", .error) }
+        return SmartModelIDRow(label: "Model ID", placeholder: "claude-…", text: typed ? state.model : "", status: status)
+    }
+
+    static func modelFooter(_ state: SmartSettingsState) -> String {
+        state.modelList == .failed ? modelListFailedFooter : modelFooter
+    }
+}
+
+/// What the pages call. The default closures do nothing, so a view can be built and rendered alone.
+struct SmartControls {
+    var select: (SmartProvider) -> Void = { _ in }
+    var pasteKey: () -> Void = {}
+    var removeKey: () -> Void = {}
+    var chooseCommand: () -> Void = {}
+    var setModel: (String) -> Void = { _ in }
+    var setCommandModel: (String) -> Void = { _ in }
+    var sendTest: () -> Void = {}
+    var loadModels: () -> Void = {}
+}
