@@ -9,6 +9,13 @@ enum SocketSecurity {
     /// Changes the mode of `path` by name, never through a link. A parameter so a test can make it fail.
     typealias ChmodCall = (String, mode_t) -> Int32
     static let chmodByName: ChmodCall = { fchmodat(AT_FDCWD, $0, $1, AT_SYMLINK_NOFOLLOW) }
+    /// The `f_flags` of the volume holding a descriptor, or nil when it cannot be read. A parameter so a test can
+    /// report a volume that ignores ownership.
+    typealias FilesystemFlags = (Int32) -> UInt32?
+    static let filesystemFlagsOf: FilesystemFlags = {
+        var info = statfs()
+        return fstatfs($0, &info) == 0 ? info.f_flags : nil
+    }
 
     /// Makes `directory` a real directory, ours, with no group or other access. A missing one is
     /// created. A symlink, a file, or another owner's directory fails. One of ours that is wider
@@ -50,15 +57,16 @@ enum SocketSecurity {
     }
 
     /// Like `narrowAndVerify`, for a socket whose loss would break the app, on a filesystem that may not
-    /// support the mode change. If the change fails only as unsupported (ENOTSUP, EOPNOTSUPP, EPERM on
-    /// a socket that is ours), or does not stick, and the directory holding the socket is a real
+    /// support the mode change. If the change fails only as unsupported (ENOTSUP or EOPNOTSUPP), or does not stick, and the directory holding the socket is a real
     /// directory of ours with no group or other bits, nothing else can reach the socket by name, so it
     /// goes on. A link, a non-socket, another owner's file, any other chmod error, or a directory that
     /// is not owner-only still fails.
-    static func narrowAndVerifyRelyingOnDirectory(_ path: String, chmod: ChmodCall = chmodByName) throws -> Narrowed {
+    static func narrowAndVerifyRelyingOnDirectory(
+        _ path: String, chmod: ChmodCall = chmodByName, filesystemFlags: FilesystemFlags = filesystemFlagsOf
+    ) throws -> Narrowed {
         let chmodResult = chmod(path, 0o600)
         let chmodCode = errno
-        let unsupported = [ENOTSUP, EOPNOTSUPP, EPERM].contains(chmodCode)
+        let unsupported = [ENOTSUP, EOPNOTSUPP].contains(chmodCode)
         guard chmodResult == 0 || unsupported else { throw Failure(call: "chmod", code: chmodCode) }
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == getuid()
@@ -66,7 +74,7 @@ enum SocketSecurity {
         let identity: Identity = (info.st_dev, info.st_ino)
         guard info.st_mode & 0o077 != 0 else { return Narrowed(identity: identity, note: nil) }
         let directory = URL(fileURLWithPath: path).deletingLastPathComponent().path
-        guard isOwnerOnlyDirectory(directory) else {
+        guard isOwnerOnlyDirectory(directory, filesystemFlags: filesystemFlags) else {
             if chmodResult != 0 { throw Failure(call: "chmod", code: chmodCode) }
             throw Failure(call: "path", code: EEXIST)
         }
@@ -74,13 +82,25 @@ enum SocketSecurity {
         return Narrowed(identity: identity, note: "\(reason); relying on the owner-only directory \(directory)")
     }
 
-    /// Read only: `directory` is a real directory (not a link), ours, with no group or other access.
-    static func isOwnerOnlyDirectory(_ directory: String) -> Bool {
+    /// Read only: `directory` is a real directory (not a link), ours, with no group or other access, no ACL
+    /// entries, and on a volume that keeps ownership (a volume that ignores it makes every file "ours").
+    static func isOwnerOnlyDirectory(_ directory: String, filesystemFlags: FilesystemFlags = filesystemFlagsOf) -> Bool {
         let fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var info = stat()
-        return fstat(fd, &info) == 0 && info.st_uid == getuid() && info.st_mode & 0o077 == 0
+        guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o077 == 0,
+              let flags = filesystemFlags(fd), flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0
+        else { return false }
+        return hasNoACLEntries(fd)
+    }
+
+    /// No extended ACL, or an empty one. Anything unreadable counts as having entries.
+    private static func hasNoACLEntries(_ fd: Int32) -> Bool {
+        guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var entry: acl_entry_t?
+        return acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &entry) != 0
     }
 
     /// Removes `path` only if it is still the file with this identity: a restarted or other

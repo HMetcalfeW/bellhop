@@ -45,21 +45,22 @@ private func send(_ text: String, to path: String) -> Bool? {
 
 /// What a filesystem without mode changes does to the call: refuse it, or accept it and change nothing.
 enum ModeChange: CaseIterable {
-    case notSupported, operationNotSupported, notPermitted, doesNotStick
+    case notSupported, operationNotSupported, doesNotStick
 
     var call: SocketSecurity.ChmodCall {
         switch self {
         case .notSupported: return { _, _ in errno = ENOTSUP; return -1 }
         case .operationNotSupported: return { _, _ in errno = EOPNOTSUPP; return -1 }
-        case .notPermitted: return { _, _ in errno = EPERM; return -1 }
         case .doesNotStick: return { _, _ in 0 }
         }
     }
 }
 
 /// A server whose socket comes out of `bind` wider than owner-only and whose mode cannot be narrowed.
-fileprivate func serverWithWideSocket(_ change: ModeChange, at path: String, logged: Lines) -> EventServer {
-    let server = EventServer(path: path) { _ in }
+fileprivate func serverWithWideSocket(
+    _ change: ModeChange, at path: String, logged: Lines, handler: @escaping ([String: Any]) -> Void = { _ in }
+) -> EventServer {
+    let server = EventServer(path: path, handler: handler)
     server.chmodCall = change.call
     server.log = { logged.add($0) }
     server.afterBind = { _ = chmod(path, 0o666) }
@@ -240,14 +241,90 @@ fileprivate func serverWithWideSocket(_ change: ModeChange, at path: String, log
         }
     }
 
-    @Test func anotherModeChangeErrorStillFailsEvenInAnOwnerOnlyDirectory() throws {
+    @Test(arguments: [EACCES, EPERM, ENOENT])
+    func anotherModeChangeErrorStillFailsEvenInAnOwnerOnlyDirectory(_ code: Int32) throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let path = directory + "/e.sock"
         let server = EventServer(path: path) { _ in }
-        server.chmodCall = { _, _ in errno = EACCES; return -1 }
+        server.chmodCall = { _, _ in errno = code; return -1 }
         #expect(throws: EventServer.Failure.self) { try server.start() }
         #expect(send("{}", to: path) == nil)
+    }
+
+    @Test func anUnsupportedModeChangeInADirectoryWithAnACLFails() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        #expect(SocketSecurity.isOwnerOnlyDirectory(directory))
+        try grantEveryoneRead(on: directory)
+        #expect(!SocketSecurity.isOwnerOnlyDirectory(directory), "mode 700 plus an ACL is not owner-only")
+        let path = directory + "/e.sock"
+        let logged = Lines()
+        let server = serverWithWideSocket(.notSupported, at: path, logged: logged)
+        #expect(throws: EventServer.Failure.self) { try server.start() }
+        #expect(send("{}", to: path) == nil)
+        #expect(logged.values.isEmpty)
+    }
+
+    @Test func anUnsupportedModeChangeOnAVolumeThatIgnoresOwnershipFails() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let ignoring: SocketSecurity.FilesystemFlags = { _ in UInt32(MNT_IGNORE_OWNERSHIP) }
+        #expect(!SocketSecurity.isOwnerOnlyDirectory(directory, filesystemFlags: ignoring))
+        #expect(!SocketSecurity.isOwnerOnlyDirectory(directory, filesystemFlags: { _ in nil }), "unreadable fails closed")
+        let path = directory + "/e.sock"
+        let logged = Lines()
+        let server = serverWithWideSocket(.notSupported, at: path, logged: logged)
+        server.filesystemFlags = ignoring
+        #expect(throws: EventServer.Failure.self) { try server.start() }
+        #expect(send("{}", to: path) == nil)
+        #expect(logged.values.isEmpty)
+    }
+
+    // MARK: Every connection is checked for the owner's uid, whatever the filesystem allows
+
+    @Test func aConnectionFromAnotherUserIsClosedUnreadAndOwnersAreStillServed() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let delivered = DispatchSemaphore(value: 0)
+        let server = EventServer(path: path) { _ in delivered.signal() }
+        let peer = PeerUID(getuid() &+ 1)
+        server.peerUID = { _ in peer.value }
+        try server.start()
+        #expect(send("{\"v\":1}", to: path) == true)
+        #expect(delivered.wait(timeout: .now() + 0.5) == .timedOut, "another uid's event is dropped")
+        peer.value = getuid()
+        #expect(send("{\"v\":1}", to: path) == true)
+        #expect(delivered.wait(timeout: .now() + hangGuard) == .success, "the owner is served")
+    }
+
+    @Test func aConnectionWhosePeerCannotBeIdentifiedIsClosedUnread() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let delivered = DispatchSemaphore(value: 0)
+        let server = EventServer(path: path) { _ in delivered.signal() }
+        server.peerUID = { _ in nil }
+        try server.start()
+        #expect(send("{\"v\":1}", to: path) == true)
+        #expect(delivered.wait(timeout: .now() + 0.5) == .timedOut)
+    }
+
+    @Test func theUidCheckAlsoAppliesWhenTheModeChangeWasUnsupported() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let delivered = DispatchSemaphore(value: 0)
+        let server = serverWithWideSocket(.notSupported, at: path, logged: Lines()) { _ in delivered.signal() }
+        let peer = PeerUID(getuid() &+ 1)
+        server.peerUID = { _ in peer.value }
+        try server.start()
+        #expect(send("{\"v\":1}", to: path) == true)
+        #expect(delivered.wait(timeout: .now() + 0.5) == .timedOut)
+        peer.value = getuid()
+        #expect(send("{\"v\":1}", to: path) == true)
+        #expect(delivered.wait(timeout: .now() + hangGuard) == .success)
     }
 
     @Test func aDirectoryThatIsALinkIsNotOwnerOnly() throws {
@@ -282,6 +359,27 @@ private final class Box: @unchecked Sendable {
     private var storedDescriptor: Int32?
     var descriptor: Int32? { lock.withLock { storedDescriptor } }
     func setDescriptor(_ new: Int32) { lock.withLock { storedDescriptor = new } }
+}
+
+private final class PeerUID: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: uid_t
+
+    init(_ uid: uid_t) { stored = uid }
+    var value: uid_t {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
+/// A real ACL entry: `chmod +a "everyone allow read"`.
+private func grantEveryoneRead(on directory: String) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/chmod")
+    process.arguments = ["+a", "everyone allow list", directory]
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { throw EventServer.Failure(call: "chmod +a", code: process.terminationStatus) }
 }
 
 private final class Lines: @unchecked Sendable {
