@@ -95,8 +95,14 @@ private final class Rig {
 
     /// Starts setup, then answers what the launch asked for (the status reads), so a test begins quiet.
     func start() {
-        c.startSetup()
+        launch()
         settleLaunch()
+    }
+
+    /// What `show()` does, in its order: both status reads, then `startSetup`.
+    func launch() {
+        c.runSettingsEffect(.refreshHookStatus)
+        c.startSetup()
     }
 
     func settleLaunch() {
@@ -234,13 +240,30 @@ private final class Rig {
         #expect(rig.ui.mode == .collapsed, "an upgrade never opens by itself")
     }
 
-    @Test func theLaunchReadsTheExactStatusOnlyWhenTheFileMentionsTheHook() {
-        let none = Rig(stored: true)
-        none.c.startSetup()
-        #expect(none.count("status") == 0)
-        let present = Rig(stored: true, presence: HookPresence(claude: true))
-        present.c.startSetup()
-        #expect(present.count("status") == 1)
+    @Test func theLaunchReadsEachStatusOnceEvenWhenItOpensTheIsland() {
+        // show() asks for the statuses; startSetup and the launch auto-open do not ask again.
+        let open = Rig()
+        open.launch()
+        #expect(open.ui.mode == .expanded)
+        #expect(open.count("status") == 1)
+        let quiet = Rig(stored: true, presence: HookPresence(claude: true))
+        quiet.launch()
+        #expect(quiet.count("status") == 1)
+        #expect(quiet.ui.mode == .collapsed)
+    }
+
+    @Test func startSetupAloneStartsNoProcess() {
+        let rig = Rig(stored: true, presence: HookPresence(claude: true))
+        rig.c.startSetup()
+        #expect(rig.runs.value.isEmpty && rig.codexRuns.value.isEmpty)
+    }
+
+    @Test func aLaterOpenOfALiveGuideReadsAgain() {
+        let rig = Rig()
+        rig.start()
+        rig.c.set(.collapsed)
+        rig.c.set(.expanded, opener: .hover)
+        #expect(rig.count("status") == 1)
     }
 
     @Test func aPartialInstallLeavesTheGuideUpOfferingRepair() {
@@ -674,6 +697,30 @@ private final class Rig {
         #expect(rig.loginOn.value)
     }
 
+    @Test func aRefusalShowsOnTheGeneralPageTooAndMakesItTallerUntilARetryClearsIt() throws {
+        let rig = Rig()
+        rig.loginFails.value = true
+        rig.start()
+        rig.openByClick()
+        rig.settleLaunch()
+        rig.c.wireSettings()
+        let model = try #require(rig.c.settingsModel)
+        connectClaude(rig)
+        #expect(model.systemState.loginError == "Couldn’t add Bellhop to Login Items")
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.general)))
+        #expect(model.route == .general)
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.loginError)
+        rig.loginFails.value = false
+        rig.c.runSettingsEffect(.setLogin(true))
+        #expect(model.systemState.loginError == nil)
+        #expect(model.pageHeight == SettingsLayout.general)
+    }
+
+    @Test func theLabelIsOpenAtLoginEverywhere() {
+        #expect(SetupLoginRow.name == "Open at Login")
+    }
+
     @Test func theSwitchIsInTheArrowOrderAfterTheButtons() {
         let rig = Rig(history: [HistoryEntry(id: "h", cwd: "/tmp/p", title: "S", lastActive: at(1))])
         rig.start()
@@ -804,8 +851,7 @@ private final class Rig {
         #expect(RowText.headerLeft(sessionCount: 0, agents: 0) == "No sessions")
     }
 
-    @Test func aFirstEventFromAnyAgentEndsTheGuideEvenWithoutAnAddedSession() {
-        // #38's receipt signal: a live hook event from an agent means setup is done.
+    @Test func aFirstLiveSessionFromAnyAgentEndsTheGuide() {
         let rig = Rig()
         rig.start()
         var value = envelope("SessionStart", session: "late", ts: 1)
@@ -813,6 +859,31 @@ private final class Rig {
         rig.c.store.ingest(value)
         #expect(!rig.c.store.liveHookAgents.isEmpty)
         #expect(rig.c.setupDone)
+    }
+
+    @Test func aFirstLiveEventOnARestoredSessionEndsTheGuideWithoutAnAddedSession() {
+        // The spool restored the session while setupDone was stored false: the event adds no session,
+        // so only the receipt can tell the guide it is stale.
+        let rig = Rig(stored: false, presence: HookPresence(claude: true), restoredSession: true)
+        rig.start()
+        #expect(rig.guide != nil && !rig.c.setupDone)
+        #expect(rig.c.store.liveHookAgents.isEmpty)
+        var value = envelope("UserPromptSubmit", session: "restored", ts: 50)
+        value["agent"] = "claude"
+        rig.c.store.ingest(value)
+        #expect(rig.c.store.liveHookAgents == [.claude])
+        #expect(rig.c.setupDone)
+        #expect(rig.stored.value == true)
+        #expect(rig.guide == nil)
+    }
+
+    @Test func aReplayedEventLeavesTheGuideAlone() {
+        let rig = Rig(stored: false, presence: HookPresence(claude: true), restoredSession: true)
+        rig.start()
+        var value = envelope("UserPromptSubmit", session: "restored", ts: 50)
+        value["agent"] = "claude"
+        rig.c.store.ingest(value, replay: true)
+        #expect(!rig.c.setupDone && rig.guide != nil)
     }
 
     @Test func aWaitingGuideStaysUntilAFirstSessionArrives() {

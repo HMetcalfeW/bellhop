@@ -401,6 +401,7 @@ final class IslandController: NSObject {
             self.transition(session, from: old)
         }
         store.onAdd = { [weak self] session in self?.sessionAdded(session) }
+        store.onReceipt = { [weak self] in self?.rebuildSetup() }
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
@@ -732,7 +733,8 @@ final class IslandController: NSObject {
         }
         if mode == .expanded && previous != .expanded {
             history.refresh()
-            refreshSetupOnOpen()
+            // The launch open follows `show()`'s own status reads; any other open asks again.
+            refreshSetupOnOpen(readStatus: opener != .launch)
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
@@ -1089,6 +1091,7 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
+            $0.loginError = self.login.error
             $0.openOnHover = hover
             $0.keepHistoryOpen = history
             $0.showPullRequests = pullRequests
@@ -1137,7 +1140,10 @@ final class IslandController: NSObject {
         // Registered, but the system wants approval first: the switch stays off, with the way forward.
         if failure == nil, on, !actual { failure = "Allow Bellhop in System Settings → Login Items" }
         login = SetupLogin(on: actual, error: failure)
-        settingsModel?.updateSystem { $0.openAtLogin = actual }
+        settingsModel?.updateSystem {
+            $0.openAtLogin = actual
+            $0.loginError = failure
+        }
         rebuildSetup()
     }
 
@@ -1244,11 +1250,8 @@ final class IslandController: NSObject {
         foundAgents = detectAgents()
         login = SetupLogin(on: general.loginEnabled())
         setupStarted = true
-        // A file that mentions the hook may hold an entry from another path: the exact status decides.
-        if presence.any {
-            readClaudeStatus(thenEnd: false)
-            codexHooks.refresh()
-        }
+        // `show()` has already asked for both statuses: they decide, over the text check, whether a hook
+        // entry is Bellhop's current command. Nothing is read again here.
         rebuildSetup()
         if SetupPolicy.opensAtLaunch(done: setupDone, hookPresent: presence.any, hasSessions: hasSessions) {
             set(.expanded, opener: .launch)
@@ -1305,14 +1308,16 @@ final class IslandController: NSObject {
 
     /// While the guide is live, each open reads the agents again (an install done in a terminal shows up).
     /// When it is not live nothing runs.
-    private func refreshSetupOnOpen() {
+    private func refreshSetupOnOpen(readStatus: Bool = true) {
         guard setupStarted else { return }
         rebuildSetup()
         guard ui.setup != nil else { return }
         foundAgents = detectAgents()
         login = SetupLogin(on: general.loginEnabled())
-        if sharedHooks.running[.claude] == nil { readClaudeStatus(thenEnd: false) }
-        codexHooks.refresh()
+        if readStatus {
+            if sharedHooks.running[.claude] == nil { readClaudeStatus(thenEnd: false) }
+            codexHooks.refresh()
+        }
         rebuildSetup()
     }
 

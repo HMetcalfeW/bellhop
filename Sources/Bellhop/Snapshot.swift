@@ -77,8 +77,6 @@ enum Snapshot {
                      recovery: .tabUnavailable, newTask: true),
                 Shot(name: "settings-clip-recovery", store: full, history: history, mode: .expanded,
                      recovery: .codexTerminalClosed, settings: .clip),
-                Shot(name: "13-new-task-claude-off", store: full, history: history, mode: .expanded, newTask: true,
-                     newTaskUsage: .codexOnly),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
             ] + SetupDemo.allCases.map {

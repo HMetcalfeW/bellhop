@@ -153,8 +153,9 @@ connected and the other failed (`setup-4-failed-codex-untrusted.png`).
 | One found | Found Claude Code on this Mac. Connect it to see its sessions here. (or Codex) |
 | None found | No agent found on this Mac. Install Claude Code or Codex, then connect it. |
 
-"Connected" means: Claude Code with at least one event installed (`hasAny`); Codex `active`,
-`needsReload` or `trustUnknown`.
+"Connected" means: Claude Code with every event installed (`isComplete`); Codex `active` or
+`needsReload`. Codex `trustUnknown` (no `codex` found, no answer), `untrusted` and `error` are not
+Connected: they are the failed state, with Try Again.
 
 **Rows.**
 
@@ -166,13 +167,13 @@ connected and the other failed (`setup-4-failed-codex-untrusted.png`).
 | Either, none installed, not found | Not found on this Mac | | Connect (grey) |
 | Either, installing | Connecting… | | Connect at 40 % |
 | Either, removing | Disconnecting… | | none |
-| Claude Code, all events | Hooks added to ~/.claude/settings.json | | Connected |
+| Claude Code, all events | Waiting for the first event… (Receiving events once one came) | | Connected |
 | Claude Code, some events | Some hooks are missing | amber | Repair |
 | Claude Code, a command exited non-zero | Couldn’t update ~/.claude/settings.json | red | Try Again |
 | Claude Code, `status` unreadable | Couldn’t read ~/.claude/settings.json | red | Try Again |
-| Codex `active` | Hooks added to ~/.codex/hooks.json and trusted | | Connected |
+| Codex `active` | Waiting for the first event… (Receiving events once one came) | | Connected |
 | Codex `needsReload` | Restart Codex to load the hooks | amber | Connected |
-| Codex `trustUnknown` | Hooks added · trust not confirmed | | Connected |
+| Codex `trustUnknown` | Couldn’t confirm Codex trusts the hooks | amber | Try Again |
 | Codex `untrusted` | Codex hasn’t trusted the hooks yet | amber | Try Again |
 | Codex `error` | Couldn’t update ~/.codex/hooks.json | red | Try Again |
 

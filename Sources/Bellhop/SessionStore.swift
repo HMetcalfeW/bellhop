@@ -30,6 +30,9 @@ final class SessionStore {
     /// Called when a live (not replayed) event stores a session the store did not have. The first-run
     /// guide uses it to know a first session arrived.
     @ObservationIgnored var onAdd: ((AgentSession) -> Void)?
+    /// Called once an `ingest` has finished (after `onAdd`) in which an agent sent its first live event.
+    @ObservationIgnored var onReceipt: (() -> Void)?
+    @ObservationIgnored private var receiptArrived = false
     /// Called after a session is dropped (SessionEnd, /clear, or its process vanished).
     @ObservationIgnored var onRemove: ((String) -> Void)?
     /// Finds a title outside the hook stream: (agent, session id, transcript path) -> title.
@@ -109,6 +112,12 @@ final class SessionStore {
     }
 
     func ingest(_ envelope: [String: Any], replay: Bool = false) {
+        defer {
+            if receiptArrived {
+                receiptArrived = false
+                onReceipt?()
+            }
+        }
         guard let ev = envelope["event"] as? [String: Any],
               let id = ev["session_id"] as? String, !id.isEmpty,
               let name = ev["hook_event_name"] as? String, !name.isEmpty
@@ -218,7 +227,10 @@ final class SessionStore {
         guard envelope["synthetic"] as? Bool != true,
               let name = envelope["agent"] as? String, let agent = HookAgent(rawValue: name) else { return }
         hookReceiptRevisions[agent, default: 0] += 1
-        if !liveHookAgents.contains(agent) { liveHookAgents.insert(agent) }
+        if !liveHookAgents.contains(agent) {
+            liveHookAgents.insert(agent)
+            receiptArrived = true
+        }
     }
 
     func hookReceiptRevision(for agent: HookAgent) -> Int { hookReceiptRevisions[agent] ?? 0 }

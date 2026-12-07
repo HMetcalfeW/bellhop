@@ -1093,7 +1093,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test(arguments: SettingsMenuDemoState.allCases)
     func everyMenuStateRendersAtItsPagesHeight(state: SettingsMenuDemoState) throws {
         let px = try shot(state)
-        let height = SettingsLayout.height(for: SettingsModel.demo(state).route)
+        let height = SettingsModel.demo(state).pageHeight
         #expect(CGFloat(px.width) == Metrics.expandedWidth + 2 * ear, "\(state)")
         #expect(CGFloat(px.height) == notch.height + height, "\(state)")
     }
