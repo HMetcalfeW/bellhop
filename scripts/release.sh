@@ -27,8 +27,23 @@ cd "$(dirname "$0")/.."
 [ -f Resources/AppIcon.icns ] || fail 'The release requires Resources/AppIcon.icns.'
 output=build/releases
 archive="Bellhop-$version-$build.zip"
-if [ -e "$output/$archive" ] || [ -L "$output/$archive" ]; then
-  fail "Release path already exists: $output/$archive"
+checksum="$archive.sha256"
+for published in "$archive" "$checksum"; do
+  if [ -e "$output/$published" ] || [ -L "$output/$published" ]; then
+    fail "Release path already exists: $output/$published"
+  fi
+done
+
+# The release is built from committed code only, so the archive can be traced to a commit.
+[ -z "$(git status --porcelain)" ] ||
+  fail 'The working tree has uncommitted changes. Commit or stash them before releasing.'
+head_sha="$(git rev-parse HEAD)"
+if tag_sha="$(git rev-parse --verify --quiet "refs/tags/v$version^{commit}")"; then
+  [ "$tag_sha" = "$head_sha" ] ||
+    fail "Tag v$version points at $tag_sha, but HEAD is $head_sha. Check out the tag to release it."
+  echo "Releasing $version ($build) from HEAD $head_sha, tagged v$version."
+else
+  echo "Releasing $version ($build) from HEAD $head_sha. Tag v$version does not exist yet."
 fi
 
 mkdir -p "$output"
@@ -73,7 +88,12 @@ verify_signatures() {
 }
 
 fail_notarization() {
-  local result="$1" message="$2" status submission_id
+  local result="$1" message="$2" notary_errors="$3" status submission_id
+  # notarytool explains most failures on stderr, so show it before the summary.
+  if [ -s "$notary_errors" ]; then
+    echo 'notarytool reported:' >&2
+    cat "$notary_errors" >&2
+  fi
   local uuid_pattern='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
   # Keep trailing newlines from making malformed values look valid.
   status="$(plutil -extract status raw -expect string -n "$result" 2>/dev/null && printf '.')" || status=
@@ -92,13 +112,14 @@ fail_notarization() {
 verify_signatures "$app"
 submission="$stage/submission.zip"
 notary_result="$stage/notarization.json"
+notary_errors="$stage/notarytool.stderr"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$submission"
 xcrun notarytool submit "$submission" --keychain-profile "$notary_profile" --wait \
-  --output-format json > "$notary_result" 2>/dev/null ||
-  fail_notarization "$notary_result" "Notarytool submission failed (exit $?)."
+  --output-format json > "$notary_result" 2> "$notary_errors" ||
+  fail_notarization "$notary_result" "Notarytool submission failed (exit $?)." "$notary_errors"
 if ! plutil -extract status raw -expect string -n "$notary_result" 2>/dev/null |
      cmp -s - <(printf 'Accepted'); then
-  fail_notarization "$notary_result" 'Notarization did not return an Accepted status.'
+  fail_notarization "$notary_result" 'Notarization did not return an Accepted status.' "$notary_errors"
 fi
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
@@ -110,6 +131,15 @@ verify_signatures "$extracted"
 xcrun stapler validate "$extracted"
 spctl --assess --type execute --verbose "$extracted"
 
-# Link into the output directory so a competing publication cannot replace the archive.
+# The checksum covers the archive that passed every check above, with a bare file name so
+# `shasum -a 256 -c` works from the directory the two files are downloaded to.
+(cd "$stage" && shasum -a 256 "$archive" > "$checksum")
+
+# Link into the output directory so a competing publication cannot replace either file.
 ln "$stage/$archive" "$output" || fail "Could not publish release archive: $output/$archive"
+if ! ln "$stage/$checksum" "$output"; then
+  rm -f "$output/$archive" # our own link; never publish an archive without its checksum
+  fail "Could not publish release checksum: $output/$checksum"
+fi
 echo "Built $output/$archive"
+echo "Checksum $output/$checksum"
