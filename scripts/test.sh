@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the whole suite: Swift Testing unit tests, hook end-to-end and release packaging.
+# Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
 #   scripts/test.sh            everything
 #   scripts/test.sh unit       Swift tests only
 #   scripts/test.sh hook       scripts/test-hook.sh only
@@ -30,4 +30,5 @@ fi
 
 if [ "$what" = all ]; then
   scripts/test-release.sh
+  bash scripts/test-homebrew-cask.sh
 fi
