@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run the whole suite: Swift Testing unit tests, hook end-to-end and release packaging.
+# Run the whole suite: Swift Testing, hook end-to-end, release packaging and cask generation.
 #   scripts/test.sh            everything
 #   scripts/test.sh unit       Swift tests only
 #   scripts/test.sh hook       scripts/test-hook.sh only
-#   (the full run also covers scripts/test-release.sh and scripts/test-relaunch.sh)
+#   (the full run also covers scripts/test-release.sh, scripts/test-relaunch.sh and scripts/test-homebrew-cask.sh)
 #
 # With only the Command Line Tools (no Xcode), Swift Testing lives in a private
 # Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
@@ -31,5 +31,6 @@ fi
 
 if [ "$what" = all ]; then
   scripts/test-release.sh
-  scripts/test-relaunch.sh
+  bash scripts/test-homebrew-cask.sh
+  bash scripts/test-relaunch.sh
 fi

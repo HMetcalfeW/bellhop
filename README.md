@@ -49,6 +49,43 @@ collapsed island's pulsing dot holds still (the peek countdown still runs).
 
 Requires macOS 14 or later.
 
+### With Homebrew
+
+For a new installation, Homebrew places Bellhop in `/Applications`:
+
+```sh
+brew install --cask hmetcalfew/bellhop/bellhop
+```
+
+To move from a source or ZIP installation, quit Bellhop and move the previous app bundle
+aside for rollback. Install at the same path to preserve the absolute paths used by hooks.
+For an existing `~/Applications/Bellhop.app`, use:
+
+```sh
+brew install --cask --appdir="$HOME/Applications" hmetcalfew/bellhop/bellhop
+```
+
+If the path must change, turn off the old hooks before moving the old app. Use the Hooks
+page in Bellhop Settings, or the island's right-click menu in the first release. Open the
+new app and enable the desired Claude Code and Codex hooks. Check both hook statuses and
+follow any restart or reload instructions shown by the app.
+
+To upgrade, quit Bellhop first:
+
+```sh
+brew update
+brew upgrade --cask hmetcalfew/bellhop/bellhop
+```
+
+Before uninstalling, turn off enabled hooks in Bellhop Settings (or the island's
+right-click menu in the first release) and quit the app:
+
+```sh
+brew uninstall --cask hmetcalfew/bellhop/bellhop
+```
+
+Your Bellhop preferences and other settings remain in place.
+
 ### From a release
 
 When a versioned ZIP is available on GitHub Releases, download it and unzip it. Quit
@@ -260,6 +297,44 @@ BELLHOP_DEVELOPER_ID='Developer ID Application: …' BELLHOP_NOTARY_PROFILE='…
 The script writes the signed and notarized `build/releases/Bellhop-VERSION-BUILD.zip`.
 After approving the release, upload that ZIP as an asset to the matching `vVERSION`
 release on GitHub and publish it manually.
+
+### Maintain the Homebrew tap
+
+After the official ZIP is uploaded, create the empty public `HMetcalfeW/homebrew-bellhop`
+repository on GitHub if it does not exist, and clone it separately from Bellhop. For each
+release, use the selected local ZIP and an existing tap checkout:
+
+```sh
+git clone https://github.com/HMetcalfeW/homebrew-bellhop.git ~/Projects/homebrew-bellhop
+VERSION=1.2.3
+BUILD=45
+ARCHIVE="build/releases/Bellhop-$VERSION-$BUILD.zip"
+TAP_DIR="$HOME/Projects/homebrew-bellhop"
+python3 scripts/update-homebrew-cask.py "$ARCHIVE" "$TAP_DIR"
+```
+
+Substitute the released version and build above. The generator checks the archive name,
+bundle metadata and required executables, then writes `Casks/bellhop.rb` with the archive's
+SHA-256. It does not verify provenance or signing; use the approved release artifact.
+Download the public asset and compare it byte for byte with the selected ZIP, then review
+the cask's version and SHA-256 against the download:
+
+```sh
+(
+  set -e
+  download="$(mktemp "${TMPDIR:-/tmp}/bellhop-release.XXXXXXXX")"
+  trap 'rm -f "$download"' EXIT
+  curl -q -fL "https://github.com/HMetcalfeW/bellhop/releases/download/v$VERSION/Bellhop-$VERSION-$BUILD.zip" -o "$download"
+  cmp "$ARCHIVE" "$download"
+  shasum -a 256 "$download"
+  git -C "$TAP_DIR" diff -- Casks/bellhop.rb
+  git -C "$TAP_DIR" add Casks/bellhop.rb
+  git -C "$TAP_DIR" diff --cached -- Casks/bellhop.rb
+)
+```
+
+Review the staged cask before publishing the tap. Repeat the generation and verification
+for every release, including a new build of the same version.
 
 ## Known limits
 
