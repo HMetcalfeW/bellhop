@@ -1124,7 +1124,8 @@ struct ActivityLine: View {
     var body: some View {
         if let original = activity.original {
             // A summary: the tooltip and VoiceOver keep the agent's own words (plan 4.3, D6).
-            line.help(original).accessibilityValue(original)
+            // Combined, VoiceOver reads "Summary" (the glyph), then the summary, then the agent's words as the value.
+            line.accessibilityElement(children: .combine).help(original).accessibilityValue(original)
         } else {
             line
         }
