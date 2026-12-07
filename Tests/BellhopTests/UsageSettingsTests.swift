@@ -78,8 +78,10 @@ private func reading(_ used: Double = 40, at seen: Date = Date()) -> UsageReadin
     UsageReading(windows: [LimitWindow(minutes: 300, used: used, reset: nil)!], seenAt: seen)
 }
 
-/// How long a callback may take before the test gives up on it. Far under the CI job's limit.
-private let hangGuard: TimeInterval = 20
+/// How long a callback may take before the test gives up on it. It only has to catch a callback that
+/// is never made, so it is longer than any stall of a busy runner (a hosted one has held the main queue
+/// for 30 s at a time) and still shorter than the suite's time limit.
+private let hangGuard: TimeInterval = 90
 
 /// Resumes a continuation once, from whichever of the callback and the ceiling comes first.
 private final class Once<T>: @unchecked Sendable {
@@ -511,8 +513,10 @@ extension UsageHookProcessTests {
             c.soundLibrary = library
             c.sounds = SoundPlayer(store: sound, library: library, output: RecordingOutput())
             c.set(.expanded, opener: .click)
-            c.wireSettings()
+            // Wiring settings reads the status line at once, so a rig that must start with nothing
+            // asked leaves it out; the process that read starts would otherwise race the first check.
             guard openSettings else { return }
+            c.wireSettings()
             c.perform(.settings(.open))
             c.perform(.settings(.openPage(.general)))
         }
