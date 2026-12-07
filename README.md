@@ -30,8 +30,9 @@ at a glance:
   (needs you and errors 6 s, done 3 s; a thin line along the bottom counts it down) with a
   sound (see [Sounds](#sounds)). Hovering it holds it open.
 - **Expanded**: click the notch, hover it, or press the hot key. The header counts sessions
-  and running subagents ("5 sessions · 3 agents"). Rows lead with the session's title; folder
-  and branch show only where they differ between rows. Each row leads with the agent's own icon
+  and running subagents ("5 sessions · 3 agents"). Rows lead with the session's title, then the
+  worktree, the branch (or the commit, when detached) and the open pull request
+  (`feat/x #27`) of a live session; see [Pull requests](#pull-requests). Each row leads with the agent's own icon
   (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
   a permission prompt the exact command, and running subagents and background shells sit on
   one line under the row. **Recent** lists past sessions, newest first. **Show more** reveals
@@ -154,8 +155,9 @@ page of its own.
 - **Hooks** shows Claude Code and Codex, each with a switch. Turning one on installs its hooks;
   turning one off asks first, in the page, and says what stops working. A line under the name says
   whether the hooks are whole, need repair or failed, with a Repair button when they do.
-- **General** has Open at Login, Open on hover and Keep history open (the history list starts open
-  each time the island opens).
+- **General** has Open at Login, Open on hover, Keep history open (the history list starts open
+  each time the island opens) and Show pull requests (uses GitHub CLI), which is on when `gh` is
+  installed and stops every `gh` call when you turn it off.
 - **About** shows the version, links to the GitHub page and the license, and quits Bellhop.
 
 A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
@@ -257,10 +259,27 @@ first, and an open "turn off hooks?" question closes), **↑ ↓** move through 
 into view, **Return** opens a row or presses its switch (**→** on rows with a chevron), and **Space** does what Return
 does, except that on a sound slot it plays the sound. Digits and Delete do nothing there.
 
+### Pull requests
+
+A live row shows the open pull request for the branch it is on, such as `#27` or `#27 draft`.
+Right-click the row for **Open Pull Request #27** (opens its page in your browser) and **Copy
+Branch Name**; a row with no pull request has no Open item, and a detached row has no branch to copy.
+
+The numbers come from the [GitHub CLI](https://cli.github.com), if it is installed and signed in.
+Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`,
+once per repository, at most every two minutes, and only while the island is open or when a row
+for a new session appears. A peek does not run it. Nothing but the repository's directory is given
+to `gh`: no session title, path list or prompt. Bellhop does not read `gh`'s sign-in or config, and
+a missing, signed-out or offline `gh` simply shows no numbers. Pull requests from forks are ignored.
+
+To turn it off, switch off **Settings → General → Show pull requests (uses GitHub CLI)**. Bellhop
+then makes no `gh` call and drops every number; turning it back on looks again at once.
+
 ### Find a session
 
 Open the island with **Control-Option-B** and press **Command-F**, or use the magnifying glass
-in the header. Search by session title, project, worktree, branch, or harness. For example, type
+in the header. Search by session title, project, worktree, branch, pull request number (`#27` or `27`), or
+harness. For example, type
 `relay codex` to narrow the list to Codex sessions whose title or checkout matches “relay”.
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
 one. **Esc** returns to the session list.

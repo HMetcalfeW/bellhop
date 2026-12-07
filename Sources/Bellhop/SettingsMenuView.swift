@@ -249,7 +249,7 @@ private struct HookQuestionView: View {
 
 // MARK: - General
 
-/// Three switches, then the hot key, which is shown and not editable.
+/// Four switches, then the hot key, which is shown and not editable.
 struct SettingsGeneralPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -260,7 +260,9 @@ struct SettingsGeneralPage: View {
             VStack(spacing: 0) {
                 switchRow("Open at login", on: state.openAtLogin, action: .toggleLogin, place: .first)
                 switchRow("Open on hover", on: state.openOnHover, action: .toggleHoverOpen, place: .middle)
-                switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .last)
+                switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .middle)
+                switchRow("Show pull requests (uses GitHub CLI)", on: state.pullRequestsOn,
+                          action: .togglePullRequests, place: .last, enabled: state.githubCLIFound)
             }
             VStack(spacing: 0) {
                 hotKeyRow
@@ -270,10 +272,13 @@ struct SettingsGeneralPage: View {
         }
     }
 
-    private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace) -> some View {
-        SettingsSwitchRow(title: title, on: on, hot: ui.isHot(action), place: place)
+    /// A row that is not `enabled` is dimmed and is not a target.
+    @ViewBuilder
+    private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace,
+                           enabled: Bool = true) -> some View {
+        let row = SettingsSwitchRow(title: title, on: on, dim: !enabled, hot: enabled && ui.isHot(action), place: place)
             .contentShape(Rectangle())
-            .settingsTarget(action)
+        if enabled { row.settingsTarget(action) } else { row }
     }
 
     private var hotKeyRow: some View {

@@ -7,6 +7,8 @@ struct SessionMatch: Identifiable {
     let cwd: String
     let checkout: Git.Checkout?
     let branch: String?
+    /// The open pull request of a live session's branch. History results carry none.
+    let pullRequest: PullRequest?
     private let sessionID: String
     private let searchable: [String]
 
@@ -15,7 +17,7 @@ struct SessionMatch: Identifiable {
     private var sessionHint: String?
 
     private init(target: IslandTarget, sessionID: String, title: String, fullTitle: String?, harness: String, cwd: String,
-                 checkout: Git.Checkout?, branch: String?) {
+                 checkout: Git.Checkout?, branch: String?, pullRequest: PullRequest? = nil) {
         self.target = target
         self.sessionID = sessionID
         self.title = title
@@ -23,15 +25,30 @@ struct SessionMatch: Identifiable {
         self.cwd = cwd.isEmpty ? "" : (cwd as NSString).standardizingPath
         self.checkout = checkout
         self.branch = branch ?? checkout?.branch
-        searchable = [title, fullTitle, harness, cwd, self.cwd, checkout?.path, checkout?.repository, self.branch]
+        self.pullRequest = pullRequest
+        searchable = [title, fullTitle, harness, cwd, self.cwd, checkout?.path, checkout?.repository, self.branch,
+                      pullRequest.map { "#\($0.number)" }, Self.shortCommit(checkout)]
             .compactMap { $0.map(Self.fold) }
+    }
+
+    /// The commit a detached checkout is at, so `1a2b3c4` finds the row.
+    private static func shortCommit(_ checkout: Git.Checkout?) -> String? {
+        guard case .detached(let short)? = checkout?.head else { return nil }
+        return short
+    }
+
+    /// The branch, or "detached 1a2b3c4", then the pull request: `feat/x #27 draft`.
+    private var branchPiece: String? {
+        let place = branch ?? checkout.flatMap { Self.shortCommit($0) == nil ? nil : $0.head.label }
+        let piece = [place, pullRequest?.label].compactMap { $0 }.joined(separator: " ")
+        return piece.isEmpty ? nil : piece
     }
 
     var context: String {
         let repository = checkout.map { ($0.repository as NSString).lastPathComponent }
         let place = location ?? "No working directory"
         let repo = repository == (cwd as NSString).lastPathComponent ? nil : repository
-        return [place, repo, branch, harness, sessionHint].compactMap { $0 }.joined(separator: " · ")
+        return [place, repo, branchPiece, harness, sessionHint].compactMap { $0 }.joined(separator: " · ")
     }
 
     static func find(_ query: String, live: [AgentSession], history: [HistoryEntry]) -> [SessionMatch] {
@@ -40,7 +57,7 @@ struct SessionMatch: Identifiable {
         let candidates = live.map {
             SessionMatch(target: .jump($0.id), sessionID: $0.id, title: $0.displayTitle ?? "New session",
                          fullTitle: $0.title ?? $0.foundTitle,
-                         harness: $0.harnessLabel, cwd: $0.cwd, checkout: $0.checkout, branch: $0.branch)
+                         harness: $0.harnessLabel, cwd: $0.cwd, checkout: $0.checkout, branch: $0.branch, pullRequest: $0.pullRequest)
         } + history.compactMap { entry in
             guard seen.insert(entry.id).inserted else { return nil }
             return SessionMatch(target: .resume(entry.id), sessionID: entry.id, title: entry.title, fullTitle: nil,

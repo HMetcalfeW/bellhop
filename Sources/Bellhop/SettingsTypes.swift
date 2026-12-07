@@ -65,7 +65,7 @@ enum SettingsAction: Hashable {
     case openPage(RootRowKind)
     case phone(PhoneSettingsAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
-    case toggleLogin, toggleHoverOpen, toggleKeepHistory
+    case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case openRepository, quit
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
@@ -81,7 +81,7 @@ enum SettingsAction: Hashable {
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .openRepository, .quit:
             false
         }
     }
@@ -101,7 +101,8 @@ enum SettingsAction: Hashable {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult,
-             .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
+             .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .openRepository, .quit:
             true
         case .open, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,

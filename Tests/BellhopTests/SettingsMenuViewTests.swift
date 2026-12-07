@@ -18,7 +18,8 @@ func fakeCodexHooks() -> CodexHooks {
 /// The General page's controls on fakes: nothing reads or writes the login item or the preferences.
 func fakeGeneralControls() -> GeneralControls {
     GeneralControls(loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
-                    keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in })
+                    keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in },
+                    showPullRequests: { true }, setShowPullRequests: { _ in }, githubCLIFound: { true })
 }
 
 private let slot = SoundSlot(bucket: "codex", moment: .finished)
@@ -312,7 +313,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 // MARK: - General, About, the root
 
 @Suite struct SettingsGeneralAboutTests {
-    @Test func theThreeSwitchesFlipTheirStateAndAskForTheNewValue() {
+    @Test func theFourSwitchesFlipTheirStateAndAskForTheNewValue() {
         let log = EffectLog()
         let model = opened(log)
         model.perform(.openPage(.general))
@@ -320,19 +321,53 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.toggleLogin)
         model.perform(.toggleHoverOpen)
         model.perform(.toggleKeepHistory)
+        model.perform(.togglePullRequests)
         #expect(model.systemState.openAtLogin == !before.openAtLogin)
         #expect(model.systemState.openOnHover == !before.openOnHover)
         #expect(model.systemState.keepHistoryOpen == !before.keepHistoryOpen)
-        #expect(log.list.suffix(3) == [.setLogin(!before.openAtLogin), .setHoverOpen(!before.openOnHover),
-                                       .setKeepHistory(!before.keepHistoryOpen)])
-        model.perform(.toggleKeepHistory)
-        #expect(log.list.last == .setKeepHistory(before.keepHistoryOpen), "off again")
+        #expect(model.systemState.showPullRequests == !before.showPullRequests)
+        #expect(log.list.suffix(4) == [.setLogin(!before.openAtLogin), .setHoverOpen(!before.openOnHover),
+                                       .setKeepHistory(!before.keepHistoryOpen),
+                                       .setShowPullRequests(!before.showPullRequests)])
+        model.perform(.togglePullRequests)
+        #expect(log.list.last == .setShowPullRequests(before.showPullRequests), "on again")
+    }
+
+    @Test func withoutGitHubCLITheRowIsOffAndItsSwitchDoesNothing() {
+        let log = EffectLog()
+        var state = SystemSettingsState.healthy
+        state.githubCLIFound = false
+        let model = opened(log, state)
+        model.perform(.openPage(.general))
+        let before = log.list
+        model.perform(.togglePullRequests)
+        #expect(log.list == before, "no effect is asked for")
+        #expect(model.systemState.showPullRequests, "the stored preference is left alone")
+        #expect(!model.keyRows.contains(.togglePullRequests))
+    }
+
+    @Test func theSwitchDoesNothingOffTheGeneralPage() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.togglePullRequests)
+        for kind in [RootRowKind.hooks, .about] {
+            model.perform(.openPage(kind))
+            model.perform(.togglePullRequests)
+            model.perform(.back)
+        }
+        #expect(model.systemState.showPullRequests)
+        #expect(!log.list.contains(.setShowPullRequests(false)))
+    }
+
+    @Test func theGeneralPageStaysTheCompactHeight() {
+        #expect(SettingsLayout.height(for: .general) == 216)
     }
 
     @Test func aboutAsksToOpenTheRepositoryAndToQuitAndNothingElseDoes() {
         let log = EffectLog()
         let model = opened(log)
-        for action in [SettingsAction.openRepository, .quit, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory] {
+        for action in [SettingsAction.openRepository, .quit, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory,
+                       .togglePullRequests] {
             model.perform(action)
         }
         #expect(log.list == [.setOpen(true), .refreshHookStatus], "quitting is only reachable from About")
@@ -372,7 +407,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
         model.perform(.back)
         model.perform(.openPage(.general))
-        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory])
+        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests])
         model.perform(.back)
         model.perform(.openPage(.about))
         #expect(model.keyRows == [.openRepository, .quit])
@@ -450,7 +485,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
     /// What the General page's fakes hold.
     private final class Prefs_ {
-        var login = false, hover = true, history = false, loginFails = false
+        var login = false, hover = true, history = false, loginFails = false, pullRequests = true, gh = true
     }
 
     private struct Rig {
@@ -488,7 +523,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                     prefs.login = on
                 },
                 hoverOpen: { prefs.hover }, setHoverOpen: { prefs.hover = $0 },
-                keepHistoryOpen: { prefs.history }, setKeepHistoryOpen: { prefs.history = $0 })
+                keepHistoryOpen: { prefs.history }, setKeepHistoryOpen: { prefs.history = $0 },
+                showPullRequests: { prefs.pullRequests }, setShowPullRequests: { prefs.pullRequests = $0 },
+                githubCLIFound: { prefs.gh })
             c.openExternal = { opened.value.append($0) }
             c.quitApp = { quits.value += 1 }
             let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic",
@@ -635,8 +672,17 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.controller.perform(.settings(.toggleHoverOpen))
         rig.controller.perform(.settings(.toggleKeepHistory))
         rig.controller.perform(.settings(.toggleLogin))
-        #expect(!rig.prefs.hover && rig.prefs.history && rig.prefs.login)
+        rig.controller.perform(.settings(.togglePullRequests))
+        #expect(!rig.prefs.hover && rig.prefs.history && rig.prefs.login && !rig.prefs.pullRequests)
         #expect(rig.model.system.openAtLogin)
+    }
+
+    @Test func theSettingsReadWhetherGitHubCLIIsFoundAndTheStoredPreference() {
+        let rig = Rig()
+        rig.prefs.gh = false
+        rig.prefs.pullRequests = false
+        rig.gear()
+        #expect(!rig.model.system.githubCLIFound && !rig.model.system.showPullRequests)
     }
 
     @Test func aLoginItemThatCannotBeChangedRevertsTheSwitch() {
@@ -830,7 +876,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             c.runHooks = { _, _ in }
             c.general = GeneralControls(
                 loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
-                keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in })
+                keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in },
+                showPullRequests: { true }, setShowPullRequests: { _ in }, githubCLIFound: { true })
             let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff"]))])
             let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),
                                            legacySound: { true })
@@ -1206,8 +1253,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.soundStore = store
         c.soundLibrary = library
         c.sounds = SoundPlayer(store: store, library: library, output: RecordingOutput())
-        c.general = GeneralControls(loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
-                                    keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in })
+        c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         c.wireSettings()
         c.perform(.settings(.open))
