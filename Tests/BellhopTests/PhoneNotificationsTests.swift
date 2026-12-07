@@ -477,11 +477,7 @@ private struct NotificationRig {
     }
 
     private func eventually(_ predicate: () -> Bool) async -> Bool {
-        for _ in 0..<1_000 {
-            if predicate() { return true }
-            try? await Task.sleep(for: .milliseconds(1))
-        }
-        return predicate()
+        await approvalEventually(predicate)
     }
 }
 
