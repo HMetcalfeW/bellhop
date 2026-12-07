@@ -58,6 +58,13 @@ def generate(archive, tap):
   depends_on macos: :sonoma
 
   app "Bellhop.app"
+
+  uninstall quit: "dev.bellhop.app"
+
+  caveats <<~EOS
+    Before uninstalling, turn off Bellhop's Claude and Codex hooks in Bellhop's
+    settings (Hooks), so they don't point at a removed helper.
+  EOS
 end
 '''
     directory = tap / "Casks"
@@ -68,6 +75,7 @@ end
                                          dir=directory, delete=False) as output:
             temporary = output.name
             output.write(cask)
+        os.chmod(temporary, 0o644)
         os.replace(temporary, directory / "bellhop.rb")
     finally:
         if temporary is not None and os.path.exists(temporary):

@@ -51,7 +51,6 @@ Requires macOS 14 or later.
 
 ### With Homebrew
 
-These commands will be available once the first release ZIP and the Homebrew tap are public.
 For a new installation, Homebrew places Bellhop in `/Applications`:
 
 ```sh

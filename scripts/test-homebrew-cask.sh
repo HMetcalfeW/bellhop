@@ -60,10 +60,18 @@ Path(sys.argv[1]).write_text('''cask "bellhop" do
   depends_on macos: :sonoma
 
   app "Bellhop.app"
+
+  uninstall quit: "dev.bellhop.app"
+
+  caveats <<~EOS
+    Before uninstalling, turn off Bellhop's Claude and Codex hooks in Bellhop's
+    settings (Hooks), so they don't point at a removed helper.
+  EOS
 end
 '''.format(sys.argv[2]))
 PY
 diff -u "$tmp/expected" "$tap/Casks/bellhop.rb"
+[ "$(stat -f %Lp "$tap/Casks/bellhop.rb")" = 644 ]
 generate "$archive" "$tap"
 cmp "$tmp/expected" "$tap/Casks/bellhop.rb"
 
