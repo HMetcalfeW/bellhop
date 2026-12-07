@@ -66,6 +66,7 @@ enum SettingsAction: Hashable {
     case phone(PhoneSettingsAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
+    case toggleClaudeUsage, toggleCodexUsage
     case openRepository, quit
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
@@ -81,7 +82,8 @@ enum SettingsAction: Hashable {
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .openRepository, .quit:
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
+             .openRepository, .quit:
             false
         }
     }
@@ -102,7 +104,7 @@ enum SettingsAction: Hashable {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult,
              .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .openRepository, .quit:
             true
         case .open, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
@@ -126,6 +128,8 @@ enum SettingsLayout {
     static let compact: CGFloat = 216
     static let root: CGFloat = compact + SettingsMetrics.playRowHeight
     static let phonePairing: CGFloat = 256
+    /// General holds the Usage group as well as the four switches and the hot key.
+    static let general: CGFloat = 320
     static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488
@@ -136,7 +140,8 @@ enum SettingsLayout {
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
         case .root, nil: root
-        case .hooks, .general, .about, .phoneAlerts: compact
+        case .hooks, .about, .phoneAlerts: compact
+        case .general: general
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .clip: full

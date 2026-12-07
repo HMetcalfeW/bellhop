@@ -90,10 +90,15 @@ import Testing
 
     @Test func usageStripAndNewTaskFitWithinPanel() {
         let ui = IslandUI()
-        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support)
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed)
         let sessions = (0..<30).map { session("\($0)") }
         let original = Metrics.bodySize(.expanded, ui, sessions, [])
         ui.taskUsage = usage
+        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height, "no data, no strip")
+        for harness in TaskHarness.allCases {
+            let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
+            usage.record(UsageReading(windows: [window], seenAt: Date()), for: harness)
+        }
         #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height)
         let size = Metrics.panelSize(notch: ui.notch)
         for newTask in [false, true] {

@@ -112,7 +112,7 @@ private let sampleActions: [SettingsAction] = [
 
     @Test func settingsBodyIsTheExpandedWidthByNotchPlusThePagesHeight() {
         let routes: [(SettingsRoute?, CGFloat)] = [
-            (.root, SettingsLayout.root), (.hooks, SettingsLayout.compact), (.general, SettingsLayout.compact),
+            (.root, SettingsLayout.root), (.hooks, SettingsLayout.compact), (.general, SettingsLayout.general),
             (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
             (.phone, SettingsLayout.compact), (.phoneAlerts(.claude), SettingsLayout.compact),
             (.phonePairing, SettingsLayout.phonePairing), (.phoneSubscription, SettingsLayout.phonePairing),

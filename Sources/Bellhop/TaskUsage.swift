@@ -9,10 +9,15 @@ final class TaskUsage {
     private(set) var readings: [TaskHarness: UsageReading] = [:]
     private(set) var claudeStatus: ClaudeStatus?
     private(set) var changingClaude = false
+    /// Whether the island shows Codex's line. A display preference; Settings → General owns it.
+    var showCodex: Bool
     private var claudeFailure: Date?
     @ObservationIgnored private var lastClaudeStop: Date?
     @ObservationIgnored private var claudeRevision = 0
     @ObservationIgnored private var lastClaudeStatusAt: Date?
+    /// Called with every status the hook reports from a read (not from an install or removal, which
+    /// answer their own caller), so Settings stays in step with what the island sees.
+    @ObservationIgnored var onClaudeStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored private var refreshingCodex = false
     @ObservationIgnored private var lastCodexScanAt: Date?
     @ObservationIgnored private let codexRoot: URL
@@ -21,7 +26,8 @@ final class TaskUsage {
     @ObservationIgnored private let worker = DispatchQueue(label: "bellhop.usage", qos: .utility)
 
     init(codexRoot: URL = CodexUsage.sessions, support: URL = Paths.support, hook: URL = Paths.hookBinary,
-         claudeStatus: ClaudeStatus? = nil) {
+         claudeStatus: ClaudeStatus? = nil, showCodex: Bool = true) {
+        self.showCodex = showCodex
         self.codexRoot = codexRoot
         usageDirectory = support.appendingPathComponent("usage", isDirectory: true)
         self.hook = hook
@@ -47,15 +53,22 @@ final class TaskUsage {
         }
     }
 
-    private func refreshClaudeStatus() {
+    /// Asks the installer what the status line holds. Throttled to once a minute unless `force`d;
+    /// the answer is also handed to `completion`, which settings use to draw the switch.
+    func refreshClaudeStatus(force: Bool = false, completion: ((ClaudeStatus) -> Void)? = nil) {
         guard !changingClaude else { return }
         let now = Date()
-        guard lastClaudeStatusAt.map({ now.timeIntervalSince($0) >= 60 }) ?? true else { return }
+        guard force || (lastClaudeStatusAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
         lastClaudeStatusAt = now
         let revision = claudeRevision
+        // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
+        // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(hook.path, ["statusline-status"]) { [weak self] code, _ in
             guard let self, !self.changingClaude, self.claudeRevision == revision else { return }
-            self.claudeStatus = ClaudeStatus(rawValue: code) ?? .unavailable
+            let status = ClaudeStatus(rawValue: code) ?? .unavailable
+            self.claudeStatus = status
+            self.onClaudeStatus?(status)
+            completion?(status)
         }
     }
 
@@ -74,17 +87,28 @@ final class TaskUsage {
         }
     }
 
-    func toggleClaudeStatusLine() {
-        guard !changingClaude, claudeStatus == .absent || claudeStatus == .installed else { return }
-        let install = claudeStatus == .absent
+    /// Installs or removes Bellhop's Claude status line, then reads what the settings file really
+    /// holds: `completion` gets that state and whether the command did what was asked. A user's own
+    /// status line is never replaced (the installer reports `.custom`), so there is nothing to restore.
+    func setClaudeStatusLine(install: Bool, completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
+        guard !changingClaude else { return }
         claudeRevision += 1
         changingClaude = true
+        // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
+        // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(hook.path, [install ? "statusline-install" : "statusline-uninstall"]) { [weak self] code, _ in
             guard let self else { return }
-            self.changingClaude = false
-            self.lastClaudeStatusAt = Date()
-            self.claudeStatus = code == 0 ? (install ? .installed : .absent) : ClaudeStatus(rawValue: code) ?? .unavailable
-            if code == 0, !install { self.readings[.claude] = nil }
+            // Same environment as above, for the same reason.
+            Run.detached(self.hook.path, ["statusline-status"]) { [weak self] statusCode, _ in
+                guard let self else { return }
+                let status = ClaudeStatus(rawValue: statusCode) ?? .unavailable
+                self.changingClaude = false
+                self.lastClaudeStatusAt = Date()
+                self.claudeStatus = status
+                let succeeded = code == 0 && (status == .installed) == install
+                if succeeded, !install { self.readings[.claude] = nil }
+                completion(status, succeeded)
+            }
         }
     }
 
@@ -121,6 +145,17 @@ final class TaskUsage {
     func record(_ reading: UsageReading?, for harness: TaskHarness) {
         guard let reading, !reading.windows.isEmpty, reading.seenAt >= (readings[harness]?.seenAt ?? .distantPast) else { return }
         readings[harness] = reading
+    }
+
+    /// Whether the island shows this agent's usage at all. Claude's is on while its status line is
+    /// installed; Codex's is the preference.
+    func shows(_ harness: TaskHarness) -> Bool {
+        harness == .claude ? claudeStatus == .installed : showCodex
+    }
+
+    /// The agents whose lines the island's strip draws: switched on, and with something to say.
+    func stripLines(now: Date) -> [TaskHarness] {
+        TaskHarness.allCases.filter { shows($0) && summary(for: $0, now: now).status != .missing }
     }
 
     func summary(for harness: TaskHarness, now: Date) -> UsageSummary {
