@@ -1082,10 +1082,10 @@ final class IslandController: NSObject {
     private func readGeneral() {
         let login = general.loginEnabled(), hover = general.hoverOpen(), history = general.keepHistoryOpen()
         let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
+        let shortcuts = general.shortcuts()
         let codexUsage = general.showCodexUsage()
         taskUsage.showCodex = codexUsage
         readClaudeUsage()
-        let shortcuts = general.shortcuts()
         settingsModel?.updateSystem {
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login

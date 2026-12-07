@@ -130,7 +130,7 @@ enum SettingsLayout {
     static let compact: CGFloat = 216
     static let root: CGFloat = compact + SettingsMetrics.playRowHeight
     static let phonePairing: CGFloat = 256
-    /// General holds the Usage group, the four switches, the hot key and the waiting-session shortcut row.
+    /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
     static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
@@ -142,8 +142,8 @@ enum SettingsLayout {
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
         case .root, nil: root
-        case .general: general
         case .hooks, .waitingShortcut, .about, .phoneAlerts: compact
+        case .general: general
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .clip: full

@@ -115,6 +115,7 @@ struct SystemSettingsState: Equatable {
     /// The preference. The row reads on only while it is on and gh was found.
     var showPullRequests = true
     var githubCLIFound = false
+    var shortcuts = ShortcutSettings()
     /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
     var showCodexUsage = true
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
@@ -124,7 +125,6 @@ struct SystemSettingsState: Equatable {
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
-    var shortcuts = ShortcutSettings()
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.

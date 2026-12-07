@@ -159,6 +159,9 @@ private final class CheckGate: @unchecked Sendable {
         #expect((alert["click"] as? String)?.hasSuffix("#r=" + detail.rid) == true)
         #expect(Set(alert.keys) == ["topic", "title", "message", "priority", "click"])
         #expect(probe.finishes.isEmpty)
+        // The request is audited once the alert call returns. A reply that lands first ends the
+        // request before that line is written, so the reply waits for it.
+        try #require(await approvalEventually { !rig.log.events(.approvalRequested).isEmpty })
 
         rig.transport.emit(rig.phone.reply(opened))
         try #require(await settled(probe))

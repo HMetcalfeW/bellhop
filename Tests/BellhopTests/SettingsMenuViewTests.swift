@@ -363,6 +363,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theGeneralPageIsTallerThanTheRootThatLeadsToIt() {
         #expect(SettingsLayout.general > SettingsLayout.root, "a page is never shorter than its parent")
         #expect(SettingsLayout.general < SettingsLayout.full)
+        #expect(SettingsLayout.general == 320 + SettingsMetrics.rowHeight, "the Usage group and the waiting-shortcut row both fit")
     }
 
     @Test func aboutAsksToOpenTheRepositoryAndToQuitAndNothingElseDoes() {
@@ -409,7 +410,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
         model.perform(.back)
         model.perform(.openPage(.general))
-        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleCodexUsage, .openWaitingShortcut],
+        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+                                  .toggleCodexUsage, .openWaitingShortcut],
                 "Claude's usage switch joins once its status has been read")
         model.updateSystem { $0.claudeUsage = .absent }
         #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])

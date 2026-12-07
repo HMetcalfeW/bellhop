@@ -81,6 +81,9 @@ final class SessionStore {
     @ObservationIgnored private var originatorRevision: [String: Int] = [:]
     @ObservationIgnored private var pendingDetails: [String: Int] = [:]
 
+    /// The clock for how long an ended session's attention stays recoverable; a test replaces it.
+    @ObservationIgnored var clock: () -> Date = Date.init
+
     private struct EndedSession {
         static let attentionLifetime: TimeInterval = 15
         let at: Date
@@ -117,7 +120,7 @@ final class SessionStore {
             if let session = sessions[id], ts < session.lastSessionStartAt { return }
             let suspended = replay || restored.contains(id) ? nil : sessions[id]?.suspendAttention(after: ts)
             endedSessions[id] = EndedSession(at: ts, suspended: suspended,
-                                            suspendedUntil: Date().addingTimeInterval(EndedSession.attentionLifetime))
+                                            suspendedUntil: clock().addingTimeInterval(EndedSession.attentionLifetime))
             dismissed.remove(id)
             remove(id)
             if !replay { recordHookReceipt(envelope) }
@@ -201,7 +204,7 @@ final class SessionStore {
     private func attentionAtResume(id: String, event: String, fields: [String: Any], at ts: Date,
                                    session: AgentSession) -> AgentSession.SuspendedAttention? {
         guard var ended = endedSessions[id] else { return nil }
-        if Date() >= ended.suspendedUntil { ended.suspended = nil }
+        if clock() >= ended.suspendedUntil { ended.suspended = nil }
         if event == "SessionStart", fields["source"] as? String != "compact", ts >= session.lastSessionStartAt {
             endedSessions[id] = nil
             return ended.suspended

@@ -183,6 +183,7 @@ import Testing
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var alerts = 0
         store.onTransition = { session, _ in if session.phase == .attention { alerts += 1 } }
+        store.clock = { Date(timeIntervalSince1970: 3_000_000) }  // inside the 15 s window, however slow the run
         let id = "late-resume-start"
         store.ingest(envelope("SessionStart", session: id, ts: 1))
         for (timestamp, toolID) in [(1.5, "prior"), (2.5, "before-resume"), (4, "newer")] {
@@ -209,6 +210,7 @@ import Testing
         delivery: ResumeDelivery, intervening: InterveningHooks
     ) {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.clock = { Date(timeIntervalSince1970: 3_000_000) }
         let id = "resume-intervening"
         func send(_ name: String, at ts: Double, extra: [String: Any] = [:]) {
             store.ingest(envelope(name, session: id, ts: ts, extra: extra))
@@ -271,7 +273,8 @@ import Testing
     @Test(arguments: [false, true])
     func newerStartOrExpiredSnapshotDoesNotRecoverSuspendedAttention(expired: Bool) {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        let start = Date()
+        let start = Date(timeIntervalSince1970: 3_000_000)
+        store.clock = { start }
         let id = "old-suspended-attention"
         func send(_ name: String, at offset: Double, extra: [String: Any] = [:]) {
             var value = envelope(name, session: id, extra: extra)
@@ -284,6 +287,21 @@ import Testing
         if expired { store.prune(now: start.addingTimeInterval(30)) }
         send("SessionStart", at: expired ? 3 : 5, extra: ["source": "resume"])
         #expect(store.sessions[id]?.attention == nil)
+    }
+
+    @Test(arguments: [(14.0, true), (15.0, false), (60.0, false)])
+    func suspendedAttentionIsRecoveredOnlyInsideItsWindow(elapsed: Double, recovered: Bool) {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var now = Date(timeIntervalSince1970: 3_000_000)
+        store.clock = { now }
+        let id = "suspended-window"
+        store.ingest(envelope("SessionStart", session: id, ts: 1))
+        store.ingest(envelope("PermissionRequest", session: id, ts: 4,
+                              extra: ["tool_name": "Bash", "tool_use_id": "waiting"]))
+        store.ingest(envelope("SessionEnd", session: id, ts: 2))
+        now.addTimeInterval(elapsed)
+        store.ingest(envelope("SessionStart", session: id, ts: 3, extra: ["source": "resume"]))
+        #expect((store.sessions[id]?.attention != nil) == recovered)
     }
 
     @Test func loadSpoolReplaysWithoutTransitionsAndPrunesDead() throws {

@@ -47,9 +47,9 @@ enum SettingsEffect: Equatable {
     case refreshHookStatus   // settings became visible: read both agents' hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
+    case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
     case setShowCodexUsage(Bool)   // a display preference only
-    case setWaitingShortcut(WaitingShortcut)
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
     case protectPhonePairing(Bool)
     case quit
@@ -1646,11 +1646,11 @@ enum SettingsMenuDemoState: String, CaseIterable {
               s.showCodexUsage = false; return s }()
         case .generalUsageChecking:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
+        case .waitingShortcutUnavailable:
+            { var s = SystemSettingsState.healthy; s.shortcuts.unavailable = .controlOptionShiftJ; return s }()
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
-        case .waitingShortcutUnavailable:
-            { var s = SystemSettingsState.healthy; s.shortcuts.unavailable = .controlOptionShiftJ; return s }()
         case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .about: .healthy
         }
     }

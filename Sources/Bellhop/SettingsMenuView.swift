@@ -253,7 +253,7 @@ private struct HookQuestionView: View {
 
 // MARK: - General
 
-/// The general switches and global shortcuts.
+/// Four switches, the Usage group, then the global shortcuts: the hot key is shown and not editable.
 struct SettingsGeneralPage: View {
     let model: SettingsModel
     let ui: IslandUI
