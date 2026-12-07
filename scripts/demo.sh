@@ -3,6 +3,7 @@
 #   scripts/demo.sh         start the demo
 #   scripts/demo.sh clear   end it
 set -euo pipefail
+export BELLHOP_DEMO=1
 HOOK="${BELLHOP_HOOK:-$HOME/Applications/Bellhop.app/Contents/MacOS/bellhop-hook}"
 PIDS="${TMPDIR:-/tmp}/bellhop-demo.pids"
 P="$HOME/Projects"

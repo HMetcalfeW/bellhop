@@ -411,11 +411,21 @@ import Testing
         panel.protectPhoneDetails(false)
         #expect(panel.sharingType == .none, "the outgoing page still has time to fade")
         panel.protectPhoneDetails(true)
-        try await Task.sleep(for: .milliseconds(300))
+        await pastTheRestoreDelay()
         #expect(panel.sharingType == .none, "entering again cancels the pending restore")
         panel.protectPhoneDetails(false)
-        try await Task.sleep(for: .milliseconds(300))
+        await pastTheRestoreDelay()
         #expect(panel.sharingType == .readOnly)
+    }
+
+    /// Returns after the panel's restore timer. Its timer is armed on the main queue for
+    /// `contentOutDuration + contentInDuration`; this one is armed on the same queue a little later, so
+    /// however long a busy machine delays both, the restore (if it was not cancelled) has run first.
+    private func pastTheRestoreDelay() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + Motion.contentOutDuration + Motion.contentInDuration + 0.05) { continuation.resume() }
+        }
     }
 
     @Test func androidSubscriptionLinksPreserveTheServerOrFallBackToManual() throws {

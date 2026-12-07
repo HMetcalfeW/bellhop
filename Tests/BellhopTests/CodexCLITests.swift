@@ -258,8 +258,8 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
         var io = rec.io
-        io.locateCodex = { _, _, _, done in
-            done(CodexTerminals.Terminal(pid: 9, tty: "ttys007", bundle: "com.googlecode.iterm2"))
+        io.findLiveCodex = { _, done in
+            done(.found(.init(pid: 9, tty: "ttys007", bundle: "com.googlecode.iterm2"), evidence: .exact))
         }
         Jumper.jump(to: codexSession(tty: "ttys007", env: ["TERM_PROGRAM": "iTerm.app"]), io: io)
         #expect(rec.urls.isEmpty)
@@ -273,10 +273,8 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         s.originator = "codex_exec"
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        var io = rec.io
-        io.locateCodex = { _, _, _, done in done(nil) }
         var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: s, io: io) { outcomes.append($0) }
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
         #expect(rec.urls.isEmpty)
         #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
         #expect(outcomes == [nil])

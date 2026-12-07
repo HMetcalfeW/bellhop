@@ -37,6 +37,7 @@ enum InteractionPolicy {
         }
         if i.clickCount > 1 { return .none }
         if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
+        if target.isJumpRecoveryAction, let s = i.sinceSettingsChange, s < Motion.rowClickGuard { return .none }
         return .perform(target)
     }
 

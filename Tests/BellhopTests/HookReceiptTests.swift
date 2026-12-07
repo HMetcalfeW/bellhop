@@ -1,0 +1,92 @@
+import Testing
+@testable import Bellhop
+
+@Suite struct HookReceiptTests {
+    init() { _ = TestEnv.support }
+
+    private func event(_ name: String, agent: HookAgent, ts: Double = 1,
+                       extra: [String: Any] = [:]) -> [String: Any] {
+        var value = envelope(name, session: agent.rawValue, ts: ts, extra: extra)
+        value["agent"] = agent.rawValue
+        return value
+    }
+
+    @Test(arguments: HookAgent.allCases)
+    func liveSessionStartConfirmsItsHarnessWithoutAPhaseChange(agent: HookAgent) {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var transitions = 0
+        store.onTransition = { _, _ in transitions += 1 }
+
+        store.ingest(event("SessionStart", agent: agent))
+
+        #expect(transitions == 0)
+        #expect(store.liveHookAgents == [agent])
+        #expect(store.sessions[agent.rawValue]?.phase == .idle)
+    }
+
+    @Test func replayDemoAndRejectedEventsDoNotConfirmEitherHarness() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(event("SessionStart", agent: .codex, ts: 2), replay: true)
+        var demo = event("SessionStart", agent: .claude)
+        demo["synthetic"] = true
+        store.ingest(demo)
+        store.ingest(event("UserPromptSubmit", agent: .codex, ts: 1))
+        store.ingest(["agent": "codex", "event": ["session_id": "codex"]])
+        store.ingest(envelope("SessionStart", session: "unknown-agent"))
+
+        #expect(store.sessions.count == 3)
+        #expect(store.liveHookAgents.isEmpty)
+        store.ingest(event("SessionEnd", agent: .codex, ts: 3))
+        #expect(store.liveHookAgents == [.codex])
+        #expect(store.sessions["codex"] == nil)
+        store.ingest(event("SessionStart", agent: .claude, ts: 3))
+        #expect(store.liveHookAgents == [.codex, .claude])
+    }
+
+    @Test func hookActivityPreservesStatusAndUsesTheReceiptOfTheMatchingHarness() {
+        var state = SystemSettingsState.nothingInstalled
+        #expect(SystemRows.hookActivity(agent: .claude, state, received: false) == nil)
+        #expect(SystemRows.hookActivity(agent: .codex, state, received: false) == nil)
+
+        state.codex = .active
+        #expect(SystemRows.hookRow(agent: .claude, state).status == "Not installed")
+        #expect(SystemRows.hookActivity(agent: .codex, state, received: false) ==
+                "Awaiting first event · Start or restart Codex")
+        #expect(SystemRows.hookActivity(agent: .codex, state, received: true) == "Receiving events")
+
+        state.codex = .notInstalled
+        state.claude = .installed(count: 13, total: 13)
+        #expect(SystemRows.hookRow(agent: .codex, state).status == "Not installed")
+        #expect(SystemRows.hookActivity(agent: .claude, state, received: false) ==
+                "Awaiting first event · Start or restart Claude Code")
+        #expect(SystemRows.hookActivity(agent: .claude, state, received: true) == "Receiving events")
+
+        state.running[.claude] = .removing
+        state.codex = .needsReload
+        #expect(SystemRows.hookActivity(agent: .claude, state, received: true) == nil)
+        #expect(SystemRows.hookRow(agent: .codex, state).status == "Restart Codex to load them")
+        #expect(SystemRows.hookActivity(agent: .codex, state, received: false) == "Awaiting first event")
+    }
+
+    @Test func anOvertakenSubagentStopConfirmsReceiptWhenItChangesTheSession() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let agent = ["agent_id": "child", "agent_type": "Explore"]
+        store.ingest(event("SubagentStart", agent: .claude, ts: 2, extra: agent), replay: true)
+        store.ingest(event("PreToolUse", agent: .claude, ts: 4, extra: ["tool_name": "Read"]), replay: true)
+        store.ingest(event("SubagentStop", agent: .claude, ts: 3, extra: ["agent_id": "other"]))
+        #expect(store.liveHookAgents.isEmpty)
+        store.ingest(event("SubagentStop", agent: .claude, ts: 3, extra: agent))
+        #expect(store.liveHookAgents == [.claude])
+    }
+
+    @Test func anOvertakenPermissionConfirmsReceiptWhenItAddsARequest() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(event("SessionStart", agent: .claude), replay: true)
+        store.ingest(event("PreToolUse", agent: .claude, ts: 3, extra: ["tool_name": "Read"]), replay: true)
+        store.ingest(event("PermissionRequest", agent: .claude, ts: 2, extra: [
+            "tool_name": "Bash", "tool_use_id": "waiting"
+        ]))
+        #expect(store.sessions["claude"]?.phase == .attention)
+        #expect(store.liveHookAgents == [.claude])
+    }
+}

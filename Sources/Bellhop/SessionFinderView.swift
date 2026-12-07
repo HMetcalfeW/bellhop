@@ -8,7 +8,10 @@ struct SessionFinderView: View {
     private let placeholder = "Title, project, worktree, branch, or harness"
 
     private var selection: IslandTarget? {
-        if let hover = ui.hovered, results.contains(where: { $0.target == hover }) { return hover }
+        if let hover = ui.hovered {
+            if hover.isJumpRecoveryAction { return nil }
+            if results.contains(where: { $0.target == hover }) { return hover }
+        }
         return results.first?.target
     }
 

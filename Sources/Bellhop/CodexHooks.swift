@@ -123,7 +123,7 @@ final class CodexHooks {
     }
 
     /// `codex-install` writes the hooks, has Codex trust them, and exits with the status code.
-    func install() {
+    func install(onConfigured: (() -> Void)? = nil) {
         let mine = begin()
         operations += 1
         runner(binary, ["codex-install"]) { [weak self] code, _ in
@@ -131,19 +131,22 @@ final class CodexHooks {
             self.operations -= 1
             self.lastRefresh = self.now()  // the exit code is a full status check
             self.mentionedAtLastCheck = nil
-            self.publish(CodexHookState(exitCode: code), ifCurrent: mine)
+            let state = CodexHookState(exitCode: code)
+            if state.installed { onConfigured?() }
+            self.publish(state, ifCurrent: mine)
             self.onFinish?()
         }
     }
 
     /// `codex-uninstall` exits 0 on success and 5 on error; on success the file is re-checked.
-    func uninstall() {
+    func uninstall(onConfigured: (() -> Void)? = nil) {
         let mine = begin()
         operations += 1
         runner(binary, ["codex-uninstall"]) { [weak self] code, _ in
             guard let self else { return }
             self.operations -= 1
             if code == 0 {
+                onConfigured?()
                 self.refresh(force: true)
             } else {
                 self.publish(.error, ifCurrent: mine)
