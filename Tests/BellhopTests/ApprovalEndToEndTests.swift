@@ -59,7 +59,12 @@ private final class HookRun: @unchecked Sendable {
         let status: Int32
     }
 
-    private let task: Task<Result, Never>
+    private var task: Task<Result, Never>!
+    private let lock = NSLock()
+    private var finished: Result?
+
+    /// Set once the hook has exited. A hook that exits before a request arrives has fallen back.
+    var exited: Result? { lock.withLock { finished } }
 
     init(binary: URL, arguments: [String], environment: [String: String], stdin: Data) throws {
         let process = Process()
@@ -74,10 +79,12 @@ private final class HookRun: @unchecked Sendable {
         try process.run()
         try input.fileHandleForWriting.write(contentsOf: stdin)
         try input.fileHandleForWriting.close()
-        task = Task.detached {
+        task = Task.detached { [weak self] in
             let data = (try? output.fileHandleForReading.readToEnd()) ?? Data()
             process.waitUntilExit()
-            return Result(stdout: String(decoding: data, as: UTF8.self), status: process.terminationStatus)
+            let result = Result(stdout: String(decoding: data, as: UTF8.self), status: process.terminationStatus)
+            self?.lock.withLock { self?.finished = result }
+            return result
         }
     }
 
@@ -106,7 +113,37 @@ private final class Harness {
             audit: { log.audit.append($0) })
     }
 
+    private var helper: Process?
+
+    /// A process, other than this one, listening on the socket path: `python3 -I` as
+    /// `scripts/test-hook.sh` does. It keeps listening until `close()`.
+    func startHolder() async throws {
+        let directory = (socket as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let script = home + "/holder.py"
+        let ready = home + "/holder.ready"
+        try Data("""
+            import os, socket, sys, time
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(sys.argv[1]); s.listen(16)
+            open(sys.argv[2], "w").close()
+            while True: time.sleep(1)
+            """.utf8).write(to: URL(fileURLWithPath: script))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-I", script, socket, ready]
+        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        helper = process
+        try #require(await eventually { FileManager.default.fileExists(atPath: ready) }, "the holder never listened")
+    }
+
     func close() {
+        helper?.terminate()
+        helper?.waitUntilExit()
         path.server.stop()
         try? FileManager.default.removeItem(atPath: home)
     }
@@ -132,13 +169,41 @@ private final class Harness {
 
     /// Plays the relay up to the point where the phone has the request: stream opened, detail and
     /// alert published.
-    func phoneHasRequest() async throws -> FakePhone.Opened {
-        try #require(await eventually { !rig.transport.streamCalls.isEmpty }, "the hook's request never arrived")
+    func phoneHasRequest(from run: HookRun) async throws -> FakePhone.Opened {
+        try #require(await eventually { !rig.transport.streamCalls.isEmpty || run.exited != nil },
+                     "the hook's request never arrived")
+        try #require(!rig.transport.streamCalls.isEmpty,
+                     "the hook exited before sending a request: \(String(describing: run.exited))")
         rig.transport.emitOpen()
         try #require(await eventually {
             rig.details().count == 1 && !rig.transport.publishes(on: rig.keys.alertTopic).isEmpty
         }, "the request was never published")
         return try #require(rig.details().last)
+    }
+
+    /// A `/bin/sleep` started through `Run.detached`, the way the app starts children. It is still
+    /// running until `end()` is called.
+    final class Child {
+        private(set) var exited = false
+        /// A duration no other sleep on the machine has, so `pkill -f` finds only this one.
+        let argument = "600.\(Int.random(in: 100_000...999_999))"
+        private var waiting: CheckedContinuation<Void, Never>?
+
+        func start() {
+            Run.detached("/bin/sleep", [argument]) { [self] _, _ in
+                exited = true
+                waiting?.resume()
+                waiting = nil
+            }
+        }
+
+        func end() async {
+            guard !exited else { return }
+            await withCheckedContinuation { continuation in
+                waiting = continuation
+                Run.detached("/usr/bin/pkill", ["-f", "/bin/sleep \(argument)"])
+            }
+        }
     }
 
     func ack(_ rid: String) -> String? { rig.acks().first { $0.rid == rid }?.result }
@@ -153,7 +218,7 @@ struct ApprovalEndToEndTests {
         defer { h.close() }
         #expect(h.path.server.isListening)
         let run = try h.runHook(stdin: h.payload())
-        let opened = try await h.phoneHasRequest()
+        let opened = try await h.phoneHasRequest(from: run)
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
         let result = await run.result()
         #expect(result.stdout == allowOutput)
@@ -166,7 +231,7 @@ struct ApprovalEndToEndTests {
         let h = try Harness()
         defer { h.close() }
         let run = try h.runHook(stdin: h.payload())
-        let opened = try await h.phoneHasRequest()
+        let opened = try await h.phoneHasRequest(from: run)
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "deny"))
         let result = await run.result()
         #expect(result.stdout == denyOutput)
@@ -177,7 +242,7 @@ struct ApprovalEndToEndTests {
         let h = try Harness()
         defer { h.close() }
         let run = try h.runHook(stdin: h.payload())
-        let opened = try await h.phoneHasRequest()
+        let opened = try await h.phoneHasRequest(from: run)
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow", signer: RelayTestPhone()))
         #expect(await eventually { h.rig.log.reasons(.replyRejected).contains("bad_sig") })
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "deny"))
@@ -191,7 +256,7 @@ struct ApprovalEndToEndTests {
         let h = try Harness()
         defer { h.close() }
         let run = try h.runHook(stdin: h.payload())
-        let opened = try await h.phoneHasRequest()
+        let opened = try await h.phoneHasRequest(from: run)
         h.rig.scheduler.advance(by: 301)
         let result = await run.result()
         #expect(result.stdout.isEmpty)
@@ -208,7 +273,7 @@ struct ApprovalEndToEndTests {
         let h = try Harness()
         defer { h.close() }
         let run = try h.runHook(stdin: h.payload())
-        let opened = try await h.phoneHasRequest()
+        let opened = try await h.phoneHasRequest(from: run)
         try h.rig.notifications.setApprovalEnabled(false, bucket: "claude")
         let result = await run.result()
         #expect(result.stdout.isEmpty)
@@ -288,5 +353,59 @@ struct ApprovalEndToEndTests {
         await approvalSettle()
         #expect(h.rig.transport.streamCalls.isEmpty)
         #expect(h.rig.log.audit.isEmpty)
+    }
+
+    // MARK: Peer check, second holder and live children
+
+    @Test func aSecondProcessHoldingTheSocketNameMakesTheHookFallBack() async throws {
+        let h = try Harness(approval: [:])
+        defer { h.close() }
+        try await h.startHolder()
+        // The server starts after the helper and replaces the file, but the helper still holds a
+        // listening socket bound to the same name.
+        try h.rig.notifications.setApprovalEnabled(true, bucket: "claude")
+        #expect(await eventually { h.path.server.isListening })
+        let result = await (try h.runHook(stdin: h.payload())).result()
+        #expect(result.stdout.isEmpty)
+        #expect(result.status == 0)
+        await approvalSettle()
+        #expect(h.rig.transport.streamCalls.isEmpty)
+        #expect(h.rig.log.audit.filter { $0.event != .approvalOn }.isEmpty)
+    }
+
+    @Test func aLiveChildStartedByTheAppDoesNotHoldTheListenerOrTheConnection() async throws {
+        let h = try Harness()
+        defer { h.close() }
+        // One child before the request (it must not hold the listener), one while the hook is
+        // connected (it must not hold the accepted connection, or the hook never sees EOF).
+        let before = Harness.Child()
+        before.start()
+        let run = try h.runHook(stdin: h.payload())
+        let opened = try await h.phoneHasRequest(from: run)
+        let during = Harness.Child()
+        during.start()
+        h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
+        let result = await run.result()
+        #expect(!before.exited)
+        #expect(!during.exited)
+        #expect(result.stdout == allowOutput)
+        #expect(result.status == 0)
+        await before.end()
+        await during.end()
+    }
+
+    // MARK: Codex
+
+    @Test func codexAwaitWithApprovalOnForCodexAllows() async throws {
+        let h = try Harness(approval: ["codex": true])
+        defer { h.close() }
+        #expect(h.path.server.isListening)
+        let run = try h.runHook(arguments: ["codex-await"], stdin: h.payload())
+        let opened = try await h.phoneHasRequest(from: run)
+        #expect(opened.detail.agent == "Codex")
+        h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
+        let result = await run.result()
+        #expect(result.stdout == allowOutput)
+        #expect(result.status == 0)
     }
 }
