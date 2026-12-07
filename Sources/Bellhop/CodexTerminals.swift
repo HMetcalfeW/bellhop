@@ -158,8 +158,15 @@ enum CodexTerminals {
         /// Threads whose pinned or matched process is the only TUI across their directories,
         /// and agrees with the current supersession evidence.
         var soleTUI: Set<String>
-        /// A unique exact claimant or, if there is no claim and every TUI's cwd is readable,
-        /// the only TUI across the thread's directories. `/new` can leave the old id in its argv.
+        /// The TUI the thread's own evidence names, for deciding whether it replaced an older
+        /// thread: a unique exact claimant or, if there is no claim, every TUI's cwd is readable
+        /// and no TUI sits outside the thread's directories, the only TUI across them. `/new` can
+        /// leave the old id in its argv. A TUI elsewhere whose argv names nothing here (plain
+        /// `codex`, or a picker `codex resume`) could have resumed this thread with no rollout
+        /// file open, and Codex reports the original cwd after a resume from another directory,
+        /// so that TUI may be the thread's real one: the evidence is ambiguous and names nothing.
+        /// Removing a live row is worse than keeping a stale one, so there is no tie-break on
+        /// start time: a TUI started before or after the thread's creation can resume it.
         var supersessionTUI: [String: Identity]
     }
 
@@ -185,6 +192,9 @@ enum CodexTerminals {
         guard let processes = sources.processes() else { return nil }
         let present = Set(processes.map(\.identity))
         let tuis = processes.filter(isTUI)
+        // Global on purpose: a TUI whose cwd could not be read may be in any thread's directory, so
+        // no thread's "only TUI in its directory" can be trusted while one exists. A TUI with a
+        // known cwd elsewhere cannot change `onlyTUI`, so scoping this further would not help.
         let allCwdsKnown = tuis.allSatisfy { !$0.cwd.isEmpty }
         var verdicts: [String: Verdict] = [:]
         var sole: Set<String> = []
@@ -192,14 +202,23 @@ enum CodexTerminals {
         for probe in probes {
             let (verdict, tied) = judge(probe, present: present, tuis: tuis)
             verdicts[probe.id] = verdict
-            let only = onlyTUI(inDirectories: [probe.cwd] + probe.alsoIn, of: tuis)
+            let directories = [probe.cwd] + probe.alsoIn
+            let only = onlyTUI(inDirectories: directories, of: tuis)
             let claims = exactClaimants(probe.id.lowercased(), in: tuis)
+            // As the older thread, `only` is the whole question; as the newer one it must also be
+            // the sole candidate on the machine (`hasTUI(outside:)`).
+            var evidence: Identity?
             if claims.count == 1 {
-                supersessionTUI[probe.id] = claims.first
+                evidence = claims.first
             } else if claims.isEmpty, allCwdsKnown {
-                supersessionTUI[probe.id] = only
+                evidence = only
             }
-            if let tied, tied == only, tied == supersessionTUI[probe.id] { sole.insert(probe.id) }
+            if claims.isEmpty, hasTUI(outside: directories, in: tuis) {
+                supersessionTUI[probe.id] = nil
+            } else {
+                supersessionTUI[probe.id] = evidence
+            }
+            if let tied, tied == only, tied == evidence { sole.insert(probe.id) }
         }
         return Sweep(verdicts: verdicts, soleTUI: sole, supersessionTUI: supersessionTUI)
     }
@@ -218,6 +237,13 @@ enum CodexTerminals {
         case .lone?: return (.seen, nil)
         case nil: return (.unmatched, nil)
         }
+    }
+
+    /// Whether some TUI is outside these directories, or has no readable cwd. With no claim in its
+    /// argv or open files, that TUI may be where the thread really runs.
+    private static func hasTUI(outside cwds: [String], in tuis: [Proc]) -> Bool {
+        let here = Set(cwds.map(normalized))
+        return tuis.contains { !here.contains(normalized($0.cwd)) }
     }
 
     private static func onlyTUI(inDirectories cwds: [String], of tuis: [Proc]) -> Identity? {

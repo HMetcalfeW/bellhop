@@ -289,6 +289,40 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[old] != nil)
     }
 
+    // F1: X resumed `old` in /work/app; Y runs in /work/other, holds no rollout open and names
+    // neither thread. Codex reports `new`'s original cwd after a resume from elsewhere, so Y may be
+    // the TUI `new` is really in, and the live `old` row in X must stay.
+    @Test(arguments: [["codex"], ["codex", "resume"], ["codex", "resume", "--last"]])
+    func aPickerResumeInAnotherDirectoryLeavesTheOlderRowAlone(argv: [String]) {
+        let y = tui(501, start: at(500), argv: argv, cwd: "/work/other")
+        let store = store([resumed, y])
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil, "a live row was removed")
+        #expect(store.sessions[new] != nil)
+    }
+
+    @Test func aTUIWhoseDirectoryCannotBeReadAlsoMakesTheNewerThreadAmbiguous() {
+        let blind = tui(501, start: at(500), cwd: "")
+        let store = store([resumed, blind])
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func theAmbiguityNeverCostsTheOlderThreadItsOwnSupersession() {
+        // `old` is a window pin in a plain TUI; another TUI elsewhere cannot hide that it is the
+        // only one in its directory, and `new` is named by a rollout fd held by the same TUI.
+        let table = Table()
+        let oldID = thread(at: at(-86_400), 1)
+        table.procs = [tui(500, start: at(-86_400 - 3), holding: new), tui(501, start: at(-50), cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", oldID, ts: -86_000))
+        store.sweepCodexTerminals(now: at(-85_999))
+        store.ingest(event("Stop", new, ts: 700))
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[oldID] == nil)
+        #expect(store.sessions[new] != nil)
+    }
+
     // `codex`, then /new: the plain TUI has no UUID in its argv, so `old` is tied to it by the
     // creation window alone, and that is enough.
     @Test func aWindowPinIsSupersededByANewThreadInAPlainTUI() {

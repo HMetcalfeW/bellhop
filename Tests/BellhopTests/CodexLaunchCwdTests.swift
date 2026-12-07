@@ -200,6 +200,15 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(swept?.soleTUI == [])
     }
 
+    @Test func aTUIOutsideTheThreadsDirectoriesMakesItsSupersessionEvidenceAmbiguous() {
+        let mine = tui(70, start: 0)
+        let probe = CodexTerminals.Probe(id: thread, cwd: launchDir, alsoIn: [worktree], origin: .cli)
+        #expect(CodexTerminals.sweep([probe], sources: sources([mine]))?.supersessionTUI == [thread: mine.identity])
+        let swept = CodexTerminals.sweep([probe], sources: sources([mine, tui(71, start: 100, cwd: "/elsewhere")]))
+        #expect(swept?.supersessionTUI[thread] == nil)
+        #expect(swept?.soleTUI == [thread], "as the older thread it is still the only TUI in its directories")
+    }
+
     private func store(_ procs: [CodexTerminals.Proc], launch: String?) -> SessionStore {
         let s = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         s.codexSources = sources(procs)

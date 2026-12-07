@@ -320,8 +320,18 @@ final class SessionStore {
         removeSupersededThreads(swept, probes: probes, stamps: stamps)
     }
 
-    /// `/new` or `/resume` can replace a waiting thread in its sole pinned TUI. The newer
-    /// interactive thread must have a later event and evidence that it shares that process.
+    /// `/new` or `/resume` can replace a waiting thread in its sole pinned TUI. A row is removed
+    /// only when all of these hold:
+    /// - the older thread is waiting (your turn or idle), never working or needing the human;
+    /// - it is pinned on certainty (exact argv or rollout proof, or the one TUI in its creation
+    ///   window), never a lone-TUI guess, and that TUI is the only one in its directories;
+    /// - the newer thread is an interactive CLI thread (`Liveness.isInteractiveCLIThread`) in the same
+    ///   directory with a later event, created after the pinned TUI started, and not pinned to
+    ///   another TUI. `codex exec` runs, the desktop app and VS Code threads share the directory
+    ///   but not the TUI, so they never count;
+    /// - the newer thread's own evidence names the pinned TUI (`Sweep.supersessionTUI`), which an
+    ///   unrelated TUI elsewhere makes ambiguous;
+    /// - the sweep's metadata (directories, origin, last event) still matches the session.
     private func removeSupersededThreads(_ swept: CodexTerminals.Sweep, probes: [CodexTerminals.Probe],
                                          stamps: [String: Date]) {
         guard !swept.soleTUI.isEmpty else { return }
