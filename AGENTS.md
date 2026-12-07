@@ -14,7 +14,7 @@ Each rule gives its reason, which usually comes from a real incident.
   end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
 - `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
-- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main`.
+- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`.
 
 ## Commands
 
@@ -167,4 +167,4 @@ Q="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.workst
   `--save-dirty` (it saves a patch first). Never delete a worktree by hand. (One day left 48
   worktrees, about 30 of them detached role checkouts.)
 - `install-main` is the shared install checkout that `scripts/install-main.sh` moves to
-  `origin/main`. Never remove it, and `git worktree list | grep detached` should show only it.
+  `origin/main`. Never remove it. `git worktree list | grep detached` should show only it and role checkouts in use.

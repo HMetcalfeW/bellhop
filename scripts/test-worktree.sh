@@ -147,6 +147,35 @@ push_main unique.txt unique
 wt clean unlanded --apply
 check "a squash-landed branch is cleaned" test "$code" -eq 0 -a ! -e "$wts/unlanded"
 
+# clean: a role checkout of a pushed, unmerged branch is cleaned; its commit lives on the branch.
+wt new rolepush feat/rolepush
+echo pushed > "$wts/rolepush/pushed.txt"
+git -C "$wts/rolepush" add pushed.txt
+git -C "$wts/rolepush" commit -q -m pushed
+git -C "$wts/rolepush" push -q origin feat/rolepush
+wt role rolepush grade
+wt clean rolepush-grade --apply
+check "a role checkout of a pushed unmerged branch is cleaned" test "$code" -eq 0 -a ! -e "$wts/rolepush-grade"
+check "the role clean removed the checkout" has "Removed"
+# ... and a role checkout of a local-only branch too (the local branch holds the commit).
+wt new rolelocal feat/rolelocal
+echo local > "$wts/rolelocal/local.txt"
+git -C "$wts/rolelocal" add local.txt
+git -C "$wts/rolelocal" commit -q -m local
+wt role rolelocal review
+wt clean rolelocal-review --apply
+check "a role checkout of a local branch is cleaned" test "$code" -eq 0 -a ! -e "$wts/rolelocal-review"
+# ... but a detached commit that no ref contains is refused.
+wt new orphan feat/orphan
+git -C "$wts/orphan" checkout -q --detach
+echo orphan > "$wts/orphan/orphan.txt"
+git -C "$wts/orphan" add orphan.txt
+git -C "$wts/orphan" commit -q -m orphan
+wt clean orphan --apply
+check "a detached commit on no ref is refused" test "$code" -ne 0
+check "the orphan refusal says why" has "is on no branch"
+check "the orphan tree is still there" exists "$wts/orphan"
+
 # clean: skips a tree with a live process in it, and still cleans the others.
 wt new busy feat/busy
 wt new idle feat/idle

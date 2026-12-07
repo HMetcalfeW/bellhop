@@ -85,8 +85,8 @@ plus the gates.
 ## 7. Ready, merge, verify
 
 ```sh
+gh pr checks "$n" --watch --fail-fast   # hosted check green on the exact head, then ready
 gh pr ready "$n"
-gh pr checks "$n" --watch --fail-fast
 gh pr merge "$n" --squash --match-head-commit "$head"
 git fetch origin main
 git diff --stat "$head" origin/main     # empty when the branch held main's tip; else compare the PR diff

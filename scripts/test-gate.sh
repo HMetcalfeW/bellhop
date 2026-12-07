@@ -60,6 +60,26 @@ has() { case "$out" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
 lacks() { ! has "$1"; }
 ran_tests() { if [ -f "$dir/test.log" ]; then wc -l < "$dir/test.log" | tr -d ' '; else echo 0; fi; }
 
+# The dirty flag in the header counts untracked files. gate.sh runs in a throwaway repo so the
+# real checkout is never touched.
+repo="$dir/repo"
+mkdir -p "$repo/scripts" "$repo/docs/screens"
+cp "$SCRIPT" "$repo/scripts/gate.sh"
+git -C "$repo" init -q -b main
+git -C "$repo" add -A
+git -C "$repo" -c user.name=t -c user.email=t@example.com commit -q -m init
+SCRIPT="$repo/scripts/gate.sh"
+run
+check "a clean checkout has no dirty suffix" lacks "uncommitted changes"
+: > "$repo/untracked.txt"
+run
+check "an untracked file marks the gate dirty" has "+ uncommitted changes"
+rm "$repo/untracked.txt"
+echo edit >> "$repo/scripts/gate.sh"
+run
+check "a tracked edit marks the gate dirty" has "+ uncommitted changes"
+SCRIPT="$PWD/scripts/gate.sh"
+
 # Everything passes.
 run
 check "all green exits 0" test "$code" -eq 0

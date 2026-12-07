@@ -36,7 +36,7 @@ out="$(cd "$out" && pwd)"
 read -r -a swiftpm <<<"${BELLHOP_SWIFTPM_FLAGS:-}"
 
 head="$(git rev-parse HEAD)"
-dirty=""; git diff --quiet HEAD -- || dirty=" + uncommitted changes"
+dirty=""; [ -z "$(git status --porcelain)" ] || dirty=" + uncommitted changes"
 echo "Gate for $head$dirty; logs in $out"
 
 echo "== release build (fresh build path)"

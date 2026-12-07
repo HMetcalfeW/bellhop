@@ -6,9 +6,9 @@
 #   scripts/worktree.sh list                    every worktree: HEAD, branch, dirty, active session, landed on main
 #   scripts/worktree.sh clean NAME... [--save-dirty] [--apply]
 #                                               dry run unless --apply; see clean_one for the checks
-# clean removes a worktree only when no process runs in it, it has no untracked files, its HEAD content
-# is on origin/main, and local changes are first saved as a patch (--save-dirty). Anything else is
-# skipped with the reason. The install worktree and the main checkout are never cleaned. Local
+# clean removes a worktree only when no process runs in it, it has no untracked files, its HEAD is on
+# another branch or ref or its content is on origin/main, and local changes are first saved as a
+# patch (--save-dirty). Anything else is skipped with the reason. The install worktree and the main checkout are never cleaned. Local
 # branches are kept.
 set -euo pipefail
 
@@ -29,6 +29,16 @@ landed_commit() {
   [ "$tree" = "$(git -C "$main" rev-parse 'origin/main^{tree}')" ]
 }
 landed() { landed_commit "$(git -C "$1" rev-parse HEAD)"; }
+# safe_head PATH: HEAD survives the removal when a local branch or remote-tracking ref contains it
+# (a role checkout of an unmerged item) or its content is on origin/main. The branch the worktree
+# has checked out does not count for itself: its unpushed commits are the work.
+safe_head() {
+  local own refs
+  own="$(git -C "$1" symbolic-ref -q HEAD || true)"
+  refs="$(git -C "$1" for-each-ref --contains HEAD --format='%(refname)' refs/heads refs/remotes)"
+  ! grep -qvxF -e "$own" -e refs/remotes/origin/HEAD <<<"$refs" || return 0
+  landed "$1"
+}
 
 cmd_new() {
   [ $# -eq 2 ] || die "Usage: scripts/worktree.sh new NAME BRANCH"
@@ -65,7 +75,7 @@ cmd_list() {
 }
 
 # clean_one PATH SAVE APPLY: refuse unless the worktree is registered and unlocked, no process
-# runs in it, it has no untracked files, its HEAD content is on origin/main, and any local
+# runs in it, it has no untracked files, its HEAD is on another branch or ref or its content is on origin/main, and any local
 # changes are saved as a patch first (SAVE=1). Runs in a subshell under `||`, where set -e is
 # off, so every step that can fail ends in `|| die`.
 clean_one() {
@@ -77,7 +87,7 @@ clean_one() {
   ! is_active "$path" || die "A process is running in $path (an agent session?). Leave it."
   [ -z "$(git -C "$path" ls-files --others --exclude-standard)" ] || die "Untracked files in $path:
 $(git -C "$path" ls-files --others --exclude-standard | head -n 20)"
-  landed "$path" || die "HEAD of $path has content that is not on origin/main. Leave it, or land it first."
+  safe_head "$path" || die "HEAD of $path is on no branch and its content is not on origin/main. Leave it, or land it first."
   if [ -n "$(git -C "$path" status --porcelain --untracked-files=no)" ]; then
     wip="$(git -C "$path" stash create)" || die "Could not snapshot the local changes in $path"
     if landed_commit "$wip"; then echo "Local changes in $path are already on origin/main."
