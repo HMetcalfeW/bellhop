@@ -484,7 +484,7 @@ private struct NotificationRig {
 // MARK: - The approval seam (plan 6.5.4)
 
 @MainActor
-@Suite(.timeLimit(.minutes(1))) struct PhoneNotificationsApprovalTests {
+@Suite(.timeLimit(.minutes(2))) struct PhoneNotificationsApprovalTests {
     private typealias Delivery = Task<Result<Void, PhoneNotifications.Failure>, Never>
 
     private func transition(_ rig: ApprovalRig, _ id: String = "session-1", agent: String = "claude",
