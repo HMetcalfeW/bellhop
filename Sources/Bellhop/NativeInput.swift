@@ -140,6 +140,7 @@ struct SearchField: NSViewRepresentable {
     let placeholder: String
     let onSubmit: () -> Void
     let onFocus: (Bool) -> Void
+    var focusOnMount: (() -> Bool)?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -149,6 +150,12 @@ struct SearchField: NSViewRepresentable {
         f.onFocus = { [weak coordinator = context.coordinator] in coordinator?.parent.onFocus($0) }
         f.applyIslandStyle()
         f.stringValue = text
+        if let focusOnMount {
+            DispatchQueue.main.async { [weak f] in
+                guard let f, let window = f.window, window.isKeyWindow, focusOnMount() else { return }
+                window.makeFirstResponder(f)
+            }
+        }
         return f
     }
 

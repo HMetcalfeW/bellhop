@@ -14,25 +14,28 @@ enum Transcript {
     private static let aiMarker = Data(#""type":"ai-title""#.utf8)
     private static let userMarker = Data(#""type":"user""#.utf8)
     private static let cwdMarker = Data(#""cwd":""#.utf8)
+    private static let branchMarker = Data(#""gitBranch":""#.utf8)
     private static let assistantMarker = Data(#""type":"assistant""#.utf8)
 
-    /// The working directory and first real user prompt, from the first `headSize` bytes.
-    /// Missing or unreadable files give `("", nil)`.
-    static func head(_ url: URL) -> (cwd: String, firstPrompt: String?) {
-        guard let chunk = read(url, from: .start) else { return ("", nil) }
+    /// The working directory, first real user prompt and recorded branch, from the first `headSize` bytes.
+    static func head(_ url: URL) -> (cwd: String, firstPrompt: String?, branch: String?) {
+        guard let chunk = read(url, from: .start) else { return ("", nil, nil) }
         var cwd = ""
         var firstPrompt: String?
+        var branch: String?
         for line in completeLines(chunk) {
             let wantUser = firstPrompt == nil && line.range(of: userMarker) != nil
             let wantCwd = cwd.isEmpty && line.range(of: cwdMarker) != nil
-            guard wantUser || wantCwd, let obj = object(line) else { continue }
+            let wantBranch = branch == nil && line.range(of: branchMarker) != nil
+            guard wantUser || wantCwd || wantBranch, let obj = object(line) else { continue }
             if wantCwd, let c = obj["cwd"] as? String { cwd = c }
+            if wantBranch, let b = obj["gitBranch"] as? String, !b.isEmpty { branch = b }
             if wantUser, obj["isMeta"] as? Bool != true, let text = promptText(obj), !text.isEmpty {
                 firstPrompt = text
             }
-            if !cwd.isEmpty, firstPrompt != nil { break }
+            if !cwd.isEmpty, firstPrompt != nil, branch != nil { break }
         }
-        return (cwd, firstPrompt)
+        return (cwd, firstPrompt, branch)
     }
 
     /// The newest non-empty `ai-title`, from the last `tailSize` bytes. Claude rewrites the

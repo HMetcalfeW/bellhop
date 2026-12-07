@@ -64,10 +64,12 @@ import Testing
         #expect(KeyPolicy.jumpTarget(index: 0, order: []) == nil)
     }
 
-    @Test func onlyRowsAreKeyboardReachable() {
-        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore, .historyToggle,
-                  .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery] { #expect(KeyPolicy.isRow(t)) }
-        for t in [IslandTarget.open, .settings(.open), .dismiss("a")] { #expect(!KeyPolicy.isRow(t)) }  // the × is not a row of its own
+    @Test func findUsesCommandFWhileModifiedEditingKeysStayWithTheField() {
+        #expect(KeyPolicy.action(keyCode: 3, characters: "f", modifiers: .command) == .find)
+        #expect(KeyPolicy.action(keyCode: 3, characters: "F", modifiers: [.command, .capsLock]) == .find)
+        #expect(KeyPolicy.action(keyCode: 3, characters: "F", modifiers: [.command, .shift]) == .none)
+        #expect(KeyPolicy.action(keyCode: 125, characters: nil, modifiers: .option) == .none)
+        #expect(KeyPolicy.action(keyCode: 51, characters: nil, modifiers: .command) == .none)
     }
 
     @Test(arguments: [51, 117])
@@ -273,10 +275,12 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func arrowsMoveTheHighlightTopToBottomWithoutWrapping() {
         let rig = Rig()
-        // Registered out of layout order on purpose: the order comes from rect.minY.
+        rig.store.ingest(envelope("SessionStart", session: "a", ts: 1))
+        rig.store.ingest(envelope("SessionStart", session: "b", ts: 2))
+        // Geometry is independent of keyboard order, including during reorder animation.
         rig.controller.ui.targets = [
-            TargetFrame(target: .jump("b"), rect: CGRect(x: 0, y: 100, width: 300, height: 56)),
-            TargetFrame(target: .jump("a"), rect: CGRect(x: 0, y: 40, width: 300, height: 56)),
+            TargetFrame(target: .jump("a"), rect: CGRect(x: 0, y: 100, width: 300, height: 56)),
+            TargetFrame(target: .jump("b"), rect: CGRect(x: 0, y: 40, width: 300, height: 56)),
             TargetFrame(target: .open, rect: CGRect(x: 0, y: 0, width: 300, height: 20)),
             TargetFrame(target: .settings(.open), rect: CGRect(x: 280, y: 2, width: 28, height: 28)),
         ]
@@ -293,14 +297,50 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(ui.hovered == .jump("a"))
     }
 
-    @Test func rowsScrolledOutOfTheListAreSkipped() {
+    @Test func arrowsReachRowsOutsideTheViewportAndRequestScrollInBothDirections() {
         let rig = Rig()
+        for i in 1...12 { rig.store.ingest(envelope("SessionStart", session: "s\(i)", ts: Double(i))) }
         rig.controller.ui.targets = [
-            TargetFrame(target: .jump("a"), rect: CGRect(x: 0, y: -200, width: 300, height: 56)),
-            TargetFrame(target: .jump("b"), rect: CGRect(x: 0, y: 40, width: 300, height: 56)),
+            TargetFrame(target: .jump("s6"), rect: CGRect(x: 0, y: 40, width: 300, height: 56)),
         ]
         rig.controller.ui.listRegion = CGRect(x: 0, y: 36, width: 340, height: 100)
-        #expect(rig.controller.keyRows() == [.jump("b")])
+        #expect(rig.controller.keyRows() == (1...12).map { .jump("s\($0)") })
+        for _ in 0..<12 { rig.controller.handle(.move(1)) }
+        #expect(rig.controller.ui.hovered == .jump("s12"))
+        #expect(rig.controller.ui.scrollRequest?.target == .jump("s12"))
+        for _ in 0..<11 { rig.controller.handle(.move(-1)) }
+        #expect(rig.controller.ui.hovered == .jump("s1"))
+        #expect(rig.controller.ui.scrollRequest?.target == .jump("s1"))
+    }
+
+    @Test func frozenOrderDeterminesDigitsEvenWhenAVisibleRowMovesSections() async {
+        let rig = Rig()
+        for i in 1...12 { rig.store.ingest(envelope("SessionStart", session: "s\(i)", ts: Double(i))) }
+        rig.controller.ui.frozen = FrozenOrder(Metrics.groups(rig.store.ordered))
+        rig.store.ingest(envelope("UserPromptSubmit", session: "s9", ts: 20, extra: ["prompt": "go"]))
+        rig.layout([.jump("s11"), .jump("s12")])
+        rig.controller.key(keyCode: 25, characters: "9")
+        await rig.turn()
+        #expect(rig.jumps.value == ["s9"])
+    }
+
+    @Test func showMoreLetsKeyboardReachAndResumeTwentyFifthHistoryEntry() async {
+        let entries = (1...35).map { HistoryEntry(id: "h\($0)", cwd: "/workspace", title: "Title \($0)", lastActive: t0) }
+        let rig = Rig(history: entries)
+        rig.store.ingest(envelope("SessionStart", session: "live"))
+        #expect(rig.controller.keyRows() == [.jump("live"), .historyToggle])
+        for _ in 0..<2 { rig.controller.handle(.move(1)) }
+        rig.controller.handle(.activate)
+        #expect(rig.controller.keyRows().last == .showMore)
+        for _ in 0..<6 { rig.controller.handle(.move(1)) }
+        #expect(rig.controller.ui.hovered == .showMore)
+        rig.controller.handle(.activate)
+        #expect(rig.controller.ui.hovered == .resume("h6"))
+        for _ in 6..<25 { rig.controller.handle(.move(1)) }
+        #expect(rig.controller.ui.scrollRequest?.target == .resume("h25"))
+        rig.controller.handle(.activate)
+        await rig.turn()
+        #expect(rig.resumes.value == ["h25"])
     }
 
     @Test func returnPerformsTheHighlightedRowEvenInsideTheClickGuard() async {
@@ -339,6 +379,8 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func closingClearsTheHighlight() {
         let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        rig.store.ingest(envelope("SessionStart", session: "b", ts: 2))
         rig.layout([.jump("a"), .jump("b")])
         rig.controller.key(keyCode: 125, characters: nil)
         #expect(rig.controller.ui.hovered == .jump("a"))
@@ -615,11 +657,42 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.jumpRecovery?.isRecent == true)
         rig.controller.sessionRemoved(entry.id)
         #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
-        rig.controller.perform(.retryJump)
+        #expect(Array(rig.controller.keyRows().suffix(2)) == [.retryJump, .dismissJumpRecovery])
+        rig.controller.ui.hovered = .dismissJumpRecovery
+        rig.controller.handle(.move(-1))
+        #expect(rig.controller.ui.hovered == .retryJump)
+        rig.controller.handle(.activate)
         #expect(rig.controller.ui.mode == .collapsed)
         #expect(rig.controller.ui.jumpRecovery == nil)
         await rig.turn()
         #expect(rig.resumes.value == [entry.id, entry.id])
+    }
+
+    @Test(arguments: [true, false])
+    func recentRecoveryOmitsRetryForAnInvalidIDOrMissingEntry(entryExists: Bool) async {
+        let entry = HistoryEntry(id: "h1", agent: "codex", cwd: "/tmp", title: "t", lastActive: t0)
+        let rig = Rig(history: entryExists ? [entry] : [])
+        rig.controller.ui.jumpRecovery = JumpRecovery(sessionID: entry.id,
+                                                       issue: entryExists ? .invalidSessionID : .terminalLaunchFailed,
+                                                       isRecent: true)
+        #expect(rig.controller.keyRows().last == .dismissJumpRecovery)
+        #expect(!rig.controller.keyRows().contains(.retryJump))
+        rig.controller.perform(.retryJump)
+        await rig.turn()
+        #expect(rig.resumes.value.isEmpty)
+        #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
+    }
+
+    @Test func recoveryLabelsDistinguishARetryFromALiveCodexResume() {
+        let recent = JumpRecovery(sessionID: "h1", issue: .codexCommandMissing, isRecent: true)
+        #expect(recent.message == "Install the Codex CLI, then try again.")
+        #expect(recent.buttons(canRetry: true).map(\.label) == ["Try Again"])
+        #expect(recent.buttons(canRetry: true).map(\.target) == [.retryJump])
+
+        let live = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
+        #expect(live.buttons(canRetry: true).map(\.label) == ["Resume in Terminal", "Retry jump"])
+        #expect(live.buttons(canRetry: true).map(\.target) == [.resumeClosedSession, .retryJump])
+        #expect(live.buttons(canRetry: false).isEmpty)
     }
 
     @Test func aNewerLiveJumpWinsOverAnOlderRecentResume() async throws {
@@ -720,14 +793,18 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
 @MainActor
 @Suite struct SettingsMenuTests {
-    @Test func rightClickBuildsTheWholeMenuAndKeepsTheIslandOpen() throws {
+    @Test(arguments: [false, true])
+    func rightClickBuildsTheWholeMenuAndPreservesTheIslandMode(expanded: Bool) throws {
         let rig = Rig()
+        let mode: IslandMode = expanded ? .expanded : .collapsed
+        rig.controller.set(mode)
         rig.controller.showMenu(with: rightClickEvent(), in: NSView())
         let menu = try #require(rig.menus.value.first)
         #expect(rig.menus.value.count == 1)
-        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.mode == mode)
         var titles = rig.titles(menu)
         // Install or Reinstall depends on this machine's Claude settings.
+        try #require(titles.count >= 2)
         #expect(["Install Claude Code Hooks", "Reinstall Claude Code Hooks"].contains(titles[1]))
         titles.remove(at: 1)
         #expect(titles == [
@@ -973,11 +1050,11 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func deleteMayLandOnTheRetryButtonOfAnotherSession() {
         let rig = rig(["a", "b"])
-        rig.controller.ui.jumpRecovery = JumpRecovery(sessionID: "b", issue: .tabUnavailable)
-        rig.layout([.jump("a"), .retryJump])
-        rig.controller.ui.hovered = .jump("a")
+        rig.controller.ui.jumpRecovery = JumpRecovery(sessionID: "a", issue: .tabUnavailable)
+        rig.layout([.jump("a"), .jump("b"), .retryJump])
+        rig.controller.ui.hovered = .jump("b")
         rig.controller.key(keyCode: 51, characters: "\u{7F}")
-        #expect(rig.store.sessions["a"] == nil)
+        #expect(rig.store.sessions["b"] == nil)
         #expect(rig.controller.ui.hovered == .retryJump)
     }
 
@@ -1153,5 +1230,74 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.hovered == .historyToggle)
         rig.controller.key(keyCode: 36, characters: "\r")
         #expect(rig.controller.ui.historyOpen)
+    }
+}
+
+@MainActor
+@Suite struct SessionFinderKeyboardTests {
+    @Test func commandFOpensFinderFromTheHotKeyAndReturnResumesTheExactDeepMatch() async {
+        let entries = (1...35).map {
+            HistoryEntry(id: "h\($0)", agent: $0 == 25 ? "codex" : "claude", cwd: "/old/project\($0)",
+                         title: "Shared title", lastActive: t0)
+        }
+        let rig = Rig(history: entries)
+        rig.controller.set(.collapsed)
+        rig.controller.hotKeyPressed()
+        rig.controller.key(keyCode: 3, characters: "f", modifiers: .command)
+        #expect(rig.controller.ui.finderOpen)
+        #expect(!rig.controller.ui.historyOpen)
+        #expect(rig.controller.keyRows().count == 35)
+        rig.controller.ui.finderQuery = "CODEX project25"
+        rig.controller.key(keyCode: 36, characters: "\r")
+        await rig.turn()
+        #expect(rig.resumes.value == ["h25"])
+        #expect(rig.controller.ui.mode == .collapsed)
+        #expect(!rig.controller.ui.finderOpen)
+        #expect(rig.controller.ui.finderQuery.isEmpty)
+    }
+
+    @Test func finderArrowsAndReturnJumpToTheSecondExactLiveSession() async {
+        let rig = Rig()
+        for (index, folder) in ["first", "second"].enumerated() {
+            rig.store.ingest(envelope("SessionStart", session: folder, ts: Double(index), cwd: "/work/\(folder)/site",
+                                      extra: ["session_title": "Fix page"]))
+        }
+        rig.controller.perform(.find)
+        rig.controller.ui.finderQuery = "fix page"
+        rig.controller.key(keyCode: 125, characters: nil)
+        #expect(rig.controller.ui.scrollRequest?.target == .jump("second"))
+        rig.controller.key(keyCode: 36, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["second"])
+    }
+
+    @Test func noMatchDoesNothingAndEscapeReturnsToThePreviousDisclosure() async {
+        let entry = HistoryEntry(id: "h1", cwd: "", title: "Past", lastActive: t0)
+        let rig = Rig(history: [entry])
+        rig.controller.perform(.historyToggle)
+        rig.controller.perform(.find)
+        rig.controller.ui.finderQuery = "no match"
+        rig.controller.perform(.resume("h1"))
+        rig.controller.key(keyCode: 36, characters: "\r")
+        await rig.turn()
+        #expect(rig.resumes.value.isEmpty)
+        #expect(rig.controller.ui.finderOpen)
+        rig.controller.key(keyCode: KeyPolicy.escape, characters: nil)
+        #expect(!rig.controller.ui.finderOpen)
+        #expect(rig.controller.ui.mode == .expanded)
+        #expect(rig.controller.ui.historyOpen)
+    }
+
+    @Test func finderKeepsEditingKeysAndCompositionInTheNativeField() {
+        let rig = Rig()
+        rig.controller.perform(.find)
+        for (code, action) in [(0, KeyAction.none), (18, .jumpIndex(0)), (51, .remove), (125, .none)] {
+            #expect(rig.controller.keyGoesToField(keyCode: code, action: action))
+        }
+        for (code, action) in [(36, KeyAction.activate), (126, .move(-1)), (53, .close)] {
+            #expect(!rig.controller.keyGoesToField(keyCode: code, action: action))
+            #expect(rig.controller.keyGoesToField(keyCode: code, action: action, composing: true))
+        }
+        #expect(!rig.controller.keyGoesToField(keyCode: 3, action: .find))
     }
 }

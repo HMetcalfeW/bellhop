@@ -98,13 +98,26 @@ enum SettingsServices {
     /// This is the one place Bellhop activates itself: the chooser needs a real key window to type
     /// in. It uses `begin`, not `runModal`, so the island and hook events keep running.
     static func chooseFile(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
-        let previous = NSWorkspace.shared.frontmostApplication
-        NSApp.activate()
         let chooser = NSOpenPanel()
         chooser.allowedContentTypes = [.audio]
         chooser.allowsMultipleSelection = false
         chooser.canChooseDirectories = false
         chooser.message = "Choose a sound to clip"
+        choose(chooser, above: island, completion: completion)
+    }
+
+    static func chooseFolder(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
+        let chooser = NSOpenPanel()
+        chooser.allowsMultipleSelection = false
+        chooser.canChooseFiles = false
+        chooser.canChooseDirectories = true
+        chooser.message = "Choose a folder for the new task"
+        choose(chooser, above: island, completion: completion)
+    }
+
+    private static func choose(_ chooser: NSOpenPanel, above island: NSWindow?, completion: @escaping (URL?) -> Void) {
+        let previous = NSWorkspace.shared.frontmostApplication
+        NSApp.activate()
         if let island { chooser.level = NSWindow.Level(rawValue: island.level.rawValue + 1) }
         chooser.begin { response in
             handBack(to: previous)
