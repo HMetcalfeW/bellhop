@@ -3,12 +3,14 @@ name: macOS tests
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -22,3 +24,11 @@ jobs:
           persist-credentials: false
       - name: Run tests
         run: scripts/test.sh
+      - name: Release build has no warnings
+        shell: bash
+        run: |
+          swift build -c release 2>&1 | tee "$RUNNER_TEMP/release-build.log"
+          if grep -E 'warning: ' "$RUNNER_TEMP/release-build.log"; then
+            echo "::error::swift build -c release printed warnings; fix them"
+            exit 1
+          fi
