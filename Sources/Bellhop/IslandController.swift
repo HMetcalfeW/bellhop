@@ -346,7 +346,8 @@ final class IslandController: NSObject {
         codexHooks.onChange = { [weak self] in
             guard let self else { return }
             let state = self.codexHooks.state
-            self.settingsModel?.updateSystem { $0.codex = state }
+            let outdated = self.codexHooks.outdated
+            self.settingsModel?.updateSystem { $0.codex = state; $0.codexOutdated = outdated }
         }
         codexHooks.onFinish = { [weak self] in
             self?.settingsModel?.updateSystem { $0.running[.codex] = nil }
@@ -1062,6 +1063,7 @@ final class IslandController: NSObject {
             self.claudeStatusEndsRunning = false
             model.updateSystem {
                 $0.claude = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
+                $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
                 if ends { $0.running[.claude] = nil }
             }
         }

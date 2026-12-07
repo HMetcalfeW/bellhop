@@ -18,6 +18,14 @@ enum CodexHookState: Equatable {
         }
     }
 
+    /// Whether `codex-status` marked the line `, outdated`: 0.1.0's entries, which still work.
+    static func isOutdated(output: String) -> Bool {
+        output.split(whereSeparator: \.isNewline).contains {
+            let line = $0.trimmingCharacters(in: .whitespaces)
+            return line.hasPrefix("Codex hooks:") && line.contains(", outdated")
+        }
+    }
+
     /// The disabled status line at the top of the Codex block of the menu.
     var menuStatus: String {
         let detail: String
@@ -53,6 +61,9 @@ final class CodexHooks {
     static let refreshInterval: TimeInterval = 5 * 60
 
     private(set) var state: CodexHookState = .unknown
+    /// The last status said the hooks are in 0.1.0's form. They count as installed; this only lets
+    /// Settings offer an Update.
+    private(set) var outdated = false
     /// Called after `state` changes.
     var onChange: (() -> Void)?
     /// Called once when an install or uninstall command ends, whatever state it leaves.
@@ -107,7 +118,7 @@ final class CodexHooks {
         guard operations == 0 else { return }
         guard Self.mentionsHook(at: hooksURL()) else {
             mentionedAtLastCheck = false
-            publish(.notInstalled, ifCurrent: begin())
+            publish(.notInstalled, outdated: false, ifCurrent: begin())
             return
         }
         let appeared = mentionedAtLastCheck == false
@@ -117,8 +128,8 @@ final class CodexHooks {
         }
         let mine = begin()
         lastRefresh = now()
-        runner(binary, ["codex-status"]) { [weak self] code, _ in
-            self?.publish(CodexHookState(exitCode: code), ifCurrent: mine)
+        runner(binary, ["codex-status"]) { [weak self] code, output in
+            self?.publish(CodexHookState(exitCode: code), outdated: CodexHookState.isOutdated(output: output), ifCurrent: mine)
         }
     }
 
@@ -126,12 +137,12 @@ final class CodexHooks {
     func install() {
         let mine = begin()
         operations += 1
-        runner(binary, ["codex-install"]) { [weak self] code, _ in
+        runner(binary, ["codex-install"]) { [weak self] code, output in
             guard let self else { return }
             self.operations -= 1
             self.lastRefresh = self.now()  // the exit code is a full status check
             self.mentionedAtLastCheck = nil
-            self.publish(CodexHookState(exitCode: code), ifCurrent: mine)
+            self.publish(CodexHookState(exitCode: code), outdated: CodexHookState.isOutdated(output: output), ifCurrent: mine)
             self.onFinish?()
         }
     }
@@ -146,7 +157,7 @@ final class CodexHooks {
             if code == 0 {
                 self.refresh(force: true)
             } else {
-                self.publish(.error, ifCurrent: mine)
+                self.publish(.error, outdated: false, ifCurrent: mine)
             }
             self.onFinish?()
         }
@@ -157,9 +168,10 @@ final class CodexHooks {
         return generation
     }
 
-    private func publish(_ new: CodexHookState, ifCurrent token: Int) {
-        guard token == generation, new != state else { return }
+    private func publish(_ new: CodexHookState, outdated newOutdated: Bool, ifCurrent token: Int) {
+        guard token == generation, new != state || newOutdated != outdated else { return }
         state = new
+        outdated = newOutdated
         onChange?()
     }
 }

@@ -157,7 +157,7 @@ private struct HookRowView: View {
             }
             .padding(.leading, 12)
             Spacer(minLength: 12)
-            if state.offersRepair { repair }
+            if state.offersRepair || state.offersUpdate { repair(update: state.offersUpdate) }
             hookSwitch(state)
         }
     }
@@ -181,9 +181,10 @@ private struct HookRowView: View {
         }
     }
 
-    private var repair: some View {
-        SettingsGroupButton(label: "Repair", hot: ui.isHot(.repairHook(agent)))
-            .accessibilityLabel("Repair \(agent.name) hooks")
+    /// "Repair", or "Update" for hooks that work but are in 0.1.0's form. One action behind both.
+    private func repair(update: Bool) -> some View {
+        SettingsGroupButton(label: update ? "Update" : "Repair", hot: ui.isHot(.repairHook(agent)))
+            .accessibilityLabel("\(update ? "Update" : "Repair") \(agent.name) hooks")
             .settingsTarget(.repairHook(agent))
             .padding(.trailing, 6)
     }

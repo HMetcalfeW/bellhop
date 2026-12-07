@@ -204,6 +204,22 @@ check_plist CFBundleExecutable Bellhop
 check_plist LSMinimumSystemVersion 14.0
 check_plist NSAppleEventsUsageDescription \
   "$(plutil -extract NSAppleEventsUsageDescription raw Resources/Info.plist)"
+# The folder and volume prompts (Bellhop reads each session folder's Git branch) must say why, in the
+# source plist and in the built app.
+for key in NSDocumentsFolderUsageDescription NSDesktopFolderUsageDescription NSDownloadsFolderUsageDescription \
+           NSRemovableVolumesUsageDescription NSNetworkVolumesUsageDescription; do
+  expected="$(plutil -extract "$key" raw -expect string Resources/Info.plist)" || fail "source plist lacks $key"
+  case "$expected" in *"Git branch"*"to label sessions."*) ;; *) fail "$key does not say why Bellhop reads the folder" ;; esac
+  case "$key" in  # each string names the place its own prompt asks about
+    NSDocumentsFolderUsageDescription) place=Documents ;;
+    NSDesktopFolderUsageDescription) place=Desktop ;;
+    NSDownloadsFolderUsageDescription) place=Downloads ;;
+    NSRemovableVolumesUsageDescription) place="external drives" ;;
+    NSNetworkVolumesUsageDescription) place="network volumes" ;;
+  esac
+  case "$expected" in *"$place"*) ;; *) fail "$key does not name $place" ;; esac
+  check_plist "$key" "$expected"
+done
 [ "$(plutil -extract 'com\.apple\.security\.automation\.apple-events' raw -expect bool Resources/Release.entitlements)" = true ] ||
   fail 'Apple Events entitlement missing'
 

@@ -138,8 +138,10 @@ enum CodexInstaller {
         var doc = existing
         let stripped = Installer.strippingOurs(existing["hooks"] as? [String: Any] ?? [:], arguments: "codex")
         let appended = Installer.appendingOurs(to: stripped, events: events, command: Installer.command(arguments: "codex"))
-        // An existing phone-approval entry stays, last, so re-adding our group does not move it.
-        doc["hooks"] = Installer.movingAwaitLast(appended, argument: awaitArgument)
+        // An existing phone-approval entry stays, last, so re-adding our group does not move it. One
+        // in an older command form is rewritten in place of the old one, so Codex trusts the new one.
+        let refreshed = Installer.refreshingApproval(appended, argument: awaitArgument, timeout: awaitTimeout)
+        doc["hooks"] = Installer.movingAwaitLast(refreshed, argument: awaitArgument)
         guard write(doc, over: existing) else { return 5 }
         print("Installed Bellhop hooks for \(events.count) Codex events → \(Installer.hookPath)")
 
@@ -163,6 +165,39 @@ enum CodexInstaller {
         doc["hooks"] = stripped
         guard write(doc, over: existing) else { return 5 }
         print("Removed Bellhop hooks from \(hooksURL.path)")
+        return 0
+    }
+
+    /// The Codex part of `bellhop-hook uninstall-all`: takes Bellhop's entries out of hooks.json
+    /// (the phone-approval entry too, whatever app path wrote them), then asks Codex to forget its
+    /// trust of them. The keys are read before the file changes, because afterwards the hooks are
+    /// gone from Codex's list. Without a codex to ask, the hooks still go and the trust entries stay
+    /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not.
+    static func uninstallAll() -> Int32 {
+        guard let existing = load() else { return unparseable() }
+        let hooks = existing["hooks"] as? [String: Any] ?? [:]
+        let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
+        if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
+            print("No Bellhop hooks in \(hooksURL.path)")
+            return 0
+        }
+        let codex = findCodex()
+        let keys = codex.flatMap { try? CodexRPC.keysToRemove(codex: $0, home: codexHome) }
+        var doc = existing
+        doc["hooks"] = stripped
+        guard write(doc, over: existing) else { return 5 }
+        print("Removed Bellhop hooks from \(hooksURL.path)")
+
+        guard let codex, let keys else {
+            print("Codex's trust of the hooks was left in \(configURL.path): codex was not found or did not answer")
+            return 0
+        }
+        do {
+            try CodexRPC.forgetTrust(keys: keys, codex: codex, home: codexHome, config: configURL)
+            print("Removed Codex's trust of \(keys.count) Bellhop hooks from \(configURL.path)")
+        } catch {
+            print("Codex's trust of the hooks was left in \(configURL.path): \(error)")
+        }
         return 0
     }
 
@@ -223,12 +258,15 @@ enum CodexInstaller {
 
     static func status() -> Int32 {
         guard let doc = load() else { return unparseable() }
-        guard installedCount(doc) == events.count else { return report(nil) }
-        guard let codex = findCodex() else { return report(.failure(TrustFailure(reason: "codex not found"))) }
+        // Entries in 0.1.0's bare form, all ten, are installed and (if Codex trusted them) working:
+        // judged by their own trust, and marked outdated.
+        let outdated = Installer.isOutdated(doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex")
+        guard installedCount(doc) == events.count || outdated else { return report(nil) }
+        guard let codex = findCodex() else { return report(.failure(TrustFailure(reason: "codex not found")), outdated: outdated) }
         do {
-            return report(.success(try CodexRPC.ourHooks(codex: codex, home: codexHome)))
+            return report(.success(try CodexRPC.ourHooks(codex: codex, home: codexHome, bare: outdated)), outdated: outdated)
         } catch {
-            return report(.failure(TrustFailure(reason: "\(error)")))
+            return report(.failure(TrustFailure(reason: "\(error)")), outdated: outdated)
         }
     }
 
@@ -240,33 +278,36 @@ enum CodexInstaller {
     // MARK: Status
 
     /// `trust` is nil when the hooks are not (all) installed; otherwise Codex's view of them.
-    static func report(_ trust: Result<[CodexHook], TrustFailure>?) -> Int32 {
-        let (code, line) = evaluate(trust, staleHost: { hasStaleHost() })
+    static func report(_ trust: Result<[CodexHook], TrustFailure>?, outdated: Bool = false) -> Int32 {
+        let (code, line) = evaluate(trust, staleHost: { hasStaleHost() }, outdated: outdated)
         print(line)
         return code
     }
 
     struct TrustFailure: Error { let reason: String }
 
+    /// `outdated` adds `, outdated` to the line (the exit code is the trust's own), so a caller that
+    /// reads the text can tell 0.1.0's entries from current ones.
     static func evaluate(
-        _ trust: Result<[CodexHook], TrustFailure>?, staleHost: () -> Bool
+        _ trust: Result<[CodexHook], TrustFailure>?, staleHost: () -> Bool, outdated: Bool = false
     ) -> (Int32, String) {
         let n = events.count
+        let tag = outdated ? ", outdated" : ""
         guard let trust else {
             let doc = load() ?? [:]
             return (1, "Codex hooks: \(installedCount(doc))/\(n) events installed")
         }
         switch trust {
         case .failure(let f):
-            return (4, "Codex hooks: \(n)/\(n) events installed; trust unknown (\(f.reason))")
+            return (4, "Codex hooks: \(n)/\(n) events installed\(tag); trust unknown (\(f.reason))")
         case .success(let ours):
             if ours.isEmpty || !ours.allSatisfy(\.isTrusted) {
-                return (2, "Codex hooks: \(n)/\(n) events installed, untrusted; run bellhop-hook codex-install")
+                return (2, "Codex hooks: \(n)/\(n) events installed, untrusted\(tag); run bellhop-hook codex-install")
             }
             if staleHost() {
-                return (3, "Codex hooks: \(n)/\(n) events installed, trusted; restart Codex (VS Code or terminal sessions)")
+                return (3, "Codex hooks: \(n)/\(n) events installed, trusted\(tag); restart Codex (VS Code or terminal sessions)")
             }
-            return (0, "Codex hooks: \(n)/\(n) events installed, trusted")
+            return (0, "Codex hooks: \(n)/\(n) events installed, trusted\(tag)")
         }
     }
 

@@ -29,6 +29,7 @@ if args.count > 1 {
     case "codex-status": exit(CodexInstaller.status())
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
+    case "uninstall-all": exit(Installer.uninstallAll())
     case "status": exit(Installer.status())
     case "await": Await.run(agent: "claude")
     case "codex-await": Await.run(agent: "codex")
@@ -40,7 +41,12 @@ if args.count > 1 {
 
           bellhop-hook install          add Bellhop's hooks to ~/.claude/settings.json
           bellhop-hook uninstall        remove them
-          bellhop-hook status           say whether they're installed
+          bellhop-hook status           say whether they're installed (exit 0 when all are). Entries
+                                        in 0.1.0's bare form count as installed and add a line
+                                        "Bellhop hooks: outdated ..."; install updates them
+          bellhop-hook uninstall-all    remove everything Bellhop added to Claude Code and Codex:
+                                        the hooks, Codex's trust of them, and Bellhop's usage
+                                        status line; your own hooks and settings stay
 
           bellhop-hook statusline-install    enable Bellhop usage when no other status line is set
           bellhop-hook statusline-uninstall  remove the status line Bellhop installed
@@ -50,7 +56,8 @@ if args.count > 1 {
           bellhop-hook codex-uninstall  remove them
           bellhop-hook codex-status     exit 0 trusted, 1 not installed, 2 untrusted,
                                         3 trusted; restart Codex (VS Code or terminal sessions), 4 trust unknown,
-                                        5 hooks.json unreadable
+                                        5 hooks.json unreadable. Entries in 0.1.0's bare form are judged
+                                        by their own trust, and the line says ", outdated"
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex.

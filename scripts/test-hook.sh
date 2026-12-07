@@ -241,9 +241,11 @@ check "unrelated settings and hooks preserved exactly" cmpj same "$SETTINGS" "$T
 check "user's PreToolUse guard still present" grep -q my-guard "$SETTINGS"
 check "backup created" test "$(backups)" -ge 1
 check "backup is byte-identical to the original" bash -c "cmp -s '$T/original.json' \"\$(ls '$CLAUDE'/settings.json.bellhop-backup-* | head -1)\""
-check "hook command is a quoted absolute path" python3 -I -c "
+check "hook command is the guarded form: a quoted absolute path, run only if it is there" python3 -I -c "
 import json;d=json.load(open('$SETTINGS'));c=d['hooks']['Stop'][-1]['hooks'][0]['command']
-assert c.startswith(\"'/\") and c.endswith(\"bellhop-hook'\"), c"
+p=c.split(\"'\")[1]
+assert p.startswith('/') and p.endswith('/bellhop-hook'), c
+assert c==\"[ ! -x '%s' ] || exec '%s'\" % (p, p), c"
 "$HOOK" status >/dev/null; rc=$?
 check "status after install: exit 0" test $rc -eq 0
 check "status after install: 13/13" bash -c "'$HOOK' status | grep -q '13/13'"
@@ -306,9 +308,11 @@ import json;h=json.load(open('$HJ'))['hooks']
 for n,gs in h.items():
     t=gs[-1]['hooks'][0]['timeout']
     assert t==(3 if n in ('Interrupt','SessionEnd') else 5),(n,t)"
-check "codex command is the quoted absolute path then ' codex'" python3 -I -c "
+check "codex command is the guarded form, then ' codex'" python3 -I -c "
 import json;c=json.load(open('$HJ'))['hooks']['Stop'][-1]['hooks'][0]['command']
-assert c.startswith(\"'/\") and c.endswith(\"bellhop-hook' codex\"), c"
+p=c.split(\"'\")[1]
+assert p.startswith('/') and p.endswith('/bellhop-hook'), c
+assert c==\"[ ! -x '%s' ] || exec '%s' codex\" % (p, p), c"
 "$HOOK" codex-status >"$T/o" 2>&1; rc=$?
 check "codex status, installed, no binary: exit 4" test $rc -eq 4
 "$HOOK" codex-uninstall >/dev/null 2>&1; rc=$?
@@ -453,6 +457,13 @@ for line in sys.stdin:
         res = {"data": [{"hooks": out}]}
     elif method == "config/batchWrite":
         for e in msg["params"]["edits"]:
+            if e["keyPath"] != "hooks.state":
+                # A forgotten hook: keyPath is hooks.state."<key>" with a null value, as the real app-server takes it.
+                assert e["mergeStrategy"] == "replace" and e["value"] is None, e
+                key = e["keyPath"][len('hooks.state."'):-1]
+                trusted.pop(key, None)
+                open(os.environ["FAKE_FORGET"], "a").write(key + "\n")
+                continue
             for k, v in e["value"].items():
                 trusted[k] = v["trusted_hash"]
                 open(log, "a").write(cmds.get(k, "?") + "\n")
@@ -460,8 +471,8 @@ for line in sys.stdin:
     print(json.dumps({"id": msg["id"], "result": res}), flush=True)
 PY
 # The log paths are baked in: codex app-server is spawned with an allowlisted environment, so a
-# FAKE_LOG exported by the test would never reach it.
-printf '#!/bin/sh\nFAKE_LOG="%s" FAKE_ENV="%s" exec python3 -I "%s" "$@"\n' "$T/trust.log" "$T/fake-env.txt" "$T/fake-codex.py" > "$T/fake-codex"; chmod +x "$T/fake-codex"
+# FAKE_LOG (or FAKE_FORGET) exported by the test would never reach it.
+printf '#!/bin/sh\nFAKE_LOG="%s" FAKE_ENV="%s" FAKE_FORGET="%s" exec python3 -I "%s" "$@"\n' "$T/trust.log" "$T/fake-env.txt" "$T/forget.log" "$T/fake-codex.py" > "$T/fake-codex"; chmod +x "$T/fake-codex"
 TLOG="$T/trust.log"; : > "$TLOG"
 cat > "$T/cmds.py" <<'PY'
 import json, sys
@@ -503,7 +514,7 @@ import sys
 ours=set(open('$TLOG').read().splitlines())
 assert len(ours)==1, ours
 c=ours.pop()
-assert c.startswith(\"'/\") and c.endswith(\"/bellhop-hook' codex\"), c"
+assert c.startswith(\"[ ! -x '/\") and c.endswith(\"/bellhop-hook' codex\"), c"
 check "ownership: no lookalike was trusted" bash -c "! grep -qF -e 'evil' -e '/old/place' -e 'echo bellhop-hook' -e '/tmp/bellhop-hook' -e relative '$TLOG'"
 check "ownership: install kept every lookalike" python3 -I -c "
 import subprocess,sys
@@ -891,7 +902,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -910,7 +921,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -929,7 +940,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -948,7 +959,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -959,7 +970,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -970,7 +981,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -991,7 +1002,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -1002,7 +1013,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -1013,7 +1024,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -1024,7 +1035,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -1035,7 +1046,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -1046,7 +1057,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -1057,7 +1068,7 @@ cat > "$T/golden-install.json" <<'JSON'
         "hooks" : [
           {
             "timeout" : 5,
-            "command" : "'@HOOK@'",
+            "command" : "[ ! -x '@HOOK@' ] || exec '@HOOK@'",
             "type" : "command"
           }
         ]
@@ -1094,10 +1105,10 @@ for ev,gs in d.get('hooks',{}).items():
             if c.endswith(sys.argv[2]): n.append((ev,x.get('timeout'),c))
 print(len(n), ' '.join('%s:%s' % (e,t) for e,t,c in n))" "$1" "${2:- await}"; }
 check "approve-install claude: exactly one extra entry, on PermissionRequest, timeout 320" test "$(awaits "$SETTINGS")" = "1 PermissionRequest:320"
-check "approve-install claude: the command is the quoted path then ' await'" python3 -I -c "
+check "approve-install claude: the command is the guarded form, then ' await'" python3 -I -c "
 import json
 c=[x['command'] for g in json.load(open('$SETTINGS'))['hooks']['PermissionRequest'] for x in g['hooks'] if x['command'].endswith(' await')][0]
-assert c==\"'$HP' await\", c"
+assert c==\"[ ! -x '$HP' ] || exec '$HP' await\", c"
 check "approve-install claude: 13 fast-path entries unchanged, fast-path timeouts still 5" python3 -I -c "
 import json
 d=json.load(open('$SETTINGS'));o=json.load(open('$T/s1.json'))
@@ -1169,7 +1180,7 @@ check "approve-install claude: replaces the old-path await entry, keeps the look
 import json
 c=[x['command'] for g in json.load(open('$SETTINGS'))['hooks']['PermissionRequest'] for x in g['hooks']]
 assert c[:5]==['echo mine await',\"'/old/place/bellhop-hook' await; id\",'/tmp/bellhop-hook await',\"'/old/place/other' await\",\"'/old/place/bellhop-hook' codex-await\"], c
-assert len(c)==6 and c[5]==\"'$HP' await\", c"
+assert len(c)==6 and c[5]==\"[ ! -x '$HP' ] || exec '$HP' await\", c"
 "$HOOK" approve-uninstall claude >/dev/null 2>&1
 check "approve-uninstall claude: leaves exactly the lookalikes" python3 -I -c "
 import json
@@ -1198,10 +1209,10 @@ sleep 1.1
 "$HOOK" approve-install codex >"$T/o" 2>&1; rc=$?
 check "approve-install codex without a binary: exit 4 (the existing table), says not found" bash -c "[ $rc -eq 4 ] && grep -q 'not found' '$T/o'"
 check "approve-install codex: one entry on PermissionRequest, timeout 140" test "$(awaits "$HJ" ' codex-await')" = "1 PermissionRequest:140"
-check "approve-install codex: the command is the quoted path then ' codex-await'" python3 -I -c "
+check "approve-install codex: the command is the guarded form, then ' codex-await'" python3 -I -c "
 import json
 c=[x['command'] for g in json.load(open('$HJ'))['hooks']['PermissionRequest'] for x in g['hooks'] if x['command'].endswith(' codex-await')][0]
-assert c.startswith(\"'/\") and c.endswith(\"/bellhop-hook' codex-await\"), c"
+assert c.startswith(\"[ ! -x '/\") and c.endswith(\"/bellhop-hook' codex-await\"), c"
 check "approve-install codex: the ten fast-path entries and the user's hooks are unchanged" cmpj same "$HJ" "$T/cx-seed.json"
 check "approve-install codex: fast-path timeouts unchanged" python3 -I -c "
 import json
@@ -1273,7 +1284,7 @@ BELLHOP_CODEX="$T/fake-codex" "$HOOK" approve-install codex >"$T/o" 2>&1; rc=$?
 check "trust stand-in: approve-install codex exits 0 (trusted)" test $rc -eq 0
 check "trust stand-in: exactly the await command was newly trusted" python3 -I -c "
 lines=open('$TLOG').read().splitlines()
-assert len(lines)==1 and lines[0].startswith(\"'/\") and lines[0].endswith(\"/bellhop-hook' codex-await\"), lines"
+assert len(lines)==1 and lines[0].startswith(\"[ ! -x '/\") and lines[0].endswith(\"/bellhop-hook' codex-await\"), lines"
 check "trust stand-in: says trusted" grep -q 'trusted' "$T/o"
 : > "$TLOG"
 cp "$CX/config.toml" "$T/cfg-before" 2>/dev/null; cp "$HJ" "$T/hj-before"
@@ -1282,6 +1293,354 @@ check "trust stand-in: a repeat exits 0, trusts nothing new, changes no bytes" b
 BELLHOP_CODEX="$T/fake-codex" "$HOOK" codex-install >/dev/null 2>&1; rc=$?
 check "trust stand-in: codex-install after approve-install: exit 0, await stays trusted (nothing new to trust)" bash -c "[ $rc -eq 0 ] && [ ! -s '$TLOG' ] && cmp -s '$HJ' '$T/hj-before'"
 rm -rf "${CX:?}" "${CLAUDE:?}"
+
+echo "== uninstall lifecycle: a removed program leaves no broken hooks"
+# A copy of the program stands in for the installed app, so the test can delete it the way
+# `brew uninstall` does and run the very commands written into the config files.
+rm -rf "${CLAUDE:?}" "${CX:?}" "$T/app"
+mkdir -p "$CLAUDE" "$CX" "$T/app/Contents/MacOS"
+AH="$T/app/Contents/MacOS/bellhop-hook"; cp "$HOOK" "$AH"
+AHR="$T/app/Contents/MacOS/bellhop-hook"   # the path the program writes ($T is under /tmp, which it keeps as /tmp)
+FORGET="$T/forget.log"; FSTATE="$CX/fake-trusted.json"
+cat > "$T/ours.py" <<'PY'
+import json, sys
+# ours.py FILE PROGRAM: "<event>\t<command>" for every hook (and the status line) that runs PROGRAM
+d = json.load(open(sys.argv[1]))
+for ev, gs in d.get("hooks", {}).items():
+    for g in gs:
+        for x in g["hooks"]:
+            if sys.argv[2] in x["command"]:
+                print(ev + "\t" + x["command"])
+line = d.get("statusLine")
+if line and sys.argv[2] in line.get("command", ""):
+    print("statusLine\t" + line["command"])
+PY
+cat > "$T/lc-user-claude.json" <<'JSON'
+{
+  "model": "opus",
+  "hooks": {
+    "Stop": [{"hooks": [{"type": "command", "command": "echo mine-stop"}]}],
+    "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/local/bin/my-guard", "timeout": 10}]}],
+    "PermissionRequest": [{"hooks": [{"type": "command", "command": "echo mine await"}]}]
+  }
+}
+JSON
+# Codex: the user's own hook, and three lookalikes that must never be taken for ours.
+cat > "$T/lc-user-codex.json" <<'JSON'
+{"hooks": {"Stop": [{"hooks": [
+  {"type": "command", "command": "echo mine-codex", "timeout": 5},
+  {"type": "command", "command": "'/old/place/bellhop-hook' codex --evil", "timeout": 5},
+  {"type": "command", "command": "[ ! -x '/a/bellhop-hook' ] || exec '/b/bellhop-hook' codex", "timeout": 5},
+  {"type": "command", "command": "[ ! -x '/old/place/bellhop-hook' ] || exec '/old/place/bellhop-hook' codex; id", "timeout": 5}]}]}}
+JSON
+cp "$T/lc-user-claude.json" "$SETTINGS"; cp "$T/lc-user-codex.json" "$HJ"
+export BELLHOP_CODEX="$T/fake-codex"
+"$AH" install >/dev/null 2>&1; "$AH" statusline-install >/dev/null 2>&1; "$AH" approve-install claude >/dev/null 2>&1
+"$AH" codex-install >/dev/null 2>&1; "$AH" approve-install codex >/dev/null 2>&1; rc=$?
+check "lifecycle: everything installed (Claude 13 + await + status line, Codex 10 + await)" test $rc -eq 0 \
+  -a "$(python3 -I "$T/ours.py" "$SETTINGS" "$AHR" | wc -l | tr -d ' ')" = 15 -a "$(python3 -I "$T/ours.py" "$HJ" "$AHR" | wc -l | tr -d ' ')" = 11
+python3 -I "$T/ours.py" "$SETTINGS" "$AHR" > "$T/lc-claude.tsv"
+python3 -I "$T/ours.py" "$HJ" "$AHR" > "$T/lc-codex.tsv"
+
+# With the program there, the command is the program: stdin reaches it, and its output comes back.
+start_listener
+n=0
+while IFS=$'\t' read -r ev cmd; do
+  case "$ev" in PermissionRequest|statusLine) [ "$ev" = PermissionRequest ] && case "$cmd" in *await) continue ;; esac; [ "$ev" = statusLine ] && continue ;; esac
+  n=$((n+1))
+  out="$(printf '{"session_id":"lc-claude-%s","hook_event_name":"%s"}' "$ev" "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
+  check "program present: Claude $ev command exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
+done < "$T/lc-claude.tsv"
+while IFS=$'\t' read -r ev cmd; do
+  case "$cmd" in *codex-await) continue ;; esac
+  n=$((n+1))
+  out="$(printf '{"session_id":"lc-codex-%s","hook_event_name":"%s"}' "$ev" "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
+  check "program present: Codex $ev command exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
+done < "$T/lc-codex.tsv"
+check "program present: all 23 events reached the app through the commands (stdin passes through)" bash -c "
+$(declare -f wait_lines); OUT='$OUT'; wait_lines 23 && [ \"\$(grep -c '\"agent\":\"claude\"' '$OUT')\" = 13 ] && [ \"\$(grep -c '\"agent\":\"codex\"' '$OUT')\" = 10 ]"
+stop_listener
+sl="$(awk -F'\t' '$1=="statusLine"{print $2}' "$T/lc-claude.tsv")"
+out="$(printf '{"rate_limits":{"five_hour":{"used_percentage":12,"resets_at":1}}}' | sh -c "$sl" 2>&1)"; rc=$?
+check "program present: the status line command reads the usage on stdin and prints it" test $rc -eq 0 -a "$out" = "5h 12% used"
+
+# The program is gone (brew uninstall). Every command is now a no-op: exit 0, no output, any shell.
+rm -f "$AH"
+for shell in sh bash zsh; do
+  bad_runs=0
+  for tsv in claude codex; do
+    while IFS=$'\t' read -r ev cmd; do
+      out="$(printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev" | "$shell" -c "$cmd" 2>&1)"; rc=$?
+      [ $rc -eq 0 ] && [ -z "$out" ] || { bad_runs=$((bad_runs+1)); echo "    $shell $ev: rc=$rc out=$out"; }
+    done < "$T/lc-$tsv.tsv"
+  done
+  check "program gone ($shell): all 26 commands exit 0 with no output" test $bad_runs -eq 0
+done
+while IFS=$'\t' read -r ev cmd; do
+  out="$(printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
+  check "program gone: Claude $ev command exits 0, no output" test $rc -eq 0 -a -z "$out"
+done < "$T/lc-claude.tsv"
+while IFS=$'\t' read -r ev cmd; do
+  out="$(printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
+  check "program gone: Codex $ev command exits 0, no output" test $rc -eq 0 -a -z "$out"
+done < "$T/lc-codex.tsv"
+check "program gone: no files were created by the hooks" test ! -e "$SPOOL/gone.json"
+cp "$HOOK" "$AH"
+
+echo "== uninstall lifecycle: upgrading from the bare command form"
+# Entries as 0.1.0 wrote them, from this very program, already trusted by Codex under their old hashes.
+python3 -I - "$T/lc-user-claude.json" "$SETTINGS" "$AHR" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); p = "'" + sys.argv[3] + "'"
+evs = "SessionStart SessionEnd UserPromptSubmit PreToolUse PostToolUse PostToolUseFailure PermissionRequest Notification Stop StopFailure Interrupt SubagentStart SubagentStop".split()
+for e in evs:
+    d["hooks"].setdefault(e, []).append({"hooks": [{"type": "command", "command": p, "timeout": 5}]})
+d["hooks"]["PermissionRequest"].append({"hooks": [{"type": "command", "command": p + " await", "timeout": 320}]})
+d["statusLine"] = {"type": "command", "command": p + " statusline"}
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PY
+python3 -I - "$T/lc-user-codex.json" "$HJ" "$AHR" "$FSTATE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); p = "'" + sys.argv[3] + "'"
+evs = [("SessionStart", 5), ("UserPromptSubmit", 5), ("PreToolUse", 5), ("PermissionRequest", 5), ("PostToolUse", 5),
+       ("Stop", 5), ("SubagentStart", 5), ("SubagentStop", 5), ("Interrupt", 3), ("SessionEnd", 3)]
+for e, t in evs:
+    d["hooks"].setdefault(e, []).append({"hooks": [{"type": "command", "command": p + " codex", "timeout": t}]})
+d["hooks"]["PermissionRequest"].append({"hooks": [{"type": "command", "command": p + " codex-await", "timeout": 140}]})
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+# The stand-in app-server's own bookkeeping: every one of these entries was trusted, as 0.1.0 did.
+trusted = {}
+for ev, gs in d["hooks"].items():
+    for gi, g in enumerate(gs):
+        for hi, h in enumerate(g["hooks"]):
+            if sys.argv[3] in h["command"]:
+                trusted["user:%s:%d:%d" % (ev, gi, hi)] = "h:" + h["command"] + str(h.get("timeout"))
+json.dump(trusted, open(sys.argv[4], "w"))
+PY
+cp "$SETTINGS" "$T/lc-old-claude.json"
+# Complete bare entries still work while the program is there: installed, and marked outdated.
+"$AH" status >"$T/o" 2>&1; rc=$?
+check "outdated: complete bare entries count as installed (13/13, exit 0)" bash -c "[ $rc -eq 0 ] && [ \"\$(head -1 '$T/o')\" = 'Bellhop hooks: 13/13 events installed' ]"
+check "outdated: ... and a second line says outdated" grep -q '^Bellhop hooks: outdated' "$T/o"
+BELLHOP_CODEX="$T/fake-codex" "$AH" codex-status >"$T/o" 2>&1; rc=$?
+check "outdated: complete bare Codex entries, trusted under their own hash: exit 0, says outdated" bash -c "[ $rc -eq 0 ] && grep -q '^Codex hooks: 10/10 events installed, trusted, outdated\$' '$T/o'"
+env -u BELLHOP_CODEX "$AH" codex-status >"$T/o" 2>&1; rc=$?
+check "outdated: no codex to ask: exit 4, still says outdated" bash -c "[ $rc -eq 4 ] && grep -q 'installed, outdated; trust unknown' '$T/o'"
+cp "$FSTATE" "$T/lc-fstate.json"; echo '{}' > "$FSTATE"
+BELLHOP_CODEX="$T/fake-codex" "$AH" codex-status >"$T/o" 2>&1; rc=$?
+check "outdated: bare Codex entries Codex does not trust: exit 2 (a real problem, not hidden)" bash -c "[ $rc -eq 2 ] && grep -q 'untrusted, outdated' '$T/o'"
+cp "$T/lc-fstate.json" "$FSTATE"
+# Partial and mixed installs are not 'outdated': they are counted by what is current, as before.
+cp "$SETTINGS" "$T/lc-bare-s.json"; cp "$HJ" "$T/lc-bare-h.json"
+python3 -I - "$SETTINGS" "$HJ" "$AHR" <<'PY'
+import json, sys
+s, h, p = sys.argv[1:]
+d = json.load(open(s))   # Claude: Stop's bare entry removed (12 of 13)
+d["hooks"]["Stop"] = [g for g in d["hooks"]["Stop"] if sys.argv[3] not in g["hooks"][0]["command"]]
+json.dump(d, open(s, "w"))
+d = json.load(open(h))   # Codex: Stop's bare entry removed (9 of 10)
+d["hooks"]["Stop"] = [g for g in d["hooks"]["Stop"] if sys.argv[3] not in g["hooks"][0]["command"]]
+json.dump(d, open(h, "w"))
+PY
+"$AH" status >"$T/o" 2>&1; rc=$?
+check "partial bare Claude (12 of 13): not installed, not outdated (0/13, exit 1)" bash -c "[ $rc -eq 1 ] && grep -q '0/13' '$T/o' && ! grep -q outdated '$T/o'"
+BELLHOP_CODEX="$T/fake-codex" "$AH" codex-status >"$T/o" 2>&1; rc=$?
+check "partial bare Codex (9 of 10): not installed, not outdated (exit 1)" bash -c "[ $rc -eq 1 ] && grep -q '0/10' '$T/o' && ! grep -q outdated '$T/o'"
+cp "$T/lc-bare-s.json" "$SETTINGS"; cp "$T/lc-bare-h.json" "$HJ"
+python3 -I - "$SETTINGS" "$HJ" "$AHR" <<'PY'
+import json, sys
+s, h, p = sys.argv[1:]
+cur = "[ ! -x '%s' ] || exec '%s'" % (p, p)
+d = json.load(open(s))   # Claude: Stop upgraded, the other 12 bare
+for g in d["hooks"]["Stop"]:
+    if p in g["hooks"][0]["command"]: g["hooks"][0]["command"] = cur
+json.dump(d, open(s, "w"))
+d = json.load(open(h))
+for g in d["hooks"]["Stop"]:
+    if p in g["hooks"][0]["command"]: g["hooks"][0]["command"] = cur + " codex"
+json.dump(d, open(h, "w"))
+PY
+"$AH" status >"$T/o" 2>&1; rc=$?
+check "mixed Claude (1 current, 12 bare): 1/13, exit 1, not outdated" bash -c "[ $rc -eq 1 ] && grep -q '1/13' '$T/o' && ! grep -q outdated '$T/o'"
+BELLHOP_CODEX="$T/fake-codex" "$AH" codex-status >"$T/o" 2>&1; rc=$?
+check "mixed Codex (1 current, 9 bare): not installed, not outdated (exit 1)" bash -c "[ $rc -eq 1 ] && grep -q '1/10' '$T/o' && ! grep -q outdated '$T/o'"
+cp "$T/lc-bare-s.json" "$SETTINGS"; cp "$T/lc-bare-h.json" "$HJ"
+"$AH" install >/dev/null 2>&1; "$AH" status >"$T/o" 2>&1
+check "outdated: after install, status is plain 13/13 with no outdated line" bash -c "grep -q '13/13' '$T/o' && ! grep -q outdated '$T/o'"
+cp "$T/lc-bare-s.json" "$SETTINGS"
+sleep 1.1
+"$AH" install >/dev/null 2>&1; rc=$?
+check "upgrade: install over the bare entries exits 0" test $rc -eq 0
+check "upgrade: Claude has the 13 guarded entries and the await entry, no duplicates, nothing bare" python3 -I - "$SETTINGS" "$AHR" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); p = sys.argv[2]
+mine = [(ev, x["command"]) for ev, gs in d["hooks"].items() for g in gs for x in g["hooks"] if p in x["command"]]
+assert len(mine) == 14, len(mine)
+assert all(c.startswith("[ ! -x '" + p + "' ] || exec '" + p + "'") for _, c in mine), mine
+assert sorted(e for e, c in mine if not c.endswith(" await")) == sorted(
+    "SessionStart SessionEnd UserPromptSubmit PreToolUse PostToolUse PostToolUseFailure PermissionRequest Notification Stop StopFailure Interrupt SubagentStart SubagentStop".split())
+assert [c for e, c in mine if c.endswith(" await")] == ["[ ! -x '%s' ] || exec '%s' await" % (p, p)]
+PY
+check "upgrade: the user's own Claude hooks survive" python3 -I -c "
+import json
+d=json.load(open('$SETTINGS'))['hooks']
+assert [x['command'] for g in d['Stop'] for x in g['hooks'] if 'bellhop' not in x['command']]==['echo mine-stop']
+assert d['PreToolUse'][0]['hooks'][0]['command']=='/usr/local/bin/my-guard'
+assert d['PermissionRequest'][0]['hooks'][0]['command']=='echo mine await'"
+"$AH" status >"$T/o" 2>&1; rc=$?
+check "upgrade: status is 13/13 afterwards" bash -c "[ $rc -eq 0 ] && grep -q '13/13' '$T/o'"
+"$AH" statusline-install >/dev/null 2>&1; rc=$?
+check "upgrade: statusline-install replaces the bare status line with the guarded one" python3 -I -c "
+import json
+c=json.load(open('$SETTINGS'))['statusLine']['command']
+assert c==\"[ ! -x '$AHR' ] || exec '$AHR' statusline\", c"
+check "upgrade: statusline-status still says it is Bellhop's (exit 0)" test "$("$AH" statusline-status >/dev/null 2>&1; echo $?)" = 0
+
+: > "$TLOG"
+"$AH" codex-install >"$T/o" 2>&1; rc=$?
+check "upgrade: codex-install over the bare entries exits 0 (trusted)" test $rc -eq 0
+check "upgrade: Codex has the 10 guarded entries and the await entry, no duplicates, nothing bare" python3 -I - "$HJ" "$AHR" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); p = sys.argv[2]
+mine = [(ev, x["command"]) for ev, gs in d["hooks"].items() for g in gs for x in g["hooks"] if p in x["command"]]
+assert len(mine) == 11, len(mine)
+g = "[ ! -x '%s' ] || exec '%s'" % (p, p)
+assert all(c == g + " codex" or c == g + " codex-await" for _, c in mine), mine
+assert [e for e, c in mine if c.endswith("codex-await")] == ["PermissionRequest"]
+PY
+check "upgrade: Codex re-trusted all 11 changed commands, every one in the guarded form" python3 -I - "$TLOG" "$AHR" <<'PY'
+import sys
+lines = open(sys.argv[1]).read().splitlines(); p = sys.argv[2]
+assert len(lines) == 11, lines
+assert all(l.startswith("[ ! -x '" + p + "' ] || exec '" + p + "' codex") for l in lines), lines
+PY
+BELLHOP_CODEX="$T/fake-codex" "$AH" codex-status >/dev/null 2>&1; rc=$?
+check "upgrade: codex-status is trusted afterwards (exit 0)" test $rc -eq 0
+check "upgrade: Codex user hook and lookalikes (including guarded ones) kept" python3 -I -c "
+import json
+c=[x['command'] for g in json.load(open('$HJ'))['hooks']['Stop'] for x in g['hooks']]
+for want in ['echo mine-codex', \"'/old/place/bellhop-hook' codex --evil\", \"[ ! -x '/a/bellhop-hook' ] || exec '/b/bellhop-hook' codex\", \"[ ! -x '/old/place/bellhop-hook' ] || exec '/old/place/bellhop-hook' codex; id\"]:
+    assert want in c, (want, c)"
+: > "$TLOG"
+"$AH" codex-install >/dev/null 2>&1; cp "$HJ" "$T/lc-hj-1.json"; cp "$SETTINGS" "$T/lc-s-1.json"
+sleep 1.1
+"$AH" install >/dev/null 2>&1; "$AH" codex-install >/dev/null 2>&1
+# Claude's install re-appends its own groups after an existing await entry, so compare the entries, not the order.
+check "upgrade: a second install changes nothing and trusts nothing new" bash -c "cmp -s '$HJ' '$T/lc-hj-1.json' && [ ! -s '$TLOG' ] && python3 -I -c \"
+import json
+f=lambda p:{e:sorted(x['command'] for g in gs for x in g['hooks']) for e,gs in json.load(open(p))['hooks'].items()}
+assert f('$SETTINGS')==f('$T/lc-s-1.json')\""
+
+echo "== uninstall lifecycle: another install path in the guarded form is ours too"
+python3 -I - "$SETTINGS" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+g = "[ ! -x '/old/Bellhop.app/Contents/MacOS/bellhop-hook' ] || exec '/old/Bellhop.app/Contents/MacOS/bellhop-hook'"
+d["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": g}]})
+d["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": g + "; id"}]})
+d["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "[ ! -x '/old/Bellhop.app/Contents/MacOS/bellhop-hook' ] || exec '/elsewhere/bellhop-hook'"}]})
+json.dump(d, open(sys.argv[1], "w"))
+PY
+sleep 1.1
+"$AH" install >/dev/null 2>&1
+check "guarded entry of another path is replaced; the lookalikes (extra command, mismatched path) stay" python3 -I -c "
+import json
+c=[x['command'] for g in json.load(open('$SETTINGS'))['hooks']['Stop'] for x in g['hooks']]
+old=\"[ ! -x '/old/Bellhop.app/Contents/MacOS/bellhop-hook' ] || exec '/old/Bellhop.app/Contents/MacOS/bellhop-hook'\"
+assert old not in c, c
+assert old+'; id' in c and \"[ ! -x '/old/Bellhop.app/Contents/MacOS/bellhop-hook' ] || exec '/elsewhere/bellhop-hook'\" in c, c
+assert sum('$AHR' in x for x in c)==1, c"
+
+echo "== uninstall-all: removes Bellhop's entries and nothing else"
+# State: Claude hooks + await + status line, Codex hooks + await, all trusted, beside the user's own.
+rm -rf "${CLAUDE:?}" "${CX:?}"; mkdir -p "$CLAUDE" "$CX"
+cp "$T/lc-user-claude.json" "$SETTINGS"; cp "$T/lc-user-codex.json" "$HJ"
+python3 -I -c "
+import json
+json.dump({'user:Stop:0:0': 'h:echo mine-codex5'}, open('$FSTATE','w'))"   # the user's own trusted hook
+"$AH" install >/dev/null 2>&1; "$AH" statusline-install >/dev/null 2>&1; "$AH" approve-install claude >/dev/null 2>&1
+"$AH" codex-install >/dev/null 2>&1; "$AH" approve-install codex >/dev/null 2>&1
+cp "$SETTINGS" "$T/lc-full-s.json"; cp "$HJ" "$T/lc-full-h.json"
+check "uninstall-all setup: Codex trusts its 11 entries beside the user's hook" python3 -I -c "
+import json;assert len(json.load(open('$FSTATE')))==12"
+: > "$FORGET"; sleep 1.1
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all: exit 0" test $rc -eq 0
+check "uninstall-all: no Bellhop entry is left in Claude's settings.json" test -z "$(python3 -I "$T/ours.py" "$SETTINGS" "$AHR")"
+check "uninstall-all: the user's Claude hooks and settings are exactly as they were" python3 -I -c "
+import json;a=json.load(open('$T/lc-user-claude.json'));b=json.load(open('$SETTINGS'));assert a==b,(a,b)"
+check "uninstall-all: the status line is gone (it was Bellhop's)" python3 -I -c "
+import json;assert 'statusLine' not in json.load(open('$SETTINGS'))"
+check "uninstall-all: no Bellhop entry is left in Codex's hooks.json" test -z "$(python3 -I "$T/ours.py" "$HJ" "$AHR")"
+check "uninstall-all: Codex keeps the user's hook and every lookalike, as they were" python3 -I -c "
+import json;a=json.load(open('$T/lc-user-codex.json'));b=json.load(open('$HJ'));assert a==b,(a,b)"
+check "uninstall-all: Codex was told to forget the 11 Bellhop entries, and only those" python3 -I -c "
+import json
+keys=open('$FORGET').read().split()
+assert len(keys)==11 and 'user:Stop:0:0' not in keys, keys
+assert list(json.load(open('$FSTATE')))==['user:Stop:0:0']"
+check "uninstall-all: says what it removed, in one line each" bash -c "[ \"\$(grep -c . '$T/o')\" -le 6 ] && grep -q 'Removed Bellhop hooks from' '$T/o' && grep -q 'status line' '$T/o' && grep -q 'trust' '$T/o'"
+check "uninstall-all: settings.json and hooks.json were backed up first, byte for byte" python3 -I -c "
+import glob
+def has(pattern, original):
+    want = open(original, 'rb').read()
+    return any(open(f, 'rb').read() == want for f in glob.glob(pattern))
+assert has('$CLAUDE/settings.json.bellhop-backup-*', '$T/lc-full-s.json')
+assert has('$CX/hooks.json.bellhop-backup-*', '$T/lc-full-h.json')"
+check "uninstall-all: config.toml is untouched unless trust was removed (a backup exists when it was)" test "$(ls "$CX"/config.toml.bellhop-backup-* 2>/dev/null | wc -l | tr -d ' ')" -le 1
+cp "$SETTINGS" "$T/lc-after-s.json"; cp "$HJ" "$T/lc-after-h.json"; B1=$(backups); B2=$(cxbackups "$HJ"); : > "$FORGET"
+sleep 1.1
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all twice: exit 0, no byte changed, no new backup, nothing forgotten again" bash -c "[ $rc -eq 0 ] && cmp -s '$SETTINGS' '$T/lc-after-s.json' && cmp -s '$HJ' '$T/lc-after-h.json' && [ $B1 = $(backups) ] && [ $B2 = $(cxbackups "$HJ") ] && [ ! -s '$FORGET' ]"
+
+# The status line is only removed when it is Bellhop's.
+python3 -I - "$SETTINGS" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); d["statusLine"] = {"type": "command", "command": "~/bin/my-statusline.sh"}
+json.dump(d, open(sys.argv[1], "w"))
+PY
+"$AH" install >/dev/null 2>&1
+cp "$SETTINGS" "$T/lc-custom-s.json"; sleep 1.1
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all: a status line of the user's own stays (exit 0, says so)" bash -c "[ $rc -eq 0 ] && grep -q \"not Bellhop's\" '$T/o' && python3 -I -c \"
+import json
+d=json.load(open('$SETTINGS'));assert d['statusLine']=={'type':'command','command':'~/bin/my-statusline.sh'},d
+assert d['hooks']=={'Stop':[{'hooks':[{'type':'command','command':'echo mine-stop'}]}],'PreToolUse':json.load(open('$T/lc-user-claude.json'))['hooks']['PreToolUse'],'PermissionRequest':json.load(open('$T/lc-user-claude.json'))['hooks']['PermissionRequest']},d\""
+# ... and so is a bare (0.1.0) status line from this program.
+python3 -I - "$SETTINGS" "$AHR" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); d["statusLine"] = {"type": "command", "command": "'" + sys.argv[2] + "' statusline"}
+json.dump(d, open(sys.argv[1], "w"))
+PY
+sleep 1.1
+"$AH" uninstall-all >/dev/null 2>&1; rc=$?
+check "uninstall-all: a bare 0.1.0 Bellhop status line goes too" bash -c "[ $rc -eq 0 ] && python3 -I -c \"
+import json;assert 'statusLine' not in json.load(open('$SETTINGS'))\""
+
+# No codex to ask: the hooks still go, the trust entries stay and the output says so.
+"$AH" codex-install >/dev/null 2>&1   # exit 4: no codex (BELLHOP_CODEX unset below)
+unset BELLHOP_CODEX
+cp "$T/lc-user-codex.json" "$HJ"; sleep 1.1
+BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
+: > "$FORGET"; sleep 1.1
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all without codex: exit 0, hooks gone, user's Codex hooks kept" bash -c "[ $rc -eq 0 ] && python3 -I -c \"
+import json;assert json.load(open('$T/lc-user-codex.json'))==json.load(open('$HJ'))\""
+check "uninstall-all without codex: says the trust entries were left, forgot nothing" bash -c "grep -q 'trust of the hooks was left' '$T/o' && [ ! -s '$FORGET' ]"
+
+# An unreadable file is reported and left alone; the other steps still run.
+cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
+echo '{ this is not json' > "$SETTINGS"; cp "$SETTINGS" "$T/broken.json"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with a corrupt settings.json: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$SETTINGS' '$T/broken.json' && grep -q 'Could not parse' '$T/o'"
+check "uninstall-all with a corrupt settings.json: Codex was still cleaned" test -z "$(python3 -I "$T/ours.py" "$HJ" "$AHR")"
+
+# Nothing installed, nothing on disk: nothing is created.
+rm -rf "${CLAUDE:?}" "${CX:?}"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all on a clean home: exit 0, creates no ~/.claude or ~/.codex" test $rc -eq 0 -a ! -e "$CLAUDE" -a ! -e "$CX"
+unset BELLHOP_CODEX
+rm -rf "$T/app"
 
 echo "== symlinked config files keep their link"
 REAL="$T/dotfiles"; mkdir -p "$REAL" "$CLAUDE" "$CX"

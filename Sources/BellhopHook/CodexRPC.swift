@@ -18,6 +18,19 @@ struct CodexHook {
             || command == Installer.command(arguments: CodexInstaller.awaitArgument))
     }
     var isTrusted: Bool { trustStatus == "trusted" }
+
+    /// An entry in the bare form 0.1.0 wrote (this program's path, no guard). Counted only to say
+    /// whether such hooks are trusted; `trustOurs` never trusts one.
+    var isOursBare: Bool {
+        source == "user" && (command == Installer.bareCommand(arguments: "codex")
+            || command == Installer.bareCommand(arguments: CodexInstaller.awaitArgument))
+    }
+
+    /// An entry `uninstall-all` takes out: the exact commands above, or the same program from
+    /// another app path or in the bare form 0.1.0 wrote (what `Installer.strippingOurs` removes).
+    var isOursToRemove: Bool {
+        source == "user" && Installer.isOurCommand(command, arguments: "codex", awaitArgument: CodexInstaller.awaitArgument)
+    }
 }
 
 enum CodexRPCError: Error, CustomStringConvertible {
@@ -164,12 +177,12 @@ final class CodexRPC {
 
     // MARK: Whole operations
 
-    /// Bellhop's hooks as Codex sees them, with their trust status.
-    static func ourHooks(codex: URL, home: URL) throws -> [CodexHook] {
+    /// Bellhop's hooks as Codex sees them, with their trust status (`bare`: the 0.1.0 form instead).
+    static func ourHooks(codex: URL, home: URL, bare: Bool = false) throws -> [CodexHook] {
         let rpc = try CodexRPC(codex: codex, home: home)
         defer { rpc.close() }
         try rpc.handshake()
-        return try rpc.listHooks(home: home).filter(\.isOurs)
+        return try rpc.listHooks(home: home).filter(bare ? \.isOursBare : \.isOurs)
     }
 
     /// Trusts every Bellhop hook that is not trusted yet, through `config/batchWrite`
@@ -198,5 +211,31 @@ final class CodexRPC {
         let after = try rpc.listHooks(home: home).filter(\.isOurs)
         guard !after.isEmpty, after.allSatisfy(\.isTrusted) else { throw CodexRPCError.notTrusted }
         return after
+    }
+
+    /// The keys of every Bellhop hook Codex lists for `home`, whatever app path or command form wrote it.
+    static func keysToRemove(codex: URL, home: URL) throws -> [String] {
+        let rpc = try CodexRPC(codex: codex, home: home)
+        defer { rpc.close() }
+        try rpc.handshake()
+        return try rpc.listHooks(home: home).filter(\.isOursToRemove).map(\.key)
+    }
+
+    /// Deletes the trust entries for `keys` from config.toml's `hooks.state`, through
+    /// `config/batchWrite` (config.toml is never edited by hand) after a backup. A key is a quoted
+    /// path segment because it holds dots and slashes.
+    static func forgetTrust(keys: [String], codex: URL, home: URL, config: URL) throws {
+        if keys.isEmpty { return }
+        if FileManager.default.fileExists(atPath: config.path), !Installer.backUp(config) {
+            throw CodexRPCError.backup
+        }
+        let rpc = try CodexRPC(codex: codex, home: home)
+        defer { rpc.close() }
+        try rpc.handshake()
+        let edits: [[String: Any]] = keys.map {
+            let quoted = $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return ["keyPath": "hooks.state.\"\(quoted)\"", "mergeStrategy": "replace", "value": NSNull()]
+        }
+        _ = try rpc.call("config/batchWrite", ["edits": edits, "reloadUserConfig": true])
     }
 }
