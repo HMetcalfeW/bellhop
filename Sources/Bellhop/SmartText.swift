@@ -104,14 +104,24 @@ enum SmartText {
     /// the last 1,200 characters, stored for this purpose; the row's own `lastMessage` keeps only the
     /// head), because an agent asks its question at the end. `tailStartsMidMessage` says the tail was
     /// cut from a longer message: its first word may be a piece of a token, so it is dropped.
-    static func turnSummaryRequest(agent: String, lastMessageTail: String,
-                                   tailStartsMidMessage: Bool) -> SmartRequest? {
-        guard isAgent(agent),
+    ///
+    /// A cut can also remove the word a secret pattern needs (`password:` before its value), so the
+    /// tail alone cannot be judged. `fullMessageHadSecret` is `hasSecret(fullMessage)`, worked out by
+    /// whoever stores the tail while the whole message is in hand; true skips the request.
+    static func turnSummaryRequest(agent: String, lastMessageTail: String, tailStartsMidMessage: Bool,
+                                   fullMessageHadSecret: Bool) -> SmartRequest? {
+        guard isAgent(agent), !fullMessageHadSecret,
               let body = sanitize(lastMessageTail, limit: questionLimit, keepTail: true,
                                   startsMidText: tailStartsMidMessage),
               body.count >= minimumUsable else { return nil }
         return SmartRequest(task: .turnSummary, agent: agent,
                             input: ["kind": .string("last_message"), "text": .string(body)])
+    }
+
+    /// True when the Redactor finds a secret anywhere in `text`. Used on a whole message before its
+    /// tail is stored, with the same preparation `sanitize` gives text.
+    static func hasSecret(_ text: String) -> Bool {
+        Redactor.scrub(collapse(removeInvisible(text))).hits > 0
     }
 
     /// The canned request behind "Send Test Request": fixed text that ships with the app, no session data.

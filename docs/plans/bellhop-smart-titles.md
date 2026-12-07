@@ -748,8 +748,10 @@ files where a case is added, `docs/screens/` for the new shots.
 - `PhoneNotifications.alertTitle` is not edited. A test pins that a session with only a smart title
   sends no title.
 - Store a bounded tail (the last 1,200 characters) of the raw `last_assistant_message` for the turn summary,
-  in memory only, with a flag saying whether it was cut from a longer message. `AgentSession.lastMessage` keeps
-  only the head, so it cannot feed `SmartText.turnSummaryRequest(agent:lastMessageTail:tailStartsMidMessage:)`.
+  in memory only, with a flag saying whether it was cut from a longer message. Scrub the full
+  `last_assistant_message` when storing the tail, and store the result as `fullMessageHadSecret` (`SmartText.hasSecret`):
+  a cut can remove the word a secret pattern needs, so the tail alone cannot be judged. `AgentSession.lastMessage` keeps
+  only the head, so it cannot feed `SmartText.turnSummaryRequest(agent:lastMessageTail:tailStartsMidMessage:fullMessageHadSecret:)`.
 - Snapshot shots: rows with smart titles and a summary, a peek with a summary, the long-title case.
 
 **Depends on:** nothing.
@@ -801,8 +803,8 @@ account: "anthropic-api-key")`, the live `SmartHTTP` and the Application Support
 `store.onLiveEvent`. `History` takes a title override so a finished session keeps its smart title in
 Recents (`History.swift:189`). With no way yet to choose a provider, the service is idle.
 
-The turn summary (D7) is built from the stored tail of the last message and its cut flag (WP2), not from
-`lastMessage`: `SmartText.turnSummaryRequest(agent:lastMessageTail:tailStartsMidMessage:)`. A stored prompt,
+The turn summary (D7) is built from the stored tail of the last message, its cut flag and its `fullMessageHadSecret` flag (WP2), not from
+`lastMessage`: `SmartText.turnSummaryRequest(agent:lastMessageTail:tailStartsMidMessage:fullMessageHadSecret:)`. A stored prompt,
 question or head that ends with the truncation mark loses its last word inside `SmartText`, so the service
 passes stored text as it is.
 

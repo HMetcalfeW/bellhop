@@ -84,7 +84,7 @@ struct SmartPrivacyTests {
                                          options: ["A", secret], questionCount: 1) == nil)
         #expect(SmartText.summaryRequest(agent: "claude", kind: "question", text: "Should I use \(secret) for the build step?",
                                          options: [], questionCount: 1) == nil)
-        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "All done. The token is \(secret), shall I keep it?", tailStartsMidMessage: false) == nil)
+        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "All done. The token is \(secret), shall I keep it?", tailStartsMidMessage: false, fullMessageHadSecret: false) == nil)
     }
 
     @Test func aPlainTextWithoutASecretPasses() {
@@ -172,15 +172,15 @@ struct SmartPrivacyTests {
 
     @Test func aTurnSummaryKeepsTheEndOfALongMessageAndScrubsItLikeTheRest() throws {
         let body = String(repeating: "filler text here. ", count: 200) + "Shall I merge the branch now, or wait for CI?"
-        let request = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: body + " See ~/.ssh/config.", tailStartsMidMessage: true))
+        let request = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: body + " See ~/.ssh/config.", tailStartsMidMessage: true, fullMessageHadSecret: false))
         let kept = try #require(text(request, "text"))
         #expect(request.task == .turnSummary)
         #expect(kept.count <= SmartText.questionLimit)
         #expect(kept.contains("Shall I merge the branch now, or wait for CI?"))
         #expect(kept.hasSuffix("See [path]."))
         #expect(request.input["kind"] == .string("last_message"))
-        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "Done.", tailStartsMidMessage: false) == nil)
-        #expect(SmartText.turnSummaryRequest(agent: "Codex!", lastMessageTail: body, tailStartsMidMessage: false) == nil)
+        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "Done.", tailStartsMidMessage: false, fullMessageHadSecret: false) == nil)
+        #expect(SmartText.turnSummaryRequest(agent: "Codex!", lastMessageTail: body, tailStartsMidMessage: false, fullMessageHadSecret: false) == nil)
     }
 
     @Test func theCannedTestRequestPassesThePipelineUnchanged() throws {
@@ -239,10 +239,34 @@ struct SmartTruncationTests {
     @Test func aTurnTailCutAtTheStartDropsItsFirstWordOnly() throws {
         let (_, piece) = try storedWithCutToken()
         let tail = piece + " ok so the tests pass. Shall I merge the branch now, or wait for CI?"
-        let cut = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: true))
+        let cut = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: true, fullMessageHadSecret: false))
         #expect(text(cut, "text") == "ok so the tests pass. Shall I merge the branch now, or wait for CI?")
-        let whole = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: false))
+        let whole = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: false, fullMessageHadSecret: false))
         #expect(text(whole, "text") == tail)
+    }
+
+    @Test func aTailThatCutAKeywordOffItsSecretIsSkippedBecauseTheFullMessageHadOne() throws {
+        // Cut inside "password", the first word is dropped and what is left matches no pattern.
+        let full = "all done. my db password: hunter2abc please keep it safe, and shall I merge the branch now?"
+        let tail = "word: hunter2abc please keep it safe, and shall I merge the branch now?"
+        #expect(Redactor.scrub(tail).hits == 0)           // the tail alone looks clean
+        #expect(Redactor.scrub(full).hits > 0)
+        #expect(SmartText.hasSecret(full))
+        #expect(!SmartText.hasSecret(tail))
+        let cut = SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: true,
+                                               fullMessageHadSecret: SmartText.hasSecret(full))
+        #expect(cut == nil)
+        // The same tail with a clean full message is sent: the flag, not the tail, made the difference.
+        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: true,
+                                             fullMessageHadSecret: false) != nil)
+    }
+
+    @Test(arguments: ["please run with --password hunter2abc and then tell me", "the header was Authorization: Basic dXNlcjpwdw== so check it",
+                      "use token=abcd1234efgh to log in and then continue"])
+    func aSecretSplitFromItsKeywordByTheCutIsStillFoundInTheFullMessage(_ message: String) {
+        #expect(SmartText.hasSecret(message))
+        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "x " + message, tailStartsMidMessage: true,
+                                             fullMessageHadSecret: SmartText.hasSecret(message)) == nil)
     }
 
     @Test func aCutTokenInAnOptionLabelIsDroppedToo() throws {

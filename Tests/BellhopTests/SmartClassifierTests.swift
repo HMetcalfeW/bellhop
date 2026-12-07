@@ -461,7 +461,7 @@ struct SmartCommandContractTests {
         let call = try #require(runner.calls.first)
         #expect(call.timeout == 20)
         #expect(call.maxOutput == 16 * 1_024)
-        #expect(Set(call.environment.keys) == ["PATH", "HOME", "TMPDIR", "LANG", "BELLHOP_CLASSIFIER"])
+        #expect(Set(call.environment.keys) == ["PATH", "HOME", "TMPDIR", "BELLHOP_CLASSIFIER"])
         #expect(call.environment["BELLHOP_CLASSIFIER"] == "1")
         #expect(call.environment["PATH"] == "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
     }
@@ -478,7 +478,8 @@ struct SmartCommandContractTests {
     @Test func theLocaleVariablesAreOnlyPassedWhenSetAndTheRestFallBack() {
         let env = SmartCommandEnvironment.make(parent: [:], home: "/h", temporaryDirectory: "/t/")
         #expect(env == ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/h", "TMPDIR": "/t/",
-                        "LANG": "en_US.UTF-8", "BELLHOP_CLASSIFIER": "1"])
+                        "BELLHOP_CLASSIFIER": "1"])
+        #expect(env["LANG"] == nil)
         let empty = SmartCommandEnvironment.make(parent: ["LANG": "", "LC_ALL": "", "HOME": "", "TMPDIR": ""], home: "/h", temporaryDirectory: "/t/")
         #expect(empty == env)
     }
@@ -742,6 +743,84 @@ struct SmartCommandProcessTests {
         task.cancel()
         #expect(try #require(await bounded { await task.value }) == .failure(.commandFailed))
         if FileManager.default.fileExists(atPath: pidFile.path) { try expectGone(pidFile) }
+    }
+
+    /// A tiny C program that reports what a child inherits: how many signals are blocked, and how many
+    /// of the ones a script should be able to receive are ignored.
+    private static let signalProbe = """
+        #include <signal.h>
+        #include <stdio.h>
+        int main(void) {
+            sigset_t set; sigprocmask(SIG_BLOCK, NULL, &set);
+            int blocked = 0, ignored = 0;
+            int watched[] = {SIGTERM, SIGINT, SIGHUP, SIGPIPE, SIGCHLD};
+            for (int i = 1; i < 32; i++) if (sigismember(&set, i) == 1) blocked++;
+            for (int i = 0; i < 5; i++) { struct sigaction a; if (sigaction(watched[i], NULL, &a) == 0 && a.sa_handler == SIG_IGN) ignored++; }
+            printf("mask=%d ignored=%d", blocked, ignored);
+            return 0;
+        }
+        """
+
+    private static let clang: String? = ["/usr/bin/clang", "/Library/Developer/CommandLineTools/usr/bin/clang"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+
+    @Test(.enabled(if: SmartCommandProcessTests.clang != nil, "needs clang to build the probe"))
+    func theChildStartsWithAnEmptySignalMaskAndDefaultDispositionsWhateverThreadSpawnedIt() async throws {
+        let scratch = try Scratch()
+        let source = scratch.file("probe.c")
+        let program = scratch.file("probe")
+        try Data(Self.signalProbe.utf8).write(to: source)
+        let build = Process()
+        build.executableURL = URL(fileURLWithPath: try #require(Self.clang))
+        build.arguments = [source.path, "-o", program.path]
+        build.standardError = FileHandle.nullDevice
+        try build.run()
+        build.waitUntilExit()
+        try #require(build.terminationStatus == 0)
+
+        // Spawned from pool threads that have the signals blocked, as a worker thread can.
+        let outcome = try #require(await bounded {
+            await Task.detached {
+                var blocked = sigset_t()
+                sigemptyset(&blocked)
+                for signal in [SIGTERM, SIGINT, SIGHUP] { sigaddset(&blocked, signal) }
+                pthread_sigmask(SIG_BLOCK, &blocked, nil)
+                let previousPipe = signal(SIGPIPE, SIG_IGN)
+                defer {
+                    signal(SIGPIPE, previousPipe)
+                    pthread_sigmask(SIG_UNBLOCK, &blocked, nil)
+                }
+                return await ProcessCommandRunner().run(executable: program, input: Data(), environment: ["PATH": "/usr/bin:/bin"],
+                                                        timeout: 20, maxOutput: 1_024)
+            }.value
+        })
+        #expect(outcome == .exited(status: 0, output: Data("mask=0 ignored=0".utf8)))
+    }
+
+    @Test func cancellingTheCallerStopsTheWholeGroupNotJustTheScript() async throws {
+        let scratch = try Scratch()
+        let pidFile = scratch.file("pid")
+        let backgroundFile = scratch.file("bgpid")
+        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nsleep 60\n")
+        let classifier = CommandClassifier(executable: file, model: nil, timeout: 600,
+                                           runner: ProcessCommandRunner(killGrace: 0.3), parentEnvironment: [:])
+        let task = Task { await classifier.classify(titleRequest) }
+        let running = await bounded { await waitForLine(in: pidFile) }
+        try #require(running == true)
+        task.cancel()
+        #expect(try #require(await bounded { await task.value }) == .failure(.commandFailed))
+        try expectGone(pidFile)
+        let background = try pid(in: backgroundFile)
+        #expect(await bounded { await waitUntilGone(background) } == true, "the background process \(background) is still running")
+    }
+
+    @Test func anOverflowStopsTheWholeGroupNotJustTheScript() async throws {
+        let scratch = try Scratch()
+        let backgroundFile = scratch.file("bgpid")
+        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\nexec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+        #expect(try await run(file) == .failure(.tooMuchOutput))
+        let background = try pid(in: backgroundFile)
+        #expect(await bounded { await waitUntilGone(background) } == true, "the background process \(background) is still running")
     }
 
     @Test func aScriptThatExitsWithoutReadingAHugeRequestDoesNotCrashOrHang() async throws {

@@ -259,21 +259,20 @@ protocol SmartCommandRunning {
              maxOutput: Int) async -> SmartCommandOutcome
 }
 
-/// What a command child may see (plan section 9): a fixed `PATH`, `HOME`, `TMPDIR` and `LANG`, `LC_ALL`
-/// and `LC_CTYPE` when set, and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
+/// What a command child may see (plan section 9): a fixed `PATH`, `HOME` and `TMPDIR`; `LANG`, `LC_ALL`
+/// and `LC_CTYPE` when set; and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
 enum SmartCommandEnvironment {
     static let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     /// The parent's variables that are read, each through `getenv`.
     static let inherited = ["HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
 
     /// `parent` holds what `liveParent` read. `home` and `temporaryDirectory` stand in when the
-    /// parent has none; `LANG` falls back to UTF-8 English so a script always has a UTF-8 locale.
+    /// parent has none. `LANG`, `LC_ALL` and `LC_CTYPE` are passed only when the parent has them.
     static func make(parent: [String: String], home: String, temporaryDirectory: String) -> [String: String] {
         func set(_ key: String) -> String? { parent[key].flatMap { $0.isEmpty ? nil : $0 } }
         var env = ["PATH": path, "BELLHOP_CLASSIFIER": "1",
-                   "HOME": set("HOME") ?? home, "TMPDIR": set("TMPDIR") ?? temporaryDirectory,
-                   "LANG": set("LANG") ?? "en_US.UTF-8"]
-        for key in ["LC_ALL", "LC_CTYPE"] { if let value = set(key) { env[key] = value } }
+                   "HOME": set("HOME") ?? home, "TMPDIR": set("TMPDIR") ?? temporaryDirectory]
+        for key in ["LANG", "LC_ALL", "LC_CTYPE"] { if let value = set(key) { env[key] = value } }
         return env
     }
 
@@ -497,12 +496,22 @@ private final class SmartCommandJob: @unchecked Sendable {
         defer { posix_spawn_file_actions_destroy(&actions) }
         guard posix_spawnattr_init(&attributes) == 0 else { return nil }
         defer { posix_spawnattr_destroy(&attributes) }
+        // The child must not inherit this thread's signal state: a worker thread can block SIGTERM, and
+        // a script that does not reset it would then never see the stop. Empty mask, default dispositions.
+        var mask = sigset_t()
+        sigemptyset(&mask)
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        for signal in [SIGTERM, SIGINT, SIGHUP, SIGPIPE, SIGCHLD] { sigaddset(&defaults, signal) }
         guard posix_spawn_file_actions_adddup2(&actions, stdin, 0) == 0,
               posix_spawn_file_actions_adddup2(&actions, stdout, 1) == 0,
               posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0) == 0,
               posix_spawn_file_actions_addchdir_np(&actions, directory.path) == 0,
               posix_spawnattr_setpgroup(&attributes, 0) == 0,
-              posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0
+              posix_spawnattr_setsigmask(&attributes, &mask) == 0,
+              posix_spawnattr_setsigdefault(&attributes, &defaults) == 0,
+              posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT
+                                                           | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)) == 0
         else { return nil }
 
         let path = strdup(executable.path)
@@ -586,12 +595,16 @@ private final class SmartCommandJob: @unchecked Sendable {
 
     /// The leader exited. Whatever else is in its group is killed, so none outlives the call.
     private func finish(_ completion: (SmartCommandOutcome) -> Void) {
-        lock.withLock { signalGroup(SIGKILL) }
+        // Stragglers die, and the group is marked gone, before the leader is reaped: from then on no
+        // late cancel or deadline may signal a pid that is about to be reused.
+        lock.withLock {
+            signalGroup(SIGKILL)
+            reaped = true
+        }
         var status: Int32 = 0
         while waitpid(pid, &status, 0) < 0, errno == EINTR {}
         pump()
         let outcome: SmartCommandOutcome = lock.withLock {
-            reaped = true
             stopReading()
             exitWatch?.cancel()
             if timedOut { return .timedOut }
