@@ -101,7 +101,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
          .libraryAction, .searchResult:
         true
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
-         .submitSearch, .openStore, .playDraft, .saveDraft:
+         .submitSearch, .openStore, .playDraft, .saveDraft,
+         .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+         .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
         false
     }
 }
@@ -432,10 +434,19 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     @Test(arguments: [SettingsDemoState.main, .builtin, .files, .library, .libraryPlaylists, .libraryOpen,
                       .libraryBlocked, .search, .clip])
     func theBackDiscIsHittableOnEveryPage(state: SettingsDemoState) throws {
-        let c = controller(for: SettingsModel.demo(state))
-        let disc = try #require(frame(of: .back, in: c), "\(state)")
+        try expectBackDiscHittable(SettingsModel.demo(state), "\(state)")
+    }
+
+    @Test(arguments: SettingsMenuDemoState.allCases)
+    func theBackDiscIsHittableOnTheRootHooksGeneralAndAboutPages(state: SettingsMenuDemoState) throws {
+        try expectBackDiscHittable(SettingsModel.demo(state), "\(state)")
+    }
+
+    private func expectBackDiscHittable(_ model: SettingsModel, _ label: String) throws {
+        let c = controller(for: model)
+        let disc = try #require(frame(of: .back, in: c), "\(label)")
         #expect(c.ui.listRegion.map { !$0.contains(CGPoint(x: disc.midX, y: disc.midY)) } ?? true, "the disc is outside the list")
-        #expect(c.hit(CGPoint(x: disc.midX, y: disc.midY)) == .settings(.back), "\(state)")
+        #expect(c.hit(CGPoint(x: disc.midX, y: disc.midY)) == .settings(.back), "\(label)")
     }
 
     @Test func aClickOnTheDiscInAnOpenPlaylistGoesUpToPlaylists() throws {

@@ -14,12 +14,17 @@ enum KeyAction: Equatable {
     case jumpIndex(Int)
     /// Remove the highlighted live session.
     case remove
+    /// Settings only: Back, Right (open the highlighted row if it has a chevron) and Space.
+    case left, right, space
 }
 
 /// Pure keyboard decisions (plan 3.2). The controller reads keys and rows; this decides.
 enum KeyPolicy {
     static let escape = 53
     static let up = 126
+    static let left = 123
+    static let right = 124
+    static let space = 49
     static let down = 125
     static let returnKey = 36
     static let enterKey = 76  // the keypad's
@@ -36,6 +41,9 @@ enum KeyPolicy {
         case down: return .move(1)
         case returnKey, enterKey: return .activate
         case delete, forwardDelete: return .remove
+        case left: return .left
+        case right: return .right
+        case space: return .space
         default: break
         }
         guard let characters, characters.count == 1, let digit = characters.first?.wholeNumberValue,
@@ -46,6 +54,11 @@ enum KeyPolicy {
     /// The highlight after moving by `delta` through `order`. No wrap. With nothing highlighted
     /// (or a highlight that is no longer listed) the first row is chosen, whichever way it moves.
     static func next(current: IslandTarget?, order: [IslandTarget], delta: Int) -> IslandTarget? {
+        step(current: current, order: order, delta: delta)
+    }
+
+    /// The same move through any list of rows: settings' rows come from the model.
+    static func step<Row: Equatable>(current: Row?, order: [Row], delta: Int) -> Row? {
         guard !order.isEmpty else { return nil }
         guard let current, let at = order.firstIndex(of: current) else { return order[0] }
         return order[min(max(at + delta, 0), order.count - 1)]

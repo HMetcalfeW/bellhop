@@ -55,7 +55,7 @@ import Testing
         }
     }
 
-    @Test func settingsFollowsTheRowGuardButNotTheClickCount() {
+    @Test func settingsFollowsTheRowGuardAndTheGearRepeats() {
         #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), since: 0.1)) == .none)
         #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), since: 0.3)) == .perform(.settings(.open)))
         #expect(InteractionPolicy.click(input(.expanded, target: .settings(.open), count: 2, since: 5)) == .perform(.settings(.open)))

@@ -28,7 +28,12 @@ private struct SettingsTargetModifier: ViewModifier {
     let action: SettingsAction
 
     func body(content: Content) -> some View {
-        content.islandTarget(.settings(action))
+        if action.inList {
+            // A list row's id is its action, so a key can scroll it into view.
+            content.islandTarget(.settings(action)).id(action)
+        } else {
+            content.islandTarget(.settings(action))
+        }
     }
 }
 
@@ -83,7 +88,11 @@ extension SettingsModel {
                 if library.showsPlaylists { return "Playlists" }
             }
             return "Sound"
-        case .main, nil: return "Sounds"
+        case .main: return "Sounds"
+        case .root, nil: return "Settings"
+        case .hooks: return "Hooks"
+        case .general: return "General"
+        case .about: return "About"
         }
     }
 
@@ -119,9 +128,10 @@ struct SettingsView: View {
     let ui: IslandUI
     @Environment(\.settingsModel) private var model
 
-    /// The island body for every settings route: the expanded width by the notch and the settings height.
-    static func bodySize(notch: CGSize) -> CGSize {
-        CGSize(width: Metrics.expandedWidth, height: notch.height + SettingsLayout.full)
+    /// The island body for a settings page: the expanded width by the notch and the page's height.
+    /// The Sounds page is the default: the tallest of the pages the sound settings draw.
+    static func bodySize(notch: CGSize, route: SettingsRoute? = .main) -> CGSize {
+        CGSize(width: Metrics.expandedWidth, height: notch.height + SettingsLayout.height(for: route))
     }
 
     var body: some View {
@@ -134,12 +144,17 @@ struct SettingsView: View {
 private struct SettingsContent: View {
     let model: SettingsModel
     let ui: IslandUI
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var routeKey: String {
         switch model.route {
+        case .root, nil: "root"
+        case .main: "main"
+        case .hooks: "hooks"
+        case .general: "general"
+        case .about: "about"
         case .picker: "picker"
         case .clip: "clip"
-        case .main, nil: "main"
         }
     }
 
@@ -148,8 +163,8 @@ private struct SettingsContent: View {
             SettingsHeader(model: model, ui: ui)
             page
                 .id(routeKey)
-                .transition(.opacity.animation(Motion.contentIn))
-                .frame(height: SettingsLayout.full, alignment: .top)
+                .transition(.settingsPage(model.direction, reduceMotion: reduceMotion))
+                .frame(height: SettingsLayout.height(for: model.route), alignment: .top)
                 .clipped()
         }
         .animation(Motion.contentIn, value: routeKey)
@@ -160,8 +175,51 @@ private struct SettingsContent: View {
         switch model.route {
         case .picker(let slot): SettingsPickerPage(model: model, ui: ui, slot: slot)
         case .clip: ClipEditorView(model: model, ui: ui)
-        case .main, nil: SettingsMainPage(model: model, ui: ui)
+        case .main: SettingsMainPage(model: model, ui: ui)
+        case .root, nil: SettingsRootPage(model: model, ui: ui)
+        case .hooks: SettingsHooksPage(model: model, ui: ui)
+        case .general: SettingsGeneralPage(model: model, ui: ui)
+        case .about: SettingsAboutPage(model: model, ui: ui)
         }
+    }
+}
+
+/// A page change moves the pages 12 pt: forward, the old page leaves to the left over `contentOut`
+/// and the new one arrives from the right over `contentIn`; Back is the mirror image. Reduce Motion
+/// crossfades with no shift.
+extension AnyTransition {
+    static func settingsPage(_ direction: PageDirection, reduceMotion: Bool) -> AnyTransition {
+        .asymmetric(
+            insertion: AnyTransition.modifier(
+                active: PageShift(direction: direction, leaving: false, reduceMotion: reduceMotion, away: true),
+                identity: PageShift(direction: direction, leaving: false, reduceMotion: reduceMotion, away: false))
+                .animation(Motion.contentIn),
+            removal: AnyTransition.modifier(
+                active: PageShift(direction: direction, leaving: true, reduceMotion: reduceMotion, away: true),
+                identity: PageShift(direction: direction, leaving: true, reduceMotion: reduceMotion, away: false))
+                .animation(Motion.contentOut))
+    }
+}
+
+/// One end of the page transition. `away` is the off-stage state the page fades to or from.
+struct PageShift: ViewModifier {
+    let direction: PageDirection
+    let leaving: Bool
+    let reduceMotion: Bool
+    let away: Bool
+
+    /// The offset of the off-stage state: leaving forward is left, arriving forward is from the right.
+    var offset: CGFloat {
+        guard away, !reduceMotion else { return 0 }
+        return Self.offset(forward: direction.forward, leaving: leaving)
+    }
+
+    static func offset(forward: Bool, leaving: Bool) -> CGFloat {
+        (forward == leaving ? -1 : 1) * Motion.pageShift
+    }
+
+    func body(content: Content) -> some View {
+        content.offset(x: offset).opacity(away ? 0 : 1)
     }
 }
 
@@ -334,10 +392,17 @@ struct SettingsDragStrip: View {
     }
 }
 
-/// A scrolling list. ImageRenderer cannot draw ScrollView, so snapshots get a clipped stack.
+/// A scrolling list. ImageRenderer cannot draw ScrollView, so snapshots get a clipped stack. A key
+/// that moves the highlight sets the model's `reveal`; the list scrolls by the least distance that
+/// shows that row, to its top for the first row (so the group's header comes with it) and to its
+/// end for the last. The pointer never sets `reveal`, so a list does not scroll under a resting one.
 struct SettingsList<Content: View>: View {
     @ViewBuilder let content: Content
     @Environment(\.bellhopSnapshot) private var snapshot
+    @Environment(\.settingsModel) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Anchor: Hashable { case top, end }
 
     var body: some View {
         if snapshot {
@@ -345,11 +410,37 @@ struct SettingsList<Content: View>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .clipped()
         } else {
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 0) { content }
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
+                            Color.clear.frame(height: 0).id(Anchor.top)
+                            content
+                        }
+                        Color.clear.frame(height: 0).id(Anchor.end)
+                    }
                     .padding(.bottom, SettingsMetrics.pageFoot)
+                }
+                .onChange(of: model?.reveal) { _, row in
+                    guard let model, let row else { return }
+                    reveal(row, in: model, with: proxy)
+                }
             }
         }
+    }
+
+    private func reveal(_ row: SettingsAction, in model: SettingsModel, with proxy: ScrollViewProxy) {
+        let rows = model.keyRows
+        let scroll = {
+            if row == rows.first {
+                proxy.scrollTo(Anchor.top, anchor: .top)
+            } else if row == rows.last {
+                proxy.scrollTo(Anchor.end, anchor: .bottom)
+            } else {
+                proxy.scrollTo(row)
+            }
+        }
+        if reduceMotion { scroll() } else { withAnimation(Motion.rowHover, scroll) }
     }
 }
 
@@ -918,8 +1009,8 @@ private struct LibraryList: View {
         } else {
             let songs = model.visibleSongs(libraryID)
             if state.openPlaylist == nil {
-                // A filter narrows the songs; the playlists are another list.
-                if model.showsFixedRows { PlaylistsEntry(ui: ui, count: state.playlists.count) }
+                // A filter narrows the songs; the playlists are another list, and a library with none has no row.
+                if model.showsFixedRows, !state.playlists.isEmpty { PlaylistsEntry(ui: ui, count: state.playlists.count) }
                 songsHeader(state)
             }
             ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
@@ -1115,7 +1206,7 @@ private struct SearchResultRow: View {
 
 // MARK: - The island around it
 
-/// What the island's surface wraps: `SettingsView` for the model at the one settings size.
+/// What the island's surface wraps: `SettingsView` for the model at its page's size.
 struct SettingsIslandPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -1125,16 +1216,17 @@ struct SettingsIslandPage: View {
     }
 }
 
-/// Content inside the island's surface at the one settings size: what the snapshots and the render
+/// Content inside the island's surface at a settings page's size: what the snapshots and the render
 /// tests draw, and what the island shows once the controller mounts the view. The shadow is drawn
 /// on the flattened island, so it is one shadow and not one under every element: a white tile
 /// stays white under its own glyph.
 struct SettingsIslandFrame<Content: View>: View {
     let ui: IslandUI
+    var route: SettingsRoute? = .main
     @ViewBuilder let content: Content
 
     var body: some View {
-        let size = SettingsView.bodySize(notch: ui.notch)
+        let size = SettingsView.bodySize(notch: ui.notch, route: route)
         let ear = Metrics.ear(.expanded)
         let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(.expanded))
         content
@@ -1151,6 +1243,6 @@ struct SettingsIslandFrame<Content: View>: View {
 
 extension SettingsIslandFrame where Content == SettingsIslandPage {
     init(model: SettingsModel, ui: IslandUI) {
-        self.init(ui: ui) { SettingsIslandPage(model: model, ui: ui) }
+        self.init(ui: ui, route: model.route) { SettingsIslandPage(model: model, ui: ui) }
     }
 }

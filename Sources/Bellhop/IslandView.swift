@@ -285,8 +285,10 @@ enum Metrics {
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
             if ui.newTaskOpen { return CGSize(width: expandedWidth, height: n.height + NewTaskView.height) }
-            // One fixed size for every settings route, whatever the sessions or history.
-            if ui.settingsOpen { return CGSize(width: expandedWidth, height: n.height + SettingsLayout.height) }
+            // Settings are one of two heights by page, whatever the sessions or history.
+            if ui.settingsOpen {
+                return CGSize(width: expandedWidth, height: n.height + SettingsLayout.height(for: ui.settingsModel?.route))
+            }
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + footer) }
             let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
                                   historyExpanded: ui.historyExpanded, frozen: ui.frozen)
@@ -378,7 +380,9 @@ struct IslandView: View {
         let frame = Metrics.frameSize(mode, ui, sessions, hist, now: now)
         let ear = Metrics.ear(mode)
         let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(mode))
-        let spring = mode == .collapsed ? Motion.close : Motion.open
+        // The island closes as it shrinks: Back from a tall settings page.
+        let shrinking = ui.settingsOpen && ui.settingsModel?.shrinking == true
+        let spring = mode == .collapsed || shrinking ? Motion.close : Motion.open
         // Hover is acknowledged by drawing the shape wider; layout and the hit rect stay put.
         // The collapsed island is also drawn a hair wider than the hardware, so no seam of menu bar
         // shows between it and the notch's edge.
@@ -392,6 +396,8 @@ struct IslandView: View {
             .background(Theme.surface)
             .clipShape(shape)
             .background(shape.fill(Theme.surface).padding(.horizontal, -grow))
+            // The shadow is drawn on the flattened island, so a white tile is not shadowed under its own glyph.
+            .compositingGroup()
             .shadow(color: .black.opacity(mode == .collapsed ? 0 : 0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
             .animation(spring, value: mode)
             .animation(spring, value: size)
@@ -520,24 +526,21 @@ struct HeaderBar: View {
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
             Spacer(minLength: ui.notch.width + 16)
-            HStack(spacing: 8) {
+            // The words end 8 pt before the gear's disc, which sits 2 pt inside its 28 pt target.
+            HStack(spacing: 6) {
                 if let right = RowText.headerRight(sessions) {
                     StateWord(text: right.text, phase: right.phase)
                         .fixedSize(horizontal: true, vertical: false)
                 }
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(ui.hovered == .find || ui.finderOpen ? Theme.text1 : Theme.text2)
-                    .frame(width: 26, height: 28)
-                    .background(HoverFill(hot: ui.hovered == .find || ui.finderOpen, radius: 8))
-                    .help("Find sessions (⌘F)")
-                    .islandTarget(.find)
-                    .accessibilityLabel("Find sessions")
-                    .accessibilityHint("Command F")
-                if ui.newTaskModel != nil {
-                    NewTaskButton(hot: ui.hovered == .newTask(.open))
+                // Adjacent 28 pt targets: their 24 pt discs sit 4 pt apart and the hit areas never overlap.
+                HStack(spacing: 0) {
+                    HeaderDisc(symbol: "magnifyingglass", hot: ui.hovered == .find || ui.finderOpen, target: .find,
+                               label: "Find sessions", help: "Find sessions (⌘F)", hint: "Command F")
+                    if ui.newTaskModel != nil {
+                        NewTaskButton(hot: ui.hovered == .newTask(.open))
+                    }
+                    SettingsGear(hot: ui.hovered == .settings(.open))
                 }
-                SettingsGear(hot: ui.hovered == .settings(.open))
             }
         }
         .padding(.leading, 20)
@@ -547,22 +550,44 @@ struct HeaderBar: View {
     }
 }
 
-/// The gear at the trailing edge of the open header. It is a click target like a row: the
-/// controller pops up the Bellhop menu under it, and clicking it never closes the island.
+/// A header control: a 24 pt raised disc in a 28 pt click target, so the magnifier, the plus and
+/// the gear read as one family and no two targets overlap. The glyph brightens with the hover.
+struct HeaderDisc: View {
+    let symbol: String
+    let hot: Bool
+    let target: IslandTarget
+    let label: String
+    var help: String?
+    var hint: String?
+    var weight: Font.Weight = .regular
+
+    var body: some View {
+        ZStack {
+            Circle().fill(Theme.fillRaised)
+            HoverDisc(hot: hot)
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: weight))
+                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+        }
+        .frame(width: 24, height: 24)
+        .frame(width: 28, height: 28)
+        .contentShape(Rectangle())
+        .animation(Motion.rowHover, value: hot)
+        .accessibilityLabel(label)
+        .accessibilityHint(hint ?? "")
+        .help(help ?? label)
+        .islandTarget(target)
+    }
+}
+
+/// The gear at the trailing edge of the open header: a 24 pt raised disc ending at x 540, in a
+/// 28 pt target. It is a click target like a row: the controller opens settings, and clicking it
+/// never closes the island.
 struct SettingsGear: View {
     let hot: Bool
 
     var body: some View {
-        Image(systemName: "gearshape")
-            .font(.system(size: 13))
-            .foregroundStyle(hot ? Theme.text1 : Theme.text3)
-            .frame(width: 28, height: 28)
-            .background(HoverFill(hot: hot, radius: 8).frame(width: 24, height: 24))
-            .contentShape(Rectangle())
-            .animation(Motion.rowHover, value: hot)
-            .accessibilityLabel("Settings")
-            .islandTarget(.settings(.open))  // registered at the full 28 pt, before the padding below
-            .padding(.trailing, -6)  // the glyph, not the hit target, sits on the header's margin
+        HeaderDisc(symbol: "gearshape", hot: hot, target: .settings(.open), label: "Settings")
     }
 }
 

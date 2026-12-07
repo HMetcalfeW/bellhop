@@ -1,0 +1,371 @@
+import AppKit
+import SwiftUI
+
+// The settings menu's pages: the root, Hooks, General and About, built from the kit
+// (SettingsKit.swift). What each row says comes from `SystemRows`; what a tap does is a
+// `SettingsAction` the model answers. This file holds layout and drawing only.
+//
+// Colour stays out of everything here except the root's two tiles, a status dot beside its words
+// and a real provider icon.
+
+extension SettingsTint {
+    /// A status dot's hue: amber needs you, red failed.
+    static func dot(_ dot: StatusDot) -> Color {
+        switch dot {
+        case .amber: Phase.attention.tint
+        case .red: Phase.error.tint
+        }
+    }
+
+    /// The root's tile colours.
+    static func tile(_ tile: SettingsTileKind) -> Color {
+        switch tile {
+        case .sounds: Theme.tileSounds
+        case .hooks: Theme.tileHooks
+        case .neutral: Theme.tileNeutral
+        }
+    }
+}
+
+/// A page of groups on black: 8 pt above the first, 10 pt in from the island's sides.
+private struct MenuPage<Content: View>: View {
+    var top: CGFloat = SettingsMetrics.pageInset
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 0) { content }
+            .padding(.top, top)
+            .padding(.horizontal, SettingsGrid.inset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+/// The 16 pt between two unheaded groups.
+private let groupGap: CGFloat = 16
+
+// MARK: - Root
+
+/// Four rows in three groups: Sounds; Hooks and General; About. Each row shows its value, so the
+/// root doubles as a status page.
+struct SettingsRootPage: View {
+    let model: SettingsModel
+    let ui: IslandUI
+
+    var body: some View {
+        let rows = SystemRows.rootRows(model.systemState)
+        let groups = [[RootRowKind.sounds], [.hooks, .general], [.about]]
+        MenuPage {
+            ForEach(Array(groups.enumerated()), id: \.offset) { index, kinds in
+                VStack(spacing: 0) {
+                    ForEach(Array(kinds.enumerated()), id: \.element) { place, kind in
+                        if let row = rows.first(where: { $0.kind == kind }) {
+                            RootRowView(row: row, place: RowPlace(place, of: kinds.count), ui: ui)
+                        }
+                    }
+                }
+                .padding(.top, index == 0 ? 0 : groupGap)
+            }
+        }
+    }
+}
+
+private struct RootRowView: View {
+    let row: RootRow
+    let place: RowPlace
+    let ui: IslandUI
+
+    var body: some View {
+        let action = SettingsAction.openPage(row.kind)
+        SettingsMenuRow(symbol: row.symbol, tile: SettingsTint.tile(row.tile), title: row.title, value: row.value,
+                        dot: row.dot.map(SettingsTint.dot), hot: ui.isHot(action), place: place)
+            .contentShape(Rectangle())
+            .accessibilityLabel(row.title)
+            .accessibilityValue(row.value ?? "")
+            .settingsTarget(action)
+    }
+}
+
+// MARK: - Hooks
+
+/// One switch per agent. Only the switch and "Repair" are targets: the row itself is not, so a
+/// stray click cannot edit `~/.claude/settings.json`. Turning a switch off asks first, in a line
+/// under its row.
+struct SettingsHooksPage: View {
+    let model: SettingsModel
+    let ui: IslandUI
+    var icons: AgentIcons = .shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Item: Hashable {
+        case row(HookAgent), question(HookAgent), pad(HookAgent)
+    }
+
+    /// The group's lines top to bottom: each agent's row, and under the asking one its question
+    /// and the 8 pt that closes it.
+    private var items: [Item] {
+        HookAgent.allCases.flatMap { agent -> [Item] in
+            model.confirmingHookOff == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
+        }
+    }
+
+    var body: some View {
+        let lines = items
+        MenuPage {
+            VStack(spacing: 0) {
+                ForEach(Array(lines.enumerated()), id: \.element) { index, item in
+                    line(item, place: RowPlace(index, of: lines.count))
+                }
+            }
+            SettingsGroupFooter(text: "Restart sessions that were open before the hooks were installed.")
+        }
+        .animation(reduceMotion ? nil : Motion.rowHover, value: model.confirmingHookOff)
+    }
+
+    @ViewBuilder
+    private func line(_ item: Item, place: RowPlace) -> some View {
+        switch item {
+        case .row(let agent):
+            HookRowView(agent: agent, model: model, ui: ui, icons: icons, place: place,
+                        asking: model.confirmingHookOff == agent)
+        case .question(let agent):
+            HookQuestionView(agent: agent, ui: ui, place: place)
+        case .pad:
+            SettingsRow(height: 8, place: place, ruleFrom: SettingsGrid.tileEdge) { EmptyView() }
+        }
+    }
+}
+
+private struct HookRowView: View {
+    let agent: HookAgent
+    let model: SettingsModel
+    let ui: IslandUI
+    let icons: AgentIcons
+    let place: RowPlace
+    /// The question is open under this row: the hairline waits for the end of it.
+    let asking: Bool
+
+    var body: some View {
+        let state = SystemRows.hookRow(agent: agent, model.systemState)
+        // The pointer never lights a Hooks row; only the keyboard's highlight does.
+        let hot = model.keyFocus == .toggleHook(agent)
+        SettingsRow(height: 48, place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.tileEdge) {
+            icon
+            VStack(alignment: .leading, spacing: 2) {
+                Text(agent.name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                status(state, hot: hot)
+            }
+            .padding(.leading, 12)
+            Spacer(minLength: 12)
+            if state.offersRepair { repair }
+            hookSwitch(state)
+        }
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        if icons.found(agent: agent.rawValue) != nil {
+            HarnessIcon(agent: agent.rawValue, size: 24, icons: icons)
+        } else {
+            SettingsTile(symbol: AgentIcon.fallbackSymbol(agent: agent.rawValue), fill: Theme.fillTile)
+        }
+    }
+
+    private func status(_ state: HookRowModel, hot: Bool) -> some View {
+        HStack(spacing: 6) {
+            if let dot = state.dot { SettingsDot(color: SettingsTint.dot(dot)) }
+            Text(state.status)
+                .font(.system(size: 11))
+                .foregroundStyle(state.level == .secondary ? Theme.text2 : SettingsText.tertiary(hot: hot))
+                .lineLimit(1)
+        }
+    }
+
+    private var repair: some View {
+        SettingsGroupButton(label: "Repair", hot: ui.isHot(.repairHook(agent)))
+            .accessibilityLabel("Repair \(agent.name) hooks")
+            .settingsTarget(.repairHook(agent))
+            .padding(.trailing, 6)
+    }
+
+    /// The switch in a 44 x 32 target; the visible switch still ends at x 540. A dimmed switch
+    /// (checking, or a command running) is not a target.
+    @ViewBuilder
+    private func hookSwitch(_ state: HookRowModel) -> some View {
+        let drawn = SettingsSwitch(on: state.switchOn, dim: !state.switchEnabled)
+            .frame(width: 44, height: 32)
+            .contentShape(Rectangle())
+            .accessibilityLabel("\(agent.name) hooks")
+            .accessibilityValue("\(state.switchOn ? "on" : "off"), \(state.status)")
+            .accessibilityAddTraits(.isToggle)
+        Group {
+            if state.switchEnabled { drawn.settingsTarget(.toggleHook(agent)) } else { drawn }
+        }
+        .padding(.trailing, -6)
+    }
+}
+
+/// When the question opens, VoiceOver moves to its text. Live only: ImageRenderer drops a view that
+/// asks for accessibility focus.
+private struct MovesVoiceOverHere: ViewModifier {
+    @Environment(\.bellhopSnapshot) private var snapshot
+    @AccessibilityFocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        if snapshot {
+            content
+        } else {
+            content.accessibilityFocused($focused).onAppear { focused = true }
+        }
+    }
+}
+
+/// "Turn off Claude Code hooks?", what it costs, and the two buttons.
+private struct HookQuestionView: View {
+    let agent: HookAgent
+    let ui: IslandUI
+    let place: RowPlace
+
+    var body: some View {
+        let prompt = SystemRows.turnOffPrompt(agent: agent)
+        SettingsRow(height: 48, place: place, ruleFrom: nil) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(prompt.question).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                Text(prompt.consequence).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(1)
+            }
+            .padding(.leading, SettingsGrid.tileEdge - SettingsGrid.marginEdge)
+            .accessibilityElement(children: .combine)
+            .modifier(MovesVoiceOverHere())
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                SettingsGroupButton(label: prompt.cancel, hot: ui.isHot(.cancelHookOff))
+                    .settingsTarget(.cancelHookOff)
+                SettingsSmallPrimaryButton(label: prompt.confirm, hot: ui.isHot(.confirmHookOff(agent)))
+                    .settingsTarget(.confirmHookOff(agent))
+            }
+        }
+    }
+}
+
+// MARK: - General
+
+/// Three switches, then the hot key, which is shown and not editable.
+struct SettingsGeneralPage: View {
+    let model: SettingsModel
+    let ui: IslandUI
+
+    var body: some View {
+        let state = model.systemState
+        MenuPage {
+            VStack(spacing: 0) {
+                switchRow("Open at login", on: state.openAtLogin, action: .toggleLogin, place: .first)
+                switchRow("Open on hover", on: state.openOnHover, action: .toggleHoverOpen, place: .middle)
+                switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .last)
+            }
+            VStack(spacing: 0) {
+                hotKeyRow
+                SettingsGroupFooter(text: "Opens and closes the island from any app.")
+            }
+            .padding(.top, groupGap)
+        }
+    }
+
+    private func switchRow(_ title: String, on: Bool, action: SettingsAction, place: RowPlace) -> some View {
+        SettingsSwitchRow(title: title, on: on, hot: ui.isHot(action), place: place)
+            .contentShape(Rectangle())
+            .settingsTarget(action)
+    }
+
+    private var hotKeyRow: some View {
+        SettingsRow {
+            Text("Hot key").font(.system(size: 13)).foregroundStyle(Theme.text1)
+            Spacer(minLength: 12)
+            HStack(spacing: 4) {
+                ForEach(Array(SystemRows.hotKeyCaps().enumerated()), id: \.offset) { _, key in
+                    SettingsKeyCap(key: key)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Hot key")
+        .accessibilityValue(SystemRows.hotKeyAccessibilityLabel())
+    }
+}
+
+// MARK: - About
+
+/// The app, a link and the licence, then Quit. Quit is here and in the right-click menu, never on
+/// the root, so one stray click on the root cannot end the app.
+struct SettingsAboutPage: View {
+    let model: SettingsModel
+    let ui: IslandUI
+
+    var body: some View {
+        MenuPage(top: 16) {
+            HStack(spacing: 12) {
+                AboutIcon()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Bellhop").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1)
+                    Text(SystemRows.versionLine(model.systemState)).font(.system(size: 11)).foregroundStyle(Theme.text3)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, SettingsGrid.pad)
+            .frame(height: 40)
+            .accessibilityElement(children: .combine)
+            VStack(spacing: 0) {
+                SettingsRow(place: .first, hot: ui.isHot(.openRepository)) {
+                    Text("GitHub").font(.system(size: 13)).foregroundStyle(Theme.text1)
+                    Spacer(minLength: 12)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(SettingsText.tertiary(hot: ui.isHot(.openRepository)))
+                }
+                .contentShape(Rectangle())
+                .accessibilityLabel("GitHub")
+                .settingsTarget(.openRepository)
+                SettingsRow(place: .last) {
+                    Text("License").font(.system(size: 13)).foregroundStyle(Theme.text1)
+                    Spacer(minLength: 12)
+                    Text(AboutInfo.license).font(.system(size: 13)).foregroundStyle(Theme.text2)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("License")
+                .accessibilityValue(AboutInfo.license)
+            }
+            .padding(.top, groupGap)
+            SettingsRow(hot: ui.isHot(.quit)) {
+                Text("Quit Bellhop").font(.system(size: 13)).foregroundStyle(Theme.text1)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+            .accessibilityLabel("Quit Bellhop")
+            .settingsTarget(.quit)
+            .padding(.top, groupGap)
+        }
+    }
+}
+
+/// The app's own icon in its own colours, 40 pt. Snapshots and tests run without a bundle, so they
+/// draw a bell on a tile instead.
+private struct AboutIcon: View {
+    @Environment(\.bellhopSnapshot) private var snapshot
+
+    var body: some View {
+        Group {
+            if !snapshot, Bundle.main.bundleURL.pathExtension == "app" {
+                // App icons carry a transparent margin: drawn at 46 pt the squircle is 40.
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 46, height: 46)
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Theme.fillRaised)
+                    .overlay(Image(systemName: "bell.fill").font(.system(size: 18)).foregroundStyle(Theme.text1))
+            }
+        }
+        .frame(width: 40, height: 40)
+        .accessibilityHidden(true)
+    }
+}

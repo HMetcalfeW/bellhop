@@ -223,7 +223,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
         init(wired: Bool = true) {
             _ = TestEnv.support
-            let c = IslandController(store: store, history: HistoryStore(preview: []))
+            let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            c.general = fakeGeneralControls()
             controller = c
             let jumps = jumps
             c.runJump = { session, _ in jumps.value.append(session.id) }
@@ -247,7 +248,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let rig = Rig()
         rig.controller.perform(.settings(.open))
         #expect(rig.ui.settingsOpen)
-        #expect(rig.model.route == .main)
+        #expect(rig.model.route == .root)
         #expect(rig.menus.value.isEmpty)
         #expect(rig.ui.mode == .expanded, "nothing in settings closes the island")
     }
@@ -337,24 +338,29 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.ui.mode == .expanded)
     }
 
-    @Test func theSettingsBodyIsTheOneFixedSize() {
+    @Test func theSettingsBodyFollowsThePage() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
-        let size = Metrics.bodySize(.expanded, rig.ui, [], [])
-        #expect(size.height == rig.ui.notch.height + SettingsLayout.height)
+        #expect(Metrics.bodySize(.expanded, rig.ui, [], []).height == rig.ui.notch.height + SettingsLayout.compact)
+        rig.controller.perform(.settings(.openPage(.sounds)))
+        #expect(Metrics.bodySize(.expanded, rig.ui, [], []).height == rig.ui.notch.height + SettingsLayout.full)
     }
 
     // Keys while settings are open.
 
-    @Test func escapeClosesTheIslandFromSettings() {
+    @Test func escapeGoesBackOneLevelAndFromTheRootReturnsToTheSessions() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.sounds)))
         rig.controller.handle(.close)
-        #expect(rig.ui.mode == .collapsed)
-        #expect(!rig.ui.settingsOpen)
+        #expect(rig.model.route == .root && rig.ui.settingsOpen)
+        rig.controller.handle(.close)
+        #expect(!rig.ui.settingsOpen && rig.ui.mode == .expanded, "the sessions, not a closed island")
+        rig.controller.handle(.close)
+        #expect(rig.ui.mode == .collapsed, "in the session list Esc closes, as before")
     }
 
-    @Test func theRowKeysAreOffInSettings() {
+    @Test func theRowKeysBelongToSettingsNotTheList() {
         let rig = Rig()
         rig.ui.hooksInstalled = false
         rig.ui.hovered = .installHooks
@@ -363,16 +369,11 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.hookRuns.value == ["install"], "the highlighted row runs while the list shows")
 
         rig.controller.perform(.settings(.open))
+        let runs = rig.hookRuns.value.count  // opening settings asked for the statuses
         rig.ui.hovered = .installHooks
-        rig.controller.handle(.activate)
-        #expect(rig.hookRuns.value == ["install"], "Return cannot activate a list row under settings")
-
-        rig.store.ingest(envelope("SessionStart", session: "first", ts: 1))
-        rig.store.ingest(envelope("SessionStart", session: "second", ts: 2))
-        rig.ui.hovered = .jump("first")
-        rig.controller.handle(.move(1))
-        #expect(rig.ui.hovered == .jump("first"), "arrows do not move the hidden list highlight")
-        rig.controller.handle(.jumpIndex(0))
+        for action in [KeyAction.activate, .jumpIndex(0), .move(1)] { rig.controller.handle(action) }
+        #expect(rig.hookRuns.value.count == runs, "no row key reaches the list under settings")
+        #expect(rig.hookRuns.value.first == "install")
         #expect(rig.ui.mode == .expanded)
     }
 
@@ -524,7 +525,9 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         init() {
             _ = TestEnv.support
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []))
+                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            c.runHooks = { _, _ in }
+            c.general = fakeGeneralControls()
             controller = c
             let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff"]))])
             let store = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sound-settings.json"),

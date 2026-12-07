@@ -116,14 +116,7 @@ struct NewTaskButton: View {
     let hot: Bool
 
     var body: some View {
-        Image(systemName: "plus")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(hot ? Theme.text1 : Theme.text3)
-            .frame(width: 26, height: 28)
-            .background(HoverFill(hot: hot, radius: 8).frame(width: 24, height: 24))
-            .accessibilityLabel("New task")
-            .help("New task")
-            .islandTarget(.newTask(.open))
+        HeaderDisc(symbol: "plus", hot: hot, target: .newTask(.open), label: "New task", weight: .semibold)
     }
 }
 
