@@ -57,7 +57,7 @@ import Testing
         #expect(reveal.topic == keys.dataTopic)
         #expect(reveal.fields == ["message"])
         #expect(PairingHandshake.openReveal(reveal.message, keys: keys) == RelayVectors.nMac)
-        #expect(pairing.state == .preparing)
+        #expect(pairing.state == .connected)
         #expect(pairing.confirm() == nil)
 
         revealGate.release()
@@ -126,7 +126,8 @@ import Testing
         try await transport.waitForChange { $0.closed }
     }
 
-    @Test(arguments: [0, 1]) func publishFailureNeverAllowsConfirmation(publication: Int) async throws {
+    @Test(arguments: [(0, PhonePairing.Failure.unreachable), (1, PhonePairing.Failure.interrupted)])
+    func publishFailureNeverAllowsConfirmation(publication: Int, failure: PhonePairing.Failure) async throws {
         let transport = PairingTransport(failedPublication: publication)
         let pairing = makePairing(with: [transport])
         defer { pairing.cancel() }
@@ -137,7 +138,7 @@ import Testing
             transport.yield(try helloLine())
         }
 
-        try await waitForState(pairing) { $0 == .failed(.unavailable) }
+        try await waitForState(pairing) { $0 == .failed(failure) }
         #expect(pairing.confirm() == nil)
         #expect(transport.published.count == publication + 1)
         try await transport.waitForChange { $0.closed }
@@ -155,7 +156,7 @@ import Testing
 
         transport.fail()
 
-        try await waitForState(pairing) { $0 == .failed(.unavailable) }
+        try await waitForState(pairing) { $0 == .failed(.interrupted) }
         #expect(pairing.confirm() == nil)
     }
 
@@ -171,7 +172,7 @@ import Testing
 
         for _ in 0..<65 { transport.yield(Data("invalid".utf8)) }
 
-        try await waitForState(pairing) { $0 == .failed(.unavailable) }
+        try await waitForState(pairing) { $0 == .failed(.interrupted) }
         #expect(pairing.confirm() == nil)
         try await transport.waitForChange { $0.closed }
     }
@@ -307,10 +308,402 @@ import Testing
 
         let badSeed = makePairing(with: [], values: [Data()])
         badSeed.startManual()
-        #expect(badSeed.state == .failed(.unavailable))
+        #expect(badSeed.state == .failed(.interrupted))
         let badNonce = makePairing(with: [], values: [RelayVectors.secret, Data()])
         badNonce.startQR()
-        #expect(badNonce.state == .failed(.unavailable))
+        #expect(badNonce.state == .failed(.unreachable))
+    }
+
+    // MARK: Connected
+
+    @Test func connectedSitsBetweenTheScanAndTheNumberAndOffersNoConfirmation() async throws {
+        let revealGate = PairingGate()
+        let transport = PairingTransport(gates: [nil, revealGate])
+        var comparisons = 0
+        let pairing = makePairing(with: [transport])
+        pairing.onComparison = { comparisons += 1 }
+        defer { pairing.cancel(); revealGate.release() }
+        pairing.startQR()
+        #expect(pairing.state == .preparing)
+        transport.open()
+        _ = try await scanURL(pairing)
+
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .connected }
+        try await transport.waitForChange { $0.published.count == 2 }
+        #expect(pairing.confirm() == nil)
+        #expect(pairing.state == .connected)
+        #expect(comparisons == 0)
+
+        revealGate.release()
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+        #expect(comparisons == 1)
+    }
+
+    @Test func aHelloBeforeTheScanIsShownIsNotAcceptedAsConnected() async throws {
+        let commitGate = PairingGate()
+        let transport = PairingTransport(gates: [commitGate])
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel(); commitGate.release() }
+        pairing.startQR()
+        transport.open()
+        try await transport.waitForChange { $0.published.count == 1 }
+
+        transport.yield(try helloLine())
+        await settle()
+
+        #expect(pairing.state == .preparing)
+        #expect(transport.published.count == 1)
+    }
+
+    // MARK: Unreachable and interrupted
+
+    @Test(arguments: [true, false]) func aStreamThatNeverOpensIsUnreachable(fails: Bool) async throws {
+        let transport = PairingTransport()
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel() }
+        pairing.startQR()
+        #expect(pairing.state == .preparing)
+
+        if fails { transport.fail() } else { transport.finish() }
+
+        try await waitForState(pairing) { $0 == .failed(.unreachable) }
+        #expect(transport.published.isEmpty)
+        #expect(pairing.confirm() == nil)
+        try await transport.waitForChange { $0.closed }
+    }
+
+    @Test func aTransportThatCannotBeBuiltIsUnreachable() {
+        let pairing = makePairing(with: [])
+        pairing.startQR()
+        #expect(pairing.state == .failed(.unreachable))
+        #expect(pairing.confirm() == nil)
+    }
+
+    @Test func aReplyFloodBeforeTheScanIsUnreachable() async throws {
+        let transport = PairingTransport()
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel() }
+        pairing.startQR()
+        for _ in 0..<65 { transport.yield(Data("invalid".utf8)) }
+
+        try await waitForState(pairing) { $0 == .failed(.unreachable) }
+        try await transport.waitForChange { $0.closed }
+    }
+
+    @Test(arguments: [PhonePairing.State.scan(URL(string: "https://pairing.example/")!), .connected, .compare(code: RelayVectors.code)])
+    func aStreamThatEndsAfterTheScanIsInterrupted(stage: PhonePairing.State) async throws {
+        let revealGate = PairingGate()
+        let transport = PairingTransport(gates: [nil, revealGate])
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel(); revealGate.release() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        switch stage {
+        case .connected:
+            transport.yield(try helloLine())
+            try await waitForState(pairing) { $0 == .connected }
+        case .compare:
+            revealGate.release()
+            transport.yield(try helloLine())
+            try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+        default: break
+        }
+
+        transport.finish()
+
+        try await waitForState(pairing) { $0 == .failed(.interrupted) }
+        #expect(pairing.confirm() == nil)
+        try await transport.waitForChange { $0.closed }
+    }
+
+    @Test func aFailedRevealPublishIsInterruptedWhileConnected() async throws {
+        let transport = PairingTransport(failedPublication: 1)
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        transport.yield(try helloLine())
+
+        try await waitForState(pairing) { $0 == .failed(.interrupted) }
+        #expect(pairing.confirm() == nil)
+    }
+
+    @Test func aReplyFloodWhileConnectedIsInterrupted() async throws {
+        let revealGate = PairingGate()
+        let transport = PairingTransport(gates: [nil, revealGate])
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel(); revealGate.release() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .connected }
+
+        for _ in 0..<65 { transport.yield(Data("invalid".utf8)) }
+
+        try await waitForState(pairing) { $0 == .failed(.interrupted) }
+    }
+
+    @Test func aRetryAfterEveryFailureIsANewAttemptWithANewCode() async throws {
+        let first = PairingTransport()
+        let second = PairingTransport()
+        let newSecret = Data(0x60..<0x80)
+        let pairing = makePairing(with: [first, second],
+                                  values: [RelayVectors.secret, RelayVectors.nMac, newSecret, Data(0x80..<0xA0)])
+        defer { pairing.cancel() }
+        pairing.startQR()
+        first.open()
+        let oldURL = try await scanURL(pairing)
+        first.fail()
+        try await waitForState(pairing) { $0 == .failed(.interrupted) }
+
+        pairing.startQR()
+        second.open()
+        let newURL = try await scanURL(pairing)
+        #expect(newURL != oldURL)
+        #expect(second.subscription?.topic == (try RelayKeys(secret: newSecret)).replyTopic)
+    }
+
+    @Test func theFailuresReadDifferentlyAndNameTheirCause() {
+        let unreachable = PhonePairing.Failure.unreachable.localizedDescription
+        let interrupted = PhonePairing.Failure.interrupted.localizedDescription
+        #expect(unreachable != interrupted)
+        #expect(unreachable.contains("internet connection"))
+        #expect(interrupted.contains("Nothing was paired"))
+        #expect(PhonePairing.Failure.expired.localizedDescription.contains("expired"))
+        #expect(PhonePairing.Failure.multipleDevices.localizedDescription.contains("More than one"))
+    }
+
+    // MARK: Expiry
+
+    @Test func expiresBeforeTheScanIsShown() async throws {
+        let transport = PairingTransport()
+        let clock = PairingClock()
+        let timers = PairingTimers()
+        let pairing = makePairing(with: [transport], clock: clock, sleep: timers.sleep)
+        defer { pairing.cancel(); timers.releaseAll() }
+        pairing.startQR()
+        #expect(pairing.state == .preparing)
+
+        clock.uptime = 120
+        timers.release(0)
+
+        try await waitForState(pairing) { $0 == .failed(.expired) }
+        try await transport.waitForChange { $0.closed }
+        #expect(pairing.confirm() == nil)
+    }
+
+    @Test func expiresWhileConnectedWithoutRestartingTheLimit() async throws {
+        let revealGate = PairingGate()
+        let transport = PairingTransport(gates: [nil, revealGate])
+        let clock = PairingClock()
+        let timers = PairingTimers()
+        let pairing = makePairing(with: [transport], clock: clock, sleep: timers.sleep)
+        defer { pairing.cancel(); revealGate.release(); timers.releaseAll() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        clock.uptime = 100
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .connected }
+        try await timers.waitForCalls(1)
+
+        clock.uptime = 120
+        timers.release(0)
+
+        try await waitForState(pairing) { $0 == .failed(.expired) }
+        #expect(timers.delays == [120])
+        revealGate.release()
+        try await transport.waitForChange { $0.completed == 2 }
+        await settle()
+        #expect(pairing.state == .failed(.expired))
+        #expect(pairing.confirm() == nil)
+    }
+
+    @Test func theCompareStepGetsItsOwnTwoMinutes() async throws {
+        let transport = PairingTransport()
+        let clock = PairingClock()
+        let timers = PairingTimers()
+        let pairing = makePairing(with: [transport], clock: clock, sleep: timers.sleep)
+        defer { pairing.cancel(); timers.releaseAll() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        clock.uptime = 100
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+        try await timers.waitForCalls(2)
+        #expect(timers.delays == [120, 120])
+
+        // 120 s after the scan, but only 25 s after the number.
+        clock.uptime = 125
+        timers.release(0)
+        await settle()
+        #expect(pairing.state == .compare(code: RelayVectors.code))
+
+        clock.uptime = 219
+        #expect(pairing.state == .compare(code: RelayVectors.code))
+
+        clock.uptime = 220
+        timers.release(1)
+        try await waitForState(pairing) { $0 == .failed(.expired) }
+        try await transport.waitForChange { $0.closed }
+        #expect(pairing.confirm() == nil)
+    }
+
+    @Test(arguments: [(119.0, true), (120.0, false)])
+    func confirmHonoursTheCompareLimitCountedFromTheNumber(elapsed: TimeInterval, confirms: Bool) async throws {
+        let transport = PairingTransport()
+        let clock = PairingClock()
+        let pairing = makePairing(with: [transport], clock: clock)
+        defer { pairing.cancel() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        clock.uptime = 100
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+
+        clock.uptime = 100 + elapsed
+
+        let config = pairing.confirm()
+        #expect((config != nil) == confirms)
+        #expect(pairing.state == (confirms ? .idle : .failed(.expired)))
+        #expect(config?.phoneKey == (confirms ? Base64URL.decode(RelayVectors.phoneKey) : nil))
+    }
+
+    @Test func aSecondDeviceStillEndsTheCompareStepAfterItsLimitWasRestarted() async throws {
+        let transport = PairingTransport()
+        let clock = PairingClock()
+        let pairing = makePairing(with: [transport], clock: clock)
+        defer { pairing.cancel() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        clock.uptime = 100
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+
+        clock.uptime = 150
+        transport.yield(try sealedHelloLine(nonce: Data(repeating: 19, count: 32)))
+
+        try await waitForState(pairing) { $0 == .failed(.multipleDevices) }
+        #expect(pairing.confirm() == nil)
+    }
+
+    // MARK: The phone's side, as the Mac sees it
+
+    @Test func theMacSavesOnConfirmWhetherOrNotThePhoneEverConfirmed() async throws {
+        let transport = PairingTransport()
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+
+        // The phone sends nothing after "They Match", so the Mac has no way to wait for it.
+        #expect(transport.published.count == 2)
+        #expect(pairing.confirm()?.phoneKey == Base64URL.decode(RelayVectors.phoneKey))
+        #expect(pairing.state == .idle)
+    }
+
+    @Test func aPhoneThatNeverConfirmsLeavesNothingSavedWhenTheMacDoesNotConfirmEither() async throws {
+        let transport = PairingTransport()
+        let clock = PairingClock()
+        let timers = PairingTimers()
+        let pairing = makePairing(with: [transport], clock: clock, sleep: timers.sleep)
+        defer { pairing.cancel(); timers.releaseAll() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+        try await timers.waitForCalls(2)
+
+        clock.uptime = 120
+        timers.release(1)
+
+        try await waitForState(pairing) { $0 == .failed(.expired) }
+        #expect(pairing.confirm() == nil)
+        #expect(transport.published.count == 2)
+    }
+
+    @Test func theyDifferLeavesTheMacComparingUntilItIsCancelled() async throws {
+        let transport = PairingTransport()
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel() }
+        pairing.startQR()
+        transport.open()
+        _ = try await scanURL(pairing)
+        transport.yield(try helloLine())
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+
+        // "They Differ" publishes nothing, so the Mac sees nothing and waits for its own Cancel.
+        await settle()
+        #expect(pairing.state == .compare(code: RelayVectors.code))
+        #expect(transport.published.count == 2)
+
+        pairing.cancel()
+
+        #expect(pairing.state == .idle)
+        #expect(pairing.confirm() == nil)
+        try await transport.waitForChange { $0.closed }
+    }
+
+    // MARK: Cancel at each step
+
+    enum Step: CaseIterable { case preparing, scan, connected, compare, manual }
+
+    @Test(arguments: Step.allCases) func cancelAtEveryStepDiscardsTheAttempt(step: Step) async throws {
+        let revealGate = PairingGate()
+        let transport = PairingTransport(gates: [nil, revealGate])
+        let pairing = makePairing(with: [transport])
+        defer { pairing.cancel(); revealGate.release() }
+        switch step {
+        case .manual:
+            pairing.startManual()
+        case .preparing:
+            pairing.startQR()
+        case .scan:
+            pairing.startQR()
+            transport.open()
+            _ = try await scanURL(pairing)
+        case .connected:
+            pairing.startQR()
+            transport.open()
+            _ = try await scanURL(pairing)
+            transport.yield(try helloLine())
+            try await waitForState(pairing) { $0 == .connected }
+        case .compare:
+            pairing.startQR()
+            transport.open()
+            _ = try await scanURL(pairing)
+            revealGate.release()
+            transport.yield(try helloLine())
+            try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+        }
+
+        pairing.cancel()
+
+        #expect(pairing.state == .idle)
+        #expect(pairing.confirm() == nil)
+        if step != .manual { try await transport.waitForChange { $0.closed } }
+
+        // A late reveal completion or reply does not bring the attempt back.
+        revealGate.release()
+        transport.yield(try helloLine())
+        await settle()
+        #expect(pairing.state == .idle)
+        #expect(pairing.confirm() == nil)
+    }
+
+    private func settle() async {
+        for _ in 0..<5 { await Task.yield() }
     }
 
     private func makePairing(with transports: [PairingTransport], clock: PairingClock = PairingClock(),
@@ -472,4 +865,47 @@ private final class PairingTransport: AlertTransport, @unchecked Sendable {
     func open() { yield(Data(#"{"event":"open"}"#.utf8)) }
     func yield(_ line: Data) { streamPair.continuation.yield(line) }
     func fail() { streamPair.continuation.finish(throwing: Offline()) }
+    func finish() { streamPair.continuation.finish() }
+}
+
+/// Stands in for `Task.sleep`: every timer waits on its own gate until the test releases it.
+private final class PairingTimers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var gates: [PairingGate] = []
+    private var requested: [TimeInterval] = []
+    private let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    var delays: [TimeInterval] { lock.withLock { requested } }
+
+    var sleep: (TimeInterval) async throws -> Void {
+        { [self] interval in
+            let gate = lock.withLock { () -> PairingGate in
+                requested.append(interval)
+                return gateLocked(at: requested.count - 1)
+            }
+            changes.continuation.yield(())
+            await gate.wait()
+        }
+    }
+
+    func release(_ index: Int) {
+        lock.withLock { gateLocked(at: index) }.release()
+    }
+
+    func releaseAll() {
+        lock.withLock { gates }.forEach { $0.release() }
+    }
+
+    @MainActor
+    func waitForCalls(_ count: Int) async throws {
+        var iterator = changes.stream.makeAsyncIterator()
+        while delays.count < count {
+            try #require(await iterator.next() != nil)
+        }
+    }
+
+    private func gateLocked(at index: Int) -> PairingGate {
+        while gates.count <= index { gates.append(PairingGate()) }
+        return gates[index]
+    }
 }

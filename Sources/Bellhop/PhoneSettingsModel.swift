@@ -154,7 +154,7 @@ final class PhoneSettingsModel {
         case .phonePairing:
             switch setupState {
             case .idle, .failed: return [.restart, .manual, .cancelPairing]
-            case .preparing, .scan: return [.manual, .cancelPairing]
+            case .preparing, .connected, .scan: return [.manual, .cancelPairing]
             case .compare: return [.confirmPairing, .manual, .cancelPairing]
             case .manual: return [.copyTopic, .confirmPairing, .cancelPairing]
             }

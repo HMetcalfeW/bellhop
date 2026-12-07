@@ -17,14 +17,15 @@ final class PhonePairing {
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidServer, invalidPage, invalidToken, unavailable, expired, multipleDevices
+        case invalidServer, invalidPage, invalidToken, unreachable, interrupted, expired, multipleDevices
 
         var errorDescription: String? {
             switch self {
             case .invalidServer: return "Enter a plain HTTPS address for the ntfy server."
             case .invalidPage: return "Enter a plain HTTPS address for the Bellhop Remote page."
             case .invalidToken: return "Enter a valid ntfy access token."
-            case .unavailable: return "Pairing was interrupted. Start again or set up by hand."
+            case .unreachable: return "Bellhop couldn’t reach the alert service. Check this Mac’s internet connection, then try again."
+            case .interrupted: return "Pairing was interrupted. Nothing was paired. Start again and scan the new code."
             case .expired: return "Pairing expired. Start again to get a new code."
             case .multipleDevices: return "More than one device answered. Start again."
             }
@@ -35,6 +36,8 @@ final class PhonePairing {
         case idle
         case preparing
         case scan(URL)
+        /// The phone's hello was accepted and the reveal is not yet published.
+        case connected
         case compare(code: String)
         case manual(ManualSetup)
         case failed(Failure)
@@ -51,7 +54,7 @@ final class PhonePairing {
 
     private struct Attempt {
         let id = UUID()
-        let deadline: TimeInterval?
+        var deadline: TimeInterval?
         var config: RelayConfig
         var browser: BrowserAttempt?
     }
@@ -99,10 +102,10 @@ final class PhonePairing {
         do {
             let config = try makeConfig(options, requiresPage: true)
             guard let keys = config.keys, let url = Self.pairingURL(config), let server = URL(string: config.server) else {
-                throw Failure.unavailable
+                throw Failure.unreachable
             }
             let nonce = randomBytes()
-            guard nonce.count == PairingCode.nonceLength else { throw Failure.unavailable }
+            guard nonce.count == PairingCode.nonceLength else { throw Failure.unreachable }
             let transport = try makeTransport(server, config.token)
             let browser = BrowserAttempt(url: url, keys: keys, nonce: nonce, transport: transport)
             let id = begin(config: config, browser: browser, state: .preparing)
@@ -116,7 +119,7 @@ final class PhonePairing {
                         received += 1
                         // The reply topic needs only one hello. A flood may hide a second responder.
                         guard received <= Self.maxReplyLines else {
-                            self.fail(.unavailable, id: id)
+                            self.failConnection(id: id)
                             // The next read propagates this task's cancellation to the transport.
                             continue
                         }
@@ -125,12 +128,12 @@ final class PhonePairing {
                 } catch {
                     // A disconnected reply stream cannot detect a second phone during confirmation.
                 }
-                self?.fail(.unavailable, id: id)
+                self?.failConnection(id: id)
             }
         } catch let failure as Failure {
             state = .failed(failure)
         } catch {
-            state = .failed(.unavailable)
+            state = .failed(.unreachable)
         }
     }
 
@@ -138,13 +141,13 @@ final class PhonePairing {
         cancel()
         do {
             let config = try makeConfig(options, requiresPage: false)
-            guard let keys = config.keys else { throw Failure.unavailable }
+            guard let keys = config.keys else { throw Failure.interrupted }
             let setup = ManualSetup(server: config.server, topic: keys.alertTopic)
             begin(config: config, browser: nil, state: .manual(setup))
         } catch let failure as Failure {
             state = .failed(failure)
         } catch {
-            state = .failed(.unavailable)
+            state = .failed(.interrupted)
         }
     }
 
@@ -171,7 +174,12 @@ final class PhonePairing {
         attempt = current
         self.state = state
         let id = current.id
-        guard deadline != nil else { return id }
+        if deadline != nil { armTimeout(id: id) }
+        return id
+    }
+
+    private func armTimeout(id: UUID) {
+        timeoutTask?.cancel()
         let sleep = sleep
         timeoutTask = Task { [weak self] in
             do {
@@ -182,7 +190,6 @@ final class PhonePairing {
                 // Cancellation closes the attempt synchronously.
             }
         }
-        return id
     }
 
     private func activeAttempt(id: UUID) -> Attempt? {
@@ -197,6 +204,15 @@ final class PhonePairing {
     private func fail(_ reason: Failure, id: UUID) {
         guard activeAttempt(id: id) != nil else { return }
         finish(state: .failed(reason))
+    }
+
+    /// A failure of the connection itself: `unreachable` until the QR has been shown, `interrupted` after.
+    private func failConnection(id: UUID) {
+        guard activeAttempt(id: id) != nil else { return }
+        switch state {
+        case .scan, .connected, .compare: finish(state: .failed(.interrupted))
+        default: finish(state: .failed(.unreachable))
+        }
     }
 
     private func finish(state: State) {
@@ -227,19 +243,19 @@ final class PhonePairing {
             return
         }
         guard let code = PairingCode.code(nMac: browser.nonce, nPhone: hello.nonce, phoneKey: hello.publicKey) else {
-            fail(.unavailable, id: id)
+            failConnection(id: id)
             return
         }
         attempt?.browser?.hello = hello
         attempt?.config.phoneKey = hello.publicKey
-        state = .preparing
+        state = .connected
         let box = try? PairingHandshake.sealReveal(browser.nonce, keys: browser.keys)
         publish(box, step: .reveal(code: code), browser: browser, id: id)
     }
 
     private func publish(_ box: String?, step: Publication, browser: BrowserAttempt, id: UUID) {
         guard let box else {
-            fail(.unavailable, id: id)
+            failConnection(id: id)
             return
         }
         let transport = browser.transport
@@ -250,7 +266,7 @@ final class PhonePairing {
                 try await transport.publish(topic: topic, json: ["message": box])
                 self?.didPublish(step, id: id)
             } catch {
-                self?.fail(.unavailable, id: id)
+                self?.failConnection(id: id)
             }
         }
     }
@@ -261,6 +277,9 @@ final class PhonePairing {
         switch step {
         case .commit: state = .scan(browser.url)
         case .reveal(let code):
+            // The number is fixed from here, so the compare step gets its own full lifetime.
+            attempt?.deadline = clock.uptime + Self.lifetime
+            armTimeout(id: id)
             onComparison?()
             state = .compare(code: code)
         }

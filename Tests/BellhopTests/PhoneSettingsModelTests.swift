@@ -140,7 +140,7 @@ import Testing
         #expect(rig.secret.data == nil)
         rig.act(.setup)
         #expect(rig.model.route == .phonePairing)
-        #expect(rig.phone.setupState == .failed(.unavailable))
+        #expect(rig.phone.setupState == .failed(.unreachable))
         #expect(rig.model.keyRows == [.phone(.restart), .phone(.manual), .phone(.cancelPairing)])
         rig.act(.manual)
         guard case .manual(let setup) = rig.phone.setupState else {

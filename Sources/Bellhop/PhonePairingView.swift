@@ -9,7 +9,7 @@ struct PhonePairingPage: View {
         MenuPage {
             if model.route == .phonePairing {
                 switch model.phone.setupState {
-                case .preparing:
+                case .preparing, .connected:
                     waiting("Preparing pairing…")
                 case .scan(let url):
                     scan(url)
