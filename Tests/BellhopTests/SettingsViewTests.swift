@@ -103,7 +103,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .submitSearch, .openStore, .playDraft, .saveDraft,
          .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-         .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
+         .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .openRepository, .quit:
         false
     }
 }

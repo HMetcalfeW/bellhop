@@ -117,6 +117,10 @@ struct AgentSession: Identifiable, Equatable {
     var lastMessage: String?
     var branch: String?
     var checkout: Git.Checkout?
+    /// The branch the transcript or Codex's database recorded; shown only when the checkout cannot be read.
+    var recordedBranch: String?
+    /// The open pull request for `checkout`'s branch, derived by the store.
+    var pullRequest: PullRequest?
     var startedAt: Date
     var updatedAt: Date
     var phaseSince: Date
@@ -627,8 +631,13 @@ extension AgentSession {
     /// "atlas", or "~/Projects" when cwd is the home directory or a direct child of it. Only home is
     /// ever a bare "~": a directory literally named `~` elsewhere gets its full path.
     func location(home: String = NSHomeDirectory()) -> String {
-        guard !cwd.isEmpty else { return "session" }
-        let dir = Self.trimmed(cwd), base = Self.trimmed(home)
+        Self.location(of: cwd, home: home)
+    }
+
+    /// `location(home:)` for any path, such as a linked worktree's root.
+    static func location(of path: String, home: String = NSHomeDirectory()) -> String {
+        guard !path.isEmpty else { return "session" }
+        let dir = trimmed(path), base = trimmed(home)
         if dir == base { return "~" }
         let last = (dir as NSString).lastPathComponent
         if last == "~", (dir as NSString).deletingLastPathComponent != base { return dir }
@@ -687,8 +696,10 @@ enum SessionLabels {
         var distinguishesFolder = false
         /// A shorter `folder` for a row too narrow to draw it whole; unique among the rows.
         var compactFolder: String?
+        /// `#27` or `#27 draft`, drawn after the branch.
+        var pullRequest: String?
 
-        var parts: [String] { [folder, branch, agent].compactMap { $0 } }
+        var parts: [String] { [folder, branch, pullRequest, agent].compactMap { $0 } }
     }
 
     private static let placeholder = "New session"
@@ -713,22 +724,40 @@ enum SessionLabels {
 
     /// id -> the meta pieces to show beside the title.
     static func meta(_ sessions: [AgentSession], home: String = NSHomeDirectory()) -> [String: Meta] {
-        let paths = sessions.map { AgentSession.trimmed($0.cwd) }
-        let common = commonFolder(paths.filter { !$0.isEmpty })
-        let folders = Dictionary(sessions.filter { !$0.cwd.isEmpty }.map {
-            (AgentSession.trimmed($0.cwd), $0.location(home: home))
+        let paths = sessions.map(labelPath)
+        // A linked worktree's name is what the owner asked to see, so it never counts toward, or
+        // hides behind, the folder most rows share.
+        let common = commonFolder(zip(sessions, paths).filter { !isLinked($0.0) && !$0.1.isEmpty }.map(\.1))
+        let folders = Dictionary(paths.filter { !$0.isEmpty }.map {
+            ($0, AgentSession.location(of: $0, home: home))
         }, uniquingKeysWith: { first, _ in first })
         let suffixes = distinguishingFolders(folders, home: AgentSession.trimmed(home))
         let mixedAgents = Set(sessions.map(\.agent)).count > 1
         var result: [String: Meta] = [:]
         for (s, path) in zip(sessions, paths) {
-            let branch = s.branch.flatMap { $0.isEmpty || $0 == "main" || $0 == "master" ? nil : $0 }
             let suffix = suffixes[path]
-            result[s.id] = Meta(folder: suffix?.full ?? (path == common ? nil : folders[path]), branch: branch,
-                                agent: mixedAgents ? s.agent : nil, distinguishesFolder: suffix != nil,
-                                compactFolder: suffix?.compact)
+            let linked = isLinked(s) && !path.isEmpty
+            result[s.id] = Meta(folder: suffix?.full ?? (path == common && !linked ? nil : folders[path]),
+                                branch: branchLabel(s), agent: mixedAgents ? s.agent : nil,
+                                distinguishesFolder: suffix != nil || linked, compactFolder: suffix?.compact,
+                                pullRequest: s.pullRequest?.label)
         }
         return result
+    }
+
+    private static func isLinked(_ s: AgentSession) -> Bool { s.checkout?.isLinked == true }
+
+    /// A linked worktree is labelled by its own root, wherever in it the session sits; every
+    /// other session by its working directory.
+    private static func labelPath(_ s: AgentSession) -> String {
+        AgentSession.trimmed(s.checkout.flatMap { $0.isLinked ? $0.path : nil } ?? s.cwd)
+    }
+
+    /// The detached label, else the branch; `main` and `master` only when they have a pull request.
+    private static func branchLabel(_ s: AgentSession) -> String? {
+        if let head = s.checkout?.head, case .detached = head { return head.label }
+        guard let branch = s.branch, !branch.isEmpty else { return nil }
+        return (branch == "main" || branch == "master") && s.pullRequest == nil ? nil : branch
     }
 
     /// The label that tells a path from the others sharing its folder name, and the shorter form

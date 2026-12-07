@@ -393,7 +393,14 @@ private enum Fix {
         // Another pairing's id, a tampered box, and a box that is not a key and nonce all yield nothing.
         let wrongPid = Hello(p: "0000000000000000", box: hello.box)
         #expect(wrongPid.contents(keys: keys) == nil)
-        #expect(Hello(p: keys.pid, box: String(hello.box.dropLast(2)) + "AA").contents(keys: keys) == nil)
+        // Flipping any one bit of the sealed box, at every byte, must fail authentication.
+        let sealed = try #require(Base64URL.decode(hello.box))
+        for index in sealed.indices {
+            var flipped = sealed
+            flipped[index] ^= 0x01
+            #expect(Hello(p: keys.pid, box: Base64URL.encode(flipped)).contents(keys: keys) == nil, "byte \(index)")
+        }
+        #expect(Hello(p: keys.pid, box: Base64URL.encode(sealed.dropLast(1))).contents(keys: keys) == nil)
         #expect(try make(Data(repeating: 4, count: 64)).contents(keys: keys) == nil)
         #expect(try make(Data(repeating: 4, count: 65)).contents(keys: keys) == nil)
         #expect(try make(pub, Data(repeating: 9, count: 31)).contents(keys: keys) == nil)

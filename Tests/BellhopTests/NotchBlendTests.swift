@@ -105,7 +105,7 @@ private func store(_ phases: [Phase]) -> SessionStore {
 @MainActor
 private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = false,
                     history entries: [HistoryEntry] = [], historyOpen: Bool = false,
-                    installedIcon: AgentIcon.Found? = nil) throws -> Pixels {
+                    installedIcon: AgentIcon.Found? = nil, peek: String = "n1") throws -> Pixels {
     // The rows draw `AgentIcons.shared`: pin it so a real Claude install never leaks into a render.
     let priorEnabled = AgentIcons.shared.enabled
     let priorIcon = AgentIcons.shared.cached(agent: "claude")
@@ -118,7 +118,7 @@ private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = fa
     let ui = IslandUI()
     ui.notch = notch
     ui.mode = mode
-    ui.peekID = "n1"
+    ui.peekID = peek
     ui.peekGeneration = 1
     ui.hovering = hovering
     ui.historyOpen = historyOpen
@@ -292,6 +292,27 @@ private let notchBody = [
         let peekStrays = ppx.chroma(in: CGRect(x: pleft, y: 0, width: psize.width, height: psize.height - 22),
                                     over: 24, awayFrom: peekDot, radius: 5)
         #expect(peekStrays.isEmpty, "peek: \(peekStrays.count) coloured pixels outside the dot, first \(peekStrays.prefix(3))")
+    }
+
+    /// Git context is plain text in the meta's grey: a row with a pull request draws exactly as many
+    /// coloured pixels (the state dots) as the same rows without one, expanded and in a peek.
+    @Test func aPullRequestAddsNoColour() throws {
+        func hued(_ px: Pixels) -> Int {
+            px.chroma(in: CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height), over: 24, awayFrom: [], radius: 0).count
+        }
+        func renders(withPullRequests: Bool) throws -> (expanded: Int, peek: Int) {
+            let s = Snapshot.demoGitContextStore()
+            if !withPullRequests, let repository = s.sessions["g1"]?.checkout?.repository {
+                s.setPullRequests(nil, forRepository: repository)
+            }
+            #expect((s.sessions["g1"]?.pullRequest != nil) == withPullRequests)
+            #expect((s.sessions["g4"]?.pullRequest != nil) == withPullRequests)
+            return (hued(try render(s, mode: .expanded)), hued(try render(s, mode: .peek, peek: "g4")))
+        }
+        let with = try renders(withPullRequests: true), without = try renders(withPullRequests: false)
+        #expect(with.expanded > 0, "the rows' state dots are coloured")
+        #expect(with.expanded == without.expanded, "expanded: \(with.expanded) hued pixels with pull requests, \(without.expanded) without")
+        #expect(with.peek == without.peek, "peek: \(with.peek) hued pixels with a pull request, \(without.peek) without")
     }
 
     /// With an installed icon the rule widens by exactly one thing: the icon's own tile.

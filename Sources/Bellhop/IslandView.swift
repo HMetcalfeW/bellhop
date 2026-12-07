@@ -687,8 +687,8 @@ enum RowMeasure {
         let m = labels.metas[s.id]
         return RowText.metaPlan(
             title: labels.titles[s.id] ?? "New session", harness: s.harnessLabel, model: s.modelLabel,
-            folder: m?.folder, branch: m?.branch, keepsFolder: m?.distinguishesFolder == true,
-            compactFolder: m?.compactFolder,
+            folder: m?.folder, branch: m?.branch, pullRequest: m?.pullRequest,
+            keepsFolder: m?.distinguishesFolder == true, compactFolder: m?.compactFolder,
             width: peek ? Metrics.peekTextColumn : Metrics.textColumn,
             measureTitle: title, measureMeta: meta)
     }
@@ -963,7 +963,10 @@ struct SessionRow: View {
         let compact = thirdLine && rowHeight < Metrics.rowHeight(s, peek: inPeek, labels: labels)
         let plan = RowMeasure.plan(s, labels: labels, peek: inPeek, frozen: ui.frozen)
         let fullTitle = labels.titles[s.id] ?? "New session"
-        let metadata = MetaText(text: plan.text, fullFolder: plan.fullFolder)
+        let meta = labels.metas[s.id]
+        let keepsEnd = meta?.branch != nil || meta?.pullRequest != nil
+        let metadata = MetaText(text: plan.text, fullFolder: plan.fullFolder, fullBranch: plan.fullBranch,
+                                spokenText: plan.spokenText, keepsEnd: keepsEnd)
         HStack(alignment: .top, spacing: 12) {
             HarnessMark(phase: s.phase, agent: s.agent)
                 .padding(.top, 2)
@@ -981,7 +984,7 @@ struct SessionRow: View {
                         .help(fullTitle)
                     if plan.placement == .inline {
                         // While placement is frozen, new folder context may need some of the title's width.
-                        metadata.layoutPriority(plan.fullFolder == nil ? 1 : 4)
+                        metadata.layoutPriority(plan.fullFolder == nil && !keepsEnd ? 1 : 4)
                     }
                     Spacer(minLength: 0)
                 }
@@ -1072,18 +1075,28 @@ struct DismissButton: View {
     }
 }
 
-/// A row's harness, model, folder and branch in small proportional type.
+/// A row's harness, model, folder, branch and pull request in small proportional type.
 struct MetaText: View {
     let text: String
     var fullFolder: String? = nil
+    /// The whole `branch #n` text when the drawn branch was cut.
+    var fullBranch: String? = nil
+    /// What VoiceOver reads: `text` with the cut branch put back.
+    var spokenText: String? = nil
+    /// The row has a branch or pull request, which sit last: truncate in the middle so they survive.
+    var keepsEnd = false
 
     @ViewBuilder
     var body: some View {
-        if let fullFolder {
-            label.truncationMode(.middle).help(fullFolder).accessibilityLabel(Text(text))
+        if fullFolder != nil || fullBranch != nil || keepsEnd {
+            label.truncationMode(.middle).help(tooltip).accessibilityLabel(Text(spokenText ?? text))
         } else {
             label.truncationMode(.tail)
         }
+    }
+
+    private var tooltip: String {
+        [fullFolder, fullBranch].compactMap { $0 }.joined(separator: RowText.metaSeparator)
     }
 
     private var label: some View {

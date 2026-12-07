@@ -202,8 +202,15 @@ enum RowText {
         var parts: [String]
         var placement: MetaPlacement
         var fullFolder: String? = nil
+        /// The whole `branch #n` text, set only when the drawn branch was cut.
+        var fullBranch: String? = nil
         /// A separator between every pair of parts, never a bare space.
         var text: String { parts.joined(separator: RowText.metaSeparator) }
+        /// `text` with the cut branch put back, for VoiceOver.
+        var spokenText: String {
+            guard let fullBranch else { return text }
+            return (parts.dropLast() + [fullBranch]).joined(separator: RowText.metaSeparator)
+        }
     }
 
     /// harness · model · folder · branch. The harness is always there; the model when known.
@@ -215,24 +222,95 @@ enum RowText {
         return parts
     }
 
-    /// The title always wins its line. The full meta goes beside it when both fit; else the branch
-    /// goes, then the folder; if `harness · model` still does not fit beside the title, the meta
-    /// moves to its own line under it (again dropping branch, then folder, only to fit that line).
-    /// The harness, model, and a folder needed to distinguish paths are never dropped. When even the
-    /// meta's own line cannot hold that folder whole, `compactFolder` (`first/…/last`) stands in for
-    /// it, so the cut falls inside the folder label and not across the line.
-    /// `width` is the text column; the measures give
-    /// the drawn width of a string in the title's and the meta's fonts.
+    /// A cut branch keeps at least this many characters, so `detached 1a2b3c4` is never cut.
+    static let branchFloor = 16
+
+    /// `feat/x #27 draft`: the branch and the pull request label are one part.
+    static func branchPart(branch: String?, pullRequest: String?) -> String? {
+        let pieces = [branch, pullRequest].compactMap { $0 }.filter { !$0.isEmpty }
+        return pieces.isEmpty ? nil : pieces.joined(separator: " ")
+    }
+
+    /// The title always wins its line. With no branch and no pull request: the full meta goes beside
+    /// it when both fit; else the branch goes, then the folder; if `harness · model` still does not
+    /// fit beside the title, the meta moves to its own line under it (again dropping branch, then
+    /// folder, only to fit that line). A folder needed to distinguish paths is never dropped; when
+    /// the meta's own line cannot hold it whole, `compactFolder` (`first/…/last`) stands in for it.
+    ///
+    /// A row with a branch or pull request protects them instead: the model goes first, then the
+    /// branch is cut in its middle (never under `branchFloor`), then the folder compacts. The
+    /// harness, the folder, the pull request label and a detached label are never dropped or cut.
+    /// `width` is the text column; the measures give the drawn width of a string in the title's and
+    /// the meta's fonts.
     static func metaPlan(title: String, harness: String, model: String?, folder: String?, branch: String?,
-                         keepsFolder: Bool = false, compactFolder: String? = nil, width: CGFloat,
-                         measureTitle: (String) -> CGFloat,
+                         pullRequest: String? = nil, keepsFolder: Bool = false, compactFolder: String? = nil,
+                         width: CGFloat, measureTitle: (String) -> CGFloat,
                          measureMeta: (String) -> CGFloat) -> MetaPlan {
-        let full = metaParts(harness: harness, model: model, folder: folder, branch: branch)
+        guard branchPart(branch: branch, pullRequest: pullRequest) != nil else {
+            return plainPlan(title: title, harness: harness, model: model, folder: folder,
+                             keepsFolder: keepsFolder, compactFolder: compactFolder, width: width,
+                             measureTitle: measureTitle, measureMeta: measureMeta)
+        }
+        let fullFolder = keepsFolder ? folder : nil
+        let branch = branch.flatMap { $0.isEmpty ? nil : $0 }
+        func parts(model: String?, folder: String?, branch: String?) -> [String] {
+            metaParts(harness: harness, model: model, folder: folder,
+                      branch: branchPart(branch: branch, pullRequest: pullRequest))
+        }
+        func fits(_ parts: [String]) -> Bool { measureMeta(parts.joined(separator: metaSeparator)) <= width }
+
+        var whole = [parts(model: model, folder: folder, branch: branch)]
+        let noModel = parts(model: nil, folder: folder, branch: branch)
+        if noModel != whole[0] { whole.append(noModel) }
+
+        let titleWidth = measureTitle(title)
+        for p in whole where titleWidth + metaGap + measureMeta(p.joined(separator: metaSeparator)) <= width {
+            return MetaPlan(parts: p, placement: .inline, fullFolder: fullFolder)
+        }
+        for p in whole where fits(p) { return MetaPlan(parts: p, placement: .below, fullFolder: fullFolder) }
+
+        /// The longest cut of the branch that fits the line, or nil when not even the floor does.
+        func cut(folder: String?) -> MetaPlan? {
+            guard let branch, branch.count > branchFloor else { return nil }
+            func attempt(_ limit: Int) -> [String] {
+                parts(model: nil, folder: folder, branch: truncateMiddle(branch, limit: limit))
+            }
+            guard fits(attempt(branchFloor)) else { return nil }
+            var low = branchFloor, high = branch.count - 1
+            while low < high {
+                let mid = (low + high + 1) / 2
+                if fits(attempt(mid)) { low = mid } else { high = mid - 1 }
+            }
+            return MetaPlan(parts: attempt(low), placement: .below, fullFolder: fullFolder,
+                            fullBranch: branchPart(branch: branch, pullRequest: pullRequest))
+        }
+        if let plan = cut(folder: folder) { return plan }
+
+        var last = folder
+        if keepsFolder, let compactFolder {
+            let compact = parts(model: nil, folder: compactFolder, branch: branch)
+            if fits(compact) { return MetaPlan(parts: compact, placement: .below, fullFolder: fullFolder) }
+            if let plan = cut(folder: compactFolder) { return plan }
+            last = compactFolder
+        }
+        // Nothing fits: the branch at its floor, and the view's middle truncation takes the rest.
+        guard let branch, branch.count > branchFloor else {
+            return MetaPlan(parts: parts(model: nil, folder: last, branch: branch), placement: .below, fullFolder: fullFolder)
+        }
+        return MetaPlan(parts: parts(model: nil, folder: last, branch: truncateMiddle(branch, limit: branchFloor)),
+                        placement: .below, fullFolder: fullFolder,
+                        fullBranch: branchPart(branch: branch, pullRequest: pullRequest))
+    }
+
+    private static func plainPlan(title: String, harness: String, model: String?, folder: String?,
+                                  keepsFolder: Bool, compactFolder: String?, width: CGFloat,
+                                  measureTitle: (String) -> CGFloat,
+                                  measureMeta: (String) -> CGFloat) -> MetaPlan {
+        let full = metaParts(harness: harness, model: model, folder: folder, branch: nil)
         let fullFolder = keepsFolder ? folder : nil
         let essential = metaParts(harness: harness, model: model, folder: fullFolder, branch: nil)
         var choices = [full]
-        for dropped in [metaParts(harness: harness, model: model, folder: folder, branch: nil), essential]
-        where dropped != choices.last { choices.append(dropped) }
+        if essential != full { choices.append(essential) }
 
         let titleWidth = measureTitle(title)
         for parts in choices {

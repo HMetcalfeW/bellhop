@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -60,9 +61,8 @@ final class CodexRPC {
         hardDeadline = Date().addingTimeInterval(overall)
         process.executableURL = codex
         process.arguments = ["app-server"]
-        var env = ProcessInfo.processInfo.environment
-        env["CODEX_HOME"] = home.path
-        process.environment = env
+        process.environment = ChildEnvironment.codexAppServer(
+            from: ProcessInfo.processInfo.environment, codexHome: home.path)
         process.currentDirectoryURL = home
         process.standardInput = toChild
         process.standardOutput = fromChild

@@ -101,12 +101,38 @@ import Testing
 
     @Test func modifiedKeysAreIgnored() {
         let rig = Rig()
+        rig.c.refreshPointer()
         for flags: NSEvent.ModifierFlags in [.command, .shift, .option] {
             rig.c.key(keyCode: KeyPolicy.down, characters: nil, modifiers: flags)
             rig.c.key(keyCode: KeyPolicy.returnKey, characters: "\r", modifiers: flags)
             rig.c.key(keyCode: 18, characters: "1", modifiers: flags)
         }
         #expect(rig.c.ui.hovered == nil && rig.jumps.ids.isEmpty)
+    }
+
+    @Test func aControllerBuiltInATestNeverReadsTheMachinesCursor() {
+        _ = TestEnv.support
+        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+        #expect(c.pointerLocation() == NSPoint(x: -5000, y: -5000))
+    }
+
+    @Test func aPointerOverARowHoversItAndModifiedKeysDoNotMoveOrActivateIt() throws {
+        let rig = Rig()
+        func rowRect() -> CGRect? { rig.c.ui.targets.first { $0.target == .jump("only") }?.rect }
+        let deadline = Date().addingTimeInterval(3)
+        while rowRect() == nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        let row = try #require(rowRect())
+        let frame = rig.panel.frame
+        rig.c.pointerLocation = { NSPoint(x: frame.minX + row.midX, y: frame.maxY - row.midY) }
+        rig.c.refreshPointer()
+        #expect(rig.c.ui.hovered == .jump("only"), "the pointer, not the keyboard, lit the row")
+        for flags: NSEvent.ModifierFlags in [.command, .shift, .option] {
+            rig.c.key(keyCode: KeyPolicy.down, characters: nil, modifiers: flags)
+            rig.c.key(keyCode: KeyPolicy.returnKey, characters: "\r", modifiers: flags)
+            rig.c.key(keyCode: 18, characters: "1", modifiers: flags)
+        }
+        #expect(rig.c.ui.hovered == .jump("only") && rig.jumps.ids.isEmpty)
     }
 
     @Test func escInTheFinderClosesTheFinderThenTheIsland() {
