@@ -39,7 +39,7 @@ import Testing
         #expect(InteractionPolicy.click(input(.peek, target: row, since: 0.1)) == .none)
     }
 
-    @Test(arguments: [IslandTarget.jump("a"), .resume("b"), .installHooks, .showMore, .historyToggle, .dismiss("a"), .settings(.open)])
+    @Test(arguments: [IslandTarget.jump("a"), .resume("b"), .settings(.openHooks), .showMore, .historyToggle, .dismiss("a"), .settings(.open)])
     func everyRowKindPerformsAfterTheGuard(target: IslandTarget) {
         #expect(InteractionPolicy.click(input(.expanded, target: target, since: 0.3)) == .perform(target))
         #expect(InteractionPolicy.click(input(.expanded, target: target, since: nil)) == .perform(target))

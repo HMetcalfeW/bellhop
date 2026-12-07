@@ -22,6 +22,8 @@ enum Paths {
 @Observable
 final class SessionStore {
     private(set) var sessions: [String: AgentSession] = [:]
+    private(set) var liveHookAgents: Set<HookAgent> = []
+    @ObservationIgnored private var hookReceiptRevisions: [HookAgent: Int] = [:]
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
@@ -38,6 +40,8 @@ final class SessionStore {
     @ObservationIgnored private var shellMisses: [String: [String: Int]] = [:]
     /// Removed by the user. Hidden until a prompt, a session start or a tool call says it is in use again.
     @ObservationIgnored private var dismissed: Set<String> = []
+    /// A delayed hook from the previous lifetime must not recreate an explicitly ended session.
+    @ObservationIgnored private var endedSessions: [String: EndedSession] = [:]
     /// Per Codex session, the exact TUI process (pid and start time) a sweep first matched to it.
     /// From then on that process is the only evidence of the session being alive.
     @ObservationIgnored private var tuiPins: [String: CodexTerminals.Identity] = [:]
@@ -53,6 +57,12 @@ final class SessionStore {
     @ObservationIgnored private var sweeping = false
     /// What the Codex TUI check reads; tests replace it.
     @ObservationIgnored var codexSources: CodexTerminals.Sources = .live
+    /// Codex's thread records, for rows made from a running TUI that has sent no hook. Nil (the
+    /// default, so tests never read the real `~/.codex`) turns that discovery off.
+    @ObservationIgnored var codexThreads: CodexDiscovery.Threads?
+    /// TUI processes that already made a row. One process makes at most one, so a row removed while
+    /// its process runs (superseded by `/new`, say) is not made again at the next sweep.
+    @ObservationIgnored private var discovered: Set<CodexTerminals.Identity> = []
 
     // Store access, scheduling, and result delivery share the caller's UI thread. Workers
     // receive value snapshots only; never read observable state from the utility queue.
@@ -74,6 +84,13 @@ final class SessionStore {
     @ObservationIgnored private var originatorRevision: [String: Int] = [:]
     @ObservationIgnored private var pendingDetails: [String: Int] = [:]
 
+    private struct EndedSession {
+        static let attentionLifetime: TimeInterval = 15
+        let at: Date
+        var suspended: AgentSession.SuspendedAttention?
+        let suspendedUntil: Date
+    }
+
     init(metadataWork: @escaping (@escaping () -> Void) -> Void = { SessionStore.metadataQueue.async(execute: $0) },
          metadataDelivery: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
         self.metadataWork = metadataWork
@@ -94,13 +111,19 @@ final class SessionStore {
     func ingest(_ envelope: [String: Any], replay: Bool = false) {
         guard let ev = envelope["event"] as? [String: Any],
               let id = ev["session_id"] as? String, !id.isEmpty,
-              let name = ev["hook_event_name"] as? String
+              let name = ev["hook_event_name"] as? String, !name.isEmpty
         else { return }
         let ts = Date(timeIntervalSince1970: (envelope["ts"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
 
+        if let ended = endedSessions[id], ts < ended.at { return }
         if name == "SessionEnd" {
+            if let session = sessions[id], ts < session.lastSessionStartAt { return }
+            let suspended = replay || restored.contains(id) ? nil : sessions[id]?.suspendAttention(after: ts)
+            endedSessions[id] = EndedSession(at: ts, suspended: suspended,
+                                            suspendedUntil: Date().addingTimeInterval(EndedSession.attentionLifetime))
             dismissed.remove(id)
             remove(id)
+            if !replay { recordHookReceipt(envelope) }
             return
         }
         if dismissed.contains(id) {
@@ -112,9 +135,16 @@ final class SessionStore {
             dismissed.remove(id)
         }
 
-        var s = sessions[id] ?? AgentSession(id: id, at: ts)
-        if ts < s.updatedAt {  // hooks can race; drop stale ones
-            if name == "SubagentStop" { endOvertakenSubagent(&s, ev) }
+        var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
+        if ts < s.updatedAt {
+            let old = s.phase
+            let applied = s.applyOvertakenAttention(name, ev, at: ts)
+            let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
+            guard applied != .ignored || recoveredAttention else { return }
+            if !replay, applied == .applied || recoveredAttention { recordHookReceipt(envelope) }
+            sessions[id] = s
+            if !replay, !recoveredAttention, !restored.contains(id), old != s.phase { onTransition?(s, old) }
             return
         }
         metadataRevision += 1
@@ -122,12 +152,19 @@ final class SessionStore {
         let old = s.phase
         let oldCwd = s.cwd
 
-        if let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 { s.pid = pid }
-        if let tty = envelope["tty"] as? String, !tty.isEmpty { s.tty = tty }
+        // The shared Codex daemon reports its own pid and no tty; that never replaces a TUI a sweep bound.
+        let hookTTY = (envelope["tty"] as? String) ?? ""
+        if !hookTTY.isEmpty {
+            let real = !hookTTY.allSatisfy { $0 == "?" }
+            if real || !s.tuiBound { s.tty = hookTTY }
+            if real { s.tuiBound = false }
+        }
+        if !s.tuiBound, let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 { s.pid = pid }
         if let env = envelope["env"] as? [String: String], !env.isEmpty { s.env = env }
         if let agent = envelope["agent"] as? String { s.agent = agent }
 
         s.apply(name, ev, at: ts)
+        let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
 
         if s.cwd != oldCwd {
             s.branch = nil
@@ -156,10 +193,44 @@ final class SessionStore {
         }
 
         sessions[id] = s
-        if replay { restored.insert(id) } else { restored.remove(id) }
+        if replay {
+            restored.insert(id)
+        } else {
+            restored.remove(id)
+            recordHookReceipt(envelope)
+        }
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
                         transcriptPath: ev["transcript_path"] as? String)
-        if !replay, old != s.phase { onTransition?(s, old) }
+        if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
+    }
+
+    /// Keep following live hooks while a newer lifetime's SessionStart is still in flight.
+    private func attentionAtResume(id: String, event: String, fields: [String: Any], at ts: Date,
+                                   session: AgentSession) -> AgentSession.SuspendedAttention? {
+        guard var ended = endedSessions[id] else { return nil }
+        if Date() >= ended.suspendedUntil { ended.suspended = nil }
+        if event == "SessionStart", fields["source"] as? String != "compact", ts >= session.lastSessionStartAt {
+            endedSessions[id] = nil
+            return ended.suspended
+        }
+        ended.suspended?.observe(event, fields, at: ts)
+        endedSessions[id] = ended
+        return nil
+    }
+
+    private func recordHookReceipt(_ envelope: [String: Any]) {
+        guard envelope["synthetic"] as? Bool != true,
+              let name = envelope["agent"] as? String, let agent = HookAgent(rawValue: name) else { return }
+        hookReceiptRevisions[agent, default: 0] += 1
+        if !liveHookAgents.contains(agent) { liveHookAgents.insert(agent) }
+    }
+
+    func hookReceiptRevision(for agent: HookAgent) -> Int { hookReceiptRevisions[agent] ?? 0 }
+
+    /// Keep an event that arrived while the hook command was running.
+    func resetHookReceipt(for agent: HookAgent, ifUnchangedSince revision: Int) {
+        guard hookReceiptRevision(for: agent) == revision, liveHookAgents.contains(agent) else { return }
+        liveHookAgents.remove(agent)
     }
 
     private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, transcriptPath: String?) {
@@ -229,22 +300,21 @@ final class SessionStore {
         }
     }
 
-    /// How long a deferred jump waits for origin metadata before it goes ahead without it.
+    /// How long a deferred jump waits for routing metadata before it goes ahead without it.
     @ObservationIgnored var jumpDeferralLimit: TimeInterval = 1
 
-    /// Wait behind already submitted origin metadata before choosing a Codex jump route.
+    /// Wait behind already submitted origin or launch-directory metadata before a Codex jump.
     /// The fence performs no I/O and cancels if the session was replaced in the meantime. If the
     /// metadata queue has not got there within `jumpDeferralLimit`, the jump goes ahead with
     /// what is known, so a click is never swallowed by a slow lookup.
     func deferJumpIfNeeded(_ id: String, completion: @escaping (AgentSession) -> Void) -> Bool {
-        guard let session = sessions[id], session.agent == "codex", session.originator == nil,
-              pendingDetails[id] != nil, let context = titleContexts[id] else { return false }
+        guard let session = sessions[id], needsJumpMetadata(session), let context = titleContexts[id] else { return false }
         let deliver = metadataDelivery
         let settled = Flag()
         let finish: (SessionStore?) -> Void = { store in
             guard !settled.value else { return }
             settled.value = true
-            guard let store, store.titleContexts[id] == context, let current = store.sessions[id] else { return }
+            guard let store, store.titleContexts[id] == context, let current = store.sessionForJump(id) else { return }
             completion(current)
         }
         metadataWork { [weak self] in
@@ -254,18 +324,20 @@ final class SessionStore {
         return true
     }
 
-    private final class Flag: @unchecked Sendable { var value = false }
-
-    /// A subagent's `SubagentStop` comes from its own loop and can arrive after the main thread's
-    /// `Stop`, whose snapshot still lists it. Dropping it would leave the session held at working
-    /// with no sound until the subagent expires, so it is applied even though it is older.
-    private func endOvertakenSubagent(_ s: inout AgentSession, _ ev: [String: Any]) {
-        guard let agent = AgentSession.agentID(ev), let id = ev["session_id"] as? String else { return }
-        let old = s.phase
-        guard s.endSubagent(agent) else { return }
-        sessions[id] = s
-        if !restored.contains(id), old != s.phase { onTransition?(s, old) }
+    /// Routing metadata can settle while a prepared jump waits for an earlier focus action.
+    func sessionForJump(_ id: String) -> AgentSession? {
+        guard var session = sessions[id] else { return nil }
+        session.jumpMetadataPending = needsJumpMetadata(session)
+        return session
     }
+
+    private func needsJumpMetadata(_ session: AgentSession) -> Bool {
+        guard session.agent == CodexHistory.agent, pendingDetails[session.id] != nil else { return false }
+        return session.originator == nil
+            || (session.origin == .cli && (session.launchCwd ?? "").isEmpty)
+    }
+
+    private final class Flag: @unchecked Sendable { var value = false }
 
     func loadSpool() {
         let files = (try? FileManager.default.contentsOfDirectory(at: Paths.spool, includingPropertiesForKeys: nil)) ?? []
@@ -370,17 +442,27 @@ final class SessionStore {
     func sweepCodexTerminals(now: Date = Date()) {
         guard !sweeping else { return }
         let tracked = sessions.values.filter(Liveness.tracksTUI)
-        guard !tracked.isEmpty else { return }
+        let threads = codexThreads
+        guard !tracked.isEmpty || threads != nil else { return }
         let probes = tracked.map {
             CodexTerminals.Probe(id: $0.id, cwd: $0.tuiCwd, alsoIn: $0.otherTuiCwds, origin: $0.origin, pinned: tuiPins[$0.id],
                                  fresh: !tuiSwept.contains($0.id) && isFresh($0, now: now), creator: tuiCreators[$0.id])
         }
         let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
+        let taken = Set(sessions.keys.map { $0.lowercased() }).union(dismissed.map { $0.lowercased() })
+        let handled = discovered
         let sources = codexSources
         let deliver = metadataDelivery
         sweeping = true
         metadataWork {
-            let swept = CodexTerminals.sweep(probes, sources: sources)
+            // One read of the process table answers both the liveness check and the discovery.
+            let processes = sources.processes()
+            let swept = processes.map { CodexTerminals.sweep(probes, processes: $0) }
+            let found = processes.flatMap { table in
+                threads.map { CodexDiscovery.discover(processes: table, taken: taken, handled: handled, threads: $0) }
+            } ?? []
+            let table = Dictionary((processes ?? []).map { ($0.identity, $0.tty) },
+                                   uniquingKeysWith: { first, _ in first })
             deliver { [weak self] in
                 self?.sweeping = false
                 guard let swept else {
@@ -388,25 +470,32 @@ final class SessionStore {
                     for id in stamps.keys { self?.tuiMisses[id] = nil }
                     return
                 }
-                self?.applySweep(swept, probes: probes, stamps: stamps, now: now)
+                self?.applySweep(swept, probes: probes, stamps: stamps, now: now, ttys: table)
+                self?.addDiscovered(found, present: Set(table.keys), now: now)
             }
         }
     }
 
     private func applySweep(_ swept: CodexTerminals.Sweep, probes: [CodexTerminals.Probe], stamps: [String: Date],
-                            now: Date) {
+                            now: Date, ttys: [CodexTerminals.Identity: String]) {
+        let probed = Dictionary(uniqueKeysWithValues: probes.map { ($0.id, $0) })
         for (id, stamp) in stamps {
-            // An event since the look began says the session is in use.
-            guard let s = sessions[id], s.updatedAt == stamp, let verdict = swept.verdicts[id] else {
+            // An event since the look began says the session is in use, and so does corrected
+            // metadata: launch details can arrive without a newer event, and a verdict reached from
+            // the old directory or origin says nothing about the session as it is now.
+            guard let s = sessions[id], s.updatedAt == stamp, let verdict = swept.verdicts[id],
+                  let probe = probed[id], s.tuiCwd == probe.cwd, s.otherTuiCwds == probe.alsoIn,
+                  s.origin == probe.origin else {
                 tuiMisses[id] = nil
                 continue
             }
             tuiSwept.insert(id)
             if let creator = swept.creators[id] { tuiCreators[id] = creator }
             switch verdict {
-            case .matched(let identity, _):
+            case .matched(let identity, let exact):
                 tuiPins[id] = identity
                 tuiMisses[id] = nil
+                if exact, let tty = ttys[identity] { bind(id, to: identity, tty: tty) }
             case .alive:
                 tuiMisses[id] = nil
             case .seen:
@@ -420,6 +509,45 @@ final class SessionStore {
             }
         }
         removeSupersededThreads(swept, probes: probes, stamps: stamps)
+    }
+
+    /// Gives a row the terminal and pid of the TUI that holds its thread, so a jump finds the right
+    /// tab; a hook from the shared daemon reports neither. Only a row with no terminal of its own.
+    private func bind(_ id: String, to tui: CodexTerminals.Identity, tty: String) {
+        guard var row = sessions[id], Liveness.tracksTUI(row), row.pid != tui.pid || row.tty != tty || !row.tuiBound
+        else { return }
+        row.pid = tui.pid
+        row.tty = tty
+        row.tuiBound = true
+        sessions[id] = row
+    }
+
+    /// Makes a row for each TUI the sweep found holding a thread that has none. The row is pinned
+    /// to that process, so it goes when the process does (see `applySweep`). Silent, and its time is
+    /// the process's start, so no hook that follows can look older than the row.
+    private func addDiscovered(_ found: [CodexDiscovery.Found], present: Set<CodexTerminals.Identity>, now: Date) {
+        discovered.formIntersection(present)
+        for item in found {
+            let id = item.record.id, proc = item.proc
+            guard sessions[id] == nil, !dismissed.contains(id) else { continue }
+            var s = AgentSession(id: id, at: proc.started)
+            s.agent = CodexHistory.agent
+            s.cwd = item.record.cwd.isEmpty ? proc.cwd : item.record.cwd
+            s.foundTitle = item.record.title
+            s.firstPrompt = item.record.firstPrompt
+            s.pid = proc.pid
+            s.tty = proc.tty
+            s.tuiBound = true
+            s.setPhase(.idle, at: proc.started)
+            metadataRevision += 1
+            sessions[id] = s
+            tuiPins[id] = proc.identity
+            tuiSwept.insert(id)
+            discovered.insert(proc.identity)
+            titleContexts[id] = UUID()
+            branchRequests[id] = UUID()
+            refreshMetadata(s, revision: metadataRevision, branch: true, title: true, transcriptPath: nil)
+        }
     }
 
     /// Whether the thread was made just now: this first sighting falls within the start window of
@@ -493,6 +621,10 @@ final class SessionStore {
     /// shells whose process is gone, then expire silent subagents. `descendants` lists the command lines under a pid.
     func prune(now: Date = Date(), alive: (Int32) -> Bool = Liveness.processExists,
                descendants: (Int32) -> [String] = ProcessTree.descendantCommands) {
+        endedSessions = endedSessions.filter { now.timeIntervalSince($0.value.at) <= Liveness.idleExpiry }
+        for id in endedSessions.keys where endedSessions[id]?.suspended != nil {
+            if let expires = endedSessions[id]?.suspendedUntil, now >= expires { endedSessions[id]?.suspended = nil }
+        }
         for (id, s) in sessions where Liveness.isGone(s, restored: restored.contains(id), now: now, alive: alive) {
             remove(id)
         }
@@ -559,6 +691,8 @@ enum Liveness {
     /// there is to go on.
     static func isGone(_ s: AgentSession, restored: Bool, now: Date,
                        alive: (Int32) -> Bool) -> Bool {
+        // A row bound to its TUI lives by the sweep, which watches that process.
+        if s.tuiBound { return false }
         let idle = now.timeIntervalSince(s.updatedAt) > idleExpiry
         if s.pid <= 0 { return idle }
         if !alive(s.pid) { return true }
@@ -570,10 +704,10 @@ enum Liveness {
         s.agent == CodexHistory.agent && !s.hasTerminal && s.origin == .vscode
     }
 
-    /// A Codex session whose life is its TUI: hooks ran in the shared daemon (no terminal), and
-    /// it is not the extension's.
+    /// A Codex session whose life is its TUI: hooks ran in the shared daemon (no terminal) or a
+    /// sweep bound the TUI's own terminal to it (`tuiBound`), and it is not the extension's.
     static func tracksTUI(_ s: AgentSession) -> Bool {
-        s.agent == CodexHistory.agent && !s.hasTerminal && s.origin != .vscode
+        s.agent == CodexHistory.agent && (!s.hasTerminal || s.tuiBound) && s.origin != .vscode
     }
 
     /// Sweeps in a row that must miss a pinned TUI before its session goes, like

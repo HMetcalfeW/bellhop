@@ -160,11 +160,11 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         rig.send("SubagentStart", sub("a1"))
         rig.send("Stop", snapshot(["a1"]))
         rig.later()
-        rig.send("PermissionRequest", ["agent_id": "a1", "agent_type": "Explore", "tool_name": "Bash",
-                                       "tool_input": ["command": "rm -rf build"]])
+        let request = askBash.merging(sub("a1")) { _, agentValue in agentValue }
+        rig.send("PermissionRequest", request)
         #expect(rig.played == ["Glass"])
         rig.later()
-        rig.send("PostToolUse", inside("a1", "Bash"))
+        rig.send("PostToolUse", request)
         rig.send("SubagentStop", sub("a1"))
         #expect(rig.played == ["Glass", "Tink"])
     }

@@ -2,6 +2,8 @@ import AppKit
 import BellhopSupport
 
 enum TaskLauncher {
+    typealias Deliver = (String, @escaping (Int32, String) -> Void) -> Void
+
     static var directory: URL { Paths.support.appendingPathComponent("launch", isDirectory: true) }
 
     static func command(hook: URL, id: UUID) -> String {
@@ -9,12 +11,16 @@ enum TaskLauncher {
     }
 
     static func start(_ spec: TaskLaunch, completion: @escaping (String?) -> Void) {
-        let hook = Paths.hookBinary
+        start(spec, hook: Paths.hookBinary, directory: directory, timeout: 15, deliver: openTerminal,
+              completion: completion)
+    }
+
+    static func start(_ spec: TaskLaunch, hook: URL, directory: URL, timeout: TimeInterval,
+                      deliver: Deliver, completion: @escaping (String?) -> Void) {
         guard FileManager.default.isExecutableFile(atPath: hook.path) else {
             completion("The Bellhop launcher is missing. Reinstall Bellhop and try again.")
             return
         }
-        let directory = self.directory
         let id: UUID
         do {
             id = try spec.publish(in: directory)
@@ -22,19 +28,77 @@ enum TaskLauncher {
             completion("Could not prepare the launch. Check the selected folder and try again.")
             return
         }
+        let launch = PendingLaunch(id: id, directory: directory, harness: spec.harness,
+                                   deadline: .now() + timeout, completion: completion)
+        deliver(command(hook: hook, id: id)) { [weak launch] status, output in
+            launch?.terminalFinished(status, output)
+        }
+        launch.poll()
+    }
+
+    private static func openTerminal(_ command: String, completion: @escaping (Int32, String) -> Void) {
         let running = !NSRunningApplication.runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty
-        let script = Jumper.resumeScript(Jumper.resumePlan(terminalRunning: running), command: command(hook: hook, id: id))
-        Run.detached(Jumper.osascript, ["-e", script]) { status, output in
-            if status != 0 {
-                TaskLaunch.discard(id, in: directory)
-                completion(output.contains("-1743") ? "Allow Bellhop to control Terminal in Automation settings."
-                           : "Could not open Terminal. Check that Terminal is available and try again.")
+        let script = Jumper.resumeScript(Jumper.resumePlan(terminalRunning: running), command: command)
+        Run.detached(Jumper.osascript, ["-e", script], completion: completion)
+    }
+
+    private final class PendingLaunch {
+        let id: UUID
+        let directory: URL
+        let harness: TaskHarness
+        let deadline: DispatchTime
+        var completion: ((String?) -> Void)?
+
+        init(id: UUID, directory: URL, harness: TaskHarness, deadline: DispatchTime,
+             completion: @escaping (String?) -> Void) {
+            self.id = id
+            self.directory = directory
+            self.harness = harness
+            self.deadline = deadline
+            self.completion = completion
+        }
+
+        func terminalFinished(_ status: Int32, _ output: String) {
+            // Terminal can fail while activating a window after handing off the command.
+            // If the helper already claimed it, only its acknowledgement can settle the launch.
+            guard completion != nil, status != 0, TaskLaunch.revoke(id, in: directory) else { return }
+            finish(output.contains("-1743") ? "Allow Bellhop to control Terminal in Automation settings."
+                   : "Could not open Terminal. Check that Terminal is available and try again.")
+        }
+
+        func poll() {
+            guard completion != nil else { return }
+            if let receipt = TaskLaunch.takeReceipt(for: id, in: directory) {
+                finish(message(for: receipt))
+            } else if DispatchTime.now() >= deadline {
+                let revoked = TaskLaunch.revoke(id, in: directory)
+                if let receipt = TaskLaunch.takeReceipt(for: id, in: directory) {
+                    finish(message(for: receipt))
+                } else {
+                    finish(revoked ? "Terminal didn’t start the launcher in time. Try again."
+                           : "Couldn’t confirm \(harness.name) started. Check Terminal before trying again.")
+                }
             } else {
-                completion(nil)
+                DispatchQueue.main.asyncAfter(deadline: min(.now() + .milliseconds(100), deadline)) { self.poll() }
             }
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + TaskLaunch.lifetime + 1) {
+
+        private func finish(_ message: String?) {
+            let reply = completion
+            completion = nil
             TaskLaunch.discard(id, in: directory)
+            reply?(message)
+        }
+
+        private func message(for receipt: TaskLaunch.Receipt) -> String? {
+            switch receipt {
+            case .started: nil
+            case .folder: "The selected folder is unavailable. Choose another folder."
+            case .prompt: "The prompt is invalid. Check it and try again."
+            case .request: "The launch request expired or could not be read. Try again."
+            case .missingCLI: "\(harness.name) CLI not found. Install it or add it to Terminal’s PATH."
+            case .executable: "Could not start \(harness.name). Check the CLI installation in Terminal."
+            }
         }
     }
 }

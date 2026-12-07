@@ -145,6 +145,147 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
+    @Test(arguments: [false, true])
+    func aPreviousSessionEndCannotRemoveAResumedSessionOrItsSpool(reverseDelivery: Bool) throws {
+        Paths.ensure()
+        let id = "resumed-\(UUID().uuidString)"
+        let file = try #require(Paths.spoolFile(id))
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(envelope("SessionStart", session: id, ts: 1))
+        let end = envelope("SessionEnd", session: id, ts: 2)
+        let reopen = envelope("SessionStart", session: id, ts: 3, extra: ["source": "resume"])
+        let permission = envelope("PermissionRequest", session: id, ts: 4,
+                                  extra: ["tool_name": "Bash", "tool_use_id": "waiting"])
+        if reverseDelivery {
+            try Data("{}".utf8).write(to: file)
+            for event in [permission, reopen, end] { store.ingest(event) }
+        } else {
+            store.ingest(end)
+            try Data("{}".utf8).write(to: file)
+            for event in [reopen, permission] { store.ingest(event) }
+        }
+        #expect(store.sessions[id]?.phase == .attention)
+        #expect(store.sessions[id]?.updatedAt == at(4))
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func lateWorkAndCompactionDoNotPreventTheCurrentSessionEnding() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let id = "late-work"
+        store.ingest(envelope("SessionStart", session: id, ts: 1))
+        store.ingest(envelope("SessionStart", session: id, ts: 3, extra: ["source": "compact"]))
+        store.ingest(envelope("PostToolUse", session: id, ts: 4))
+        store.ingest(envelope("SessionEnd", session: id, ts: 2))
+        #expect(store.sessions[id] == nil)
+    }
+
+    @Test func delayedResumeRecoversOnlyThePendingRequestsFromItsLifetime() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var alerts = 0
+        store.onTransition = { session, _ in if session.phase == .attention { alerts += 1 } }
+        let id = "late-resume-start"
+        store.ingest(envelope("SessionStart", session: id, ts: 1))
+        for (timestamp, toolID) in [(1.5, "prior"), (2.5, "before-resume"), (4, "newer")] {
+            store.ingest(envelope("PermissionRequest", session: id, ts: timestamp,
+                                  extra: ["tool_name": "Bash", "tool_use_id": toolID, "tool_input": ["command": toolID]]))
+        }
+        store.ingest(envelope("SessionEnd", session: id, ts: 2))
+        #expect(store.sessions[id] == nil)
+
+        store.ingest(envelope("SessionStart", session: id, ts: 3, extra: ["source": "resume"]))
+        #expect(store.sessions[id]?.attention?.detail == "newer")
+        #expect(store.sessions[id]?.updatedAt == at(4))
+        store.ingest(envelope("PostToolUse", session: id, ts: 5,
+                              extra: ["tool_name": "Bash", "tool_use_id": "newer"]))
+        #expect(store.sessions[id]?.attention == nil)
+        #expect(alerts == 1)
+    }
+
+    enum ResumeDelivery: CaseIterable { case chronological, beforeInterveningHooks, afterInterveningHooks }
+    enum InterveningHooks: CaseIterable { case none, independentRequest, completedRequest, reset }
+
+    @Test(arguments: ResumeDelivery.allCases, InterveningHooks.allCases)
+    func resumedRequestsSurviveIndependentHooksAndRespectCompletions(
+        delivery: ResumeDelivery, intervening: InterveningHooks
+    ) {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let id = "resume-intervening"
+        func send(_ name: String, at ts: Double, extra: [String: Any] = [:]) {
+            store.ingest(envelope(name, session: id, ts: ts, extra: extra))
+        }
+        func prompt(_ toolID: String, event: String, at ts: Double) {
+            send(event, at: ts, extra: [
+                "tool_name": "Bash", "tool_use_id": toolID, "tool_input": ["command": toolID],
+            ])
+        }
+        func resume() { send("SessionStart", at: 3, extra: ["source": "resume"]) }
+
+        send("SessionStart", at: 1)
+        if delivery == .chronological {
+            send("SessionEnd", at: 2)
+            resume()
+            prompt("A", event: "PermissionRequest", at: 4)
+        } else {
+            prompt("A", event: "PermissionRequest", at: 4)
+            send("SessionEnd", at: 2)
+            #expect(store.sessions[id] == nil)
+            if delivery == .beforeInterveningHooks { resume() }
+        }
+
+        switch intervening {
+        case .none: break
+        case .independentRequest:
+            prompt("B", event: "PermissionRequest", at: 5)
+        case .completedRequest:
+            prompt("A", event: "PostToolUse", at: 5)
+            prompt("B", event: "PermissionRequest", at: 6)
+        case .reset:
+            send("UserPromptSubmit", at: 5)
+            prompt("B", event: "PermissionRequest", at: 6)
+        }
+        if delivery == .afterInterveningHooks { resume() }
+
+        if intervening != .none {
+            #expect(store.sessions[id]?.attention?.detail == "B")
+            prompt("B", event: "PostToolUse", at: 7)
+        }
+        let aSurvives = intervening == .none || intervening == .independentRequest
+        #expect(store.sessions[id]?.attention?.detail == (aSurvives ? "A" : nil))
+        prompt("A", event: "PostToolUse", at: 8)
+        #expect(store.sessions[id]?.attention == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func replayDoesNotRecoverSuspendedAttention(replayStart: Bool) {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let id = "resume-replay"
+        store.ingest(envelope("SessionStart", session: id, ts: 1), replay: !replayStart)
+        store.ingest(envelope("PermissionRequest", session: id, ts: 4,
+                              extra: ["tool_name": "Bash", "tool_use_id": "waiting"]), replay: !replayStart)
+        store.ingest(envelope("SessionEnd", session: id, ts: 2))
+        store.ingest(envelope("SessionStart", session: id, ts: 3), replay: replayStart)
+        #expect(store.sessions[id]?.phase == .idle)
+        #expect(store.sessions[id]?.attention == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func newerStartOrExpiredSnapshotDoesNotRecoverSuspendedAttention(expired: Bool) {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let start = Date()
+        let id = "old-suspended-attention"
+        func send(_ name: String, at offset: Double, extra: [String: Any] = [:]) {
+            var value = envelope(name, session: id, extra: extra)
+            value["ts"] = start.timeIntervalSince1970 + offset
+            store.ingest(value)
+        }
+        send("SessionStart", at: 1)
+        send("PermissionRequest", at: 4, extra: ["tool_name": "Bash", "tool_use_id": "waiting"])
+        send("SessionEnd", at: 2)
+        if expired { store.prune(now: start.addingTimeInterval(30)) }
+        send("SessionStart", at: expired ? 3 : 5, extra: ["source": "resume"])
+        #expect(store.sessions[id]?.attention == nil)
+    }
+
     @Test func loadSpoolReplaysWithoutTransitionsAndPrunesDead() throws {
         Paths.ensure()
         let alive = "alive-\(UUID().uuidString)"

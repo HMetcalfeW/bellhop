@@ -152,6 +152,20 @@ import Testing
         #expect(taller.height == p.height + 13)
     }
 
+    @Test func buildingWithoutADisplayPreservesTheInitialGeometry() throws {
+        let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks())
+        controller.layoutScreens = { ([], nil) }
+        let notch = CGSize(width: 232, height: 38)
+        controller.ui.notch = notch
+        controller.ui.hasNotch = true
+
+        controller.buildWindow()
+
+        let panel = try #require(controller.islandPanel)
+        #expect(panel.frame == CGRect(x: 0, y: 0, width: 200, height: 32))
+        #expect(controller.ui.notch == notch && controller.ui.hasNotch)
+    }
+
     @Test func hoveringDoesNotChangeTheHitRect() {
         let sessions = store(3).ordered
         let ui = IslandUI()

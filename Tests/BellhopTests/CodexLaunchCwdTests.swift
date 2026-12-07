@@ -29,16 +29,11 @@ private func movedSession(launchCwd: String? = launchDir, cwd: String = worktree
     return s
 }
 
-private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> JumpIO {
+private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> JumpIO {
     var io = rec.io
-    let sources = CodexTerminals.Sources(processes: { procs }, parents: { [:] }, appBundle: { _ in nil },
-                                         environment: { _ in ["__CFBundleIdentifier": "com.apple.Terminal"] })
-    io.locateCodex = { id, cwd, lookup, done in
-        done(CodexTerminals.locate(threadID: id, cwd: cwd, lookup: lookup, sources: sources))
-    }
-    io.codexNearby = { id, cwd, done in
-        done(CodexTerminals.nearbyTerminals(threadID: id, cwd: cwd, sources: sources))
-    }
+    let sources = codexProcessFixture(procs)
+    io.findLiveCodex = { session, done in done(CodexTerminals.jumpMatch(for: session, sources: sources)) }
+    io.findCodexByProof = { id, done in done(CodexTerminals.proofMatch(threadID: id, sources: sources)) }
     return io
 }
 
@@ -106,16 +101,145 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(rec.untouched)
     }
 
+    @Test(arguments: [launchDir, worktree])
+    func twoTUIsInTheStartWindowNeverFocusOrResume(_ otherDirectory: String) {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        var outcomes: [JumpIssue?] = []
+        let procs = [tui(70, start: -4), tui(71, start: -1, cwd: otherDirectory)]
+        let io = realIO(rec, procs)
+        Jumper.jump(to: movedSession(), io: io) { outcomes.append($0) }
+        Jumper.resumeClosed(movedSession(), io: io) { outcomes.append($0) }
+        #expect(outcomes == [.codexTabNotFound, .codexTabNotFound])
+        #expect(rec.untouched)
+    }
+
+    @Test(arguments: [false, true])
+    func uniqueProofAnywhereWinsOverTwoWindowMatches(_ viaRollout: Bool) throws {
+        let rec = JumpRecorder()
+        let argv = viaRollout ? ["codex"] : ["codex", "resume", thread]
+        var proven = tui(72, start: -3600, cwd: "/elsewhere", argv: argv)
+        if viaRollout { proven.openFiles = ["/rollout-fixture-\(thread).jsonl"] }
+        let procs = [tui(70, start: -4), tui(71, start: -1, cwd: worktree), proven]
+        Jumper.jump(to: movedSession(), io: realIO(rec, procs))
+        try #require(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("/dev/ttys72"))
+        #expect(rec.traces.contains { $0.contains("match=exact") })
+    }
+
+    @Test func conflictingProofPreventsLiveJumpAndBothResumePaths() {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        let named = tui(70, start: -3600, argv: ["codex", "resume", thread])
+        var holder = tui(71, start: -100, cwd: "/elsewhere")
+        holder.openFiles = ["/rollout-fixture-\(thread).jsonl"]
+        let io = realIO(rec, [named, holder])
+        var outcomes: [JumpIssue?] = []
+        let s = movedSession()
+        Jumper.jump(to: s, io: io) { outcomes.append($0) }
+        Jumper.resumeClosed(s, io: io) { outcomes.append($0) }
+        let history = HistoryEntry(id: thread, agent: "codex", cwd: worktree, title: "", lastActive: t0, origin: .cli)
+        Jumper.resume(history, io: io) { outcomes.append($0) }
+        #expect(outcomes == [.codexTabNotFound, .codexTabNotFound, .codexTabNotFound])
+        #expect(rec.untouched)
+    }
+
+    @Test func duplicateRecordsAndBothProofTypesForOneTUIStillCountAsOne() {
+        var owner = tui(70, start: 0, argv: ["codex", "resume", thread])
+        owner.openFiles = ["/rollout-fixture-\(thread).jsonl"]
+        let sources = codexProcessFixture([owner, owner])
+        let found = CodexTerminals.Terminal(pid: 70, tty: "ttys70", bundle: "com.apple.Terminal",
+                                            env: ["__CFBundleIdentifier": "com.apple.Terminal"])
+        #expect(CodexTerminals.jumpMatch(for: movedSession(), sources: sources) == .found(found, evidence: .exact))
+    }
+
+    @Test(arguments: [[], [tui(70, start: -3600)], [tui(70, start: -4, cwd: worktree)]])
+    func unreadableDirectoryCanPreventBothAJumpAndASecondResume(_ known: [CodexTerminals.Proc]) {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        let unknown = tui(71, start: -1, cwd: "")
+        let io = realIO(rec, known + [unknown])
+        var outcomes: [JumpIssue?] = []
+        let s = movedSession()
+        Jumper.jump(to: s, io: io) { outcomes.append($0) }
+        Jumper.resumeClosed(s, io: io) { outcomes.append($0) }
+        #expect(outcomes == [.codexTabNotFound, .codexTabNotFound])
+        #expect(rec.untouched)
+    }
+
+    @Test func anOlderTUIWithAnUnreadableDirectoryMakesTheLoneGuessAmbiguous() {
+        let procs = [tui(70, start: -1800), tui(71, start: -3600, cwd: "")]
+        #expect(CodexTerminals.jumpMatch(for: movedSession(), sources: codexProcessFixture(procs)) == .ambiguous(2))
+    }
+
+    @Test(arguments: [false, true])
+    func anUnreadableDirectoryDoesNotHideAnOtherwiseDecisiveMatch(_ exact: Bool) throws {
+        let rec = JumpRecorder()
+        let procs = exact
+            ? [tui(70, start: -4), tui(71, start: -1, cwd: "", argv: ["codex", "resume", thread])]
+            : [tui(70, start: -3600, cwd: ""), tui(71, start: -1, cwd: worktree)]
+        Jumper.jump(to: movedSession(), io: realIO(rec, procs))
+        try #require(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("/dev/ttys71"))
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func aClickWithKnownOriginWaitsForThePendingLaunchDirectory(_ resume: Bool) throws {
+        var jobs: [() -> Void] = []
+        let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
+        store.detailsLookup = { _, _, _ in .init(originator: "codex-tui") }
+        store.ingest(agentEnvelope("SessionStart", session: thread, agent: "codex", ts: 1, cwd: worktree))
+        jobs.removeFirst()()
+        store.detailsLookup = { _, _, _ in .init(launchCwd: launchDir) }
+        store.ingest(agentEnvelope("Stop", session: thread, agent: "codex", ts: 2, cwd: worktree))
+        let session = try #require(store.sessions[thread])
+        #expect(session.origin == .cli && session.launchCwd == nil)
+
+        let rec = JumpRecorder()
+        let controller = IslandController(store: store, history: HistoryStore(preview: []))
+        controller.runJump = { current, done in
+            Jumper.jump(to: current, io: realIO(rec, [tui(70, start: 0)]), completion: done)
+        }
+        controller.runResumeClosed = { current, done in
+            Jumper.resumeClosed(current, io: realIO(rec, [tui(70, start: 0)]), completion: done)
+        }
+        if resume {
+            controller.codexAvailable = { true }
+            controller.ui.mode = .expanded
+            controller.ui.jumpRecovery = JumpRecovery(sessionID: thread, issue: .codexTerminalClosed)
+            controller.perform(.resumeClosedSession)
+        } else {
+            controller.jump(session)
+        }
+        #expect(rec.untouched)
+        try #require(jobs.count == 2)
+        jobs.removeFirst()()
+        jobs.removeFirst()()
+        try #require(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("/dev/ttys70"))
+    }
+
+    @Test func pendingLaunchMetadataPreventsAWeakGuessButStillAllowsExactProof() throws {
+        let rec = JumpRecorder()
+        var session = movedSession(launchCwd: nil)
+        session.jumpMetadataPending = true
+        let weak = tui(70, start: 0, cwd: worktree)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: session, io: realIO(rec, [weak])) { outcomes.append($0) }
+        #expect(outcomes == [.codexTabNotFound])
+        #expect(rec.untouched)
+
+        let exact = tui(71, start: -3600, cwd: launchDir, argv: ["codex", "resume", thread])
+        Jumper.jump(to: session, io: realIO(rec, [weak, exact]))
+        try #require(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("/dev/ttys71"))
+    }
+
     @Test func anUnreadableTableIsNeitherClosedNorAmbiguous() {
         let rec = JumpRecorder()
-        var io = rec.io
-        let sources = CodexTerminals.Sources(processes: { nil }, parents: { [:] }, appBundle: { _ in nil }, environment: { _ in nil })
-        io.locateCodex = { id, cwd, lookup, done in
-            done(CodexTerminals.locate(threadID: id, cwd: cwd, lookup: lookup, sources: sources))
-        }
-        io.codexNearby = { id, cwd, done in done(CodexTerminals.nearbyTerminals(threadID: id, cwd: cwd, sources: sources)) }
         var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: movedSession(), io: io) { outcomes.append($0) }
+        Jumper.jump(to: movedSession(), io: realIO(rec, nil)) { outcomes.append($0) }
         #expect(!outcomes.contains(.codexTerminalClosed) && !outcomes.contains(.codexTabNotFound))
     }
 

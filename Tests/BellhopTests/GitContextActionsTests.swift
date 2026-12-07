@@ -41,6 +41,7 @@ import Testing
             controller.openExternal = { external.value.append($0) }
             controller.copyText = { copied.value.append($0) }
             controller.scheduleClose = { _, _ in }
+            controller.runHooks = { _, completion in completion(1, "") }
             var general = fakeGeneralControls()
             general.showPullRequests = { prefs.value }
             general.setShowPullRequests = { prefs.value = $0 }
