@@ -19,11 +19,58 @@ enum BellhopMain {
     }
 }
 
+/// The phone-approval path: the socket the waiting hook connects to, and the coordinator behind it
+/// (docs/plans/bellhop-phone-relay.md 5.1, WP-R6c).
+@MainActor
+struct ApprovalPath {
+    let server: DecisionServer
+    let coordinator: ApprovalCoordinator
+}
+
+/// Builds the server and the coordinator from their edges and starts the coordinator. The socket
+/// listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
+/// agent), so a default install never listens. A failed `start()` is logged and leaves approval
+/// unavailable; the hook then falls back to the normal prompt.
+@MainActor
+func makeApprovalPath(
+    notifications: PhoneNotifications, presence: PresenceSource, clock: RelayClock, socketPath: String,
+    sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+    randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
+    title: @escaping (String) -> String, audit: @escaping (RelayAuditEntry) -> Void
+) -> ApprovalPath {
+    // The handler needs the coordinator and the coordinator needs the server. Both references
+    // are weak so that `ApprovalPath` is the only owner.
+    final class Link { weak var coordinator: ApprovalCoordinator? }
+    let link = Link()
+    let server = DecisionServer(path: socketPath) { line, connection in
+        MainActor.assumeIsolated {
+            guard let coordinator = link.coordinator else { return connection.finish(nil) }
+            connection.onGone = coordinator.receive(line, finish: connection.finish)
+        }
+    }
+    let coordinator = ApprovalCoordinator(
+        notifications: notifications, presence: presence, clock: clock, sleep: sleep, randomBytes: randomBytes,
+        title: title, audit: audit,
+        setListening: { [weak server] listen in
+            guard let server else { return }
+            if !listen { return server.stop() }
+            do {
+                try server.start()
+            } catch {
+                NSLog("Bellhop: could not listen on \(socketPath): \(error)")
+            }
+        })
+    link.coordinator = coordinator
+    coordinator.start()
+    return ApprovalPath(server: server, coordinator: coordinator)
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
     let history = HistoryStore()
     private let usage = TaskUsage()
     private var server: EventServer?
+    private var approval: ApprovalPath?
     private var island: IslandController?
     private var hotKey: HotKey?
 
@@ -64,6 +111,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let phoneNotifications = PhoneNotifications(secrets: KeychainSecretStore(), presence: SystemPresence(),
                                                     clock: clock, makeTransport: { try NtfyTransport(server: $0, token: $1) },
                                                     audit: { audit.log($0) })
+        approval = makeApprovalPath(
+            notifications: phoneNotifications, presence: SystemPresence(), clock: clock,
+            socketPath: DecisionServer.socketPath,
+            title: { [weak store] id in
+                MainActor.assumeIsolated { store?.sessions[id].flatMap(PhoneNotifications.alertTitle) ?? "" }
+            },
+            audit: { audit.log($0) })
+
         let island = IslandController(store: store, history: history, taskUsage: usage,
                                       phoneNotifications: phoneNotifications)
         island.show()
@@ -74,5 +129,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.hotKey = hotKey
 
         store.startHousekeeping()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        approval?.server.stop()
     }
 }
