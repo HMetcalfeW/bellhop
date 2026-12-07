@@ -484,3 +484,185 @@ private struct NotificationRig {
         return predicate()
     }
 }
+
+// MARK: - The approval seam (plan 6.5.4)
+
+@MainActor
+@Suite(.timeLimit(.minutes(1))) struct PhoneNotificationsApprovalTests {
+    private typealias Delivery = Task<Result<Void, PhoneNotifications.Failure>, Never>
+
+    private func transition(_ rig: ApprovalRig, _ id: String = "session-1", agent: String = "claude",
+                            to phase: Phase = .attention, from old: Phase = .working,
+                            title: String? = nil) -> Delivery? {
+        var session = AgentSession(id: id, at: rig.scheduler.now)
+        session.agent = agent
+        session.phase = phase
+        session.title = title
+        return rig.notifications.transition(session, from: old)
+    }
+
+    private func alerts(_ rig: ApprovalRig) -> [FakeRelayTransport.Published] {
+        rig.transport.publishes(on: rig.keys.alertTopic)
+    }
+
+    private func waiting(_ rig: ApprovalRig) async throws {
+        try #require(await approvalEventually { rig.scheduler.sleeperCount == 1 })
+    }
+
+    @Test func withoutApprovalAnAttentionAlertGoesOutAtOnceWithNoWait() async throws {
+        let rig = try ApprovalRig(approval: [:], start: false)
+        let task = try #require(transition(rig))
+        try await task.value.get()
+        #expect(rig.scheduler.sleepRequests.isEmpty)
+        #expect(alerts(rig).compactMap { $0.json["message"] as? String } == ["Claude needs you"])
+    }
+
+    @Test func withApprovalOnAnAttentionAlertWaitsThreeSecondsThenGoesOut() async throws {
+        let rig = try ApprovalRig(start: false)
+        let task = try #require(transition(rig))
+        try await waiting(rig)
+        #expect(rig.scheduler.sleepRequests == [PhoneNotifications.approvalGrace] && PhoneNotifications.approvalGrace == 3)
+        await approvalSettle()
+        #expect(alerts(rig).isEmpty)
+        rig.scheduler.advance(by: 3)
+        try await task.value.get()
+        #expect(alerts(rig).compactMap { $0.json["message"] as? String } == ["Claude needs you"])
+    }
+
+    @Test func anApprovalAlertDuringTheWaitReplacesThePlainOneAndCarriesNoSessionTitle() async throws {
+        let rig = try ApprovalRig(start: false)
+        try rig.notifications.setSessionNameOnLockScreen(true)
+        let task = try #require(transition(rig, title: "Private title"))
+        try await waiting(rig)
+        let sent = await rig.notifications.sendApprovalAlert(sessionID: "session-1", bucket: "claude", requestID: "RID123")
+        #expect(sent)
+        let alert = try #require(alerts(rig).first).json
+        #expect(alerts(rig).count == 1)
+        #expect(alert["message"] as? String == "Claude needs you")
+        #expect(alert["priority"] as? Int == 4)
+        #expect(Set(alert.keys) == ["topic", "title", "message", "priority", "click"])
+        #expect((alert["click"] as? String)?.hasSuffix("#r=RID123") == true)
+        await #expect(throws: PhoneNotifications.Failure.cancelled) { try await task.value.get() }
+        rig.scheduler.advance(by: 3)
+        await approvalSettle()
+        #expect(alerts(rig).count == 1)
+        #expect(rig.log.events(.alertSent).count == 1)
+    }
+
+    @Test func anAttentionTransitionWithinThreeSecondsOfAnApprovalAlertSendsNothing() async throws {
+        let rig = try ApprovalRig(start: false)
+        #expect(await rig.notifications.sendApprovalAlert(sessionID: "session-1", bucket: "claude", requestID: "RID1"))
+        rig.scheduler.advance(by: 2)
+        #expect(transition(rig) == nil)
+        await approvalSettle()
+        #expect(alerts(rig).count == 1 && rig.scheduler.sleepRequests.isEmpty)
+        rig.scheduler.advance(by: 1)
+        let later = try #require(transition(rig, from: .idle))
+        try await waiting(rig)
+        rig.scheduler.advance(by: 3)
+        try await later.value.get()
+        #expect(alerts(rig).count == 2)
+    }
+
+    @Test func aFailedApprovalAlertReturnsFalseAndTheWaitingPlainAlertStillGoesOut() async throws {
+        let rig = try ApprovalRig(start: false)
+        rig.transport.failPublishes { $0.json["click"] != nil }
+        let task = try #require(transition(rig))
+        try await waiting(rig)
+        #expect(await !rig.notifications.sendApprovalAlert(sessionID: "session-1", bucket: "claude", requestID: "RID1"))
+        #expect(rig.log.events(.relayError).count == 1)
+        rig.scheduler.advance(by: 3)
+        try await task.value.get()
+        #expect(alerts(rig).compactMap { $0.json["message"] as? String } == ["Claude needs you", "Claude needs you"])
+        #expect(alerts(rig).last?.json["click"] == nil)
+    }
+
+    @Test(arguments: [Phase.yourTurn, .error])
+    func finishedAndErrorAlertsAreNeverDelayed(phase: Phase) async throws {
+        let rig = try ApprovalRig(start: false)
+        let task = try #require(transition(rig, to: phase))
+        try await task.value.get()
+        #expect(rig.scheduler.sleepRequests.isEmpty)
+        #expect(alerts(rig).count == 1)
+    }
+
+    @Test func aManualPairingHasNoLinkIsNeverDelayedAndSendsNoApprovalAlert() async throws {
+        var manual = RelayConfig(secret: RelayVectors.secret)
+        manual.approval = ["claude": true]
+        let rig = try ApprovalRig(config: manual, start: false)
+        #expect(rig.notifications.approvalLink == nil)
+        let task = try #require(transition(rig))
+        try await task.value.get()
+        #expect(rig.scheduler.sleepRequests.isEmpty)
+        let before = rig.transport.published.count
+        #expect(await !rig.notifications.sendApprovalAlert(sessionID: "session-1", bucket: "claude", requestID: "RID1"))
+        #expect(rig.transport.published.count == before)
+        guard case .paired(let preferences) = rig.notifications.state else { Issue.record("not paired"); return }
+        #expect(!preferences.canApprove)
+    }
+
+    @Test(arguments: ["paused", "pause save fails", "disconnected", "record unreadable"])
+    func theLinkGoesAwayAndTheChangeIsAnnounced(_ how: String) throws {
+        let rig = try ApprovalRig(start: false)
+        var changes = 0
+        rig.notifications.onApprovalLinkChange = { changes += 1 }
+        #expect(rig.notifications.approvalLink != nil)
+        switch how {
+        case "paused": try rig.notifications.setPaused(true)
+        case "pause save fails":
+            rig.secrets.failSave = true
+            #expect(throws: PhoneNotifications.Failure.pauseFailed) { try rig.notifications.setPaused(true) }
+        case "disconnected": try rig.notifications.unpair()
+        default:
+            rig.secrets.data = Data("garbage".utf8)
+            rig.notifications.reload()
+        }
+        #expect(rig.notifications.approvalLink == nil)
+        #expect(changes >= 1)
+    }
+
+    @Test func approvalCanBeSwitchedOnlyForClaudeAndCodexAndOnlyWithAPhoneKey() throws {
+        var manual = RelayConfig(secret: RelayVectors.secret)
+        manual.approval = [:]
+        let manualRig = try ApprovalRig(config: manual, start: false)
+        let stored = manualRig.secrets.data
+        #expect(throws: PhoneNotifications.Failure.approvalUnavailable) {
+            try manualRig.notifications.setApprovalEnabled(true, bucket: "claude")
+        }
+        #expect(manualRig.secrets.data == stored)
+
+        let rig = try ApprovalRig(approval: [:], start: false)
+        try rig.notifications.setApprovalEnabled(true, bucket: "claude")
+        #expect(try JSONDecoder().decode(RelayConfig.self, from: #require(rig.secrets.data)).approval["claude"] == true)
+        #expect(rig.log.events(.approvalOn).count == 1)
+        try rig.notifications.setApprovalEnabled(false, bucket: "claude")
+        #expect(try JSONDecoder().decode(RelayConfig.self, from: #require(rig.secrets.data)).approval["claude"] == false)
+        #expect(rig.log.events(.approvalOff).count == 1)
+        let before = rig.secrets.data
+        #expect(throws: PhoneNotifications.Failure.approvalUnavailable) {
+            try rig.notifications.setApprovalEnabled(true, bucket: "other")
+        }
+        #expect(rig.secrets.data == before)
+    }
+
+    @Test func aRecordAsPairingLeavesItHasApprovalOffForBothAgents() throws {
+        let rig = try ApprovalRig(approval: [:], start: false)
+        guard case .paired(let preferences) = rig.notifications.state else { Issue.record("not paired"); return }
+        #expect(!preferences.approvalEnabled(bucket: "claude") && !preferences.approvalEnabled(bucket: "codex"))
+        #expect(preferences.canApprove)
+        try rig.notifications.setApprovalEnabled(true, bucket: "codex")
+        guard case .paired(let next) = rig.notifications.state else { Issue.record("not paired"); return }
+        #expect(next.approvalEnabled(bucket: "codex") && !next.approvalEnabled(bucket: "claude"))
+    }
+
+    @Test func aPhaseChangeAwayFromAttentionDuringTheWaitCancelsTheWaitingAlert() async throws {
+        let rig = try ApprovalRig(start: false)
+        let task = try #require(transition(rig))
+        try await waiting(rig)
+        #expect(transition(rig, to: .working, from: .attention) == nil)
+        await #expect(throws: PhoneNotifications.Failure.cancelled) { try await task.value.get() }
+        rig.scheduler.advance(by: 3)
+        await approvalSettle()
+        #expect(alerts(rig).isEmpty)
+    }
+}
