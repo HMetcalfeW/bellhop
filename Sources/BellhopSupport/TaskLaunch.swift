@@ -44,18 +44,11 @@ public struct TaskLaunch: Codable, Equatable {
 
     public var arguments: [String] {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [harness.rawValue] }
-        // Both CLIs accept subcommands as a bare word. A leading space keeps the word in the prompt.
-        let literal = Self.subcommands[harness]?.contains(prompt) == true ? " " + prompt : prompt
+        // Both CLIs read a bare word as a subcommand (`claude purge`, `codex delete`, ...), and their
+        // lists grow with every release. A leading space keeps any single word a prompt.
+        let literal = prompt.contains(where: \.isWhitespace) ? prompt : " " + prompt
         return [harness.rawValue, literal]
     }
-
-    private static let subcommands: [TaskHarness: Set<String>] = [
-        .claude: ["agents", "auth", "auto-mode", "doctor", "help", "install", "mcp", "plugin", "plugins",
-                  "rc", "remote-control", "setup-token", "update", "upgrade"],
-        .codex: ["a", "agents", "app", "app-server", "apply", "cloud", "completion", "debug", "doctor", "e",
-                 "exec", "features", "fork", "help", "login", "logout", "mcp", "mcp-server", "resume", "review",
-                 "sandbox", "update"],
-    ]
 
     public func publish(in directory: URL) throws -> UUID {
         try validate()

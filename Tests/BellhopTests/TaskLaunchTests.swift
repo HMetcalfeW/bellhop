@@ -78,7 +78,7 @@ import Testing
         model.prompt = "hello"
         model.launch(using: start) { successes += 1 }
         model.launch(using: start) { successes += 1 }
-        #expect(requests.map(\.arguments) == [["codex", "hello"]])
+        #expect(requests.map(\.arguments) == [["codex", " hello"]])
         #expect(requests.first?.cwd == dir.path)
         #expect(model.holdsOpen)
         completion?("Terminal failed")

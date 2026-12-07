@@ -63,11 +63,15 @@ class TaskHookTests(unittest.TestCase):
                 self.assertNotEqual(self.invoke("launch", token).returncode, 0)
 
     def test_empty_and_single_word_prompts(self):
-        self.fake_cli("codex")
-        for prompt, expected in (("", [b"0", b""]), ("hello", [b"1", b"hello", b""]),
-                                 ("exec", [b"1", b" exec", b""])):
-            with self.subTest(prompt=prompt):
-                token, _ = self.spec(harness="codex", prompt=prompt)
+        # Every single word stays a prompt, including subcommands missing from any list
+        # (`claude purge` deletes a project's history; `codex delete` removes a thread).
+        cases = (("codex", "", [b"0", b""]), ("codex", "hello", [b"1", b" hello", b""]),
+                 ("codex", "exec", [b"1", b" exec", b""]), ("codex", "delete", [b"1", b" delete", b""]),
+                 ("claude", "purge", [b"1", b" purge", b""]), ("claude", "fix it", [b"1", b"fix it", b""]))
+        for harness, prompt, expected in cases:
+            with self.subTest(harness=harness, prompt=prompt):
+                self.fake_cli(harness)
+                token, _ = self.spec(harness=harness, prompt=prompt)
                 result = self.invoke("launch", token)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.split(b"\0")[1:], expected)
