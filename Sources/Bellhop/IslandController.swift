@@ -10,6 +10,28 @@ enum Opener: String {
 }
 
 final class IslandPanel: NSPanel {
+    private var priorPhoneSharing: NSWindow.SharingType?
+    private var restorePhoneSharing: DispatchWorkItem?
+
+    func protectPhoneDetails(_ on: Bool) {
+        restorePhoneSharing?.cancel()
+        if on {
+            if priorPhoneSharing == nil { priorPhoneSharing = sharingType }
+            sharingType = .none
+        } else if priorPhoneSharing != nil {
+            // Keep capture disabled while the departing settings page finishes fading out.
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let prior = self.priorPhoneSharing else { return }
+                self.sharingType = prior
+                self.priorPhoneSharing = nil
+                self.restorePhoneSharing = nil
+            }
+            restorePhoneSharing = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Motion.contentOutDuration + Motion.contentInDuration,
+                                          execute: work)
+        }
+    }
+
     weak var controller: IslandController?
 
     init(frame: NSRect) {
@@ -128,6 +150,7 @@ final class IslandController: NSObject {
     let ui = IslandUI()
     let codexHooks: CodexHooks
     let taskUsage: TaskUsage
+    let phoneNotifications: PhoneNotifications?
     let newTaskModel = NewTaskModel()
     var startTask: (TaskLaunch, @escaping (String?) -> Void) -> Void = TaskLauncher.start
 
@@ -204,6 +227,8 @@ final class IslandController: NSObject {
     /// clicks aimed at what was there before are dropped for a moment.
     private var settingsRouteChangedAt: TimeInterval?
     private var hookQuestionChangedAt: TimeInterval?
+    private var phoneQuestionChangedAt: TimeInterval?
+    private var phoneComparisonShownAt: TimeInterval?
     /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
     /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
     private var claudeStatusEndsRunning = false
@@ -224,11 +249,13 @@ final class IslandController: NSObject {
     /// Bumped by each Claude `status` request, so only the latest answer is applied.
     private var claudeEpoch = 0
 
-    init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(), taskUsage: TaskUsage = TaskUsage()) {
+    init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(),
+         taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil) {
         self.store = store
         self.history = history
         self.codexHooks = codexHooks
         self.taskUsage = taskUsage
+        self.phoneNotifications = phoneNotifications
         super.init()
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
@@ -289,11 +316,16 @@ final class IslandController: NSObject {
 
     /// Creates the settings model and routes every `.settings` target to it. The first gear press
     /// calls this; tests call it after replacing the sound store, library and player.
-    func wireSettings() {
+    func wireSettings(phonePairing: PhonePairing? = nil) {
         let model = SettingsModel(
             store: soundStore, tones: soundLibrary, player: sounds, search: MusicPreviewSearch(),
             libraries: SettingsServices.libraries(), previewsDir: SettingsServices.previewsDirectory,
+            phone: PhoneSettingsModel(pairing: phonePairing, onComparison: { [weak self] in
+                guard let self else { return }
+                self.phoneComparisonShownAt = self.now
+            }),
             effect: { [weak self] in self?.runSettingsEffect($0) })
+        model.phoneNotifications = phoneNotifications
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
         settingsAction = { [weak self] action in self?.performSettings(action) }
@@ -316,9 +348,15 @@ final class IslandController: NSObject {
         readGeneral()
     }
 
-    /// Phase changes reach `transition`: the sound, the peek and the collapse of a stale peek.
+    /// Live phase changes reach sounds, phone notifications and the island peek.
     func connectStore() {
-        store.onTransition = { [weak self] s, old in self?.transition(s, from: old) }
+        store.onTransition = { [weak self] session, old in
+            guard let self else { return }
+            if let phoneNotifications = self.phoneNotifications {
+                MainActor.assumeIsolated { _ = phoneNotifications.transition(session, from: old) }
+            }
+            self.transition(session, from: old)
+        }
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
@@ -453,11 +491,18 @@ final class IslandController: NSObject {
         }
     }
 
-    /// How long before `timestamp` the page, or for Turn Off its question, last changed.
+    /// How long before `timestamp` the page or the target's confirmation last changed.
     func settingsChangeSince(_ timestamp: TimeInterval, for target: IslandTarget?) -> TimeInterval? {
         var changed = settingsRouteChangedAt
         if target == .settings(.confirmHookOff(.claude)) || target == .settings(.confirmHookOff(.codex)) {
             changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
+        }
+        if target == .settings(.phone(.confirmDisconnect)) {
+            changed = [changed, phoneQuestionChangedAt].compactMap { $0 }.max()
+        }
+        if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
+           case .compare = phone.setupState {
+            changed = [changed, phoneComparisonShownAt].compactMap { $0 }.max()
         }
         return changed.map { timestamp - $0 }
     }
@@ -753,6 +798,9 @@ final class IslandController: NSObject {
     /// A session left the store (dismissed or expired). A recovery notice for it has nothing left
     /// to act on, so it goes; then the peek is reconciled.
     func sessionRemoved(_ id: String) {
+        if let phoneNotifications {
+            MainActor.assumeIsolated { phoneNotifications.sessionRemoved(id) }
+        }
         if let recovery = ui.jumpRecovery, !recovery.isRecent, recovery.sessionID == id {
             ui.jumpRecovery = nil
             if recoveryPresentation == .afterPeek { recoveryPresentation = nil }
@@ -860,10 +908,13 @@ final class IslandController: NSObject {
         guard let model = settingsModel else { return }
         let before = model.route
         let asking = model.confirmingHookOff
+        let disconnecting = model.phone.confirmingDisconnect
+        let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
-        if model.route != before {
+        if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
+        if model.route != before || model.pageHeight != oldPageHeight {
             settingsRouteChangedAt = now
             panel?.makeFirstResponder(nil)
             frameChanged(from: height)
@@ -891,6 +942,7 @@ final class IslandController: NSObject {
         case .setHoverOpen(let on): general.setHoverOpen(on)
         case .setKeepHistory(let on): general.setKeepHistoryOpen(on)
         case .openRepository: openExternal(AboutInfo.repositoryURL)
+        case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .quit: quitApp()
         }
     }

@@ -396,6 +396,9 @@ extension Snapshot {
         for shot in SettingsMenuDemoState.allCases {
             writeSettingsShot(SettingsModel.demo(shot), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
+        for shot in PhoneSettingsDemoState.allCases {
+            writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
+        }
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
     }
 
@@ -405,7 +408,7 @@ extension Snapshot {
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
         ui.hovered = hover.map { .settings($0) }
-        let frame = SettingsView.bodySize(notch: ui.notch, route: model.route)
+        let frame = SettingsView.bodySize(notch: ui.notch, pageHeight: model.pageHeight)
         let w: CGFloat = 760
         let h = frame.height + 60
         let view = ZStack(alignment: .top) {
@@ -417,6 +420,86 @@ extension Snapshot {
         .environment(\.colorScheme, .dark)
         .environment(\.bellhopSnapshot, true)
         write(view, url)
+    }
+}
+
+enum PhoneSettingsDemoState: String, CaseIterable {
+    case setup, manual, configured, subscription, mixed, paused, disconnect, scan, compare, expired
+    case testError = "test-error"
+    case rootPaused = "root-phone-paused"
+
+    var fileName: String { self == .rootPaused ? "settings-\(rawValue)" : "settings-phone-\(rawValue)" }
+
+    var hover: SettingsAction? {
+        switch self {
+        case .mixed: return .phone(.toggleMoment(.claude, .finished))
+        case .disconnect: return .phone(.cancelDisconnect)
+        default: return nil
+        }
+    }
+
+    @MainActor
+    func makeModel() -> SettingsModel {
+        let phone = PhoneSettingsModel(previewSetup: setupFixture, copy: { _ in false })
+        phone.notifications = PhoneNotifications(secrets: FixtureStore(data: configFixture),
+                                                 presence: FixturePresence(), clock: FixtureClock(),
+                                                 makeTransport: { _, _ in FixtureTransport() })
+        phone.confirmingDisconnect = self == .disconnect
+        if self == .testError { phone.testResult = .failed }
+        return SettingsModel.demo(route: route, phone: phone)
+    }
+
+    private var route: SettingsRoute {
+        switch self {
+        case .rootPaused: return .root
+        case .manual, .scan, .compare, .expired: return .phonePairing
+        case .mixed: return .phoneAlerts(.claude)
+        case .subscription: return .phoneSubscription
+        default: return .phone
+        }
+    }
+
+    private var setupFixture: PhonePairing.State? {
+        switch self {
+        case .manual: return .manual(.init(server: "https://relay.example", topic: "bellhop-example-private-topic"))
+        case .scan: return .scan(URL(string: "https://pairing.example/bellhop/#example-pairing")!)
+        case .compare: return .compare(code: "241803")
+        case .expired: return .failed(.expired)
+        default: return nil
+        }
+    }
+
+    private var configFixture: Data? {
+        switch self {
+        case .setup, .manual, .scan, .compare, .expired: return nil
+        default:
+            var config = RelayConfig(secret: Data(repeating: 0, count: 32))
+            config.server = "https://relay.example"
+            if self == .paused || self == .rootPaused { config.paused = true }
+            if self == .mixed { config.alerts = ["claude": ["finished": false]] }
+            return try? StrictJSON.encode(config)
+        }
+    }
+
+    private enum FixtureError: Error { case offline }
+    private struct FixtureStore: SecretStore {
+        let data: Data?
+        func load() throws -> Data? { data }
+        func save(_ data: Data) throws { throw FixtureError.offline }
+        func delete() throws { throw FixtureError.offline }
+    }
+    private struct FixturePresence: PresenceSource {
+        func isAway(threshold: TimeInterval) -> Bool { false }
+    }
+    private struct FixtureTransport: AlertTransport {
+        func publish(topic: String, json: [String: Any]) async throws { throw FixtureError.offline }
+        func stream(topic: String, since: String) -> AsyncThrowingStream<Data, Error> {
+            AsyncThrowingStream { $0.finish(throwing: FixtureError.offline) }
+        }
+    }
+    private struct FixtureClock: RelayClock {
+        var now: Date { Date(timeIntervalSince1970: 0) }
+        var uptime: TimeInterval { 0 }
     }
 }
 

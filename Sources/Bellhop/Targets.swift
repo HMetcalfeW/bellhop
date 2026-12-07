@@ -81,6 +81,7 @@ extension EnvironmentValues {
 /// An accessibility press is deliberate, so it skips the click-count and guard rules.
 struct IslandTargetModifier: ViewModifier {
     let target: IslandTarget
+    var isToggle = false
     @Environment(\.islandPerform) private var perform
 
     func body(content: Content) -> some View {
@@ -94,14 +95,14 @@ struct IslandTargetModifier: ViewModifier {
                 }
             )
             .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(isToggle ? .isToggle : .isButton)
             .accessibilityAction { perform?(target) }
     }
 }
 
 extension View {
     /// Registers this view's frame as a click target. Read `ui.hovered == target` for hover styling.
-    func islandTarget(_ target: IslandTarget) -> some View {
-        modifier(IslandTargetModifier(target: target))
+    func islandTarget(_ target: IslandTarget, isToggle: Bool = false) -> some View {
+        modifier(IslandTargetModifier(target: target, isToggle: isToggle))
     }
 }

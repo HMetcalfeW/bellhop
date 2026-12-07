@@ -35,6 +35,7 @@ private func whiteContrast(on hex: String) -> Double {
         #expect(Theme.fillSwitchOnHex == "8E8E93")
         #expect(Theme.fillTileHex == "636366")
         #expect(Theme.tileSoundsHex == "FF2D55" && Theme.tileHooksHex == "5E5CE6" && Theme.tileNeutralHex == "8E8E93")
+        #expect(Theme.tilePhoneHex == "40C8E0")
         let knob = rgb(Theme.knob)
         #expect(knob.r == 1 && knob.g == 1 && knob.b == 1 && knob.a == 1, "the knob is white")
     }
@@ -57,6 +58,7 @@ private func whiteContrast(on hex: String) -> Double {
     @Test func theColouredTilesAreNoStatesHue() {
         let states: Set<String> = [Theme.needsYouHex, Theme.yourTurnHex, Theme.workingHex, Theme.errorHex]
         #expect(!states.contains(Theme.tileSoundsHex) && !states.contains(Theme.tileHooksHex))
+        #expect(!states.contains(Theme.tilePhoneHex))
         #expect(Theme.tileSoundsHex != Theme.tileHooksHex)
     }
 

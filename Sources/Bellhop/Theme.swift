@@ -114,9 +114,11 @@ enum Theme {
     /// The root's category tiles, under a white glyph (System Settings' own pairing). Colour is
     /// never decoration, except here.
     static let tileSoundsHex = "FF2D55"   // systemPink
+    static let tilePhoneHex = "40C8E0"    // systemTeal (dark)
     static let tileHooksHex = "5E5CE6"    // systemIndigo: Apple's link blue is the island's working colour
     static let tileNeutralHex = "8E8E93"  // systemGray: General and About
     static let tileSounds = Color(hex: tileSoundsHex)
+    static let tilePhone = Color(hex: tilePhoneHex)
     static let tileHooks = Color(hex: tileHooksHex)
     static let tileNeutral = Color(hex: tileNeutralHex)
 

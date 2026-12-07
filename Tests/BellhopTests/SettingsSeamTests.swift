@@ -112,8 +112,10 @@ private let sampleActions: [SettingsAction] = [
 
     @Test func settingsBodyIsTheExpandedWidthByNotchPlusThePagesHeight() {
         let routes: [(SettingsRoute?, CGFloat)] = [
-            (.root, SettingsLayout.compact), (.hooks, SettingsLayout.compact), (.general, SettingsLayout.compact),
+            (.root, SettingsLayout.root), (.hooks, SettingsLayout.compact), (.general, SettingsLayout.compact),
             (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
+            (.phone, SettingsLayout.compact), (.phoneAlerts(.claude), SettingsLayout.compact),
+            (.phonePairing, SettingsLayout.phonePairing), (.phoneSubscription, SettingsLayout.phonePairing),
             (.picker(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
             (.clip(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
         ]
@@ -143,7 +145,7 @@ private let sampleActions: [SettingsAction] = [
     @Test func settingsBodyDoesNotDependOnSessionsOrHistory() {
         for n in notches {
             let empty = Metrics.bodySize(.expanded, ui(n, settings: true), [], [])
-            #expect(empty.height == n.height + SettingsLayout.compact, "no model: the root's height")
+            #expect(empty.height == n.height + SettingsLayout.root, "no model: the root's height")
             for count in [0, 1, 12] {
                 let ss = sessions(count).ordered
                 let hist = Metrics.historyShown(

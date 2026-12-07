@@ -577,6 +577,34 @@ const addPairing = (record) => dbRun("readwrite", (s) => s.add(record));
 const allPairings = () => dbRun("readonly", (s) => s.getAll());
 const forgetPairing = (pid) => dbRun("readwrite", (s) => s.delete(pid));
 
+export function showNtfySteps({ server, topics }, $, copy = (value) => navigator.clipboard.writeText(value)) {
+  const url = new URL(server);
+  const shortcut = $("ntfy-shortcut");
+  const link = $("ntfy-subscribe");
+  // The ntfy app link uses a host and topic. Use the manual fields for a reverse proxy path.
+  shortcut.hidden = url.pathname !== "/";
+  if (shortcut.hidden) link.removeAttribute("href");
+  else link.href = `ntfy://${url.host}/${topics.alert}`;
+
+  function copyField(name, value) {
+    const field = $(`${name}-field`);
+    const button = $(`copy-${name}`);
+    field.value = value;
+    button.textContent = `Copy ${name}`;
+    button.onclick = async () => {
+      try {
+        await copy(value);
+        button.textContent = "Copied";
+      } catch {
+        field.select();
+        button.textContent = "Select and copy";
+      }
+    };
+  }
+  copyField("server", server);
+  copyField("topic", topics.alert);
+}
+
 function boot() {
   const $ = (id) => document.getElementById(id);
   const screens = ["unsupported", "bad-link", "unpaired", "pairing", "list", "request"];
@@ -650,7 +678,6 @@ function boot() {
       ...link, privateKey: session.keys.privateKey, publicKey: session.keys.publicKey, pairedAt: Date.now(),
     };
     $("pair-retry").onclick = () => attempt();
-    showNtfySteps(record);
 
     const fail = (message) => {
       text("pair-status", message);
@@ -709,6 +736,8 @@ function boot() {
         return fail("This Mac is already paired. Remove it first (Forget this Mac), then pair again.");
       }
       text("pair-status", "Paired. Press Confirm on your Mac too.");
+      showNtfySteps(record, $);
+      $("pair-done").onclick = () => go("");
       $("pair-steps").hidden = false;
     };
     $("pair-differ").onclick = () => {
@@ -718,22 +747,6 @@ function boot() {
       text("pair-status", "Cancelled. Nothing was saved. Cancel on your Mac and start again.");
     };
     await attempt();
-  }
-
-  function showNtfySteps(record) {
-    const host = new URL(record.server).host;
-    $("ntfy-subscribe").href = `ntfy://${host}/${record.topics.alert}`;
-    $("topic-field").value = record.topics.alert;
-    $("copy-topic").onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(record.topics.alert);
-        text("copy-topic", "Copied");
-      } catch {
-        $("topic-field").select();
-        text("copy-topic", "Select and copy");
-      }
-    };
-    $("pair-done").onclick = () => go("");
   }
 
   // ----- list mode (3.6) -----

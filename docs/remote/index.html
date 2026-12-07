@@ -52,9 +52,16 @@
       <h3>Get alerts</h3>
       <ol class="steps">
         <li>Install the ntfy app from the App Store or Google Play.</li>
-        <li><a id="ntfy-subscribe" class="btn accent" href="#">Subscribe in ntfy</a></li>
-        <li class="muted">If that doesn't open ntfy, copy the topic and add it in the app.
-          <input id="topic-field" class="topic" type="text" readonly aria-label="Alert topic" value="">
+        <li id="ntfy-shortcut" hidden><a id="ntfy-subscribe" class="btn accent">Subscribe in ntfy on Android</a></li>
+        <li>To subscribe manually on iPhone or Android, add a subscription in ntfy. Choose the option to use a different server when needed, then enter the server URL and topic below.</li>
+        <li>
+          <label for="server-field">Server URL</label>
+          <input id="server-field" class="topic" type="text" readonly value="">
+          <button id="copy-server" type="button" class="btn neutral">Copy server</button>
+        </li>
+        <li>
+          <label for="topic-field">Alert topic</label>
+          <input id="topic-field" class="topic" type="text" readonly value="">
           <button id="copy-topic" type="button" class="btn neutral">Copy topic</button>
         </li>
       </ol>

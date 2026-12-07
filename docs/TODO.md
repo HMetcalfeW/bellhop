@@ -39,12 +39,7 @@ it's DRM-protected and Spotify removed previews for new apps.
 - Match by ISRC to the iTunes preview, falling back to artist + title.
 - README: explain that each user needs their own client ID and why.
 
-## Phone alerts and replies
+## Phone relay replies
 
-Designed, security-reviewed and approved (2026-12-05): see `docs/plans/bellhop-phone-relay.md`.
-- ntfy alerts with generic lock-screen text and encrypted details.
-- Approve or deny only, from a paired, signing "Bellhop Remote" page. Off by default; away-only.
-- Free text is left to Claude's Remote Control.
-- iMessage is dropped.
-
-Owner setup when it's built: enable GitHub Pages (main, `/docs`).
+Phone alerts use ntfy. See [Phone alerts in the README](../README.md#phone-alerts) for setup
+and [the phone relay plan](plans/bellhop-phone-relay.md) for the approval and encrypted-detail work.

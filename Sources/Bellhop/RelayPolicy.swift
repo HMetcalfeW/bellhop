@@ -678,10 +678,7 @@ final class RateLimiter: @unchecked Sendable {
     func admitAlert(session: String, moment: String, approval: Bool = false) -> AlertDecision {
         lock.lock(); defer { lock.unlock() }
         let now = clock.uptime
-        publishes.removeAll { now - $0 >= Self.day }
-        if publishes.count >= (approval ? Self.dailyCap : Self.dailyCap - Self.approvalReserve) {
-            return .dropped
-        }
+        guard hasPublishBudget(at: now, approval: approval) else { return .dropped }
         if approval {
             record(now)
             return .send
@@ -700,6 +697,33 @@ final class RateLimiter: @unchecked Sendable {
         let sessions = held.union([session]).count
         held.removeAll()
         return sessions > 1 ? .coalesced(sessions: sessions) : .send
+    }
+
+    /// User-initiated tests share the notification budget and keep any held session alerts intact.
+    func admitTestAlert() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let now = clock.uptime
+        guard hasPublishBudget(at: now, approval: false) else { return false }
+        refill(now)
+        guard tokens >= 1 else { return false }
+        tokens -= 1
+        record(now)
+        return true
+    }
+
+    func forgetHeldAlert(session: String) {
+        lock.lock(); defer { lock.unlock() }
+        held.remove(session)
+    }
+
+    func clearHeldAlerts() {
+        lock.lock(); defer { lock.unlock() }
+        held.removeAll()
+    }
+
+    private func hasPublishBudget(at now: TimeInterval, approval: Bool) -> Bool {
+        publishes.removeAll { now - $0 >= Self.day }
+        return publishes.count < (approval ? Self.dailyCap : Self.dailyCap - Self.approvalReserve)
     }
 
     private func record(_ now: TimeInterval) {
