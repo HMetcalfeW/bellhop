@@ -516,3 +516,9 @@ None of this can be shown by a test, and every row is unverified until done:
 | 8 | Main-actor tests starve in the full parallel run (relay 5.1.6 risk 1). | No wall-clock waits; the full gate twice, not a filtered run. |
 | 9 | Adding `node` to `scripts/test.sh` fails a machine without it. | It fails loudly with the install command. Hosted macOS runners carry node; a sandbox that lacks it reports the step as not run. |
 | 10 | H1 unanswered when R7-5 is ready. | R7-5 does not merge without it. R7-1 to R7-4 are useful alone: the pairing flow and the Phone page ship, and the Approve row simply is not there. |
+
+## Decisions recorded (2026-12-07)
+
+- H2: decided yes by the lead. The Compare step restarts the 120 s limit when the number appears.
+- H3: decided yes by the lead. Approve from Phone turns on only after a practice request is approved on the phone. The practice request runs nothing. While approval is off, the only reply the Mac listens for is the practice request's own.
+- H1: open with the owner. Spikes S2 and S5 need real Claude Code and Codex sessions.
