@@ -306,7 +306,41 @@ enum Installer {
             n += 1
             backup = url.deletingLastPathComponent().appendingPathComponent("\(base)-\(n)")
         }
-        return (try? fm.copyItem(at: url, to: backup)) != nil
+        guard (try? fm.copyItem(at: url, to: backup)) != nil else { return false }
+        pruneBackups(of: url, keeping: backup)
+        return true
+    }
+
+    /// How many `<name>.bellhop-backup-*` files of one config file are kept.
+    static let backupsKept = 3
+
+    /// Deletes all but the newest `backupsKept` of Bellhop's own backups of `url`, never `keeping`
+    /// (the one just made). Only regular files named exactly `<name>.bellhop-backup-<stamp>` or
+    /// `<stamp>-<n>`, as `backUp` writes them, are touched: a file that merely looks similar, a
+    /// symlink, a directory or another file's backup stays.
+    private static func pruneBackups(of url: URL, keeping: URL) {
+        let fm = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".bellhop-backup-"
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path),
+              let pattern = try? NSRegularExpression(pattern: "^(\\d{4}-\\d{2}-\\d{2}T\\d{6}Z)(?:-([2-9]|[1-9]\\d+))?\\z") else { return }
+        var backups: [(name: String, stamp: String, n: Int)] = []
+        for name in names where name.hasPrefix(prefix) {
+            let rest = String(name.dropFirst(prefix.count))
+            let whole = NSRange(rest.startIndex..., in: rest)
+            guard let match = pattern.firstMatch(in: rest, range: whole),
+                  let stamp = Range(match.range(at: 1), in: rest).map({ String(rest[$0]) }),
+                  (try? fm.attributesOfItem(atPath: directory.appendingPathComponent(name).path))?[.type] as? FileAttributeType == .typeRegular
+            else { continue }
+            let n = Range(match.range(at: 2), in: rest).flatMap { Int(rest[$0]) } ?? 1
+            backups.append((name, stamp, n))
+        }
+        let newestFirst = backups.sorted { ($0.stamp, $0.n) > ($1.stamp, $1.n) }
+        var kept = Set([keeping.lastPathComponent])
+        for backup in newestFirst where kept.count < backupsKept { kept.insert(backup.name) }
+        for backup in newestFirst where !kept.contains(backup.name) {
+            try? fm.removeItem(at: directory.appendingPathComponent(backup.name))
+        }
     }
 
     static func run(install: Bool) -> Int32 {

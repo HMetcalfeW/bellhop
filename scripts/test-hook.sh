@@ -1815,6 +1815,45 @@ BELLHOP_CODEX="$FAKE" "$AH" codex-install >"$T/o" 2>&1
 check "install again: nothing moves, nothing is written or carried" bash -c "cmp -s '$HJ' '$T/tr-h1.json' && cmp -s '$FSTATE' '$T/tr-s1.json' && ! grep -q 'Kept\\|review' '$T/o'"
 rm -rf "${CX:?}"
 
+echo "== backups: the newest three of each config file are kept, and only Bellhop's own"
+rm -rf "${CLAUDE:?}" "${CX:?}"; mkdir -p "$CLAUDE" "$CX"
+echo '{"marker": 0}' > "$SETTINGS"
+# Files that must survive: lookalike names, another file's backup in Bellhop's exact pattern, a symlink in the pattern.
+echo keep > "$CLAUDE/settings.json.bellhop-backup-"
+echo keep > "$CLAUDE/settings.json.bellhop-backup-old"
+echo keep > "$CLAUDE/settings.json.bellhop-backup-2020-01-01T000000Z.keep"
+echo keep > "$CLAUDE/settings.json.bellhop-backup-2020-01-01T000000Z-1"
+echo keep > "$CLAUDE/my-settings.json.bellhop-backup-2020-01-01T000000Z"
+echo keep > "$CLAUDE/other.json.bellhop-backup-2020-01-01T000000Z"
+echo keep > "$CLAUDE/settings.json.backup-2020-01-01T000000Z"
+echo keep > "$CLAUDE/target-of-link"; ln -s target-of-link "$CLAUDE/settings.json.bellhop-backup-2020-01-02T000000Z"
+mkdir "$CLAUDE/settings.json.bellhop-backup-2020-01-03T000000Z"
+echo old > "$CLAUDE/settings.json.bellhop-backup-2020-01-04T000000Z"        # Bellhop's own, old: goes
+echo old > "$CLAUDE/settings.json.bellhop-backup-2020-01-04T000000Z-2"      # Bellhop's own, old: goes
+backup_markers() { for f in "$CLAUDE"/settings.json.bellhop-backup-2*; do [ -f "$f" ] && [ ! -L "$f" ] && grep -o '"marker": [0-9]*' "$f" 2>/dev/null; done | sort | tr '\n' ' '; }
+for i in 1 2 3 4 5; do
+  echo "{\"marker\": $i}" > "$SETTINGS"      # the content each run backs up
+  "$AH" install >/dev/null 2>&1
+done
+# the own backups that are regular files, not the symlink or the directory named like them
+own_files() { for f in "$CLAUDE"/settings.json.bellhop-backup-*; do [ -f "$f" ] && [ ! -L "$f" ] && basename "$f"; done | grep -E '^settings\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[2-9]|-[1-9][0-9]+)?$'; }
+check "backups: five runs leave three of Bellhop's own backups of settings.json" test "$(own_files | wc -l | tr -d ' ')" = 3
+check "backups: they are the newest three (runs 3, 4 and 5), the older ones are gone" test "$(backup_markers)" = '"marker": 3 "marker": 4 "marker": 5 '
+newest="$(ls "$CLAUDE"/settings.json.bellhop-backup-20[2-9][0-9]-* 2>/dev/null | grep -E 'Z(-[0-9]+)?$' | while read -r f; do [ -f "$f" ] && [ ! -L "$f" ] && grep -l '"marker": 5' "$f"; done | head -1)"
+check "backups: the newest backup is the file as it was before the last run (what a failed write restores)" test -n "$newest"
+check "backups: the old backups of Bellhop's own name are removed" test ! -e "$CLAUDE/settings.json.bellhop-backup-2020-01-04T000000Z" -a ! -e "$CLAUDE/settings.json.bellhop-backup-2020-01-04T000000Z-2"
+check "backups: files with similar names survive (no stamp, 'old', extra suffix, '-1', another file's, a different prefix)" bash -c "cd '$CLAUDE' && for f in settings.json.bellhop-backup- settings.json.bellhop-backup-old settings.json.bellhop-backup-2020-01-01T000000Z.keep settings.json.bellhop-backup-2020-01-01T000000Z-1 my-settings.json.bellhop-backup-2020-01-01T000000Z other.json.bellhop-backup-2020-01-01T000000Z settings.json.backup-2020-01-01T000000Z; do [ \"\$(cat \$f)\" = keep ] || exit 1; done"
+check "backups: a symlink or a directory in the pattern is never deleted" test -L "$CLAUDE/settings.json.bellhop-backup-2020-01-02T000000Z" -a -d "$CLAUDE/settings.json.bellhop-backup-2020-01-03T000000Z" -a "$(cat "$CLAUDE/target-of-link")" = keep
+# Codex: hooks.json gets the same, with every changing run backed up once.
+rm -rf "${CX:?}"; mkdir -p "$CX"; echo '{"hooks":{}}' > "$HJ"
+for i in 1 2 3 4 5; do
+  "$AH" codex-install >/dev/null 2>&1       # exit 4: no codex; hooks.json changes
+  "$AH" codex-uninstall >/dev/null 2>&1
+done
+check "backups: hooks.json keeps the newest three after ten changing runs" test "$(cxbackups "$HJ")" = 3
+check "backups: ... and it is Bellhop's own names only" test "$(ls "$CX" | grep -Ec '^hooks\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[0-9]+)?$')" = 3
+rm -rf "${CX:?}" "${CLAUDE:?}"
+
 echo "== symlinked config files keep their link"
 REAL="$T/dotfiles"; mkdir -p "$REAL" "$CLAUDE" "$CX"
 cp "$T/original.json" "$REAL/settings.json"
