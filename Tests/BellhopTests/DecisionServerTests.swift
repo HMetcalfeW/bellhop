@@ -825,6 +825,69 @@ private func drainMain() {
         #expect(flaky.calls > 1)
     }
 
+    /// A `write` that sends `first` bytes of the first call, then fails with `error` for good.
+    private final class StuckWrite: @unchecked Sendable {
+        private let lock = NSLock()
+        private let first: Int
+        private let error: Int32
+        private var sent = false
+        private(set) var calls = 0
+
+        init(first: Int, error: Int32) {
+            self.first = first
+            self.error = error
+        }
+
+        func callAsFunction(_ fd: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
+            let part = lock.withLock { () -> Int? in
+                calls += 1
+                defer { sent = true }
+                return sent ? nil : min(first, count)
+            }
+            if let part, part > 0 { return Darwin.write(fd, bytes, part) }
+            errno = error
+            return -1
+        }
+    }
+
+    @Test func aKernelOutOfBuffersIsRetriedAfterAPauseNotSpunOn() throws {
+        let stuck = StuckWrite(first: 0, error: ENOBUFS)
+        var limits = DecisionServer.Limits()
+        limits.writeTimeout = 1
+        limits.write = { stuck($0, $1, $2) }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        client.send(line())
+        try #require(r.seen.wait(lines: 1))
+        r.seen.connection(0).finish(.allow)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        // A pause of about 10 ms allows about 100 calls in a second; a spin makes many thousands.
+        #expect(stuck.calls > 1)
+        #expect(stuck.calls < 200)
+    }
+
+    @Test(arguments: [EAGAIN, ENOBUFS])
+    func aPartlyWrittenReplyThatCannotFinishNeverLooksLikeAFullLine(error: Int32) throws {
+        let stuck = StuckWrite(first: 5, error: error)
+        var limits = DecisionServer.Limits()
+        limits.writeTimeout = 0.1
+        limits.write = { stuck($0, $1, $2) }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        client.send(line())
+        try #require(r.seen.wait(lines: 1))
+        r.seen.connection(0).finish(.allow)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(DecisionServer.allowLine.utf8.prefix(5)))
+        #expect(bytes.last != 0x0A)
+        #expect(eof)
+        #expect(client.hookReply() == nil)
+    }
+
     @Test func aHardWriteErrorEndsUnansweredAtOnce() throws {
         let flaky = FlakyWrite(errors: [EIO])
         var limits = DecisionServer.Limits()

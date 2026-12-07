@@ -102,6 +102,34 @@ private final class CheckGate: @unchecked Sendable {
         #expect(probe.unanswered)
     }
 
+    @Test func checksPastTheCapAreUnansweredAtOnceAndASlotFreesOnlyWhenItsCheckReturns() async throws {
+        let gate = CheckGate()
+        let rig = try ApprovalRig(check: gate.check)
+        var stuck: [WaiterProbe] = []
+        for i in 0..<ApprovalCoordinator.maxChecks {
+            stuck.append(rig.send(rig.editLine(sid: "session-\(i)")))
+            try #require(await gate.waitUntilEntered())
+        }
+        let over = rig.send(rig.editLine(sid: "session-over"))
+        #expect(over.unanswered)  // concluded inside `receive`, with no check started
+        #expect(rig.log.reasons(.approvalSkipped) == ["busy"])
+        #expect(gate.ranOnMain.count == ApprovalCoordinator.maxChecks)
+        // A waiter leaving does not free its slot: its check is still stuck.
+        stuck[0].gone?()
+        #expect(stuck[0].unanswered)
+        let again = rig.send(rig.editLine(sid: "session-again"))
+        #expect(again.unanswered)
+        #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
+        gate.open()
+        await approvalSettle()
+        // The checks returned, so the slots are free again and a new request goes out.
+        let next = rig.send(rig.editLine(sid: "session-next"))
+        await approvalSettle()
+        #expect(next.finishes.isEmpty)
+        #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
+        #expect(gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1)
+    }
+
     // MARK: happy paths
 
     @Test func aSignedAllowIsDeliveredOnceAfterTheStreamOpensAndTheDetailAndAlertGoOut() async throws {
@@ -496,9 +524,8 @@ private final class CheckGate: @unchecked Sendable {
     private static let neverRemote: [(name: String, reason: String)] = [
         ("Bash", "shell_not_remote"),
         ("an MCP tool", "unsupported_tool"),
-        ("Grep with no path", "directory_search"),
-        ("Grep on a directory", "directory_search"),
-        ("Glob of ./**", "protected_path"),
+        ("Grep on a protected file", "protected_path"),
+        ("Glob of **/.env", "protected_path"),
         ("WebFetch", "category_off"),
         ("plan mode", "mode"),
         ("oversize input", "oversize"),
@@ -513,10 +540,9 @@ private final class CheckGate: @unchecked Sendable {
         switch name {
         case "Bash": return ApprovalLines.waiter(tool: "Bash", input: ["command": "swift build"], cwd: project)
         case "an MCP tool": return ApprovalLines.waiter(tool: "mcp__x__y", input: ["a": "b"], cwd: project)
-        case "Grep with no path": return ApprovalLines.waiter(tool: "Grep", input: ["pattern": "hello"], cwd: project)
-        case "Grep on a directory":
-            return ApprovalLines.waiter(tool: "Grep", input: ["pattern": "hello", "path": project + "/sub"], cwd: project)
-        case "Glob of ./**": return ApprovalLines.waiter(tool: "Glob", input: ["pattern": "./**"], cwd: project)
+        case "Grep on a protected file":
+            return ApprovalLines.waiter(tool: "Grep", input: ["pattern": "hello", "path": project + "/.env"], cwd: project)
+        case "Glob of **/.env": return ApprovalLines.waiter(tool: "Glob", input: ["pattern": "**/.env"], cwd: project)
         case "WebFetch":
             return ApprovalLines.waiter(tool: "WebFetch", input: ["url": "https://example.com"], cwd: project)
         case "plan mode":

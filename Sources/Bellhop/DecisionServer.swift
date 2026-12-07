@@ -183,13 +183,20 @@ final class DecisionServer {
                     offset += n
                     continue
                 }
-                if n < 0 && errno == EINTR { continue }
-                guard n < 0, errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS else { return }
+                let error = errno
+                if n < 0 && error == EINTR { continue }
+                guard n < 0, error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
                 guard deadline.uptimeNanoseconds > now else { return }
                 let remaining = Int32(clamping: (deadline.uptimeNanoseconds - now) / 1_000_000 + 1)
+                if error == ENOBUFS {
+                    // A socket stays writable while the kernel is out of buffers, so `poll` would
+                    // return at once and spin; sleep instead.
+                    _ = poll(nil, 0, min(remaining, 10))
+                    continue
+                }
                 var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                _ = poll(&pfd, 1, errno == ENOBUFS ? min(remaining, 5) : min(remaining, 50))
+                _ = poll(&pfd, 1, min(remaining, 50))
             }
         }
 

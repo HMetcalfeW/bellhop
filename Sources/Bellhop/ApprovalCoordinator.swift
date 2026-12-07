@@ -75,6 +75,10 @@ final class ApprovalCoordinator {
     private static let checkQueue = DispatchQueue(
         label: "bellhop.approval.policy", qos: .userInitiated, attributes: .concurrent)
 
+    /// Checks allowed to run at once. A check stuck on a hung mount keeps its slot and its thread
+    /// until it returns, so without a cap they would pile up blocked threads.
+    static let maxChecks = 4
+
     private let notifications: PhoneNotifications
     private let presence: PresenceSource
     private let clock: RelayClock
@@ -91,6 +95,8 @@ final class ApprovalCoordinator {
     /// Waiters whose eligibility check is still running. They have no request id yet, so this is
     /// how `endAll` and a waiter that leaves reach them.
     private var checking: [ObjectIdentifier: Waiter] = [:]
+    /// Checks started and not yet returned, whether or not their waiter is still there. Main queue only.
+    private var checksInFlight = 0
     private var awaitingOpen: [String: String] = [:]
     private var lastConfig: RelayConfig?
     private var armed = false
@@ -171,6 +177,10 @@ final class ApprovalCoordinator {
             return conclude(waiter, nil)
         }
         let bucket = SoundAgent.bucket(parsed.agent)
+        guard checksInFlight < Self.maxChecks else {
+            skipped(bucket, parsed, "busy")
+            return conclude(waiter, nil)
+        }
         let away = presence.isAway(threshold: TimeInterval(max(1, link.config.awayMinutes)) * 60)
         let request = ApprovalRequest(
             agent: parsed.agent, sessionId: parsed.sessionID, cwd: parsed.cwd, permissionMode: parsed.mode,
@@ -179,11 +189,16 @@ final class ApprovalCoordinator {
         let pending = Pending(waiter: waiter, parsed: parsed, bucket: bucket, request: request,
                               config: ApprovalPolicyConfig(link.config), away: away)
         checking[ObjectIdentifier(waiter)] = waiter
+        checksInFlight += 1
         let check = self.check
         Self.checkQueue.async { [weak self] in
             let result = check(pending.request, pending.config, pending.away)
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.checked(result, pending) }
+                MainActor.assumeIsolated {
+                    // The slot frees when the check returns, not when its waiter leaves.
+                    self?.checksInFlight -= 1
+                    self?.checked(result, pending)
+                }
             }
         }
     }

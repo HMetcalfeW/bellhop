@@ -610,7 +610,7 @@ The coordinator gives no answer (it closes the waiter's connection unanswered) a
 | Category | Tools | Default | Extra rule |
 |---|---|---|---|
 | `edit` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, Codex `apply_patch` | on | every target path inside the project and not protected |
-| `read` | `Read`, `Glob`, `Grep` | on | path inside the project; a `Grep` only on one existing regular file (rule 6) |
+| `read` | `Read`, `Glob`, `Grep` | on | path inside the project and not protected; a `Grep` with no path, a directory or a file; a `Glob` of any pattern that does not aim at a protected path (rule 6) |
 | `net` | `WebFetch`, `WebSearch` | **off** | none |
 | none | everything else, including every `mcp__*` tool (unknown semantics: `mcp__ide__executeCode` runs code), `AskUserQuestion`, `ExitPlanMode`, `Agent`/`Task` | never | not configurable |
 
@@ -624,20 +624,29 @@ The coordinator gives no answer (it closes the waiter's connection unanswered) a
    `.netrc`, `*.pem`, `*.key`, `id_*`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`,
    `.yarnrc.yml`, `.pre-commit-config.yaml`, `build.rs`, `.mise.toml`, shell rc files (the last group
    are files something runs later); and **everything under `~/Library`, `~/.ssh`,
-   `~/.claude` and `~/.codex`** whatever the project is. A `Grep` `glob` or a `Glob` `pattern` is
+   `~/.claude` and `~/.codex`** whatever the project is. A `Grep` `glob` is
    refused when it: names any of these (including inside `{a,b}` alternatives); contains `\`, `?`
    or `[`; has a segment that starts with `.` and contains `*`, `?`, `[` or `{` (`.e*`, `.gi*/config`,
-   `**/.ss*/*`); or has any segment that, read as an `fnmatch` pattern with a leading dot not
+   `**/.ss*/*`); has any segment that, read as an `fnmatch` pattern with a leading dot not
    special, matches a protected name (`*.pe*` matches `.pem`; a bare `*` matches everything, so it
-   is refused; so are `*.json`, `*.rs`, `*.toml`, `*.yml`, `*.yaml` and `*.md`). A bare `**` segment
-   only recurses and is skipped, so `*.swift` and `Sources/**/*.swift` stay eligible, but a glob
-   whose segments are all `**` (`**`, `**/**`, `{**,**}`) reaches everything and is refused. `Glob`
-   exposes file names only, never contents. **A `Grep` is remotely eligible only when `path` is
-   given and resolves to one existing, non-protected regular file.** A directory or recursive
-   search (no `path`; `**`, `**/*.json`, `!*.swift`, `type`) would read hidden, unignored protected
-   files (`.envrc`, `.npmrc`, `.claude/settings*.json`) while the phone shows only the pattern, so
-   it is refused with reason `directory_search` and answered on the Mac. Its `glob`, `type` and
-   `path` are all part of the text the phone shows. An
+   is refused; so are `*.json`, `*.rs`, `*.toml`, `*.yml`, `*.yaml` and `*.md`); or is made only of
+   `**` segments. A bare `**` segment only recurses and is skipped, so `*.swift` and
+   `Sources/**/*.swift` stay eligible.
+   **A `Glob` `pattern` exposes file names only, never contents, so any pattern is eligible,
+   including bare `**`, `*` and `*.md`.** It is refused only when it aims at a protected path: it
+   names one (including inside `{a,b}` alternatives: `**/.env`, `**/*.pem`, `id_*`, `.ssh/**`);
+   contains `\`; has a segment that starts with `.` and contains `*`, `?`, `[` or `{` (`.e*`, `.*`);
+   spells a protected name through `?` or `[` (`*.?em`, `id_rs?`); or starts outside the project.
+   **A `Grep` is remotely eligible with no `path` (the whole project), a directory `path`, or a
+   file `path`.** Its `path` must be inside the project and not protected (`~/.ssh`, `.env`,
+   `.claude/settings.json` are refused), and its `glob` follows the `Grep` rules above. Its `glob`,
+   `type` and `path` are all part of the text the phone shows.
+   *2026-12-07, owner: allow whatever search is required to make progress; protected paths stay
+   refused.* This replaces the rule that a `Grep` was remote only on one existing regular file
+   (reason `directory_search`, now removed) and that a `Glob` of only `**` forms or a name such as
+   `*.md` was refused. A project-wide `Grep` with no `glob` can read a protected file inside the
+   project, such as a `.env`, while the phone shows the pattern and the project folder: that
+   exposure is accepted for search. An
    `Edit`'s text includes whether it replaces every occurrence (`replace_all`). Codex
    `apply_patch` is read line by line on `\n` alone, each line trimmed of whitespace and `\r`;
    any line containing `***` that is not exactly `*** Begin Patch`, `*** End Patch`,
@@ -920,7 +929,7 @@ File and line references are to `7bd7f37`.
 | K1 | The reply on `decide.sock` is exactly `{"d":"allow"}\n` or `{"d":"deny"}\n`, and the app closes right after | `Await.swift:115-121` compares the line byte for byte; `:282-295` accepts it only when the newline is the last byte read and EOF follows within 2 s (`:24`, `:298-313`) | `DecisionServer` owns the two byte strings and closes in the same step; it has no other write. 6.5.2, 6.5.5 |
 | K2 | The hook verifies the peer; the app is the only process holding the listener and hands the socket to no helper | `Await.swift:204-216` (uid, audit token, pid, token unchanged); `:219-229` (executable path from the token; `:228`: every holder of a listening socket bound to `decide.sock` must be that pid); the scan `:232-257`; run before the request (`:44`) and again after the reply (`:51`) | close-on-exec on the listening socket and on every accepted one; no fd passing; `stop()` closes the listener. 6.5.2, 6.5.5 |
 | K3 | ntfy's `open` line is the "opened" signal; the 5 s open check of 3.5 applies | `NtfyTransport.swift:171-177` drops only `keepalive`, `:97-98` yields the rest; the reference check is `PhonePairing.swift:269-272` | each line is tested for `open` before anything is verified; a request fails when 5 s pass without it. 6.5.3 |
-| K4 | Shell, MCP and folder-wide Grep are never remote; `./**` globs are refused | `RelayPolicy.swift:127`, `:169-173` (shell, before any category); `:128`, `:154-161`, `:170` (an MCP tool has no category); `:560-561`, `:570` (Grep needs one regular file); `:351`, `:361-366` (`./**` is as bare as `**`) | the coordinator calls `ApprovalPolicy.evaluate` for every request and has no other route to a publish. 6.5.3, 6.5.5 |
+| K4 | Shell and MCP are never remote (a folder-wide Grep and a bare `**` Glob became remote on 2026-12-07) | `RelayPolicy.swift:127`, `:169-173` (shell, before any category); `:128`, `:154-161`, `:170` (an MCP tool has no category); `ProtectedPaths.globTargetsProtected` (a Glob is refused only when it aims at a protected path) | the coordinator calls `ApprovalPolicy.evaluate` for every request and has no other route to a publish. 6.5.3, 6.5.5 |
 | K5 | Approval is off by default and never auto-allows; a timeout, error or ambiguity is no answer | `RelayProtocol.swift:31`, `:68` (an absent agent is off); `RelayPolicy.swift:148`; the hook prints only for an exact reply (`Await.swift:47-56`) | an allow or deny is written only for a verified reply to that waiter's own `rid`; every other end closes unanswered. 6.5.1, 6.5.3 |
 | K6 | The pairing record carries what approvals need; a manual pairing does not | `RelayProtocol.swift:21`, `:65`; the key comes from the hello (`PhonePairing.swift:234`) and the record is handed over only after the code is shown (`:156-165`); manual setup builds a record with no key (`:137-149`, `:280`) | approval is unavailable for a manual pairing (5.1.2 item 6). 6.5.3, 6.5.4, 6.5.5 |
 
@@ -1272,13 +1281,16 @@ output, and the two suites share every other row.
   glob-in-a-path command that ran code in review three; names that merely look close are not shell
   tools; there is no `shell` category, default or audit value; an old
   stored `shell` key decodes and is ignored; the page refuses a request whose `cat` is `shell`.
-- Globs: refused, for `Grep` `glob` and `Glob` `pattern`: `.e*`, `*.pe*`, `.gi*/config`, `.en*`,
-  `.git/**`, `**/.ss*/*`, `*`, `*.md`, `*rc`, any `\`, `?` or `[`; eligible: `*.swift`,
-  `Sources/**/*.swift`, `src/**/*.{swift,m}`, `*.html`; `Glob` of only `**` forms refused;
-  `*.json`, `*.rs`, `*.toml`, `*.md` refused.
-- `Grep`: no `path`, a directory, a missing file and a `path` that is a protected file are all
-  refused (`.envrc`, `.npmrc`, `.claude/settings.json`); broad globs with or without a `path`;
-  one existing regular file is eligible; the real `stat` test accepts a file or a link to one only.
+- Globs, for a `Grep` `glob`: refused: `.e*`, `*.pe*`, `.gi*/config`, `.en*`, `.git/**`, `**/.ss*/*`,
+  `*`, `*.md`, `*rc`, any `\`, `?` or `[`, a glob of only `**` forms; eligible: `*.swift`,
+  `Sources/**/*.swift`, `src/**/*.{swift,m}`, `*.html`.
+- Globs, for a `Glob` `pattern` (2026-12-07, owner): eligible: `**`, `**/**`, `*`, `*.md`, `*.json`,
+  `*rc`, `src/*`, `file?.swift`; refused: `**/.env`, `**/*.pem`, `id_*`, `.ssh/**`, `.git/**`, `.e*`,
+  `.*`, `*.?em`, any `\`, a pattern or `path` that starts outside the project.
+- `Grep` (2026-12-07, owner): no `path`, a directory and a file are all eligible, and the phone is
+  shown the folder; a `path` that is protected (`.envrc`, `.env`, `.npmrc`, `~/.ssh`,
+  `.claude/settings.json`) or outside the project is refused; a protected or broad `glob` is refused.
+  Bash and every `mcp__` tool stay refused, and so does a missing or non-object `tool_input`.
 - Newly protected, each refused for `Edit`, `Write`, `Read`, `Grep`, `Glob` and `apply_patch`,
   in any case: `.mcp.json`, `.husky/*`, `.cargo/*`, `.yarnrc.yml`, `.pre-commit-config.yaml`,
   `build.rs`, `CLAUDE.local.md`, `.mise.toml`, `.bundle/*`; look-alikes stay eligible.
@@ -1417,7 +1429,7 @@ presence says away, and the request is an `Edit` inside a temp project, unless a
 | 21 | The waiter goes away first (local answer); then a valid reply | audit `local_answer`; no `finish` with a decision; one `late` acknowledgement |
 | 22 | **Manual pairing**: a record with no phone key, also with `approval` planted on for Claude | `setListening` is never called with true; a request handed in anyway is unanswered with no `stream` call and no publish |
 | 23 | Approval off (the record as pairing leaves it); then `setApprovalEnabled(true, "claude")`; then false | not listening and a request is unanswered with nothing published; `setListening(true)`; `setListening(false)` |
-| 24 | **Never remote**, one row each: `Bash`; `mcp__x__y`; `Grep` with no `path`; `Grep` on a directory; `Glob` with `./**`; `WebFetch`; `permission_mode` `plan`; oversize input; a path outside the project; not away | unanswered; no `stream` call; nothing published; audit `approval_skipped` with the policy's reason |
+| 24 | **Never remote**, one row each: `Bash`; `mcp__x__y`; `Grep` on `~/.ssh`; `Glob` of `**/.env`; `WebFetch`; `permission_mode` `plan`; oversize input; a path outside the project; not away | unanswered; no `stream` call; nothing published; audit `approval_skipped` with the policy's reason |
 | 25 | A bad waiter line, one row each: not JSON; `v` 2; `agent` `other`; no `session_id`; a `session_id` holding a newline; `tool_input` that is a string | unanswered; nothing published |
 | 26 | Five requests at once | the fifth is unanswered with nothing published; after the four end, a new one is admitted (`finishApproval` balanced on every end in this table) |
 | 27 | Stream lifetime: a second request while the stream is open; 30 s after the last one ends; a request after that | no new `stream` call; the stream is ended; a new `stream` call |

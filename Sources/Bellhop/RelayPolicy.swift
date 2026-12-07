@@ -21,7 +21,6 @@ enum IneligibleReason: String, Error, Equatable {
     case outsideProject = "outside_project"
     case protectedPath = "protected_path"
     case shellNotRemote = "shell_not_remote"
-    case directorySearch = "directory_search"
     case secret
     case tooLarge = "too_large"
 }
@@ -83,12 +82,6 @@ enum ApprovalPolicy {
 
     static let systemResolve: (String) -> String = { realPath($0, depth: 0) }
 
-    /// True when `path` (already resolved) is a regular file that exists.
-    static let systemIsFile: (String) -> Bool = { path in
-        var info = stat()
-        return stat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
-    }
-
     /// `realpath(3)` for a path that may not exist yet (a `Write` creates its file). Foundation's
     /// `resolvingSymlinksInPath` leaves a missing leaf's symlinked parent unresolved, which would
     /// let `link/new.txt` through, so this resolves the deepest ancestor that exists and appends
@@ -120,8 +113,7 @@ enum ApprovalPolicy {
     static func evaluate(
         request: ApprovalRequest, config: ApprovalPolicyConfig, away: Bool,
         home: String = NSHomeDirectory(),
-        resolve: @escaping (String) -> String = systemResolve,
-        isFile: @escaping (String) -> Bool = systemIsFile
+        resolve: @escaping (String) -> String = systemResolve
     ) -> Eligibility {
         if let reason = gate(request, config, away) { return .no(reason) }
         if isShellTool(request.toolName) { return .no(.shellNotRemote) }
@@ -134,7 +126,7 @@ enum ApprovalPolicy {
         }
         let target: ToolTarget
         switch ToolTarget.extract(tool: request.toolName, category: category, input: input,
-                              paths: paths, isFile: isFile) {
+                              paths: paths) {
         case .failure(let reason): return .no(reason)
         case .success(let t): target = t
         }
@@ -358,6 +350,22 @@ enum ProtectedPaths {
         return false
     }
 
+    /// True when a Glob `pattern` names a protected path, or spells one with `\`, `?` or `[`, or
+    /// aims at hidden names with a wildcard dot segment (`.e*`, `.*`). A Glob lists file names only,
+    /// so `**`, `*` and `*.md` pass; `globRefused` is the stricter test for what reads contents.
+    static func globTargetsProtected(_ glob: String) -> Bool {
+        if glob.contains("\\") || mentions(glob) { return true }
+        guard let variants = expandBraces(glob) else { return true }
+        for candidate in [glob] + variants {
+            for segment in segments(of: candidate) where segment != "**" {
+                if segment.hasPrefix("."), segment.contains(where: { "*?[{".contains($0) }) { return true }
+                guard segment.contains(where: { "?[".contains($0) }) else { continue }
+                if globExamples.contains(where: { fnmatch(segment, $0, FNM_CASEFOLD) == 0 }) { return true }
+            }
+        }
+        return false
+    }
+
     private static func segments(of glob: String) -> [String] {
         var text = Substring(glob)
         while text.hasPrefix("!") { text = text.dropFirst() }
@@ -410,10 +418,10 @@ struct ToolTarget {
     var show: String
 
     static func extract(tool: String, category: ApprovalCategory, input: [String: Any],
-                        paths: ProjectPaths, isFile: (String) -> Bool) -> Result<ToolTarget, IneligibleReason> {
+                        paths: ProjectPaths) -> Result<ToolTarget, IneligibleReason> {
         switch category {
         case .edit: return edit(tool, input, paths)
-        case .read: return read(tool, input, paths, isFile)
+        case .read: return read(tool, input, paths)
         case .net:
             return .success(ToolTarget(show: tool + "\n" + canonical(input)))
         }
@@ -534,8 +542,8 @@ struct ToolTarget {
 
     // MARK: read
 
-    private static func read(_ tool: String, _ input: [String: Any], _ paths: ProjectPaths,
-                             _ isFile: (String) -> Bool) -> Result<ToolTarget, IneligibleReason> {
+    private static func read(_ tool: String, _ input: [String: Any], _ paths: ProjectPaths)
+        -> Result<ToolTarget, IneligibleReason> {
         if tool == "Read" {
             switch resolved(input["file_path"] as? String, paths) {
             case .failure(let reason): return .failure(reason)
@@ -557,22 +565,18 @@ struct ToolTarget {
         if let value = input["path"] {
             guard let text = value as? String else { return .failure(.malformed) }
             searchPath = text
-        } else if tool == "Grep" {
-            return .failure(.directorySearch)
         }
         let base: String
         switch resolved(searchPath, paths) {
         case .failure(let reason): return .failure(reason)
         case .success(let p): base = p
         }
-        // A Grep over a directory reads every hidden, unignored file below it, protected ones
-        // included, while the phone shows only the pattern: it is remote only on one file.
-        if tool == "Grep", !isFile(base) { return .failure(.directorySearch) }
         if let reason = patternProblem(pattern, tool: tool, paths) { return .failure(reason) }
         return .success(ToolTarget(show: "\(tool) \(pattern)\nin \(base)\(extras)"))
     }
 
-    /// A Glob pattern can name a place itself. Grep patterns are regexes, not places.
+    /// A Glob pattern can name a place itself. Grep patterns are regexes, not places. A Glob lists
+    /// names and never contents, so a broad pattern is fine; one that aims at a protected path is not.
     private static func patternProblem(_ pattern: String, tool: String, _ paths: ProjectPaths) -> IneligibleReason? {
         guard tool == "Glob" else { return nil }
         if pattern.split(separator: "/").contains("..") { return .outsideProject }
@@ -585,7 +589,7 @@ struct ToolTarget {
             case .protected: return .protectedPath
             }
         }
-        return ProtectedPaths.globRefused(pattern) ? .protectedPath : nil
+        return ProtectedPaths.globTargetsProtected(pattern) ? .protectedPath : nil
     }
 }
 
