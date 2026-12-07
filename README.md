@@ -139,8 +139,10 @@ Install ntfy on your iPhone or Android phone and allow notifications for it. On 
   supports that link format. Choose **Enable alerts** after subscribing. The default server
   is `https://ntfy.sh`.
 
-Choose **Send test alert** and check your phone. **Test sent to ntfy** means the server
-accepted the test. If you don’t see it on the phone, check the server and topic under
+Bellhop sends a test alert when you confirm setup. Choose **Send test alert** to try again
+after subscribing and check your phone. If Bellhop asks you to reload Phone settings after
+setup, reload and send the test manually. **Test sent to ntfy** means the server accepted
+the test. If you don’t see it on the phone, check the server and topic under
 **Subscription details**, then check ntfy’s notification permissions. The automated tests
 use a fake transport and the snapshots render sample data.
 

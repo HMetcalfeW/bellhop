@@ -11,13 +11,17 @@ import Testing
         var failSave = false
         var failDelete = false
         var failLoad = false
+        var loadCount = 0
+        var saveCount = 0
 
         func load() throws -> Data? {
+            loadCount += 1
             if failLoad { throw TestFailure.unavailable }
             return data
         }
 
         func save(_ data: Data) throws {
+            saveCount += 1
             if failSave { throw TestFailure.unavailable }
             self.data = data
         }
@@ -29,7 +33,8 @@ import Testing
     }
 
     private struct Presence: PresenceSource {
-        func isAway(threshold: TimeInterval) -> Bool { false }
+        let away: Bool
+        func isAway(threshold: TimeInterval) -> Bool { away }
     }
 
     private struct Clock: RelayClock {
@@ -39,8 +44,10 @@ import Testing
 
     private final class Transport: AlertTransport {
         var succeeds: Bool
+        private(set) var messages: [String] = []
         init(succeeds: Bool) { self.succeeds = succeeds }
         func publish(topic: String, json: [String: Any]) async throws {
+            if let message = json["message"] as? String { messages.append(message) }
             if !succeeds { throw TestFailure.unavailable }
         }
         func stream(topic: String, since: String) -> AsyncThrowingStream<Data, Error> {
@@ -55,7 +62,7 @@ import Testing
     }
 
     @MainActor private final class Rig {
-        let secret = Secret()
+        let secret: Secret
         let phone: PhoneSettingsModel
         let notifications: PhoneNotifications
         let transport: Transport
@@ -74,9 +81,12 @@ import Testing
         private let effectLog = Log<SettingsEffect>()
         private let copies = Log<String>()
 
-        init(paired: Bool = false, sends: Bool = true) throws {
+        init(paired: Bool = false, sends: Bool = true, failLoad: Bool = false, away: Bool = false,
+             secret: Secret = Secret()) throws {
+            self.secret = secret
             let config = RelayConfig(secret: Data(repeating: 5, count: 32))
             if paired { secret.data = try StrictJSON.encode(config) }
+            secret.failLoad = failLoad
             let pairing = PhonePairing(clock: Clock(), randomBytes: { Data(repeating: 6, count: 32) },
                                        makeTransport: { _, _ in throw TestFailure.unavailable })
             phone = PhoneSettingsModel(pairing: pairing, copy: { [copies] topic in
@@ -84,7 +94,7 @@ import Testing
                 return copies.succeeds
             })
             transport = Transport(succeeds: sends)
-            notifications = PhoneNotifications(secrets: secret, presence: Presence(), clock: Clock(),
+            notifications = PhoneNotifications(secrets: secret, presence: Presence(away: away), clock: Clock(),
                                                makeTransport: { [transport] _, _ in transport })
             let dir = soundTempDir()
             model = SettingsModel(
@@ -102,6 +112,24 @@ import Testing
             act(.setup)
             act(.manual)
         }
+    }
+
+    @Test func anAutomaticFailureReplacesThePairingReloadHint() async throws {
+        let rig = try Rig(sends: false, away: true)
+        rig.startManual()
+        rig.secret.failLoad = true
+        rig.act(.confirmPairing)
+        rig.secret.failLoad = false
+        rig.act(.reload)
+        #expect(rig.phone.deliveryStatus?.text.contains("Pairing loaded") == true)
+
+        var session = AgentSession(id: "fixture-session", at: Clock().now)
+        session.agent = "claude"
+        session.phase = .attention
+        let task = try #require(rig.notifications.transition(session, from: .working))
+        _ = await task.value
+        #expect(rig.phone.deliveryStatus?.isError == true)
+        #expect(rig.phone.deliveryStatus?.text.contains("couldn’t reach ntfy") == true)
     }
 
     @Test func setupRequiresExplicitEnableAndTearsDownOnBackAndClose() throws {
@@ -134,7 +162,7 @@ import Testing
         #expect(rig.effects.last == .protectPhonePairing(false))
     }
 
-    @Test func failedSaveKeepsTheSameManualSubscriptionForARetryAndDetailsDoNotRotateIt() throws {
+    @Test func failedSaveKeepsTheSameManualSubscriptionForARetryAndDetailsDoNotRotateIt() async throws {
         let rig = try Rig()
         rig.startManual()
         guard case .manual(let expected) = rig.phone.setupState else {
@@ -146,6 +174,8 @@ import Testing
         #expect(!rig.phone.copiedTopic && rig.phone.notice?.isError == true)
         rig.secret.failSave = true
         rig.act(.confirmPairing)
+        await rig.model.settled()
+        #expect(rig.transport.messages.isEmpty)
         #expect(rig.secret.data == nil)
         #expect(rig.phone.setupState == .manual(expected) && rig.phone.notice?.isError == true)
         #expect(rig.phone.notice?.text.contains(expected.topic) == false)
@@ -163,6 +193,74 @@ import Testing
         #expect(rig.copied.last == expected.topic && rig.phone.copiedTopic)
         rig.model.perform(.back)
         #expect(rig.secret.data == saved && !rig.phone.copiedTopic)
+        await rig.model.settled()
+        #expect(rig.transport.messages == ["Bellhop test notification"])
+    }
+
+    @Test(arguments: [false, true])
+    func unverifiableSaveLeavesSetupAndReloadUsesTheStoredPairingWithoutSending(replaced: Bool) async throws {
+        let rig = try Rig(sends: false)
+        rig.startManual()
+        guard case .manual(let original) = rig.phone.setupState else {
+            Issue.record("Expected manual subscription details")
+            return
+        }
+        rig.secret.failLoad = true
+        rig.act(.confirmPairing)
+        await rig.model.settled()
+        #expect(rig.model.route == .phone && rig.phone.deliveryStatus?.text.contains("Pairing was saved") == true)
+        #expect(rig.model.keyRows == [.phone(.askDisconnect), .phone(.reload)])
+        #expect(rig.secret.data != nil && rig.secret.saveCount == 1)
+        #expect(rig.transport.messages.isEmpty)
+
+        rig.act(.cancelPairing)
+        rig.model.islandClosed()
+        rig.model.perform(.open)
+        rig.model.perform(.back)
+        rig.model.perform(.openPage(.phone))
+        #expect(rig.phone.deliveryStatus?.text.contains("after restart") == true)
+        if replaced {
+            let other = RelayConfig(secret: Data(repeating: 10, count: 32))
+            rig.secret.data = try StrictJSON.encode(other)
+        }
+        rig.secret.failLoad = false
+        rig.act(.reload)
+        await rig.model.settled()
+        #expect(rig.secret.saveCount == 1)
+        #expect(rig.transport.messages.isEmpty)
+        #expect(rig.phone.subscription != nil && (rig.phone.subscription == original) == !replaced)
+        #expect(rig.model.route == .phone && rig.phone.rootValue == "On")
+        #expect(rig.phone.deliveryStatus?.text.contains("Send a test alert") == true)
+        rig.act(.sendTest)
+        await rig.model.settled()
+        #expect(rig.transport.messages == ["Bellhop test notification"])
+        #expect(rig.phone.testResult == .failed)
+    }
+
+    @Test(arguments: [false, true])
+    func savedPairingCanBeExplicitlyDisconnectedEvenWhenReadbackIsUnavailable(failedDisconnect: Bool) async throws {
+        let rig = try Rig()
+        rig.startManual()
+        rig.secret.failLoad = true
+        rig.act(.confirmPairing)
+        rig.secret.failDelete = failedDisconnect
+        rig.act(.askDisconnect)
+        rig.act(.confirmDisconnect)
+        #expect(rig.phone.pendingStop == .disconnect)
+        #expect(rig.phone.deliveryStatus?.text.contains("Couldn’t verify disconnect") == true)
+        #expect((rig.secret.data != nil) == failedDisconnect)
+        await rig.model.settled()
+        #expect(rig.transport.messages.isEmpty)
+
+        let relaunched = try Rig(secret: rig.secret)
+        #expect(relaunched.phone.rootValue == (failedDisconnect ? "On" : "Set up"))
+        await relaunched.model.settled()
+        #expect(relaunched.transport.messages.isEmpty)
+
+        rig.secret.failDelete = false
+        rig.act(.confirmDisconnect)
+        #expect(rig.secret.data == nil && rig.phone.pendingStop == nil)
+        #expect(rig.phone.rootValue == "Set up")
     }
 
     @Test func awayControlsAndMomentsPersistIndependentlyOfPause() throws {
@@ -260,8 +358,6 @@ import Testing
         #expect(rig.phone.pendingStop == .pause)
         rig.secret.failLoad = false
         rig.act(.reload)
-        #expect(rig.phone.rootValue == "Paused for now" && rig.model.keyRows.contains(.phone(.retryPause)))
-        rig.act(.retryPause)
         #expect(rig.phone.rootValue == "Paused" && rig.phone.pendingStop == nil)
         let data = try #require(rig.secret.data)
         #expect(try JSONDecoder().decode(RelayConfig.self, from: data).paused)
@@ -292,14 +388,18 @@ import Testing
     }
 
     @Test func temporarilyUnreadableSettingsCanBeReloaded() throws {
-        let rig = try Rig(paired: true)
-        rig.secret.failLoad = true
+        let rig = try Rig(paired: true, failLoad: true)
         rig.model.perform(.back)
         rig.model.perform(.openPage(.phone))
+        #expect(rig.secret.loadCount == 1)
         #expect(rig.phone.rootValue == "Unavailable" && rig.model.keyRows == [.phone(.reload)])
         rig.secret.failLoad = false
         rig.act(.reload)
-        #expect(rig.phone.rootValue == "On")
+        #expect(rig.phone.rootValue == "On" && rig.secret.loadCount == 2)
+        rig.secret.failLoad = true
+        rig.model.perform(.back)
+        rig.model.perform(.openPage(.phone))
+        #expect(rig.phone.rootValue == "On" && rig.secret.loadCount == 2)
     }
 
     @Test func thePanelProtectsSubscriptionDetailsUntilAfterTeardown() async throws {

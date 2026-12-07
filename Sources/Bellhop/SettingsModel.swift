@@ -647,9 +647,6 @@ extension SettingsModel {
         switch a {
         case .openPage(let kind):
             guard route == .root else { return }
-            if kind == .phone, phoneNotifications != nil {
-                MainActor.assumeIsolated { phone.reload() }
-            }
             go(kind.route)
         case .toggleHook(let agent): toggleHook(agent)
         case .confirmHookOff(let agent):
@@ -696,7 +693,10 @@ extension SettingsModel {
         case .manual: phone.startPairing(manually: true)
         case .copyTopic: phone.copyTopic(for: route)
         case .confirmPairing:
-            if phone.savePairing() { go(.phone) }
+            if let installation = phone.savePairing() {
+                go(.phone)
+                if installation == .verified { sendPairingTest() }
+            }
         case .cancelPairing: go(.phone)
         case .moments(let agent): go(.phoneAlerts(agent))
         case .askDisconnect:
@@ -719,6 +719,13 @@ extension SettingsModel {
             phone.updatePreference(action)
             if pageHeight != before { shrinking = pageHeight < before }
         }
+    }
+
+    @MainActor
+    private func sendPairingTest() {
+        guard let delivery = phone.queuePairingTest() else { return }
+        let attempt = phone.beginTest()
+        spawn { [phone] in await phone.finishPairingTest(attempt, delivery: delivery) }
     }
 
     private func toggleHook(_ agent: HookAgent) {

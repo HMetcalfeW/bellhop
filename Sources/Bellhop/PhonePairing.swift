@@ -67,6 +67,7 @@ final class PhonePairing {
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
     private(set) var state: State = .idle
+    @ObservationIgnored var onComparison: (() -> Void)?
     @ObservationIgnored private var attempt: Attempt?
     @ObservationIgnored private var timeoutTask: Task<Void, Never>?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
@@ -106,7 +107,7 @@ final class PhonePairing {
             let browser = BrowserAttempt(url: url, keys: keys, nonce: nonce, transport: transport)
             let id = begin(config: config, browser: browser, state: .preparing)
             // Subscribe before publishing the commitment. The QR appears only after the publish succeeds.
-            let lines = transport.stream(topic: keys.replyTopic, since: "5m")
+            let lines = transport.stream(topic: keys.replyTopic, since: "30s")
             streamTask = Task { [weak self] in
                 do {
                     var received = 0
@@ -259,7 +260,9 @@ final class PhonePairing {
         publishTask = nil
         switch step {
         case .commit: state = .scan(browser.url)
-        case .reveal(let code): state = .compare(code: code)
+        case .reveal(let code):
+            onComparison?()
+            state = .compare(code: code)
         }
     }
 

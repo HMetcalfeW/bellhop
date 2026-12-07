@@ -27,6 +27,7 @@ final class PhoneSettingsModel {
     var notifications: PhoneNotifications?
     private var pairing: PhonePairing?
     private let previewSetup: PhonePairing.State?
+    private let onComparison: () -> Void
     private let copy: (String) -> Bool
 
     var confirmingDisconnect = false
@@ -39,6 +40,7 @@ final class PhoneSettingsModel {
     @ObservationIgnored private var testAttempt: UUID?
 
     init(pairing: PhonePairing? = nil, previewSetup: PhonePairing.State? = nil,
+         onComparison: @escaping () -> Void = {},
          copy: @escaping (String) -> Bool = { topic in
              let pasteboard = NSPasteboard.general
              let item = PhoneSettingsModel.topicPasteboardItem(topic)
@@ -47,6 +49,7 @@ final class PhoneSettingsModel {
          }) {
         self.pairing = pairing
         self.previewSetup = previewSetup
+        self.onComparison = onComparison
         self.copy = copy
     }
 
@@ -65,6 +68,11 @@ final class PhoneSettingsModel {
     var pendingStop: PhoneNotifications.PendingStop? {
         guard let notifications else { return nil }
         return MainActor.assumeIsolated { notifications.pendingStop }
+    }
+
+    var pairingNeedsVerification: Bool {
+        guard let notifications else { return false }
+        return MainActor.assumeIsolated { notifications.pairingNeedsVerification }
     }
 
     var subscription: PhonePairing.ManualSetup? {
@@ -94,12 +102,18 @@ final class PhoneSettingsModel {
     }
 
     var deliveryStatus: SettingsStatus? {
-        if let notice { return notice }
+        if let notice, notice.isError { return notice }
         if pendingStop == .pause {
             return SettingsStatus(text: "Paused for now. Alerts may resume after restart. Retry saving the pause.", isError: true)
         }
         if pendingStop == .disconnect {
-            return SettingsStatus(text: "Pairing is still saved. Alerts may resume after restart.", isError: true)
+            return SettingsStatus(text: pairingNeedsVerification
+                                  ? "Couldn’t verify disconnect. Alerts may resume after restart."
+                                  : "Pairing is still saved. Alerts may resume after restart.", isError: true)
+        }
+        if pairingNeedsVerification {
+            return SettingsStatus(text: "Pairing was saved. Reload to check it. Alerts may start after restart.",
+                                  isError: true)
         }
         switch testResult {
         case .sending: return nil
@@ -113,7 +127,7 @@ final class PhoneSettingsModel {
                     text: "Test sent to ntfy. If it doesn’t arrive, check the topic and ntfy’s notification permissions.",
                     isError: false)
             }
-            return nil
+            return notice
         }
     }
 
@@ -127,7 +141,9 @@ final class PhoneSettingsModel {
                 switch pendingStop {
                 case .pause: return [.retryPause, .reload]
                 case .disconnect: return [.askDisconnect, .reload]
-                case nil: return notifications == nil ? [] : [.reload]
+                case nil:
+                    if pairingNeedsVerification { return [.askDisconnect, .reload] }
+                    return notifications == nil ? [] : [.reload]
                 }
             case .paired(let preferences): return deliveryActions(preferences)
             }
@@ -175,6 +191,7 @@ final class PhoneSettingsModel {
         clearPairing()
         let service = pairing ?? PhonePairing()
         pairing = service
+        service.onComparison = onComparison
         if manually { service.startManual() } else { service.startQR() }
     }
 
@@ -188,17 +205,16 @@ final class PhoneSettingsModel {
     }
 
     @MainActor
-    func savePairing() -> Bool {
+    func savePairing() -> PhoneNotifications.Installation? {
         let step = setupState
-        guard let notifications, let config = pendingConfig ?? pairing?.confirm() else { return false }
+        guard let notifications, let config = pendingConfig ?? pairing?.confirm() else { return nil }
         do {
-            try notifications.installPairing(config)
-            return true
+            return try notifications.installPairing(config)
         } catch {
             pendingConfig = config
             retrySetup = step
             notice = SettingsStatus(text: "Couldn’t save this pairing. Try again or cancel.", isError: true)
-            return false
+            return nil
         }
     }
 
@@ -238,8 +254,13 @@ final class PhoneSettingsModel {
 
     @MainActor
     func reload() {
+        let checkingSavedPairing = pairingNeedsVerification
         notifications?.reload()
-        notice = nil
+        if checkingSavedPairing, case .paired = state, pendingStop == nil {
+            notice = SettingsStatus(text: "Pairing loaded. Send a test alert to check delivery.", isError: false)
+        } else {
+            notice = nil
+        }
     }
 
     @MainActor
@@ -290,6 +311,11 @@ final class PhoneSettingsModel {
     }
 
     @MainActor
+    func queuePairingTest() -> Task<Result<Void, PhoneNotifications.Failure>, Never>? {
+        try? notifications?.queueTestAlert()
+    }
+
+    @MainActor
     func sendTest(_ attempt: UUID) async {
         guard testAttempt == attempt, let notifications else { return }
         let result: TestResult
@@ -299,6 +325,19 @@ final class PhoneSettingsModel {
         } catch {
             result = .failed
         }
+        finishTest(attempt, result: result)
+    }
+
+    @MainActor
+    func finishPairingTest(_ attempt: UUID, delivery: Task<Result<Void, PhoneNotifications.Failure>, Never>) async {
+        let result = await delivery.value
+        switch result {
+        case .success: finishTest(attempt, result: .sent)
+        case .failure: finishTest(attempt, result: .failed)
+        }
+    }
+
+    private func finishTest(_ attempt: UUID, result: TestResult) {
         guard testAttempt == attempt else { return }
         testAttempt = nil
         testResult = result

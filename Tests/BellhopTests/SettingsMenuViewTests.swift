@@ -1047,7 +1047,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let px = try shot(.root)
         let ear = ear
         #expect(px.isColour(ear + 22, notch.height + 28, "FF2D55", tolerance: 3), "Sounds is pink")
-        #expect(px.isColour(ear + 22, notch.height + 68, "30D158", tolerance: 3), "Phone is green")
+        #expect(px.isColour(ear + 22, notch.height + 68, "40C8E0", tolerance: 3), "Phone is teal")
         #expect(px.isColour(ear + 22, notch.height + 124, "5E5CE6", tolerance: 3), "Hooks is indigo")
         let tiles = rootTiles
         let stray = await px.scan { shot in

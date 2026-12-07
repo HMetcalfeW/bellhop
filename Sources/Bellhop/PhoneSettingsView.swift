@@ -37,7 +37,12 @@ struct PhoneSettingsPage: View {
                     command("Retry disconnect…", action: .askDisconnect, place: .first)
                     command("Reload Phone settings", action: .reload, place: .last)
                 case nil:
-                    if model.phone.notifications != nil { command("Retry", action: .reload) }
+                    if model.phone.pairingNeedsVerification {
+                        command("Disconnect…", action: .askDisconnect, place: .first)
+                        command("Reload Phone settings", action: .reload, place: .last)
+                    } else if model.phone.notifications != nil {
+                        command("Retry", action: .reload)
+                    }
                 }
             }
             PhoneStatusLine(status: model.phone.deliveryStatus

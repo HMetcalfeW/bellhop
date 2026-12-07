@@ -1,26 +1,28 @@
 import Foundation
+import Observation
 import Testing
 @testable import Bellhop
 
 @MainActor
-@Suite struct PhonePairingTests {
+@Suite(.timeLimit(.minutes(1))) struct PhonePairingTests {
     private let keys = try! RelayKeys(secret: RelayVectors.secret)
 
     @Test func opensStreamAndCommitsBeforeShowingQRThenConfirmsAfterReveal() async throws {
         let commitGate = PairingGate()
         let revealGate = PairingGate()
         let transport = PairingTransport(gates: [commitGate, revealGate])
-        let pairing = makePairing(with: [transport])
+        let clock = PairingClock()
+        let pairing = makePairing(with: [transport], clock: clock)
         defer { pairing.cancel(); commitGate.release(); revealGate.release() }
         pairing.startQR()
 
         #expect(pairing.state == .preparing)
         #expect(pairing.confirm() == nil)
-        #expect(transport.subscription == .init(topic: keys.replyTopic, since: "5m"))
+        #expect(transport.subscription == .init(topic: keys.replyTopic, since: "30s"))
         #expect(transport.published.isEmpty)
 
         transport.open()
-        try await waitFor { transport.published.count == 1 }
+        try await transport.waitForChange { $0.published.count == 1 }
         let commit = transport.published[0]
         #expect(commit.topic == keys.dataTopic)
         #expect(commit.fields == ["message"])
@@ -28,8 +30,21 @@ import Testing
         #expect(pairing.state == .preparing)
         #expect(pairing.confirm() == nil)
 
+        // Processing a reply checks the deadline on the main actor. Wait for that read
+        // while the commitment is still suspended, then check for a queued reveal.
+        let (replyReads, signalReplyRead) = AsyncStream<Void>.makeStream()
+        clock.onRead = {
+            signalReplyRead.yield(())
+            signalReplyRead.finish()
+        }
+        transport.yield(try sealedHelloLine(nonce: Data(repeating: 19, count: 32)))
+        var reads = replyReads.makeAsyncIterator()
+        try #require(await reads.next() != nil)
+        clock.onRead = nil
+
         commitGate.release()
         let url = try await scanURL(pairing)
+        #expect(transport.published.count == 1)
         #expect(url.absoluteString == RelayConfig.defaultPageURL + "#v=1&s=" + Base64URL.encode(RelayVectors.secret))
         #expect(pairing.confirm() == nil)
 
@@ -37,7 +52,7 @@ import Testing
         transport.yield(try helloLine(pid: "0000000000000000"))
         transport.yield(try helloLine(box: "invalid"))
         transport.yield(try helloLine())
-        try await waitFor { transport.published.count == 2 }
+        try await transport.waitForChange { $0.published.count == 2 }
         let reveal = transport.published[1]
         #expect(reveal.topic == keys.dataTopic)
         #expect(reveal.fields == ["message"])
@@ -46,14 +61,14 @@ import Testing
         #expect(pairing.confirm() == nil)
 
         revealGate.release()
-        try await waitFor { pairing.state == .compare(code: RelayVectors.code) }
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
         let config = try #require(pairing.confirm())
         #expect(config.secret == RelayVectors.secret)
         #expect(config.phoneKey == Base64URL.decode(RelayVectors.phoneKey))
         #expect(config.approval.isEmpty)
         #expect(pairing.state == .idle)
         #expect(pairing.confirm() == nil)
-        try await waitFor { transport.closed }
+        try await transport.waitForChange { $0.closed }
     }
 
     @Test func customQRUsesBrowserFragmentEncoding() async throws {
@@ -78,7 +93,7 @@ import Testing
         #expect(accessedServer?.absoluteString == server)
         #expect(accessedToken == token)
         transport.yield(try helloLine())
-        try await waitFor { pairing.state == .compare(code: RelayVectors.code) }
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
         let config = try #require(pairing.confirm())
         #expect(config.server == server)
         #expect(config.pageURL == page)
@@ -96,19 +111,19 @@ import Testing
 
         let first = try helloLine()
         transport.yield(first)
-        try await waitFor { transport.published.count == 2 }
+        try await transport.waitForChange { $0.published.count == 2 }
         transport.yield(first)
         transport.yield(try sealedHelloLine(nonce: RelayVectors.nPhone))
 
         if afterReveal {
             gate.release()
-            try await waitFor { pairing.state == .compare(code: RelayVectors.code) }
+            try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
         }
         transport.yield(try sealedHelloLine(nonce: Data(repeating: 19, count: 32)))
-        try await waitFor { pairing.state == .failed(.multipleDevices) }
+        try await waitForState(pairing) { $0 == .failed(.multipleDevices) }
         #expect(pairing.confirm() == nil)
         #expect(transport.published.count == 2)
-        try await waitFor { transport.closed }
+        try await transport.waitForChange { $0.closed }
     }
 
     @Test(arguments: [0, 1]) func publishFailureNeverAllowsConfirmation(publication: Int) async throws {
@@ -122,10 +137,10 @@ import Testing
             transport.yield(try helloLine())
         }
 
-        try await waitFor { pairing.state == .failed(.unavailable) }
+        try await waitForState(pairing) { $0 == .failed(.unavailable) }
         #expect(pairing.confirm() == nil)
         #expect(transport.published.count == publication + 1)
-        try await waitFor { transport.closed }
+        try await transport.waitForChange { $0.closed }
     }
 
     @Test func streamFailureClosesConfirmation() async throws {
@@ -136,11 +151,11 @@ import Testing
         transport.open()
         _ = try await scanURL(pairing)
         transport.yield(try helloLine())
-        try await waitFor { pairing.state == .compare(code: RelayVectors.code) }
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
 
         transport.fail()
 
-        try await waitFor { pairing.state == .failed(.unavailable) }
+        try await waitForState(pairing) { $0 == .failed(.unavailable) }
         #expect(pairing.confirm() == nil)
     }
 
@@ -152,13 +167,13 @@ import Testing
         transport.open()
         _ = try await scanURL(pairing)
         transport.yield(try helloLine())
-        try await waitFor { pairing.state == .compare(code: RelayVectors.code) }
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
 
         for _ in 0..<65 { transport.yield(Data("invalid".utf8)) }
 
-        try await waitFor { pairing.state == .failed(.unavailable) }
+        try await waitForState(pairing) { $0 == .failed(.unavailable) }
         #expect(pairing.confirm() == nil)
-        try await waitFor { transport.closed }
+        try await transport.waitForChange { $0.closed }
     }
 
     @Test func expiresWithNoPhoneAndClosesTheStream() async throws {
@@ -175,12 +190,12 @@ import Testing
         transport.open()
         _ = try await scanURL(pairing)
 
-        #expect(delay == 120)
         clock.uptime = 120
         timer.release()
 
-        try await waitFor { pairing.state == .failed(.expired) }
-        try await waitFor { transport.closed }
+        try await waitForState(pairing) { $0 == .failed(.expired) }
+        #expect(delay == 120)
+        try await transport.waitForChange { $0.closed }
         #expect(pairing.confirm() == nil)
     }
 
@@ -193,7 +208,7 @@ import Testing
         transport.open()
         _ = try await scanURL(pairing)
         transport.yield(try helloLine())
-        try await waitFor { pairing.state == .compare(code: RelayVectors.code) }
+        try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
 
         clock.uptime = 120
 
@@ -214,12 +229,12 @@ import Testing
         oldTransport.open()
         let oldURL = try await scanURL(pairing)
         oldTransport.yield(try helloLine())
-        try await waitFor { oldTransport.published.count == 2 }
+        try await oldTransport.waitForChange { $0.published.count == 2 }
 
         pairing.cancel()
         #expect(pairing.state == .idle)
         #expect(pairing.confirm() == nil)
-        try await waitFor { oldTransport.closed }
+        try await oldTransport.waitForChange { $0.closed }
 
         pairing.startQR()
         renewed.open()
@@ -229,12 +244,12 @@ import Testing
         #expect(renewed.published.first?.topic == newKeys.dataTopic)
 
         oldReveal.release()
-        try await waitFor { oldTransport.completed == 2 }
+        try await oldTransport.waitForChange { $0.completed == 2 }
         renewed.yield(try helloLine())
         renewed.yield(try sealedHelloLine(nonce: RelayVectors.nPhone, keys: newKeys))
         let publicKey = try #require(Base64URL.decode(RelayVectors.phoneKey))
         let newCode = try #require(PairingCode.code(nMac: newNonce, nPhone: RelayVectors.nPhone, phoneKey: publicKey))
-        try await waitFor { pairing.state == .compare(code: newCode) }
+        try await waitForState(pairing) { $0 == .compare(code: newCode) }
         #expect(renewed.published.count == 2)
         #expect(pairing.confirm()?.secret == newSecret)
     }
@@ -313,20 +328,26 @@ import Testing
     }
 
     private func scanURL(_ pairing: PhonePairing) async throws -> URL {
-        try await waitFor {
-            if case .scan = pairing.state { return true }
+        try await waitForState(pairing) {
+            if case .scan = $0 { return true }
             return false
         }
         guard case .scan(let url) = pairing.state else { throw PairingTransport.Offline() }
         return url
     }
 
-    private func waitFor(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while !condition(), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(1))
+    private func waitForState(_ pairing: PhonePairing, matching condition: (PhonePairing.State) -> Bool) async throws {
+        while !condition(pairing.state) {
+            let (changes, signal) = AsyncStream<Void>.makeStream()
+            withObservationTracking {
+                _ = pairing.state
+            } onChange: {
+                signal.yield(())
+                signal.finish()
+            }
+            var iterator = changes.makeAsyncIterator()
+            try #require(await iterator.next() != nil)
         }
-        try #require(condition())
     }
 
     private func helloLine(pid: String = RelayVectors.pid, box: String = RelayVectors.helloBox) throws -> Data {
@@ -347,7 +368,15 @@ import Testing
 
 private final class PairingClock: RelayClock {
     var now: Date { Date(timeIntervalSince1970: 0) }
-    var uptime: TimeInterval = 0
+    private var time: TimeInterval = 0
+    var onRead: (() -> Void)?
+    var uptime: TimeInterval {
+        get {
+            onRead?()
+            return time
+        }
+        set { time = newValue }
+    }
 }
 
 /// A controllable suspension that can complete after cancellation, like a late transport response.
@@ -391,6 +420,7 @@ private final class PairingTransport: AlertTransport, @unchecked Sendable {
 
     private let lock = NSLock()
     private let streamPair = AsyncThrowingStream<Data, Error>.makeStream()
+    private let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     private let gates: [PairingGate?]
     private let failedPublication: Int?
     private var calls: [Publication] = []
@@ -408,11 +438,20 @@ private final class PairingTransport: AlertTransport, @unchecked Sendable {
         self.failedPublication = failedPublication
     }
 
+    @MainActor
+    func waitForChange(matching condition: (PairingTransport) -> Bool) async throws {
+        var iterator = changes.stream.makeAsyncIterator()
+        while !condition(self) {
+            try #require(await iterator.next() != nil)
+        }
+    }
+
     func stream(topic: String, since: String) -> AsyncThrowingStream<Data, Error> {
         lock.withLock { subscribed = Subscription(topic: topic, since: since) }
         streamPair.continuation.onTermination = { [weak self] _ in
             guard let self else { return }
             self.lock.withLock { self.ended = true }
+            self.changes.continuation.yield(())
         }
         return streamPair.stream
     }
@@ -423,8 +462,10 @@ private final class PairingTransport: AlertTransport, @unchecked Sendable {
             calls.append(Publication(topic: topic, message: json["message"] as? String ?? "", fields: Set(json.keys)))
             return index
         }
+        changes.continuation.yield(())
         if gates.indices.contains(index), let gate = gates[index] { await gate.wait() }
         lock.withLock { completedCount += 1 }
+        changes.continuation.yield(())
         if index == failedPublication { throw Offline() }
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 import Testing
 @testable import Bellhop
@@ -15,7 +16,8 @@ import Testing
         let codexDone = Box<((Int32, String) -> Void)?>(nil)
         var host: AnyObject?
 
-        init(codexExit: Int32 = 1, hosted: Bool = false, holdCodex: Bool = false) {
+        init(codexExit: Int32 = 1, hosted: Bool = false, holdCodex: Bool = false,
+             phonePairing: PhonePairing? = nil, phoneNotifications: PhoneNotifications? = nil) {
             _ = TestEnv.support
             let codexRuns = codexRuns, codexDone = codexDone
             let codex = CodexHooks(binary: "/x/bellhop-hook",
@@ -23,7 +25,8 @@ import Testing
                                    runner: { _, args, completion in codexRuns.value.append(args.joined(separator: " "))
                                        if holdCodex { codexDone.value = completion } else { completion(codexExit, "") } })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []), codexHooks: codex)
+                                     history: HistoryStore(preview: []), codexHooks: codex,
+                                     phoneNotifications: phoneNotifications)
             self.c = c
             let (runs, completions, quits) = (runs, completions, quits)
             c.runHooks = { cmd, done in runs.value.append(cmd); completions.value.append(done) }
@@ -32,7 +35,7 @@ import Testing
             c.openExternal = { _ in }
             c.scheduleClose = { _, _ in }
             c.set(.expanded, opener: .click)
-            c.wireSettings()
+            c.wireSettings(phonePairing: phonePairing)
             let ui = c.ui
             ui.notch = CGSize(width: 200, height: 37)
             guard hosted else { return }  // only the click-geometry tests need a laid-out island
@@ -57,6 +60,102 @@ import Testing
             let action = InteractionPolicy.click(ClickInput(shown: .expanded, target: c.hit(p), clickCount: count, sinceOpen: 5))
             if case .perform(let t) = action { c.perform(t) }
         }
+    }
+
+    enum PairingConfirmation: CaseIterable {
+        case pointer, keyboard, manual
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: PairingConfirmation.allCases)
+    func phoneComparisonArrivingOnAnOpenPageGuardsOnlyItsPointerConfirmation(
+        confirmation: PairingConfirmation
+    ) async throws {
+        let transport = ComparisonTransport()
+        let secrets = ComparisonSecrets()
+        var random = [RelayVectors.secret, RelayVectors.nMac, RelayVectors.secret].makeIterator()
+        let pairing = PhonePairing(randomBytes: { random.next() ?? Data() }, makeTransport: { _, _ in transport })
+        defer { pairing.cancel() }
+        let notifications = PhoneNotifications(secrets: secrets, presence: SystemPresence(),
+                                               clock: SystemRelayClock(), makeTransport: { _, _ in transport })
+        let rig = Rig(phonePairing: pairing, phoneNotifications: notifications)
+        let clock = Box<TimeInterval>(1000)
+        rig.c.uptime = { clock.value }
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.phone)))
+        rig.c.perform(.settings(.phone(.setup)))
+        let settings = try #require(rig.c.settingsModel)
+        #expect(settings.route == .phonePairing)
+        transport.yield(Data(#"{"event":"open"}"#.utf8))
+        try await waitForPairing { if case .scan = pairing.state { true } else { false } }
+        clock.value += 5
+        let hello = try Hello(p: RelayVectors.pid, box: RelayVectors.helloBox).encoded()
+        transport.yield(try JSONSerialization.data(withJSONObject: [
+            "event": "message", "message": String(decoding: hello, as: UTF8.self)
+        ]))
+        try await waitForPairing { pairing.state == .compare(code: RelayVectors.code) }
+        #expect(settings.route == .phonePairing)
+
+        let confirm = IslandTarget.settings(.phone(.confirmPairing))
+        func click(_ timestamp: TimeInterval, target: IslandTarget = .settings(.phone(.confirmPairing))) -> ClickAction {
+            InteractionPolicy.click(ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5,
+                                               sinceSettingsChange: rig.c.settingsChangeSince(timestamp, for: target)))
+        }
+        #expect(click(clock.value - 0.01) == .none)
+        #expect(click(clock.value + Motion.rowClickGuard / 2) == .none)
+        let cancel = IslandTarget.settings(.phone(.cancelPairing))
+        #expect(click(clock.value, target: cancel) == .perform(cancel))
+        #expect(secrets.saved == nil)
+
+        switch confirmation {
+        case .pointer:
+            clock.value += Motion.rowClickGuard + 0.01
+            guard case .perform(let target) = click(clock.value) else {
+                Issue.record("A fresh click on Confirm should run")
+                return
+            }
+            rig.c.perform(target)
+        case .keyboard:
+            rig.c.ui.hovered = nil
+            rig.c.handle(.move(1))
+            #expect(settings.keyFocus == .phone(.confirmPairing))
+            rig.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        case .manual:
+            rig.c.perform(.settings(.phone(.manual)))
+            guard case .manual = pairing.state else {
+                Issue.record("Manual setup should replace the code comparison")
+                return
+            }
+            #expect(click(clock.value) == .perform(confirm))
+            rig.c.perform(confirm)
+        }
+        #expect(secrets.saved != nil)
+        #expect(settings.route == .phone)
+    }
+
+    private func waitForPairing(_ condition: () -> Bool) async throws {
+        let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { changes.continuation.finish() }
+
+        var observed = changes.stream.makeAsyncIterator()
+        while !withObservationTracking(condition, onChange: { changes.continuation.yield(()) }) {
+            guard await observed.next() != nil else { throw CancellationError() }
+        }
+    }
+
+    private final class ComparisonTransport: AlertTransport {
+        private let lines = AsyncThrowingStream<Data, Error>.makeStream()
+
+        func publish(topic: String, json: [String: Any]) async throws {}
+        func stream(topic: String, since: String) -> AsyncThrowingStream<Data, Error> { lines.stream }
+        func yield(_ line: Data) { lines.continuation.yield(line) }
+    }
+
+    private final class ComparisonSecrets: SecretStore {
+        private(set) var saved: Data?
+
+        func load() throws -> Data? { saved }
+        func save(_ data: Data) throws { saved = data }
+        func delete() throws { saved = nil }
     }
 
     @Test func doubleClickOnTheRootsAboutRowQuits() throws {
@@ -313,7 +412,8 @@ import Testing
     }
 
     @Test(arguments: [SettingsAction.quit, .openPage(.about), .openPage(.phone), .toggleHook(.codex),
-                      .confirmHookOff(.codex), .phone(.setup), .phone(.confirmDisconnect), .back, .toggleEnabled])
+                      .confirmHookOff(.codex), .phone(.setup), .phone(.confirmPairing), .phone(.confirmDisconnect),
+                      .back, .toggleEnabled])
     func aSecondClickOfADoubleClickNeverActs(action: SettingsAction) {
         #expect(InteractionPolicy.click(input(.settings(action), count: 2)) == .none)
         #expect(InteractionPolicy.click(input(.settings(action), count: 3)) == .none)

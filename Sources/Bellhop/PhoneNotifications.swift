@@ -20,6 +20,8 @@ final class PhoneNotifications {
         case unpaired, paired(Preferences), unavailable
     }
 
+    enum Installation: Equatable { case verified, savedNeedsVerification }
+
     enum PendingStop: Equatable {
         case pause, disconnect
 
@@ -107,6 +109,7 @@ final class PhoneNotifications {
     private(set) var state: State = .unpaired
     private(set) var subscription: Subscription?
     private(set) var pendingStop: PendingStop?
+    private(set) var pairingNeedsVerification = false
     private(set) var deliveryFailed = false
 
     init(secrets: SecretStore, presence: PresenceSource, clock: RelayClock,
@@ -123,14 +126,23 @@ final class PhoneNotifications {
 
     func reload() {
         _ = try? loadPairing()
+        if state != .unavailable { pairingNeedsVerification = false }
     }
 
-    func installPairing(_ config: RelayConfig) throws {
-        guard try loadPairing() == nil else { throw Failure.alreadyPaired }
+    @discardableResult
+    func installPairing(_ config: RelayConfig) throws -> Installation {
+        if state == .unavailable { _ = try loadPairing() }
+        guard pairing == nil else { throw Failure.alreadyPaired }
         let next = try makePairing(config)
         try save(config)
+        do { try verifyStoredConfig(config) } catch {
+            pairingNeedsVerification = true
+            return .savedNeedsVerification
+        }
+        pairingNeedsVerification = false
         apply(next)
         audit(.init(.paired))
+        return .verified
     }
 
     func setPaused(_ paused: Bool) throws {
@@ -147,7 +159,11 @@ final class PhoneNotifications {
 
     func retryPendingStop() throws {
         switch pendingStop {
-        case .pause: try setPaused(true)
+        case .pause:
+            if state == .unavailable {
+                do { _ = try loadPairing() } catch { throw Failure.pauseFailed }
+            }
+            if pendingStop == .pause { try setPaused(true) }
         case .disconnect: try unpair()
         case nil: break
         }
@@ -172,16 +188,18 @@ final class PhoneNotifications {
 
     func unpair() throws {
         stopPublishing(for: .disconnect)
-        do { try secrets.delete() } catch { throw Failure.unpairFailed }
+        do {
+            try secrets.delete()
+            try verifyStoredConfig(nil)
+        } catch { throw Failure.unpairFailed }
+        pairingNeedsVerification = false
         apply(nil)
         audit(.init(.unpaired))
     }
 
     private func loadPairing() throws -> Pairing? {
         do {
-            let next = try secrets.load().map { data in
-                try makePairing(JSONDecoder().decode(RelayConfig.self, from: data))
-            }
+            let next = try readStoredConfig().map(makePairing)
             apply(next)
             return next
         } catch {
@@ -191,12 +209,26 @@ final class PhoneNotifications {
     }
 
     private func update(_ change: (inout RelayConfig) -> Void) throws {
-        guard var next = try loadPairing() else { throw Failure.notPaired }
+        guard var next = pairing else {
+            throw state == .unavailable ? Failure.storageUnavailable : Failure.notPaired
+        }
         let previous = next.config
         change(&next.config)
         guard next.config != previous else { return }
         try save(next.config)
+        try verifyStoredConfig(next.config)
         apply(next)
+    }
+
+    private func readStoredConfig() throws -> RelayConfig? {
+        try secrets.load().map { try JSONDecoder().decode(RelayConfig.self, from: $0) }
+    }
+
+    private func verifyStoredConfig(_ expected: RelayConfig?) throws {
+        guard let matches = try? readStoredConfig() == expected, matches else {
+            apply(nil, unavailable: true)
+            throw Failure.storageUnavailable
+        }
     }
 
     private func save(_ config: RelayConfig) throws {
@@ -292,14 +324,18 @@ final class PhoneNotifications {
 
     func sendTestAlert() async throws {
         try Task.checkCancellation()
+        let task = try queueTestAlert()
+        let result = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+        try result.get()
+    }
+
+    func queueTestAlert() throws -> Task<Result<Void, Failure>, Never> {
         guard let config = pairing?.config else {
             throw state == .unavailable ? Failure.storageUnavailable : Failure.notPaired
         }
         guard pendingStop == nil, !config.paused else { throw Failure.paused }
         guard pending[.test] == nil else { throw Failure.testInProgress }
-        let task = enqueue(.test)
-        let result = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
-        try result.get()
+        return enqueue(.test)
     }
 
     private func enqueue(_ delivery: Delivery) -> Task<Result<Void, Failure>, Never> {

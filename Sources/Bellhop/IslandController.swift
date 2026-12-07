@@ -228,6 +228,7 @@ final class IslandController: NSObject {
     private var settingsRouteChangedAt: TimeInterval?
     private var hookQuestionChangedAt: TimeInterval?
     private var phoneQuestionChangedAt: TimeInterval?
+    private var phoneComparisonShownAt: TimeInterval?
     /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
     /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
     private var claudeStatusEndsRunning = false
@@ -315,10 +316,14 @@ final class IslandController: NSObject {
 
     /// Creates the settings model and routes every `.settings` target to it. The first gear press
     /// calls this; tests call it after replacing the sound store, library and player.
-    func wireSettings() {
+    func wireSettings(phonePairing: PhonePairing? = nil) {
         let model = SettingsModel(
             store: soundStore, tones: soundLibrary, player: sounds, search: MusicPreviewSearch(),
             libraries: SettingsServices.libraries(), previewsDir: SettingsServices.previewsDirectory,
+            phone: PhoneSettingsModel(pairing: phonePairing, onComparison: { [weak self] in
+                guard let self else { return }
+                self.phoneComparisonShownAt = self.now
+            }),
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
         settingsModel = model
@@ -486,7 +491,7 @@ final class IslandController: NSObject {
         }
     }
 
-    /// How long before `timestamp` the page, or for Turn Off its question, last changed.
+    /// How long before `timestamp` the page or the target's confirmation last changed.
     func settingsChangeSince(_ timestamp: TimeInterval, for target: IslandTarget?) -> TimeInterval? {
         var changed = settingsRouteChangedAt
         if target == .settings(.confirmHookOff(.claude)) || target == .settings(.confirmHookOff(.codex)) {
@@ -494,6 +499,10 @@ final class IslandController: NSObject {
         }
         if target == .settings(.phone(.confirmDisconnect)) {
             changed = [changed, phoneQuestionChangedAt].compactMap { $0 }.max()
+        }
+        if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
+           case .compare = phone.setupState {
+            changed = [changed, phoneComparisonShownAt].compactMap { $0 }.max()
         }
         return changed.map { timestamp - $0 }
     }

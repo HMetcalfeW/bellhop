@@ -9,13 +9,17 @@ private final class NotificationSecrets: SecretStore {
     var failLoad = false
     var failSave = false
     var failDelete = false
+    var loadCount = 0
+    var saveCount = 0
 
     func load() throws -> Data? {
+        loadCount += 1
         if failLoad { throw FakeFailure.unavailable }
         return data
     }
 
     func save(_ data: Data) throws {
+        saveCount += 1
         if failSave { throw FakeFailure.unavailable }
         self.data = data
     }
@@ -273,20 +277,22 @@ private struct NotificationRig {
         #expect(rig.transport.attempts.count == limit + 1)
     }
 
-    @Test func settingsReadTheLatestFullPairingAndSaveOnlyTheRequestedChange() throws {
-        let config = NotificationRig.pairing()
-        let rig = try NotificationRig(config)
-        var latest = config
+    @Test func settingsUseCachedPairingAndReadBackOnlyAfterAWrite() throws {
+        var latest = NotificationRig.pairing()
         latest.phoneKey = Data(repeating: 0x04, count: 65)
         latest.approval = ["claude": true]
         latest.categories = ["net": true, "read": false, "shell": false]
         latest.pageURL = "https://page.example.invalid/"
         latest.alerts = ["claude": ["error": false]]
-        rig.secrets.data = try StrictJSON.encode(latest)
+        let rig = try NotificationRig(latest)
+        #expect(rig.secrets.loadCount == 1)
         try rig.service.setAlertEnabled(false, bucket: "codex", moment: .finished)
         latest.alerts["codex"] = ["finished": false]
         #expect(try rig.storedPairing == latest)
-        #expect(throws: PhoneNotifications.Failure.alreadyPaired) { try rig.service.installPairing(config) }
+        #expect(rig.secrets.loadCount == 2 && rig.secrets.saveCount == 1)
+        try rig.service.setAlertEnabled(false, bucket: "codex", moment: .finished)
+        #expect(throws: PhoneNotifications.Failure.alreadyPaired) { try rig.service.installPairing(latest) }
+        #expect(rig.secrets.loadCount == 2 && rig.secrets.saveCount == 1)
         #expect(try rig.storedPairing == latest)
     }
 
@@ -349,19 +355,23 @@ private struct NotificationRig {
         try #require(await eventually { rig.transport.cancelCount == 1 })
         await #expect(throws: PhoneNotifications.Failure.cancelled) { try await inFlight.value.get() }
         await #expect(throws: PhoneNotifications.Failure.cancelled) { try await queued.value.get() }
-        #expect(try !rig.storedPairing.paused)
+        #expect(try rig.storedPairing.paused == readFailure)
         rig.secrets.failLoad = false
-        rig.service.reload()
+        if !readFailure { rig.service.reload() }
+        #expect(rig.service.pendingStop == .pause)
+        #expect(rig.event("still-stopped") == nil)
+        if readFailure {
+            await #expect(throws: PhoneNotifications.Failure.storageUnavailable) { try await rig.service.sendTestAlert() }
+        } else {
+            await #expect(throws: PhoneNotifications.Failure.paused) { try await rig.service.sendTestAlert() }
+        }
+        rig.secrets.failSave = false
+        try rig.service.retryPendingStop()
         guard case .paired(let preferences) = rig.service.state else {
             Issue.record("Expected the existing pairing to be available after reload")
             return
         }
         #expect(preferences.paused)
-        #expect(rig.service.pendingStop == .pause)
-        #expect(rig.event("still-stopped") == nil)
-        await #expect(throws: PhoneNotifications.Failure.paused) { try await rig.service.sendTestAlert() }
-        rig.secrets.failSave = false
-        try rig.service.retryPendingStop()
         #expect(try rig.storedPairing.paused)
         #expect(rig.service.pendingStop == nil)
         #expect(rig.event("persistently-stopped") == nil)
@@ -370,6 +380,18 @@ private struct NotificationRig {
         try await sent(rig.event("resumed"))
         #expect(!rig.service.deliveryFailed)
         #expect(rig.transport.attempts.count == 2)
+    }
+
+    @Test func unreadableDisconnectReadbackPreservesTheTemporaryStopUntilRetry() throws {
+        let rig = try NotificationRig(NotificationRig.pairing())
+        rig.secrets.failLoad = true
+        #expect(throws: PhoneNotifications.Failure.unpairFailed) { try rig.service.unpair() }
+        #expect(rig.secrets.data == nil)
+        #expect(rig.service.state == .unavailable && rig.service.pendingStop == .disconnect)
+        #expect(rig.event("blocked") == nil)
+        rig.secrets.failLoad = false
+        try rig.service.retryPendingStop()
+        #expect(rig.service.state == .unpaired && rig.service.pendingStop == nil)
     }
 
     @Test func failedUnpairStopsPublishingAndSuccessfulRetryRemovesThePairing() async throws {
@@ -409,10 +431,12 @@ private struct NotificationRig {
         case .disconnect: #expect(throws: intent.failure) { try rig.service.unpair() }
         }
         rig.secrets.failLoad = true
+        rig.service.reload()
         #expect(throws: PhoneNotifications.Failure.storageUnavailable) { try rig.service.setPaused(false) }
         #expect(rig.service.pendingStop == intent)
         #expect(rig.event("blocked") == nil)
         rig.secrets.failLoad = false
+        rig.service.reload()
         // The pairing was durably unpaused, so an explicit resume only has to lift the local stop.
         try rig.service.setPaused(false)
         #expect(rig.service.pendingStop == nil)
