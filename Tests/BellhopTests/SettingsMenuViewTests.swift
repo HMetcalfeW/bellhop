@@ -1205,7 +1205,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 
-    @Test(arguments: [SettingsMenuDemoState.general, .generalUsageOff, .about])
+    @Test(arguments: [SettingsMenuDemoState.general, .generalUsageOff, .generalHotKeyInUse, .about])
     func generalAndAboutHaveNoHueAtAll(state: SettingsMenuDemoState) async throws {
         let px = try shot(state)
         let found = await px.scan { shot in
@@ -1223,6 +1223,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
         #expect(found.isEmpty, "\(state): \(found.prefix(3))")
         #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "\(state): a glyph tile on fillTile")
+    }
+
+    @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
+        let line = CGRect(x: ear + 20, y: notch.height + 310, width: 300, height: 18)  // under the shortcut rows
+        let with = try shot(.generalHotKeyInUse), without = try shot(.general)
+        let (a, b) = (with.brightness(in: line), without.brightness(in: line))
+        #expect(a.contains { $0 > 60 }, "something is drawn there")
+        #expect(a != b, "a different line from the usual footnote")
+        let hue = await with.scan { $0.chroma(in: line, over: 24) }
+        #expect(hue.isEmpty, "no dot and no hue: \(hue.prefix(3))")
     }
 
     @Test func aUsageErrorHasOnlyItsDotAsHue() async throws {

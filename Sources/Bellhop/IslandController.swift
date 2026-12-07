@@ -6,7 +6,7 @@ import SwiftUI
 
 /// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
 enum Opener: String {
-    case click, hover, hotKey, peek, jumpRecovery
+    case click, hover, hotKey, peek, jumpRecovery, notice
 }
 
 final class IslandPanel: NSPanel {
@@ -203,6 +203,12 @@ final class IslandController: NSObject {
     }
     /// Looks up open pull requests with gh. Nil in tests and snapshots; `App` builds the live one.
     var pullRequests: PullRequestWatcher?
+    /// Starts the updated copy and quits this one. Nil until `App` wires the live one, so no test relaunches anything.
+    var restartApp: (() -> Void)?
+    /// Tries to bind the event socket again. Nil until `App` wires it.
+    var retryEventSocket: (() -> Void)?
+    /// Compares this process with the bundle on disk. Nil when the app is not running from a bundle.
+    var updateWatch: UpdateWatch?
     /// Ends the app. Tests replace it.
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
@@ -713,6 +719,8 @@ final class IslandController: NSObject {
             }
             if ui.editorOpen { leaveHeld = true }
             if ui.editorOpen { clearJumpRecovery() } else { set(.collapsed) }
+        case .notice(let action):
+            performNotice(action)
         case .dismissJumpRecovery:
             clearJumpRecovery()
             if recoveryPresentation == .passive { set(.collapsed) }
@@ -810,7 +818,7 @@ final class IslandController: NSObject {
         let previous = ui.mode
         let wasPassive = recoveryPresentation == .passive
         if mode != .peek || wasPassive {
-            recoveryPresentation = opener == .jumpRecovery ? .passive : nil
+            recoveryPresentation = opener == .jumpRecovery || opener == .notice ? .passive : nil
         }
         // A peek that replaces the passive notice ends it: it must not come back when the peek opens.
         if mode == .peek, wasPassive { ui.jumpRecovery = nil }
@@ -828,6 +836,7 @@ final class IslandController: NSObject {
         }
         if mode == .expanded && previous != .expanded {
             history.refresh()
+            checkForUpdate(announce: false)  // before the frame is measured: a notice adds a row
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
@@ -919,6 +928,57 @@ final class IslandController: NSObject {
         }
         collapseWork = work
         scheduleClose(delay, work)
+    }
+
+    // MARK: Status notices
+
+    /// Shows a notice. The first time it appears while the island is closed, the island opens
+    /// itself for the passive dwell, once; the dot stays until the notice is cleared.
+    func raiseNotice(_ notice: StatusNotice, announce: Bool = true) {
+        let isNew = ui.notices.raise(notice)
+        syncFrame(for: ui.mode)
+        guard isNew, announce, ui.mode == .collapsed else { return }
+        set(.expanded, opener: .notice)
+    }
+
+    func clearNotice(_ kind: StatusNotice.Kind) {
+        guard ui.notices.contains(kind) else { return }
+        ui.notices.clear(kind)
+        syncFrame(for: ui.mode)
+    }
+
+    /// Re-reads the bundle on disk. Called as the island opens and by the app's timer.
+    func checkForUpdate(announce: Bool = true) {
+        guard let updateWatch else { return }
+        if let notice = updateWatch.notice() {
+            raiseNotice(notice, announce: announce)
+        } else {
+            clearNotice(.restartAfterUpdate)
+        }
+    }
+
+    /// Runs one attempt to bind the event socket (replaying the spool when it works) and keeps its notice in step.
+    func attemptEventSocket(_ start: () throws -> Void) {
+        eventSocketResult(EventSocket.bind(start, replaying: store))
+    }
+
+    /// The outcome of a bind: nil clears the notice, a failure raises it.
+    func eventSocketResult(_ failure: Error?) {
+        guard let failure else { return clearNotice(.eventSocketFailed) }
+        NSLog("Bellhop: could not listen on \(Paths.socket): \(failure)")
+        raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
+    }
+
+    private func performNotice(_ action: NoticeAction) {
+        guard !ui.settingsOpen else { return }
+        switch action {
+        case .restart:
+            guard ui.notices.contains(.restartAfterUpdate) else { return }
+            restartApp?()
+        case .retrySocket:
+            guard ui.notices.contains(.eventSocketFailed) else { return }
+            retryEventSocket?()
+        }
     }
 
     // MARK: Session transitions
@@ -1121,6 +1181,11 @@ final class IslandController: NSObject {
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
+        // Another app may have let go of the shortcut since launch.
+        if model.route == .general, before != .general, let retry = general.retryShortcuts {
+            let shortcuts = retry()
+            model.updateSystem { $0.shortcuts = shortcuts }
+        }
         if model.route != before || model.pageHeight != oldPageHeight {
             settingsRouteChangedAt = now
             panel?.makeFirstResponder(nil)
@@ -1476,7 +1541,8 @@ final class IslandController: NSObject {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        var rows = Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
+        var rows = ui.notices.targets  // above the list, so first
+        rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
         if !hist.isEmpty { rows.append(.historyToggle) }
         if sessions.isEmpty { rows.append(EmptyLine.hooksTarget) }
         if ui.historyOpen {
@@ -1812,6 +1878,9 @@ struct GeneralControls {
     var githubCLIFound: () -> Bool
     var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
     var setWaitingShortcut: (WaitingShortcut) -> ShortcutSettings = { ShortcutSettings(waiting: $0) }
+    /// Registers the shortcuts again and returns how that went. General calls it as it opens, since
+    /// another app may have let go of a shortcut since launch. Nil in tests and snapshots.
+    var retryShortcuts: (() -> ShortcutSettings)?
     var showCodexUsage: () -> Bool = { true }
     var setShowCodexUsage: (Bool) -> Void = { _ in }
 

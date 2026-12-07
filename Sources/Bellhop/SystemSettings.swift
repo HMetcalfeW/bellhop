@@ -407,6 +407,12 @@ enum SystemRows {
         modifierGlyphs(modifiers).map(\.glyph) + [keyName(keyCode)]
     }
 
+    /// The line under the shortcuts when Open island could not be registered, named and worded like the
+    /// waiting shortcut's own "is unavailable" line. Carbon's refusal does not say why, so it only suggests another app.
+    static func openIslandUnavailableLine(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
+        "\(hotKeyAccessibilityLabel(keyCode: keyCode, modifiers: modifiers)) is unavailable. Another app may be using it."
+    }
+
     /// What VoiceOver reads for the caps: `Control Option B`.
     static func hotKeyAccessibilityLabel(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
         (modifierGlyphs(modifiers).map(\.name) + [keyName(keyCode)]).joined(separator: " ")

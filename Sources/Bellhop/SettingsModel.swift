@@ -1620,7 +1620,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
-         generalUsageChecking = "general-usage-checking", about
+         generalUsageChecking = "general-usage-checking",
+         generalHotKeyInUse = "general-hotkey-in-use", about
     case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
     var fileName: String { "settings-\(rawValue)" }
@@ -1630,7 +1631,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
              .hooksReceiving: .hooks
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .general
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalHotKeyInUse: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
         case .about: .about
         }
@@ -1650,6 +1651,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
               s.showCodexUsage = false; return s }()
         case .generalUsageChecking:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
+        case .generalHotKeyInUse:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed
+              s.shortcuts.openIslandAvailable = false; return s }()
         case .waitingShortcutUnavailable:
             { var s = SystemSettingsState.healthy; s.shortcuts.unavailable = .controlOptionShiftJ; return s }()
         case .generalUsageError:
@@ -1666,7 +1670,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .toggleHoverOpen
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalHotKeyInUse: .toggleHoverOpen
         case .about: .openRepository
         default: nil
         }
