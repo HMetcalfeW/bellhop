@@ -489,6 +489,21 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         #expect(store.sessions[t2] != nil)
     }
 
+    @Test func aTUIHoldingBothRolloutsOfASupersededThreadDoesNotMakeTheOldRowAgain() {
+        let t1 = v7(at: at(2), 1), t2 = v7(at: at(30), 2)
+        let db = fixture {
+            $0.codexThread(t1, title: "First", created: millis(at(2)))
+            $0.codexThread(t2, title: "After new", created: millis(at(30)))
+        }
+        let machine = Machine()
+        machine.procs = [plain(pid: 501, start: t0, holding: [t1, t2])]
+        let store = makeStore(machine, db: db)
+        store.ingest(daemonHook("Stop", t2, ts: 31))
+        store.sweepCodexTerminals(now: at(60))
+        #expect(store.sessions[t1] == nil, "the first sweep made the replaced thread's row")
+        #expect(store.sessions[t2] != nil)
+    }
+
     @Test func aThreadThatAlreadyHasARowIsNotMadeTwice() {
         let db = fixture { $0.codexThread("new", title: "New", created: millis(at(40))) }
         let machine = Machine()

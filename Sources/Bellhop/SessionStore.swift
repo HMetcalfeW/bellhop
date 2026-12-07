@@ -534,7 +534,8 @@ final class SessionStore {
         discovered.formIntersection(present)
         for item in found {
             let id = item.record.id, proc = item.proc
-            guard sessions[id] == nil, !dismissed.contains(id) else { continue }
+            // `found` was read before this sweep's own matches were noted, so check again.
+            guard sessions[id] == nil, !dismissed.contains(id), !discovered.contains(proc.identity) else { continue }
             var s = AgentSession(id: id, at: proc.started)
             s.agent = CodexHistory.agent
             s.cwd = item.record.cwd.isEmpty ? proc.cwd : item.record.cwd
