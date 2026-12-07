@@ -59,7 +59,8 @@ extension Snapshot {
                                   visibleFrame: CGRect(x: 0, y: 0, width: w, height: h - bar))
         let panelSize = Metrics.panelSize(notch: ui.notch)
         let placed = DisplayGeometry.anchoredFrame(
-            anchor: anchor, panel: panelSize, bodyWidth: Metrics.expandedWidth + 2 * Metrics.ear(.expanded), displays: [display])
+            anchor: anchor, panel: panelSize,
+            bodyWidth: body.width > 0 ? body.width : Metrics.expandedWidth + 2 * Metrics.ear(.expanded), displays: [display])
 
         let view = ZStack(alignment: .topLeading) {
             StatusBackdrop(image: image, itemWidth: itemWidth, extrasWidth: statusExtrasWidth, pressed: body.height > 0)

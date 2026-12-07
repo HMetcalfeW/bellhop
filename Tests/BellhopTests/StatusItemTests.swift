@@ -7,8 +7,10 @@ private final class FakeStatusItem: StatusItemPresenting {
     var anchorFrame: CGRect?
     var contents: [StatusItemContent] = []
     var menus = 0
+    var highlights: [Bool] = []
     var removed = false
     func update(_ content: StatusItemContent) { contents.append(content) }
+    func setHighlighted(_ on: Bool) { highlights.append(on) }
     func popUp(_ menu: NSMenu) { menus += 1 }
     func remove() { removed = true }
 }
@@ -26,6 +28,7 @@ private final class FakeStatusItem: StatusItemPresenting {
         var items: [FakeStatusItem] = []
         var displays: [DisplayInfo]
         var anchor: CGRect?
+        var hides: [DispatchWorkItem] = []
         var panel: IslandPanel { c.islandPanel! }
 
         init(displays: [DisplayInfo], anchor: CGRect? = nil) {
@@ -37,6 +40,7 @@ private final class FakeStatusItem: StatusItemPresenting {
             c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: usage)
             c.scheduleClose = { _, _ in }
+            c.scheduleHide = { [unowned self] _, work in self.hides.append(work) }
             c.runHooks = { _, _ in }
             c.general = fakeGeneralControls()
             c.ui.taskUsage = usage
@@ -217,6 +221,75 @@ private final class FakeStatusItem: StatusItemPresenting {
         #expect(rig.c.ui.mode == .peek)
         #expect(rig.panel.frame.maxY == itemFrame.minY)
         #expect(!rig.panel.keyAllowed, "a peek never takes the keyboard")
+    }
+
+    @Test func closingKeepsThePanelUpForTheAnimationAndTheHideTakesItDown() {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        rig.c.statusItemClicked(secondary: false)
+        #expect(rig.panel.keyAllowed)
+        rig.hides.removeAll()
+        rig.c.statusItemClicked(secondary: false)
+        #expect(rig.c.ui.mode == .collapsed && !rig.panel.keyAllowed, "key goes back to the active app")
+        #expect(rig.panel.lastOrdering == .front, "not ordered out under the close animation")
+        let hide = rig.hides.last
+        #expect(hide != nil)
+        hide?.perform()
+        #expect(rig.panel.lastOrdering == .out)
+    }
+
+    @Test func escapeAlsoKeepsThePanelUpUntilTheHide() {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        rig.c.statusItemClicked(secondary: false)
+        rig.c.key(keyCode: KeyPolicy.escape, characters: nil)
+        #expect(rig.panel.lastOrdering == .front)
+        rig.hides.last?.perform()
+        #expect(rig.panel.lastOrdering == .out)
+    }
+
+    @Test func aHideThatArrivesAfterTheIslandReopenedDoesNothing() {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        rig.c.statusItemClicked(secondary: false)
+        rig.c.statusItemClicked(secondary: false)
+        let stale = rig.hides.last
+        rig.c.statusItemClicked(secondary: false)
+        stale?.perform()
+        #expect(rig.panel.lastOrdering == .front, "the reopened panel stays")
+    }
+
+    @Test func theItemIsHighlightedWhileThePanelIsOpenAndNotAfter() {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        let item = rig.items[0]
+        #expect(item.highlights.last != true)
+        rig.c.statusItemClicked(secondary: false)
+        #expect(item.highlights.last == true)
+        rig.c.statusItemClicked(secondary: false)
+        #expect(item.highlights.last == false)
+    }
+
+    @Test func aPeekHighlightsTheItemAndTheCollapseClearsIt() {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        rig.c.store.ingest(envelope("SessionStart", session: "q", ts: 1))
+        rig.c.store.ingest(envelope("PermissionRequest", session: "q", ts: 2,
+                                    extra: ["tool_name": "Bash", "tool_input": ["command": "ls"]]))
+        rig.c.ui.peekID = "q"
+        rig.c.set(.peek, opener: .peek)
+        #expect(rig.items[0].highlights.last == true)
+        rig.c.set(.collapsed)
+        #expect(rig.items[0].highlights.last == false)
+    }
+
+    @Test func aPeekNearTheRightEdgeIsClampedByItsOwnWidth() {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        rig.c.store.ingest(envelope("SessionStart", session: "q", ts: 1))
+        rig.c.store.ingest(envelope("PermissionRequest", session: "q", ts: 2,
+                                    extra: ["tool_name": "Bash", "tool_input": ["command": "ls"]]))
+        rig.c.ui.peekID = "q"
+        rig.c.set(.peek, opener: .peek)
+        let peekHalf = (Metrics.peekWidth + 2 * Metrics.ear(.peek)) / 2
+        #expect(rig.panel.frame.midX + peekHalf == plain.frame.maxX - DisplayGeometry.edgeMargin)
+        rig.c.set(.expanded, opener: .click)
+        let expandedHalf = (Metrics.expandedWidth + 2 * Metrics.ear(.expanded)) / 2
+        #expect(rig.panel.frame.midX + expandedHalf == plain.frame.maxX - DisplayGeometry.edgeMargin)
     }
 
     @Test func aRightClickShowsTheMenuNotThePanel() {

@@ -57,7 +57,17 @@ final class IslandPanel: NSPanel {
     private(set) var keyRequests = 0
     /// Tests turn this off so a headless run never puts the panel on screen.
     var ordersFront = true
-    override func orderFrontRegardless() { if ordersFront { super.orderFrontRegardless() } }
+    /// The last ordering asked of the panel, so tests can tell "stays up" from "taken down".
+    private(set) var lastOrdering: Ordering?
+    enum Ordering { case front, out }
+    override func orderFrontRegardless() {
+        lastOrdering = .front
+        if ordersFront { super.orderFrontRegardless() }
+    }
+    override func orderOut(_ sender: Any?) {
+        lastOrdering = .out
+        super.orderOut(sender)
+    }
     override func makeKey() {
         keyRequests += 1
         super.makeKey()
@@ -229,6 +239,10 @@ final class IslandController: NSObject {
     private var statusEpoch = 0
     private var statusTimer: Timer?
     private var hideWork: DispatchWorkItem?
+    /// Runs the delayed hide of the panel under the menu bar item. Tests replace it to fire the hide without waiting.
+    var scheduleHide: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     /// The panel, once `buildWindow()` has run.
     var islandPanel: IslandPanel? { panel }
 
@@ -448,7 +462,7 @@ final class IslandController: NSObject {
         var frame = NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height)
         if presentation == .statusItem, let anchor = statusItem?.anchorFrame,
            let under = DisplayGeometry.anchoredFrame(anchor: anchor, panel: size,
-                                                     bodyWidth: Metrics.expandedWidth + 2 * Metrics.ear(.expanded),
+                                                     bodyWidth: frameSize.width > 0 ? frameSize.width : Metrics.expandedWidth + 2 * Metrics.ear(.expanded),
                                                      displays: layoutScreens()) {
             frame = under
         }
@@ -464,6 +478,7 @@ final class IslandController: NSObject {
         case .statusItem:
             guard statusItem == nil else { return }
             statusItem = makeStatusItem { [weak self] secondary in self?.statusItemClicked(secondary: secondary) }
+            statusItem?.setHighlighted(ui.mode != .collapsed)
             trackStatusItem()
             statusTimer = Timer.scheduledTimer(withTimeInterval: Motion.quietCheck, repeats: true) { [weak self] _ in
                 self?.refreshStatusItem()
@@ -517,7 +532,7 @@ final class IslandController: NSObject {
             self.panel.orderOut(nil)
         }
         hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.statusItemHideDelay, execute: work)
+        scheduleHide(Motion.statusItemHideDelay, work)
     }
 
     /// A click on the menu bar item opens or closes the island under it; a right click shows the menu.
@@ -819,6 +834,7 @@ final class IslandController: NSObject {
             openedAt = now
         }
         updatePanelVisibility(for: mode)
+        statusItem?.setHighlighted(mode != .collapsed)
         updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
         // Starts the re-arm clock at once for a pointer that is already outside.
@@ -836,9 +852,10 @@ final class IslandController: NSObject {
         if mode == .collapsed {
             guard panel.keyAllowed || panel.isKeyWindow else { return }
             panel.keyAllowed = false
-            // Ordering out and back in gives key to the active app's window again.
+            // Ordering out and back in gives key to the active app's window again. With the menu bar
+            // item the panel stays up for the close animation; `hideWork` takes it down after.
             panel.orderOut(nil)
-            if presentation == .notch { panel.orderFrontRegardless() }
+            panel.orderFrontRegardless()
         } else if mode != previous || wasPassive {
             panel.keyAllowed = KeyPolicy.canBeKey(opener: opener, mode: mode)
             if panel.keyAllowed { panel.makeKey() }

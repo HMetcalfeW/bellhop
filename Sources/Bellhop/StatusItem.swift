@@ -84,6 +84,8 @@ protocol StatusItemPresenting: AnyObject {
     /// The item's window in screen coordinates; nil while it has none.
     var anchorFrame: CGRect? { get }
     func update(_ content: StatusItemContent)
+    /// Draws the item pressed while its panel is open, as the system does for a menu.
+    func setHighlighted(_ on: Bool)
     /// Pops `menu` up under the item.
     func popUp(_ menu: NSMenu)
     func remove()
@@ -116,6 +118,8 @@ final class StatusBarItem: NSObject, StatusItemPresenting {
         button.toolTip = content.tooltip
         button.setAccessibilityLabel(content.tooltip)
     }
+
+    func setHighlighted(_ on: Bool) { item.button?.highlight(on) }
 
     func popUp(_ menu: NSMenu) {
         guard let button = item.button else { return }
