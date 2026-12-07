@@ -25,8 +25,8 @@ where they differ (agents commit with `--signoff` and open draft PRs in this rep
   sends a practice request that must be approved on the phone, so a switch that is on has been
   seen to work (H3).
 - **No wire or key change.** The commitment, hello, reveal, six-digit number, signed reply and the
-  Keychain record are untouched. Three decisions need Hunter (section 6): H1 carried from the relay
-  plan, H2 and H3 new.
+  Keychain record are untouched. Three decisions were open (section 6): H1 carried from the relay
+  plan, H2 and H3 new; all three are now decided.
 - Five work packages. Three can run in parallel; the two UI packages follow and sequence after
   PRs #42 to #45 (section 7).
 
@@ -42,7 +42,7 @@ what a phone may and may not approve.
   acknowledgements, the content policy, redaction, rate limits (relay plan 3.3 to 3.5, 3.8).
 - `ApprovalPolicy`, `ReplyVerifier`, `DecisionServer`, `Await.swift`, the installers' logic.
 - The alert wording. Relay decisions D6 and D7 stand: an approval alert reads `<Agent> needs you`.
-- A Codex approval switch (relay 3.10: hidden until spike S5 passes).
+- A separate design for the Codex approval row. Spike S5 passed (relay 3.10), so A1 shows the row beside Claude's in the same shape; only Codex's own constraints differ (see Decisions recorded).
 - A network category switch. `net` stays off with no control.
 - "Session name on lock screen". The service has the setter
   (`PhoneNotifications.swift:234`); it gets no row here. A separate decision.
@@ -255,7 +255,7 @@ Decisions:
 
 | # | Decision | Marked |
 |---|---|---|
-| A1 | One page, one switch per agent that can approve. No Codex row until S5 passes; a dimmed "coming soon" row is not shipped (settings plan S11). | architect decided |
+| A1 | One page, one switch per agent that can approve. The Codex row is shown now that S5 has passed (H1); a dimmed "coming soon" row is not shipped (settings plan S11). | architect decided |
 | A2 | The two category switches are shown. This overrides relay D14 ("R7 adds no category switches"). | architect decided: the brief and the queue item both ask for the categories; the stored keys exist, so there is no migration |
 | A3 | The never-list and the "never automatically" line are always on the page, not behind a link. | architect decided: the safety rule is the product's promise and belongs beside the switch |
 | A4 | Off does not ask; on does. The reverse of Hooks. | architect decided: on grants a phone authority over the Mac, off only removes it |
@@ -284,7 +284,7 @@ Everything in section 4 is `architect decided` where marked. These three are not
 
 | # | Decision | Marked |
 |---|---|---|
-| H1 | Carried from the relay plan (5.1.4). Spikes S2 (Claude honours an allow while its own prompt is showing) and S5 (Codex honours allow and deny) have no recorded result. The Claude switch in 4.6 should ship only once S2 has one; the Codex row stays out until S5 passes. The practice request cannot stand in for S2: it involves no hook. | **needs Hunter**: run S2 (and S5 if Codex approval is wanted) or say they were run |
+| H1 | Carried from the relay plan (5.1.4). Spikes S2 (Claude honours an allow while its own prompt is showing) and S5 (Codex honours allow and deny). | **decided 2026-12-07**: both passed (results in the relay plan, WP-R0). Both switches are offered; see Decisions recorded |
 | H2 | Give the Compare step its own two minutes: restart the 120 s limit when the number appears. Today one limit covers scan through Confirm (W6), so a scan at 1:50 leaves ten seconds to compare on two devices, and a failure there costs a restart on both. After the reveal the number is fixed, so extra time gives a guesser nothing; but it changes a stated property ("the sheet closes itself after 120 s") and keeps the secret in memory for up to four minutes. | **needs Hunter**. Recommended: yes. Without it, WP-R7-1 leaves the limit alone |
 | H3 | The practice request (4.6). It adds one entry point to `ApprovalCoordinator` and lets the Mac listen for a signed reply while approval is still off, for up to 120 s, only after the user asks. It never reaches `decide.sock` or a hook, and uses the same verifier. Without it the switch turns on directly and the first sign that approvals do not work on this phone (W10, W16) is an agent found stuck at its prompt. | **needs Hunter**. Recommended: yes. It touches reviewed security code, so it is not the architect's to wave through. Without it, drop the practice items from WP-R7-2, -3 and -5; the switch then asks "Turn on approvals for Claude Code?" with Cancel and Turn On |
 
@@ -382,7 +382,17 @@ R7-2 ─────────────┘   (R7-5 needs R7-2's practice la
     `AlertMessage.Kind.practice` reading `Practice request`, with the request link, sent through a
     new `PhoneNotifications.sendPracticeAlert(requestID:)` that counts against the test-alert
     budget.
-- **Tests.** Positive and negative for each member. For the practice path: allow and deny reach
+  - Coordinator end conditions from spikes S2 and S5 (relay WP-R7, requirements 3 and 4); they
+    apply because H3 is decided, so this package owns the coordinator. A new entry
+    `sessionMoved(agent:sessionID:event:)` ends a waiting request for that session, with no
+    decision and audit `local_answer`, on the matching `PostToolUse`, the denial, `Stop`,
+    `UserPromptSubmit` or `SessionEnd`; and the coordinator watches presence so that a flip from
+    away to present ends every waiting Codex request and no Claude request. The practice request
+    is not ended by either. `App.swift` (R7-5) feeds the entry from the store's events.
+- **Tests.** Positive and negative for each member. For the end conditions: each listed event
+  ends a waiting request unanswered; an event for another session or tool ends nothing; the
+  presence flip ends Codex requests only, and present to away ends nothing; a reply after the end
+  gets no decision and one `late` acknowledgement. For the practice path: allow and deny reach
   `finish`; expiry, a bad signature, a reply for another id, pause, unpair, a stream that never
   opens and a failed publish each give `nil`; a practice request while one is waiting is refused;
   a by-hand pairing is refused; **a practice reply never calls a hook waiter's `finish`, and a
@@ -435,7 +445,7 @@ R7-2 ─────────────┘   (R7-5 needs R7-2's practice la
   edits to `PhoneSettingsModel.swift`, `PhoneSettingsView.swift` (group 3), `SettingsTypes.swift`,
   `SettingsModel.swift`, `SettingsView.swift`, `IslandController.swift`, `Snapshot.swift`.
 - **Depends on:** R7-4 merged (same files, so it is a sequence, never a parallel build); R7-3;
-  R7-2 for the practice label; H1 answered.
+  R7-2 for the practice label; R7-3 with the coordinator's end conditions (H1 is decided).
 - **Spec.** Section 4.6, the Approve row of 4.5, and relay plan WP-R7's hook rules.
   - Route `phoneApproval` (384). Actions for the switch, its confirm line, the two categories and
     the log. The switch alone is a target.
@@ -515,10 +525,14 @@ None of this can be shown by a test, and every row is unverified until done:
 | 7 | 488 pt of Phone page on a notch-less or external display (#42). | R7-4 renders on top of #42 and includes a no-notch shot of the paired page. |
 | 8 | Main-actor tests starve in the full parallel run (relay 5.1.6 risk 1). | No wall-clock waits; the full gate twice, not a filtered run. |
 | 9 | Adding `node` to `scripts/test.sh` fails a machine without it. | It fails loudly with the install command. Hosted macOS runners carry node; a sandbox that lacks it reports the step as not run. |
-| 10 | H1 unanswered when R7-5 is ready. | R7-5 does not merge without it. R7-1 to R7-4 are useful alone: the pairing flow and the Phone page ship, and the Approve row simply is not there. |
+| 10 | R7-5 turns approvals on, and a local answer does not end a hook (relay S2 B), so without the coordinator's new end conditions a request would linger on the phone after the Mac answered it. | R7-5 does not merge until R7-3 carries them (relay WP-R7, requirements 3 and 4). R7-1 to R7-4 are useful alone: the pairing flow and the Phone page ship, and the Approve row simply is not there. |
 
 ## Decisions recorded (2026-12-07)
 
 - H2: decided yes by the lead. The Compare step restarts the 120 s limit when the number appears.
 - H3: decided yes by the lead. Approve from Phone turns on only after a practice request is approved on the phone. The practice request runs nothing. While approval is off, the only reply the Mac listens for is the practice request's own.
-- H1: open with the owner. Spikes S2 and S5 need real Claude Code and Codex sessions.
+- H1: decided. Spikes S2 (Claude Code 2.1.337) and S5 (Codex CLI 0.174.0) ran on 2026-12-07 and passed; the results are in the relay plan under WP-R0.
+  - Claude's approval switch is offered and its 300 s wait stands. Codex's switch is offered, so A1 shows a Codex row, and its 120 s wait stands.
+  - A local answer does not end the hook: Claude runs it to its own end and ignores its late `allow`. WP-R7-3 therefore adds to `ApprovalCoordinator` the end conditions in relay WP-R7 (requirement 3). A waiting request ends with no decision, logged as the existing `local_answer` audit entry, when its session produces the matching `PostToolUse`, the denial, `Stop`, `UserPromptSubmit` or `SessionEnd`. The phone then shows the request as answered on the Mac.
+  - Codex only: its own prompt is hidden while the hook is held, so when presence flips from away to present every waiting Codex request ends with no decision (relay WP-R7, requirement 4); Codex shows its own prompt within 1 s.
+  - The practice request is unaffected: it involves no hook, so neither end condition applies to it.

@@ -13,8 +13,10 @@ actions are the physical one-time setup steps in section 9.
 Keychain record and the Phone settings page merged as `PhonePairing`, `PhoneNotifications` and the
 `PhoneSettings*` files. WP-R6 is now the approval path only, and WP-R7 is the "Approve from phone"
 switch. Section 5.1 records what merged, what it changes and what was decided; where an older
-section disagrees with 5.1, 5.1 wins. It carries one `needs Hunter` item (H1): the on-device
-spikes S2 and S5 have no recorded result.
+section disagrees with 5.1, 5.1 wins. Its one `needs Hunter` item (H1) is resolved: spikes S2
+and S5 ran on 2026-12-07, and their results and the two design changes they force (a local answer
+does not end the hook, so the coordinator must end the request; Codex's own prompt is hidden
+while a hook holds) are recorded under WP-R0 and in WP-R7.
 
 ## 0. Summary
 
@@ -44,7 +46,7 @@ Unverified facts have a spike (WP-R0) and a fallback; the design is safe whichev
 | C1 | `PermissionRequest` input: `session_id`, `cwd`, `permission_mode`, `tool_name`, `tool_input`, optional `permission_suggestions`; no `tool_use_id`. | https://code.claude.com/docs/en/hooks#permissionrequest | verified |
 | C2 | Output: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"\|"deny", …}}}`. `allow` may add `updatedInput`, `updatedPermissions`; `deny` may add `message`, `interrupt`. | same page; binary string `hookEventName:H("PermissionRequest"),decision:ct([u({behavior:H("allow"),updatedInput:…}),u({behavior:H("deny"),message:…,interrupt:…})])` | verified twice |
 | C3 | Exit code 2 is not a decision on this event. Exit 0 with no output means "no decision": the normal permission flow continues. A hook cannot approve what a deny rule refuses. | same page ("Not read as a decision"; "The hook can't approve what a deny rule refuses") | verified |
-| C4 | In an interactive session the terminal prompt is shown **while** the hook runs; the first to decide wins. | docs: "the hooks run alongside your host, and whichever decides first applies" (stated for `--permission-prompt-tool`/`canUseTool`); binary @357956692: the interactive handler starts `s.runHooks(…)` inside an un-awaited `(async()=>{…})()` and applies its result only `if(!z\|\|!_())return` (a claim-once guard) | verified in the binary, **unverified on device**: spike S2. Fallback: away gating means nobody is at the prompt anyway, and the wait drops to 120 s. |
+| C4 | In an interactive session the terminal prompt is shown **while** the hook runs; the first to decide wins. | docs: "the hooks run alongside your host, and whichever decides first applies" (stated for `--permission-prompt-tool`/`canUseTool`); binary @357956692: the interactive handler starts `s.runHooks(…)` inside an un-awaited `(async()=>{…})()` and applies its result only `if(!z\|\|!_())return` (a claim-once guard) | verified in the binary and **on device** (spike S2, Claude Code 2.1.337, 2026-12-07): the prompt stayed visible for the whole 20 s hook, the hook's `allow` then ran the command with no keypress and the pane read "Allowed by PermissionRequest hook". The 300 s wait stands. **Correction:** answering at the prompt does not signal or kill the hook. It runs to its own end under Claude, its late `allow` is ignored, and the turn is not blocked (3.7, WP-R7). |
 | C5 | Command hooks default to a 600 s timeout; a timed-out hook is cancelled and its output discarded, "so on most events a timed-out hook renders no decision". No maximum is documented. | https://code.claude.com/docs/en/hooks (hook handler fields, `timeout`) | verified |
 | C6 | Matching hooks for one event run in parallel. | same page ("its matching hooks run in parallel") | verified |
 | C7 | `Notification` with `notification_type: "permission_prompt"` fires only after the prompt has waited about six seconds; Notification hooks cannot block. | same page (#notification) | verified |
@@ -60,7 +62,7 @@ Unverified facts have a spike (WP-R0) and a fallback; the design is safe whichev
 | X2 | Output schema `PermissionRequestDecisionWire`: `behavior` is `allow` or `deny`; `message` allowed; `updatedInput`, `updatedPermissions` and `interrupt: true` make the hook **fail closed**. | binary @226216755 (embedded JSON schema: "PermissionRequest hooks currently fail closed if this field is present") | verified |
 | X3 | `continue:false`, `suppressOutput`, `stopReason` are rejected on PermissionRequest; a deny surfaces as "PermissionRequest hook denied approval". | binary @226208606-226209748 | verified |
 | X4 | `Stop` accepts `decision:block` with a non-empty `reason`; `stop_hook_active` is in the payload. | binary string "hook returned decision:block without a non-empty reason"; `hook.d/115453-35171-Stop.json` | verified (not used) |
-| X5 | Whether `allow` is honoured end to end, whether Codex shows its own approval UI while the hook runs, and how `timeoutSec` applies to PermissionRequest. | none | **unverified**: spike S5. Fallback: Codex is alerts-only. |
+| X5 | Interactive Codex (CLI 0.174.0, spike S5, 2026-12-07): `allow` runs the command with no click; `deny` with a message shows "Blocked by hook"; a hook that outlives its timeout is killed (SIGKILL) after "hook timed out after 60s", then Codex shows its own prompt; empty stdout with exit 0 gives Codex's own prompt within 1 s with no error. **Codex's own approval prompt is hidden while the hook runs** (the pane shows "Running hook"), so it cannot be answered at the terminal until the hook ends. In `hooks.json` the timeout key is `timeout`; the longer spelling that `hooks/list` reports it back as (`timeoutSec`) is silently ignored in the file, leaving the 600 s default. | spike S5 | verified on device. The Codex switch is offered (3.10); the 120 s wait stands; a return to the Mac must end the hold (WP-R7). |
 
 ### 1.3 ntfy (docs.ntfy.sh and the `binwiederhier/ntfy` repo at `main`, fetched 2026-12-05)
 
@@ -587,8 +589,12 @@ answer" is closing the connection without writing a byte; there is no `none` lin
 socket and every accepted connection are close-on-exec and are never passed to another process:
 the waiter believes only a listener that no other process holds (step 4), and a connection held
 open by a child would withhold the EOF that makes a reply count (step 6). A read source watches
-for EOF: when the agent kills the waiter (the user answered locally, or the session ended) the
-coordinator cancels the request and audits `local_answer`. At most 8 connections; the ninth is
+for EOF: if the waiter goes away (the agent killed it at its timeout, or it hit its own alarm)
+the coordinator cancels the request and audits `local_answer`. **A local answer does not kill the
+waiter** (S2 run B): Claude lets the hook run to its end and ignores its late `allow`, so the
+connection stays open and EOF never comes. The coordinator therefore also ends a waiting request,
+with no decision and audit `local_answer`, when its session moves on, and on a return to the Mac
+for Codex (WP-R7, "End conditions added after S2 and S5"). At most 8 connections; the ninth is
 closed unanswered.
 
 **Never auto-allow.** Every path other than a verified, signed `allow` produces no output:
@@ -699,12 +705,20 @@ cancel the request; whichever answer lands first wins, and the other is a no-op.
 architect decided:
 
 - **Alerts: full support** in v1. Codex events already reach the store.
-- **Remote approve/deny: built, off by default, and its switch is shown only if spike S5
-  passes**, because X2 proves the output format but not the behaviour. If S5 fails, the Codex
-  row in Settings reads "Alerts only" and `approve-install codex` is not offered.
-- Codex waits 120 s, not 300 s, until S5 shows whether its own UI stays usable meanwhile.
-- The output is the bare `allow`/`deny` shape, which is the only shape Codex does not fail
-  closed on (X2).
+- **Remote approve/deny: built, off by default, and its switch is offered.** Spike S5 passed
+  on 2026-12-07 (X5): `allow` and `deny` are honoured, an expired hook falls back to Codex's own
+  prompt, and so does an empty answer. Codex is no longer alerts-only once R7 lands.
+- Codex waits 120 s, not 300 s. S5 showed the cost of a long wait: **Codex's own approval prompt
+  is hidden while the hook runs**, so for the whole wait the terminal cannot be answered. The 120 s
+  stands, and the coordinator ends every waiting Codex request with no decision the moment
+  presence flips from away to present, so Codex shows its own prompt within 1 s (S5 run D).
+  This is WP-R7's requirement 4.
+- The output is the bare `allow`/`deny` shape (a `message` on deny is allowed), which is the only
+  shape Codex does not fail closed on (X2). `interrupt`, `updatedInput` and `updatedPermissions`
+  are rejected.
+- The Codex hook entry's timeout is written as `timeout` in `hooks.json`; the spelling `hooks/list`
+  reports back is ignored in the file and would leave the 600 s default. The installer already
+  writes `timeout`.
 
 ### 3.11 Audit log
 
@@ -781,7 +795,8 @@ acceptance is listed per package. Each builder reports line coverage of the pure
 | 2 | R5 (merged); then R6a and R6b in parallel; then R6c (5.1) | 2, then 1 |
 | 3 | R7 | 1 |
 
-R0 gates only the items it names: S2 gates Claude's 300 s wait; S5 gates the Codex switch; S1 and
+R0 gates only the items it names: S2 gated Claude's 300 s wait; S5 gated the Codex switch (both ran on
+2026-12-07; results below the table); S1 and
 S3 gate nothing (their fallbacks are built in) but decide README wording. Waves 1 and 2 may start
 before R0 finishes.
 
@@ -794,11 +809,42 @@ a project-local settings file or a temporary `CODEX_HOME`.
 | # | Question | Procedure | Pass | If it fails |
 |---|---|---|---|---|
 | S1 | Does an iOS tap deliver the fragment to the browser that was paired? Does `ntfy://` subscribe? | Serve a scratch copy of the page from GitHub Pages (or any HTTPS static host). Scan a QR for it with the iPhone camera; let it store a marker in IndexedDB. Subscribe the ntfy iOS app to a throwaway topic. Publish one message whose `click` is the page URL plus `#r=test123`. Tap the notification. Then tap an `ntfy://ntfy.sh/<topic>` link on the page. | The page opens showing the marker **and** `test123`; the link opens ntfy subscribed. | README tells iOS users to bookmark the page and open it after an alert (list mode); "Copy topic" becomes the primary subscribe step. No code change. |
-| S2 | Claude: is `allow` honoured while the terminal prompt is showing, and does a local answer end the hook? | Scratch project with `.claude/settings.local.json` holding one `PermissionRequest` hook: a script that sleeps 20 s then prints the bare allow JSON, logging start, signals and exit to a scratch file. Start `claude` there, ask for `touch spike.txt`. Run A: wait. Run B: answer the prompt by hand within 5 s. | A: the prompt is visible during the sleep and the command runs at about 20 s with no keypress. B: the log shows the script signalled or orphaned and the command ran once. | If the prompt is hidden while the hook runs: Claude's expiry becomes 120 s (table in 3.7). If `allow` is not honoured: Claude approval is not offered; alerts only. |
+| S2 | Claude: is `allow` honoured while the terminal prompt is showing, and does a local answer end the hook? | Scratch project with `.claude/settings.local.json` holding one `PermissionRequest` hook: a script that sleeps 20 s then prints the bare allow JSON, logging start, signals and exit to a scratch file. Start `claude` there, ask for `touch spike.txt`. Run A: wait. Run B: answer the prompt by hand within 5 s. | A: the prompt is visible during the sleep and the command runs at about 20 s with no keypress. B: the log shows what happened to the script (this row assumed it was signalled or orphaned) and the command ran once. | If the prompt is hidden while the hook runs: Claude's expiry becomes 120 s (table in 3.7). If `allow` is not honoured: Claude approval is not offered; alerts only. |
 | S3 | Does ntfy.sh accept the page's cross-origin calls? | From the scratch page's console on the phone: `fetch` POST a 100-byte body to a throwaway topic, then `fetch` `…/json?poll=1&since=1m`. | Both succeed and the posted body is read back. | The default server cannot carry replies; approval requires a self-hosted server with CORS open, and the README says so. Alerts are unaffected. |
 | S4 | Does an IndexedDB `CryptoKey` survive a day on iOS, and can it still sign? | After S1, leave the phone 24 hours without visiting the page, then open it and sign a test string. | Key present and signs. | README notes that iOS may ask for re-pairing after idle periods. No code change. |
-| S5 | Codex: is `allow`/`deny` honoured, is Codex's own approval UI usable while the hook runs, and what does `timeoutSec` do? | Temporary `CODEX_HOME` with one trusted `PermissionRequest` hook (same sleep-then-allow script, `timeoutSec` 60), using the mock model setup in `ws-codex/`. Trigger a command that needs approval. Run A: wait. Run B: script prints deny. Run C: script sleeps 90 s. | A: command runs with no click. B: Codex reports the denial. C: Codex falls back to its own prompt after 60 s. Record whether the UI was usable during the sleep. | Any of A-C failing: Codex is alerts-only (3.10). |
+| S5 | Codex: is `allow`/`deny` honoured, is Codex's own approval UI usable while the hook runs, and what does the hook timeout do? | Temporary `CODEX_HOME` with one trusted `PermissionRequest` hook (same sleep-then-allow script, `timeout` 60), using the mock model setup in `ws-codex/`. Trigger a command that needs approval. Run A: wait. Run B: script prints deny. Run C: script sleeps 90 s. | A: command runs with no click. B: Codex reports the denial. C: Codex falls back to its own prompt after 60 s. Record whether the UI was usable during the sleep. | Any of A-C failing: Codex is alerts-only (3.10). Run D (added): the script exits 0 with empty stdout. |
 | S6 | Do the presence APIs work unsigned and while locked, and does `sharingType = .none` hide the pairing sheet? | A 30-line scratch Swift script prints lock state and idle seconds once a second; lock the screen; read the output afterwards. Show a scratch window with `.none` and take a screenshot and a screen recording. | Lock state flips and idle seconds grow; the window is absent from both captures. | Presence: fall back to idle time plus the `com.apple.screenIsLocked` distributed notification. Capture: README states the QR is not capture-proof; the 120 s limit and the phone-key design still hold. |
+
+**Results of S2 and S5 (2026-12-07; Claude Code 2.1.337, Codex CLI 0.174.0).** Both ran in a scratch
+project or a temporary `CODEX_HOME`; neither touched a real home. S1, S3, S4 and S6 have no recorded
+result yet.
+
+| Run | Result |
+|---|---|
+| S2 A (Claude, wait) | **Pass.** The terminal prompt was visible for the whole 20 s hook. The hook's `allow` ran the command at 20.5 s with no keypress, and the pane read "Allowed by PermissionRequest hook". Output shape used: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`. |
+| S2 B (Claude, answer by hand at 1.7 s) | The command ran once. The hook was **not** signalled or orphaned: it ran to its own end under Claude, its late `allow` was ignored, and the turn was not blocked. This differs from what the row assumed. |
+| S2 D (Claude, exit 0 with empty stdout) | Claude's own prompt stays up and usable. |
+| S5 A (Codex, `allow`) | **Pass.** The command ran with no click. |
+| S5 B (Codex, `deny` with a message) | **Pass.** Codex showed "Blocked by hook". |
+| S5 C (Codex, hook outlives its 60 s timeout) | **Pass.** At 60 s Codex showed "hook timed out after 60s", then its own prompt. The hook received SIGKILL. |
+| S5 D (Codex, exit 0 with empty stdout) | Codex's own prompt within 1 s, with no error. |
+
+S5 ran in the interactive TUI with a mock model, `approval_policy` `on-request` and workspace-write,
+and a command that asks for escalation (`approval_policy` `untrusted` is rejected by 0.174). It also
+found: Codex's own approval prompt is **hidden** while the hook runs (the pane shows "Running hook");
+the `hooks.json` key is `timeout`, and the longer spelling is silently ignored (the default is 600 s;
+only `hooks/list` reports the value back as `timeoutSec`); and the only accepted decision fields are
+`behavior` (`allow` or `deny`) and, on deny, an optional `message`.
+
+Decisions that follow (architect decided):
+
+1. Claude's approval switch is offered, and its 300 s wait stands (C4).
+2. Codex's approval switch is offered (3.10), and its 120 s wait stands.
+3. **A local answer does not end the hook** (S2 B), so the coordinator must end a waiting request
+   itself (WP-R7, requirement 3).
+4. **Codex's prompt is hidden while held** (S5), so a return to the Mac must end every waiting Codex
+   request (WP-R7, requirement 4).
+5. Every reference to the hook timeout in `hooks.json` reads `timeout`.
 
 ### Wave 1 (new files only; none depends on another's code)
 
@@ -954,7 +1000,7 @@ File and line references are to `7bd7f37`.
 | D15 | Expiry stays Claude 300 s, Codex 120 s (3.7). | architect decided: unchanged, and below the waiter's self-alarms (`Await.swift:26`) |
 | D16 | Detail and acknowledgement publishes are not counted against the daily publish cap; the alert is. | architect decided: rule 9 already bounds approvals to 30 an hour, and a relay that refuses a publish yields no answer |
 | D17 | The hook end-to-end test is a Swift test that runs the built `bellhop-hook`. No `Package.swift` change and no new script. | architect decided: the app binary may not be run in tests, so the real server can meet the real hook only inside the test process |
-| H1 | Spikes S2 (Claude honours an allow while its prompt is showing) and S5 (Codex honours allow and deny) have no recorded result in the workstream items or the docs. R6 does not wait for them. S2 decides whether Claude's switch is offered and whether 300 s stands; S5 decides whether a Codex switch exists (3.10). | **needs Hunter**: run S2, and S5 if Codex approval is wanted, or say they were run. Until S5 passes, R7 offers the switch for Claude only |
+| H1 | Spikes S2 (Claude honours an allow while its prompt is showing) and S5 (Codex honours allow and deny) have no recorded result in the workstream items or the docs. R6 does not wait for them. S2 decides whether Claude's switch is offered and whether 300 s stands; S5 decides whether a Codex switch exists (3.10). | **resolved 2026-12-07**: S2 and S5 ran and passed (results under WP-R0). Claude's switch is offered with the 300 s wait; the Codex switch is offered with the 120 s wait. Both bring requirements for the coordinator (WP-R7, requirements 3 and 4): a local answer does not end the hook, and Codex's own prompt is hidden while it is held |
 
 #### 5.1.5 How one request flows
 
@@ -1025,7 +1071,7 @@ injected `sleep` only wakes it up.
 | 7 | The transport keeps only the newest 64 lines for a slow reader, so a real reply inside a burst can be lost. | the same burst trips the flood cut-out; the result is no answer |
 | 8 | An old Bellhop still running during a relaunch holds a second listener bound to the same name, so the waiter's scan fails for a moment. | no answer for that moment; `scripts/relaunch.sh` already waits for the old process to exit. Tested in 6.5.5 |
 | 9 | `swift test` must have built `bellhop-hook` for the end-to-end test. | the test requires the binary beside the test bundle and fails, never skips, without it; if a toolchain stops building it, that goes back to the architect |
-| 10 | End to end on a real phone needs the Remote page served (setup step 9.1) and spike S2. | not needed for any R6 gate; H1 |
+| 10 | End to end on a real phone needs the Remote page served (setup step 9.1). Spike S2 has passed. | not needed for any R6 gate |
 
 ### Wave 2 (continued): the approval path
 
@@ -1194,7 +1240,8 @@ depends on R6 for everything that makes the switch safe to add. R7 gets its own 
 - **What R7 adds.**
   - A switch row "Approve from phone" on the Phone page, per agent, **off by default**, shown only
     when `canApprove`. With a manual pairing there is no switch, only a line saying approval needs
-    QR pairing. No Codex switch until spike S5 passes (H1, 3.10). No category or shell switch (D14).
+    QR pairing. The Codex switch is offered too, since spike S5 passed (H1, 3.10). No category or
+    shell switch (D14).
   - `PhoneSettingsAction` gains the toggle; `PhoneSettingsModel` calls `setApprovalEnabled`.
   - Hook entries. On: save the switch, then run `bellhop-hook approve-install <agent>`; if that
     fails, switch back off and say so. Off: save the switch first (the socket stops at once), then
@@ -1206,6 +1253,34 @@ depends on R6 for everything that makes the switch safe to add. R7 gets its own 
   - A way to open `relay-audit.jsonl` ("Show Phone Relay Log"), snapshots of the new row in both
     states and for a manual pairing, the README's approval section with the residual risks of
     section 10, and the `docs/TODO.md` pointer.
+- **End conditions added after S2 and S5.** These change `ApprovalCoordinator`, so they ride with
+  the R7 package that owns it (in the approvals UX plan, WP-R7-3). They are requirements 3 and 4 of
+  the spike decisions under WP-R0. Both end a waiting request the way every other non-answer ends
+  it: the waiter gets `finish(nil)` exactly once, `finishApproval()` is called once, the reply
+  stream is closed when no request is left, and the audit reads `local_answer`.
+  - **Requirement 3 (both agents): a local answer does not end the hook** (S2 B), so no EOF
+    arrives and the request would sit until its expiry. The coordinator ends a waiting request,
+    with no decision, when its session moves on: the matching `PostToolUse` (same session, same
+    tool; also the same canonical `tool_input` digest when the event carries the input, because a
+    `PermissionRequest` has no `tool_use_id`, C1), the `PermissionDenied` or denial event for it,
+    `Stop`, `UserPromptSubmit` or `SessionEnd` for that session. The coordinator learns of these from
+    the events the store already receives; the wiring is a new entry on it that takes the agent,
+    the session id and the event name. The phone must then see the request as answered on the Mac:
+    the acknowledgement for a request ended this way is `late`, and a reply that arrives after it
+    is acknowledged `late` once, as today (6.5.3 row 21).
+  - **Requirement 4 (Codex only): return to the Mac.** Codex's own prompt is hidden while its hook
+    runs (X5), so the coordinator ends every waiting Codex request with no decision when presence
+    flips from away to present. Codex then shows its own prompt within 1 s (S5 run D). Claude's
+    requests are not ended by presence: its prompt is live throughout (C4), and a later local
+    answer is requirement 3. This needs the coordinator to see presence change, not only to ask
+    `isAway` at admission; it reuses the presence source it already holds.
+  - Tests: for requirement 3, each listed event ends a waiting request unanswered with audit
+    `local_answer`; an event for another session, or a `PostToolUse` for another tool, ends
+    nothing; a request ended this way gets exactly one `finish` and one `finishApproval`; a valid
+    reply afterwards gives no decision and one `late` acknowledgement. For requirement 4: a
+    flip from away to present ends every waiting Codex request and no Claude request; a flip from
+    present to away ends nothing; a Codex request admitted while present is still impossible
+    (the away rule).
 - **Files (indicative; all outside R6's):** `PhoneSettingsView.swift`, `PhoneSettingsModel.swift`,
   `SettingsTypes.swift`, `SettingsModel.swift`, `IslandController.swift`, `Snapshot.swift`,
   `Tests/BellhopTests/PhoneSettingsModelTests.swift`, `README.md`, `docs/TODO.md`.
@@ -1497,16 +1572,16 @@ checks all run for real: the audit token, the executable path and the sole-holde
 | 3 | Lock-screen content | architect decided: fixed generic strings; session name opt-in, because ntfy has no encryption (N2). |
 | 4 | Posture storage | architect decided: Keychain, because same-user processes can write `defaults` (2.4). |
 | 5 | Shell commands | architect decided: never remotely approvable in v1, because no denylist or allowlist can make an arbitrary command safe to approve on a phone (three review rounds each found a bypass). |
-| 6 | Wait length | architect decided: 300 s Claude, 120 s Codex, because Claude's prompt stays live (C4) and Codex's behaviour is unverified (X5). |
+| 6 | Wait length | architect decided: 300 s Claude, 120 s Codex, because Claude's prompt stays live (C4, confirmed by S2). Codex's own prompt is hidden while held (X5, S5), so its wait stays short and ends when the user returns (WP-R7, requirement 4). |
 | 7 | Reply stream lifetime | architect decided: on demand, because an always-open stream is a standing parser of hostile input and standing metadata. |
 | 8 | Deny from the lock screen | architect decided: no, because a relay-forgeable deny is a second, weaker decision path for little gain. |
 | 9 | iMessage | architect decided: dropped (1.4). |
 | 10 | Free text | architect decided: out of scope; Remote Control for Claude (3.9). |
-| 11 | Codex approval | architect decided: gated on spike S5 (3.10). |
+| 11 | Codex approval | architect decided: gated on spike S5 (3.10); S5 passed on 2026-12-07, so the switch is offered. |
 | 12 | Certificate pinning, biometric gate | architect decided: not in v1 (3.9); listed as residual risks. |
 | 13 | A second push service | architect decided: not now; `AlertTransport` is the seam. |
 | 14 | The re-plan of WP-R6 after #32 | D1 to D17 in 5.1.4 are each marked architect decided, with the reason. Risks are in 5.1.6. |
-| 15 | Spikes S2 and S5 have no recorded result | **needs Hunter** (H1 in 5.1.4). R6 builds without them; R7 offers the switch for Claude only until S5 passes. |
+| 15 | Spikes S2 and S5 | **resolved 2026-12-07** (H1 in 5.1.4): both passed; results under WP-R0. R7 offers the switch for Claude and for Codex, and adds the coordinator end conditions of requirements 3 and 4. |
 
 ## 9. One-time human setup (physical actions, not questions)
 
