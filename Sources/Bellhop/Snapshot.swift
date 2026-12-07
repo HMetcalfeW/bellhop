@@ -46,6 +46,7 @@ enum Snapshot {
                 Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
                 Shot(name: "3-expanded-distinct-folder-paths", store: demoMatchingFolders(), history: noHistory, mode: .expanded),
+                Shot(name: "3-expanded-long-folder-paths", store: demoLongFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
@@ -287,6 +288,19 @@ enum Snapshot {
         let now = Date().timeIntervalSince1970
         for (project, tty) in [("api", "ttys001"), ("web", "ttys002")] {
             let cwd = demoRoot.appendingPathComponent("\(project)/src").path
+            store.ingest(["ts": now, "tty": tty, "env": demoEnv,
+                          "event": ["session_id": project, "hook_event_name": "SessionStart", "cwd": cwd,
+                                    "session_title": "Fix the parser", "model": "claude-sonnet-5-5"]], replay: true)
+        }
+        return store
+    }
+
+    /// Three sessions in long, similar folders: the label keeps each one's first component and the basename.
+    static func demoLongFolders() -> SessionStore {
+        let store = SessionStore()
+        let now = Date().timeIntervalSince1970
+        for (project, tty) in [("customer-portal", "ttys001"), ("customer-admin", "ttys002"), ("tools", "ttys003")] {
+            let cwd = demoRoot.appendingPathComponent("\(project)/service-platform-integration-production/src").path
             store.ingest(["ts": now, "tty": tty, "env": demoEnv,
                           "event": ["session_id": project, "hook_event_name": "SessionStart", "cwd": cwd,
                                     "session_title": "Fix the parser", "model": "claude-sonnet-5-5"]], replay: true)
