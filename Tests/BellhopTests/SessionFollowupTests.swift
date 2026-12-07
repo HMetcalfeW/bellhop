@@ -200,6 +200,85 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m["b"]?.folder == "~/Projects")
     }
 
+    // F1: the compact form keeps the distinguishing first component and the basename.
+    @Test func longSuffixesGetACompactFormThatKeepsTheFirstComponentAndTheBasename() {
+        let m = meta([row("a", cwd: "/w/customer-portal/service-platform-integration-production/src"),
+                      row("b", cwd: "/w/customer-admin/service-platform-integration-production/src"),
+                      row("c", cwd: "/w/tools/service-platform-integration-production/src")])
+        #expect(m["a"]?.folder == "customer-portal/service-platform-integration-production/src")
+        #expect(m["a"]?.compactFolder == "customer-portal/…/src")
+        #expect(m["b"]?.compactFolder == "customer-admin/…/src")
+        #expect(m["c"]?.compactFolder == "tools/…/src")
+    }
+
+    @Test func shortSuffixesNeedNoCompactForm() {
+        let m = meta([row("a", cwd: "/work/api/src"), row("b", cwd: "/work/web/src")])
+        #expect(m["a"]?.compactFolder == nil)
+        #expect(m["b"]?.compactFolder == nil)
+        #expect(meta([row("a")])["a"]?.compactFolder == nil)
+    }
+
+    @Test func aCompactFormThatWouldRepeatAnotherRowsIsDropped() {
+        // x/m/s and x/n/s both compact to x/…/s, so neither may use it.
+        let m = meta([row("a", cwd: "/p/x/m/s"), row("b", cwd: "/q/y/m/s"),
+                      row("c", cwd: "/p/x/n/s"), row("d", cwd: "/q/z/n/s")])
+        #expect(m["a"]?.folder == "x/m/s")
+        #expect(m["c"]?.folder == "x/n/s")
+        #expect(m["a"]?.compactFolder == nil)
+        #expect(m["c"]?.compactFolder == nil)
+        #expect(m["b"]?.compactFolder == "y/…/s")
+        let drawn = m.values.compactMap { $0.compactFolder ?? $0.folder }
+        #expect(Set(drawn).count == drawn.count)
+    }
+
+    // F3: three or more rows sharing a name, and collisions under home.
+    @Test func threeCollidingPathsEachGetTheirOwnShortestSuffix() {
+        let m = meta([row("a", cwd: "/one/api/src"), row("b", cwd: "/two/api/src"),
+                      row("c", cwd: "/three/web/src"), row("d", cwd: "/four/docs")])
+        #expect(m["a"]?.folder == "one/api/src")
+        #expect(m["b"]?.folder == "two/api/src")
+        #expect(m["c"]?.folder == "web/src")
+        #expect(m["d"]?.folder == "docs")
+        let four = meta([row("a", cwd: "/a/x/src"), row("b", cwd: "/b/x/src"),
+                         row("c", cwd: "/c/y/src"), row("d", cwd: "/d/z/src")])
+        #expect(four.values.compactMap(\.folder).sorted() == ["a/x/src", "b/x/src", "y/src", "z/src"])
+        #expect(Set(four.values.compactMap(\.folder)).count == 4)
+    }
+
+    @Test func collisionsUnderHomeStayDistinctAndKeepTheTildeForms() {
+        let m = meta([row("a", cwd: "/Users/h/Projects/api/src"), row("b", cwd: "/Users/h/Work/api/src"),
+                      row("c", cwd: "/Users/h/api"), row("d", cwd: "/Users/h"), row("e", cwd: "/Users/h/Projects")])
+        #expect(m["a"]?.folder == "Projects/api/src")
+        #expect(m["b"]?.folder == "Work/api/src")
+        #expect(m["c"]?.folder == "~/api")
+        #expect(m["d"]?.folder == "~")
+        #expect(m["e"]?.folder == "~/Projects")
+    }
+
+    @Test func homeChildrenWithTheSameNameAsAnotherRowKeepTheirTildeLabel() {
+        let m = meta([row("a", cwd: "/Users/h/app"), row("b", cwd: "/srv/app"), row("c", cwd: "/opt/app")])
+        #expect(m["a"]?.folder == "~/app")
+        #expect(m["a"]?.distinguishesFolder == false)
+        #expect(m["b"]?.folder == "srv/app")
+        #expect(m["c"]?.folder == "opt/app")
+    }
+
+    // F2: the fallback label abbreviates home with a tilde, and never names the real home.
+    @Test func aPathThatIsAFullSuffixOfAnotherAbbreviatesHome() {
+        let m = meta([row("a", cwd: "/Users/h/x/app"), row("b", cwd: "/mnt/Users/h/x/app")])
+        #expect(m["a"]?.folder == "~/x/app")
+        #expect(m["b"]?.folder == "mnt/Users/h/x/app")
+        #expect(m["a"]?.compactFolder == "~/…/app")
+        #expect(m.values.compactMap(\.folder).allSatisfy { !$0.hasPrefix("/Users/h") })
+    }
+
+    @Test func aFallbackOutsideHomeKeepsItsAbsolutePath() {
+        let m = meta([row("a", cwd: "/x/app"), row("b", cwd: "/y/x/app")])
+        #expect(m["a"]?.folder == "/x/app")
+        let sibling = meta([row("a", cwd: "/Users/hh/x/app"), row("b", cwd: "/m/Users/hh/x/app")])
+        #expect(sibling["a"]?.folder == "/Users/hh/x/app", "a sibling prefix is not home")
+    }
+
     @Test func aRowWithoutACwdShowsNoFolder() {
         let m = meta([row("a", cwd: ""), row("b")])
         #expect(m["a"]?.folder == nil)

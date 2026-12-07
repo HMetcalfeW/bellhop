@@ -218,11 +218,14 @@ enum RowText {
     /// The title always wins its line. The full meta goes beside it when both fit; else the branch
     /// goes, then the folder; if `harness · model` still does not fit beside the title, the meta
     /// moves to its own line under it (again dropping branch, then folder, only to fit that line).
-    /// The harness, model, and a folder needed to distinguish paths are never dropped.
+    /// The harness, model, and a folder needed to distinguish paths are never dropped. When even the
+    /// meta's own line cannot hold that folder whole, `compactFolder` (`first/…/last`) stands in for
+    /// it, so the cut falls inside the folder label and not across the line.
     /// `width` is the text column; the measures give
     /// the drawn width of a string in the title's and the meta's fonts.
     static func metaPlan(title: String, harness: String, model: String?, folder: String?, branch: String?,
-                         keepsFolder: Bool = false, width: CGFloat, measureTitle: (String) -> CGFloat,
+                         keepsFolder: Bool = false, compactFolder: String? = nil, width: CGFloat,
+                         measureTitle: (String) -> CGFloat,
                          measureMeta: (String) -> CGFloat) -> MetaPlan {
         let full = metaParts(harness: harness, model: model, folder: folder, branch: branch)
         let fullFolder = keepsFolder ? folder : nil
@@ -239,6 +242,10 @@ enum RowText {
             }
         }
         for parts in choices where measureMeta(parts.joined(separator: metaSeparator)) <= width {
+            return MetaPlan(parts: parts, placement: .below, fullFolder: fullFolder)
+        }
+        if let compactFolder, keepsFolder {
+            let parts = metaParts(harness: harness, model: model, folder: compactFolder, branch: nil)
             return MetaPlan(parts: parts, placement: .below, fullFolder: fullFolder)
         }
         return MetaPlan(parts: essential, placement: .below, fullFolder: fullFolder)

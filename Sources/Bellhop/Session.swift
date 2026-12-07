@@ -682,6 +682,8 @@ enum SessionLabels {
         var branch: String?
         var agent: String?
         var distinguishesFolder = false
+        /// A shorter `folder` for a row too narrow to draw it whole; unique among the rows.
+        var compactFolder: String?
 
         var parts: [String] { [folder, branch, agent].compactMap { $0 } }
     }
@@ -719,34 +721,59 @@ enum SessionLabels {
         for (s, path) in zip(sessions, paths) {
             let branch = s.branch.flatMap { $0.isEmpty || $0 == "main" || $0 == "master" ? nil : $0 }
             let suffix = suffixes[path]
-            result[s.id] = Meta(folder: suffix ?? (path == common ? nil : folders[path]), branch: branch,
-                                agent: mixedAgents ? s.agent : nil, distinguishesFolder: suffix != nil)
+            result[s.id] = Meta(folder: suffix?.full ?? (path == common ? nil : folders[path]), branch: branch,
+                                agent: mixedAgents ? s.agent : nil, distinguishesFolder: suffix != nil,
+                                compactFolder: suffix?.compact)
         }
         return result
     }
 
-    private static func distinguishingFolders(_ folders: [String: String], home: String) -> [String: String] {
+    /// The label that tells a path from the others sharing its folder name, and the shorter form
+    /// of it (`first/…/last`) for a row too narrow to draw it whole.
+    private struct Distinguished {
+        var full: String
+        var compact: String?
+    }
+
+    private static func distinguishingFolders(_ folders: [String: String], home: String) -> [String: Distinguished] {
         let groups = Dictionary(grouping: folders, by: \.value)
         let reserved = Set(folders.values)
-        var suffixes: [String: String] = [:]
-        for (label, entries) in groups where entries.count > 1 {
+        var labels: [String: String] = [:]
+        // Paths sharing a label are never home or its children: those labels (`~`, `~/x`) belong to one path.
+        for (_, entries) in groups where entries.count > 1 {
             let group = entries.map(\.key)
             let components = group.map { $0.split(separator: "/") }
             for (index, path) in group.enumerated() {
-                if path == home || (path as NSString).deletingLastPathComponent == home {
-                    suffixes[path] = label
-                    continue
-                }
                 let parts = components[index]
                 let suffix = (0..<parts.count).lazy.map { parts.suffix($0 + 1) }.first { suffix in
                     !reserved.contains(suffix.joined(separator: "/")) && !components.indices.contains { other in
                         other != index && components[other].suffix(suffix.count).elementsEqual(suffix)
                     }
                 }
-                suffixes[path] = suffix?.joined(separator: "/") ?? (reserved.contains(path) ? "./\(path)" : path)
+                let whole = tilde(path, home: home)
+                labels[path] = suffix?.joined(separator: "/") ?? (reserved.contains(whole) ? "./\(whole)" : whole)
             }
         }
-        return suffixes
+        // A shorter form is offered only when no other row would draw the same text.
+        let compacts = labels.compactMapValues(compact)
+        let drawn = Dictionary(grouping: labels, by: { compacts[$0.key] ?? $0.value }).mapValues(\.count)
+        return labels.reduce(into: [:]) { result, entry in
+            result[entry.key] = Distinguished(full: entry.value,
+                                              compact: compacts[entry.key].flatMap { drawn[$0] == 1 ? $0 : nil })
+        }
+    }
+
+    /// `~/x/app` for a path under `home`, else the path itself.
+    private static func tilde(_ path: String, home: String) -> String {
+        guard home != "/", path.hasPrefix(home + "/") else { return path }
+        return "~" + path.dropFirst(home.count)
+    }
+
+    /// `first/…/last` when a label has three or more components, keeping a leading slash.
+    private static func compact(_ label: String) -> String? {
+        let parts = label.split(separator: "/")
+        guard parts.count >= 3, let first = parts.first, let last = parts.last else { return nil }
+        return (label.hasPrefix("/") ? "/" : "") + "\(first)/…/\(last)"
     }
 
     /// The folder most rows share: at least two rows have it and it has strictly the most.
