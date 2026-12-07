@@ -74,10 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var island: IslandController?
     private var hotKey: HotKey?
     private var pullRequests: PullRequestWatcher?
+    private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
-           NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
+           LaunchGuard.isDuplicate(
+               otherCopies: { NSRunningApplication.runningApplications(withBundleIdentifier: id).count - 1 },
+               relaunchedFrom: LaunchGuard.relaunchedFrom(CommandLine.arguments),
+               isAlive: LaunchGuard.processIsAlive,
+               sleep: { Thread.sleep(forTimeInterval: $0) }) {
             NSApp.terminate(nil)
             return
         }
@@ -95,12 +100,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.usage.receive(envelope)
             self?.store.ingest(envelope)
         }
-        do {
-            try server.start()
-        } catch {
-            NSLog("Bellhop: could not listen on \(Paths.socket): \(error)")
-        }
         self.server = server
+        // Bound before anything else, as it always was; a failure is said in the island once it exists.
+        let socketFailure = EventSocket.bind(server.start, replaying: store)
 
         history.start()
         store.onRemove = { [weak self] id in
@@ -133,10 +135,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKey.start()
         island.general.shortcuts = { hotKey.settings }
         island.general.setWaitingShortcut = hotKey.setWaiting
+        island.general.retryShortcuts = {
+            hotKey.registerSavedShortcuts()
+            return hotKey.settings
+        }
         self.hotKey = hotKey
 
         island.show()
         self.island = island
+
+        // The island exists now, so a failure here can be said in it.
+        island.retryEventSocket = { [weak self] in self?.retryEventServer() }
+        island.eventSocketResult(socketFailure)
+        island.restartApp = { AppRelauncher.live().restart() }
+        island.updateWatch = UpdateWatch.live()
+        updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateWatch.pollInterval, repeats: true) { [weak island] _ in
+            island?.checkForUpdate()
+        }
+        island.checkForUpdate()
 
         store.startHousekeeping()
     }
@@ -145,6 +161,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         island?.reopened()
         return true
+    }
+
+    /// The notice's Try Again.
+    private func retryEventServer() {
+        guard let server else { return }
+        island?.attemptEventSocket(server.start)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

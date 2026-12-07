@@ -42,6 +42,7 @@ enum Snapshot {
                 var usage: UsageDemo? = nil
                 var setup: SetupDemo? = nil
                 var newTaskUsage: UsageDemo = .fresh
+                var notices: [StatusNotice] = []
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -89,6 +90,19 @@ enum Snapshot {
             } + [
                 // A session that has started and not been prompted is quiet, so the first one peeks once.
                 Shot(name: "5-setup-first-session-peek", store: demoStore(only: ["d5"]), history: history, mode: .peek, peek: "d5"),
+                Shot(name: "16-collapsed-notice", store: empty, history: noHistory, mode: .collapsed,
+                     notices: [.restartAfterUpdate]),
+                Shot(name: "16-collapsed-notice-sessions", store: full, history: history, mode: .collapsed,
+                     notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-update", store: full, history: recent, mode: .expanded, notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-update-hover", store: full, history: recent, mode: .expanded,
+                     hover: .notice(.restart), notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-socket", store: empty, history: noHistory, mode: .expanded,
+                     notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket.")]),
+                Shot(name: "16-notice-different-version", store: working, history: noHistory, mode: .expanded,
+                     notices: [.restartAfterDifferentVersion]),
+                Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
+                     notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -99,6 +113,7 @@ enum Snapshot {
                 ui.peekID = shot.peek
                 ui.peekGeneration = 1
                 ui.hovered = shot.hover
+                for notice in shot.notices { ui.notices.raise(notice) }
                 ui.historyOpen = shot.historyOpen
                 ui.setup = shot.setup.map { SetupGuide($0.inputs) }
                 if let query = shot.finderQuery {
@@ -150,6 +165,7 @@ enum Snapshot {
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
             writeSettingsShots(out)
+            writeStatusItemShots(out, full: full, recent: recent)
             print("Wrote snapshots to \(out.path)")
         }
     }

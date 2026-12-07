@@ -28,6 +28,7 @@ enum JumpLog {
         case .resumeClosedSession?: "resumeClosedSession"
         case .automationSettings?: "automationSettings"
         case .dismissJumpRecovery?: "dismissJumpRecovery"
+        case .notice?: "notice"
         }
     }
 

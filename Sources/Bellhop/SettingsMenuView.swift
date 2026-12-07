@@ -276,7 +276,7 @@ struct SettingsGeneralPage: View {
                 waitingShortcutRow(state.shortcuts.waiting)
                 SettingsGroupFooter(text: state.shortcuts.openIslandAvailable
                                     ? "Keyboard shortcuts work from any app."
-                                    : "The Open island shortcut is unavailable.")
+                                    : SystemRows.openIslandUnavailableLine())
             }
             .padding(.top, groupGap)
         }

@@ -62,6 +62,9 @@ enum Motion {
     /// Wait after a scroll wheel event before re-reading the pointer.
     static let scrollSettle: TimeInterval = 0.1
 
+    /// How long the panel stays up after closing under a menu bar item, so the close animation can finish.
+    static let statusItemHideDelay: TimeInterval = 0.4
+
     // Peek
     static let peekNeedsYou: TimeInterval = 6
     static let peekError: TimeInterval = 6
