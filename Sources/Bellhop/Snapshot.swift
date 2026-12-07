@@ -41,8 +41,6 @@ enum Snapshot {
                 var newTask = false
                 var usage: UsageDemo? = nil
                 var newTaskUsage: UsageDemo = .fresh
-                /// A display with no camera housing (a plain laptop or an external display).
-                var noNotch = false
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -73,17 +71,12 @@ enum Snapshot {
                      newTaskUsage: .codexOnly),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
-                Shot(name: "16-no-notch-idle", store: empty, history: noHistory, mode: .collapsed, noNotch: true),
-                Shot(name: "16-no-notch-collapsed", store: full, history: history, mode: .collapsed, noNotch: true),
-                Shot(name: "16-no-notch-peek-question", store: full, history: history, mode: .peek, peek: "d2", noNotch: true),
-                Shot(name: "16-no-notch-expanded", store: full, history: recent, mode: .expanded, noNotch: true),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
             for shot in shots {
                 let ui = IslandUI()
-                ui.notch = shot.noNotch ? Self.noNotchBox : CGSize(width: 200, height: 37)
-                ui.hasNotch = !shot.noNotch
+                ui.notch = CGSize(width: 200, height: 37)
                 ui.mode = shot.mode
                 ui.peekID = shot.peek
                 ui.peekGeneration = 1
@@ -120,15 +113,12 @@ enum Snapshot {
                 let hist = Metrics.historyShown(shot.history, sessions)
                 let frame = Metrics.frameSize(Metrics.mode(ui, sessions), ui, sessions, hist)
                 let w: CGFloat = 760
-                // With no camera housing the island hangs from the bottom edge of the menu bar.
-                let barInset = shot.noNotch ? Self.plainMenuBar : 0
-                let h = max(90, frame.height + 60) + barInset
+                let h = max(90, frame.height + 60)
                 let view = ZStack(alignment: .top) {
-                    Backdrop(notch: !shot.noNotch).frame(width: w, height: h)
+                    Backdrop().frame(width: w, height: h)
                     IslandView(store: shot.store, history: shot.history, ui: ui,
                                referenceDate: shot.newTask || shot.usage != nil ? referenceDate : nil)
-                        .frame(width: w, height: h - barInset, alignment: .top)
-                        .padding(.top, barInset)
+                        .frame(width: w, height: h, alignment: .top)
                 }
                 .frame(width: w, height: h)
                 .environment(\.colorScheme, .dark)
@@ -138,6 +128,7 @@ enum Snapshot {
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
             writeSettingsShots(out)
+            writeStatusItemShots(out, full: full, recent: recent)
             print("Wrote snapshots to \(out.path)")
         }
     }
@@ -465,15 +456,11 @@ enum Snapshot {
 
     /// A stand-in for wallpaper, menu bar and the physical notch (200 x 37 pt).
     struct Backdrop: View {
-        /// False draws a plain 24 pt menu bar with no camera housing.
-        var notch = true
-
         var body: some View {
-            let bar: CGFloat = notch ? 37 : Snapshot.plainMenuBar
             ZStack(alignment: .top) {
                 LinearGradient(colors: [Color(hex: "2B3550"), Color(hex: "6E6A86"), Color(hex: "C9A79A")],
                                startPoint: .top, endPoint: .bottom)
-                Rectangle().fill(.black.opacity(0.28)).frame(height: bar)
+                Rectangle().fill(.black.opacity(0.28)).frame(height: 37)
                 HStack {
                     Text("  Terminal   Shell   Edit   View   Window   Help")
                     Spacer()
@@ -481,19 +468,13 @@ enum Snapshot {
                 }
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white.opacity(0.9))
-                .frame(height: bar)
-                if notch {
-                    UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10)
-                        .fill(.black)
-                        .frame(width: 200, height: 37)
-                }
+                .frame(height: 37)
+                UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10)
+                    .fill(.black)
+                    .frame(width: 200, height: 37)
             }
         }
     }
-
-    /// The menu bar height of a display with no camera housing, and the island's box there.
-    static let plainMenuBar: CGFloat = 24
-    static var noNotchBox: CGSize { CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight) }
 }
 
 extension Snapshot {
@@ -509,28 +490,22 @@ extension Snapshot {
         for shot in PhoneSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
-        writeSettingsShot(SettingsModel.demo(SettingsDemoState.main), hover: nil,
-                          to: out.appendingPathComponent("16-no-notch-settings.png"), noNotch: true)
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
     }
 
     /// One settings page in the island's surface at its own height, over the fake menu bar.
-    @MainActor private static func writeSettingsShot(_ model: SettingsModel, hover: SettingsAction?, to url: URL,
-                                                     noNotch: Bool = false) {
+    @MainActor private static func writeSettingsShot(_ model: SettingsModel, hover: SettingsAction?, to url: URL) {
         let ui = IslandUI()
-        ui.notch = noNotch ? noNotchBox : CGSize(width: 200, height: 37)
-        ui.hasNotch = !noNotch
+        ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
         ui.hovered = hover.map { .settings($0) }
         let frame = SettingsView.bodySize(notch: ui.notch, pageHeight: model.pageHeight)
         let w: CGFloat = 760
-        let barInset = noNotch ? plainMenuBar : 0
-        let h = frame.height + 60 + barInset
+        let h = frame.height + 60
         let view = ZStack(alignment: .top) {
-            Backdrop(notch: !noNotch).frame(width: w, height: h)
+            Backdrop().frame(width: w, height: h)
             SettingsIslandFrame(model: model, ui: ui)
-                .frame(width: w, height: h - barInset, alignment: .top)
-                .padding(.top, barInset)
+                .frame(width: w, height: h, alignment: .top)
         }
         .frame(width: w, height: h)
         .environment(\.colorScheme, .dark)

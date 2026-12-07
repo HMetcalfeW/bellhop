@@ -144,6 +144,11 @@ final class IslandHostingView: NSHostingView<AnyView> {
     }
 }
 
+/// A weak reference that may cross into a @Sendable closure; it is only read on the main queue.
+private struct WeakController: @unchecked Sendable {
+    weak var value: IslandController?
+}
+
 final class IslandController: NSObject {
     let store: SessionStore
     let history: HistoryStore
@@ -208,6 +213,22 @@ final class IslandController: NSObject {
     static var systemPointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// Where the pointer is, in screen coordinates. Tests replace it.
     var pointerLocation: () -> NSPoint = IslandController.systemPointer
+    /// The displays macOS reports. The test target swaps this so a run never depends on the machine's screens.
+    static var systemDisplays: () -> [DisplayInfo] = { NSScreen.screens.map(DisplayInfo.init) }
+    /// The displays the island lays itself out against. Tests replace it.
+    var layoutScreens: () -> [DisplayInfo] = IslandController.systemDisplays
+    /// Makes the menu bar item for a display without a notch; the argument is its click handler.
+    /// Tests replace it so no run adds an item to the real menu bar.
+    var makeStatusItem: (@escaping (Bool) -> Void) -> StatusItemPresenting = { StatusBarItem(onClick: $0) }
+    /// How the island is presented on the display it lives on.
+    private(set) var presentation = Presentation.notch
+    /// The menu bar item; present only while the presentation is `.statusItem`.
+    private(set) var statusItem: StatusItemPresenting?
+    /// Set by `show()`: only the live app adds a menu bar item. Tests turn it on with a fake item.
+    var showsStatusItem = false
+    private var statusEpoch = 0
+    private var statusTimer: Timer?
+    private var hideWork: DispatchWorkItem?
     /// The panel, once `buildWindow()` has run.
     var islandPanel: IslandPanel? { panel }
 
@@ -287,7 +308,9 @@ final class IslandController: NSObject {
         warmUsage()
         codexHooks.refresh()
         buildWindow()
-        panel.orderFrontRegardless()
+        showsStatusItem = true
+        layout()
+        if presentation == .notch { panel.orderFrontRegardless() }
         installMonitors()
 
         NotificationCenter.default.addObserver(
@@ -400,11 +423,11 @@ final class IslandController: NSObject {
 
     // MARK: Geometry
 
-    @objc private func screensChanged() { layout() }
+    @objc func screensChanged() { layout() }
 
     /// The panel is created at one size and never resized; only a screen change moves it.
     private func layout() {
-        let displays = NSScreen.screens.map(DisplayInfo.init)
+        let displays = layoutScreens()
         // No display at all (every one asleep or unplugged): keep where the island is.
         guard let index = DisplayGeometry.chooseScreen(screens: displays) else { return }
         let placement = DisplayGeometry.placement(on: displays[index])
@@ -412,13 +435,100 @@ final class IslandController: NSObject {
         ui.hasNotch = placement.hasNotch
         centerX = placement.centerX
         screenTop = placement.top
-        let size = Metrics.panelSize(notch: ui.notch)
-        panel.setFrame(
-            NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height),
-            display: true
-        )
+        applyPresentation(placement.presentation)
+        positionPanel()
         syncFrame(for: ui.mode)
+        updatePanelVisibility(for: ui.mode)
         refreshPointer()
+    }
+
+    /// Where the panel goes: under the menu bar item when there is one, else on the placement.
+    private func positionPanel() {
+        let size = Metrics.panelSize(notch: ui.notch)
+        var frame = NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height)
+        if presentation == .statusItem, let anchor = statusItem?.anchorFrame,
+           let under = DisplayGeometry.anchoredFrame(anchor: anchor, panel: size,
+                                                     bodyWidth: Metrics.expandedWidth + 2 * Metrics.ear(.expanded),
+                                                     displays: layoutScreens()) {
+            frame = under
+        }
+        panel.setFrame(frame, display: true)
+    }
+
+    /// Switches between the notch island and the menu bar item as displays come and go.
+    private func applyPresentation(_ new: Presentation) {
+        let old = presentation
+        presentation = new
+        guard showsStatusItem else { return }
+        switch new {
+        case .statusItem:
+            guard statusItem == nil else { return }
+            statusItem = makeStatusItem { [weak self] secondary in self?.statusItemClicked(secondary: secondary) }
+            trackStatusItem()
+            statusTimer = Timer.scheduledTimer(withTimeInterval: Motion.quietCheck, repeats: true) { [weak self] _ in
+                self?.refreshStatusItem()
+            }
+        case .notch:
+            statusEpoch += 1
+            statusTimer?.invalidate()
+            statusTimer = nil
+            statusItem?.remove()
+            statusItem = nil
+            if old == .statusItem {
+                hideWork?.cancel()
+                hideWork = nil
+                panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    /// Redraws the menu bar item whenever the sessions change.
+    private func trackStatusItem() {
+        statusEpoch += 1
+        let epoch = statusEpoch
+        // The change handler is @Sendable; it only hops to the main queue, where the controller lives.
+        let weakSelf = WeakController(value: self)
+        let sessions = withObservationTracking { store.ordered } onChange: {
+            DispatchQueue.main.async {
+                guard let self = weakSelf.value, self.statusEpoch == epoch else { return }
+                self.trackStatusItem()
+            }
+        }
+        statusItem?.update(StatusItemContent.make(sessions, now: Date()))
+    }
+
+    private func refreshStatusItem() {
+        statusItem?.update(StatusItemContent.make(store.ordered, now: Date()))
+    }
+
+    /// With the menu bar item the panel exists on screen only while the island is open or peeking.
+    /// Closing lets the close animation finish before the panel goes.
+    private func updatePanelVisibility(for mode: IslandMode) {
+        guard presentation == .statusItem, let panel else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        if mode != .collapsed {
+            positionPanel()
+            panel.orderFrontRegardless()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.presentation == .statusItem, self.ui.mode == .collapsed else { return }
+            self.panel.orderOut(nil)
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.statusItemHideDelay, execute: work)
+    }
+
+    /// A click on the menu bar item opens or closes the island under it; a right click shows the menu.
+    func statusItemClicked(secondary: Bool) {
+        if secondary {
+            present(makeMenu(), using: presentSettingsMenu ?? { [weak self] in self?.statusItem?.popUp($0) })
+            return
+        }
+        triggerTime = now
+        let target: IslandMode = ui.mode == .expanded && recoveryPresentation != .passive ? .collapsed : .expanded
+        set(target, opener: .click)
     }
 
     /// Records the frame and effective mode for `mode` from `Metrics`, without waiting for the view.
@@ -591,7 +701,9 @@ final class IslandController: NSObject {
 
     private func pointer(_ p: CGPoint?) {
         let t = now
-        let inside = p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false
+        // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
+        let hidden = presentation == .statusItem && shown == .collapsed
+        let inside = !hidden && (p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false)
         let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
@@ -632,7 +744,7 @@ final class IslandController: NSObject {
         let timer = hover.sample(
             at: t, point: point,
             inside: collapsed && ui.hovering,
-            eligible: collapsed && Prefs.hoverOpen,
+            eligible: collapsed && Prefs.hoverOpen && presentation == .notch,
             pinnedTop: (point?.y ?? .infinity) <= Motion.topPin
         )
         switch timer {
@@ -653,7 +765,7 @@ final class IslandController: NSObject {
             guard let self else { return }
             self.openWork = nil
             let fired = self.now
-            guard self.ui.mode == .collapsed, Prefs.hoverOpen, self.hover.shouldOpen(at: max(fired, deadline)) else { return }
+            guard self.ui.mode == .collapsed, self.presentation == .notch, Prefs.hoverOpen, self.hover.shouldOpen(at: max(fired, deadline)) else { return }
             self.triggerTime = fired
             self.set(.expanded, opener: .hover)
         }
@@ -706,6 +818,7 @@ final class IslandController: NSObject {
         } else if mode != previous || opener == .peek {
             openedAt = now
         }
+        updatePanelVisibility(for: mode)
         updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
         // Starts the re-arm clock at once for a pointer that is already outside.
@@ -725,7 +838,7 @@ final class IslandController: NSObject {
             panel.keyAllowed = false
             // Ordering out and back in gives key to the active app's window again.
             panel.orderOut(nil)
-            panel.orderFrontRegardless()
+            if presentation == .notch { panel.orderFrontRegardless() }
         } else if mode != previous || wasPassive {
             panel.keyAllowed = KeyPolicy.canBeKey(opener: opener, mode: mode)
             if panel.keyAllowed { panel.makeKey() }
