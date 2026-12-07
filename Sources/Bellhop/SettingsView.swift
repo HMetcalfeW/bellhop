@@ -26,21 +26,22 @@ enum SettingsTint {
 /// accessibility press arrives through `\.islandPerform`.
 private struct SettingsTargetModifier: ViewModifier {
     let action: SettingsAction
+    var isToggle = false
 
     func body(content: Content) -> some View {
         if action.inList {
             // A list row's id is its action, so a key can scroll it into view.
-            content.islandTarget(.settings(action)).id(action)
+            content.islandTarget(.settings(action), isToggle: isToggle).id(action)
         } else {
-            content.islandTarget(.settings(action))
+            content.islandTarget(.settings(action), isToggle: isToggle)
         }
     }
 }
 
 extension View {
     /// Registers this view as the click target for a settings action.
-    func settingsTarget(_ action: SettingsAction) -> some View {
-        modifier(SettingsTargetModifier(action: action))
+    func settingsTarget(_ action: SettingsAction, isToggle: Bool = false) -> some View {
+        modifier(SettingsTargetModifier(action: action, isToggle: isToggle))
     }
 }
 
@@ -90,6 +91,10 @@ extension SettingsModel {
             return "Sound"
         case .main: return "Sounds"
         case .root, nil: return "Settings"
+        case .phone: return "Phone"
+        case .phonePairing: return "Set up phone"
+        case .phoneSubscription: return "Subscription"
+        case .phoneAlerts(let agent): return agent.label
         case .hooks: return "Hooks"
         case .general: return "General"
         case .about: return "About"
@@ -131,7 +136,11 @@ struct SettingsView: View {
     /// The island body for a settings page: the expanded width by the notch and the page's height.
     /// The Sounds page is the default: the tallest of the pages the sound settings draw.
     static func bodySize(notch: CGSize, route: SettingsRoute? = .main) -> CGSize {
-        CGSize(width: Metrics.expandedWidth, height: notch.height + SettingsLayout.height(for: route))
+        bodySize(notch: notch, pageHeight: SettingsLayout.height(for: route))
+    }
+
+    static func bodySize(notch: CGSize, pageHeight: CGFloat) -> CGSize {
+        CGSize(width: Metrics.expandedWidth, height: notch.height + pageHeight)
     }
 
     var body: some View {
@@ -150,6 +159,10 @@ private struct SettingsContent: View {
         switch model.route {
         case .root, nil: "root"
         case .main: "main"
+        case .phone: "phone"
+        case .phonePairing: "phone-pairing"
+        case .phoneSubscription: "phone-subscription"
+        case .phoneAlerts: "phone-alerts"
         case .hooks: "hooks"
         case .general: "general"
         case .about: "about"
@@ -164,7 +177,7 @@ private struct SettingsContent: View {
             page
                 .id(routeKey)
                 .transition(.settingsPage(model.direction, reduceMotion: reduceMotion))
-                .frame(height: SettingsLayout.height(for: model.route), alignment: .top)
+                .frame(height: model.pageHeight, alignment: .top)
                 .clipped()
         }
         .animation(Motion.contentIn, value: routeKey)
@@ -177,6 +190,9 @@ private struct SettingsContent: View {
         case .clip: ClipEditorView(model: model, ui: ui)
         case .main: SettingsMainPage(model: model, ui: ui)
         case .root, nil: SettingsRootPage(model: model, ui: ui)
+        case .phone: PhoneSettingsPage(model: model, ui: ui)
+        case .phonePairing, .phoneSubscription: PhonePairingPage(model: model, ui: ui)
+        case .phoneAlerts(let agent): PhoneAlertMomentsPage(model: model, ui: ui, agent: agent)
         case .hooks: SettingsHooksPage(model: model, ui: ui)
         case .general: SettingsGeneralPage(model: model, ui: ui)
         case .about: SettingsAboutPage(model: model, ui: ui)
@@ -1223,10 +1239,11 @@ struct SettingsIslandPage: View {
 struct SettingsIslandFrame<Content: View>: View {
     let ui: IslandUI
     var route: SettingsRoute? = .main
+    var pageHeight: CGFloat? = nil
     @ViewBuilder let content: Content
 
     var body: some View {
-        let size = SettingsView.bodySize(notch: ui.notch, route: route)
+        let size = SettingsView.bodySize(notch: ui.notch, pageHeight: pageHeight ?? SettingsLayout.height(for: route))
         let ear = Metrics.ear(.expanded)
         let shape = NotchShape(ear: ear, bottomRadius: Metrics.bottomRadius(.expanded))
         content
@@ -1243,6 +1260,6 @@ struct SettingsIslandFrame<Content: View>: View {
 
 extension SettingsIslandFrame where Content == SettingsIslandPage {
     init(model: SettingsModel, ui: IslandUI) {
-        self.init(ui: ui, route: model.route) { SettingsIslandPage(model: model, ui: ui) }
+        self.init(ui: ui, route: model.route, pageHeight: model.pageHeight) { SettingsIslandPage(model: model, ui: ui) }
     }
 }

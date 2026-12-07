@@ -48,6 +48,7 @@ enum SettingsEffect: Equatable {
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool)   // General's switches
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
+    case protectPhonePairing(Bool)
     case quit
 }
 
@@ -189,6 +190,11 @@ final class SettingsModel {
     private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
     private(set) var shrinking = false               // the last page change made the island shorter
     @ObservationIgnored let direction = PageDirection()
+    let phone: PhoneSettingsModel
+    var phoneNotifications: PhoneNotifications? {
+        get { phone.notifications }
+        set { phone.notifications = newValue }
+    }
 
     let store: SoundSettingsStore
     let tones: SoundLibrary
@@ -216,6 +222,7 @@ final class SettingsModel {
          previewsDir: URL = MusicPreviewSearch.previewsDirectory,
          makeID: @escaping () -> String = { UUID().uuidString },
          now: @escaping () -> Date = Date.init,
+         phone: PhoneSettingsModel = PhoneSettingsModel(),
          effect: @escaping (SettingsEffect) -> Void) {
         self.store = store
         self.tones = tones
@@ -226,11 +233,13 @@ final class SettingsModel {
         self.previewsDir = previewsDir
         self.makeID = makeID
         self.now = now
+        self.phone = phone
         self.effect = effect
     }
 
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
     var settings: SoundSettings { store.settings }
+    var pageHeight: CGFloat { SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil) }
 
     // MARK: Reading
 
@@ -259,7 +268,7 @@ final class SettingsModel {
     var currentSlot: SoundSlot? {
         switch route {
         case .picker(let s), .clip(let s): s
-        case .root, .main, .hooks, .general, .about, nil: nil
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .about, nil: nil
         }
     }
 
@@ -330,6 +339,9 @@ final class SettingsModel {
             browse(a)
         case .submitSearch, .searchResult, .openStore: lookup(a)
         case .playDraft, .saveDraft: edit(a)
+        case .phone(let action):
+            guard isShown, phone.keyActions(for: route).contains(action) else { return }
+            MainActor.assumeIsolated { performPhoneAction(action) }
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
             menu(a)
@@ -347,6 +359,9 @@ final class SettingsModel {
         case .back:
             switch route {
             case .clip(let slot): go(.picker(slot))
+            case .phonePairing, .phoneSubscription, .phoneAlerts: go(.phone)
+            case .phone:
+                if phone.confirmingDisconnect { phone.dismissDisconnect() } else { go(.root) }
             case .picker:
                 // Out of an open playlist to Playlists, out of Playlists to the songs, then the main page.
                 let step = backAction
@@ -464,7 +479,7 @@ final class SettingsModel {
         changeHolds { textFocused = on }
     }
 
-    /// The island closed: sound and keyboard focus stop, the route and the draft stay.
+    /// The island closed: preserve the sound editor draft, discard any unfinished phone setup.
     func islandClosed() {
         player.stopPreview()
         textFocused = false
@@ -473,6 +488,8 @@ final class SettingsModel {
         confirmingHookOff = nil
         reveal = nil
         keyFocus = nil
+        if route?.showsPrivatePhoneDetails == true { go(.phone) }
+        phone.clearPageFeedback()
         isShown = false
     }
 
@@ -543,12 +560,19 @@ final class SettingsModel {
 
     /// Every route change goes through here: it drops what belonged to the old page.
     private func go(_ r: SettingsRoute?) {
+        let before = pageHeight
         if case .clip = route {
             if case .clip = r {} else { discardDraft() }
         }
-        shrinking = SettingsLayout.height(for: r) < SettingsLayout.height(for: route)
+        let wasPrivate = route?.showsPrivatePhoneDetails == true
+        let isPrivate = r?.showsPrivatePhoneDetails == true
+        if isPrivate && !wasPrivate { effect(.protectPhonePairing(true)) }
+        if wasPrivate && !isPrivate { MainActor.assumeIsolated { phone.clearPairing() } }
+        if r == .root || r == nil { phone.clearPageFeedback() }
         direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
         route = r
+        shrinking = pageHeight < before
+        if wasPrivate && !isPrivate { effect(.protectPhonePairing(false)) }
         opToken &+= 1
         query = ""
         notice = nil
@@ -658,6 +682,52 @@ extension SettingsModel {
 
     /// A click on a hook's switch. Off installs; on asks first and runs nothing; a second click on
     /// a switch that is asking closes the question. A switch that is dimmed is not a target.
+    @MainActor
+    private func performPhoneAction(_ action: PhoneSettingsAction) {
+        switch action {
+        case .setup:
+            go(.phonePairing)
+            phone.startPairing()
+        case .subscription: go(.phoneSubscription)
+        case .restart: phone.startPairing()
+        case .manual: phone.startPairing(manually: true)
+        case .copyTopic: phone.copyTopic(for: route)
+        case .confirmPairing:
+            if let installation = phone.savePairing() {
+                go(.phone)
+                if installation == .verified { sendPairingTest() }
+            }
+        case .cancelPairing: go(.phone)
+        case .moments(let agent): go(.phoneAlerts(agent))
+        case .askDisconnect:
+            phone.confirmingDisconnect = true
+            clearKeyFocus()
+        case .cancelDisconnect: phone.dismissDisconnect()
+        case .sendTest:
+            let attempt = phone.beginTest()
+            spawn { [phone] in await phone.sendTest(attempt) }
+        case .reload, .retryPause, .confirmDisconnect:
+            let before = pageHeight
+            switch action {
+            case .reload: phone.reload()
+            case .retryPause: phone.retryPause()
+            default: phone.disconnect()
+            }
+            shrinking = pageHeight < before
+        case .togglePaused, .toggleAway, .decreaseAway, .increaseAway, .toggleMoment:
+            let before = pageHeight
+            phone.updatePreference(action)
+            if pageHeight != before { shrinking = pageHeight < before }
+        }
+    }
+
+    @MainActor
+    private func sendPairingTest() {
+        guard let delivery = phone.queuePairingTest() else { return }
+        let attempt = phone.beginTest()
+        spawn { [phone] in await phone.finishPairingTest(attempt, delivery: delivery) }
+    }
+
     private func toggleHook(_ agent: HookAgent) {
         let row = SystemRows.hookRow(agent: agent, systemState)
         guard route == .hooks, row.switchEnabled else { return }
@@ -689,6 +759,8 @@ extension SettingsModel {
         case .hooks: HookAgent.allCases.map { .toggleHook($0) }
         case .general: [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
         case .about: [.openRepository, .quit]
+        case .phone, .phonePairing, .phoneSubscription, .phoneAlerts:
+            phone.keyActions(for: route).map(SettingsAction.phone)
         case .picker(let slot): pickerKeyRows(slot)
         }
     }
@@ -740,6 +812,7 @@ extension SettingsModel {
     /// Left and Esc: close an open Hooks question and nothing else, or else go back one level.
     /// Returns the action to perform, nil when the question closed.
     func keyBack() -> SettingsAction? {
+        if phone.confirmingDisconnect { return .phone(.cancelDisconnect) }
         if confirmingHookOff != nil {
             confirmingHookOff = nil
             return nil
@@ -1059,7 +1132,7 @@ enum SettingsRows {
     static func headerContext(_ route: SettingsRoute?) -> String {
         switch route {
         case .picker(let s), .clip(let s): context(s)
-        case .root, .main, .hooks, .general, .about, nil: ""
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .about, nil: ""
         }
     }
 
@@ -1236,7 +1309,8 @@ extension SettingsModel {
 
     /// Fixed data for snapshots: a throwaway folder (new on every call) of empty tone files, a throwaway settings
     /// file, a computed waveform. Nothing is read from this Mac and nothing is ever played.
-    static func demo(route: SettingsRoute = .main, tab: PickerTab = .builtin) -> SettingsModel {
+    static func demo(route: SettingsRoute = .main, tab: PickerTab = .builtin,
+                     phone: PhoneSettingsModel = PhoneSettingsModel()) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
         let tones = demoTones(in: dir)
@@ -1248,7 +1322,8 @@ extension SettingsModel {
         let model = SettingsModel(
             store: store, tones: tones, player: SilentPreview(),
             search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
-            libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"), effect: { _ in })
+            libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"),
+            phone: phone, effect: { _ in })
         model.isShown = true
         model.route = route
         model.tab = tab

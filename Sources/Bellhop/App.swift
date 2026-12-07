@@ -59,7 +59,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.island?.sessionRemoved(id)
         }
 
-        let island = IslandController(store: store, history: history, taskUsage: usage)
+        let clock = SystemRelayClock()
+        let audit = RelayAudit(clock: clock)
+        let phoneNotifications = PhoneNotifications(secrets: KeychainSecretStore(), presence: SystemPresence(),
+                                                    clock: clock, makeTransport: { try NtfyTransport(server: $0, token: $1) },
+                                                    audit: { audit.log($0) })
+        let island = IslandController(store: store, history: history, taskUsage: usage,
+                                      phoneNotifications: phoneNotifications)
         island.show()
         self.island = island
 

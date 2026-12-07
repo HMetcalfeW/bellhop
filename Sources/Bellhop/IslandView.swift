@@ -287,7 +287,7 @@ enum Metrics {
             if ui.newTaskOpen { return CGSize(width: expandedWidth, height: n.height + NewTaskView.height) }
             // Settings are one of two heights by page, whatever the sessions or history.
             if ui.settingsOpen {
-                return CGSize(width: expandedWidth, height: n.height + SettingsLayout.height(for: ui.settingsModel?.route))
+                return SettingsView.bodySize(notch: n, pageHeight: ui.settingsModel?.pageHeight ?? SettingsLayout.root)
             }
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + footer) }
             let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,

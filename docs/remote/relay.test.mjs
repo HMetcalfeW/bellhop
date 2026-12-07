@@ -3,6 +3,7 @@
 // Test input only: S is the bytes 00 01 02 ... 1f. Nothing here touches the network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   ackMac,
   deriveAll,
@@ -25,6 +26,7 @@ import {
   sealBox,
   sealHello,
   sha256Hex,
+  showNtfySteps,
   sortData,
   signReply,
   toBase32,
@@ -449,6 +451,81 @@ test("parseFragment rejects malformed and hostile fragments", () => {
     "#=1",
   ];
   for (const hash of bad) assert.throws(() => parseFragment(hash), hash);
+});
+
+// ---------- ntfy setup view ----------
+
+function ntfyStepsView() {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) {
+      const markup = html.match(new RegExp(`<[^>]+\\bid="${id}"[^>]*>`))?.[0];
+      assert.ok(markup, `Missing markup for ${id}`);
+      elements.set(id, {
+        markup,
+        hidden: /\bhidden\b/.test(markup),
+        removeAttribute(name) { delete this[name]; },
+        select() { this.selected = true; },
+      });
+    }
+    return elements.get(id);
+  };
+  return { get, html };
+}
+
+test("ntfy setup: the Android link works for a root server, with or without a port", () => {
+  const { get, html } = ntfyStepsView();
+  assert.equal(get("ntfy-shortcut").hidden, true);
+  assert.match(html, /Subscribe in ntfy on Android/);
+  assert.match(html, /subscribe manually on iPhone or Android/);
+
+  const hosts = ["ntfy.sh", "relay.example:8443"];
+  for (const host of hosts) {
+    const server = `https://${host}`;
+    const route = parseFragment(`#v=1&s=${secretParam}&u=${encodeURIComponent(server + "/")}`);
+    showNtfySteps({ ...route, topics: derived.topics }, get);
+
+    assert.equal(get("ntfy-shortcut").hidden, false);
+    assert.equal(get("ntfy-subscribe").href, `ntfy://${host}/${V.alert}`);
+    assert.equal(get("server-field").value, server);
+    assert.equal(get("topic-field").value, V.alert);
+  }
+});
+
+test("ntfy setup: a server prefix uses the full manual address and removes a stale shortcut", async () => {
+  const { get, html } = ntfyStepsView();
+  showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get);
+
+  const server = "https://relay.example:8443/services/ntfy%2Bbellhop";
+  const route = parseFragment(`#v=1&s=${secretParam}&u=${encodeURIComponent(server + "/")}&t=fixture`);
+  const copied = [];
+  showNtfySteps({ ...route, topics: derived.topics }, get, async (value) => copied.push(value));
+
+  assert.equal(get("ntfy-shortcut").hidden, true);
+  assert.equal(get("ntfy-subscribe").href, undefined);
+  assert.equal(get("server-field").value, server);
+  assert.equal(get("topic-field").value, V.alert);
+  for (const name of ["server", "topic"]) {
+    assert.ok(html.includes(`<label for="${name}-field">`));
+    assert.match(get(`${name}-field`).markup, /\breadonly\b/);
+    assert.equal(get(`copy-${name}`).textContent, `Copy ${name}`);
+    await get(`copy-${name}`).onclick();
+    assert.equal(get(`copy-${name}`).textContent, "Copied");
+  }
+  assert.deepEqual(copied, [server, V.alert]);
+});
+
+test("ntfy setup: selects the server and topic if the clipboard is unavailable", async () => {
+  const { get } = ntfyStepsView();
+  showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get, async () => {
+    throw new Error("Clipboard unavailable");
+  });
+  for (const name of ["server", "topic"]) {
+    await get(`copy-${name}`).onclick();
+    assert.equal(get(`${name}-field`).selected, true);
+    assert.equal(get(`copy-${name}`).textContent, "Select and copy");
+  }
 });
 
 // ---------- request details ----------

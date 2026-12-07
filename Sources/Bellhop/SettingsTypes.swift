@@ -14,6 +14,10 @@ enum PickerTab: Hashable {
 enum SettingsRoute: Equatable {
     case root
     case main
+    case phone
+    case phonePairing
+    case phoneSubscription
+    case phoneAlerts(PhoneAlertAgent)
     case hooks
     case general
     case about
@@ -24,10 +28,14 @@ enum SettingsRoute: Equatable {
     var depth: Int {
         switch self {
         case .root: 1
-        case .main, .hooks, .general, .about: 2
-        case .picker: 3
+        case .main, .phone, .hooks, .general, .about: 2
+        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts: 3
         case .clip: 4
         }
+    }
+
+    var showsPrivatePhoneDetails: Bool {
+        self == .phonePairing || self == .phoneSubscription
     }
 }
 
@@ -36,6 +44,7 @@ extension RootRowKind {
     var route: SettingsRoute {
         switch self {
         case .sounds: .main
+        case .phone: .phone
         case .hooks: .hooks
         case .general: .general
         case .about: .about
@@ -54,6 +63,7 @@ enum SettingsAction: Hashable {
     case playDraft, saveDraft
     // The menu.
     case openPage(RootRowKind)
+    case phone(PhoneSettingsAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory
     case openRepository, quit
@@ -70,7 +80,7 @@ enum SettingsAction: Hashable {
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
-             .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
             false
         }
@@ -91,7 +101,7 @@ enum SettingsAction: Hashable {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult,
-             .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
+             .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
             true
         case .open, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
@@ -104,24 +114,30 @@ enum SettingsAction: Hashable {
     var hasChevron: Bool {
         switch self {
         case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist: true
+        case .phone(.setup), .phone(.subscription), .phone(.moments): true
         default: false
         }
     }
 }
 
 enum SettingsLayout {
-    /// The settings body under the notch for the short pages: the root, Hooks, General and About.
+    /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
+    static let root: CGFloat = compact + SettingsMetrics.playRowHeight
+    static let phonePairing: CGFloat = 256
+    static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488
     /// The tallest page: the panel is made this tall.
     static var height: CGFloat { full }
 
-    /// The body's height under the notch for a page. A page is never shorter than the page that
-    /// leads to it, so only Back ever shrinks the island.
-    static func height(for route: SettingsRoute?) -> CGFloat {
+    /// The body's height under the notch, before the panel shadow.
+    static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
-        case .root, .hooks, .general, .about, nil: compact
+        case .root, nil: root
+        case .hooks, .general, .about, .phoneAlerts: compact
+        case .phone: phoneConfigured ? Self.phoneConfigured : compact
+        case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .clip: full
         }
     }
