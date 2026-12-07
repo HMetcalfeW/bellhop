@@ -28,7 +28,8 @@ cd "$(dirname "$0")/.."
 output=build/releases
 archive="Bellhop-$version-$build.zip"
 checksum="$archive.sha256"
-for published in "$archive" "$checksum"; do
+notes="Bellhop-$version-$build-notes.md"
+for published in "$archive" "$checksum" "$notes"; do
   if [ -e "$output/$published" ] || [ -L "$output/$published" ]; then
     fail "Release path already exists: $output/$published"
   fi
@@ -131,15 +132,25 @@ verify_signatures "$extracted"
 xcrun stapler validate "$extracted"
 spctl --assess --type execute --verbose "$extracted"
 
+# The GitHub release's notes: how to install and what to do first, for the owner to publish with
+# `gh release create ... --notes-file`. This script never publishes anything itself.
+printf '%s\n' '## Install' '' '```sh' 'brew install --cask hmetcalfew/bellhop/bellhop' '```' '' \
+  'Open Bellhop, then click Connect in the island at the top of your screen.' > "$stage/$notes"
+
 # The checksum covers the archive that passed every check above, with a bare file name so
 # `shasum -a 256 -c` works from the directory the two files are downloaded to.
 (cd "$stage" && shasum -a 256 "$archive" > "$checksum")
 
-# Link into the output directory so a competing publication cannot replace either file.
+# Link into the output directory so a competing publication cannot replace any of the files.
 ln "$stage/$archive" "$output" || fail "Could not publish release archive: $output/$archive"
 if ! ln "$stage/$checksum" "$output"; then
   rm -f "$output/$archive" # our own link; never publish an archive without its checksum
   fail "Could not publish release checksum: $output/$checksum"
 fi
+if ! ln "$stage/$notes" "$output"; then
+  rm -f "$output/$archive" "$output/$checksum" # our own links; a release is all three files or none
+  fail "Could not publish release notes: $output/$notes"
+fi
 echo "Built $output/$archive"
 echo "Checksum $output/$checksum"
+echo "Release notes: $output/$notes"

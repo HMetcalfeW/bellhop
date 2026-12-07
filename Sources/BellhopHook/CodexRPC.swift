@@ -18,6 +18,19 @@ struct CodexHook {
             || command == Installer.command(arguments: CodexInstaller.awaitArgument))
     }
     var isTrusted: Bool { trustStatus == "trusted" }
+
+    /// An entry in the bare form 0.1.0 wrote (this program's path, no guard). Counted only to say
+    /// whether such hooks are trusted; `trustOurs` never trusts one.
+    var isOursBare: Bool {
+        source == "user" && (command == Installer.bareCommand(arguments: "codex")
+            || command == Installer.bareCommand(arguments: CodexInstaller.awaitArgument))
+    }
+
+    /// An entry `uninstall-all` takes out: the exact commands above, or the same program from
+    /// another app path or in the bare form 0.1.0 wrote (what `Installer.strippingOurs` removes).
+    var isOursToRemove: Bool {
+        source == "user" && Installer.isOurCommand(command, arguments: "codex", awaitArgument: CodexInstaller.awaitArgument)
+    }
 }
 
 enum CodexRPCError: Error, CustomStringConvertible {
@@ -164,12 +177,12 @@ final class CodexRPC {
 
     // MARK: Whole operations
 
-    /// Bellhop's hooks as Codex sees them, with their trust status.
-    static func ourHooks(codex: URL, home: URL) throws -> [CodexHook] {
+    /// Bellhop's hooks as Codex sees them, with their trust status (`bare`: the 0.1.0 form instead).
+    static func ourHooks(codex: URL, home: URL, bare: Bool = false) throws -> [CodexHook] {
         let rpc = try CodexRPC(codex: codex, home: home)
         defer { rpc.close() }
         try rpc.handshake()
-        return try rpc.listHooks(home: home).filter(\.isOurs)
+        return try rpc.listHooks(home: home).filter(bare ? \.isOursBare : \.isOurs)
     }
 
     /// Trusts every Bellhop hook that is not trusted yet, through `config/batchWrite`
@@ -198,5 +211,74 @@ final class CodexRPC {
         let after = try rpc.listHooks(home: home).filter(\.isOurs)
         guard !after.isEmpty, after.allSatisfy(\.isTrusted) else { throw CodexRPCError.notTrusted }
         return after
+    }
+
+    /// Changes config.toml's `hooks.state` through `config/batchWrite` (config.toml is never edited
+    /// by hand) after a backup: the `plan`'s keys are deleted first, then its carried hashes written.
+    /// A key is a quoted path segment because it holds dots and slashes.
+    static func apply(_ plan: TrustPlan, codex: URL, home: URL, config: URL) throws {
+        if plan.isEmpty { return }
+        if FileManager.default.fileExists(atPath: config.path), !Installer.backUp(config) {
+            throw CodexRPCError.backup
+        }
+        let rpc = try CodexRPC(codex: codex, home: home)
+        defer { rpc.close() }
+        try rpc.handshake()
+        var edits: [[String: Any]] = plan.forget.map {
+            let quoted = $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return ["keyPath": "hooks.state.\"\(quoted)\"", "mergeStrategy": "replace", "value": NSNull()]
+        }
+        edits += plan.carry.map {
+            ["keyPath": "hooks.state", "mergeStrategy": "upsert", "value": [$0.key: ["trusted_hash": $0.hash]]]
+        }
+        _ = try rpc.call("config/batchWrite", ["edits": edits, "reloadUserConfig": true])
+    }
+
+    /// Every hook Codex lists for `home`, ours or not, as the plan needs them.
+    static func allHooks(codex: URL, home: URL) throws -> [CodexHook] {
+        let rpc = try CodexRPC(codex: codex, home: home)
+        defer { rpc.close() }
+        try rpc.handshake()
+        return try rpc.listHooks(home: home)
+    }
+}
+
+/// What to change in `hooks.state` when entries leave hooks.json, so that nothing the user had
+/// trusted loses its trust and nothing is trusted that was not. Codex keys trust by position, so a
+/// hook of the user's that sat after a removed one gets a new key: the same trusted hash is written
+/// under it (only if it was trusted, and its hash is unchanged), and the old key is deleted.
+struct TrustPlan {
+    /// Keys to delete: the removed hooks' (when asked), and every key a surviving hook left or took.
+    private(set) var forget: [String] = []
+    /// Trust to write under a surviving hook's new key.
+    private(set) var carry: [(key: String, hash: String)] = []
+    /// Surviving hooks that could not be matched before and after: nothing is carried for them.
+    private(set) var unmatched: [CodexHook] = []
+    /// How many removed hooks had their trust forgotten.
+    private(set) var removedCount = 0
+
+    var isEmpty: Bool { forget.isEmpty && carry.isEmpty }
+
+    /// `before` and `after` are Codex's lists around the change; `isRemoved` selects what left. The
+    /// survivors are matched event by event in order, by their content hash.
+    init(before: [CodexHook], after: [CodexHook], isRemoved: (CodexHook) -> Bool, forgetRemoved: Bool) {
+        let removed = before.filter(isRemoved)
+        removedCount = removed.count
+        if forgetRemoved { forget = removed.map(\.key) }
+        let kept = Dictionary(grouping: before.filter { !isRemoved($0) }, by: \.event)
+        let now = Dictionary(grouping: after.filter { !isRemoved($0) }, by: \.event)
+        for event in Set(kept.keys).union(now.keys).sorted() {
+            let old = kept[event] ?? [], new = now[event] ?? []
+            guard old.count == new.count, zip(old, new).allSatisfy({ $0.currentHash == $1.currentHash }) else {
+                unmatched += old
+                continue
+            }
+            for (was, is_) in zip(old, new) where was.key != is_.key {
+                forget += [was.key, is_.key]
+                if was.isTrusted { carry.append((is_.key, was.currentHash)) }
+            }
+        }
+        var seen = Set<String>()
+        forget = forget.filter { seen.insert($0).inserted }
     }
 }

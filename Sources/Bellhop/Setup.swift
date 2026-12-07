@@ -46,6 +46,9 @@ enum ConnectFailure: Equatable {
 struct SharedHooks: Equatable {
     var claude: ClaudeHookStatus = .unknown
     var codex: CodexHookState = .unknown
+    /// Hooks are installed but an older Bellhop wrote them: Settings offers Update.
+    var claudeOutdated = false
+    var codexOutdated = false
     /// The command running for each agent.
     var running: [HookAgent: HookCommand] = [:]
     /// Why Claude's last command failed, when its output said.

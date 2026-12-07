@@ -88,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.global(qos: .utility).async { TaskLaunch.removeExpired(in: launchDirectory) }
         store.titleLookup = TitleLookup.resolve
         store.detailsLookup = TitleLookup.details
+        store.codexThreads = .live
         store.loadSpool()
 
         let server = EventServer(path: Paths.socket) { [weak self] envelope in

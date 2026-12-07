@@ -384,6 +384,8 @@ final class IslandController: NSObject {
         model.updateSystem {
             $0.claude = sharedHooks.claude
             $0.codex = sharedHooks.codex
+            $0.claudeOutdated = sharedHooks.claudeOutdated
+            $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
             if let version { $0.version = version }
             if let build { $0.build = build }
@@ -1168,6 +1170,7 @@ final class IslandController: NSObject {
                 $0.claude = status
                 // A read that failed keeps the installer's words (`Could not parse ...`) for the guide's footer.
                 if case .failed = status { $0.claudeFailure = ConnectFailure(output: output) } else { $0.claudeFailure = nil }
+                $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
                 if ends { $0.running[.claude] = nil }
             }
         }
@@ -1221,6 +1224,8 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             if now.claude != before.claude { $0.claude = now.claude }
             if now.codex != before.codex { $0.codex = now.codex }
+            if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
+            if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
             if now.running != before.running { $0.running = now.running }
         }
         rebuildSetup()
@@ -1230,7 +1235,10 @@ final class IslandController: NSObject {
     private func followCodexHooks() {
         codexHooks.onChange = { [weak self] in
             guard let self else { return }
-            self.changeHooks { $0.codex = self.codexHooks.state }
+            self.changeHooks {
+                $0.codex = self.codexHooks.state
+                $0.codexOutdated = self.codexHooks.outdated
+            }
         }
         codexHooks.onFinish = { [weak self] in
             self?.changeHooks { $0.running[.codex] = nil }
