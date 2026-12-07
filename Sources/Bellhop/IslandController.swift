@@ -7,6 +7,10 @@ import SwiftUI
 /// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
 enum Opener: String {
     case click, hover, hotKey, peek, jumpRecovery, notice
+    /// The island opened itself at launch because nothing is connected yet. Never takes the keyboard.
+    case launch
+    /// Bellhop was opened again while it was running (Finder, Spotlight, `open -a Bellhop`). Never takes the keyboard.
+    case reopen
 }
 
 final class IslandPanel: NSPanel {
@@ -190,6 +194,16 @@ final class IslandController: NSObject {
     }
     /// Runs a `bellhop-hook` subcommand; the completion gets its exit code and output.
     var runHooks: (_ command: String, _ completion: @escaping (Int32, String) -> Void) -> Void = Hooks.run
+    /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
+    var hookPresence: () -> HookPresence = HookPresence.live
+    /// Which agents look installed on this Mac. A hint for the guide only.
+    var detectAgents: () -> Set<HookAgent> = { AgentDetection.found() }
+    /// The stored `setupDone` flag.
+    var setupStore = SetupStore.live
+    /// The Codex hooks path the guide shows, with the home directory written as `~`.
+    var codexHooksPath: () -> String = {
+        SetupInputs.displayPath(CodexHooks.defaultHooksURL(), home: FileManager.default.homeDirectoryForCurrentUser)
+    }
     /// The preferences the General page switches. Tests replace them so no login item or default is touched.
     var general = GeneralControls.live
     /// Opens a URL in the user's browser: only ever `AboutInfo.repositoryURL`, never a URL from data.
@@ -307,7 +321,17 @@ final class IslandController: NSObject {
     private(set) var leaveHeld = false
     /// Bumped by each Claude `status` request, so only the latest answer is applied.
     private var claudeEpoch = 0
-    private var claudeHookStatus: ClaudeHookStatus = .unknown
+    /// The one copy of the hook state. Settings → Hooks, the right-click menu and the first-run guide
+    /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
+    private(set) var sharedHooks = SharedHooks()
+    /// Whether the user has seen a session, or had hooks when Bellhop first launched. Decided by `startSetup()`.
+    private(set) var setupDone = false
+    /// The Open at Login switch as the guide shows it. `setLogin` is its one writer, so the guide, the
+    /// General page and the login item itself agree.
+    private(set) var login = SetupLogin()
+    /// False until `startSetup()`: a controller that never showed does no first-run work.
+    private var setupStarted = false
+    private var foundAgents: Set<HookAgent> = []
 
     init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(),
          taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil) {
@@ -317,6 +341,8 @@ final class IslandController: NSObject {
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
         super.init()
+        sharedHooks.codex = codexHooks.state
+        followCodexHooks()
         followClaudeStatus()
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
@@ -346,6 +372,7 @@ final class IslandController: NSObject {
         )
         connectStore()
         warmUp()
+        startSetup()
     }
 
     /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
@@ -394,21 +421,14 @@ final class IslandController: NSObject {
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
         settingsAction = { [weak self] action in self?.performSettings(action) }
-        codexHooks.onChange = { [weak self] in
-            guard let self else { return }
-            let state = self.codexHooks.state
-            let outdated = self.codexHooks.outdated
-            self.settingsModel?.updateSystem { $0.codex = state; $0.codexOutdated = outdated }
-        }
-        codexHooks.onFinish = { [weak self] in
-            self?.settingsModel?.updateSystem { $0.running[.codex] = nil }
-        }
-        let codex = codexHooks.state
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         model.updateSystem {
-            $0.claude = claudeHookStatus
-            $0.codex = codex
+            $0.claude = sharedHooks.claude
+            $0.codex = sharedHooks.codex
+            $0.claudeOutdated = sharedHooks.claudeOutdated
+            $0.codexOutdated = sharedHooks.codexOutdated
+            $0.running = sharedHooks.running
             if let version { $0.version = version }
             if let build { $0.build = build }
         }
@@ -424,6 +444,8 @@ final class IslandController: NSObject {
             }
             self.transition(session, from: old)
         }
+        store.onAdd = { [weak self] session in self?.sessionAdded(session) }
+        store.onReceipt = { [weak self] in self?.rebuildSetup() }
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
@@ -441,6 +463,7 @@ final class IslandController: NSObject {
                 warm.notch = self.ui.notch
                 warm.hasNotch = self.ui.hasNotch
                 warm.mode = .expanded
+                warm.setup = self.ui.setup
                 let view = IslandView(store: self.store, history: self.history, ui: warm)
                     .frame(width: Metrics.panelSize(notch: warm.notch).width, height: Metrics.panelSize(notch: warm.notch).height)
                     .environment(\.colorScheme, .dark)
@@ -676,6 +699,8 @@ final class IslandController: NSObject {
             jump(s)
         case .resume(let id):
             resumeRecent(id: id)
+        case .setup(let action):
+            performSetup(action)
         case .showMore:
             let selected = keyHighlighted && ui.hovered == .showMore
             let next = selected ? Metrics.historyShown(history, store.ordered).dropFirst(Metrics.historyLimit).first : nil
@@ -837,6 +862,8 @@ final class IslandController: NSObject {
         if mode == .expanded && previous != .expanded {
             history.refresh()
             checkForUpdate(announce: false)  // before the frame is measured: a notice adds a row
+            // The launch open follows `show()`'s own status reads; any other open asks again.
+            refreshSetupOnOpen(readStatus: opener != .launch)
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
@@ -1162,10 +1189,6 @@ final class IslandController: NSObject {
         if ui.mode == .expanded { frameChanged(from: height) }
     }
 
-    func installHooks() {
-        runClaudeHook("install")
-    }
-
     // MARK: Settings
 
     /// A settings control was clicked or pressed. A route change drops the field's keyboard focus,
@@ -1216,13 +1239,13 @@ final class IslandController: NSObject {
         case .setShowPullRequests(let on):
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
-        case .setWaitingShortcut(let shortcut):
-            let shortcuts = general.setWaitingShortcut(shortcut)
-            settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .setClaudeUsage(let on): setClaudeUsage(on)
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
             taskUsage.showCodex = on
+        case .setWaitingShortcut(let shortcut):
+            let shortcuts = general.setWaitingShortcut(shortcut)
+            settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .openRepository: openExternal(AboutInfo.repositoryURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .quit: quitApp()
@@ -1256,6 +1279,7 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
+            $0.loginError = self.login.error
             $0.openOnHover = hover
             $0.keepHistoryOpen = history
             $0.showPullRequests = pullRequests
@@ -1290,14 +1314,25 @@ final class IslandController: NSObject {
         }
     }
 
+    /// Changes the login item and says what happened: a failure is in `login.error` for the guide's row,
+    /// not only in the log. The General page's switch moves to what the system holds afterwards.
     private func setLogin(_ on: Bool) {
+        var failure: String?
         do {
             try general.setLogin(on)
         } catch {
             NSLog("Bellhop: login item: \(error)")
+            failure = on ? "Couldn’t add Bellhop to Login Items" : "Couldn’t remove Bellhop from Login Items"
         }
         let actual = general.loginEnabled()
-        settingsModel?.updateSystem { $0.openAtLogin = actual }
+        // Registered, but the system wants approval first: the switch stays off, with the way forward.
+        if failure == nil, on, !actual { failure = "Allow Bellhop in System Settings → Login Items" }
+        login = SetupLogin(on: actual, error: failure)
+        settingsModel?.updateSystem {
+            $0.openAtLogin = actual
+            $0.loginError = failure
+        }
+        rebuildSetup()
     }
 
     /// Settings became visible: both agents' hook status is read again, so the root's Hooks value
@@ -1316,35 +1351,40 @@ final class IslandController: NSObject {
             guard let self, self.claudeEpoch == epoch else { return }
             let ends = self.claudeStatusEndsRunning
             self.claudeStatusEndsRunning = false
-            self.claudeHookStatus = ClaudeHookStatus(output: output, exitCode: code, previous: self.claudeHookStatus)
-            self.settingsModel?.updateSystem {
-                $0.claude = self.claudeHookStatus
+            self.changeHooks {
+                let status = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
+                $0.claude = status
+                // A read that failed keeps the installer's words (`Could not parse ...`) for the guide's footer.
+                if case .failed = status { $0.claudeFailure = ConnectFailure(output: output) } else { $0.claudeFailure = nil }
                 $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
                 if ends { $0.running[.claude] = nil }
             }
         }
     }
 
-    /// An install or an uninstall from the Hooks page, through the same runner as the right-click menu.
-    private func runHook(_ agent: HookAgent, _ command: HookCommand) {
+    /// An install or an uninstall: the Hooks page's switches, the right-click menu and the guide's
+    /// Connect all come here. A second command for an agent that is still running starts nothing.
+    func runHook(_ agent: HookAgent, _ command: HookCommand) {
+        guard sharedHooks.running[agent] == nil else { return }
+        changeHooks { $0.running[agent] = command }
         switch (agent, command) {
-        case (.claude, .installing): runClaudeHook("install")
-        case (.claude, .removing): runClaudeHook("uninstall")
+        case (.claude, .installing): runClaudeHook("install", command)
+        case (.claude, .removing): runClaudeHook("uninstall", command)
         case (.codex, _): runCodexHook(command)
         }
     }
 
-    private func runClaudeHook(_ name: String) {
+    private func runClaudeHook(_ name: String, _ command: HookCommand) {
         let revision = store.hookReceiptRevision(for: .claude)
-        runHooks(name) { [weak self] code, _ in
+        runHooks(name) { [weak self] code, output in
             guard let self else { return }
             if code == 0 {
                 self.store.resetHookReceipt(for: .claude, ifUnchangedSince: revision)
                 self.readClaudeStatus(thenEnd: true)
             } else {
-                self.claudeHookStatus = self.claudeHookStatus.afterUpdateFailure()
-                self.settingsModel?.updateSystem {
-                    $0.claude = self.claudeHookStatus
+                self.changeHooks {
+                    $0.claude = $0.claude.afterUpdateFailure()
+                    $0.claudeFailure = ConnectFailure(output: output)
                     $0.running[.claude] = nil
                 }
             }
@@ -1357,6 +1397,150 @@ final class IslandController: NSObject {
         switch command {
         case .installing: codexHooks.install(onConfigured: configured)
         case .removing: codexHooks.uninstall(onConfigured: configured)
+        }
+    }
+
+    /// The one writer of the shared hook state. What changed is copied to the settings model when there
+    /// is one, and the guide is rebuilt. Fields that did not change are left alone in the model.
+    private func changeHooks(_ change: (inout SharedHooks) -> Void) {
+        let before = sharedHooks
+        change(&sharedHooks)
+        guard sharedHooks != before else { return }
+        let now = sharedHooks
+        settingsModel?.updateSystem {
+            if now.claude != before.claude { $0.claude = now.claude }
+            if now.codex != before.codex { $0.codex = now.codex }
+            if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
+            if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
+            if now.running != before.running { $0.running = now.running }
+        }
+        rebuildSetup()
+    }
+
+    /// Codex reports through `CodexHooks`; its state and the end of its commands join the shared state.
+    private func followCodexHooks() {
+        codexHooks.onChange = { [weak self] in
+            guard let self else { return }
+            self.changeHooks {
+                $0.codex = self.codexHooks.state
+                $0.codexOutdated = self.codexHooks.outdated
+            }
+        }
+        codexHooks.onFinish = { [weak self] in
+            self?.changeHooks { $0.running[.codex] = nil }
+        }
+    }
+
+    // MARK: First run
+
+    /// Decides `setupDone`, finds the agents, and opens the island by itself when nothing is set up.
+    /// `show()` calls it last; a controller that never shows does no first-run work.
+    func startSetup() {
+        let presence = hookPresence()
+        let hasSessions = !store.sessions.isEmpty
+        let stored = setupStore.load()
+        setupDone = SetupPolicy.doneAtFirstLaunch(stored: stored, hookPresent: presence.any, hasSessions: hasSessions)
+        if stored == nil { setupStore.save(setupDone) }
+        foundAgents = detectAgents()
+        login = SetupLogin(on: general.loginEnabled())
+        setupStarted = true
+        // `show()` has already asked for both statuses: they decide, over the text check, whether a hook
+        // entry is Bellhop's current command. Nothing is read again here.
+        rebuildSetup()
+        if SetupPolicy.opensAtLaunch(done: setupDone, hookPresent: presence.any, hasSessions: hasSessions) {
+            set(.expanded, opener: .launch)
+        }
+    }
+
+    /// Rebuilds `ui.setup` from the shared state: the guide while an empty list needs it, else nil.
+    private func rebuildSetup() {
+        guard setupStarted else { return }
+        // A live event from either agent is the first-event signal: setup is done whatever else is on screen.
+        if !setupDone, !store.liveHookAgents.isEmpty { finishSetup() }
+        let presence = hookPresence()
+        guard SetupPolicy.showsGuide(done: setupDone, hookPresent: exactPresence(presence).any) else {
+            if ui.setup != nil { ui.setup = nil }
+            return
+        }
+        let guide = SetupGuide(setupInputs(presence))
+        // Open at Login is on by default, once: the first time the guide shows an agent connected.
+        if guide.login != nil, !setupStore.loginOffered() {
+            setupStore.markLoginOffered()
+            if !login.on {
+                setLogin(true)
+                return
+            }
+        }
+        if ui.setup != guide { ui.setup = guide }
+    }
+
+    /// The free text check, corrected by the exact status once an answer is in. A hook entry that is
+    /// not Bellhop's current command (a moved app, an old uninstall) reads as present in the text and
+    /// absent in the status; the status wins.
+    private func exactPresence(_ text: HookPresence) -> HookPresence {
+        var present = text
+        if case .installed(let count, _) = sharedHooks.claude { present.claude = count > 0 }
+        switch sharedHooks.codex {
+        case .notInstalled: present.codex = false
+        case .active, .needsReload, .untrusted, .trustUnknown: present.codex = true
+        case .unknown, .error: break
+        }
+        return present
+    }
+
+    private func setupInputs(_ presence: HookPresence) -> SetupInputs {
+        var claude = sharedHooks.claude
+        var codex = sharedHooks.codex
+        // Before the first answer, a file with no mention of the hook is plainly "nothing installed".
+        if claude == .unknown, !presence.claude { claude = .installed(count: 0, total: SetupInputs.eventTotal) }
+        if codex == .unknown, !presence.codex { codex = .notInstalled }
+        return SetupInputs(claude: claude, codex: codex, running: sharedHooks.running,
+                           claudeFailure: sharedHooks.claudeFailure, found: foundAgents,
+                           setupDone: setupDone, codexPath: codexHooksPath(),
+                           received: store.liveHookAgents, login: login)
+    }
+
+    /// While the guide is live, each open reads the agents again (an install done in a terminal shows up).
+    /// When it is not live nothing runs.
+    private func refreshSetupOnOpen(readStatus: Bool = true) {
+        guard setupStarted else { return }
+        rebuildSetup()
+        guard ui.setup != nil else { return }
+        foundAgents = detectAgents()
+        login = SetupLogin(on: general.loginEnabled())
+        if readStatus {
+            if sharedHooks.running[.claude] == nil { readClaudeStatus(thenEnd: false) }
+            codexHooks.refresh()
+        }
+        rebuildSetup()
+    }
+
+    private func finishSetup() {
+        guard !setupDone else { return }
+        setupDone = true
+        setupStore.save(true)
+    }
+
+    /// The first session ever seen ends the guide, and a collapsed island peeks it once: a session that has
+    /// started but not been prompted is quiet, so without the peek the notch would stay bare.
+    private func sessionAdded(_ session: AgentSession) {
+        guard setupStarted, !setupDone else { return }
+        let peeks = SetupPolicy.peeksFirstSession(done: setupDone, collapsed: ui.mode == .collapsed)
+        finishSetup()
+        rebuildSetup()
+        if peeks { presentPeek(session, at: now) }
+    }
+
+    private func performSetup(_ action: SetupAction) {
+        switch action {
+        case .connect(let agent):
+            guard ui.setup != nil else { return }
+            runHook(agent, .installing)
+        case .toggleLogin:
+            guard ui.setup?.login != nil else { return }
+            setLogin(!login.on)
+        case .openDetails: openExternal(SetupLinks.details)
+        case .openTroubleshooting: openExternal(SetupLinks.troubleshooting)
         }
     }
 
@@ -1504,6 +1688,12 @@ final class IslandController: NSObject {
     // MARK: Keyboard and hot key
 
     /// Promote passive recovery to keyboard interaction before normal hot-key toggling.
+    /// Bellhop was opened while it was running: a healthy idle Bellhop draws nothing, so the open says it is there.
+    func reopened() {
+        guard ui.mode != .expanded else { return }
+        set(.expanded, opener: .reopen)
+    }
+
     func hotKeyPressed() {
         triggerTime = now
         let target: IslandMode = recoveryPresentation == .passive ? .expanded : KeyPolicy.hotKeyTarget(from: ui.mode)
@@ -1543,8 +1733,10 @@ final class IslandController: NSObject {
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = ui.notices.targets  // above the list, so first
         rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
+        // The guide's live buttons come before the history toggle; without a guide the Set Up Hooks row does.
+        if sessions.isEmpty { rows += ui.setup?.liveTargets ?? [] }
         if !hist.isEmpty { rows.append(.historyToggle) }
-        if sessions.isEmpty { rows.append(EmptyLine.hooksTarget) }
+        if sessions.isEmpty, ui.setup == nil { rows.append(EmptyLine.hooksTarget) }
         if ui.historyOpen {
             let recent = Metrics.historyRows(hist, expanded: ui.historyExpanded)
             rows += recent.rows.map { .resume($0.id) }
@@ -1756,7 +1948,7 @@ final class IslandController: NSObject {
             menu.addItem(i)
         }
 
-        let claudeInstalled = (claudeHookStatus.lastCount ?? 0) > 0
+        let claudeInstalled = (sharedHooks.claude.lastCount ?? 0) > 0
         item(claudeInstalled ? "Reinstall Claude Code Hooks" : "Install Claude Code Hooks", #selector(menuInstall))
         item("Remove Claude Code Hooks", #selector(menuUninstall), enabled: claudeInstalled)
         menu.addItem(.separator())
@@ -1805,13 +1997,13 @@ final class IslandController: NSObject {
         dismissSession(id)
     }
 
-    @objc private func menuInstall() { installHooks() }
+    @objc private func menuInstall() { runHook(.claude, .installing) }
 
-    @objc private func menuUninstall() { runClaudeHook("uninstall") }
+    @objc private func menuUninstall() { runHook(.claude, .removing) }
 
-    @objc private func menuCodexInstall() { runCodexHook(.installing) }
+    @objc private func menuCodexInstall() { runHook(.codex, .installing) }
 
-    @objc private func menuCodexUninstall() { runCodexHook(.removing) }
+    @objc private func menuCodexUninstall() { runHook(.codex, .removing) }
 
     @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
 
@@ -1876,13 +2068,13 @@ struct GeneralControls {
     var showPullRequests: () -> Bool
     var setShowPullRequests: (Bool) -> Void
     var githubCLIFound: () -> Bool
+    var showCodexUsage: () -> Bool = { true }
+    var setShowCodexUsage: (Bool) -> Void = { _ in }
     var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
     var setWaitingShortcut: (WaitingShortcut) -> ShortcutSettings = { ShortcutSettings(waiting: $0) }
     /// Registers the shortcuts again and returns how that went. General calls it as it opens, since
     /// another app may have let go of a shortcut since launch. Nil in tests and snapshots.
     var retryShortcuts: (() -> ShortcutSettings)?
-    var showCodexUsage: () -> Bool = { true }
-    var setShowCodexUsage: (Bool) -> Void = { _ in }
 
     static let live = GeneralControls(
         loginEnabled: { SMAppService.mainApp.status == .enabled },
@@ -1900,7 +2092,28 @@ struct GeneralControls {
         setShowCodexUsage: { Prefs.showCodexUsage = $0 })
 }
 
+extension HookPresence {
+    /// Reads both agents' files for a mention of `bellhop-hook`. Nothing is started and nothing is written.
+    static let live = {
+        let claude = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
+        return HookPresence(claude: Hooks.mentionsHook(at: claude),
+                            codex: CodexHooks.mentionsHook(at: CodexHooks.defaultHooksURL()))
+    }
+}
+
+extension SetupStore {
+    static let live = SetupStore(load: { UserDefaults.standard.object(forKey: "setupDone") as? Bool },
+                                 save: { UserDefaults.standard.set($0, forKey: "setupDone") },
+                                 loginOffered: { UserDefaults.standard.bool(forKey: "loginOffered") },
+                                 markLoginOffered: { UserDefaults.standard.set(true, forKey: "loginOffered") })
+}
+
 enum Hooks {
+    static func mentionsHook(at url: URL) -> Bool {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return text.contains("bellhop-hook")
+    }
+
     /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
     /// when it ends (whatever its exit status) with the exit code and the output.
     static func run(_ command: String, completion: @escaping (Int32, String) -> Void = { _, _ in }) {

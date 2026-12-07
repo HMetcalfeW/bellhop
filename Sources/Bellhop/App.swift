@@ -157,6 +157,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.startHousekeeping()
     }
 
+    /// Finder, Spotlight or `open -a Bellhop` while Bellhop is running: show the island.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        island?.reopened()
+        return true
+    }
+
     /// The notice's Try Again.
     private func retryEventServer() {
         guard let server else { return }

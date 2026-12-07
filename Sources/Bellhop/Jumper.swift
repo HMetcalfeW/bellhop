@@ -17,6 +17,7 @@ enum JumpLog {
         case .open?: "open"
         case .jump(let id)?: "jump(\(id))"
         case .resume(let id)?: "resume(\(id))"
+        case .setup?: "setup"
         case .showMore?: "showMore"
         case .historyToggle?: "historyToggle"
         case .find?: "find"

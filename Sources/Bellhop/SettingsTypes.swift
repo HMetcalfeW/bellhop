@@ -132,6 +132,8 @@ enum SettingsLayout {
     static let phonePairing: CGFloat = 256
     /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
+    /// The Open at Login error line under the first group on General.
+    static let loginError: CGFloat = 22
     static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488
