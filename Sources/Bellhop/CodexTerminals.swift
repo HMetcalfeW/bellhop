@@ -279,15 +279,24 @@ enum CodexTerminals {
     }
 
     /// The one TUI that could have created a thread now first seen in these directories: a TUI
-    /// whose cwd is in them, whose cwd cannot be read, or whose `-C/--cd` points into them. Nil when
-    /// none or several could have, because then the creator cannot be told.
+    /// whose cwd is in them, whose cwd cannot be read, whose `-C/--cd` points into them, or that
+    /// was started as `codex resume` (with or without a thread id) wherever it is: a resume can
+    /// choose "Use session directory" for a thread in them and then `/new`, which makes the new
+    /// thread there. Nil when none or several could have, because then the creator cannot be told.
     private static func soleCreator(in cwds: [String], among tuis: [Proc]) -> Identity? {
         let here = Set(cwds.map(normalized))
         let candidates = tuis.filter { tui in
-            tui.cwd.isEmpty || here.contains(normalized(tui.cwd))
+            tui.cwd.isEmpty || here.contains(normalized(tui.cwd)) || isResume(tui)
                 || launchDirectory(of: tui).map { here.contains(normalized($0)) } == true
         }
         return candidates.count == 1 ? candidates[0].identity : nil
+    }
+
+    /// Whether the TUI was started as `codex resume ...`, whatever follows (a thread id, the
+    /// picker, `--last`). Read as `launchDirectory` reads argv: by scanning it, not by parsing
+    /// options, so it errs toward counting a TUI, which only keeps a row.
+    private static func isResume(_ tui: Proc) -> Bool {
+        tui.argv.dropFirst().contains("resume")
     }
 
     /// The directory a TUI's `-C <dir>`, `-C<dir>`, `--cd <dir>` or `--cd=<dir>` argument names,

@@ -311,6 +311,27 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[new] != nil)
     }
 
+    // P1: B (cwd elsewhere) picker-resumed a thread in /work/app, chose "Use session directory" and
+    // ran `/new`, so `new` is in /work/app but B made it. A is the only TUI in /work/app, yet it is
+    // not the only one that could have made `new`, and B may hold `old`: the row stays.
+    @Test(arguments: [["codex", "resume"], ["codex", "resume", "--last"], ["codex", "resume", "11111111-2222-7333-8444-555555555555"]])
+    func aResumeElsewhereCouldHaveMadeTheNewThreadSoTheOlderRowStays(argv: [String]) {
+        let b = tui(501, start: at(500), argv: argv, cwd: "/x")
+        let store = store([resumed, b], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil, "B may have made `new`, and may hold `old`")
+        #expect(store.sessions[new] != nil)
+    }
+
+    @Test func aPlainTUIOrOneWithAnotherCdElsewhereStillLeavesTheCreatorKnown() {
+        for argv in [["codex"], ["codex", "-C", "/work/third"]] {
+            let y = tui(501, start: at(500), argv: argv, cwd: "/work/other")
+            let store = store([resumed, y], newTs: 601)
+            store.sweepCodexTerminals(now: at(602))
+            #expect(store.sessions[old] == nil, "\(argv): only X could have made `new`")
+        }
+    }
+
     @Test func aTUIWhoseCdArgumentPointsIntoTheDirectoryMakesCreationAmbiguous() {
         let y = tui(501, start: at(500), argv: ["codex", "-C", "/work/app"], cwd: "/work/other")
         let store = store([resumed, y], newTs: 601)

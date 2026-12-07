@@ -926,6 +926,19 @@ private func uuid7(at date: Date) -> String {
         #expect(swept?.supersessionTUI[threadB] == nil)
     }
 
+    @Test(arguments: [["codex", "resume"], ["codex", "resume", "--last"], ["codex", "resume", "11111111-2222-7333-8444-555555555555"]])
+    func aResumeAnywhereIsACandidateForAnyThread(argv: [String]) {
+        let resumer = tui(2, tty: "ttys004", start: 0, cwd: "/work/other", argv: argv)
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, resumer]))
+        #expect(swept?.creators == [:], "\(argv)")
+        #expect(swept?.supersessionTUI[threadB] == nil)
+    }
+
+    @Test func aPlainTUIElsewhereIsNotACandidate() {
+        let plain = tui(2, tty: "ttys004", start: 0, cwd: "/work/other", argv: ["codex"])
+        #expect(CodexTerminals.sweep([fresh()], sources: sources([mine, plain]))?.creators == [threadB: mine.identity])
+    }
+
     @Test func aCdArgumentPointingElsewhereIsNotACandidate() {
         let cd = tui(2, tty: "ttys004", start: 0, cwd: "/work/other", argv: ["codex", "-C", "/work/third"])
         #expect(CodexTerminals.sweep([fresh()], sources: sources([mine, cd]))?.creators == [threadB: mine.identity])

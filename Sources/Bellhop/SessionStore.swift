@@ -393,6 +393,11 @@ final class SessionStore {
     /// Whether no TUI outside the older thread's directories could hold it. Resuming a thread
     /// updates it, so a TUI that started after the thread's last update cannot have resumed it;
     /// one that started before may have, without naming it. `startSlack` covers clock rounding.
+    ///
+    /// Known gap: Codex 0.174 likely fires SessionStart(source: resume) on the first prompt, not
+    /// at resume time. So a picker resume with no prompt yet, followed by `/new` in another TUI,
+    /// can briefly remove the older row. It returns on that thread's next hook event, because
+    /// `remove` does not dismiss. An accepted, bounded trade-off.
     private func olderThreadIsOnlyHeldHere(_ old: AgentSession, _ swept: CodexTerminals.Sweep) -> Bool {
         guard let earliest = swept.earliestOutside[old.id] else { return true }
         return earliest > old.updatedAt.addingTimeInterval(CodexTerminals.startSlack)
