@@ -47,7 +47,23 @@ collapsed island's pulsing dot holds still (the peek countdown still runs).
 
 ## Install
 
-Requires macOS 14+ and the Xcode Command Line Tools (full Xcode not needed).
+Requires macOS 14 or later.
+
+### From a release
+
+When a versioned ZIP is available on GitHub Releases, download it and unzip it. Quit
+Bellhop, then move `Bellhop.app` to your existing install location (usually
+`~/Applications/Bellhop.app`) and replace the old copy. For a new install, place it in
+`~/Applications`.
+
+Replacing the app in place keeps your settings. Open Bellhop and check the Claude Code
+and Codex hook status in the island's right-click menu. If your previous copy used a
+local signature, macOS may ask for Automation permission again on the first terminal jump.
+Install the first release with an updater manually using these same steps.
+
+### From source
+
+Building from source requires the Xcode Command Line Tools.
 
 ```sh
 scripts/build.sh install                                   # builds, copies to ~/Applications, launches
@@ -210,6 +226,20 @@ those).
 layout; `RowText.swift` the words and counts on every row; `Marks.swift` the harness icon, state
 dot and hover fill; `Motion.swift` every timing and the Core Animation layers; `Session.swift`
 the hook → state rules.
+
+## Package a release
+
+Run this from the repository root with your full Developer ID Application identity,
+including its team ID, and the name of an existing `notarytool` profile. Use a `BUILD`
+number higher than every previous public build.
+
+```sh
+BELLHOP_DEVELOPER_ID='Developer ID Application: …' BELLHOP_NOTARY_PROFILE='…' scripts/release.sh VERSION BUILD
+```
+
+The script writes the signed and notarized `build/releases/Bellhop-VERSION-BUILD.zip`.
+After approving the release, upload that ZIP as an asset to the matching `vVERSION`
+release on GitHub and publish it manually.
 
 ## Known limits
 

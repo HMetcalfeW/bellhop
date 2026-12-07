@@ -349,6 +349,33 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[old] == nil)
         #expect(store.sessions[new] != nil)
     }
+
+    @Test func newerExactProofOutsideTheThreadDirectoriesOverridesASharedCachedPin() {
+        let table = Table()
+        table.procs = [tui(500, start: at(-3600), argv: ["codex", "resume", old], holding: new)]
+        let store = makeStore(table)
+        store.ingest(event("UserPromptSubmit", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 700))
+        store.sweepCodexTerminals(now: at(701))  // both threads pin to the same process
+        #expect(Set(store.sessions.keys) == [old, new])
+
+        table.procs = [resumed, tui(501, start: at(702), argv: ["codex", "resume", new], cwd: "/other")]
+        store.ingest(event("Stop", old, ts: 703))
+        store.ingest(event("Stop", new, ts: 704))
+        store.sweepCodexTerminals(now: at(705))
+        #expect(Set(store.sessions.keys) == [old, new])
+    }
+
+    @Test(arguments: [true, false])
+    func conflictingExactProofDoesNotSupersede(olderHasAnotherClaimant: Bool) {
+        let named = olderHasAnotherClaimant ? old : new
+        let held = olderHasAnotherClaimant ? new : old
+        let x = tui(500, start: at(-3600), argv: ["codex", "resume", named], holding: held)
+        let y = tui(501, start: at(-7200), argv: ["codex", "resume", named], cwd: "/other")
+        let store = store([x, y])
+        store.sweepCodexTerminals(now: at(701))
+        #expect(Set(store.sessions.keys) == [old, new])
+    }
 }
 
 // MARK: - What a guess may and may not do

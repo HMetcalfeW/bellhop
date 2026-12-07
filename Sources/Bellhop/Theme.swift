@@ -11,6 +11,8 @@ import SwiftUI
 //   error      red     · something failed
 //   ready      grey    · nothing to do
 //
+// The settings root's category tiles and a real product's own icon are the other places hue appears.
+//
 // Every colour, level and fill lives here. No other file but Snapshot contains a hex literal or a
 // white opacity (the plan's gate G4).
 
@@ -49,6 +51,19 @@ struct TextLevel: ShapeStyle {
     }
 }
 
+/// A fill with its own Increase Contrast value. Views use it as a `ShapeStyle`; a Canvas picks
+/// `color(increased:)` itself.
+struct ContrastFill: ShapeStyle {
+    let normal: Color
+    let increased: Color
+
+    func resolve(in environment: EnvironmentValues) -> Color {
+        color(increased: environment.colorSchemeContrast == .increased)
+    }
+
+    func color(increased isIncreased: Bool) -> Color { isIncreased ? increased : normal }
+}
+
 enum Theme {
     static let needsYouHex = "FF9F0A"  // systemOrange
     static let yourTurnHex = "3CE480"  // systemGreen, moved until it separates from red under deuteranopia
@@ -67,15 +82,43 @@ enum Theme {
     /// Never text: the peek fuse, waveform bars outside the clip window.
     static let text4 = TextLevel(normal: 0.28, increased: 0.46)
 
-    /// Hover, keyboard highlight, text field and waveform wells.
+    /// Hover and keyboard highlight: one step over whatever surface the row sits on.
     static let fillHover = Color.white.opacity(0.06)
-    /// The fallback icon tile; the secondary button.
-    static let fillRaised = Color(hex: "1C1C1E")
-    /// The slider track; the "On" capsule; the overview strip's window.
+    /// The settings group's surface on black (`#1C1C1E`, iOS's dark grouped cell). Also the text
+    /// field, the segmented track, the header discs, a button on black and the fallback icon tile.
+    static let fillRaisedHex = "1C1C1E"
+    static let fillRaised = Color(hex: fillRaisedHex)
+    /// The overview strip's viewport. The slider track, the switch and the segment moved to
+    /// `fillControl`: `#2C2C2E` disappears on a group.
     static let fillStrong = Color(hex: "2C2C2E")
     /// The clip window over the waveform.
     static let fillWindow = Color.white.opacity(0.10)
-    static let hairline = Color.white.opacity(0.10)
+    /// Between rows of a group; one step brighter under Increase Contrast.
+    static let hairline = ContrastFill(normal: .white.opacity(0.10), increased: .white.opacity(0.20))
+
+    /// One step above a group, as the group is above black: the off switch's track, the selected
+    /// segment, a key cap, the slider track and a button inside a group.
+    static let fillControl = ContrastFill(normal: Color(hex: fillControlHex), increased: Color(hex: fillControlIncreasedHex))
+    static let fillControlHex = "3A3A3C"
+    static let fillControlIncreasedHex = "48484A"
+    /// The on switch's track: graphite, with a white knob. The same under Increase Contrast, where
+    /// a lighter track would cost the knob its contrast.
+    static let fillSwitchOnHex = "8E8E93"
+    static let fillSwitchOn = Color(hex: fillSwitchOnHex)
+    /// The switch's knob, on and off.
+    static let knob = Color.white
+    /// A fallback glyph's tile inside a group.
+    static let fillTileHex = "636366"
+    static let fillTile = Color(hex: fillTileHex)
+
+    /// The root's category tiles, under a white glyph (System Settings' own pairing). Colour is
+    /// never decoration, except here.
+    static let tileSoundsHex = "FF2D55"   // systemPink
+    static let tileHooksHex = "5E5CE6"    // systemIndigo: Apple's link blue is the island's working colour
+    static let tileNeutralHex = "8E8E93"  // systemGray: General and About
+    static let tileSounds = Color(hex: tileSoundsHex)
+    static let tileHooks = Color(hex: tileHooksHex)
+    static let tileNeutral = Color(hex: tileNeutralHex)
 
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)

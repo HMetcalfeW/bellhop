@@ -27,37 +27,44 @@ private struct ClipEditorPage: View {
             if let error = draft.error {
                 ClipErrorBox(message: error.message)
             } else {
-                waveformBlock.padding(.top, SettingsMetrics.sectionGap)
-                controls.padding(.top, SettingsMetrics.sectionGap)
-                ClipButtons(ui: ui, draft: draft).padding(.top, SettingsMetrics.buttonGap)
+                waveformGroup.padding(.top, SettingsMetrics.sectionGap)
+                controlsGroup.padding(.top, SettingsMetrics.sectionGap)
             }
-            // An export error belongs under the button that caused it, not at the foot of the page.
-            SettingsStatusLine(model: model).padding(.top, SettingsMetrics.sectionGap)
+            // The form ends where it ends; Play and Use stay in the foot whatever the editor holds.
             Spacer(minLength: 0)
+            // An export error sits directly above the button that caused it.
+            SettingsStatusLine(model: model).padding(.bottom, SettingsMetrics.sectionGap)
+            if draft.error == nil { ClipButtons(ui: ui, draft: draft) }
         }
-        .padding(.vertical, SettingsMetrics.pageInset)
+        .padding(.top, SettingsMetrics.pageInset)
+        .padding(.bottom, SettingsMetrics.pageFoot)
         .padding(.horizontal, SettingsGrid.inset)
     }
 
-    private var waveformBlock: some View {
+    /// One group: the overview of a long source, the waveform, and the time line under it.
+    private var waveformGroup: some View {
         VStack(spacing: 0) {
             if draft.showsOverview {
-                OverviewStrip(model: model, draft: draft)
-                    .frame(height: SettingsMetrics.overviewHeight)
-                    .padding(.bottom, SettingsMetrics.sectionGap)
+                SettingsRow(height: SettingsMetrics.overviewHeight, place: .first, ruleFrom: nil) {
+                    OverviewStrip(model: model, draft: draft).frame(height: SettingsMetrics.overviewHeight - 8)
+                }
             }
-            WaveformView(model: model, draft: draft)
-                .frame(height: SettingsMetrics.waveformHeight)
-            ClipTimeLine(draft: draft)
+            SettingsRow(height: SettingsMetrics.waveformHeight, place: draft.showsOverview ? .middle : .first,
+                        ruleFrom: nil, padded: false) {
+                WaveformView(model: model, draft: draft)
+            }
+            SettingsRow(height: SettingsMetrics.readoutHeight, place: .last, ruleFrom: nil) {
+                ClipTimeLine(draft: draft)
+            }
         }
     }
 
-    private var controls: some View {
+    private var controlsGroup: some View {
         VStack(spacing: 0) {
             StripRow(label: "Length", value: String(format: "%.1f s", draft.spec.length),
-                     fraction: draft.lengthFraction, onDrag: model.dragLength)
+                     fraction: draft.lengthFraction, onDrag: model.dragLength, place: .first)
             StripRow(label: "Fade", value: String(format: "%.2f s", draft.spec.fade),
-                     fraction: draft.fadeFraction, onDrag: model.dragFade)
+                     fraction: draft.fadeFraction, onDrag: model.dragFade, place: .last)
         }
     }
 }
@@ -98,7 +105,7 @@ private struct ClipErrorBox: View {
 
     var body: some View {
         Text(message)
-            .font(.system(size: 12))
+            .font(.system(size: 11))
             .foregroundStyle(Theme.text1)
             .lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true)
@@ -119,7 +126,6 @@ private struct WaveformView: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.fillHover)
             Canvas { ctx, size in drawWaveform(&ctx, size) }
             if draft.loadingWaveform {
                 Text("Reading…").font(.system(size: 11)).foregroundStyle(Theme.text3)
@@ -128,7 +134,6 @@ private struct WaveformView: View {
         .overlay {
             if !snapshot { DragStrip(onDrag: model.dragWindow).nativeRegion(.drag) }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityLabel("Clip window")
         .accessibilityValue(SettingsRows.range(draft.spec))
     }
@@ -181,8 +186,7 @@ private struct ClipTimeLine: View {
             Text(SettingsRows.range(draft.spec)).foregroundStyle(Theme.text2)
         }
         .font(.system(size: 11).monospacedDigit())
-        .padding(.horizontal, SettingsGrid.pad)
-        .frame(maxWidth: .infinity, minHeight: SettingsMetrics.readoutHeight, maxHeight: SettingsMetrics.readoutHeight)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -194,10 +198,8 @@ private struct OverviewStrip: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.fillHover)
-            Canvas { ctx, size in draw(&ctx, size) }
-        }
+        // The strip has no well of its own: the group is its ground, and the viewport the one step above.
+        Canvas { ctx, size in draw(&ctx, size) }
         .overlay {
             if !snapshot { DragStrip(onDrag: model.dragOverview).nativeRegion(.drag) }
         }
@@ -226,33 +228,34 @@ private struct OverviewStrip: View {
 
 // MARK: - Strips and buttons
 
-/// "Length  ---o---  1.8 s": a label, a drag strip and the value.
+/// "Length  ---o---  1.8 s": a 64 pt label column, a drag strip and the value, in a 32 pt row.
 private struct StripRow: View {
     let label: String
     let value: String
     let fraction: Double
     let onDrag: (DragPhase, CGFloat) -> Void
+    let place: RowPlace
 
     var body: some View {
-        HStack(spacing: SettingsGrid.gap) {
+        SettingsRow(place: place) {
             Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.text3)
-                .frame(width: 56, alignment: .leading)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.text1)
+                .frame(width: 64, alignment: .leading)
             SettingsDragStrip(fraction: fraction, onDrag: onDrag)
                 .frame(height: 24)
                 .accessibilityLabel(label)
                 .accessibilityValue(value)
             Text(value)
-                .font(.system(size: 11).monospacedDigit())
+                .font(.system(size: 13).monospacedDigit())
                 .foregroundStyle(Theme.text2)
-                .frame(width: 48, alignment: .trailing)
+                .frame(width: 56, alignment: .trailing)
         }
-        .padding(.horizontal, SettingsGrid.pad)
-        .frame(height: SettingsMetrics.stripHeight)
     }
 }
 
+/// Play at the group's left edge, Use at its right: in the foot, 16 pt above the island's bottom
+/// edge, the same place in every state of the editor.
 private struct ClipButtons: View {
     let ui: IslandUI
     let draft: ClipDraft
@@ -265,7 +268,6 @@ private struct ClipButtons: View {
             QuietButton(label: SettingsRows.useLabel(draft.slot), hot: ui.isHot(.saveDraft), primary: true)
                 .settingsTarget(.saveDraft)
         }
-        .padding(.horizontal, SettingsGrid.pad)
         .frame(height: SettingsMetrics.buttonRowHeight)
     }
 }

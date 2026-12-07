@@ -330,7 +330,10 @@ final class SettingsModel {
         case .back:
             switch route {
             case .clip(let slot): go(.picker(slot))
-            case .picker: go(.main)
+            case .picker:
+                // Out of an open playlist to Playlists, out of Playlists to the songs, then the main page.
+                let step = backAction
+                if step == .back { go(.main) } else { perform(step) }
             case .main:
                 go(nil)
                 isShown = false
@@ -967,45 +970,51 @@ enum SettingsRows {
 
 // MARK: - Layout numbers
 
-/// Heights the views and their tests share. The body is `SettingsLayout.height` tall.
+/// Heights the views and their tests share. The body is `SettingsLayout.full` tall.
 enum SettingsMetrics {
     static let rowHeight: CGFloat = 32
+    /// The two master rows of Sounds: "Play sounds" and the volume.
     static let playRowHeight: CGFloat = 40
-    static let tabRowHeight: CGFloat = 32
-    static let fieldRowHeight: CGFloat = 40
+    /// The segmented control: a 28 pt track around 24 pt segments.
+    static let tabRowHeight: CGFloat = 28
     static let fieldHeight: CGFloat = 28
     static let statusHeight: CGFloat = 28
     static let sectionHeaderHeight: CGFloat = 24
     static let sectionGap: CGFloat = 8
+    /// The gap above a page's first group.
     static let pageInset: CGFloat = 8
+    /// Under the last group of a page.
+    static let pageFoot: CGFloat = 16
 
     static let titleHeight: CGFloat = 48
-    static let overviewHeight: CGFloat = 16
-    static let waveformHeight: CGFloat = 112
+    /// The overview strip's block at the top of the waveform group: a 16 pt strip with 4 pt above and below.
+    static let overviewHeight: CGFloat = 24
+    static let waveformHeight: CGFloat = 104
     static let readoutHeight: CGFloat = 24
     static let stripHeight: CGFloat = 32
-    static let buttonGap: CGFloat = 16
     static let buttonRowHeight: CGFloat = 28
 
     /// A fade shorter than this clicks (it does not meet the 20 ms criterion).
     static let minFade: Double = 0.08
 
-    /// Play row, a gap, and three sections of three rows. The status line takes no room until
-    /// it has something to say.
+    /// The main page without its foot: a gap, the two master rows, and three headed sections of
+    /// three rows. The status line takes no room until it has something to say.
     static var mainHeight: CGFloat {
         let sections = CGFloat(SoundAgent.buckets.count)
-        let perSection = sectionHeaderHeight + CGFloat(SoundMoment.allCases.count) * rowHeight
-        return pageInset * 2 + playRowHeight + sectionGap + sections * perSection + (sections - 1) * sectionGap
+        let perSection = sectionGap + sectionHeaderHeight + CGFloat(SoundMoment.allCases.count) * rowHeight
+        return pageInset + 2 * playRowHeight + sections * perSection
     }
 
-    /// What is left for the picker's list under the tab row and field row, with no status line.
-    static var pickerListHeight: CGFloat {
-        SettingsLayout.height - pageInset * 2 - tabRowHeight - fieldRowHeight
-    }
+    /// Where the picker's list starts: the segmented control, the field and a gap above each.
+    static var pickerListTop: CGFloat { pageInset + tabRowHeight + sectionGap + fieldHeight + sectionGap }
 
+    /// What is left for the picker's list under the segmented control and the field, with no status line.
+    static var pickerListHeight: CGFloat { SettingsLayout.full - pickerListTop }
+
+    /// The editor's fixed content: the heading, the groups, the status line's room, the buttons and the foot.
     static func clipHeight(showsOverview: Bool) -> CGFloat {
-        pageInset * 2 + titleHeight + sectionGap + (showsOverview ? overviewHeight + sectionGap : 0) + waveformHeight
-            + readoutHeight + sectionGap + 2 * stripHeight + buttonGap + buttonRowHeight
+        pageInset + titleHeight + sectionGap + (showsOverview ? overviewHeight : 0) + waveformHeight + readoutHeight
+            + sectionGap + 2 * stripHeight + statusHeight + sectionGap + buttonRowHeight + pageFoot
     }
 }
 
@@ -1117,9 +1126,14 @@ extension SettingsModel {
             ("Take Five", "The Dave Brubeck Quartet", "Time Out"), ("Naima", "John Coltrane", "Giant Steps"),
             ("My Favorite Things", "John Coltrane", "My Favorite Things"), ("Round Midnight", "Thelonious Monk", "Genius of Modern Music"),
             ("Autumn Leaves", "Cannonball Adderley", "Somethin' Else"), ("All Blues", "Miles Davis", "Kind of Blue"),
+            ("Freddie Freeloader", "Miles Davis", "Kind of Blue"), ("Flamenco Sketches", "Miles Davis", "Kind of Blue"),
+            ("Blue Train", "John Coltrane", "Blue Train"),
         ].enumerated().map { LibrarySong(id: "demo-\($0.offset)", title: $0.element.0, artist: $0.element.1,
                                          album: $0.element.2, durationMs: 240_000, isrc: nil) }
-        return LibraryState(phase: .ready, songs: songs, noPreview: ["demo-5"])
+        let playlists = [("Late Night Jazz", 24), ("Focus", 112), ("Kind of Blue", 5), ("Piano", 38),
+                         ("Quiet Mornings", 61), ("Recently Added", 200)]
+            .enumerated().map { LibraryPlaylist(id: "p\($0.offset)", name: $0.element.0, count: $0.element.1) }
+        return LibraryState(phase: .ready, playlists: playlists, songs: songs, noPreview: ["demo-5"])
     }
 
     private static func demoResults() -> [PreviewTrack] {
@@ -1201,14 +1215,10 @@ extension SettingsModel {
         case .library:
             return picker(.library(lib))
         case .libraryPlaylists:
-            return library {
-                $0.showsPlaylists = true
-                $0.playlists = [("Late Night Jazz", 24), ("Focus", 112), ("Sunday Morning", 37), ("Favourites", 208)]
-                    .enumerated().map { LibraryPlaylist(id: "p\($0.offset)", name: $0.element.0, count: $0.element.1) }
-            }
+            return library { $0.showsPlaylists = true }
         case .libraryOpen:
             return library {
-                $0.openPlaylist = LibraryPlaylist(id: "p0", name: "Late Night Jazz", count: 24)
+                $0.openPlaylist = $0.playlists.first
                 $0.songs = Array($0.songs.prefix(5))
                 $0.findingSong = "demo-1"
             }
@@ -1231,6 +1241,11 @@ extension SettingsModel {
         case .searchError:
             let m = picker(.search)
             m.search.downloading = 101
+            m.notice = SettingsStatus(text: SettingsRows.message(for: PreviewError.offline), isError: true)
+            return m
+        case .searchFailed:
+            let m = picker(.search)
+            m.search = SearchState(phase: .failed, term: "blue in green")
             m.notice = SettingsStatus(text: SettingsRows.message(for: PreviewError.offline), isError: true)
             return m
         case .clip:
@@ -1276,6 +1291,7 @@ enum SettingsDemoState: String, CaseIterable {
     case library, libraryPlaylists = "library-playlists", libraryOpen = "library-open"
     case libraryLoading = "library-loading", libraryBlocked = "library-blocked"
     case search, searchIdle = "search-idle", searchNone = "search-none", searchError = "search-error"
+    case searchFailed = "search-failed"
     case clip, clipLong = "clip-long", clipLoading = "clip-loading", clipError = "clip-error"
     case clipNotice = "clip-notice"
 
@@ -1284,10 +1300,12 @@ enum SettingsDemoState: String, CaseIterable {
     /// The control the pointer is over in the shot, if any.
     var hover: SettingsAction? {
         switch self {
-        case .mainHover: .playSlot(SoundSlot(bucket: "codex", moment: .finished))
-        case .builtin: .tab(.files)
+        case .mainHover: .editSlot(SoundSlot(bucket: "codex", moment: .finished))
+        case .mainOff: .back
+        case .builtin: .choose(.builtin("system/Bottle"))
         case .files: .choose(.clip("demo-preview"))
         case .library: .librarySong("demo-2")
+        case .libraryPlaylists: .libraryPlaylist("p0")
         case .clipLong: .saveDraft
         default: nil
         }
