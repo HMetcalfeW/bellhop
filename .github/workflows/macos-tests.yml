@@ -17,16 +17,19 @@ jobs:
   test:
     name: Swift and hook tests
     runs-on: macos-26
-    timeout-minutes: 15
+    # Generous, because time spent waiting for a macOS runner has cancelled jobs before a
+    # single step ran. The step limits below catch a real hang.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run tests
-        # Under the job's limit, so a hang fails this step and the log is kept.
-        timeout-minutes: 12
+        # A hang fails this step and the log is kept.
+        timeout-minutes: 15
         run: scripts/test.sh
       - name: Release build has no warnings
+        timeout-minutes: 10
         shell: bash
         run: |
           swift build -c release 2>&1 | tee "$RUNNER_TEMP/release-build.log"
