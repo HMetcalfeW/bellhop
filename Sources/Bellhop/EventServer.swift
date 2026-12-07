@@ -17,32 +17,54 @@ final class EventServer {
         self.handler = handler
     }
 
+    /// Test seam: runs between `bind` and the check of what is at the path.
+    var afterBind: (() -> Void)?
+
     func start() throws {
         unlink(path)
-        fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw Failure(call: "socket", code: errno) }
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listener >= 0 else { throw Failure(call: "socket", code: errno) }
+        fd = listener
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { throw Failure(call: "path", code: ENAMETOOLONG) }
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { throw closeListener("path", ENAMETOOLONG) }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             raw.copyBytes(from: bytes)
             raw[bytes.count] = 0
         }
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
         let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, len) }
         }
-        guard rc == 0 else { throw Failure(call: "bind", code: errno) }
-        chmod(path, 0o600)
-        guard listen(fd, 64) == 0 else { throw Failure(call: "listen", code: errno) }
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        guard rc == 0 else { throw closeListener("bind", errno) }
+        afterBind?()
+        // Narrowed by name without following a link, and checked, before anything listens: a socket
+        // that is not the one just bound, or is still wider than owner-only, is never listened on.
+        let identity: SocketSecurity.Identity
+        do {
+            identity = try SocketSecurity.narrowAndVerify(path)
+        } catch let failure as SocketSecurity.Failure {
+            throw closeListener(failure.call, failure.code)
+        }
+        guard listen(listener, 64) == 0 else {
+            let code = errno
+            SocketSecurity.unlinkIfSame(path, as: identity)
+            throw closeListener("listen", code)
+        }
+        _ = fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK)
 
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
         src.setEventHandler { [weak self] in self?.acceptAll() }
         src.resume()
         source = src
+    }
+
+    private func closeListener(_ call: String, _ code: Int32) -> Failure {
+        close(fd)
+        fd = -1
+        return Failure(call: call, code: code)
     }
 
     private func acceptAll() {

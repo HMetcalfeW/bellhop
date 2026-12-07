@@ -5,21 +5,15 @@ import Testing
 // Plan 6.5.3: the coordinator over a real PhoneNotifications and fakes. Time is the manual
 // scheduler; every wait is on an event, never on wall time.
 
-@MainActor
 private func settled(_ probe: WaiterProbe) async -> Bool {
-    await awaitCondition { !probe.finishes.isEmpty }
+    await approvalEventually { !probe.finishes.isEmpty }
 }
 
-/// Polls `predicate` until it holds. The 20 s bound is only a hang guard for a loaded runner; a
-/// pass returns as soon as the state changes.
+/// Waits until a timer of `seconds` is sleeping. Time must not move before the coordinator's timer
+/// has registered, or its deadline is computed from the moved clock and the advance never wakes it.
 @MainActor
-private func awaitCondition(_ predicate: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(20)
-    while !predicate() {
-        if ContinuousClock.now >= deadline { return false }
-        try? await Task.sleep(for: .milliseconds(1))
-    }
-    return true
+private func awaitTimer(_ rig: ApprovalRig, _ seconds: TimeInterval) async throws {
+    try #require(await approvalEventually { rig.scheduler.sleepRequests.contains(seconds) })
 }
 
 /// A check the test holds shut until `open()`, so a request can be left mid-check. It runs on a
@@ -28,22 +22,36 @@ private final class CheckGate: @unchecked Sendable {
     private let entered = DispatchSemaphore(value: 0)
     private let released = DispatchSemaphore(value: 0)
     private let lock = NSLock()
+    private let holdLimit: DispatchTimeInterval
     private var threads: [Bool] = []
+    private var timedOut = 0
+
+    /// `holdLimit` is only a guard against a test that never opens the gate.
+    init(holdLimit: DispatchTimeInterval = .seconds(20)) { self.holdLimit = holdLimit }
 
     /// Whether each check ran on the main thread.
     var ranOnMain: [Bool] { lock.withLock { threads } }
+
+    /// How many checks gave up waiting to be released.
+    var timeouts: Int { lock.withLock { timedOut } }
 
     var check: ApprovalCoordinator.Check {
         { [self] request, config, away in
             lock.withLock { threads.append(Thread.isMainThread) }
             entered.signal()
-            // Bounded: a test that never calls `open()` must fail, not hang a pool thread forever.
-            if released.wait(timeout: .now() + 20) == .timedOut {
-                Issue.record("a held eligibility check was never released")
+            // After a timeout nothing is passed on, so one stuck gate cannot release later checks.
+            if released.wait(timeout: .now() + holdLimit) == .success {
+                released.signal()
+            } else {
+                lock.withLock { timedOut += 1 }
             }
-            released.signal()
             return ApprovalCoordinator.systemCheck(request, config, away)
         }
+    }
+
+    /// Records, on the calling test, a check that gave up. Call it from the test, not the check's thread.
+    func reportTimeouts() {
+        if timeouts > 0 { Issue.record("\(timeouts) held eligibility check(s) were never released") }
     }
 
     /// Returns once a check has started; the test thread is not the main actor's, so it may block.
@@ -64,6 +72,7 @@ private final class CheckGate: @unchecked Sendable {
 
     @Test func theEligibilityCheckRunsOffTheMainThreadAndTheRequestStillGoesOut() async throws {
         let gate = CheckGate()
+        defer { gate.reportTimeouts() }
         gate.open()
         let rig = try ApprovalRig(check: gate.check)
         let (probe, opened) = try await rig.request()
@@ -74,6 +83,7 @@ private final class CheckGate: @unchecked Sendable {
 
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
+        defer { gate.reportTimeouts() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
         try #require(await gate.waitUntilEntered())
@@ -91,6 +101,7 @@ private final class CheckGate: @unchecked Sendable {
 
     @Test func approvalSwitchedOffDuringTheCheckEndsTheWaiterOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
+        defer { gate.reportTimeouts() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
         try #require(await gate.waitUntilEntered())
@@ -105,6 +116,7 @@ private final class CheckGate: @unchecked Sendable {
 
     @Test func aResultThatArrivesAfterTheWaiterLeftDoesNotConsumeARateLimitSlot() async throws {
         let gate = CheckGate()
+        defer { gate.reportTimeouts() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
         try #require(await gate.waitUntilEntered())
@@ -120,6 +132,7 @@ private final class CheckGate: @unchecked Sendable {
 
     @Test func checksPastTheCapAreUnansweredAtOnceAndASlotFreesOnlyWhenItsCheckReturns() async throws {
         let gate = CheckGate()
+        defer { gate.reportTimeouts() }
         let rig = try ApprovalRig(check: gate.check)
         var stuck: [WaiterProbe] = []
         for i in 0..<ApprovalCoordinator.maxChecks {
@@ -146,16 +159,29 @@ private final class CheckGate: @unchecked Sendable {
         #expect(gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1)
     }
 
+    @Test func aHeldCheckThatGivesUpIsReportedAndDoesNotReleaseTheNextOne() async throws {
+        // A short hold limit is the thing under test here; nothing else in the suite sets one.
+        let gate = CheckGate(holdLimit: .milliseconds(100))
+        let rig = try ApprovalRig(check: gate.check)
+        _ = rig.send(rig.editLine(sid: "session-a"))
+        _ = rig.send(rig.editLine(sid: "session-b"))
+        // Both give up. Passing the semaphore on after a timeout would let the second one through.
+        try #require(await approvalEventually { gate.timeouts == 2 })
+        #expect(gate.ranOnMain.count == 2)
+    }
+
     // MARK: happy paths
 
     @Test func aSignedAllowIsDeliveredOnceAfterTheStreamOpensAndTheDetailAndAlertGoOut() async throws {
         let rig = try ApprovalRig()
         let probe = rig.send(rig.editLine())
-        try #require(await awaitCondition { !rig.transport.streamCalls.isEmpty })
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
         await approvalSettle()
         #expect(rig.transport.published.isEmpty)  // nothing before the open line
         rig.transport.emitOpen()
-        try #require(await awaitCondition { rig.transport.published.count == 2 })
+        try #require(await approvalEventually { rig.transport.published.count == 2 })
+        // Logged once the alert is out; a reply that ends the waiter first would skip it.
+        try #require(await approvalEventually { !rig.log.events(.approvalRequested).isEmpty })
 
         #expect(rig.transport.streamCalls == [.init(topic: rig.keys.replyTopic, since: "30s")])
         let published = rig.transport.published
@@ -179,10 +205,10 @@ private final class CheckGate: @unchecked Sendable {
         rig.transport.emit(rig.phone.reply(opened))
         try #require(await settled(probe))
         #expect(probe.finishes == [.allow])
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
         #expect(rig.acks().first?.rid == detail.rid && rig.acks().first?.result == "applied")
         // The audit entries are written on their own schedule, so wait for the entries themselves.
-        try #require(await awaitCondition {
+        try #require(await approvalEventually {
             [.approvalRequested, .replyAccepted, .decisionDelivered].allSatisfy { !rig.log.events($0).isEmpty }
         })
         let events = rig.log.audit.map(\.event)
@@ -204,6 +230,7 @@ private final class CheckGate: @unchecked Sendable {
         let (probe, opened) = try await rig.request(agent: "codex")
         #expect(opened.detail.agent == "Codex")
         #expect(opened.detail.exp == Int(rig.scheduler.now.timeIntervalSince1970) + 120)
+        try await awaitTimer(rig, 120)
         rig.scheduler.advance(by: 119)
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
@@ -230,7 +257,7 @@ private final class CheckGate: @unchecked Sendable {
         let (first, openedFirst) = try await rig.request(sid: "session-a")
         let (second, openedSecond) = try await rig.request(sid: "session-b", newText: "other")
         rig.transport.emit(rig.phone.reply(openedSecond, over: openedFirst))
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).contains("bad_sig") })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("bad_sig") })
         await approvalSettle()
         #expect(first.finishes.isEmpty && second.finishes.isEmpty)
     }
@@ -242,9 +269,9 @@ private final class CheckGate: @unchecked Sendable {
         let (probe, opened) = try await rig.request()
         let line = rig.phone.reply(opened)
         rig.transport.emit(line)
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
         rig.transport.emit(line)
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).contains("replay") })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("replay") })
         await approvalSettle()
         #expect(probe.finishes == [.allow])
         #expect(rig.acks().count == 1)
@@ -259,7 +286,7 @@ private final class CheckGate: @unchecked Sendable {
         try #require(await settled(first))
         rig.transport.emit(line)
         rig.transport.emit(rig.phone.reply(openedSecond, rid: openedSecond.detail.rid, over: openedFirst))
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).count >= 2 })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).count >= 2 })
         await approvalSettle()
         #expect(second.finishes.isEmpty)
         #expect(first.finishes == [.allow])
@@ -269,10 +296,10 @@ private final class CheckGate: @unchecked Sendable {
         let rig = try ApprovalRig()
         let (probe, opened) = try await rig.request()
         rig.transport.emit(rig.phone.reply(opened, decision: "allow"))
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
         let published = rig.transport.published.count
         rig.transport.emit(rig.phone.reply(opened, decision: "deny"))
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).contains("replay") })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("replay") })
         await approvalSettle()
         #expect(probe.finishes == [.allow])
         #expect(rig.transport.published.count == published)
@@ -283,6 +310,7 @@ private final class CheckGate: @unchecked Sendable {
     @Test func atTheDeadlineTheWaiterIsUnansweredAndALateReplyGetsOneLateAcknowledgement() async throws {
         let rig = try ApprovalRig()
         let (probe, opened) = try await rig.request()
+        try await awaitTimer(rig, 300)
         rig.scheduler.advance(by: 299)
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
@@ -292,9 +320,9 @@ private final class CheckGate: @unchecked Sendable {
         #expect(rig.log.events(.expired).count == 1)
         let line = rig.phone.reply(opened)
         rig.transport.emit(line)
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
         rig.transport.emit(line)
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).count == 2 })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).count == 2 })
         await approvalSettle()
         #expect(rig.acks().map(\.result) == ["late"])
         #expect(probe.decisions.isEmpty)
@@ -307,7 +335,7 @@ private final class CheckGate: @unchecked Sendable {
         rig.transport.emit(rig.phone.reply(opened))
         try #require(await settled(probe))
         #expect(probe.unanswered)
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
         #expect(rig.acks().map(\.result) == ["late"])
         rig.scheduler.advance(by: 1)
         await approvalSettle()
@@ -320,7 +348,7 @@ private final class CheckGate: @unchecked Sendable {
         let rig = try ApprovalRig()
         let (probe, opened) = try await rig.request()
         rig.transport.emit(rig.phone.reply(opened, rid: "ZZZZZZZZZZZZZZZZZZZZZZ"))
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).contains("unknown_rid") })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("unknown_rid") })
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
         #expect(rig.acks().isEmpty)
@@ -335,10 +363,10 @@ private final class CheckGate: @unchecked Sendable {
         for _ in 0..<5 { rig.transport.emit(rig.phone.reply(opened, decision: "allow", signedDecision: "deny")) }
         try #require(await settled(probe))
         #expect(probe.unanswered)
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
         #expect(rig.acks().map(\.result) == ["rejected"])
         rig.transport.emit(rig.phone.reply(opened))
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).contains("replay") })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("replay") })
         await approvalSettle()
         #expect(probe.finishes.count == 1 && probe.decisions.isEmpty)
         #expect(rig.acks().count == 1)
@@ -348,7 +376,7 @@ private final class CheckGate: @unchecked Sendable {
         let rig = try ApprovalRig()
         let (probe, opened) = try await rig.request()
         rig.transport.emit(rig.phone.reply(opened, signer: RelayTestPhone()))
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).contains("bad_sig") })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("bad_sig") })
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
     }
@@ -361,14 +389,14 @@ private final class CheckGate: @unchecked Sendable {
         let (second, _) = try await rig.request(sid: "session-b", newText: "other")
         // Two open lines so far; 28 more make 30, still not a flood.
         for _ in 0..<28 { rig.transport.emit(Data("junk".utf8)) }
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).count == 28 })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).count == 28 })
         #expect(first.finishes.isEmpty && second.finishes.isEmpty)
         rig.transport.emit(Data("junk".utf8))
         try #require(await settled(first))
         try #require(await settled(second))
         #expect(first.unanswered && second.unanswered)
         #expect(rig.log.events(.flood).count == 1)
-        try #require(await awaitCondition { rig.transport.streamsEnded == 1 })
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
 
         let published = rig.transport.published.count
         rig.scheduler.advance(by: 240)
@@ -390,7 +418,8 @@ private final class CheckGate: @unchecked Sendable {
     @Test func ifTheStreamNeverOpensTheWaiterIsUnansweredAndNothingIsPublished() async throws {
         let rig = try ApprovalRig()
         let probe = rig.send(rig.editLine())
-        try #require(await awaitCondition { !rig.transport.streamCalls.isEmpty })
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        try await awaitTimer(rig, ApprovalCoordinator.openTimeout)
         rig.scheduler.advance(by: 4)
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
@@ -399,7 +428,7 @@ private final class CheckGate: @unchecked Sendable {
         #expect(probe.unanswered)
         #expect(rig.transport.published.isEmpty)
         #expect(rig.log.reasons(.relayError) == ["stream_not_open"])
-        try #require(await awaitCondition { rig.transport.streamsEnded == 1 })
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
     }
 
     @Test(arguments: [false, true])
@@ -408,7 +437,7 @@ private final class CheckGate: @unchecked Sendable {
         let topic = alertFails ? rig.keys.alertTopic : rig.keys.dataTopic
         rig.transport.failPublishes { $0.topic == topic }
         let probe = rig.send(rig.editLine())
-        try #require(await awaitCondition { !rig.transport.streamCalls.isEmpty })
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
         rig.transport.emitOpen()
         try #require(await settled(probe))
         #expect(probe.unanswered)
@@ -440,7 +469,7 @@ private final class CheckGate: @unchecked Sendable {
         try #require(await settled(probe))
         #expect(probe.unanswered)
         #expect(rig.log.listening == [true, false])
-        try #require(await awaitCondition { rig.transport.streamsEnded == 1 })
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
         let published = rig.transport.published.count
         rig.transport.emit(rig.phone.reply(opened))
         await approvalSettle()
@@ -459,7 +488,7 @@ private final class CheckGate: @unchecked Sendable {
         #expect(rig.log.listening == [true, false, true])
         let (probe, opened) = try await rig.request(sid: "session-2")
         rig.transport.emit(rig.phone.reply(opened))  // the old phone's key signs
-        try #require(await awaitCondition { rig.log.reasons(.replyRejected).contains("bad_sig") })
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("bad_sig") })
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
         rig.transport.emit(newPhone.reply(opened))
@@ -480,7 +509,7 @@ private final class CheckGate: @unchecked Sendable {
         try #require(await settled(probe))
         #expect(probe.unanswered)
         #expect(rig.log.listening == [true, false])
-        try #require(await awaitCondition { rig.transport.streamsEnded == 1 })
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
     }
 
     @Test func anyOtherChangeToTheRecordEndsWhatIsWaiting() async throws {
@@ -490,7 +519,7 @@ private final class CheckGate: @unchecked Sendable {
         try #require(await settled(probe))
         #expect(probe.unanswered)
         #expect(rig.log.listening == [true])  // still armed
-        try #require(await awaitCondition { rig.transport.streamsEnded == 1 })
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
     }
 
     @Test func theWaiterLeavingFirstIsALocalAnswerAndALaterReplyOnlyGetsALateAcknowledgement() async throws {
@@ -501,7 +530,7 @@ private final class CheckGate: @unchecked Sendable {
         #expect(probe.unanswered)
         #expect(rig.log.events(.localAnswer).count == 1)
         rig.transport.emit(rig.phone.reply(opened))
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
         await approvalSettle()
         #expect(rig.acks().map(\.result) == ["late"])
         #expect(probe.finishes.count == 1 && probe.decisions.isEmpty)
@@ -669,11 +698,12 @@ private final class CheckGate: @unchecked Sendable {
         rig.transport.emit(rig.phone.reply(openedSecond))
         try #require(await settled(first))
         try #require(await settled(second))
+        try await awaitTimer(rig, ApprovalCoordinator.linger)
         rig.scheduler.advance(by: 29)
         await approvalSettle()
         #expect(rig.transport.streamsEnded == 0)
         rig.scheduler.advance(by: 1)
-        try #require(await awaitCondition { rig.transport.streamsEnded == 1 })
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
         let (third, _) = try await rig.request(sid: "session-c", newText: "third")
         #expect(third.finishes.isEmpty)
         #expect(rig.transport.streamCalls.count == 2)
@@ -690,7 +720,7 @@ private final class CheckGate: @unchecked Sendable {
         #expect(opened.detail.show.contains(marker) && opened.detail.title == "Quarterly pricing plan")
         rig.transport.emit(rig.phone.reply(opened))
         try #require(await settled(probe))
-        try #require(await awaitCondition { rig.acks().count == 1 })
+        try #require(await approvalEventually { rig.acks().count == 1 })
 
         let planted = [sid, "Quarterly pricing plan", marker, rig.project, "a.txt", "hello"]
         for item in rig.transport.published {

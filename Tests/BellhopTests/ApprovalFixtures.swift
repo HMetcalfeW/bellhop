@@ -229,15 +229,16 @@ enum ApprovalLines {
 
 // MARK: - Waiting on events
 
-/// Polls on the main actor in 1 ms steps. The long bound is a failure bound: it elapses only when
-/// the test fails.
+/// Polls on the main actor in 1 ms steps and returns the moment the predicate holds. The 20 s
+/// deadline is only a hang guard: it elapses only when the test fails, however loaded the runner.
 @MainActor
 func approvalEventually(_ predicate: () -> Bool) async -> Bool {
-    for _ in 0..<3_000 {
-        if predicate() { return true }
+    let deadline = ContinuousClock.now + .seconds(20)
+    while !predicate() {
+        if ContinuousClock.now >= deadline { return false }
         try? await Task.sleep(for: .milliseconds(1))
     }
-    return predicate()
+    return true
 }
 
 /// Lets queued main-actor work and hops run before a "nothing happened" check. Bounded under 100 ms.
