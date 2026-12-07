@@ -17,27 +17,68 @@ final class EventServer {
         self.handler = handler
     }
 
+    /// Test seam: runs between `bind` and the check of what is at the path.
+    var afterBind: (() -> Void)?
+    /// `listen`, replaceable so a test can fail it.
+    var listenCall: (Int32, Int32) -> Int32 = { listen($0, $1) }
+    /// The mode change, replaceable so a test can make the filesystem refuse it.
+    var chmodCall: SocketSecurity.ChmodCall = SocketSecurity.chmodByName
+    /// The effective uid of the process on the other end of an accepted connection, or nil when it cannot be read.
+    var peerUID: (Int32) -> uid_t? = { fd in
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        return getpeereid(fd, &uid, &gid) == 0 ? uid : nil
+    }
+    /// Test seam: runs after a connection from another user, or from an unidentifiable peer, is closed unread.
+    var afterRejectingPeer: (() -> Void)?
+    /// The volume flags of the socket's directory, replaceable so a test can report an ignore-ownership volume.
+    var filesystemFlags: SocketSecurity.FilesystemFlags = SocketSecurity.filesystemFlagsOf
+    /// Where the one note about a socket left wider than owner-only goes. Never the environment.
+    var log: (String) -> Void = { NSLog("Bellhop: %@", $0) }
+
+    /// The listening descriptor, or -1 once closed. For tests only.
+    var listenerDescriptor: Int32 { fd }
+
     func start() throws {
         unlink(path)
-        fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw Failure(call: "socket", code: errno) }
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listener >= 0 else { throw Failure(call: "socket", code: errno) }
+        fd = listener
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { throw Failure(call: "path", code: ENAMETOOLONG) }
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { throw closeListener("path", ENAMETOOLONG) }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             raw.copyBytes(from: bytes)
             raw[bytes.count] = 0
         }
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
         let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, len) }
         }
-        guard rc == 0 else { throw Failure(call: "bind", code: errno) }
-        chmod(path, 0o600)
-        guard listen(fd, 64) == 0 else { throw Failure(call: "listen", code: errno) }
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        guard rc == 0 else { throw closeListener("bind", errno) }
+        afterBind?()
+        // Narrowed by name without following a link, and checked, before anything listens: a socket
+        // that is not the one just bound, or is still wider than owner-only, is never listened on.
+        // The one exception: this socket carries every hook event, so a filesystem that cannot change
+        // the mode is accepted when the owner-only directory around the socket keeps others out.
+        // Every connection is still checked for the owner's uid when it is accepted.
+        let identity: SocketSecurity.Identity
+        do {
+            let narrowed = try SocketSecurity.narrowAndVerifyRelyingOnDirectory(
+                path, chmod: chmodCall, filesystemFlags: filesystemFlags)
+            identity = narrowed.identity
+            if let note = narrowed.note { log("event socket: \(note)") }
+        } catch let failure as SocketSecurity.Failure {
+            throw closeListener(failure.call, failure.code)
+        }
+        guard listenCall(listener, 64) == 0 else {
+            let code = errno
+            SocketSecurity.unlinkIfSame(path, as: identity)
+            throw closeListener("listen", code)
+        }
+        _ = fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK)
 
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
         src.setEventHandler { [weak self] in self?.acceptAll() }
@@ -45,10 +86,22 @@ final class EventServer {
         source = src
     }
 
+    private func closeListener(_ call: String, _ code: Int32) -> Failure {
+        close(fd)
+        fd = -1
+        return Failure(call: call, code: code)
+    }
+
     private func acceptAll() {
         while true {
             let c = accept(fd, nil, nil)
             if c < 0 { return }
+            // Whatever the filesystem says about the socket, only this user's processes are read. Unreadable fails closed.
+            guard peerUID(c) == getuid() else {
+                close(c)
+                afterRejectingPeer?()
+                continue
+            }
             _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK)
             var tv = timeval(tv_sec: 2, tv_usec: 0)
             setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))

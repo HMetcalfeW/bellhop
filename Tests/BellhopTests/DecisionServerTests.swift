@@ -719,17 +719,91 @@ private func drainMain() {
         #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == Data("keep".utf8))
     }
 
-    @Test func theSocketIsOwnerOnlyWhateverTheUmaskAndTheUmaskComesBack() throws {
+    /// The process umask is shared with every thread, so no test (and no server) changes it. The
+    /// widest case is built directly instead: the hook makes the freshly bound file world-accessible,
+    /// as a umask of 0 would, and the server must narrow it by itself.
+    @Test func theSocketIsNarrowedToOwnerOnlyWhateverBindCreatedIt() throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let path = directory + "/d.sock"
-        let original = umask(0)
-        defer { umask(original) }
+        let widened = Box<mode_t>()
         let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
         defer { server.stop() }
+        server.afterBind = {
+            chmod(path, 0o777)
+            widened.set(self.fileMode(path).map { $0 & 0o777 } ?? 0)
+        }
         try server.start()
+        #expect(widened.value == 0o777)
+        #expect(fileMode(path).map { $0 & S_IFMT } == S_IFSOCK)
         #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
-        #expect(umask(0) == 0)
+        #expect(Client(path: path) != nil)
+    }
+
+    // MARK: The socket directory (F2)
+
+    @Test func aSymlinkAsTheSocketDirectoryFailsTheStartAndNothingIsCreatedThroughIt() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let real = directory + "/real"
+        #expect(mkdir(real, 0o700) == 0)
+        #expect(symlink(real, directory + "/link") == 0)
+        let server = DecisionServer(path: directory + "/link/d.sock") { _, connection in connection.finish(nil) }
+        #expect(throws: DecisionServer.Failure.self) { try server.start() }
+        #expect(!server.isListening)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: real).isEmpty)
+    }
+
+    @Test func aFileAsTheSocketDirectoryFailsTheStart() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        try Data("x".utf8).write(to: URL(fileURLWithPath: directory + "/notadir"))
+        let server = DecisionServer(path: directory + "/notadir/d.sock") { _, connection in connection.finish(nil) }
+        #expect(throws: DecisionServer.Failure.self) { try server.start() }
+        #expect(!server.isListening)
+    }
+
+    @Test func anExistingDirectoryWiderThanOwnerOnlyIsNarrowedBeforeTheSocketIsBound() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        #expect(chmod(directory, 0o755) == 0)
+        let server = DecisionServer(path: directory + "/d.sock") { _, connection in connection.finish(nil) }
+        defer { server.stop() }
+        try server.start()
+        #expect(fileMode(directory).map { $0 & 0o777 } == 0o700)
+        #expect(Client(path: directory + "/d.sock") != nil)
+    }
+
+    // MARK: A failed listen removes only the socket it bound (F3)
+
+    @Test func aFailedListenRemovesTheSocketItBound() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        server.listenCall = { _, _ in
+            errno = EINVAL
+            return -1
+        }
+        #expect(throws: DecisionServer.Failure.self) { try server.start() }
+        #expect(!server.isListening)
+        #expect(fileMode(path) == nil)
+    }
+
+    @Test func aFailedListenLeavesAReplacementAtTheSocketPath() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        server.listenCall = { _, _ in
+            unlink(path)
+            try? Data("other".utf8).write(to: URL(fileURLWithPath: path))
+            errno = EINVAL
+            return -1
+        }
+        #expect(throws: DecisionServer.Failure.self) { try server.start() }
+        #expect(!server.isListening)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("other".utf8))
     }
 
     @Test func stopLeavesAReplacementAtTheSocketPath() throws {
