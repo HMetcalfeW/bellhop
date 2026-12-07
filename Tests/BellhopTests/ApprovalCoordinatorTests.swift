@@ -9,8 +9,99 @@ private func settled(_ probe: WaiterProbe) async -> Bool {
     await approvalEventually { !probe.finishes.isEmpty }
 }
 
+/// A check the test holds shut until `open()`, so a request can be left mid-check. It runs on a
+/// background queue, so blocking it never blocks the main actor.
+private final class CheckGate: @unchecked Sendable {
+    private let entered = DispatchSemaphore(value: 0)
+    private let released = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var threads: [Bool] = []
+
+    /// Whether each check ran on the main thread.
+    var ranOnMain: [Bool] { lock.withLock { threads } }
+
+    var check: ApprovalCoordinator.Check {
+        { [self] request, config, away in
+            lock.withLock { threads.append(Thread.isMainThread) }
+            entered.signal()
+            released.wait()
+            released.signal()
+            return ApprovalCoordinator.systemCheck(request, config, away)
+        }
+    }
+
+    /// Returns once a check has started; the test thread is not the main actor's, so it may block.
+    func waitUntilEntered() async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { [entered] in
+                continuation.resume(returning: entered.wait(timeout: .now() + 60) == .success)
+            }
+        }
+    }
+
+    func open() { released.signal() }
+}
+
 @MainActor
-@Suite(.timeLimit(.minutes(1))) struct ApprovalCoordinatorTests {
+@Suite(.timeLimit(.minutes(2))) struct ApprovalCoordinatorTests {
+    // MARK: the policy check runs off the main queue
+
+    @Test func theEligibilityCheckRunsOffTheMainThreadAndTheRequestStillGoesOut() async throws {
+        let gate = CheckGate()
+        gate.open()
+        let rig = try ApprovalRig(check: gate.check)
+        let (probe, opened) = try await rig.request()
+        #expect(gate.ranOnMain == [false])
+        #expect(opened.detail.place == "project")
+        #expect(probe.finishes.isEmpty)
+    }
+
+    @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
+        let gate = CheckGate()
+        let rig = try ApprovalRig(check: gate.check)
+        let probe = rig.send(rig.editLine())
+        try #require(await gate.waitUntilEntered())
+        #expect(probe.finishes.isEmpty)  // the main actor was free while the check was held
+        probe.gone?()
+        #expect(probe.unanswered)
+        probe.gone?()
+        gate.open()
+        await approvalSettle()
+        #expect(probe.unanswered)
+        #expect(rig.transport.streamCalls.isEmpty)
+        #expect(rig.transport.published.isEmpty)
+        #expect(rig.log.events(.approvalRequested).isEmpty)
+    }
+
+    @Test func approvalSwitchedOffDuringTheCheckEndsTheWaiterOnceAndNothingIsPublished() async throws {
+        let gate = CheckGate()
+        let rig = try ApprovalRig(check: gate.check)
+        let probe = rig.send(rig.editLine())
+        try #require(await gate.waitUntilEntered())
+        try rig.notifications.setApprovalEnabled(false, bucket: "claude")
+        try #require(await settled(probe))
+        gate.open()
+        await approvalSettle()
+        #expect(probe.unanswered)
+        #expect(rig.transport.streamCalls.isEmpty)
+        #expect(rig.transport.published.isEmpty)
+    }
+
+    @Test func aResultThatArrivesAfterTheWaiterLeftDoesNotConsumeARateLimitSlot() async throws {
+        let gate = CheckGate()
+        let rig = try ApprovalRig(check: gate.check)
+        let probe = rig.send(rig.editLine())
+        try #require(await gate.waitUntilEntered())
+        probe.gone?()
+        gate.open()
+        await approvalSettle()
+        let (second, opened) = try await rig.request(sid: "session-2")
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await settled(second))
+        #expect(second.finishes == [.allow])
+        #expect(probe.unanswered)
+    }
+
     // MARK: happy paths
 
     @Test func aSignedAllowIsDeliveredOnceAfterTheStreamOpensAndTheDetailAndAlertGoOut() async throws {

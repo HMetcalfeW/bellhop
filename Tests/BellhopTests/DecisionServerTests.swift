@@ -3,8 +3,15 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Real sockets under a short temp directory (sun_path holds about 100 bytes). Nothing here sleeps
-// past 20 ms; every wait is on an event with a generous ceiling that only a failure reaches.
+// Real sockets under a short temp directory (sun_path holds about 100 bytes). Every wait is on an
+// event, with a hang guard that only a failure reaches. The handler runs on the main queue, and the
+// full parallel run keeps main busy with rendering tests for seconds at a time (a request waited
+// 7 s for it, and a 10 s ceiling was reached under load), so the guard is far above that.
+// Every wait that precedes an index is a `#require`, so a timeout fails the test instead of
+// crashing the whole test process on an out-of-range read.
+
+/// Seconds. Not a deadline any passing run comes near.
+private let hangGuard: TimeInterval = 60
 
 /// What the handler saw, readable from the test thread.
 private final class Seen: @unchecked Sendable {
@@ -40,12 +47,12 @@ private final class Seen: @unchecked Sendable {
     func connection(_ i: Int) -> DecisionServer.Connection { cond.withLock { connections[i] } }
 
     @discardableResult
-    func wait(lines n: Int, timeout: TimeInterval = 10) -> Bool {
+    func wait(lines n: Int, timeout: TimeInterval = hangGuard) -> Bool {
         wait(timeout: timeout) { lines.count >= n }
     }
 
     @discardableResult
-    func wait(gone n: Int, timeout: TimeInterval = 10) -> Bool {
+    func wait(gone n: Int, timeout: TimeInterval = hangGuard) -> Bool {
         wait(timeout: timeout) { goneCount >= n }
     }
 
@@ -56,6 +63,15 @@ private final class Seen: @unchecked Sendable {
         while !done() { if !cond.wait(until: deadline) { return done() } }
         return true
     }
+}
+
+/// A value set on one thread and read on another.
+private final class Box<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+
+    var value: Value? { lock.withLock { stored } }
+    func set(_ new: Value) { lock.withLock { stored = new } }
 }
 
 /// A plain blocking client.
@@ -105,7 +121,7 @@ private final class Client {
     func halfClose() { shutdown(fd, SHUT_WR) }
 
     /// Reads until EOF (a reset counts as one) or `timeout`.
-    func readToEnd(timeout: TimeInterval = 10) -> (bytes: Data, eof: Bool) {
+    func readToEnd(timeout: TimeInterval = hangGuard) -> (bytes: Data, eof: Bool) {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 256)
         let deadline = Date(timeIntervalSinceNow: timeout)
@@ -133,7 +149,9 @@ private final class Client {
 }
 
 private func makeTempDirectory() throws -> String {
-    var template = Array((NSTemporaryDirectory() + "ds-XXXXXX").utf8CString)
+    // `/tmp`, not `TMPDIR`: a socket path must fit `sun_path` (about 100 bytes). `mkdtemp` makes each
+    // test's directory, and so its socket path, its own.
+    var template = Array("/tmp/ds-XXXXXX".utf8CString)
     guard mkdtemp(&template) != nil else { throw DecisionServer.Failure(call: "mkdtemp", code: errno) }
     return String(cString: template)
 }
@@ -144,7 +162,7 @@ private func drainMain() {
     done.wait()
 }
 
-@Suite(.serialized, .timeLimit(.minutes(1))) struct DecisionServerTests {
+@Suite(.serialized, .timeLimit(.minutes(2))) struct DecisionServerTests {
     private struct Rig {
         let directory: String
         let path: String
@@ -183,7 +201,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line("{\"v\":1,\"x\":\"y\"}"))
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         #expect(r.seen.line(0) == Data("{\"v\":1,\"x\":\"y\"}".utf8))
         #expect(r.seen.allOnMain)
         r.seen.connection(0).finish(decision)
@@ -198,7 +216,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         r.seen.connection(0).finish(.allow)
         #expect(client.hookReply() == Data("{\"d\":\"allow\"}".utf8))
     }
@@ -208,7 +226,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         r.seen.connection(0).finish(nil)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
@@ -225,7 +243,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         let connection = r.seen.connection(0)
         connection.finish(first)
         connection.finish(second)
@@ -249,7 +267,7 @@ private func drainMain() {
         let client = try #require(Client(path: r.path))
         let body = String(repeating: "a", count: 120 * 1024)
         client.send(line(body))
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         #expect(r.seen.line(0).count == 120 * 1024)
         r.seen.connection(0).finish(.deny)
         #expect(client.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
@@ -334,12 +352,14 @@ private func drainMain() {
     }
 
     @Test func theTimeoutStopsOnceTheLineIsIn() throws {
-        let r = try rig(limits: .init(readTimeout: 0.05))
+        // The line has to beat the timer, and the server's queue can be starved for a while under
+        // load, so the timeout is long next to anything a passing run needs.
+        let r = try rig(limits: .init(readTimeout: 1))
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
-        usleep(100_000)
+        try #require(r.seen.wait(lines: 1))
+        usleep(1_300_000)
         r.seen.connection(0).finish(.allow)
         #expect(client.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
     }
@@ -353,7 +373,7 @@ private func drainMain() {
         let second = try #require(Client(path: r.path))
         first.send(line("{\"n\":1}"))
         second.send(line("{\"n\":2}"))
-        #expect(r.seen.wait(lines: 2))
+        try #require(r.seen.wait(lines: 2))
         for i in 0..<2 {
             let wanted: ReplyDecision = r.seen.line(i) == Data("{\"n\":1}".utf8) ? .allow : .deny
             r.seen.connection(i).finish(wanted)
@@ -367,9 +387,9 @@ private func drainMain() {
         defer { cleanUp(r) }
         var client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         client = try #require(Client(path: r.path))  // the first is released and closes
-        #expect(r.seen.wait(gone: 1))
+        try #require(r.seen.wait(gone: 1))
         r.seen.connection(0).finish(.allow)
         drainMain()
         #expect(r.seen.gone == 1)
@@ -383,9 +403,9 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         client.send("x")
-        #expect(r.seen.wait(gone: 1))
+        try #require(r.seen.wait(gone: 1))
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
         #expect(eof)
@@ -405,7 +425,7 @@ private func drainMain() {
             c.send(line())
             held.append(c)
         }
-        #expect(r.seen.wait(lines: 8))
+        try #require(r.seen.wait(lines: 8))
         let ninth = try #require(Client(path: r.path))
         ninth.send(line())
         let (bytes, eof) = ninth.readToEnd()
@@ -418,7 +438,7 @@ private func drainMain() {
         #expect(held[0].readToEnd().eof)
         let tenth = try #require(Client(path: r.path))
         tenth.send(line("{\"n\":10}"))
-        #expect(r.seen.wait(lines: 9))
+        try #require(r.seen.wait(lines: 9))
         #expect(r.seen.line(8) == Data("{\"n\":10}".utf8))
         r.seen.connection(8).finish(.allow)
         #expect(tenth.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
@@ -452,7 +472,7 @@ private func drainMain() {
         #expect(fcntl(listener, F_GETFD) & FD_CLOEXEC != 0)
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         let accepted = r.seen.connection(0).descriptor
         #expect(accepted >= 0)
         #expect(fcntl(accepted, F_GETFD) & FD_CLOEXEC != 0)
@@ -468,7 +488,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
 
         // Plain posix_spawn inherits every descriptor that is not close-on-exec.
         var pid: pid_t = 0
@@ -541,7 +561,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         let waiting = r.seen.connection(0)
 
         r.server.stop()
@@ -558,7 +578,7 @@ private func drainMain() {
         try r.server.start()
         let again = try #require(Client(path: r.path))
         again.send(line("{\"n\":2}"))
-        #expect(r.seen.wait(lines: 2))
+        try #require(r.seen.wait(lines: 2))
         r.seen.connection(1).finish(.deny)
         #expect(again.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
     }
@@ -588,9 +608,236 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        #expect(r.seen.wait(lines: 1))
+        try #require(r.seen.wait(lines: 1))
         var pfd = pollfd(fd: client.fd, events: Int16(POLLIN), revents: 0)
         #expect(poll(&pfd, 1, 50) == 0)
         r.seen.connection(0).finish(nil)
+    }
+
+    // MARK: A stop between admit and start (F1)
+
+    @Test func aStopBetweenAdmitAndStartClosesTheDescriptorAndStartsNothing() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let seen = Seen()
+        let server = DecisionServer(path: path) { line, connection in seen.record(line, connection) }
+        defer { server.stop() }
+        let caught = Box<DecisionServer.Connection>()
+        let ran = DispatchSemaphore(value: 0)
+        server.beforeStart = { [unowned server] connection in
+            caught.set(connection)
+            server.stop()
+            ran.signal()
+        }
+        try server.start()
+        let client = try #require(Client(path: path))
+        client.send(line())
+        try #require(ran.wait(timeout: .now() + hangGuard) == .success)
+        // The queue is serial: this returns once the admit that ran the hook, and so `start`, is done.
+        server.queue.sync {}
+        let connection = try #require(caught.value)
+        #expect(connection.descriptorReleased)
+        #expect(connection.descriptor == -1)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        drainMain()
+        #expect(seen.count == 0)
+    }
+
+    @Test func aConnectionThatWasNotStoppedReleasesItsDescriptorOnClose() throws {
+        let r = try rig()
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        client.send(line())
+        try #require(r.seen.wait(lines: 1))
+        let connection = r.seen.connection(0)
+        #expect(!connection.descriptorReleased)
+        connection.finish(nil)
+        #expect(client.readToEnd().eof)
+        r.server.queue.sync {}
+        #expect(connection.descriptorReleased)
+    }
+
+    // MARK: What is at the socket path (F2, F3)
+
+    private func fileMode(_ path: String) -> mode_t? {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info.st_mode : nil
+    }
+
+    @Test func aSymlinkAtTheSocketPathIsReplacedAndItsTargetIsLeftAlone() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let target = directory + "/target"
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: target))
+        #expect(chmod(target, 0o644) == 0)
+        let path = directory + "/d.sock"
+        #expect(symlink(target, path) == 0)
+        let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        defer { server.stop() }
+        try server.start()
+        #expect(fileMode(path).map { $0 & S_IFMT } == S_IFSOCK)
+        #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
+        #expect(fileMode(target).map { $0 & 0o777 } == 0o644)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == Data("keep".utf8))
+        #expect(Client(path: path) != nil)
+    }
+
+    @Test func aDirectoryAtTheSocketPathFailsTheStartCleanly() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        #expect(mkdir(path, 0o755) == 0)
+        let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        #expect(throws: DecisionServer.Failure.self) { try server.start() }
+        #expect(!server.isListening)
+        #expect(server.listenerDescriptor == -1)
+        #expect(fileMode(path).map { $0 & S_IFMT } == S_IFDIR)
+        #expect(fileMode(path).map { $0 & 0o777 } == 0o755)
+    }
+
+    @Test func aSymlinkSwappedInAfterBindIsNeverFollowedOrListenedThrough() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let target = directory + "/target"
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: target))
+        #expect(chmod(target, 0o644) == 0)
+        let path = directory + "/d.sock"
+        let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        server.afterBind = {
+            unlink(path)
+            symlink(target, path)
+        }
+        #expect(throws: DecisionServer.Failure.self) { try server.start() }
+        #expect(!server.isListening)
+        #expect(server.listenerDescriptor == -1)
+        #expect(fileMode(target).map { $0 & 0o777 } == 0o644)
+        #expect(fileMode(path).map { $0 & S_IFMT } == S_IFLNK)
+        #expect(Client(path: path) == nil)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == Data("keep".utf8))
+    }
+
+    @Test func theSocketIsOwnerOnlyWhateverTheUmaskAndTheUmaskComesBack() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let original = umask(0)
+        defer { umask(original) }
+        let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        defer { server.stop() }
+        try server.start()
+        #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
+        #expect(umask(0) == 0)
+    }
+
+    @Test func stopLeavesAReplacementAtTheSocketPath() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let server = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        try server.start()
+        unlink(path)
+        try Data("other".utf8).write(to: URL(fileURLWithPath: path))
+        server.stop()
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("other".utf8))
+    }
+
+    @Test func stoppingAnOlderServerDoesNotRemoveTheNewerOnesSocket() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let older = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        let newer = DecisionServer(path: path) { _, connection in connection.finish(nil) }
+        defer { newer.stop() }
+        try older.start()
+        try newer.start()  // takes the name over
+        older.stop()
+        #expect(FileManager.default.fileExists(atPath: path))
+        #expect(Client(path: path) != nil)
+        newer.stop()
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
+    // MARK: A reply that cannot be written at once (F5)
+
+    /// A `write` that fails with `errors` first, then writes `chunk` bytes at a time.
+    private final class FlakyWrite: @unchecked Sendable {
+        private let lock = NSLock()
+        private var errors: [Int32]
+        private let chunk: Int
+        private(set) var calls = 0
+
+        init(errors: [Int32], chunk: Int = .max) {
+            self.errors = errors
+            self.chunk = chunk
+        }
+
+        func callAsFunction(_ fd: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
+            let fail = lock.withLock { () -> Int32? in
+                calls += 1
+                return errors.isEmpty ? nil : errors.removeFirst()
+            }
+            if let fail {
+                errno = fail
+                return -1
+            }
+            return Darwin.write(fd, bytes, min(count, chunk))
+        }
+    }
+
+    @Test(arguments: [
+        ([EAGAIN], Int.max), ([EAGAIN, EAGAIN, EAGAIN], Int.max), ([ENOBUFS, ENOBUFS], Int.max),
+        ([EINTR, EAGAIN, ENOBUFS], Int.max), ([], 1), ([EAGAIN], 1),
+    ] as [([Int32], Int)])
+    func aReplyThatCannotBeWrittenAtOnceIsStillDeliveredWhole(errors: [Int32], chunk: Int) throws {
+        let flaky = FlakyWrite(errors: errors, chunk: chunk)
+        var limits = DecisionServer.Limits()
+        limits.write = { flaky($0, $1, $2) }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        client.send(line())
+        try #require(r.seen.wait(lines: 1))
+        r.seen.connection(0).finish(.allow)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(eof)
+        #expect(flaky.calls >= errors.count + 1)
+    }
+
+    @Test(arguments: [EAGAIN, ENOBUFS])
+    func aSocketThatNeverTakesTheReplyEndsUnansweredWithinTheWriteTimeout(error: Int32) throws {
+        let flaky = FlakyWrite(errors: Array(repeating: error, count: 1_000_000))
+        var limits = DecisionServer.Limits()
+        limits.writeTimeout = 0.1
+        limits.write = { flaky($0, $1, $2) }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        client.send(line())
+        try #require(r.seen.wait(lines: 1))
+        r.seen.connection(0).finish(.allow)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        #expect(flaky.calls > 1)
+    }
+
+    @Test func aHardWriteErrorEndsUnansweredAtOnce() throws {
+        let flaky = FlakyWrite(errors: [EIO])
+        var limits = DecisionServer.Limits()
+        limits.write = { flaky($0, $1, $2) }
+        let r = try rig(limits: limits)
+        defer { cleanUp(r) }
+        let client = try #require(Client(path: r.path))
+        client.send(line())
+        try #require(r.seen.wait(lines: 1))
+        r.seen.connection(0).finish(.deny)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        #expect(flaky.calls == 1)
     }
 }

@@ -18,6 +18,10 @@ final class DecisionServer {
         /// The whole time a connection has to deliver its line.
         var readTimeout: TimeInterval = 2
         var maxConnections = 8
+        /// The whole time a reply has to be written once `finish` is called with a decision.
+        var writeTimeout: TimeInterval = 2
+        /// `write(2)`; replaceable so tests can make it fail the way a full or exhausted socket does.
+        var write: (Int32, UnsafeRawPointer, Int) -> Int = { Darwin.write($0, $1, $2) }
     }
 
     /// One waiting hook. The handler keeps it until the request ends, then calls `finish` once.
@@ -34,20 +38,28 @@ final class DecisionServer {
         private var delivered = false
         private var finished = false
         private var closed = false
+        private var released = false
         private let lineCap: Int
+        private let writeTimeout: TimeInterval
+        private let writeBytes: (Int32, UnsafeRawPointer, Int) -> Int
         private let deliver: (Data, Connection) -> Void
         private let onClosed: (Connection) -> Void
 
-        fileprivate init(fd: Int32, lineCap: Int, deliver: @escaping (Data, Connection) -> Void,
+        fileprivate init(fd: Int32, limits: Limits, deliver: @escaping (Data, Connection) -> Void,
                          onClosed: @escaping (Connection) -> Void) {
             self.fd = fd
-            self.lineCap = lineCap
+            lineCap = limits.lineCap
+            writeTimeout = limits.writeTimeout
+            writeBytes = limits.write
             self.deliver = deliver
             self.onClosed = onClosed
         }
 
         /// The descriptor while the connection is open, else -1. For tests of close-on-exec only.
         var descriptor: Int32 { lock.withLock { closed ? -1 : fd } }
+
+        /// True once `close(2)` has been called on the descriptor. For tests only.
+        var descriptorReleased: Bool { lock.withLock { released } }
 
         /// Writes the one reply line for `decision` and closes; `nil` closes with no bytes. Only the
         /// first call does anything. Safe from any thread and after the peer has gone.
@@ -65,10 +77,21 @@ final class DecisionServer {
         fileprivate func start(on queue: DispatchQueue, timeout: TimeInterval) {
             lock.lock()
             defer { lock.unlock() }
+            // A `stop()` between the admit and here closed the connection before any source
+            // existed, so nothing else will ever close the descriptor. A read source on it would
+            // also fire on EOF forever.
+            guard !closed else {
+                released = true
+                close(fd)
+                return
+            }
             let fd = self.fd
             let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             src.setEventHandler { [weak self] in self?.readable() }
-            src.setCancelHandler { close(fd) }
+            src.setCancelHandler { [weak self] in
+                close(fd)
+                self?.markReleased()
+            }
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + timeout)
             timer.setEventHandler { [weak self] in self?.timedOut() }
@@ -93,8 +116,11 @@ final class DecisionServer {
             guard !closed else { return }
             closed = true
             finished = true
+            released = true
             close(fd)
         }
+
+        private func markReleased() { lock.withLock { released = true } }
 
         private func timedOut() {
             lock.lock()
@@ -143,15 +169,27 @@ final class DecisionServer {
             deliver(line, self)
         }
 
+        /// Writes the whole line, or as much as the deadline allows. A full socket (`EAGAIN`) is
+        /// waited on with `poll`, and an exhausted kernel buffer pool (`ENOBUFS`) is retried after a
+        /// short pause: either would otherwise turn a verified answer into no answer. Giving up
+        /// closes the connection, and a hook takes a line without its newline as no answer.
         private func writeLine(_ decision: ReplyDecision) {
             let bytes = Array((decision == .allow ? DecisionServer.allowLine : DecisionServer.denyLine).utf8)
+            let deadline = DispatchTime.now() + writeTimeout
             var offset = 0
             while offset < bytes.count {
-                let n = bytes.withUnsafeBytes { write(fd, $0.baseAddress! + offset, bytes.count - offset) }
+                let n = bytes.withUnsafeBytes { writeBytes(fd, $0.baseAddress! + offset, bytes.count - offset) }
+                if n > 0 {
+                    offset += n
+                    continue
+                }
                 if n < 0 && errno == EINTR { continue }
-                // A full or broken socket gives up: a partial line is no line, so no answer.
-                if n <= 0 { return }
-                offset += n
+                guard n < 0, errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard deadline.uptimeNanoseconds > now else { return }
+                let remaining = Int32(clamping: (deadline.uptimeNanoseconds - now) / 1_000_000 + 1)
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&pfd, 1, errno == ENOBUFS ? min(remaining, 5) : min(remaining, 50))
             }
         }
 
@@ -186,7 +224,8 @@ final class DecisionServer {
     private let limits: Limits
     private let peerAllowed: (uid_t) -> Bool
     private let handler: (Data, Connection) -> Void
-    private let queue = DispatchQueue(label: "bellhop.decide")
+    /// Not private so a test can wait for the queue to drain.
+    let queue = DispatchQueue(label: "bellhop.decide")
     private let queueKey = DispatchSpecificKey<Void>()
     private let lock = NSLock()
     private var listener: DispatchSourceRead?
@@ -194,6 +233,13 @@ final class DecisionServer {
     private var listenFD: Int32 = -1
     private var generation = 0
     private var connections: [ObjectIdentifier: Connection] = [:]
+    /// The socket file this server bound, to remove only that file at `stop()`.
+    private var bound: (dev: dev_t, ino: ino_t)?
+
+    /// Test seams. `afterBind` runs between `bind` and the check of what is at the path;
+    /// `beforeStart` runs between a connection's admission and its sources starting.
+    var afterBind: (() -> Void)?
+    var beforeStart: ((Connection) -> Void)?
 
     init(path: String, limits: Limits = Limits(), peerAllowed: @escaping (uid_t) -> Bool = { $0 == getuid() },
          handler: @escaping (Data, Connection) -> Void) {
@@ -237,15 +283,33 @@ final class DecisionServer {
 
         unlink(path)
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        // The socket is created owner-only, so there is no moment (and no `chmod` on a path that
+        // could have been swapped for a symlink) in which it is wider.
+        let previousMask = umask(0o177)
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
         }
-        guard rc == 0 else { throw Self.fail("bind", closing: fd) }
-        guard chmod(path, 0o600) == 0 else { throw Self.fail("chmod", closing: fd, unlinking: path) }
+        let bindErrno = errno
+        umask(previousMask)
+        guard rc == 0 else {
+            errno = bindErrno
+            throw Self.fail("bind", closing: fd)
+        }
+        afterBind?()
+        // What is at the path must be the socket just bound: a socket, ours, owner-only. Anything
+        // else was swapped in, is not unlinked here, and nothing listens through it.
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0
+        else {
+            close(fd)
+            throw Failure(call: "path", code: EEXIST)
+        }
         guard listen(fd, 16) == 0 else { throw Self.fail("listen", closing: fd, unlinking: path) }
         guard fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0 else {
             throw Self.fail("fcntl", closing: fd, unlinking: path)
         }
+        bound = (info.st_dev, info.st_ino)
 
         generation += 1
         let current = generation
@@ -269,6 +333,8 @@ final class DecisionServer {
         let source = listener
         let closedSignal = listenerClosed
         let open = Array(connections.values)
+        let identity = bound
+        bound = nil
         listener = nil
         listenerClosed = nil
         listenFD = -1
@@ -276,7 +342,11 @@ final class DecisionServer {
         lock.unlock()
 
         guard let source else { return }
-        unlink(path)
+        // Only the file this server bound: a restarted or other instance may own the name now.
+        var info = stat()
+        if let identity, lstat(path, &info) == 0, info.st_dev == identity.dev, info.st_ino == identity.ino {
+            unlink(path)
+        }
         source.cancel()
         // The descriptor closes in the cancel handler; wait so a connect right after `stop()` fails.
         // On the queue itself (a `deinit` there) waiting would never end.
@@ -313,7 +383,7 @@ final class DecisionServer {
             return
         }
         let connection = Connection(
-            fd: fd, lineCap: limits.lineCap,
+            fd: fd, limits: limits,
             deliver: { [handler] line, connection in
                 DispatchQueue.main.async { handler(line, connection) }
             },
@@ -326,6 +396,7 @@ final class DecisionServer {
         }
         connections[ObjectIdentifier(connection)] = connection
         lock.unlock()
+        beforeStart?(connection)
         connection.start(on: queue, timeout: limits.readTimeout)
     }
 

@@ -282,7 +282,8 @@ final class ApprovalRig {
     }
 
     init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true], start: Bool = true,
-         randomBytes: ((Int) -> Data)? = nil) throws {
+         randomBytes: ((Int) -> Data)? = nil,
+         check: @escaping ApprovalCoordinator.Check = ApprovalCoordinator.systemCheck) throws {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-approval-\(UUID().uuidString)", isDirectory: true)
         let projectURL = root.appendingPathComponent("project", isDirectory: true)
@@ -303,7 +304,7 @@ final class ApprovalRig {
             notifications: notifications, presence: presence, clock: scheduler,
             sleep: { try await scheduler.sleep($0) }, randomBytes: randomBytes ?? ApprovalCoordinator.systemRandom,
             title: { log.titles[$0] ?? "" }, audit: { log.audit.append($0) },
-            setListening: { log.listening.append($0) })
+            setListening: { log.listening.append($0) }, check: check)
         if start { coordinator.start() }
     }
 
@@ -328,8 +329,10 @@ final class ApprovalRig {
     func request(sid: String = "session-1", agent: String = "claude", newText: String = "bye") async throws
         -> (probe: WaiterProbe, opened: FakePhone.Opened) {
         let before = details().count
+        let waiting = coordinator.waitingCount
         let probe = send(editLine(sid: sid, agent: agent, newText: newText))
-        try #require(await approvalEventually { !transport.streamCalls.isEmpty })
+        // The eligibility check runs off the main queue, so the request registers a little later.
+        try #require(await approvalEventually { coordinator.waitingCount > waiting && !transport.streamCalls.isEmpty })
         transport.emitOpen()
         try #require(await approvalEventually {
             details().count == before + 1 && transport.publishes(on: keys.alertTopic).count >= before + 1

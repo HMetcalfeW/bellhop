@@ -40,6 +40,41 @@ final class ApprovalCoordinator {
         let oversize: Bool
     }
 
+    /// What the policy found out about one request. It touches the file system, so it is computed
+    /// off the main queue; `place` is the project's folder name, resolved the same way.
+    struct Checked {
+        let verdict: Eligibility
+        let place: String
+    }
+
+    typealias Check = @Sendable (ApprovalRequest, ApprovalPolicyConfig, Bool) -> Checked
+
+    /// The inputs of one check and everything needed to carry on once it is back on the main queue.
+    /// It crosses queues once each way and is read by one side at a time.
+    private final class Pending: @unchecked Sendable {
+        let waiter: Waiter
+        let parsed: Parsed
+        let bucket: String
+        let request: ApprovalRequest
+        let config: ApprovalPolicyConfig
+        let away: Bool
+
+        init(waiter: Waiter, parsed: Parsed, bucket: String, request: ApprovalRequest,
+             config: ApprovalPolicyConfig, away: Bool) {
+            self.waiter = waiter
+            self.parsed = parsed
+            self.bucket = bucket
+            self.request = request
+            self.config = config
+            self.away = away
+        }
+    }
+
+    /// `realpath`, `readlink` and `stat` on agent-supplied paths can block on a slow or hung
+    /// mount, and the main queue also serves every reply and the UI.
+    private static let checkQueue = DispatchQueue(
+        label: "bellhop.approval.policy", qos: .userInitiated, attributes: .concurrent)
+
     private let notifications: PhoneNotifications
     private let presence: PresenceSource
     private let clock: RelayClock
@@ -49,9 +84,13 @@ final class ApprovalCoordinator {
     private let audit: (RelayAuditEntry) -> Void
     private let setListening: (Bool) -> Void
     private let limiter: RateLimiter
+    private let check: Check
 
     private var table = ApprovalPending()
     private var waiters: [String: Waiter] = [:]
+    /// Waiters whose eligibility check is still running. They have no request id yet, so this is
+    /// how `endAll` and a waiter that leaves reach them.
+    private var checking: [ObjectIdentifier: Waiter] = [:]
     private var awaitingOpen: [String: String] = [:]
     private var lastConfig: RelayConfig?
     private var armed = false
@@ -67,7 +106,9 @@ final class ApprovalCoordinator {
          randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
          title: @escaping (String) -> String,
          audit: @escaping (RelayAuditEntry) -> Void,
-         setListening: @escaping (Bool) -> Void) {
+         setListening: @escaping (Bool) -> Void,
+         check: @escaping Check = ApprovalCoordinator.systemCheck) {
+        self.check = check
         self.notifications = notifications
         self.presence = presence
         self.clock = clock
@@ -83,6 +124,13 @@ final class ApprovalCoordinator {
         streamTask?.cancel()
         openTimer?.cancel()
         lingerTask?.cancel()
+    }
+
+    nonisolated static let systemCheck: Check = { request, config, away in
+        let verdict = ApprovalPolicy.evaluate(request: request, config: config, away: away)
+        guard case .eligible = verdict else { return Checked(verdict: verdict, place: "") }
+        let place = (ApprovalPolicy.systemResolve(request.cwd) as NSString).lastPathComponent
+        return Checked(verdict: verdict, place: place)
     }
 
     nonisolated static func systemRandom(_ count: Int) -> Data {
@@ -113,20 +161,43 @@ final class ApprovalCoordinator {
         }
     }
 
+    /// Requests registered and not yet ended. For tests.
+    var waitingCount: Int { waiters.count }
+
+    /// The policy runs off the main queue; `checked` carries on from the main queue. The waiter
+    /// is tracked in `checking` meanwhile, so leaving or `endAll` still concludes it, once.
     private func begin(_ line: Data, _ waiter: Waiter) {
-        guard let request = Self.parse(line), let link = notifications.approvalLink else {
+        guard let parsed = Self.parse(line), let link = notifications.approvalLink else {
             return conclude(waiter, nil)
         }
-        let bucket = SoundAgent.bucket(request.agent)
+        let bucket = SoundAgent.bucket(parsed.agent)
         let away = presence.isAway(threshold: TimeInterval(max(1, link.config.awayMinutes)) * 60)
-        let verdict = ApprovalPolicy.evaluate(
-            request: ApprovalRequest(agent: request.agent, sessionId: request.sessionID, cwd: request.cwd,
-                                     permissionMode: request.mode, toolName: request.tool,
-                                     toolInput: request.toolInput, oversize: request.oversize,
-                                     title: title(request.sessionID)),
-            config: ApprovalPolicyConfig(link.config), away: away)
-        guard case .eligible(let category, let show) = verdict else {
-            if case .no(let reason) = verdict { skipped(bucket, request, reason.rawValue) }
+        let request = ApprovalRequest(
+            agent: parsed.agent, sessionId: parsed.sessionID, cwd: parsed.cwd, permissionMode: parsed.mode,
+            toolName: parsed.tool, toolInput: parsed.toolInput, oversize: parsed.oversize,
+            title: title(parsed.sessionID))
+        let pending = Pending(waiter: waiter, parsed: parsed, bucket: bucket, request: request,
+                              config: ApprovalPolicyConfig(link.config), away: away)
+        checking[ObjectIdentifier(waiter)] = waiter
+        let check = self.check
+        Self.checkQueue.async { [weak self] in
+            let result = check(pending.request, pending.config, pending.away)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.checked(result, pending) }
+            }
+        }
+    }
+
+    private func checked(_ result: Checked, _ pending: Pending) {
+        let waiter = pending.waiter
+        // Concluded meanwhile (the waiter left, or the record changed): nothing is left to do.
+        guard checking[ObjectIdentifier(waiter)] != nil, !waiter.done else { return }
+        checking[ObjectIdentifier(waiter)] = nil
+        let request = pending.parsed
+        let bucket = pending.bucket
+        guard let link = notifications.approvalLink else { return conclude(waiter, nil) }
+        guard case .eligible(let category, let show) = result.verdict else {
+            if case .no(let reason) = result.verdict { skipped(bucket, request, reason.rawValue) }
             return conclude(waiter, nil)
         }
         if let refusal = limiter.admitApproval(session: request.sessionID) {
@@ -134,7 +205,8 @@ final class ApprovalCoordinator {
             return conclude(waiter, nil)
         }
         waiter.admitted = true
-        guard let sealed = seal(request, bucket: bucket, category: category, show: show, link: link, waiter: waiter)
+        guard let sealed = seal(request, bucket: bucket, category: category, show: show, place: result.place,
+                                link: link, waiter: waiter)
         else { return conclude(waiter, nil) }
         register(sealed, bucket: bucket, request: request, category: category, link: link, waiter: waiter)
     }
@@ -146,13 +218,12 @@ final class ApprovalCoordinator {
     }
 
     /// Step 6. A throw (over 2,600 bytes, say) ends the request unanswered.
-    private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String,
+    private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String, place: String,
                       link: ApprovalLink, waiter: Waiter) -> Sealed? {
         guard let input = request.toolInput, let digest = canonicalDigest(input) else { return nil }
         let rid = Base64URL.encode(randomBytes(16))
         let lifetime = Self.expiry[bucket] ?? 120
         let exp = Int(clock.now.timeIntervalSince1970) + Int(lifetime)
-        let place = (ApprovalPolicy.systemResolve(request.cwd) as NSString).lastPathComponent
         let detail = RequestDetail(rid: rid, sid: request.sessionID, agent: SoundAgent.label(bucket),
                                    title: String(title(request.sessionID).prefix(Self.maxTitle)), place: place,
                                    tool: request.tool, cat: category.rawValue, show: show, digest: digest, exp: exp)
@@ -226,13 +297,16 @@ final class ApprovalCoordinator {
         waiter.timer?.cancel()
         waiter.timer = nil
         if waiter.admitted { limiter.finishApproval() }
+        checking[ObjectIdentifier(waiter)] = nil
         if let rid = waiter.rid { waiters[rid] = nil }
         waiter.finish(decision)
         settleIdle()
     }
 
     private func waiterGone(_ waiter: Waiter) {
-        guard !waiter.done, let rid = waiter.rid else { return }
+        guard !waiter.done else { return }
+        // Still being checked: nothing was published yet, so it just ends, and the check's result is dropped.
+        guard let rid = waiter.rid else { return conclude(waiter, nil) }
         log(.localAnswer, rid: rid)
         end(rid, nil)
     }
@@ -252,7 +326,7 @@ final class ApprovalCoordinator {
     /// Every waiting request ends unanswered, the stream closes and the table empties.
     private func endAll() {
         for rid in table.cancelAll() { end(rid, nil) }
-        for waiter in Array(waiters.values) { conclude(waiter, nil) }
+        for waiter in Array(waiters.values) + Array(checking.values) { conclude(waiter, nil) }
         table.removeAll()
         awaitingOpen.removeAll()
         closeStream()

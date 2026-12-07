@@ -11,7 +11,9 @@ import Testing
 //
 // Nothing here touches the real ~/.claude, ~/.codex, the Keychain or the real support directory:
 // the hook gets a temp `BELLHOP_HOME` and the server listens under it. The app is never launched.
-// Waits are on events; the 30 s bound in `eventually` is reached only by a failing test.
+// Waits are on events or on state polled from the main actor; the 60 s bound in `eventually` is
+// reached only by a failing test. The server answers on the main queue, which the full parallel run
+// keeps busy for seconds at a time, so no passing run may depend on a short wait.
 
 private let allowOutput =
     #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"# + "\n"
@@ -41,14 +43,17 @@ private func ownExecutablePath() -> String {
     return proc_pidpath(getpid(), &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
 }
 
-/// Polls on the main actor. The long bound is a failure bound: a hook process has to start first.
+/// Polls on the main actor. The bound is a hang guard, not a deadline any passing run comes near:
+/// a hook process has to start first, and every turn of the loop queues behind whatever else the
+/// parallel run has on the main actor.
 @MainActor
 private func eventually(_ predicate: () -> Bool) async -> Bool {
-    for _ in 0..<30_000 {
-        if predicate() { return true }
+    let start = ContinuousClock.now
+    while !predicate() {
+        if ContinuousClock.now - start > .seconds(60) { return false }
         try? await Task.sleep(for: .milliseconds(1))
     }
-    return predicate()
+    return true
 }
 
 /// One run of the hook. The result is read off the main actor so the server, which answers on the
@@ -163,7 +168,7 @@ private final class Harness {
         // An explicit environment: the hook gets only what it reads, never the caller's.
         let environment = [
             "BELLHOP_HOME": home, "BELLHOP_APP_PATH": appPath ?? ownExecutablePath(),
-            "BELLHOP_AWAIT_ALARM": "20", "PATH": "/usr/bin:/bin"]
+            "BELLHOP_AWAIT_ALARM": "120", "PATH": "/usr/bin:/bin"]
         return try HookRun(binary: binary, arguments: arguments, environment: environment, stdin: stdin)
     }
 
@@ -209,7 +214,7 @@ private final class Harness {
     func ack(_ rid: String) -> String? { rig.acks().first { $0.rid == rid }?.result }
 }
 
-@Suite(.serialized, .timeLimit(.minutes(1))) @MainActor
+@Suite(.serialized, .timeLimit(.minutes(3))) @MainActor
 struct ApprovalEndToEndTests {
     // MARK: The phone answers
 
