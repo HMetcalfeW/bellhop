@@ -4,6 +4,7 @@
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
 #   scripts/test.sh hook                  scripts/test-hook.sh only
+#   scripts/test.sh remote                node --test docs/remote/ only (the phone page's tests; needs node)
 #   (the full run also covers the other scripts/test-*.sh: release, relaunch, cask, gate, worktree, install-main, queue-check)
 #
 # BELLHOP_SWIFTPM_FLAGS holds extra SwiftPM flags, split on spaces, for every swift test and swift build
@@ -22,8 +23,16 @@ if [ "${1:-}" = --filter ]; then
   filter=(--filter "$2")
   shift 2
 fi
-[ $# -eq 0 ] || { echo "Usage: scripts/test.sh [all|unit|hook] [--filter PATTERN, unit only]" >&2; exit 2; }
+[ $# -eq 0 ] || { echo "Usage: scripts/test.sh [all|unit|hook|remote] [--filter PATTERN, unit only]" >&2; exit 2; }
 read -r -a swiftpm <<<"${BELLHOP_SWIFTPM_FLAGS:-}"
+
+# The Remote page holds the phone's signing key, so its tests are part of the gate. A missing node
+# fails the step rather than skipping it.
+if [ "$what" = all ] || [ "$what" = remote ]; then
+  command -v node >/dev/null 2>&1 || { echo "node is required for docs/remote tests: brew install node" >&2; exit 1; }
+  node --test docs/remote/
+fi
+[ "$what" != remote ] || exit 0
 
 if [ "$what" != hook ]; then
   flags=()

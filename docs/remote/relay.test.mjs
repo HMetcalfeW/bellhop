@@ -27,6 +27,11 @@ import {
   sealHello,
   sha256Hex,
   showNtfySteps,
+  showSetup,
+  showPairView,
+  alertSetupRows,
+  ntfyPlatform,
+  categoryLabel,
   sortData,
   signReply,
   toBase32,
@@ -474,61 +479,212 @@ function ntfyStepsView() {
   return { get, html };
 }
 
-test("ntfy setup: the Android link works for a root server, with or without a port", () => {
+const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+const IPAD = "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+const ANDROID = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+const DESKTOP = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
+const PREFIXED = "https://relay.example:8443/services/ntfy%2Bbellhop";
+
+test("ntfyPlatform: iPhone, iPad, Android, a desktop browser and an empty string", () => {
+  const table = [
+    [IPHONE, "iphone"],
+    [IPAD, "iphone"],
+    [ANDROID, "android"],
+    [DESKTOP, "both"],
+    ["", "both"],
+    [undefined, "both"],
+  ];
+  for (const [ua, want] of table) assert.equal(ntfyPlatform(ua, "https://ntfy.sh"), want, String(ua));
+});
+
+test("ntfyPlatform: a server with a path always gets both lists", () => {
+  for (const ua of [IPHONE, ANDROID, DESKTOP, ""]) assert.equal(ntfyPlatform(ua, PREFIXED), "both", ua);
+  assert.equal(ntfyPlatform(ANDROID, "not a url"), "both");
+  // A custom host without a path still gets its own platform.
+  assert.equal(ntfyPlatform(ANDROID, "https://relay.example:8443"), "android");
+  assert.equal(ntfyPlatform(IPHONE, "https://relay.example:8443"), "iphone");
+});
+
+test("ntfy setup, iPhone: App Store link, topic, no ntfy:// link and no server step", () => {
+  const { get, html } = ntfyStepsView();
+  showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get, undefined, IPHONE);
+  assert.equal(get("steps-iphone").hidden, false);
+  assert.equal(get("steps-android").hidden, true);
+  assert.equal(get("head-iphone").hidden, true);
+  assert.equal(get("head-android").hidden, true);
+  assert.equal(get("ios-server").hidden, true);
+  assert.equal(get("topic-field").value, V.alert);
+  assert.equal(get("copy-topic").textContent, "Copy Topic");
+  assert.match(html, /href="https:\/\/apps\.apple\.com\/us\/app\/ntfy\/id1625396347"/);
+  assert.match(html, /Open the App Store/);
+});
+
+test("ntfy setup, Android: the ntfy:// link, with or without a port, and the Google Play link", () => {
   const { get, html } = ntfyStepsView();
   assert.equal(get("ntfy-shortcut").hidden, true);
-  assert.match(html, /Subscribe in ntfy on Android/);
-  assert.match(html, /subscribe manually on iPhone or Android/);
+  assert.match(html, /href="https:\/\/play\.google\.com\/store\/apps\/details\?id=io\.heckel\.ntfy"/);
+  assert.match(html, /Subscribe in ntfy/);
 
-  const hosts = ["ntfy.sh", "relay.example:8443"];
-  for (const host of hosts) {
+  for (const host of ["ntfy.sh", "relay.example:8443"]) {
     const server = `https://${host}`;
     const route = parseFragment(`#v=1&s=${secretParam}&u=${encodeURIComponent(server + "/")}`);
-    showNtfySteps({ ...route, topics: derived.topics }, get);
-
+    showNtfySteps({ ...route, topics: derived.topics }, get, undefined, ANDROID);
+    assert.equal(get("steps-android").hidden, false);
+    assert.equal(get("steps-iphone").hidden, true);
     assert.equal(get("ntfy-shortcut").hidden, false);
+    assert.equal(get("android-manual").hidden, true);
     assert.equal(get("ntfy-subscribe").href, `ntfy://${host}/${V.alert}`);
-    assert.equal(get("server-field").value, server);
     assert.equal(get("topic-field").value, V.alert);
   }
 });
 
-test("ntfy setup: a server prefix uses the full manual address and removes a stale shortcut", async () => {
-  const { get, html } = ntfyStepsView();
-  showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get);
+test("ntfy setup, other browsers: both lists under headings", () => {
+  for (const ua of [DESKTOP, ""]) {
+    const { get } = ntfyStepsView();
+    showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get, undefined, ua);
+    assert.equal(get("steps-iphone").hidden, false);
+    assert.equal(get("steps-android").hidden, false);
+    assert.equal(get("head-iphone").hidden, false);
+    assert.equal(get("head-android").hidden, false);
+    assert.equal(get("ntfy-shortcut").hidden, false);
+  }
+});
 
-  const server = "https://relay.example:8443/services/ntfy%2Bbellhop";
-  const route = parseFragment(`#v=1&s=${secretParam}&u=${encodeURIComponent(server + "/")}&t=fixture`);
+test("ntfy setup: a server with a path shows both lists, no ntfy:// link and the manual steps", async () => {
+  const { get } = ntfyStepsView();
+  showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get, undefined, ANDROID);
+  assert.equal(get("ntfy-shortcut").hidden, false);
+
+  const route = parseFragment(`#v=1&s=${secretParam}&u=${encodeURIComponent(PREFIXED + "/")}&t=fixture`);
   const copied = [];
-  showNtfySteps({ ...route, topics: derived.topics }, get, async (value) => copied.push(value));
+  showNtfySteps({ ...route, topics: derived.topics }, get, async (value) => copied.push(value), ANDROID);
 
+  assert.equal(get("steps-iphone").hidden, false);
+  assert.equal(get("steps-android").hidden, false);
   assert.equal(get("ntfy-shortcut").hidden, true);
+  assert.equal(get("android-manual").hidden, false);
   assert.equal(get("ntfy-subscribe").href, undefined);
-  assert.equal(get("server-field").value, server);
+  assert.equal(get("ios-server").hidden, false);
+  assert.equal(get("server-field").value, PREFIXED);
   assert.equal(get("topic-field").value, V.alert);
   for (const name of ["server", "topic"]) {
-    assert.ok(html.includes(`<label for="${name}-field">`));
     assert.match(get(`${name}-field`).markup, /\breadonly\b/);
-    assert.equal(get(`copy-${name}`).textContent, `Copy ${name}`);
     await get(`copy-${name}`).onclick();
     assert.equal(get(`copy-${name}`).textContent, "Copied");
   }
-  assert.deepEqual(copied, [server, V.alert]);
+  assert.deepEqual(copied, [PREFIXED, V.alert]);
+});
+
+test("ntfy setup: a non-default server adds the server step to the iPhone list; the default does not", async () => {
+  const { get } = ntfyStepsView();
+  const copied = [];
+  showNtfySteps({ server: "https://relay.example:8443", topics: derived.topics }, get, async (v) => copied.push(v), IPHONE);
+  assert.equal(get("ios-server").hidden, false);
+  assert.equal(get("server-field").value, "https://relay.example:8443");
+  assert.equal(get("copy-server").textContent, "Copy Server");
+  await get("copy-server").onclick();
+  assert.equal(get("copy-server").textContent, "Copied");
+
+  showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get, undefined, IPHONE);
+  assert.equal(get("ios-server").hidden, true);
 });
 
 test("ntfy setup: selects the server and topic if the clipboard is unavailable", async () => {
   const { get } = ntfyStepsView();
   showNtfySteps({ server: "https://ntfy.sh", topics: derived.topics }, get, async () => {
     throw new Error("Clipboard unavailable");
-  });
+  }, IPHONE);
   for (const name of ["server", "topic"]) {
     await get(`copy-${name}`).onclick();
     assert.equal(get(`${name}-field`).selected, true);
-    assert.equal(get(`copy-${name}`).textContent, "Select and copy");
+    assert.equal(get(`copy-${name}`).textContent, "Select and Copy");
   }
 });
 
+test("setup page: the saved card and step count appear after pairing, not in Alert setup", () => {
+  const { get } = ntfyStepsView();
+  const record = { server: "https://ntfy.sh", topics: derived.topics };
+  showSetup(record, get, { afterPairing: true, userAgent: IPHONE });
+  for (const id of ["setup-saved", "setup-step", "setup-later"]) assert.equal(get(id).hidden, false, id);
+  assert.equal(get("topic-field").value, V.alert);
+
+  showSetup(record, get, { afterPairing: false, userAgent: IPHONE });
+  for (const id of ["setup-saved", "setup-step", "setup-later"]) assert.equal(get(id).hidden, true, id);
+  assert.equal(get("topic-field").value, V.alert);
+});
+
+test("Alert setup: one row per stored pairing, and nothing from an empty store", () => {
+  assert.deepEqual(alertSetupRows([]), []);
+  assert.deepEqual(alertSetupRows([{ pid: PID }]), [{ pid: PID, label: "Alert setup" }]);
+  const two = alertSetupRows([{ pid: PID }, { pid: "ab12cd34ef567890" }]);
+  assert.deepEqual(two.map((r) => r.label), ["Alert setup (2f25)", "Alert setup (ab12)"]);
+  assert.deepEqual(two.map((r) => r.pid), [PID, "ab12cd34ef567890"]);
+});
+
+test("pairing view: digits and the sentence about them appear only with the number", () => {
+  const { get, html } = ntfyStepsView();
+  showPairView("connecting", get);
+  assert.equal(get("pair-title").textContent, "Pairing with your Mac");
+  assert.equal(get("pair-spinner").hidden, false);
+  assert.equal(get("pair-lead").hidden, false);
+  assert.equal(get("sas-code").hidden, true);
+  assert.equal(get("pair-explain").hidden, true);
+  assert.equal(get("pair-confirm").hidden, true);
+  assert.equal(get("pair-step").hidden, true);
+  assert.match(html, /Keep Bellhop open on your Mac\./);
+
+  showPairView("number", get);
+  get("sas-code").textContent = "241 803";
+  assert.equal(get("pair-step").textContent, "Step 1 of 2");
+  assert.equal(get("pair-title").textContent, "Check this number");
+  assert.equal(get("sas-code").hidden, false);
+  assert.equal(get("pair-explain").hidden, false);
+  assert.equal(get("pair-confirm").hidden, false);
+  assert.equal(get("pair-spinner").hidden, true);
+  assert.match(html, /Tap They Match only if every digit is the same\. Nothing is saved until you do\./);
+  assert.match(html, />They Match</);
+  assert.match(html, />They Differ</);
+
+  // Any stop wipes the number from the page.
+  showPairView("stopped", get);
+  assert.equal(get("sas-code").textContent, "");
+  assert.equal(get("sas-code").hidden, true);
+  assert.equal(get("pair-confirm").hidden, true);
+
+  assert.throws(() => showPairView("nonsense", get));
+});
+
+test("page copy: the not-paired text names the browser and the saved card names the Mac's button", () => {
+  const { html } = ntfyStepsView();
+  assert.match(html, /This browser isn’t paired/);
+  assert.match(html, /If you paired in another browser on this phone, open this page there\. Otherwise pair again from Bellhop on your Mac\./);
+  assert.doesNotMatch(html, /This phone isn't paired/);
+  assert.match(html, /<strong>Saved on this phone\.<\/strong> Now click <strong>Confirm<\/strong> on your Mac\./);
+  assert.match(html, /Step 2 of 2/);
+});
+
+test("page markup: the CSP is unchanged and nothing in the page is inline or third-party", () => {
+  const { html } = ntfyStepsView();
+  assert.ok(html.includes(
+    `content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https:; base-uri 'none'; form-action 'none'"`,
+  ));
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/);
+  assert.doesNotMatch(html, /\sstyle=|\son[a-z]+=/);
+  const hrefs = [...html.matchAll(/\bhref="([^"]+)"/g)].map((m) => m[1]).filter((h) => h !== "relay.css");
+  assert.deepEqual(hrefs, [
+    "https://apps.apple.com/us/app/ntfy/id1625396347",
+    "https://play.google.com/store/apps/details?id=io.heckel.ntfy",
+  ]);
+});
+
 // ---------- request details ----------
+
+test("categoryLabel: the practice request is labelled; an unknown category is still refused", () => {
+  assert.equal(categoryLabel("test"), "Practice. Nothing runs on your Mac.");
+  assert.equal(categoryLabel("edit"), "Edits a file in the project");
+  assert.equal(categoryLabel("shell"), "Unrecognised request");
+  assert.equal(categoryLabel(undefined), "Unrecognised request");
+});
 
 test("parseRequest accepts a complete request and rejects the rest", () => {
   const req = {
@@ -548,6 +704,7 @@ test("parseRequest accepts a complete request and rejects the rest", () => {
     { ...req, sid: undefined },
   ];
   for (const b of bad) assert.throws(() => parseRequest(JSON.stringify(b)), JSON.stringify(b));
+  assert.equal(parseRequest(JSON.stringify({ ...req, cat: "test" })).cat, "test");
   assert.throws(() => parseRequest("null"));
   assert.throws(() => parseRequest("not json"));
 });

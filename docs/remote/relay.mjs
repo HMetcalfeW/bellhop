@@ -425,6 +425,8 @@ const CATEGORY_LABELS = {
   edit: "Edits a file in the project",
   read: "Reads a file in the project",
   net: "Uses the network or an outside tool",
+  // The Mac's practice request, sent before it turns on approvals. It runs nothing.
+  test: "Practice. Nothing runs on your Mac.",
 };
 
 export function categoryLabel(cat) {
@@ -577,12 +579,43 @@ const addPairing = (record) => dbRun("readwrite", (s) => s.add(record));
 const allPairings = () => dbRun("readonly", (s) => s.getAll());
 const forgetPairing = (pid) => dbRun("readwrite", (s) => s.delete(pid));
 
-export function showNtfySteps({ server, topics }, $, copy = (value) => navigator.clipboard.writeText(value)) {
+// Which ntfy steps suit this phone. A server with a path has no ntfy:// link and the manual steps
+// need both lists. An iPad that asks for the desktop site sends a Mac user agent: it gets both lists.
+export function ntfyPlatform(userAgent, server) {
+  let url;
+  try {
+    url = new URL(server);
+  } catch {
+    return "both";
+  }
+  if (url.pathname !== "/") return "both";
+  const ua = String(userAgent ?? "");
+  if (/iPhone|iPad|iPod/.test(ua)) return "iphone";
+  if (/Android/.test(ua)) return "android";
+  return "both";
+}
+
+const COPY_LABELS = { server: "Copy Server", topic: "Copy Topic" };
+
+export function showNtfySteps(
+  { server, topics }, $, copy = (value) => navigator.clipboard.writeText(value),
+  userAgent = globalThis.navigator?.userAgent ?? "",
+) {
   const url = new URL(server);
+  const platform = ntfyPlatform(userAgent, server);
+  const both = platform === "both";
+  $("steps-iphone").hidden = platform === "android";
+  $("steps-android").hidden = platform === "iphone";
+  $("head-iphone").hidden = !both;
+  $("head-android").hidden = !both;
+  // Only a non-default server needs "Use another server" on iPhone.
+  $("ios-server").hidden = server === DEFAULT_SERVER;
+
   const shortcut = $("ntfy-shortcut");
   const link = $("ntfy-subscribe");
-  // The ntfy app link uses a host and topic. Use the manual fields for a reverse proxy path.
+  // The ntfy app link uses a host and topic. Use the manual steps for a reverse proxy path.
   shortcut.hidden = url.pathname !== "/";
+  $("android-manual").hidden = !shortcut.hidden;
   if (shortcut.hidden) link.removeAttribute("href");
   else link.href = `ntfy://${url.host}/${topics.alert}`;
 
@@ -590,14 +623,14 @@ export function showNtfySteps({ server, topics }, $, copy = (value) => navigator
     const field = $(`${name}-field`);
     const button = $(`copy-${name}`);
     field.value = value;
-    button.textContent = `Copy ${name}`;
+    button.textContent = COPY_LABELS[name];
     button.onclick = async () => {
       try {
         await copy(value);
         button.textContent = "Copied";
       } catch {
         field.select();
-        button.textContent = "Select and copy";
+        button.textContent = "Select and Copy";
       }
     };
   }
@@ -605,9 +638,48 @@ export function showNtfySteps({ server, topics }, $, copy = (value) => navigator
   copyField("topic", topics.alert);
 }
 
+// The setup page. Right after pairing it carries the "Saved on this phone" card and the step
+// count; opened later from the list ("Alert setup") it shows the steps alone.
+export function showSetup(record, $, { afterPairing, copy, userAgent } = {}) {
+  $("setup-saved").hidden = !afterPairing;
+  $("setup-step").hidden = !afterPairing;
+  $("setup-later").hidden = !afterPairing;
+  showNtfySteps(record, $, copy, userAgent);
+}
+
+// One "Alert setup" row per paired Mac, from the stored records. A lone Mac needs no suffix.
+export function alertSetupRows(pairings) {
+  return pairings.map((p) => ({
+    pid: p.pid,
+    label: pairings.length > 1 ? `Alert setup (${p.pid.slice(0, 4)})` : "Alert setup",
+  }));
+}
+
+// The pairing screen's states. Only the number state shows digits: the placeholder and the
+// sentence about them appear with the number, never before it.
+const PAIR_VIEWS = {
+  connecting: { step: "", title: "Pairing with your Mac", spinner: true, lead: true, number: false },
+  number: { step: "Step 1 of 2", title: "Check this number", spinner: false, lead: false, number: true },
+  stopped: { step: "", title: "Pairing stopped", spinner: false, lead: false, number: false },
+};
+
+export function showPairView(state, $) {
+  const view = PAIR_VIEWS[state];
+  if (!view) throw new Error("unknown pairing state");
+  $("pair-step").hidden = view.step === "";
+  $("pair-step").textContent = view.step;
+  $("pair-title").textContent = view.title;
+  $("pair-spinner").hidden = !view.spinner;
+  $("pair-lead").hidden = !view.lead;
+  $("sas-code").hidden = !view.number;
+  $("pair-explain").hidden = !view.number;
+  if (!view.number) $("sas-code").textContent = "";
+  $("pair-confirm").hidden = !view.number;
+}
+
 function boot() {
   const $ = (id) => document.getElementById(id);
-  const screens = ["unsupported", "bad-link", "unpaired", "pairing", "list", "request"];
+  const screens = ["unsupported", "bad-link", "unpaired", "pairing", "setup", "list", "request"];
   const show = (name) => {
     for (const id of screens) $(id).hidden = id !== name;
   };
@@ -646,6 +718,13 @@ function boot() {
     return showList(pairings);
   }
 
+  // The steps for this phone: after They Match, and again from "Alert setup" in the list.
+  function openSetup(record, afterPairing) {
+    show("setup");
+    showSetup(record, $, { afterPairing });
+    $("setup-done").onclick = () => go("");
+  }
+
   // ----- pairing (3.3 steps 2-6) -----
   // Nothing is stored until the person confirms that the two numbers match.
 
@@ -654,9 +733,9 @@ function boot() {
 
   async function pair(route) {
     show("pairing");
-    text("sas-code", "......");
+    showPairView("connecting", $);
     text("pair-status", "Pairing...");
-    for (const id of ["pair-retry", "pair-steps", "pair-confirm"]) $(id).hidden = true;
+    $("pair-retry").hidden = true;
 
     const derived = await deriveAll(route.secret);
     route.secret.fill(0);
@@ -665,6 +744,7 @@ function boot() {
 
     const existing = await allPairings().catch(() => []);
     if (!canAddPairing(existing.map((p) => p.pid), derived.pid)) {
+      showPairView("stopped", $);
       text("pair-status", "This Mac is already paired. Remove it first (Forget this Mac), then pair again.");
       return;
     }
@@ -680,15 +760,16 @@ function boot() {
     $("pair-retry").onclick = () => attempt();
 
     const fail = (message) => {
+      showPairView("stopped", $);
       text("pair-status", message);
       $("pair-retry").hidden = !session.canRetry();
     };
     // After the hello nothing is retried: wipe the keys and send the person back to the Mac.
     const interrupted = () => {
       session.interrupt();
-      for (const id of ["pair-confirm", "pair-retry"]) $(id).hidden = true;
-      text("sas-code", "......");
-      text("pair-status", "Pairing interrupted. Start again from your Mac.");
+      $("pair-retry").hidden = true;
+      showPairView("stopped", $);
+      text("pair-status", "Pairing interrupted. On your Mac, click Start Again and scan the new code.");
     };
     const waitFor = async (find) => {
       for (let i = 0; i < PAIR_POLLS; i++) {
@@ -702,11 +783,12 @@ function boot() {
     async function attempt() {
       if (!session.canRetry()) return;
       $("pair-retry").hidden = true;
+      showPairView("connecting", $);
       try {
         text("pair-status", "Waiting for your Mac...");
         const chosen = await waitFor((bodies) => session.takeCommit(link, bodies));
         if (chosen.error === "multiple") return interrupted();
-        if (chosen.error) return fail("Your Mac did not answer. Keep Bellhop's pairing sheet open.");
+        if (chosen.error) return fail("Your Mac did not answer. Keep Bellhop’s Pair Phone screen open on your Mac.");
       } catch {
         return fail("Could not reach the relay.");
       }
@@ -715,13 +797,13 @@ function boot() {
         text("pair-status", "Sending to your Mac...");
         session.markHelloSent();
         await publish(link, link.topics.reply, await sealHello(derived.kEnc, derived.pid, session.publicRaw, session.nPhone));
-        text("pair-status", "Waiting for the code...");
+        text("pair-status", "Waiting for the number...");
         const revealed = await waitFor((bodies) => findReveal(link, session.commit, bodies));
         if (revealed.error) return interrupted();
         const code = await pairingCode(revealed.nMac, session.nPhone, session.publicRaw);
+        showPairView("number", $);
         text("sas-code", `${code.slice(0, 3)} ${code.slice(3)}`);
-        text("pair-status", "Does your Mac show the same number?");
-        $("pair-confirm").hidden = false;
+        text("pair-status", "");
       } catch {
         interrupted();
       }
@@ -735,16 +817,12 @@ function boot() {
       } catch {
         return fail("This Mac is already paired. Remove it first (Forget this Mac), then pair again.");
       }
-      text("pair-status", "Paired. Press Confirm on your Mac too.");
-      showNtfySteps(record, $);
-      $("pair-done").onclick = () => go("");
-      $("pair-steps").hidden = false;
+      openSetup(record, true);
     };
     $("pair-differ").onclick = () => {
       session.interrupt();
-      $("pair-confirm").hidden = true;
-      text("sas-code", "......");
-      text("pair-status", "Cancelled. Nothing was saved. Cancel on your Mac and start again.");
+      showPairView("stopped", $);
+      text("pair-status", "Cancelled. Nothing was saved. On your Mac, click Cancel.");
     };
     await attempt();
   }
@@ -811,6 +889,16 @@ function boot() {
       open.onclick = () => showRequest(pairing, req, pairings);
       li.append(open);
       ul.append(li);
+    }
+    const setup = $("setup-list");
+    setup.replaceChildren();
+    for (const row of alertSetupRows(pairings)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "link";
+      b.textContent = row.label;
+      b.onclick = () => openSetup(pairings.find((p) => p.pid === row.pid), false);
+      setup.append(b);
     }
     const forget = $("forget-list");
     forget.replaceChildren();

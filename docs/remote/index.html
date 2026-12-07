@@ -30,43 +30,72 @@
     <p>Open Bellhop on your Mac and pair again.</p>
   </section>
 
-  <!-- No key on this phone. Nothing can be sent. -->
+  <!-- No key in this browser. Nothing can be sent. A tapped alert may open a browser that did not pair. -->
   <section id="unpaired" hidden>
-    <h2>This phone isn't paired</h2>
-    <p>Pair again from Bellhop on your Mac.</p>
+    <h2>This browser isn’t paired</h2>
+    <p class="muted">If you paired in another browser on this phone, open this page there. Otherwise pair again from Bellhop on your Mac.</p>
   </section>
 
-  <!-- Pairing: comparison code, then the ntfy setup steps (3.3 steps 3, 4, 6). -->
+  <!-- Pairing, step 1 of 2: connecting, then the number to compare (3.3 steps 3, 4, 6). -->
   <section id="pairing" hidden>
-    <h2>Pairing</h2>
-    <p class="muted">Your Mac should show this same number. Nothing is saved until you say they match.</p>
-    <p id="sas-code" class="code" aria-live="polite">......</p>
+    <p id="pair-step" class="eyebrow" hidden></p>
+    <h2 id="pair-title">Pairing with your Mac</h2>
+    <div id="pair-spinner" class="spinner" aria-hidden="true"></div>
+    <p id="pair-lead" class="muted">Keep Bellhop open on your Mac.</p>
+    <p id="sas-code" class="code" aria-live="polite" hidden></p>
+    <p id="pair-explain" class="muted" hidden>Your Mac shows a number too. Tap They Match only if every digit is the same. Nothing is saved until you do.</p>
     <p id="pair-status" class="status" role="status"></p>
-    <button id="pair-retry" type="button" class="btn neutral" hidden>Try again</button>
+    <button id="pair-retry" type="button" class="btn neutral" hidden>Try Again</button>
     <div id="pair-confirm" hidden>
-      <button id="pair-match" type="button" class="btn accent">They match</button>
-      <button id="pair-differ" type="button" class="btn neutral">They differ</button>
+      <button id="pair-match" type="button" class="btn accent">They Match</button>
+      <button id="pair-differ" type="button" class="btn neutral">They Differ</button>
+    </div>
+  </section>
+
+  <!-- Pairing, step 2 of 2, and "Alert setup" from the list later: the steps for this phone. -->
+  <section id="setup" hidden>
+    <p id="setup-saved" class="notice" hidden><strong>Saved on this phone.</strong> Now click <strong>Confirm</strong> on your Mac.</p>
+    <p id="setup-step" class="eyebrow" hidden>Step 2 of 2</p>
+    <h2>Get alerts</h2>
+
+    <div id="steps-iphone">
+      <h3 id="head-iphone" hidden>iPhone</h3>
+      <ol class="steps">
+        <li>Get the free <strong>ntfy</strong> app.
+          <a id="store-ios" class="btn neutral" href="https://apps.apple.com/us/app/ntfy/id1625396347" rel="noopener noreferrer">Open the App Store</a>
+        </li>
+        <li id="ios-server" hidden>
+          In ntfy, turn on <strong>Use another server</strong> and paste this server.
+          <label for="server-field">Server</label>
+          <input id="server-field" class="topic" type="text" readonly value="">
+          <button id="copy-server" type="button" class="btn neutral">Copy Server</button>
+        </li>
+        <li>Copy your Bellhop topic.
+          <label for="topic-field">Topic</label>
+          <input id="topic-field" class="topic" type="text" readonly value="">
+          <button id="copy-topic" type="button" class="btn neutral">Copy Topic</button>
+        </li>
+        <li>In ntfy, tap <strong>+</strong>, paste the topic, tap <strong>Subscribe</strong>.</li>
+        <li>On your Mac, click <strong>Send Test Alert</strong>.</li>
+      </ol>
     </div>
 
-    <div id="pair-steps" hidden>
-      <h3>Get alerts</h3>
+    <div id="steps-android">
+      <h3 id="head-android" hidden>Android</h3>
       <ol class="steps">
-        <li>Install the ntfy app from the App Store or Google Play.</li>
-        <li id="ntfy-shortcut" hidden><a id="ntfy-subscribe" class="btn accent">Subscribe in ntfy on Android</a></li>
-        <li>To subscribe manually on iPhone or Android, add a subscription in ntfy. Choose the option to use a different server when needed, then enter the server URL and topic below.</li>
-        <li>
-          <label for="server-field">Server URL</label>
-          <input id="server-field" class="topic" type="text" readonly value="">
-          <button id="copy-server" type="button" class="btn neutral">Copy server</button>
+        <li>Get the free <strong>ntfy</strong> app.
+          <a id="store-android" class="btn neutral" href="https://play.google.com/store/apps/details?id=io.heckel.ntfy" rel="noopener noreferrer">Open Google Play</a>
         </li>
-        <li>
-          <label for="topic-field">Alert topic</label>
-          <input id="topic-field" class="topic" type="text" readonly value="">
-          <button id="copy-topic" type="button" class="btn neutral">Copy topic</button>
+        <li id="ntfy-shortcut" hidden>Subscribe to your Bellhop topic.
+          <a id="ntfy-subscribe" class="btn accent">Subscribe in ntfy</a>
         </li>
+        <li id="android-manual" hidden>This server has no one-tap link. In ntfy, tap <strong>+</strong>, turn on <strong>Use another server</strong>, then paste the server and topic from the iPhone steps.</li>
+        <li>On your Mac, click <strong>Send Test Alert</strong>.</li>
       </ol>
-      <button id="pair-done" type="button" class="btn neutral">Done</button>
     </div>
+
+    <button id="setup-done" type="button" class="btn neutral">Done</button>
+    <p id="setup-later" class="muted">You can see these steps again later under Alert setup.</p>
   </section>
 
   <!-- List mode: pending requests, or none. Also the target of a bookmark. -->
@@ -76,6 +105,7 @@
     <ul id="pending" class="rows"></ul>
     <p id="list-empty" class="muted" hidden>Nothing is waiting. Requests appear here when an agent asks.</p>
     <button id="list-refresh" type="button" class="btn neutral">Refresh</button>
+    <div id="setup-list" class="forget"></div>
     <div id="forget-list" class="forget"></div>
   </section>
 

@@ -41,6 +41,34 @@ p { margin: 0 0 12px; }
 .muted { color: var(--muted); }
 .status { color: var(--muted); min-height: 1.4em; }
 
+.eyebrow {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.notice {
+  margin: 0 0 20px;
+  padding: 14px 16px;
+  border: 1.5px solid var(--fg);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+.spinner {
+  width: 28px;
+  height: 28px;
+  margin: 20px auto;
+  border: 3px solid var(--neutral);
+  border-top-color: var(--fg);
+  border-radius: 50%;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
 .code {
   font: 600 48px/1.1 ui-monospace, SFMono-Regular, Menlo, monospace;
   letter-spacing: 0.08em;
@@ -105,6 +133,7 @@ p { margin: 0 0 12px; }
 
 .steps { padding-left: 1.3em; margin: 0 0 16px; }
 .steps li { margin-bottom: 16px; }
+label { display: block; margin-top: 10px; color: var(--muted); font-size: 15px; }
 
 .topic {
   display: block;
@@ -142,4 +171,5 @@ p { margin: 0 0 12px; }
 
 @media (prefers-reduced-motion: no-preference) {
   .btn, .row { transition: opacity 0.15s; }
+  .spinner { animation: spin 0.9s linear infinite; }
 }
