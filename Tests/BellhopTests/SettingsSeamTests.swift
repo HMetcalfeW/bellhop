@@ -23,8 +23,9 @@ private let sampleActions: [SettingsAction] = [
     }
 
     @Test(arguments: sampleActions, [1, 2, 3])
-    func aSettingsTargetPerformsAtAnyClickCount(action: SettingsAction, count: Int) {
-        #expect(click(.settings(action), count: count) == .perform(.settings(action)))
+    func aSettingsTargetTakesOneClickAndOnlyAPlayRepeats(action: SettingsAction, count: Int) {
+        let expected: ClickAction = count == 1 || action.survivesRepeatedClicks ? .perform(.settings(action)) : .none
+        #expect(click(.settings(action), count: count) == expected)
     }
 
     @Test(arguments: sampleActions)
@@ -109,10 +110,20 @@ private let sampleActions: [SettingsAction] = [
         return store
     }
 
-    @Test func settingsBodyIsTheExpandedWidthByNotchPlusLayoutHeight() {
+    @Test func settingsBodyIsTheExpandedWidthByNotchPlusThePagesHeight() {
+        let routes: [(SettingsRoute?, CGFloat)] = [
+            (.root, SettingsLayout.compact), (.hooks, SettingsLayout.compact), (.general, SettingsLayout.compact),
+            (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
+            (.picker(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
+            (.clip(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
+        ]
         for n in notches {
-            let body = Metrics.bodySize(.expanded, ui(n, settings: true), [], [])
-            #expect(body == CGSize(width: Metrics.expandedWidth, height: n.height + SettingsLayout.height))
+            for (route, height) in routes {
+                let ui = ui(n, settings: true)
+                ui.settingsModel = SettingsModel.demo(route: route ?? .root)
+                let body = Metrics.bodySize(.expanded, ui, [], [])
+                #expect(body == CGSize(width: Metrics.expandedWidth, height: n.height + height), "\(String(describing: route))")
+            }
         }
     }
 
@@ -132,6 +143,7 @@ private let sampleActions: [SettingsAction] = [
     @Test func settingsBodyDoesNotDependOnSessionsOrHistory() {
         for n in notches {
             let empty = Metrics.bodySize(.expanded, ui(n, settings: true), [], [])
+            #expect(empty.height == n.height + SettingsLayout.compact, "no model: the root's height")
             for count in [0, 1, 12] {
                 let ss = sessions(count).ordered
                 let hist = Metrics.historyShown(
@@ -190,7 +202,10 @@ private let sampleActions: [SettingsAction] = [
 
         init(enabled: Bool = true) {
             _ = TestEnv.support
-            let controller = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }), history: HistoryStore(preview: []))
+            let controller = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                              history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            controller.runHooks = { _, _ in }
+            controller.general = fakeGeneralControls()
             self.controller = controller
             // No wall-clock timer closes the island here (a peek fuse is 3-6 s): a slow machine would fire it mid-test.
             controller.scheduleClose = { _, _ in }

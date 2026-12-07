@@ -334,24 +334,32 @@ extension Snapshot {
     /// then the kit sheet: every piece of the settings kit once.
     @MainActor static func writeSettingsShots(_ out: URL) {
         for shot in SettingsDemoState.allCases {
-            let ui = IslandUI()
-            ui.notch = CGSize(width: 200, height: 37)
-            ui.mode = .expanded
-            ui.hovered = shot.hover.map { .settings($0) }
-            let frame = SettingsView.bodySize(notch: ui.notch)
-            let w: CGFloat = 760
-            let h = frame.height + 60
-            let view = ZStack(alignment: .top) {
-                Backdrop().frame(width: w, height: h)
-                SettingsIslandFrame(model: SettingsModel.demo(shot), ui: ui)
-                    .frame(width: w, height: h, alignment: .top)
-            }
-            .frame(width: w, height: h)
-            .environment(\.colorScheme, .dark)
-            .environment(\.bellhopSnapshot, true)
-            write(view, out.appendingPathComponent("\(shot.fileName).png"))
+            writeSettingsShot(SettingsModel.demo(shot), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
+        }
+        for shot in SettingsMenuDemoState.allCases {
+            writeSettingsShot(SettingsModel.demo(shot), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
+    }
+
+    /// One settings page in the island's surface at its own height, over the fake menu bar.
+    @MainActor private static func writeSettingsShot(_ model: SettingsModel, hover: SettingsAction?, to url: URL) {
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 200, height: 37)
+        ui.mode = .expanded
+        ui.hovered = hover.map { .settings($0) }
+        let frame = SettingsView.bodySize(notch: ui.notch, route: model.route)
+        let w: CGFloat = 760
+        let h = frame.height + 60
+        let view = ZStack(alignment: .top) {
+            Backdrop().frame(width: w, height: h)
+            SettingsIslandFrame(model: model, ui: ui)
+                .frame(width: w, height: h, alignment: .top)
+        }
+        .frame(width: w, height: h)
+        .environment(\.colorScheme, .dark)
+        .environment(\.bellhopSnapshot, true)
+        write(view, url)
     }
 }
 

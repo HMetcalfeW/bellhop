@@ -169,28 +169,31 @@ private final class Rig {
 // MARK: - Navigation
 
 @Suite struct SettingsNavigationTests {
-    @Test func openShowsMainAndEmitsSetOpenOnce() {
+    @Test func openShowsTheRootAndEmitsSetOpenOnce() {
         let rig = Rig()
         rig.model.perform(.open)
-        #expect(rig.model.route == .main)
+        #expect(rig.model.route == .root)
         #expect(rig.model.isShown)
-        #expect(rig.effects.list == [.setOpen(true)])
+        #expect(rig.effects.list == [.setOpen(true), .refreshHookStatus])
         rig.model.perform(.open)
-        #expect(rig.effects.list == [.setOpen(true)])
+        #expect(rig.effects.list == [.setOpen(true), .refreshHookStatus])
     }
 
     @Test func editSlotThenBackAtEachLevel() {
         let rig = Rig()
         rig.model.perform(.open)
+        rig.model.perform(.openPage(.sounds))
         rig.model.perform(.editSlot(codexFinished))
         #expect(rig.model.route == .picker(codexFinished))
         rig.model.perform(.back)
         #expect(rig.model.route == .main)
-        #expect(rig.effects.list == [.setOpen(true)])
+        rig.model.perform(.back)
+        #expect(rig.model.route == .root)
+        #expect(rig.effects.list == [.setOpen(true), .refreshHookStatus])
         rig.model.perform(.back)
         #expect(rig.model.route == nil)
         #expect(!rig.model.isShown)
-        #expect(rig.effects.list == [.setOpen(true), .setOpen(false)])
+        #expect(rig.effects.list == [.setOpen(true), .refreshHookStatus, .setOpen(false)])
     }
 
     @Test func backWithNothingOpenDoesNothing() {
@@ -208,7 +211,7 @@ private final class Rig {
         #expect(!rig.model.isShown)
         rig.model.perform(.open)
         #expect(rig.model.route == .picker(codexFinished))
-        #expect(rig.effects.list == [.setOpen(true)])
+        #expect(rig.effects.list.suffix(2) == [.setOpen(true), .refreshHookStatus])
     }
 
     @Test func routeChangeClearsTheField() {

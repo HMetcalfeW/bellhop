@@ -55,6 +55,8 @@ final class CodexHooks {
     private(set) var state: CodexHookState = .unknown
     /// Called after `state` changes.
     var onChange: (() -> Void)?
+    /// Called once when an install or uninstall command ends, whatever state it leaves.
+    var onFinish: (() -> Void)?
 
     private let runner: Runner
     private let binary: String
@@ -130,6 +132,7 @@ final class CodexHooks {
             self.lastRefresh = self.now()  // the exit code is a full status check
             self.mentionedAtLastCheck = nil
             self.publish(CodexHookState(exitCode: code), ifCurrent: mine)
+            self.onFinish?()
         }
     }
 
@@ -140,11 +143,12 @@ final class CodexHooks {
         runner(binary, ["codex-uninstall"]) { [weak self] code, _ in
             guard let self else { return }
             self.operations -= 1
-            guard code == 0 else {
+            if code == 0 {
+                self.refresh(force: true)
+            } else {
                 self.publish(.error, ifCurrent: mine)
-                return
             }
-            self.refresh(force: true)
+            self.onFinish?()
         }
     }
 

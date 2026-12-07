@@ -24,7 +24,9 @@ import Testing
         #expect(KeyPolicy.action(keyCode: 29, characters: "0") == .none)
         #expect(KeyPolicy.action(keyCode: 0, characters: "a") == .none)
         #expect(KeyPolicy.action(keyCode: 11, characters: "B") == .none)
-        #expect(KeyPolicy.action(keyCode: 49, characters: " ") == .none)
+        #expect(KeyPolicy.action(keyCode: 49, characters: " ") == .space, "Space is settings' key; the list ignores it")
+        #expect(KeyPolicy.action(keyCode: 123, characters: nil) == .left)
+        #expect(KeyPolicy.action(keyCode: 124, characters: nil) == .right)
         #expect(KeyPolicy.action(keyCode: 18, characters: nil) == .none)
         #expect(KeyPolicy.action(keyCode: 18, characters: "") == .none)
         #expect(KeyPolicy.action(keyCode: 18, characters: "12") == .none)
@@ -200,7 +202,7 @@ private struct Rig {
         controller.scheduleClose = { _, _ in }
         controller.runHooks = { command, completion in
             hookRuns.value.append(command)
-            pending.value.append(completion)
+            pending.value.append { completion(0, "") }
         }
         controller.presentSettingsMenu = { menus.value.append($0) }
         // Expanded, as a click would leave it.

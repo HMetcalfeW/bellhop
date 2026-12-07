@@ -105,11 +105,26 @@ Bellhop also follows Codex (the VS Code extension and the bundled CLI):
 exits 3 until you do. The right-click menu shows the same status and can install or remove them.
 
 Right-click (or control-click) the island for: Claude Code and Codex hooks, Play Sounds, open on
-hover, Open at Login, Quit. The gear in the open header opens the sound settings instead.
+hover, Open at Login, Quit. The gear in the open header opens the settings menu instead.
+
+### Settings
+
+Click the gear in the open header and the island turns into the settings menu: four rows, each a
+page of its own.
+
+- **Sounds** is the sound grid below.
+- **Hooks** shows Claude Code and Codex, each with a switch. Turning one on installs its hooks;
+  turning one off asks first, in the page, and says what stops working. A line under the name says
+  whether the hooks are whole, need repair or failed, with a Repair button when they do.
+- **General** has Open at Login, Open on hover and Keep history open (the history list starts open
+  each time the island opens).
+- **About** shows the version, links to the GitHub page and the license, and quits Bellhop.
+
+A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
 
 ### Sounds
 
-Click the gear in the open header and the island turns into the sound settings. A grid sets the
+Sounds is the first row of the menu. A grid sets the
 sound for every agent (Claude Code, Codex, other) and moment, with a Play button on each row, a
 Play Sounds switch, and one volume strip:
 
@@ -152,8 +167,8 @@ Apple offers these previews to promote its store, and keeping a trimmed one as a
 sound is outside what its terms describe. Clips made from them are marked "Apple Music preview"
 beside the sound's name and are for personal use only.
 
-Mute everything from the right-click menu (Play Sounds). Esc closes the settings with the island,
-and the island keeps your place if the pointer strays: you return to the same page and clip.
+Mute everything from the right-click menu (Play Sounds). Closing the island keeps your place in
+the settings: you return to the same page and clip.
 
 ### Keyboard
 
@@ -161,6 +176,11 @@ Control-Option-B opens and closes the island from anywhere (no Accessibility per
 needed). While it is open: **Esc** closes, **↑ ↓** move the highlight, **Return** jumps to
 (or resumes) the highlighted row, and **1** to **9** jump straight to the nth live session.
 An island opened by hover never takes the keyboard.
+
+In the settings, **Esc** or **←** goes back one level (a focused search field gives up its focus
+first, and an open "turn off hooks?" question closes), **↑ ↓** move through the rows and scroll them
+into view, **Return** opens a row or presses its switch (**→** on rows with a chevron), and **Space** does what Return
+does, except that on a sound slot it plays the sound. Digits and Delete do nothing there.
 
 ## How it works
 

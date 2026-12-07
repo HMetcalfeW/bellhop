@@ -40,6 +40,8 @@ enum Motion {
     static let contentInScale: CGFloat = 0.97
     static let contentInOffset: CGFloat = -4
     static let contentOutDuration: Double = 0.08
+    /// How far a settings page moves as it leaves or arrives.
+    static let pageShift: CGFloat = 12
     static let rowStagger: Double = 0.018
     static let rowStaggerLast = 5
     static let rowFade: Double = 0.16
