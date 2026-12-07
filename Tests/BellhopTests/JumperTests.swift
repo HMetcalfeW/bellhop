@@ -33,6 +33,7 @@ final class JumpRecorder {
             codexBinary: { self.codex },
             gitRoot: { self.roots[$0] },
             log: { self.logs.append($0) },
+            findLiveCodex: { session, done in done(CodexTerminals.jumpMatch(for: session, sources: codexProcessFixture([]))) },
             trace: { self.traces.append($0) }
         )
     }
@@ -42,6 +43,11 @@ final class JumpRecorder {
     func finishRun(_ index: Int, code: Int32 = 0, output: String = "") {
         runCompletions[index]?(code, output)
     }
+}
+
+func codexProcessFixture(_ processes: [CodexTerminals.Proc]?) -> CodexTerminals.Sources {
+    CodexTerminals.Sources(processes: { processes }, parents: { [:] }, appBundle: { _ in nil },
+                           environment: { _ in ["__CFBundleIdentifier": "com.apple.Terminal"] })
 }
 
 private func live(_ id: String = "019a-b", agent: String = "claude", cwd: String = "/work/app",
@@ -294,8 +300,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
     @Test func codexSessionWithATtyAndNoTUIOffersResumeInsteadOfActivatingTerminal() {
         let rec = JumpRecorder()
-        var io = rec.io
-        io.locateCodex = { _, _, _, done in done(nil) }  // no TUI: never the machine's real process table
+        let io = rec.io
         var s = live("019a-b", agent: "codex", tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"])
         s.originator = "codex-tui"
         var outcomes: [JumpIssue?] = []
@@ -312,11 +317,38 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         }
         #expect(rec.runs.count == 1)
         #expect(rec.runs[0].exe == "/usr/bin/osascript")
-        #expect(rec.runs[0].args[1].contains(#"tty of t is "/dev/ttys001""#))
+        #expect(rec.runs[0].args[1].contains(#"tty of tab tabNumber of targetWindow is "/dev/ttys001""#))
         #expect(rec.apps.isEmpty)  // nothing happens until the script answers
         rec.finishRun(0, output: "true\n")
         #expect(rec.apps.isEmpty)
         #expect(outcomes == [nil])
+    }
+
+    @Test func terminalScriptChecksTheFrontWindowAndSelectedTTYAfterRequestingFocus() throws {
+        let script = Jumper.terminalScript("ttys004")
+        let select = try #require(script.range(of: "set selected tab of targetWindow to tab tabNumber of targetWindow"))
+        let verify = try #require(script.range(of: "if frontmost and frontmost of targetWindow"))
+        let success = try #require(script.range(of: #"if tty of selected tab of targetWindow is "/dev/ttys004" then return true"#))
+        #expect(select.upperBound < verify.lowerBound && verify.upperBound < success.lowerBound)
+        #expect(script.components(separatedBy: "return true").count == 2)
+    }
+
+    @Test func iTermScriptChecksTheFrontWindowAndCurrentSessionTTYAfterRequestingFocus() throws {
+        let script = Jumper.itermScript("ttys004")
+        let activation = try #require(script.range(of: "activate"))
+        let verify = try #require(script.range(of: "if frontmost and (exists current window)"))
+        let success = try #require(script.range(of: #"if tty of current session of current window is "/dev/ttys004" then return true"#))
+        #expect(activation.upperBound < verify.lowerBound && verify.upperBound < success.lowerBound)
+        #expect(script.components(separatedBy: "return true").count == 2)
+    }
+
+    @Test func iTermFocusMissActivatesTheAppAndReportsTheTabUnavailable() {
+        let rec = JumpRecorder()
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(tty: "ttys001", env: ["TERM_PROGRAM": "iTerm.app"]), io: rec.io) { outcomes.append($0) }
+        rec.finishRun(0, output: "false\n")
+        #expect(outcomes == [.tabUnavailable])
+        #expect(rec.apps.map(\.bundle) == ["com.googlecode.iterm2"])
     }
 
     @Test func terminalTabNotFoundFallsBackToActivatingTheApp() {
@@ -329,6 +361,20 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(outcomes == [.tabUnavailable])
         #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
         #expect(rec.apps[0].urls.isEmpty)
+    }
+
+    @Test func aFailedTabSelectionFinishesAfterTheFallbackActivation() throws {
+        let rec = JumpRecorder()
+        var io = rec.io
+        var activate: ((Bool) -> Void)?
+        io.openApp = { _, _, done in activate = done }
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(tty: "ttys001", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: io) { outcomes.append($0) }
+        rec.finishRun(0, output: "false\n")
+        #expect(outcomes.isEmpty)
+        let didActivate = try #require(activate)
+        didActivate(true)
+        #expect(outcomes == [.tabUnavailable])
     }
 
     @Test func automationDenialHasItsOwnRecovery() {

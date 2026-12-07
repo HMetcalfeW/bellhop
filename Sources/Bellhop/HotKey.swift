@@ -81,55 +81,187 @@ enum KeyPolicy {
     }
 }
 
-/// A global hot key through Carbon's `RegisterEventHotKey`, which needs no permission.
-final class HotKey {
-    /// The one place the combination is defined: control-option-B (Chrome and Safari use
-    /// option-command-B for bookmarks).
-    static let keyCode = UInt32(kVK_ANSI_B)
-    static let modifiers = UInt32(controlKey | optionKey)
+/// `SessionStore.ordered` sorts waiting sessions by start time and ID.
+struct WaitingSessionCycle {
+    private var previous: (startedAt: Date, id: String)?
 
-    private let action: () -> Void
-    private var hotKeyRef: EventHotKeyRef?
-    private var handlerRef: EventHandlerRef?
+    mutating func next(in ordered: [AgentSession]) -> AgentSession? {
+        let waiting = ordered.filter { $0.phase == .attention }
+        let next: AgentSession?
+        if let previous, let index = waiting.firstIndex(where: { $0.id == previous.id }) {
+            next = index + 1 < waiting.count ? waiting[index + 1] : waiting.first
+        } else if let previous {
+            next = waiting.first { ($0.startedAt, $0.id) > previous } ?? waiting.first
+        } else {
+            next = waiting.first
+        }
+        if let next { previous = (next.startedAt, next.id) }
+        return next
+    }
+}
 
-    init(action: @escaping () -> Void) {
-        self.action = action
+struct HotKeyCombination: Equatable {
+    let keyCode: UInt32
+    let modifiers: UInt32
+}
+
+enum WaitingShortcut: String, CaseIterable {
+    case controlOptionJ
+    case controlOptionShiftJ
+    case off
+
+    static let standard: Self = .controlOptionJ
+    static let preferenceKey = "waitingShortcut"
+
+    var combination: HotKeyCombination? {
+        switch self {
+        case .controlOptionJ: HotKeyCombination(keyCode: UInt32(kVK_ANSI_J), modifiers: HotKey.modifiers)
+        case .controlOptionShiftJ:
+            HotKeyCombination(keyCode: UInt32(kVK_ANSI_J), modifiers: HotKey.modifiers | UInt32(shiftKey))
+        case .off: nil
+        }
     }
 
-    deinit { unregister() }
+    static func preference(in defaults: UserDefaults) -> Self {
+        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .standard
+    }
 
-    /// Returns whether the combination is now ours (another app may already hold it).
-    @discardableResult
-    func register() -> Bool {
-        guard hotKeyRef == nil else { return true }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let installed = InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return OSStatus(eventNotHandledErr) }
-                Unmanaged<HotKey>.fromOpaque(userData).takeUnretainedValue().action()
-                return noErr
-            },
-            1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handlerRef
-        )
-        guard installed == noErr else {
-            NSLog("Bellhop: hot key handler failed (\(installed))")
-            return false
-        }
-        let id = EventHotKeyID(signature: OSType(0x42_48_4F_50), id: 1)  // "BHOP"
-        let status = RegisterEventHotKey(Self.keyCode, Self.modifiers, id, GetApplicationEventTarget(), 0, &hotKeyRef)
+    func save(in defaults: UserDefaults) {
+        defaults.set(rawValue, forKey: Self.preferenceKey)
+    }
+}
+
+struct ShortcutSettings: Equatable {
+    var openIslandAvailable = true
+    var waiting: WaitingShortcut = .standard
+    var unavailable: WaitingShortcut?
+}
+
+/// Global hot keys through Carbon's `RegisterEventHotKey`, which needs no permission.
+final class HotKey {
+    /// Control-Option-B (Chrome and Safari use Option-Command-B for bookmarks).
+    static let keyCode = UInt32(kVK_ANSI_B)
+    static let modifiers = UInt32(controlKey | optionKey)
+    static let signature: OSType = 0x42_48_4F_50  // "BHOP"
+    private static let openIsland = HotKeyCombination(keyCode: keyCode, modifiers: modifiers)
+
+    typealias Register = (HotKeyCombination, EventHotKeyID) -> (() -> Void)?
+
+    private struct Registration {
+        let id: UInt32
+        let unregister: () -> Void
+    }
+
+    private let defaults: UserDefaults
+    private let register: Register
+    private let open: () -> Void
+    private let jump: () -> Void
+    private var islandKey: Registration?
+    private var waitingKey: Registration?
+    private var handlerRef: EventHandlerRef?
+    private var canRegister = false
+    private var nextID: UInt32 = 0
+    private(set) var settings = ShortcutSettings(openIslandAvailable: false, waiting: .off)
+
+    init(defaults: UserDefaults = .standard, register: @escaping Register = HotKey.registerWithCarbon,
+         open: @escaping () -> Void, jump: @escaping () -> Void) {
+        self.defaults = defaults
+        self.register = register
+        self.open = open
+        self.jump = jump
+    }
+
+    deinit {
+        waitingKey?.unregister()
+        islandKey?.unregister()
+        if let handlerRef { RemoveEventHandler(handlerRef) }
+    }
+
+    func start() {
+        let status = installHandler()
         guard status == noErr else {
-            NSLog("Bellhop: hot key unavailable (\(status))")
-            unregister()
+            NSLog("Bellhop: hot key handler failed (\(status))")
+            let saved = WaitingShortcut.preference(in: defaults)
+            settings.unavailable = saved == .off ? nil : saved
+            return
+        }
+        registerSavedShortcuts()
+    }
+
+    func registerSavedShortcuts() {
+        canRegister = true
+        if islandKey == nil { islandKey = add(Self.openIsland) }
+        settings.openIslandAvailable = islandKey != nil
+        _ = setWaiting(WaitingShortcut.preference(in: defaults))
+    }
+
+    @discardableResult
+    func setWaiting(_ shortcut: WaitingShortcut) -> ShortcutSettings {
+        if shortcut != settings.waiting {
+            var newKey: Registration?
+            if let combination = shortcut.combination {
+                guard canRegister, let registered = add(combination) else {
+                    settings.unavailable = shortcut
+                    return settings
+                }
+                newKey = registered
+            }
+            waitingKey?.unregister()
+            waitingKey = newKey
+            settings.waiting = shortcut
+        }
+        settings.unavailable = nil
+        shortcut.save(in: defaults)
+        return settings
+    }
+
+    @discardableResult
+    func dispatch(_ id: EventHotKeyID) -> Bool {
+        guard id.signature == Self.signature else { return false }
+        if id.id == islandKey?.id {
+            open()
+        } else if id.id == waitingKey?.id {
+            jump()
+        } else {
             return false
         }
         return true
     }
 
-    func unregister() {
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
-        if let handlerRef { RemoveEventHandler(handlerRef) }
-        hotKeyRef = nil
-        handlerRef = nil
+    private func add(_ combination: HotKeyCombination) -> Registration? {
+        nextID &+= 1
+        let id = EventHotKeyID(signature: Self.signature, id: nextID)
+        guard let unregister = register(combination, id) else { return nil }
+        return Registration(id: id.id, unregister: unregister)
+    }
+
+    private func installHandler() -> OSStatus {
+        if handlerRef != nil { return noErr }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        return InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                var id = EventHotKeyID()
+                let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                               EventParamType(typeEventHotKeyID), nil,
+                                               MemoryLayout<EventHotKeyID>.size, nil, &id)
+                guard status == noErr,
+                      Unmanaged<HotKey>.fromOpaque(userData).takeUnretainedValue().dispatch(id)
+                else { return OSStatus(eventNotHandledErr) }
+                return noErr
+            },
+            1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handlerRef
+        )
+    }
+
+    private static func registerWithCarbon(_ combination: HotKeyCombination, _ id: EventHotKeyID) -> (() -> Void)? {
+        var key: EventHotKeyRef?
+        let status = RegisterEventHotKey(combination.keyCode, combination.modifiers, id, GetApplicationEventTarget(), 0, &key)
+        guard status == noErr, let key else {
+            NSLog("Bellhop: hot key unavailable (\(status))")
+            return nil
+        }
+        return { UnregisterEventHotKey(key) }
     }
 }

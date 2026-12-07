@@ -77,7 +77,54 @@ struct PendingSubagent: Equatable {
     var background = false
 }
 
+private struct AttentionTool: Hashable {
+    var id: String?
+    let name: String
+    let inputDigest: String?
+
+    init(_ event: [String: Any]) {
+        id = (event["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        name = event["tool_name"] as? String ?? ""
+        inputDigest = (event["tool_input"] as? [String: Any]).flatMap(canonicalDigest)
+    }
+
+    func matchesInput(of other: AttentionTool) -> Bool {
+        (name.isEmpty || other.name.isEmpty || name == other.name)
+            && (inputDigest == nil || other.inputDigest == nil || inputDigest == other.inputDigest)
+    }
+}
+
+private struct PendingAttention: Equatable {
+    let agentID: String?
+    var tool: AttentionTool?
+    var attention: Attention
+    var at: Date = .distantPast
+    var possibleToolIDs: Set<String>?
+}
+
+private struct AttentionToolEvent: Equatable {
+    let agentID: String?
+    let tool: AttentionTool
+    let at: Date
+}
+
 struct AgentSession: Identifiable, Equatable {
+    enum OvertakenEvent {
+        case ignored, orderingOnly, applied
+    }
+
+    struct SuspendedAttention {
+        fileprivate var shadow: AgentSession
+
+        mutating func observe(_ name: String, _ event: [String: Any], at ts: Date) {
+            if ts < shadow.updatedAt {
+                _ = shadow.applyOvertakenAttention(name, event, at: ts)
+            } else {
+                shadow.apply(name, event, at: ts)
+            }
+        }
+    }
+
     let id: String
     var agent = "claude"
     var cwd = ""
@@ -92,23 +139,32 @@ struct AgentSession: Identifiable, Equatable {
     /// The directory a Codex TUI was launched in, from its rollout's `session_meta`; nil until read.
     /// `cwd` follows the agent into other directories, the TUI's own never moves.
     var launchCwd: String?
+    /// Set on a deferred jump's snapshot if the metadata still hasn't arrived at dispatch.
+    var jumpMetadataPending = false
     var pid: Int32 = 0
     var tty: String?
     var env: [String: String] = [:]
-    /// What the session shows. Equals `basePhase`, except a main thread that has yielded
-    /// (`.yourTurn`/`.idle`) with subagents still running shows `.working`.
+    /// Outstanding requests take priority, then the main thread and running subagents.
     var phase: Phase = .idle
     /// What the main thread's own events say, before subagents are taken into account.
     private(set) var basePhase: Phase = .idle
     /// Foreground `Agent`/`Task` calls the main thread has started and not yet seen finish.
     var awaitedAgentCalls: Set<String> = []
-    /// The phase to go back to when the subagent that raised `attention` clears it.
-    private var phaseBeforeSubagentAttention: Phase?
+    private var pendingAttention: [PendingAttention] = []
+    /// PreToolUse supplies IDs that Claude's PermissionRequest payload omits.
+    private var activeAttentionTools: [AttentionToolEvent] = []
+    private var finishedAttentionTools: [AttentionToolEvent] = []
+    private var attentionResetAt: Date = .distantPast
+    private var attentionResetByOrigin: [String?: Date] = [:]
+
     var attention: Attention? {
-        didSet { if attention == nil { attentionFrom = nil } }
+        get { pendingAttention.last?.attention }
+        set {
+            pendingAttention = newValue.map { [PendingAttention(agentID: nil, attention: $0)] } ?? []
+        }
     }
     /// The subagent that raised `attention`, nil when the main thread did.
-    var attentionFrom: String?
+    var attentionFrom: String? { pendingAttention.last?.agentID }
     var tool: ToolActivity?
     var subagents: [Subagent] = []
     var shells: [BackgroundShell] = []
@@ -122,14 +178,16 @@ struct AgentSession: Identifiable, Equatable {
     /// The open pull request for `checkout`'s branch, derived by the store.
     var pullRequest: PullRequest?
     var startedAt: Date
+    private(set) var lastSessionStartAt = Date.distantPast
     var updatedAt: Date
     var phaseSince: Date
 
-    init(id: String, at ts: Date) {
+    init(id: String, at ts: Date, followingEnd: Date? = nil) {
         self.id = id
         startedAt = ts
         updatedAt = ts
         phaseSince = ts
+        if let followingEnd { attentionResetAt = followingEnd }
     }
 
     /// The directory a Codex TUI is looked for in: where it was launched, else the event's.
@@ -204,10 +262,14 @@ extension AgentSession {
         settle(at: ts)
     }
 
-    /// Derives `phase` from `basePhase` and the running subagents. A change restarts `phaseSince`.
+    /// A change to the displayed phase restarts `phaseSince`.
     private mutating func settle(at ts: Date) {
         let yielded = basePhase == .yourTurn || basePhase == .idle
-        let shown: Phase = yielded && runningSubagentCount > 0 ? .working : basePhase
+        let shown: Phase = if !pendingAttention.isEmpty {
+            .attention
+        } else {
+            yielded && runningSubagentCount > 0 ? .working : basePhase
+        }
         if shown != phase {
             phase = shown
             phaseSince = ts
@@ -217,6 +279,92 @@ extension AgentSession {
     mutating func apply(_ name: String, _ ev: [String: Any], at ts: Date) {
         reduce(name, ev, at: ts)
         settle(at: ts)
+    }
+
+    /// Tool hooks from independent agents may arrive in a different order from their timestamps.
+    /// Apply their request changes without moving the session's metadata or phase clock backward.
+    mutating func applyOvertakenAttention(_ name: String, _ ev: [String: Any], at ts: Date) -> OvertakenEvent {
+        let before = (pendingAttention, subagents, basePhase, lastSessionStartAt)
+        let agentID = Self.agentID(ev)
+        switch name {
+        case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
+            guard applyToolAttention(name, ev, from: agentID, at: ts) else { return .ignored }
+            if name != "PostToolUse" && name != "PostToolUseFailure",
+               pendingAttention.contains(where: { $0.agentID == agentID && $0.at == ts }) {
+                if let agentID {
+                    if !subagents.contains(where: { $0.id == agentID && $0.lastSeenAt > ts }) {
+                        subagentTool(agentID, ev, ev["tool_name"] as? String ?? "",
+                                     ev["tool_input"] as? [String: Any] ?? [:], at: ts)
+                    }
+                } else if basePhase == .idle {
+                    basePhase = .working
+                }
+            }
+        case "SubagentStop":
+            guard let agentID, ts >= resetTime(for: agentID) else { return .ignored }
+            _ = endSubagent(agentID, at: ts)
+        case "SessionStart" where ev["source"] as? String != "compact":
+            guard ts > lastSessionStartAt else { return .ignored }
+            lastSessionStartAt = ts
+            resetAttention(at: ts)
+        case "UserPromptSubmit", "Stop", "StopFailure", "Interrupt":
+            if let agentID, name == "StopFailure" || name == "Interrupt" {
+                guard ts >= resetTime(for: agentID) else { return .ignored }
+                _ = endSubagent(agentID, at: ts)
+            } else {
+                clearRequests(from: agentID, at: ts)
+            }
+            if agentID == nil, name != "UserPromptSubmit" {
+                if name == "Stop", let tasks = ev["background_tasks"] as? [[String: Any]],
+                   !tasks.contains(where: { Self.taskKind($0) == .subagent }) {
+                    resetAttention(at: ts)
+                } else {
+                    for sub in subagents where !sub.background { clearRequests(from: sub.id, at: ts) }
+                }
+            }
+        default:
+            return .ignored
+        }
+        settle(at: updatedAt)
+        let after = (pendingAttention, subagents, basePhase, lastSessionStartAt)
+        return before == after ? .orderingOnly : .applied
+    }
+
+    func suspendAttention(after end: Date) -> SuspendedAttention? {
+        guard pendingAttention.contains(where: { $0.at > end }) else { return nil }
+        var shadow = self
+        shadow.resetAttention(at: end)
+        shadow.subagents.removeAll { $0.lastSeenAt <= end }
+        shadow.settle(at: updatedAt)
+        return SuspendedAttention(shadow: shadow)
+    }
+
+    mutating func restoreAttention(_ suspended: SuspendedAttention, after start: Date) -> Bool {
+        let shadow = suspended.shadow
+        var recovered: [PendingAttention] = []
+        for request in shadow.pendingAttention where request.at > start && request.at > resetTime(for: request.agentID) {
+            if let tool = request.tool {
+                guard !wasFinished(tool, from: request.agentID, after: request.at),
+                      matchingRequest(tool, from: request.agentID, through: .distantFuture) == nil else { continue }
+            }
+            guard !pendingAttention.contains(request) else { continue }
+            addRequest(request)
+            recovered.append(request)
+        }
+        guard let latest = recovered.last else { return false }
+        let origins = Set(recovered.map(\.agentID))
+        for event in shadow.activeAttentionTools where event.at > start && origins.contains(event.agentID) {
+            guard event.at > resetTime(for: event.agentID),
+                  !wasFinished(event.tool, from: event.agentID, after: event.at) else { continue }
+            noteToolStart(event.tool, from: event.agentID, at: event.at)
+        }
+        for subagent in shadow.subagents where subagent.lastSeenAt > start && origins.contains(subagent.id) {
+            if !subagents.contains(where: { $0.id == subagent.id }) { subagents.append(subagent) }
+        }
+        updatedAt = max(updatedAt, latest.at)
+        if basePhase == .idle { basePhase = .working }
+        settle(at: updatedAt)
+        return true
     }
 
     private mutating func reduce(_ name: String, _ ev: [String: Any], at ts: Date) {
@@ -231,7 +379,8 @@ extension AgentSession {
         case "SessionStart":
             if let t = ev["session_title"] as? String, !t.isEmpty { title = Self.clean(t) }
             if ev["source"] as? String != "compact" {
-                attention = nil
+                lastSessionStartAt = ts
+                resetAttention(at: ts)
                 tool = nil
                 subagents = []
                 shells = []
@@ -245,12 +394,14 @@ extension AgentSession {
                 lastPrompt = Self.clean(p)
                 if firstPrompt == nil, let p = lastPrompt, !p.isEmpty { firstPrompt = p }
             }
-            attention = nil
+            clearRequests(from: agentID, at: ts)
             tool = nil
             awaitedAgentCalls = []
             setPhase(.working, at: ts)
 
         case "PreToolUse":
+            let blocking = Self.blockingAttention(toolName, input)
+            _ = applyToolAttention(name, ev, from: agentID, at: ts)
             if agentID == nil, ["Agent", "Task"].contains(toolName) {
                 notePendingSubagent(input)
                 noteAgentCall(ev, input)
@@ -260,56 +411,30 @@ extension AgentSession {
             }
             if let agentID {
                 subagentTool(agentID, ev, toolName, input, at: ts)
-                if let a = Self.blockingAttention(toolName, input) {
-                    raise(a, from: agentID, at: ts)
-                } else {
-                    clearAttention(raisedBy: agentID, at: ts)
-                }
-            } else if let a = Self.blockingAttention(toolName, input) {
-                attention = a
-                setPhase(.attention, at: ts)
             } else {
-                attention = nil
-                tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input))
-                setPhase(.working, at: ts)
+                if blocking == nil {
+                    tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input))
+                }
+                basePhase = .working
             }
 
         case "PermissionRequest":
-            if let a = Self.blockingAttention(toolName, input) {
-                if attention == nil {
-                    attention = a
-                    noteAttentionOrigin(agentID)
-                }
-            } else {
-                attention = Attention(
-                    kind: .permission,
-                    title: "Allow \(Self.toolLabel(toolName))?",
-                    detail: Self.summarize(toolName, input)
-                )
-                noteAttentionOrigin(agentID)
-            }
-            setPhase(.attention, at: ts)
-
-        case "PostToolUse":
             if let agentID {
                 subagentTool(agentID, ev, toolName, input, at: ts)
-                clearAttention(raisedBy: agentID, at: ts)
             } else {
-                finishAgentCall(ev, toolName)
-                attention = nil
-                setPhase(.working, at: ts)
+                basePhase = .working
             }
+            _ = applyToolAttention(name, ev, from: agentID, at: ts)
 
-        case "PostToolUseFailure":
+        case "PostToolUse", "PostToolUseFailure":
+            _ = applyToolAttention(name, ev, from: agentID, at: ts)
             if let agentID {
                 subagentTool(agentID, ev, toolName, input, at: ts)
-                clearAttention(raisedBy: agentID, at: ts)
             } else {
                 finishAgentCall(ev, toolName)
-                attention = nil
-                if ev["is_interrupt"] as? Bool == true {
+                if name == "PostToolUseFailure", ev["is_interrupt"] as? Bool == true {
                     tool = nil
-                    if ["Agent", "Task"].contains(toolName) { dropForegroundSubagents() }
+                    if ["Agent", "Task"].contains(toolName), awaitedAgentCalls.isEmpty { dropForegroundSubagents(at: ts) }
                     setPhase(.yourTurn, at: ts)
                 } else {
                     setPhase(.working, at: ts)
@@ -322,21 +447,24 @@ extension AgentSession {
 
         case "SubagentStop":
             guard let agentID else { break }
-            subagents.removeAll { $0.id == agentID }
+            _ = endSubagent(agentID, at: ts)
 
         case "Notification":
             let message = Self.clean(ev["message"] as? String ?? "")
             switch ev["notification_type"] as? String ?? "" {
             case "permission_prompt":
-                if phase != .attention {
-                    attention = Attention(kind: .permission, title: message.isEmpty ? "Needs your permission" : message)
-                    setPhase(.attention, at: ts)
+                if !pendingAttention.contains(where: { agentID == nil || $0.agentID == agentID }) {
+                    raiseNotification(Attention(kind: .permission,
+                                                title: message.isEmpty ? "Needs your permission" : message),
+                                      from: agentID, event: ev, at: ts)
                 }
             case "elicitation_dialog":
-                attention = Attention(kind: .input, title: message.isEmpty ? "Waiting for your input" : message)
-                setPhase(.attention, at: ts)
+                raiseNotification(Attention(kind: .input,
+                                            title: message.isEmpty ? "Waiting for your input" : message),
+                                  from: agentID, event: ev, at: ts)
             case "idle_prompt":
-                if phase == .working {
+                if agentID == nil, basePhase == .working,
+                   !pendingAttention.contains(where: { $0.agentID == nil }) {
                     tool = nil
                     setPhase(.yourTurn, at: ts)
                 }
@@ -346,30 +474,39 @@ extension AgentSession {
 
         case "Stop":
             tool = nil
-            attention = nil
+            clearRequests(from: nil, at: ts)
             awaitedAgentCalls = []
             if let m = ev["last_assistant_message"] as? String, !m.isEmpty { lastMessage = Self.clean(m) }
             if let tasks = ev["background_tasks"] as? [[String: Any]] {
                 applySnapshot(tasks, at: ts)
             } else {
                 shells = []
-                dropForegroundSubagents()
+                dropForegroundSubagents(at: ts)
             }
             setPhase(.yourTurn, at: ts)
 
         case "StopFailure":
+            if let agentID {
+                _ = endSubagent(agentID, at: ts)
+                break
+            }
             tool = nil
-            attention = nil
+            clearRequests(from: nil, at: ts)
             awaitedAgentCalls = []
+            dropForegroundSubagents(at: ts)
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
             lastMessage = Self.clean(err)
             setPhase(.error, at: ts)
 
         case "Interrupt":
+            if let agentID {
+                _ = endSubagent(agentID, at: ts)
+                break
+            }
             tool = nil
-            attention = nil
+            clearRequests(from: nil, at: ts)
             awaitedAgentCalls = []
-            dropForegroundSubagents()
+            dropForegroundSubagents(at: ts)
             setPhase(.yourTurn, at: ts)
 
         default:
@@ -441,37 +578,216 @@ extension AgentSession {
         subagents[i].tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input))
     }
 
-    private mutating func raise(_ a: Attention, from agentID: String, at ts: Date) {
-        attention = a
-        noteAttentionOrigin(agentID)
-        setPhase(.attention, at: ts)
+    // MARK: Pending requests
+
+    private mutating func applyToolAttention(_ name: String, _ event: [String: Any],
+                                             from agentID: String?, at ts: Date) -> Bool {
+        // Hooks can share a timestamp. Within a tie, apply state changes in delivery order.
+        guard ts >= resetTime(for: agentID) else { return false }
+        let tool = AttentionTool(event)
+        if name == "PostToolUse" || name == "PostToolUseFailure" {
+            finishRequest(tool, from: agentID, at: ts)
+            return true
+        }
+        let input = event["tool_input"] as? [String: Any] ?? [:]
+        let blocking = Self.blockingAttention(tool.name, input)
+        if name == "PreToolUse" {
+            guard !wasFinished(tool, from: agentID, after: ts) else { return false }
+            noteToolStart(tool, from: agentID, at: ts)
+            // A request without an ID clears only on its matching completion, Stop or UserPromptSubmit,
+            // never here. Ambiguous: a denial and a still-pending parallel request look the same; prefer showing waiting.
+            clearNotificationAttention(from: agentID, at: ts)
+            if let blocking { raise(blocking, for: tool, from: agentID, at: ts) }
+        } else {
+            let a = blocking ?? Attention(kind: .permission, title: "Allow \(Self.toolLabel(tool.name))?",
+                                          detail: Self.summarize(tool.name, input))
+            if tool.id == nil, a.kind == .permission {
+                noteAnonymousPermission(a, for: tool, from: agentID, at: ts)
+            } else {
+                guard !wasFinished(tool, from: agentID, after: ts) else { return false }
+                raise(a, for: tool, from: agentID, at: ts)
+            }
+        }
+        return true
     }
 
-    /// Remembers where to return when the raising subagent clears it. Call before the phase moves.
-    private mutating func noteAttentionOrigin(_ agentID: String?) {
-        attentionFrom = agentID
-        if agentID != nil, basePhase != .attention { phaseBeforeSubagentAttention = basePhase }
+    private func wasFinished(_ tool: AttentionTool, from agentID: String?, after ts: Date) -> Bool {
+        finishedAttentionTools.contains {
+            guard $0.agentID == agentID else { return false }
+            // A tied completion identifies the same call only when its ID matches.
+            if let id = tool.id { return $0.tool.id == id && $0.at >= ts }
+            return $0.at > ts && !tool.name.isEmpty && !$0.tool.name.isEmpty && tool.matchesInput(of: $0.tool)
+        }
     }
 
-    /// A subagent's own progress only clears an attention that same subagent raised. The main
-    /// thread goes back to `.working`, or stays yielded when it was idle behind a background subagent.
-    private mutating func clearAttention(raisedBy agentID: String, at ts: Date) {
-        guard attention != nil, attentionFrom == agentID else { return }
-        attention = nil
-        let yielded = phaseBeforeSubagentAttention.flatMap { $0 == .yourTurn || $0 == .idle ? $0 : nil }
-        phaseBeforeSubagentAttention = nil
-        setPhase(yielded ?? .working, at: ts)
+    private mutating func noteToolStart(_ tool: AttentionTool, from agentID: String?, at ts: Date) {
+        guard let id = tool.id,
+              !activeAttentionTools.contains(where: { $0.agentID == agentID && $0.tool.id == id && $0.at > ts })
+        else { return }
+        activeAttentionTools.removeAll { $0.agentID == agentID && $0.tool.id == id }
+        activeAttentionTools.append(AttentionToolEvent(agentID: agentID, tool: tool, at: ts))
+        for i in pendingAttention.indices {
+            let pending = pendingAttention[i]
+            guard pending.agentID == agentID, pending.at >= ts, pending.attention.kind == .permission,
+                  let request = pending.tool, request.id == nil, request.matchesInput(of: tool) else { continue }
+            pendingAttention[i].possibleToolIDs = (pending.possibleToolIDs ?? []).union([id])
+        }
     }
+
+    private mutating func noteAnonymousPermission(_ a: Attention, for tool: AttentionTool, from agentID: String?,
+                                                  at ts: Date) {
+        let possibleIDs = Set(activeAttentionTools.compactMap { active -> String? in
+            guard active.agentID == agentID, active.at <= ts, !tool.name.isEmpty,
+                  tool.matchesInput(of: active.tool) else { return nil }
+            let id = active.tool.id
+            return pendingAttention.contains { $0.agentID == agentID && $0.tool?.id == id } ? nil : id
+        })
+        if possibleIDs.isEmpty {
+            if !wasFinished(tool, from: agentID, after: ts) { raise(a, for: tool, from: agentID, at: ts) }
+            return
+        }
+        let existing = pendingAttention.filter { $0.agentID == agentID && $0.tool == tool }
+        let allPossibleIDs = existing.reduce(possibleIDs) { $0.union($1.possibleToolIDs ?? []) }
+        guard existing.count < allPossibleIDs.count else { return }
+        removePermissionNotification(from: agentID, at: ts)
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs))
+    }
+
+    private mutating func addRequest(_ pending: PendingAttention) {
+        let index = pendingAttention.firstIndex { $0.at > pending.at } ?? pendingAttention.endIndex
+        pendingAttention.insert(pending, at: index)
+    }
+
+    private mutating func removePermissionNotification(from agentID: String?, at ts: Date) {
+        pendingAttention.removeAll {
+            $0.agentID == agentID && $0.at <= ts && $0.tool == nil && $0.attention.kind == .permission
+        }
+    }
+
+    private func matchingRequest(_ tool: AttentionTool, from agentID: String?, through ts: Date) -> Int? {
+        if let id = tool.id,
+           let exact = pendingAttention.firstIndex(where: { $0.agentID == agentID && $0.at <= ts && $0.tool?.id == id }) {
+            return exact
+        }
+        guard tool.id == nil || !tool.name.isEmpty else { return nil }
+        let matches = pendingAttention.indices.filter { i in
+            let request = pendingAttention[i]
+            guard request.agentID == agentID, request.at <= ts, request.possibleToolIDs == nil,
+                  let pending = request.tool,
+                  pending.id == nil || (tool.id == nil && !tool.name.isEmpty) else { return false }
+            return tool.matchesInput(of: pending)
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private mutating func raise(_ a: Attention, for tool: AttentionTool, from agentID: String?, at ts: Date) {
+        removePermissionNotification(from: agentID, at: ts)
+        if let index = matchingRequest(tool, from: agentID, through: .distantFuture) {
+            if tool.id != nil { pendingAttention[index].tool?.id = tool.id }
+            // The duplicate PermissionRequest can omit details already supplied by PreToolUse.
+            if pendingAttention[index].attention.detail == nil { pendingAttention[index].attention = a }
+            return
+        }
+        if tool.id == nil, pendingAttention.contains(where: {
+               $0.agentID == agentID && $0.tool.map { tool.matchesInput(of: $0) } == true
+           }) { return }
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts))
+    }
+
+    private mutating func raiseNotification(_ a: Attention, from agentID: String?, event: [String: Any], at ts: Date) {
+        pendingAttention.removeAll { $0.agentID == agentID && $0.tool == nil && $0.attention.kind == a.kind }
+        if let agentID {
+            subagentTool(agentID, event, "", [:], at: ts)
+        } else {
+            basePhase = .working
+        }
+        addRequest(PendingAttention(agentID: agentID, attention: a, at: ts))
+    }
+
+    private mutating func finishRequest(_ eventTool: AttentionTool, from agentID: String?, at ts: Date) {
+        var tool = eventTool
+        if tool.id == nil {
+            let matches = activeAttentionTools.filter {
+                $0.agentID == agentID && $0.at <= ts && tool.matchesInput(of: $0.tool)
+            }
+            if matches.count == 1 { tool.id = matches.first?.tool.id }
+        }
+        if let index = matchingRequest(tool, from: agentID, through: ts) {
+            pendingAttention.remove(at: index)
+        }
+        clearNotificationAttention(from: agentID, at: ts)
+        if let id = tool.id {
+            activeAttentionTools.removeAll { $0.agentID == agentID && $0.at <= ts && $0.tool.id == id }
+            resolvePossibleOwner(id, from: agentID, at: ts)
+        }
+        let receipt = AttentionToolEvent(agentID: agentID, tool: tool, at: ts)
+        if !finishedAttentionTools.contains(receipt) { finishedAttentionTools.append(receipt) }
+    }
+
+    private mutating func resolvePossibleOwner(_ id: String, from agentID: String?, at ts: Date) {
+        let affected = Set(pendingAttention.compactMap { pending in
+            pending.agentID == agentID && pending.at <= ts && pending.possibleToolIDs?.contains(id) == true
+                ? pending.tool : nil
+        })
+        for signature in affected {
+            let indices = pendingAttention.indices.filter {
+                let p = pendingAttention[$0]
+                return p.agentID == agentID && p.at <= ts && p.tool == signature && p.possibleToolIDs != nil
+            }
+            var remaining: Set<String> = []
+            var removed: Set<Int> = []
+            for index in indices {
+                pendingAttention[index].possibleToolIDs?.remove(id)
+                let possible = pendingAttention[index].possibleToolIDs ?? []
+                if possible.isEmpty { removed.insert(index) }
+                remaining.formUnion(possible)
+            }
+            // These prompts have identical inputs. Keep at most one prompt per possible live owner.
+            let surplus = indices.count - removed.count - remaining.count
+            if surplus > 0 { removed.formUnion(indices.filter { !removed.contains($0) }.suffix(surplus)) }
+            for index in removed.sorted(by: >) { pendingAttention.remove(at: index) }
+        }
+    }
+
+    private mutating func clearNotificationAttention(from agentID: String?, at ts: Date) {
+        pendingAttention.removeAll { $0.agentID == agentID && $0.at <= ts && $0.tool == nil }
+    }
+
+    private func resetTime(for agentID: String?) -> Date {
+        max(attentionResetAt, attentionResetByOrigin[agentID] ?? .distantPast)
+    }
+
+    private mutating func resetAttention(at ts: Date) {
+        attentionResetAt = max(attentionResetAt, ts)
+        attentionResetByOrigin = attentionResetByOrigin.filter { $0.value > ts }
+        pendingAttention.removeAll { $0.at <= ts }
+        activeAttentionTools.removeAll { $0.at <= ts }
+        finishedAttentionTools.removeAll { $0.at <= ts }
+    }
+
+    private mutating func clearRequests(from agentID: String?, at ts: Date) {
+        guard ts >= resetTime(for: agentID) else { return }
+        attentionResetByOrigin[agentID] = ts
+        pendingAttention.removeAll { $0.agentID == agentID && $0.at <= ts }
+        activeAttentionTools.removeAll { $0.agentID == agentID && $0.at <= ts }
+        finishedAttentionTools.removeAll { $0.agentID == agentID && $0.at <= ts }
+    }
+
+    // MARK: Subagent lifetime
 
     /// Seconds without an event attributed to a subagent before it is presumed gone. Claude
     /// fires no hook when a background subagent dies without a `SubagentStop`.
     static let subagentExpiry: TimeInterval = 30 * 60
 
     /// Removes one subagent without touching `updatedAt`. True when it was running.
-    mutating func endSubagent(_ agentID: String) -> Bool {
+    private mutating func endSubagent(_ agentID: String, at ts: Date) -> Bool {
         let before = subagents.count
-        subagents.removeAll { $0.id == agentID }
-        guard subagents.count != before else { return false }
+        let hadAttention = pendingAttention.contains { $0.agentID == agentID && $0.at <= ts }
+        let hasNewerRequest = pendingAttention.contains { $0.agentID == agentID && $0.at > ts }
+            || activeAttentionTools.contains { $0.agentID == agentID && $0.at > ts }
+        if !hasNewerRequest { subagents.removeAll { $0.id == agentID } }
+        clearRequests(from: agentID, at: ts)
+        guard subagents.count != before || hadAttention else { return false }
         settle(at: updatedAt)
         return true
     }
@@ -479,15 +795,17 @@ extension AgentSession {
     /// Drops subagents with no event for `subagentExpiry`. True when any were dropped.
     @discardableResult
     mutating func expireSubagents(now: Date) -> Bool {
-        let before = subagents.count
-        subagents.removeAll { now.timeIntervalSince($0.lastSeenAt) > Self.subagentExpiry }
-        guard subagents.count != before else { return false }
+        let expired = Set(subagents.filter { now.timeIntervalSince($0.lastSeenAt) > Self.subagentExpiry }.map(\.id))
+        guard !expired.isEmpty else { return false }
+        subagents.removeAll { expired.contains($0.id) }
+        for id in expired { clearRequests(from: id, at: now) }
         settle(at: now)
         return true
     }
 
     /// The main thread stopped or was interrupted: a foreground subagent cannot still be running.
-    private mutating func dropForegroundSubagents() {
+    private mutating func dropForegroundSubagents(at ts: Date) {
+        for sub in subagents where !sub.background { clearRequests(from: sub.id, at: ts) }
         subagents.removeAll { !$0.background }
     }
 
@@ -526,8 +844,29 @@ extension AgentSession {
             }
         }
         shells = newShells
+        if newAgents.isEmpty { resetAttention(at: ts) }
+        retainPendingBackgroundAgents(in: &newAgents, at: ts)
         // Newest first; the snapshot lists oldest first, so reverse before the stable sort.
         subagents = newAgents.reversed().sorted { $0.startedAt > $1.startedAt }
+    }
+
+    private mutating func retainPendingBackgroundAgents(in newAgents: inout [Subagent], at ts: Date) {
+        let listed = Set(newAgents.map(\.id))
+        let uncorrelated = newAgents.filter { !$0.holds }
+        var replaced: Set<String> = []
+        for sub in subagents where !listed.contains(sub.id) {
+            // A task ID can differ from the agent ID. A matching uncorrelated task gives
+            // no evidence that this background request ended.
+            let possibleTasks = uncorrelated.filter { $0.type == sub.type || $0.type == "subagent" || sub.type.isEmpty }
+            guard sub.background, !possibleTasks.isEmpty,
+                  pendingAttention.contains(where: { $0.agentID == sub.id }) else {
+                clearRequests(from: sub.id, at: ts)
+                continue
+            }
+            if let task = possibleTasks.first(where: { !replaced.contains($0.id) }) { replaced.insert(task.id) }
+            newAgents.append(sub)
+        }
+        newAgents.removeAll { replaced.contains($0.id) }
     }
 
     private enum TaskKind { case shell, subagent }

@@ -104,12 +104,13 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func attentionFromASubagentStaysAttention() {
         var s = stopped(with: ["a1"])
-        s.apply("PermissionRequest", ["agent_id": "a1", "agent_type": "Explore", "tool_name": "Bash",
-                                      "tool_input": ["command": "rm -rf build"]], at: at(20))
+        let request: [String: Any] = ["agent_id": "a1", "agent_type": "Explore", "tool_name": "Bash",
+                                      "tool_input": ["command": "make build"]]
+        s.apply("PermissionRequest", request, at: at(20))
         #expect(s.phase == .attention)
         s.apply("SubagentStart", started("a2"), at: at(21))
         #expect(s.phase == .attention)
-        s.apply("PostToolUse", inside("a1", tool: "Bash"), at: at(22))
+        s.apply("PostToolUse", request, at: at(22))
         #expect(s.attention == nil)
         #expect(s.phase == .working)  // the main thread is still yielded behind running subagents
         s.apply("SubagentStop", started("a1"), at: at(23))

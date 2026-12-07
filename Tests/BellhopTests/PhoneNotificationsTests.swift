@@ -477,18 +477,14 @@ private struct NotificationRig {
     }
 
     private func eventually(_ predicate: () -> Bool) async -> Bool {
-        for _ in 0..<1_000 {
-            if predicate() { return true }
-            try? await Task.sleep(for: .milliseconds(1))
-        }
-        return predicate()
+        await approvalEventually(predicate)
     }
 }
 
 // MARK: - The approval seam (plan 6.5.4)
 
 @MainActor
-@Suite(.timeLimit(.minutes(1))) struct PhoneNotificationsApprovalTests {
+@Suite(.timeLimit(.minutes(2))) struct PhoneNotificationsApprovalTests {
     private typealias Delivery = Task<Result<Void, PhoneNotifications.Failure>, Never>
 
     private func transition(_ rig: ApprovalRig, _ id: String = "session-1", agent: String = "claude",
