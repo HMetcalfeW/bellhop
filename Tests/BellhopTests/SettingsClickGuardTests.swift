@@ -12,14 +12,16 @@ import Testing
         let completions = Box<[(Int32, String) -> Void]>([])
         let quits = Box(0)
         let codexRuns = Box<[String]>([])
+        let codexDone = Box<((Int32, String) -> Void)?>(nil)
         var host: AnyObject?
 
-        init(codexExit: Int32 = 1) {
+        init(codexExit: Int32 = 1, hosted: Bool = false, holdCodex: Bool = false) {
             _ = TestEnv.support
-            let codexRuns = codexRuns
+            let codexRuns = codexRuns, codexDone = codexDone
             let codex = CodexHooks(binary: "/x/bellhop-hook",
                                    hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
-                                   runner: { _, args, completion in codexRuns.value.append(args.joined(separator: " ")); completion(codexExit, "") })
+                                   runner: { _, args, completion in codexRuns.value.append(args.joined(separator: " "))
+                                       if holdCodex { codexDone.value = completion } else { completion(codexExit, "") } })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: codex)
             self.c = c
@@ -33,6 +35,7 @@ import Testing
             c.wireSettings()
             let ui = c.ui
             ui.notch = CGSize(width: 200, height: 37)
+            guard hosted else { return }  // only the click-geometry tests need a laid-out island
             let size = Metrics.panelSize(notch: ui.notch)
             let root = IslandView(store: c.store, history: c.history, ui: ui).frame(width: size.width, height: size.height)
             let h = NSHostingView(rootView: root)
@@ -45,8 +48,8 @@ import Testing
 
         func settle(_ until: () -> Bool) {
             let deadline = Date().addingTimeInterval(2)
-            while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
         func rect(_ a: SettingsAction) -> CGRect? { c.ui.targets.first { $0.target == .settings(a) }?.rect }
         /// What `click(inWindow:)` does for a point already in island coordinates.
@@ -57,7 +60,7 @@ import Testing
     }
 
     @Test func doubleClickOnTheRootsAboutRowQuits() throws {
-        let rig = Rig()
+        let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.settle { rig.rect(.openPage(.about)) != nil }
         let about = try #require(rig.rect(.openPage(.about)))
@@ -70,7 +73,7 @@ import Testing
     }
 
     @Test func doubleClickOnCodexSwitchWhileClaudeAsksUninstallsCodex() throws {
-        let rig = Rig()
+        let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .active }
@@ -90,7 +93,7 @@ import Testing
     }
 
     @Test func doubleClickOnTheRootsHooksChevronInstallsCodex() throws {
-        let rig = Rig()
+        let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
@@ -155,7 +158,7 @@ import Testing
     }
 
     @Test func aDeliberateLaterClickOnTurnOffConfirms() throws {
-        let rig = Rig()
+        let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.perform(.settings(.openPage(.hooks)))
@@ -238,18 +241,56 @@ import Testing
 
     @Test func theTurnOffGuardRestartsWhenTheQuestionOpens() {
         let rig = Rig()
+        let clock = Box<TimeInterval>(1000)
+        rig.c.uptime = { clock.value }
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.perform(.settings(.openPage(.hooks)))
-        RunLoop.main.run(until: Date().addingTimeInterval(Motion.rowClickGuard + 0.05))  // the page change is old
+        clock.value += 5  // the page change is old
         let turnOff = IslandTarget.settings(.confirmHookOff(.claude))
-        let uptime = { ProcessInfo.processInfo.systemUptime }
-        #expect(rig.c.settingsChangeSince(uptime(), for: turnOff)! > Motion.rowClickGuard, "only the page change so far")
+        #expect(rig.c.settingsChangeSince(clock.value, for: turnOff)! == 5, "only the page change so far")
         rig.c.perform(.settings(.toggleHook(.claude)))
-        #expect(rig.c.settingsChangeSince(uptime(), for: turnOff)! < Motion.rowClickGuard,
+        clock.value += 0.1
+        #expect(rig.c.settingsChangeSince(clock.value, for: turnOff)! < Motion.rowClickGuard,
                 "the question just opened: Turn Off ignores clicks for a moment")
-        #expect(rig.c.settingsChangeSince(uptime(), for: .settings(.cancelHookOff))! > Motion.rowClickGuard,
+        #expect(rig.c.settingsChangeSince(clock.value, for: .settings(.cancelHookOff))! > Motion.rowClickGuard,
                 "only Turn Off carries the question's clock")
+    }
+
+    @Test func reopeningSettingsOntoARememberedPageRestartsThePageChangeGuard() {
+        let rig = Rig()
+        let clock = Box<TimeInterval>(1000)
+        rig.c.uptime = { clock.value }
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.about)))
+        clock.value += 5
+        let quit = IslandTarget.settings(.quit)
+        #expect(rig.c.settingsChangeSince(clock.value, for: quit)! == 5)
+        rig.c.set(.collapsed)
+        rig.c.set(.expanded, opener: .click)
+        clock.value += 1
+        rig.c.perform(.settings(.open))  // the kept page comes back with the route unchanged
+        #expect(rig.c.settingsModel?.route == .about)
+        clock.value += 0.1
+        #expect(rig.c.settingsChangeSince(clock.value, for: quit)! < Motion.rowClickGuard)
+    }
+
+    @Test func reopeningSettingsDuringAHeldCodexRunKeepsTheRowAndStartsNothingNew() {
+        let rig = Rig(holdCodex: true)
+        rig.c.perform(.settings(.open))
+        rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
+        rig.c.perform(.settings(.openPage(.hooks)))
+        rig.c.perform(.settings(.toggleHook(.codex)))
+        #expect(rig.codexRuns.value == ["codex-install"])
+        rig.c.set(.collapsed)
+        rig.c.set(.expanded, opener: .click)
+        rig.c.perform(.settings(.open))  // reopening reads the statuses again
+        #expect(rig.c.settingsModel?.system.running[.codex] == .installing)
+        rig.c.perform(.settings(.toggleHook(.codex)))
+        rig.c.perform(.settings(.repairHook(.codex)))
+        #expect(rig.codexRuns.value == ["codex-install"], "no second install while the first runs")
+        rig.codexDone.value?(0, "")
+        #expect(rig.c.settingsModel?.system.running[.codex] == nil, "the callback ends it")
     }
 
     @Test func theGuardIsFreshAfterAPageChangeAndForTurnOffAfterTheQuestionMoves() {
@@ -294,7 +335,7 @@ import Testing
         CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, _, done in done(exit, "") })
     }
 
-    @Test(arguments: [(0 as Int32, true), (1, true), (2, true), (5, false)])
+    @Test(arguments: [(0 as Int32, true), (1, true), (2, true), (0, false), (5, false)])
     func installAndUninstallEachFinishOnceWhateverTheOutcome(code: Int32, install: Bool) {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
         let h = hooks(exit: code, file: file)

@@ -223,7 +223,9 @@ final class IslandController: NSObject {
         super.init()
     }
 
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    /// The uptime clock; tests replace it to move time without waiting.
+    var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var now: TimeInterval { uptime() }
 
     func show() {
         ui.hooksInstalled = Hooks.isInstalled()
@@ -865,6 +867,7 @@ final class IslandController: NSObject {
     private func setSettingsOpen(_ on: Bool) {
         let height = frameSize.height
         if on {
+            settingsRouteChangedAt = now  // a click aimed at the page that was there before the island closed
             promoteToClickOpened()
             readGeneral()
         }
@@ -898,7 +901,6 @@ final class IslandController: NSObject {
     /// Settings became visible: both agents' hook status is read again, so the root's Hooks value
     /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
     private func refreshHookStatus() {
-        settingsModel?.updateSystem { $0.running[.codex] = nil }  // a Codex run that gave no new state is over
         readClaudeStatus(thenEnd: false)
         codexHooks.refresh(force: true)
     }

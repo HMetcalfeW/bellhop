@@ -76,9 +76,6 @@ enum SettingsAction: Hashable {
         }
     }
 
-    /// A row the arrow keys reach: a menu row, a slot row, a switch row, a Hooks row, a list row or
-    /// an action row. The Back disc, the segments, "Repair", links and buttons are reached by the
-    /// pointer and by accessibility, not by the arrows.
     /// Doing it twice in a row changes nothing more (a preview, the gear), so a fast repeat is honoured.
     var survivesRepeatedClicks: Bool {
         switch self {
@@ -87,6 +84,9 @@ enum SettingsAction: Hashable {
         }
     }
 
+    /// A row the arrow keys reach: a menu row, a slot row, a switch row, a Hooks row, a list row or
+    /// an action row. The Back disc, the segments, "Repair", links and buttons are reached by the
+    /// pointer and by accessibility, not by the arrows.
     var isRow: Bool {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
