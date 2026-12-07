@@ -288,12 +288,24 @@ fileprivate func serverWithWideSocket(
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let path = directory + "/e.sock"
         let delivered = DispatchSemaphore(value: 0)
-        let server = EventServer(path: path) { _ in delivered.signal() }
+        let handled = Counter()
+        let server = EventServer(path: path) { _ in
+            handled.increment()
+            delivered.signal()
+        }
         let peer = PeerUID(getuid() &+ 1)
-        server.peerUID = { _ in peer.value }
+        let checked = Counter()
+        let rejected = DispatchSemaphore(value: 0)
+        server.peerUID = { _ in
+            checked.increment()
+            return peer.value
+        }
+        server.afterRejectingPeer = { rejected.signal() }
         try server.start()
         #expect(send("{\"v\":1}", to: path) == true)
-        #expect(delivered.wait(timeout: .now() + 0.5) == .timedOut, "another uid's event is dropped")
+        #expect(rejected.wait(timeout: .now() + hangGuard) == .success, "the connection was checked and closed")
+        #expect(checked.value == 1)
+        #expect(handled.value == 0, "another uid's event is dropped")
         peer.value = getuid()
         #expect(send("{\"v\":1}", to: path) == true)
         #expect(delivered.wait(timeout: .now() + hangGuard) == .success, "the owner is served")
@@ -303,12 +315,20 @@ fileprivate func serverWithWideSocket(
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let path = directory + "/e.sock"
-        let delivered = DispatchSemaphore(value: 0)
-        let server = EventServer(path: path) { _ in delivered.signal() }
-        server.peerUID = { _ in nil }
+        let handled = Counter()
+        let server = EventServer(path: path) { _ in handled.increment() }
+        let checked = Counter()
+        let rejected = DispatchSemaphore(value: 0)
+        server.peerUID = { _ in
+            checked.increment()
+            return nil
+        }
+        server.afterRejectingPeer = { rejected.signal() }
         try server.start()
         #expect(send("{\"v\":1}", to: path) == true)
-        #expect(delivered.wait(timeout: .now() + 0.5) == .timedOut)
+        #expect(rejected.wait(timeout: .now() + hangGuard) == .success, "the connection was checked and closed")
+        #expect(checked.value == 1)
+        #expect(handled.value == 0)
     }
 
     @Test func theUidCheckAlsoAppliesWhenTheModeChangeWasUnsupported() throws {
@@ -316,12 +336,19 @@ fileprivate func serverWithWideSocket(
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let path = directory + "/e.sock"
         let delivered = DispatchSemaphore(value: 0)
-        let server = serverWithWideSocket(.notSupported, at: path, logged: Lines()) { _ in delivered.signal() }
+        let handled = Counter()
+        let server = serverWithWideSocket(.notSupported, at: path, logged: Lines()) { _ in
+            handled.increment()
+            delivered.signal()
+        }
         let peer = PeerUID(getuid() &+ 1)
+        let rejected = DispatchSemaphore(value: 0)
         server.peerUID = { _ in peer.value }
+        server.afterRejectingPeer = { rejected.signal() }
         try server.start()
         #expect(send("{\"v\":1}", to: path) == true)
-        #expect(delivered.wait(timeout: .now() + 0.5) == .timedOut)
+        #expect(rejected.wait(timeout: .now() + hangGuard) == .success, "the connection was checked and closed")
+        #expect(handled.value == 0)
         peer.value = getuid()
         #expect(send("{\"v\":1}", to: path) == true)
         #expect(delivered.wait(timeout: .now() + hangGuard) == .success)
@@ -359,6 +386,14 @@ private final class Box: @unchecked Sendable {
     private var storedDescriptor: Int32?
     var descriptor: Int32? { lock.withLock { storedDescriptor } }
     func setDescriptor(_ new: Int32) { lock.withLock { storedDescriptor = new } }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = 0
+
+    var value: Int { lock.withLock { stored } }
+    func increment() { lock.withLock { stored += 1 } }
 }
 
 private final class PeerUID: @unchecked Sendable {

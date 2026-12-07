@@ -29,6 +29,8 @@ final class EventServer {
         var gid: gid_t = 0
         return getpeereid(fd, &uid, &gid) == 0 ? uid : nil
     }
+    /// Test seam: runs after a connection from another user, or from an unidentifiable peer, is closed unread.
+    var afterRejectingPeer: (() -> Void)?
     /// The volume flags of the socket's directory, replaceable so a test can report an ignore-ownership volume.
     var filesystemFlags: SocketSecurity.FilesystemFlags = SocketSecurity.filesystemFlagsOf
     /// Where the one note about a socket left wider than owner-only goes. Never the environment.
@@ -97,6 +99,7 @@ final class EventServer {
             // Whatever the filesystem says about the socket, only this user's processes are read. Unreadable fails closed.
             guard peerUID(c) == getuid() else {
                 close(c)
+                afterRejectingPeer?()
                 continue
             }
             _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK)
