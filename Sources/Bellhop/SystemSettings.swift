@@ -122,6 +122,8 @@ struct SystemSettingsState: Equatable {
     var claudeUsage: TaskUsage.ClaudeStatus?
     /// An install or a removal is running; the switch waits for it.
     var claudeUsageBusy = false
+    /// Another app holds the hot key, so it does nothing. Said under the shortcut in General.
+    var hotKeyUnavailable = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
@@ -359,6 +361,11 @@ enum SystemRows {
     /// The hot key's caps in the system's order (control, option, shift, command, then the key).
     static func hotKeyCaps(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> [String] {
         modifierGlyphs(modifiers).map(\.glyph) + [keyName(keyCode)]
+    }
+
+    /// `Control-Option-B is in use by another app`: the line under the shortcut when registering it failed.
+    static func hotKeyUnavailableLine(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
+        (modifierGlyphs(modifiers).map(\.name) + [keyName(keyCode)]).joined(separator: "-") + " is in use by another app"
     }
 
     /// What VoiceOver reads for the caps: `Control Option B`.

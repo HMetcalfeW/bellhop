@@ -73,6 +73,8 @@ final class IslandUI {
     var newTaskOpen = false
     var newTaskModel: NewTaskModel?
     var jumpRecovery: JumpRecovery?
+    /// What Bellhop itself needs to say (an update to finish, a socket that failed). Never sessions.
+    var notices = StatusNotices()
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
     var hooksInstalled = true
@@ -143,6 +145,9 @@ enum Metrics {
     static let footer: CGFloat = 18
     static let maxList: CGFloat = 640
     static let jumpRecoveryHeight: CGFloat = 56
+    /// One status notice row: a title, a detail line and its button.
+    static let statusNoticeHeight: CGFloat = 48
+    static func noticesHeight(_ ui: IslandUI) -> CGFloat { CGFloat(ui.notices.count) * statusNoticeHeight }
     static let finderHeight: CGFloat = 366
 
     static let rowBase: CGFloat = 58
@@ -277,7 +282,8 @@ enum Metrics {
         let n = ui.notch
         switch m {
         case .collapsed:
-            if ss.isEmpty || RowText.isQuiet(ss, now: now) { return CGSize(width: n.width, height: n.height) }
+            // A notice lights the island the way a session does, so the wings open for it too.
+            if ui.notices.isEmpty, ss.isEmpty || RowText.isQuiet(ss, now: now) { return CGSize(width: n.width, height: n.height) }
             return CGSize(width: n.width + 2 * wing, height: n.height)
         case .peek:
             let labels = RowLabels(ss)
@@ -292,7 +298,7 @@ enum Metrics {
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + footer) }
             let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
                                   historyExpanded: ui.historyExpanded, frozen: ui.frozen)
-            let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
+            let recovery = (ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight) + noticesHeight(ui)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
             return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + usage + footer)
         }
@@ -428,7 +434,7 @@ struct IslandView: View {
     private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], quiet: Bool, now: Date) -> some View {
         switch mode {
         case .collapsed:
-            CollapsedView(sessions: sessions, ui: ui, quiet: quiet)
+            CollapsedView(sessions: sessions, ui: ui, quiet: quiet, notice: !ui.notices.isEmpty)
                 .opacity(ui.hovering ? Motion.hoverAckOpacityTo : Motion.hoverAckOpacityFrom)
                 .islandTarget(.open)
                 .transition(.opacity.animation(Motion.contentIn))
@@ -474,20 +480,27 @@ struct CollapsedView: View {
     let sessions: [AgentSession]
     let ui: IslandUI
     var quiet = false
+    /// A status notice is showing: one more dot, in the left wing, and nothing in the count.
+    var notice = false
 
     var body: some View {
         let lit = !sessions.isEmpty && !quiet
         HStack(spacing: 0) {
-            if lit {
+            if lit || notice {
                 HStack(spacing: 4) {
-                    ForEach(Array(RowText.wingDots(sessions).enumerated()), id: \.offset) { _, phase in
-                        StateDot(phase: phase, diameter: 5)
+                    if lit {
+                        ForEach(Array(RowText.wingDots(sessions).enumerated()), id: \.offset) { _, phase in
+                            StateDot(phase: phase, diameter: 5)
+                        }
                     }
+                    if notice { StateDot(phase: .attention, diameter: 5) }
                 }
                 .padding(.leading, 14)
                 Spacer(minLength: 0)
-                RightWing(sessions: sessions)
-                    .padding(.trailing, 14)
+                if lit {
+                    RightWing(sessions: sessions)
+                        .padding(.trailing, 14)
+                }
             } else {
                 Color.clear
             }
@@ -708,13 +721,14 @@ struct ExpandedView: View {
     var body: some View {
         let content = Metrics.contentHeight(sessions, history, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen)
-        let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight)
+        let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
         let height = min(content, maxHeight)
         VStack(spacing: 0) {
             HeaderBar(ui: ui, sessions: sessions, agents: agents)
             if ui.finderOpen {
                 SessionFinderView(ui: ui, results: matches)
             } else {
+                ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
                 IslandList(ui: ui, height: height) { list }
                 if let recovery = ui.jumpRecovery {
                     JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
@@ -839,6 +853,43 @@ private struct JumpRecoveryNotice: View {
             .background(HoverFill(hot: hot, radius: 8))
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
             .islandTarget(target)
+    }
+}
+
+/// A notice about Bellhop itself, above the sessions. Greys only: the one hue is the collapsed island's dot.
+private struct StatusNoticeRow: View {
+    let notice: StatusNotice
+    let ui: IslandUI
+
+    var body: some View {
+        let button = notice.button
+        let target = IslandTarget.notice(button.action)
+        let hot = ui.hovered == target
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(notice.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(1)
+                if let detail = notice.detail {
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text3)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(button.label)
+                .font(.system(size: 12))
+                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+                .padding(.horizontal, 9)
+                .frame(height: 25)
+                .background(HoverFill(hot: hot, radius: 8))
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
+                .islandTarget(target)
+        }
+        .padding(.horizontal, 20)
+        .frame(height: Metrics.statusNoticeHeight)
     }
 }
 

@@ -1604,7 +1604,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
-         generalUsageChecking = "general-usage-checking", about
+         generalUsageChecking = "general-usage-checking",
+         generalHotKeyInUse = "general-hotkey-in-use", about
 
     var fileName: String { "settings-\(rawValue)" }
 
@@ -1612,7 +1613,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone: .hooks
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .general
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalHotKeyInUse: .general
         case .about: .about
         }
     }
@@ -1630,6 +1631,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
               s.showCodexUsage = false; return s }()
         case .generalUsageChecking:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
+        case .generalHotKeyInUse:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed
+              s.hotKeyUnavailable = true; return s }()
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
@@ -1644,7 +1648,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .toggleHoverOpen
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalHotKeyInUse: .toggleHoverOpen
         case .about: .openRepository
         default: nil
         }

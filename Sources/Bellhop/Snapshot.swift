@@ -41,6 +41,7 @@ enum Snapshot {
                 var newTask = false
                 var usage: UsageDemo? = nil
                 var newTaskUsage: UsageDemo = .fresh
+                var notices: [StatusNotice] = []
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -71,6 +72,15 @@ enum Snapshot {
                      newTaskUsage: .codexOnly),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
+                Shot(name: "16-collapsed-notice", store: empty, history: noHistory, mode: .collapsed,
+                     notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-update", store: full, history: recent, mode: .expanded, notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-update-hover", store: full, history: recent, mode: .expanded,
+                     hover: .notice(.restart), notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-socket", store: empty, history: noHistory, mode: .expanded,
+                     notices: [.eventSocketFailed(reason: "Another copy may be running.")]),
+                Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
+                     notices: [.eventSocketFailed(reason: "Another copy may be running."), .restartAfterUpdate]),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -82,6 +92,7 @@ enum Snapshot {
                 ui.peekGeneration = 1
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
+                for notice in shot.notices { ui.notices.raise(notice) }
                 ui.historyOpen = shot.historyOpen
                 if let query = shot.finderQuery {
                     ui.finderOpen = true

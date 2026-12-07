@@ -267,7 +267,20 @@ struct SettingsGeneralPage: View {
             usageGroup(state).padding(.top, groupGap)
             VStack(spacing: 0) {
                 hotKeyRow
-                SettingsGroupFooter(text: "Opens and closes the island from any app.")
+                if state.hotKeyUnavailable {
+                    // Grey, and no dot: the shortcut is not urgent, so nothing here is a state colour.
+                    Text(SystemRows.hotKeyUnavailableLine())
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text2)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, SettingsGrid.pad)
+                        .padding(.top, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityAddTraits(.updatesFrequently)
+                } else {
+                    SettingsGroupFooter(text: "Opens and closes the island from any app.")
+                }
             }
             .padding(.top, groupGap)
         }

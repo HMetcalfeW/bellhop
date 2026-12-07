@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var island: IslandController?
     private var hotKey: HotKey?
     private var pullRequests: PullRequestWatcher?
+    private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
@@ -93,11 +94,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let server = EventServer(path: Paths.socket) { [weak self] envelope in
             self?.usage.receive(envelope)
             self?.store.ingest(envelope)
-        }
-        do {
-            try server.start()
-        } catch {
-            NSLog("Bellhop: could not listen on \(Paths.socket): \(error)")
         }
         self.server = server
 
@@ -129,11 +125,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island.show()
         self.island = island
 
+        // The island exists now, so a failure here can be said in it.
+        island.retryEventSocket = { [weak self] in self?.startEventServer() }
+        startEventServer()
+        island.restartApp = { AppRelauncher.live().restart() }
+        island.updateWatch = UpdateWatch.live()
+        updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateWatch.pollInterval, repeats: true) { [weak island] _ in
+            island?.checkForUpdate()
+        }
+        island.checkForUpdate()
+
         let hotKey = HotKey { [weak island] in island?.hotKeyPressed() }
-        hotKey.register()
+        island.hotKeyRegistration(succeeded: hotKey.register())
         self.hotKey = hotKey
 
         store.startHousekeeping()
+    }
+
+    /// Binds the event socket, and says in the island when that fails. Also the notice's Try Again.
+    private func startEventServer() {
+        guard let server else { return }
+        island?.attemptEventSocket(server.start)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

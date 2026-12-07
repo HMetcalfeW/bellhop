@@ -18,6 +18,11 @@ final class EventServer {
     }
 
     func start() throws {
+        // A retry after a failed attempt must not leak the failed attempt's descriptor.
+        if source == nil, fd >= 0 {
+            close(fd)
+            fd = -1
+        }
         unlink(path)
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Failure(call: "socket", code: errno) }
