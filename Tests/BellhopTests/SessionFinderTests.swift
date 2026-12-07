@@ -7,7 +7,7 @@ import Testing
         var current = session("current")
         current.title = "Café page"
         current.cwd = "/work/checkouts/hotfix/Sources"
-        current.checkout = Git.Checkout(path: "/work/checkouts/hotfix", repository: "/repos/website", branch: "fix/unicode")
+        current.checkout = Git.Checkout(path: "/work/checkouts/hotfix", repository: "/repos/website", head: .branch("fix/unicode"))
         let recent = HistoryEntry(id: "recent", agent: "codex", cwd: "/old/checkouts/review", title: "Café page", lastActive: t0,
                                   branch: "fix/historical")
         let live = [current]
@@ -56,11 +56,65 @@ import Testing
     }
 
     @Test func recordedHistoryBranchWinsOverCurrentCheckoutBranch() {
-        let checkout = Git.Checkout(path: "/work/reused", repository: "/repos/project", branch: "now")
+        let checkout = Git.Checkout(path: "/work/reused", repository: "/repos/project", head: .branch("now"))
         let entry = HistoryEntry(id: "old", cwd: checkout.path, title: "Old work", lastActive: t0,
                                  branch: "back-then", checkout: checkout)
         #expect(SessionMatch.find("back-then project", live: [], history: [entry]).map(\.target) == [.resume("old")])
         #expect(SessionMatch.find("now", live: [], history: [entry]).isEmpty)
+    }
+
+    // MARK: Pull requests and detached heads
+
+    private func livePullRequest(draft: Bool = true) -> AgentSession {
+        var live = session("pr")
+        live.title = "Wire the finder"
+        live.cwd = "/work/wt/finder"
+        live.checkout = Git.Checkout(path: "/work/wt/finder", repository: "/work/repo", head: .branch("feat/x"))
+        live.branch = "feat/x"
+        live.pullRequest = PullRequest(number: 27, isDraft: draft, url: URL(string: "https://github.com/o/r/pull/27")!)
+        return live
+    }
+
+    @Test(arguments: ["#27", "27", "feat/x", "#27 feat/x"])
+    func aLiveSessionIsFoundByItsPullRequestNumberAndBranch(query: String) {
+        #expect(SessionMatch.find(query, live: [livePullRequest()], history: []).map(\.target) == [.jump("pr")])
+    }
+
+    @Test func aDifferentNumberFindsNothingAndAHistoryEntryHasNoNumber() {
+        let entry = HistoryEntry(id: "old", cwd: "/work/wt/finder", title: "Old", lastActive: t0, branch: "feat/x")
+        #expect(SessionMatch.find("#28", live: [livePullRequest()], history: [entry]).isEmpty)
+        #expect(SessionMatch.find("#27", live: [], history: [entry]).isEmpty)
+        #expect(SessionMatch.find("27", live: [livePullRequest()], history: [entry]).map(\.target) == [.jump("pr")],
+                "the live session's number never finds the history entry")
+    }
+
+    @Test func theContextNamesTheBranchThenThePullRequest() throws {
+        let draft = try #require(SessionMatch.find("", live: [livePullRequest()], history: []).first)
+        #expect(draft.context.contains(" · feat/x #27 draft · "))
+        let ready = try #require(SessionMatch.find("", live: [livePullRequest(draft: false)], history: []).first)
+        #expect(ready.context.contains(" · feat/x #27 · "))
+        #expect(!ready.context.contains("draft"))
+    }
+
+    @Test func aDetachedSessionIsFoundByItsShortCommitAndReadsDetached() throws {
+        var live = session("detached")
+        live.title = "Look around"
+        live.cwd = "/work/wt/install"
+        live.checkout = Git.Checkout(path: "/work/wt/install", repository: "/work/repo", head: .detached("1a2b3c4"))
+        #expect(SessionMatch.find("1a2b3c4", live: [live], history: []).map(\.target) == [.jump("detached")])
+        #expect(SessionMatch.find("1a2b3c5", live: [live], history: []).isEmpty)
+        let match = try #require(SessionMatch.find("", live: [live], history: []).first)
+        #expect(match.context.contains(" · detached 1a2b3c4 · "))
+        #expect(match.branch == nil)
+    }
+
+    @Test func aSessionWithNoBranchOrPullRequestAddsNothingToItsContext() throws {
+        var live = session("plain")
+        live.title = "Plain"
+        live.cwd = "/work/plain"
+        let match = try #require(SessionMatch.find("", live: [live], history: []).first)
+        #expect(match.context == "plain · Claude Code")
+        #expect(SessionMatch.find("#", live: [live], history: []).isEmpty)
     }
 
     @Test func gitMetadataFollowsAnOutOfTreeWorktreeAndItsOwnHead() throws {
@@ -78,8 +132,8 @@ import Testing
         try "../..\n".write(to: metadata.appendingPathComponent("commondir"), atomically: true, encoding: .utf8)
         try "ref: refs/heads/feature/the-branch\n".write(to: metadata.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
         try "ref: refs/heads/main\n".write(to: git.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
-        #expect(Git.checkout(for: cwd.path) == Git.Checkout(path: checkout.path, repository: project.path, branch: "feature/the-branch"))
-        #expect(Git.checkout(for: project.path) == Git.Checkout(path: project.path, repository: project.path, branch: "main"))
+        #expect(Git.checkout(for: cwd.path) == Git.Checkout(path: checkout.path, repository: project.path, head: .branch("feature/the-branch")))
+        #expect(Git.checkout(for: project.path) == Git.Checkout(path: project.path, repository: project.path, head: .branch("main")))
         #expect(Git.checkout(for: checkout.appendingPathComponent("deleted").path) == nil)
         #expect(Git.checkout(for: base.path) == nil)
         #expect(Git.checkout(for: "") == nil)

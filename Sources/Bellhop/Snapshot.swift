@@ -23,6 +23,7 @@ enum Snapshot {
             let recent = HistoryStore(preview: Array(demoHistory().prefix(5)))
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
+            let gitContext = demoGitContextStore()
             let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
             struct Shot {
                 var name: String
@@ -65,6 +66,8 @@ enum Snapshot {
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
                 Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
+                Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
+                Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -304,6 +307,80 @@ enum Snapshot {
             store.ingest(["ts": now, "tty": tty, "env": demoEnv,
                           "event": ["session_id": project, "hook_event_name": "SessionStart", "cwd": cwd,
                                     "session_title": "Fix the parser", "model": "claude-sonnet-5-5"]], replay: true)
+        }
+        return store
+    }
+
+    /// A fake repository under `demoRoot`: the main checkout `Projects/bellhop` on `main` and three
+    /// linked worktrees under `bellhop-worktrees`, the last detached at a commit starting `7d7d3fe`.
+    /// Four sessions: Claude in `codex-picker-resume`, Codex in `install-main`, Claude in the main
+    /// checkout, and Claude in `finder-keys` on a branch too long for its row. Pull requests are
+    /// injected by branch; there is no watcher and no gh.
+    static func demoGitContextStore() -> SessionStore {
+        let fm = FileManager.default
+        let main = demoRoot.appendingPathComponent("Projects/bellhop", isDirectory: true)
+        let trees = demoRoot.appendingPathComponent("bellhop-worktrees", isDirectory: true)
+        let commit = "7d7d3fe0123456789abcdef0123456789abcdef0"
+        let worktrees: [(name: String, head: String)] = [
+            ("codex-picker-resume", "ref: refs/heads/feat/codex-picker-resume"),
+            ("install-main", commit),
+            ("finder-keys", "ref: refs/heads/feat/session-finder-keyboard-reach-and-usage-strip"),
+        ]
+        func write(_ text: String, to url: URL) {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        write("ref: refs/heads/main\n", to: main.appendingPathComponent(".git/HEAD"))
+        for (name, head) in worktrees {
+            let gitDir = main.appendingPathComponent(".git/worktrees/\(name)", isDirectory: true)
+            write(head + "\n", to: gitDir.appendingPathComponent("HEAD"))
+            write("../..\n", to: gitDir.appendingPathComponent("commondir"))
+            let tree = trees.appendingPathComponent(name, isDirectory: true)
+            try? fm.createDirectory(at: tree.appendingPathComponent("Sources", isDirectory: true), withIntermediateDirectories: true)
+            write("gitdir: \(gitDir.path)\n", to: tree.appendingPathComponent(".git"))
+        }
+
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
+        defer { store.detailsLookup = nil }
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double, cwd: String, agent: String = "claude") {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = cwd
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "agent": agent], replay: true)
+        }
+        func start(_ id: String, title: String, model: String, cwd: String, agent: String = "claude") {
+            send(id, ["hook_event_name": "SessionStart", "source": "startup", "session_title": title, "model": model],
+                 ago: 9 * 60, cwd: cwd, agent: agent)
+        }
+        let picker = trees.appendingPathComponent("codex-picker-resume").path
+        let install = trees.appendingPathComponent("install-main").path
+        let finder = trees.appendingPathComponent("finder-keys/Sources").path
+
+        start("g1", title: "Resume Codex sessions from the picker", model: "claude-opus-5-5", cwd: picker)
+        send("g1", ["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                    "tool_input": ["file_path": "\(picker)/Sources/Picker.swift"]], ago: 30, cwd: picker)
+        start("g2", title: "Reinstall the hooks on main", model: "gpt-6.2-sol", cwd: install, agent: "codex")
+        send("g2", ["hook_event_name": "Stop", "last_assistant_message": "Reinstalled. The hooks match main."],
+             ago: 120, cwd: install, agent: "codex")
+        start("g3", title: "Tidy the release notes", model: "claude-opus-5-5", cwd: main.path)
+        send("g3", ["hook_event_name": "Stop", "last_assistant_message": "Done. The notes are in order."],
+             ago: 200, cwd: main.path)
+        start("g4", title: "Reach every finder result from the keyboard", model: "claude-sonnet-5-5", cwd: finder)
+        send("g4", ["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                    "tool_input": ["file_path": "\(finder)/Finder.swift"]], ago: 15, cwd: finder)
+
+        if let repository = store.sessions["g1"]?.checkout?.repository {
+            func pull(_ number: Int, draft: Bool) -> PullRequest? {
+                URL(string: "https://github.com/example/bellhop/pull/\(number)").map {
+                    PullRequest(number: number, isDraft: draft, url: $0)
+                }
+            }
+            var byBranch: [String: PullRequest] = [:]
+            byBranch["feat/codex-picker-resume"] = pull(27, draft: true)
+            byBranch["feat/session-finder-keyboard-reach-and-usage-strip"] = pull(131, draft: false)
+            store.setPullRequests(byBranch, forRepository: repository)
         }
         return store
     }

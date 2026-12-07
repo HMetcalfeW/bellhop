@@ -46,7 +46,7 @@ enum SettingsEffect: Equatable {
     case holdChanged         // text focus, a drag or the file chooser started or ended
     case refreshHookStatus   // settings became visible: read both agents' hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
-    case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool)   // General's switches
+    case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
     case protectPhonePairing(Bool)
     case quit
@@ -343,7 +343,7 @@ final class SettingsModel {
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .openRepository, .quit:
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .openRepository, .quit:
             menu(a)
         }
     }
@@ -670,6 +670,10 @@ extension SettingsModel {
             guard route == .general else { return }
             system.keepHistoryOpen.toggle()
             effect(.setKeepHistory(system.keepHistoryOpen))
+        case .togglePullRequests:
+            guard route == .general, system.githubCLIFound else { return }
+            system.showPullRequests.toggle()
+            effect(.setShowPullRequests(system.showPullRequests))
         case .openRepository:
             guard route == .about else { return }
             effect(.openRepository)
@@ -757,7 +761,8 @@ extension SettingsModel {
                 SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
             }
         case .hooks: HookAgent.allCases.map { .toggleHook($0) }
-        case .general: [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory]
+        case .general:
+            [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
         case .about: [.openRepository, .quit]
         case .phone, .phonePairing, .phoneSubscription, .phoneAlerts:
             phone.keyActions(for: route).map(SettingsAction.phone)

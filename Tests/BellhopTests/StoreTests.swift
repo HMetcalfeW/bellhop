@@ -193,8 +193,11 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         try Data("ref: refs/heads/feature/x\n".utf8).write(to: root.appendingPathComponent(".git/HEAD"))
         #expect(Git.branch(for: sub.path) == "feature/x")
+        try Data("0123456789abcdef0123456789abcdef01234567\n".utf8).write(to: root.appendingPathComponent(".git/HEAD"))
+        #expect(Git.branch(for: sub.path) == nil)
+        #expect(Git.checkout(for: sub.path)?.head == .detached("0123456"))
         try Data("0123456789abcdef\n".utf8).write(to: root.appendingPathComponent(".git/HEAD"))
-        #expect(Git.branch(for: sub.path) == "0123456")
+        #expect(Git.checkout(for: sub.path) == nil)
         #expect(Git.branch(for: "") == nil)
     }
 }

@@ -179,6 +179,15 @@ final class IslandController: NSObject {
     var general = GeneralControls.live
     /// Opens a URL in the user's browser: only ever `AboutInfo.repositoryURL`, never a URL from data.
     var openExternal: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Opens a pull request's page: a URL `PullRequest.parse` validated, which never goes through `openExternal`.
+    var openPullRequest: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Puts text on the general pasteboard.
+    var copyText: (String) -> Void = {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString($0, forType: .string)
+    }
+    /// Looks up open pull requests with gh. Nil in tests and snapshots; `App` builds the live one.
+    var pullRequests: PullRequestWatcher?
     /// Ends the app. Tests replace it.
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
@@ -682,6 +691,8 @@ final class IslandController: NSObject {
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
+        // A peek is not expanded: it shows what is cached and starts no gh call.
+        pullRequests?.expanded = mode == .expanded
         syncFrame(for: mode)
         if mode == .collapsed {
             if previous != .collapsed {
@@ -941,6 +952,9 @@ final class IslandController: NSObject {
         case .setLogin(let on): setLogin(on)
         case .setHoverOpen(let on): general.setHoverOpen(on)
         case .setKeepHistory(let on): general.setKeepHistoryOpen(on)
+        case .setShowPullRequests(let on):
+            general.setShowPullRequests(on)
+            pullRequests?.enabled = on
         case .openRepository: openExternal(AboutInfo.repositoryURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .quit: quitApp()
@@ -966,10 +980,13 @@ final class IslandController: NSObject {
     /// Reads the login item and the preferences the General page shows.
     private func readGeneral() {
         let login = general.loginEnabled(), hover = general.hoverOpen(), history = general.keepHistoryOpen()
+        let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
         settingsModel?.updateSystem {
             $0.openAtLogin = login
             $0.openOnHover = hover
             $0.keepHistoryOpen = history
+            $0.showPullRequests = pullRequests
+            $0.githubCLIFound = gh
         }
     }
 
@@ -1371,6 +1388,7 @@ final class IslandController: NSObject {
         menu.autoenablesItems = false
 
         if let sessionID {
+            addSessionActions(for: sessionID, to: menu)
             let remove = NSMenuItem(title: "Remove session", action: #selector(menuRemoveSession(_:)), keyEquivalent: "")
             remove.target = self
             remove.representedObject = sessionID
@@ -1405,6 +1423,33 @@ final class IslandController: NSObject {
         menu.addItem(.separator())
         item("Quit Bellhop", #selector(menuQuit))
         return menu
+    }
+
+    /// "Open Pull Request #27" and "Copy Branch Name" for a live row. A detached row has no branch to copy.
+    private func addSessionActions(for id: String, to menu: NSMenu) {
+        guard let session = store.sessions[id] else { return }
+        func add(_ title: String, _ action: Selector) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            menu.addItem(item)
+        }
+        if let pullRequest = session.pullRequest {
+            add("Open Pull Request #\(pullRequest.number)", #selector(menuOpenPullRequest(_:)))
+        }
+        if let branch = session.branch, !branch.isEmpty { add("Copy Branch Name", #selector(menuCopyBranch(_:))) }
+    }
+
+    /// Reads the session again: a pull request that went away while the menu was open opens nothing.
+    @objc private func menuOpenPullRequest(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let pullRequest = store.sessions[id]?.pullRequest else { return }
+        openPullRequest(pullRequest.url)
+    }
+
+    @objc private func menuCopyBranch(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String,
+              let branch = store.sessions[id]?.branch, !branch.isEmpty else { return }
+        copyText(branch)
     }
 
     @objc private func menuRemoveSession(_ item: NSMenuItem) {
@@ -1455,6 +1500,12 @@ enum Prefs {
         get { UserDefaults.standard.bool(forKey: "keepHistoryOpen") }
         set { UserDefaults.standard.set(newValue, forKey: "keepHistoryOpen") }
     }
+
+    /// Whether rows show their open pull request, found with the GitHub CLI. On unless switched off.
+    static var showPullRequests: Bool {
+        get { UserDefaults.standard.object(forKey: "showPullRequests") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "showPullRequests") }
+    }
 }
 
 /// What the General page reads and writes, as closures so a test replaces the login item and the defaults.
@@ -1465,6 +1516,9 @@ struct GeneralControls {
     var setHoverOpen: (Bool) -> Void
     var keepHistoryOpen: () -> Bool
     var setKeepHistoryOpen: (Bool) -> Void
+    var showPullRequests: () -> Bool
+    var setShowPullRequests: (Bool) -> Void
+    var githubCLIFound: () -> Bool
 
     static let live = GeneralControls(
         loginEnabled: { SMAppService.mainApp.status == .enabled },
@@ -1474,7 +1528,10 @@ struct GeneralControls {
         hoverOpen: { Prefs.hoverOpen },
         setHoverOpen: { Prefs.hoverOpen = $0 },
         keepHistoryOpen: { Prefs.keepHistoryOpen },
-        setKeepHistoryOpen: { Prefs.keepHistoryOpen = $0 })
+        setKeepHistoryOpen: { Prefs.keepHistoryOpen = $0 },
+        showPullRequests: { Prefs.showPullRequests },
+        setShowPullRequests: { Prefs.showPullRequests = $0 },
+        githubCLIFound: { GitHubCLI.locate() != nil })
 }
 
 enum Hooks {

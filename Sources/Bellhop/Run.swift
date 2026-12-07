@@ -5,30 +5,86 @@ import Foundation
 enum Run {
     /// Launches the executable and delivers its exit status and combined stdout and stderr on
     /// the requested queue when the process exits. Returns false if it could not start.
+    ///
+    /// By default the child inherits the app's environment and working directory and may run
+    /// forever. `environment` replaces the child's whole environment; `directory` is its working
+    /// directory; `timeout` sends it SIGTERM after that many seconds and SIGKILL `killGrace` seconds
+    /// after that if it is still running (the completion still arrives, with a non-zero status);
+    /// `handle` lets the caller end it early the same way; `discardStderr` sends stderr to the null device instead of the
+    /// captured text, so a caller that parses stdout never sees diagnostics in it.
     @discardableResult
     static func detached(_ executable: String, _ args: [String], queue: DispatchQueue = .main,
+                         environment: [String: String]? = nil, directory: URL? = nil,
+                         timeout: TimeInterval? = nil, killGrace: TimeInterval = defaultKillGrace,
+                         handle: Handle? = nil, discardStderr: Bool = false,
                          completion: ((Int32, String) -> Void)? = nil) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
         process.standardInput = FileHandle.nullDevice
+        if let environment { process.environment = environment }
+        if let directory { process.currentDirectoryURL = directory }
+        let deadline = timeout == nil ? nil : DispatchWorkItem { stop(process, grace: killGrace) }
 
         do {
             let capture = try makeCapture()
             process.standardOutput = capture.writer
-            process.standardError = capture.writer
+            process.standardError = discardStderr ? FileHandle.nullDevice : capture.writer
             process.terminationHandler = { finished in
+                deadline?.cancel()
                 let status = finished.terminationStatus
                 let text = capturedText(from: capture.reader)
                 queue.async { completion?(status, text) }
             }
             try process.run()
+            handle?.attach(process, grace: killGrace)
             try? capture.writer.close()
+            if let deadline, let timeout {
+                watchdog.asyncAfter(deadline: .now() + timeout, execute: deadline)
+            }
             return true
         } catch {
             NSLog("Bellhop: could not start \(executable): \(error)")
             queue.async { completion?(-1, "") }
             return false
+        }
+    }
+
+    static let defaultKillGrace: TimeInterval = 2
+
+    /// Runs every timeout and SIGKILL escalation. Its own serial queue, never the main queue and
+    /// never a shared global one, so a stuck process is ended on time however busy the app is.
+    private static let watchdog = DispatchQueue(label: "bellhop.run.watchdog", qos: .userInitiated)
+
+    /// Lets a caller end a process it started with `detached`: SIGTERM now, SIGKILL after the grace
+    /// if the process ignored it. Safe from any thread, and a no-op once the process has exited.
+    final class Handle {
+        private let lock = NSLock()
+        private var process: Process?
+        private var grace = Run.defaultKillGrace
+
+        func terminate() {
+            lock.lock()
+            let target = process
+            let wait = grace
+            lock.unlock()
+            if let target { Run.stop(target, grace: wait) }
+        }
+
+        fileprivate func attach(_ started: Process, grace seconds: TimeInterval) {
+            lock.lock()
+            process = started
+            grace = seconds
+            lock.unlock()
+        }
+    }
+
+    /// SIGTERM, then SIGKILL after `grace` seconds if the process is still there.
+    fileprivate static func stop(_ process: Process, grace: TimeInterval) {
+        guard process.isRunning else { return }
+        process.terminate()
+        watchdog.asyncAfter(deadline: .now() + grace) {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
     }
 

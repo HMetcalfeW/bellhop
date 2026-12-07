@@ -96,6 +96,17 @@ enum CodexHistory {
         return rows.first
     }
 
+    /// The branch Codex recorded for the thread, nil when the column is missing or empty.
+    static func branch(forThread id: String, db: URL = defaultDB) -> String? {
+        let columns = columns(db)
+        guard columns.contains("git_branch") else { return nil }
+        let rows = query(db, "SELECT git_branch FROM threads WHERE id = ? LIMIT 1", bind: { bindText($0, 1, id) }) { stmt -> String? in
+            let value = text(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }
+        return rows.first
+    }
+
     /// What a rollout's `session_meta` line says about where its thread began.
     struct RolloutMeta: Equatable {
         /// The raw `originator`.

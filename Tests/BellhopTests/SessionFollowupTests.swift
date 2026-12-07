@@ -316,6 +316,109 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(meta([]).isEmpty)
     }
 
+    // MARK: Git context
+
+    private func pull(_ number: Int, draft: Bool = false) -> PullRequest {
+        PullRequest(number: number, isDraft: draft, url: URL(string: "https://github.com/o/r/pull/\(number)")!)
+    }
+
+    /// A row in a checkout: `path` is the working tree's root, `repository` the main one.
+    private func gitRow(_ id: String, cwd: String, path: String, repository: String = "/repos/app",
+                        head: Git.Head = .branch("feat/x"), pullRequest: PullRequest? = nil) -> AgentSession {
+        var s = row(id, cwd: cwd, branch: head.branch)
+        s.checkout = Git.Checkout(path: path, repository: repository, head: head)
+        s.pullRequest = pullRequest
+        return s
+    }
+
+    @Test func aSessionDeepInsideALinkedWorktreeIsLabelledWithTheWorktreeRootsName() {
+        let m = meta([gitRow("a", cwd: "/w/trees/fix-login/Sources/App/Views", path: "/w/trees/fix-login")])
+        #expect(m["a"]?.folder == "fix-login")
+        #expect(m["a"]?.distinguishesFolder == true)
+    }
+
+    @Test func twoWorktreesWithOneNameGetTheShortestDistinctSuffixesAndCompactForms() {
+        let m = meta([gitRow("a", cwd: "/x/one/trees/fix/src", path: "/x/one/trees/fix"),
+                      gitRow("b", cwd: "/x/two/trees/fix", path: "/x/two/trees/fix"),
+                      row("c", cwd: "/x/zeta")])
+        #expect(m["a"]?.folder == "one/trees/fix")
+        #expect(m["b"]?.folder == "two/trees/fix")
+        #expect(m["a"]?.compactFolder == "one/…/fix")
+        #expect(m["b"]?.compactFolder == "two/…/fix")
+        #expect(m["a"]?.distinguishesFolder == true)
+        #expect(m["c"]?.folder == "zeta")
+    }
+
+    @Test func twoSessionsInOneWorktreeBothKeepItsNameWhileAThirdRowSitsElsewhere() {
+        let m = meta([gitRow("a", cwd: "/w/trees/fix", path: "/w/trees/fix"),
+                      gitRow("b", cwd: "/w/trees/fix/src", path: "/w/trees/fix"),
+                      row("c", cwd: "/Users/h/Projects/atlas")])
+        #expect(m["a"]?.folder == "fix")
+        #expect(m["b"]?.folder == "fix")
+        #expect(m["a"]?.distinguishesFolder == true)
+        #expect(m["b"]?.distinguishesFolder == true)
+        #expect(m["c"]?.folder == "atlas")
+        // The same two rows in a plain folder would have hidden it as the common one.
+        let plain = meta([row("a", cwd: "/w/trees/fix"), row("b", cwd: "/w/trees/fix"), row("c", cwd: "/Users/h/Projects/atlas")])
+        #expect(plain["a"]?.folder == nil)
+    }
+
+    @Test func aLinkedWorktreeDoesNotCountTowardTheCommonFolderOfTheOthers() {
+        let m = meta([gitRow("a", cwd: "/w/trees/fix", path: "/w/trees/fix"),
+                      row("b"), row("c")])
+        #expect(m["a"]?.folder == "fix")
+        #expect(m["b"]?.folder == nil)
+        #expect(m["c"]?.folder == nil)
+    }
+
+    @Test func aMainCheckoutAndASubmoduleKeepTodaysCwdBasedLabel() {
+        let main = gitRow("a", cwd: "/Users/h/Projects/atlas/Sources", path: "/Users/h/Projects/atlas",
+                          repository: "/Users/h/Projects/atlas", head: .branch("dev"))
+        let sub = gitRow("b", cwd: "/Users/h/Projects/atlas/vendor/lib/src", path: "/Users/h/Projects/atlas/vendor/lib",
+                         repository: "/Users/h/Projects/atlas/vendor/lib", head: .branch("dev"))
+        let m = meta([main, sub, row("c", cwd: "/Users/h/Projects/zeta")])
+        #expect(m["a"]?.folder == "Sources")
+        #expect(m["b"]?.folder == "src")
+        #expect(m["a"]?.distinguishesFolder == false)
+        #expect(m["b"]?.distinguishesFolder == false)
+    }
+
+    @Test func aDetachedCheckoutReadsDetachedWithItsShortCommit() {
+        let m = meta([gitRow("a", cwd: "/w/trees/fix", path: "/w/trees/fix", head: .detached("1a2b3c4"))])
+        #expect(m["a"]?.branch == "detached 1a2b3c4")
+        #expect(m["a"]?.pullRequest == nil)
+    }
+
+    @Test func aPullRequestReadsNumberOrNumberAndDraft() {
+        let m = meta([gitRow("a", cwd: "/w/trees/a", path: "/w/trees/a", pullRequest: pull(27)),
+                      gitRow("b", cwd: "/w/trees/b", path: "/w/trees/b", pullRequest: pull(28, draft: true)),
+                      gitRow("c", cwd: "/w/trees/c", path: "/w/trees/c")])
+        #expect(m["a"]?.pullRequest == "#27")
+        #expect(m["b"]?.pullRequest == "#28 draft")
+        #expect(m["c"]?.pullRequest == nil)
+        #expect(m["a"]?.parts == ["a", "feat/x", "#27"])
+    }
+
+    @Test func mainAndMasterShowOnlyWhenTheyHaveAPullRequest() {
+        for name in ["main", "master"] {
+            let without = meta([gitRow("a", cwd: "/w/trees/a", path: "/w/trees/a", head: .branch(name))])
+            #expect(without["a"]?.branch == nil, "\(name) without a pull request")
+            let with = meta([gitRow("a", cwd: "/w/trees/a", path: "/w/trees/a", head: .branch(name), pullRequest: pull(5))])
+            #expect(with["a"]?.branch == name, "\(name) with one")
+            #expect(with["a"]?.pullRequest == "#5")
+        }
+    }
+
+    @Test func aSessionWithNoCheckoutAndNoRecordedBranchHasNeitherBranchNorPullRequest() {
+        let m = meta([row("a")])
+        #expect(m["a"]?.branch == nil)
+        #expect(m["a"]?.pullRequest == nil)
+        var recorded = row("b", branch: "feat/recorded")
+        recorded.recordedBranch = "feat/recorded"
+        #expect(meta([recorded])["b"]?.branch == "feat/recorded", "a recorded branch is shown when there is no checkout")
+        #expect(meta([recorded])["b"]?.pullRequest == nil)
+    }
+
     @Test func commonFolderNeedsTwoAndAStrictWinner() {
         #expect(SessionLabels.commonFolder([]) == nil)
         #expect(SessionLabels.commonFolder(["a"]) == nil)
