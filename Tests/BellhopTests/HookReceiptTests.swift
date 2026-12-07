@@ -68,6 +68,29 @@ import Testing
         #expect(SystemRows.hookActivity(agent: .codex, state, received: false) == "Awaiting first event")
     }
 
+    @Test func onlyAcceptedLiveCodexWorkerEventsConfirmReceipt() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(event("SessionStart", agent: .codex), replay: true)
+        let worker = ["agent_id": "worker", "turn_id": "turn"]
+        store.ingest(event("SubagentStart", agent: .codex, ts: 2, extra: worker), replay: true)
+        var demo = event("PreToolUse", agent: .codex, ts: 3, extra: worker)
+        demo["synthetic"] = true
+        store.ingest(demo)
+        store.ingest(event("SubagentStart", agent: .codex, ts: 1, extra: worker))
+        #expect(store.liveHookAgents.isEmpty)
+        #expect(store.hookReceiptRevision(for: .codex) == 0)
+
+        store.ingest(event("SubagentStart", agent: .codex, ts: 4, extra: worker))
+        #expect(store.liveHookAgents == [.codex])
+        let revision = store.hookReceiptRevision(for: .codex)
+        #expect(revision == 1)
+        let request = worker.merging(["tool_name": "Write", "tool_use_id": "write"]) { _, new in new }
+        store.ingest(event("PermissionRequest", agent: .codex, ts: 5, extra: request))
+        store.resetHookReceipt(for: .codex, ifUnchangedSince: revision)
+        #expect(store.liveHookAgents == [.codex])
+        #expect(store.hookReceiptRevision(for: .codex) == 2)
+    }
+
     @Test func anOvertakenSubagentStopConfirmsReceiptWhenItChangesTheSession() {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         let agent = ["agent_id": "child", "agent_type": "Explore"]

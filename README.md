@@ -34,9 +34,11 @@ at a glance:
   worktree, the branch (or the commit, when detached) and the open pull request
   (`feat/x #27`) of a live session; see [Pull requests](#pull-requests). Each row leads with the agent's own icon
   (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
-  a permission prompt the exact command, and running subagents and background shells sit on
-  one line under the row. **Recent** lists past sessions, newest first. **Show more** reveals
-  the rest of the cached history.
+  a permission prompt the exact command. Click the agent count below a session to see every
+  running subagent, with children indented under their running parent. Select an agent to see its activity. Codex labels
+  use task names, nicknames, or roles when available. Click the session title to jump to its
+  terminal. **Recent** lists past sessions, newest first. **Show more** reveals the rest of
+  the cached history.
 
 ![peek](docs/screens/2-peek-question.png)
 
@@ -256,7 +258,10 @@ the settings: you return to the same page and clip.
 Control-Option-B opens and closes the island from anywhere (no Accessibility permission
 needed). Use **↑** and **↓** to move through the list. The island scrolls to keep the highlighted
 row in view. **Return** jumps to a live session, resumes a recent one, or activates **Show more**.
-**1** to **9** jump straight to the nth live session. **Esc** closes the list.
+**1** to **9** jump straight to the nth live session. On a session with running agents, press
+**→** to open its tree and **→** again to select the first worker. Use **↑** and **↓** to
+browse workers. **Return** or **Space** toggles a worker’s details. **←** closes the details or
+moves to its parent. On the agent count, **←** closes that tree. **Esc** backs out.
 An island opened by hover never takes the keyboard.
 
 **Control-Option-J** jumps directly to the first live session waiting for your input.

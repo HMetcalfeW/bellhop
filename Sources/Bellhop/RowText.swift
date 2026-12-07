@@ -95,8 +95,9 @@ enum RowText {
     static let shellLimit = 28
 
     /// Agents first, newest first, then shells, newest first; at most `childCap` items.
-    static func children(_ s: AgentSession) -> (items: [ChildItem], overflow: Int) {
-        let agents = newestFirst(s.subagents, since: \.startedAt).map {
+    static func children(_ s: AgentSession, includeRunningAgents: Bool = true) -> (items: [ChildItem], overflow: Int) {
+        let listed = includeRunningAgents ? s.subagents : s.subagents.filter { s.agent == "claude" && !$0.holds }
+        let agents = newestFirst(listed, since: \.startedAt).map {
             ChildItem(id: "a:" + $0.id, kind: .agent, label: agentLabel($0), since: $0.startedAt)
         }
         let shells = newestFirst(s.shells, since: \.startedAt).map {
@@ -115,7 +116,7 @@ enum RowText {
             .map(\.element)
     }
 
-    private static func agentLabel(_ a: Subagent) -> String {
+    static func agentLabel(_ a: Subagent) -> String {
         if let d = a.description, !d.isEmpty { return d }
         return a.type.isEmpty ? "subagent" : a.type
     }

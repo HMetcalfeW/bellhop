@@ -114,8 +114,8 @@ final class AgentIcons {
     }
 
     /// Synchronous, for `--snapshot --local-icons`.
-    func resolveNow(agent: String) {
-        entries[agent] = .some(AgentIcon.resolve(agent: agent))
+    func resolveNow(agent: String, lookup: AgentIcon.Lookup = .installed) {
+        entries[agent] = .some(AgentIcon.resolve(agent: agent, lookup: lookup))
     }
 
     /// The cached entry whether or not icons are enabled, for tests.

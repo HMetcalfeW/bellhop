@@ -128,14 +128,15 @@ private final class CheckGate: @unchecked Sendable {
         #expect(again.unanswered)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
         gate.open()
-        // The three checks that were still waiting return and register as waiters; that is the state
-        // that says the slots are free, however long the hops take.
+        // Registration follows the check returning to the coordinator and releasing its slot.
         try #require(await approvalEventually { rig.coordinator.waitingCount == ApprovalCoordinator.maxChecks - 1 })
-        // The checks returned, so the slots are free again and a new request goes out.
         let next = rig.send(rig.editLine(sid: "session-next"))
-        try #require(await approvalEventually { gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1 })
+        try #require(await approvalEventually {
+            rig.coordinator.waitingCount == ApprovalCoordinator.maxChecks || !next.finishes.isEmpty
+        })
         #expect(next.finishes.isEmpty)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
+        #expect(gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1)
     }
 
     // MARK: happy paths
@@ -148,6 +149,8 @@ private final class CheckGate: @unchecked Sendable {
         #expect(rig.transport.published.isEmpty)  // nothing before the open line
         rig.transport.emitOpen()
         try #require(await approvalEventually { rig.transport.published.count == 2 })
+        // Logged once the alert is out; a reply that ends the waiter first would skip it.
+        try #require(await approvalEventually { !rig.log.events(.approvalRequested).isEmpty })
 
         #expect(rig.transport.streamCalls == [.init(topic: rig.keys.replyTopic, since: "30s")])
         let published = rig.transport.published

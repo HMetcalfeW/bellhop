@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 import Observation
@@ -63,6 +64,7 @@ final class SessionStore {
     @ObservationIgnored private static let metadataQueue = DispatchQueue(label: "bellhop.metadata", qos: .utility)
     @ObservationIgnored private let metadataWork: (@escaping () -> Void) -> Void
     @ObservationIgnored private let metadataDelivery: (@escaping () -> Void) -> Void
+    @ObservationIgnored private let metadataRetry: (@escaping () -> Void) -> Void
     @ObservationIgnored var branchLookup: ((String) -> String?)?
     /// Called after each checkout sweep has been applied; the pull request watcher decides what to do.
     @ObservationIgnored var onCheckoutSweep: (() -> Void)?
@@ -77,6 +79,15 @@ final class SessionStore {
     @ObservationIgnored private var modelRevision: [String: Int] = [:]
     @ObservationIgnored private var originatorRevision: [String: Int] = [:]
     @ObservationIgnored private var pendingDetails: [String: Int] = [:]
+    @ObservationIgnored private var codexSubagents = CodexSubagents()
+    @ObservationIgnored private var codexMetadataRequests: [String: UUID] = [:]
+    @ObservationIgnored private var codexRequestCutoffs: [String: Date] = [:]
+    @ObservationIgnored private var codexRootEnds: [String: Date] = [:]
+    @ObservationIgnored private var waitingForCodexRollout: [String: CodexRolloutBatch] = [:]
+    @ObservationIgnored private var pruneAfterSpoolReplay = false
+    @ObservationIgnored private var recoveringSpool = false
+    @ObservationIgnored private var liveEndsDuringSpoolRecovery: [String: [String: Date]] = [:]
+    @ObservationIgnored var codexHome = CodexHistory.defaultDB.deletingLastPathComponent()
 
     /// The clock for how long an ended session's attention stays recoverable; a test replaces it.
     @ObservationIgnored var clock: () -> Date = Date.init
@@ -89,9 +100,13 @@ final class SessionStore {
     }
 
     init(metadataWork: @escaping (@escaping () -> Void) -> Void = { SessionStore.metadataQueue.async(execute: $0) },
-         metadataDelivery: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
+         metadataDelivery: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
+         metadataRetry: @escaping (@escaping () -> Void) -> Void = {
+             SessionStore.metadataQueue.asyncAfter(deadline: .now() + 0.5, execute: $0)
+         }) {
         self.metadataWork = metadataWork
         self.metadataDelivery = metadataDelivery
+        self.metadataRetry = metadataRetry
     }
 
     /// Subagents running across all live sessions.
@@ -105,43 +120,133 @@ final class SessionStore {
         }
     }
 
+    private struct QueuedCodexEvent {
+        let envelope: [String: Any]
+        let replay: Bool
+    }
+
+    private struct CodexRolloutBatch {
+        let id = UUID()
+        var queued: [QueuedCodexEvent] = []
+    }
+
     func ingest(_ envelope: [String: Any], replay: Bool = false) {
+        guard envelope["agent"] as? String == "codex",
+              let event = envelope["event"] as? [String: Any],
+              let id = event["session_id"] as? String, !id.isEmpty else {
+            applyEnvelope(envelope, replay: replay)
+            return
+        }
+        if waitingForCodexRollout[id] != nil {
+            waitingForCodexRollout[id]?.queued.append(QueuedCodexEvent(envelope: envelope, replay: replay))
+            return
+        }
+        guard AgentSession.agentID(event) == nil, let path = codexWorkerRolloutPath(event),
+              let impliedID = CodexRollout.rolloutThreadID(path),
+              sessions[id] == nil || impliedID != id else {
+            applyEnvelope(envelope, replay: replay)
+            return
+        }
+
+        // Older hook binaries forward an untagged worker under the root ID. Keep later callbacks
+        // for that session behind classification so root phase changes and teardown stay ordered.
+        let batch = CodexRolloutBatch()
+        waitingForCodexRollout[id] = batch
+        let home = codexHome
+        let deliver = metadataDelivery
+        metadataWork { [weak self] in
+            let meta = CodexRollout.inferredSubagent(path: path, sessionID: id, home: home)
+            deliver { [weak self] in
+                guard let self else { return }
+                defer { self.finishSpoolReplayIfReady() }
+                guard self.waitingForCodexRollout[id]?.id == batch.id else { return }
+                self.applyEnvelope(envelope, replay: replay, inferred: meta)
+                guard self.waitingForCodexRollout[id]?.id == batch.id,
+                      let queued = self.waitingForCodexRollout.removeValue(forKey: id)?.queued else { return }
+                for event in queued { self.ingest(event.envelope, replay: event.replay) }
+            }
+        }
+    }
+
+    private func codexWorkerRolloutPath(_ event: [String: Any]) -> String? {
+        event[event["hook_event_name"] as? String == "SubagentStop" ? "agent_transcript_path" : "transcript_path"] as? String
+    }
+
+    private func applyEnvelope(_ envelope: [String: Any], replay: Bool, inferred: CodexRollout.SubagentMeta? = nil) {
         guard let ev = envelope["event"] as? [String: Any],
               let id = ev["session_id"] as? String, !id.isEmpty,
               let name = ev["hook_event_name"] as? String, !name.isEmpty
         else { return }
         let ts = Date(timeIntervalSince1970: (envelope["ts"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
+        let workerRun = replay ? CodexWorkerRun.snapshot(in: envelope) : nil
+        let provider = envelope["agent"] as? String ?? "claude"
+        if replay {
+            let root = inferred?.rootID ?? workerRun?.sessionHint ?? id
+            guard ts > (liveEndsDuringSpoolRecovery[provider]?[root] ?? .distantPast),
+                  !dismissed.contains(root) else { return }
+        }
+        if provider == "codex",
+           let accepted = ingestCodexSubagent(name, id: id, ev, at: ts, replay: replay,
+                                              inferred: inferred, snapshot: workerRun) {
+            if !replay, accepted { recordHookReceipt(envelope) }
+            return
+        }
 
         if let ended = endedSessions[id], ts < ended.at { return }
         if name == "SessionEnd" {
-            if let session = sessions[id], ts < session.lastSessionStartAt { return }
+            if let session = sessions[id] {
+                guard ts >= session.lastSessionStartAt else { return }
+                if provider == "codex", ts < session.updatedAt { return }
+            }
             let suspended = replay || restored.contains(id) ? nil : sessions[id]?.suspendAttention(after: ts)
             endedSessions[id] = EndedSession(at: ts, suspended: suspended,
                                             suspendedUntil: clock().addingTimeInterval(EndedSession.attentionLifetime))
+            if provider == "codex" { codexRootEnds[id] = max(ts, codexRootEnds[id] ?? .distantPast) }
+            if recoveringSpool && !replay {
+                let previous = liveEndsDuringSpoolRecovery[provider]?[id] ?? .distantPast
+                liveEndsDuringSpoolRecovery[provider, default: [:]][id] = max(ts, previous)
+            }
             dismissed.remove(id)
-            remove(id)
+            removeInOrder(id)
             if !replay { recordHookReceipt(envelope) }
             return
         }
         if dismissed.contains(id) {
+            guard !replay else { return }
             guard Self.reviving.contains(name) else {
                 // The hook spools every event; keep a restart from bringing the session back.
-                if let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
+                if envelope["agent"] as? String == "codex" {
+                    try? CodexSpool.discard(id, worker: false, in: Paths.spool, home: codexHome, at: ts)
+                } else if let file = Paths.spoolFile(id) {
+                    try? FileManager.default.removeItem(at: file)
+                }
                 return
             }
             dismissed.remove(id)
         }
 
+        let cutoff = CodexRootSpool.requestCutoff(in: envelope)
+        let supersedesRequests = cutoff.map { $0 > (codexRequestCutoffs[id] ?? .distantPast) } ?? false
+        if supersedesRequests, let cutoff {
+            codexRequestCutoffs[id] = cutoff
+        }
         var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
         let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
         if ts < s.updatedAt {
             let old = s.phase
             let applied = s.applyOvertakenAttention(name, ev, at: ts)
             let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
-            guard applied != .ignored || recoveredAttention else { return }
             if !replay, applied == .applied || recoveredAttention { recordHookReceipt(envelope) }
-            sessions[id] = s
-            if !replay, !recoveredAttention, !restored.contains(id), old != s.phase { onTransition?(s, old) }
+            if applied != .ignored || recoveredAttention {
+                sessions[id] = s
+            }
+            if supersedesRequests {
+                syncCodexSubagents(at: s.updatedAt)
+                s = sessions[id] ?? s
+            }
+            if !replay, applied != .ignored, !recoveredAttention, !restored.contains(id), old != s.phase {
+                onTransition?(s, old)
+            }
             return
         }
         metadataRevision += 1
@@ -156,6 +261,10 @@ final class SessionStore {
 
         s.apply(name, ev, at: ts)
         let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
+        if s.agent == "codex" {
+            if name == "Interrupt" { removeCodexDescendants(of: id) }
+            updateCodexSubagents(&s, among: codexRoots.union([id]), at: ts)
+        }
 
         if s.cwd != oldCwd {
             s.branch = nil
@@ -183,7 +292,9 @@ final class SessionStore {
             }
         }
 
+        let addedCodexRoot = s.agent == "codex" && sessions[id]?.agent != "codex"
         sessions[id] = s
+        if addedCodexRoot { syncCodexSubagents(at: ts) }
         if replay {
             restored.insert(id)
         } else {
@@ -222,6 +333,92 @@ final class SessionStore {
     func resetHookReceipt(for agent: HookAgent, ifUnchangedSince revision: Int) {
         guard hookReceiptRevision(for: agent) == revision, liveHookAgents.contains(agent) else { return }
         liveHookAgents.remove(agent)
+    }
+
+    private func ingestCodexSubagent(_ name: String, id: String, _ ev: [String: Any],
+                                     at time: Date, replay: Bool, inferred meta: CodexRollout.SubagentMeta?,
+                                     snapshot: CodexWorkerRun.Snapshot?) -> Bool? {
+        let explicitID = AgentSession.agentID(ev)
+        let path = codexWorkerRolloutPath(ev)
+        let seenChild = codexSubagents.knows(id)
+        guard let childID = explicitID ?? meta?.id ?? (seenChild ? id : nil) else { return nil }
+        let roots = codexRoots.union(codexRootEnds.keys)
+        let root = meta?.rootID.flatMap { roots.contains($0) ? $0 : nil }
+            ?? meta.flatMap { codexSubagents.root(for: $0.parentID, among: roots) }
+            ?? codexSubagents.root(for: childID, among: roots)
+            ?? (childID == id ? nil : codexSubagents.root(for: id, among: roots))
+            ?? snapshot?.sessionHint.flatMap { codexSubagents.root(for: $0, among: roots) }
+        if let root, let boundary = codexRootEnds[root], time <= boundary {
+            return false
+        }
+
+        // A legacy hook may have surfaced this worker as a session before its first child event.
+        if sessions[childID]?.agent == "codex", meta != nil || explicitID == childID {
+            removeSession(childID, deleteSpool: false)
+        }
+        let accepted = codexSubagents.record(name, id: childID, sessionID: id, event: ev,
+                                             meta: meta, at: time, snapshot: snapshot)
+        let rootID = codexSubagents.root(for: childID, among: codexRoots)
+        syncCodexSubagents(at: time, notifying: replay ? nil : rootID)
+        if let path, meta == nil {
+            readCodexChildMetadata(childID, path: path, at: time, retry: name == "SubagentStart" && !replay)
+        }
+        return accepted
+    }
+
+    private func readCodexChildMetadata(_ id: String, path: String, at time: Date, retry: Bool) {
+        guard codexSubagents.knows(id), codexSubagents.needsMetadata(id), codexMetadataRequests[id] == nil else { return }
+        let token = UUID()
+        codexMetadataRequests[id] = token
+        let home = codexHome
+        let deliver = metadataDelivery
+        metadataWork { [weak self] in
+            let meta = CodexRollout.subagentMeta(path: path, id: id, home: home)
+            deliver { [weak self] in
+                guard let self, self.codexMetadataRequests[id] == token else { return }
+                self.codexMetadataRequests[id] = nil
+                if let meta {
+                    self.codexSubagents.enrich(id, with: meta)
+                    self.syncCodexSubagents(at: time)
+                } else if retry {
+                    // Codex can publish SubagentStart before creating the rollout file.
+                    self.metadataRetry { [weak self] in
+                        deliver { [weak self] in
+                            self?.readCodexChildMetadata(id, path: path, at: time, retry: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func syncCodexSubagents(at time: Date, notifying rootID: String? = nil) {
+        let roots = codexRoots
+        for (id, var session) in sessions where session.agent == "codex" {
+            let previous = session
+            updateCodexSubagents(&session, among: roots, at: time)
+            // A delayed start can correct elapsed time without changing the child's identity.
+            guard session != previous || !session.subagents.elementsEqual(previous.subagents, by: {
+                $0.startedAt == $1.startedAt
+            }) else { continue }
+            sessions[id] = session
+            if id == rootID, !restored.contains(id), previous.phase != session.phase {
+                onTransition?(session, previous.phase)
+            }
+        }
+    }
+
+    private func updateCodexSubagents(_ session: inout AgentSession, among roots: Set<String>, at time: Date) {
+        let boundary = codexRootEnds[session.id] ?? .distantPast
+        let children = codexSubagents.children(of: session.id, among: roots, after: boundary)
+        let request = codexSubagents.latestRequest(for: children,
+                                                  since: codexRequestCutoffs[session.id] ?? .distantPast,
+                                                  after: boundary)
+        session.replaceCodexSubagents(children, request: request, at: time)
+    }
+
+    private var codexRoots: Set<String> {
+        Set(sessions.values.lazy.filter { $0.agent == "codex" }.map(\.id))
     }
 
     private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, transcriptPath: String?) {
@@ -330,14 +527,66 @@ final class SessionStore {
 
     private final class Flag: @unchecked Sendable { var value = false }
 
-    func loadSpool() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: Paths.spool, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            else { continue }
-            ingest(obj, replay: true)
+    func loadSpool(at directory: URL = Paths.spool) {
+        guard CodexSpool.hasPending(in: directory) else {
+            replaySpool(Self.readSpool(at: directory))
+            metadataWork { CodexSpool.pruneEndMarks(in: directory) }
+            return
         }
+        guard !recoveringSpool else { return }
+        recoveringSpool = true
+        recoverSpool(at: directory)
+    }
+
+    private func recoverSpool(at directory: URL) {
+        let home = codexHome
+        let deliver = metadataDelivery
+        let retry = metadataRetry
+        metadataWork { [weak self] in
+            do {
+                try CodexSpool.recover(in: directory, home: home)
+            } catch CodexSpool.Failure.busy {
+                retry { deliver { [weak self] in self?.recoverSpool(at: directory) } }
+                return
+            } catch {
+                NSLog("Bellhop: could not recover deferred Codex hook events")
+            }
+            let spool = Self.readSpool(at: directory)
+            deliver { [weak self] in self?.replaySpool(spool) }
+            CodexSpool.pruneEndMarks(in: directory)
+        }
+    }
+
+    private struct SpoolContents {
+        let envelopes: [[String: Any]]
+        let rootEnds: [String: Date]
+    }
+
+    private static func readSpool(at directory: URL) -> SpoolContents {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let envelopes: [[String: Any]] = files.filter { $0.pathExtension == "json" }.compactMap { file in
+            guard let data = try? Data(contentsOf: file),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  CodexWorkerSpool.canReplay(obj, at: file)
+            else { return nil }
+            return obj
+        }
+        return SpoolContents(envelopes: envelopes, rootEnds: CodexSpool.rootEnds(in: directory))
+    }
+
+    private func replaySpool(_ spool: SpoolContents) {
+        codexRootEnds.merge(spool.rootEnds, uniquingKeysWith: max)
+        for envelope in spool.envelopes { ingest(envelope, replay: true) }
+        if !spool.rootEnds.isEmpty { syncCodexSubagents(at: clock()) }
+        pruneAfterSpoolReplay = true
+        finishSpoolReplayIfReady()
+    }
+
+    private func finishSpoolReplayIfReady() {
+        guard waitingForCodexRollout.isEmpty, pruneAfterSpoolReplay else { return }
+        pruneAfterSpoolReplay = false
+        recoveringSpool = false
+        liveEndsDuringSpoolRecovery.removeAll()
         prune()
     }
 
@@ -420,9 +669,11 @@ final class SessionStore {
 
     /// The user removes a session. It stays hidden, whatever else it reports, until it is used again.
     func dismiss(_ id: String) {
-        guard sessions[id] != nil else { return }
+        guard let session = sessions[id] else { return }
         dismissed.insert(id)
-        remove(id)
+        let time = session.agent == "codex" ? max(Date(), session.updatedAt) : nil
+        if let time { try? CodexSpool.discard(id, worker: false, in: Paths.spool, home: codexHome, at: time) }
+        remove(id, discardAt: time)
     }
 
     /// Codex hooks run in a shared daemon that outlives every TUI, so its pid says nothing about
@@ -557,6 +808,7 @@ final class SessionStore {
     func prune(now: Date = Date(), alive: (Int32) -> Bool = Liveness.processExists,
                descendants: (Int32) -> [String] = ProcessTree.descendantCommands) {
         endedSessions = endedSessions.filter { now.timeIntervalSince($0.value.at) <= Liveness.idleExpiry }
+        codexRootEnds = codexRootEnds.filter { sessions[$0.key] != nil || now.timeIntervalSince($0.value) <= Liveness.idleExpiry }
         for id in endedSessions.keys where endedSessions[id]?.suspended != nil {
             if let expires = endedSessions[id]?.suspendedUntil, now >= expires { endedSessions[id]?.suspended = nil }
         }
@@ -579,20 +831,47 @@ final class SessionStore {
             if result.shells != s.shells { sessions[id]?.shells = result.shells }
         }
         expireSubagents(now: now)
+        let expired = codexSubagents.expire(at: now)
+        for id in expired {
+            codexMetadataRequests[id] = nil
+            if let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
+        }
+        syncCodexSubagents(at: now)
     }
 
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
     /// This is housekeeping, not a your-turn moment: it is late by up to the expiry, so it neither
     /// sounds nor peeks.
     private func expireSubagents(now: Date) {
-        for (id, s) in sessions where !s.subagents.isEmpty {
+        for (id, s) in sessions where s.agent != "codex" && !s.subagents.isEmpty {
             var next = s
             guard next.expireSubagents(now: now) else { continue }
             sessions[id] = next
         }
     }
 
-    func remove(_ id: String) {
+    func remove(_ id: String, discardAt: Date? = nil) {
+        waitingForCodexRollout[id] = nil
+        removeInOrder(id, discardAt: discardAt)
+    }
+
+    private func removeInOrder(_ id: String, discardAt: Date? = nil) {
+        if sessions[id]?.agent != "claude" { removeCodexDescendants(of: id, discardAt: discardAt) }
+        removeSession(id, deleteSpool: discardAt == nil)
+    }
+
+    private func removeCodexDescendants(of id: String, discardAt: Date? = nil) {
+        for childID in codexSubagents.remove(rootID: id, among: codexRoots.union([id])) {
+            codexMetadataRequests[childID] = nil
+            if let discardAt {
+                try? CodexSpool.discard(childID, worker: true, in: Paths.spool, home: codexHome, at: discardAt)
+            } else if let file = Paths.spoolFile(childID) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    private func removeSession(_ id: String, deleteSpool: Bool = true) {
         sessions[id] = nil
         restored.remove(id)
         tuiPins[id] = nil
@@ -607,7 +886,8 @@ final class SessionStore {
         modelRevision[id] = nil
         originatorRevision[id] = nil
         pendingDetails[id] = nil
-        if let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
+        codexRequestCutoffs[id] = nil
+        if deleteSpool, let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
         onRemove?(id)
     }
 }

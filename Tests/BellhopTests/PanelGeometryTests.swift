@@ -266,13 +266,14 @@ import Testing
         #expect(frame.height == notch.height + Metrics.maxList + Metrics.footer)
     }
 
-    @Test func aChildLineMakesARowTallerButNeverTheListPastItsCap() {
+    @Test func agentDisclosureHasSeparateSpaceWithinTheListCap() {
         let store = store(3)
         store.ingest(envelope("SubagentStart", session: "s2", ts: 200, extra: ["agent_id": "a1", "agent_type": "Explore"]))
         let sessions = store.ordered
         let worker = sessions.first { $0.id == "s2" }!
         #expect(worker.subagents.count == 1)
-        #expect(Metrics.rowHeight(worker) == Metrics.rowBase + Metrics.childLine)
+        #expect(Metrics.rowHeight(worker) == Metrics.rowBase)
+        #expect(AgentTreeLayout(session: worker, disclosure: .init()).height == AgentTreeLayout.summaryHeight)
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
         #expect(Metrics.bodySize(.expanded, ui, sessions, []).height <= 37 + Metrics.maxList + Metrics.footer)

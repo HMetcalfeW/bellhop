@@ -184,15 +184,17 @@ import Testing
         #expect(Metrics.rowHeight(question()) == 80)
         #expect(Metrics.rowHeight(permission()) == 80)  // the command is its third line
         let kids = withChildren(working(tool: "Edit"), agents: [("Explore", "x", 5)])
-        #expect(Metrics.rowHeight(kids) == 78)
+        #expect(Metrics.rowHeight(kids) == 58)
+        #expect(AgentTreeLayout(session: kids, disclosure: .init()).height == AgentTreeLayout.summaryHeight)
         let shellOnly = withChildren(session(), shells: [("npm run dev", 5)])
         #expect(Metrics.rowHeight(shellOnly) == 78)
         #expect(Metrics.rowHeight(kids, peek: true) == 58)  // no child line in the peek
     }
 
-    @Test func hintsWinOverTheChildLine() {
+    @Test func actionHintsAndTheAgentSummaryHaveSeparateSpace() {
         let s = withChildren(question(), agents: [("Explore", "x", 5)])
         #expect(Metrics.rowHeight(s) == 80)
+        #expect(AgentTreeLayout(session: s, disclosure: .init()).height == AgentTreeLayout.summaryHeight)
         #expect(s.attention?.hasAction == true)
     }
 
@@ -362,7 +364,7 @@ import Testing
         let frozen = FrozenOrder(Metrics.groups([row]))
         row.phase = .attention
         row.attention = Attention(kind: .question, title: "Scope?", options: ["Global", "Project"])
-        #expect(Metrics.rowHeight(row, frozen: frozen) == 78)
+        #expect(Metrics.rowHeight(row, frozen: frozen) == 58)
         #expect(Metrics.rowHeight(row) == 80)
     }
 
@@ -462,13 +464,17 @@ import Testing
         let list = [question(), withChildren(working(tool: "Edit", id: "working"), agents: [("Explore", "x", 1)]), yourTurn("Done.", id: "done")]
         let hist = (0..<3).map { HistoryEntry(id: "h\($0)", cwd: "/tmp/p", title: "T\($0)", lastActive: at(Double($0))) }
         func expected(_ groups: [SessionGroup], frozen: FrozenOrder? = nil) -> CGFloat {
-            let blocks = groups.map { Metrics.sectionHeader + $0.sessions.map { Metrics.rowHeight($0, frozen: frozen) }.reduce(0, +) }
+            let blocks = groups.map { group in
+                Metrics.sectionHeader + group.sessions.map {
+                    Metrics.rowHeight($0, frozen: frozen) + AgentTreeLayout(session: $0, disclosure: .init()).height
+                }.reduce(0, +)
+            }
                 + [Metrics.historyRow + 3 * Metrics.historyRow]  // the toggle row heads the open history
             return Metrics.listPadTop + blocks.reduce(0, +) + CGFloat(blocks.count - 1) * Metrics.sectionGap + Metrics.listPadBottom
         }
         let live = Metrics.contentHeight(list, hist, historyOpen: true)
         #expect(live == expected(Metrics.groups(list)))
-        let literal: CGFloat = 4 + 106 + 104 + 84 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
+        let literal: CGFloat = 4 + 106 + 112 + 84 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
         #expect(live == literal)
 
         // Frozen with the sections the rows had before their phases changed.

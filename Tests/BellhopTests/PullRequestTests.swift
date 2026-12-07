@@ -662,15 +662,17 @@ private final class FakeGH {
         repo = f.repo("one")
     }
 
-    /// The first run records its pid and traps SIGTERM; every later run answers at once.
+    /// The first run records its pid after ignoring SIGTERM. Later runs answer at once.
     private func fakeGH() throws -> String {
         let script = f.write("""
             #!/bin/sh
-            echo $$ >> "\(f.base.path)/pids"
-            if [ "$(wc -l < "\(f.base.path)/pids")" -gt 1 ]; then echo '[{"number":7,"headRefName":"main","isDraft":false,"url":"https://github.com/o/r/pull/7","isCrossRepository":false}]'; exit 0; fi
+            if [ -s "\(f.base.path)/ready" ]; then
+                echo '[{"number":7,"headRefName":"main","isDraft":false,"url":"https://github.com/o/r/pull/7","isCrossRepository":false}]'
+                exit 0
+            fi
             trap '' TERM
-            echo up > "\(f.base.path)/ready"
-            while :; do /bin/sleep 0.1; done
+            echo $$ > "\(f.base.path)/ready"
+            exec /bin/sleep 600
 
             """, "bin/gh")
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
@@ -686,63 +688,60 @@ private final class FakeGH {
         return condition()
     }
 
-    private func pids() -> [Int32] {
-        ((try? String(contentsOf: f.base.appendingPathComponent("pids"), encoding: .utf8)) ?? "")
-            .split(separator: "\n").compactMap { Int32($0) }
+    private var readyPID: Int32? {
+        (try? String(contentsOf: f.base.appendingPathComponent("ready"), encoding: .utf8))
+            .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
 
     /// The process is gone a beat before its completion reaches the main queue and frees the slot.
-    private func refreshUntilSecondRun(_ watcher: PullRequestWatcher) async -> Bool {
+    private func refreshUntilPullRequest(_ watcher: PullRequestWatcher) async -> Bool {
         await waitUntil {
             watcher.refresh()
-            return pids().count == 2
+            return store.sessions["a"]?.pullRequest?.number == 7
         }
-    }
-
-    private func isGone(_ pid: Int32) -> Bool { processIsGone(pid) }
-
-    private var ready: Bool { FileManager.default.fileExists(atPath: f.base.appendingPathComponent("ready").path) }
-
-    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 3600,
-                         schedule: Run.Schedule? = nil) -> PullRequestWatcher {
-        PullRequestWatcher(store: store, cli: .live(locate: { path }, timeout: timeout, killGrace: 0.3, schedule: schedule),
-                           now: { clock.value })
     }
 
     @Test func turningOffWhileRunningKillsAGhThatIgnoresSigterm() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
         let clock = ClockBox(t0)
-        let watcher = watcher(try fakeGH(), clock)
+        let path = try fakeGH()
+        let cli = GitHubCLI.live(locate: { path }, timeout: 3600, killGrace: 0.3)
+        let watcher = PullRequestWatcher(store: store, cli: cli, now: { clock.value })
+        defer { cli.cancel() }
         watcher.expanded = true
-        #expect(await waitUntil { ready })
-        let pid = try #require(pids().first)
-        #expect(!isGone(pid))
+        try #require(await waitUntil { readyPID != nil })
+        let pid = try #require(readyPID)
+        #expect(!processIsGone(pid))
         watcher.enabled = false
-        #expect(await waitUntil { isGone(pid) })
+        try #require(await waitUntil { processIsGone(pid) })
 
         // The lookup slot is free again: a later one starts and its answer is used.
         watcher.enabled = true
-        #expect(await refreshUntilSecondRun(watcher))
-        #expect(await waitUntil { store.sessions["a"]?.pullRequest?.number == 7 })
+        #expect(await refreshUntilPullRequest(watcher))
     }
 
     @Test func aTimedOutGhThatIgnoresSigtermIsKilledAndALaterLookupProceeds() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
         let clock = ClockBox(t0)
-        // The deadline is held until the script has trapped SIGTERM: a timer started with the process
-        // could fire before the shell ran its first line, and then no pid was ever recorded.
-        var deadline: DispatchWorkItem?
-        let watcher = watcher(try fakeGH(), clock, timeout: 1, schedule: Run.Schedule { _, work in deadline = work })
+        let path = try fakeGH()
+        var expiry: DispatchWorkItem?
+        let schedule = Run.Schedule { _, work in expiry = work }
+        let cli = GitHubCLI.live(locate: { path }, killGrace: 0.3, schedule: schedule)
+        let watcher = PullRequestWatcher(store: store, cli: cli, now: { clock.value })
+        defer { cli.cancel() }
         watcher.expanded = true
-        #expect(await waitUntil { ready })
-        let pid = try #require(pids().first)
-        #expect(!isGone(pid))
-        try #require(deadline).perform()
-        #expect(await waitUntil { isGone(pid) })
+        let timeout = try #require(expiry)
+        try #require(await waitUntil { readyPID != nil })
+        let pid = try #require(readyPID)
+        try #require(!processIsGone(pid))
+
+        // Fire the real timeout only after the child has ignored SIGTERM, even on a loaded machine.
+        timeout.perform()
+        try #require(await waitUntil { processIsGone(pid) })
+        #expect(store.sessions["a"]?.pullRequest == nil)
 
         clock.value = clock.value.addingTimeInterval(121)
-        #expect(await refreshUntilSecondRun(watcher))
-        #expect(await waitUntil { store.sessions["a"]?.pullRequest?.number == 7 })
+        #expect(await refreshUntilPullRequest(watcher))
     }
 }
 

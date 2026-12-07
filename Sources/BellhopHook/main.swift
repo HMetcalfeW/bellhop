@@ -5,6 +5,7 @@
 // and hands it to the Bellhop app over a Unix socket. It never prints to
 // stdout and always exits 0, so it can't change what Claude does.
 
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -144,9 +145,11 @@ guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { ex
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)
 
-let sessionID = payload["session_id"] as? String ?? ""
-let safeID = !sessionID.isEmpty && sessionID.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-if safeID {
+// Codex's hosted workers can share the root's session ID. Save child events separately.
+if agentName == "codex" {
+    try? CodexSpool.save(envelope, in: spoolDir, home: CodexInstaller.codexHome)
+} else if let sessionID = payload["session_id"] as? String, !sessionID.isEmpty,
+          sessionID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) {
     let file = spoolDir.appendingPathComponent("\(sessionID).json")
     if payload["hook_event_name"] as? String == "SessionEnd" {
         try? FileManager.default.removeItem(at: file)

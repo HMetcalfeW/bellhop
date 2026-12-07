@@ -51,11 +51,35 @@ struct Subagent: Identifiable, Equatable {
     /// Launched in the background, or listed by a `Stop` snapshot (which lists only those).
     /// A foreground subagent ends with the main thread's call, so an interrupt drops it.
     var background = false
+    var parentID: String? = nil
+    var taskName: String? = nil
+    var nickname: String? = nil
+    var displayIDSuffix: String? = nil
+
+    var displayLabel: String {
+        if let label = taskName ?? nickname ?? Self.meaningful(type) { return String(label.prefix(80)) }
+        return "Subagent \(displayIDSuffix ?? String(id.suffix(6)))"
+    }
+
+    static func meaningful(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let label = AgentSession.clean(value)
+        guard !["", "default", "subagent"].contains(label.lowercased()) else { return nil }
+        return label
+    }
 
     /// `startedAt` and `lastSeenAt` are timing, not identity: they stay out of equality.
     static func == (a: Subagent, b: Subagent) -> Bool {
-        a.id == b.id && a.type == b.type && a.description == b.description && a.tool == b.tool
+        a.id == b.id && a.type == b.type && a.description == b.description && a.tool == b.tool &&
+            a.parentID == b.parentID && a.taskName == b.taskName && a.nickname == b.nickname &&
+            a.displayIDSuffix == b.displayIDSuffix && a.holds == b.holds
     }
+}
+
+struct SubagentNode: Identifiable {
+    var id: String { agent.id }
+    let agent: Subagent
+    let children: [SubagentNode]
 }
 
 /// A background shell, listed while it runs. Finished shells are only observable as absence.
@@ -151,6 +175,8 @@ struct AgentSession: Identifiable, Equatable {
     /// Foreground `Agent`/`Task` calls the main thread has started and not yet seen finish.
     var awaitedAgentCalls: Set<String> = []
     private var pendingAttention: [PendingAttention] = []
+    /// The Codex worker model owns this request; root hook events only change their own requests.
+    private var codexSubagentRequest: CodexSubagents.Request?
     /// PreToolUse supplies IDs that Claude's PermissionRequest payload omits.
     private var activeAttentionTools: [AttentionToolEvent] = []
     private var finishedAttentionTools: [AttentionToolEvent] = []
@@ -158,13 +184,16 @@ struct AgentSession: Identifiable, Equatable {
     private var attentionResetByOrigin: [String?: Date] = [:]
 
     var attention: Attention? {
-        get { pendingAttention.last?.attention }
+        get { pendingAttention.last?.attention ?? codexSubagentRequest?.attention }
         set {
             pendingAttention = newValue.map { [PendingAttention(agentID: nil, attention: $0)] } ?? []
         }
     }
     /// The subagent that raised `attention`, nil when the main thread did.
-    var attentionFrom: String? { pendingAttention.last?.agentID }
+    var attentionFrom: String? {
+        if let pending = pendingAttention.last { return pending.agentID }
+        return codexSubagentRequest?.id
+    }
     var tool: ToolActivity?
     var subagents: [Subagent] = []
     var shells: [BackgroundShell] = []
@@ -225,6 +254,21 @@ struct AgentSession: Identifiable, Equatable {
     /// Subagents still running, as their own hooks say. Background shells never count.
     var runningSubagentCount: Int { subagents.filter(\.holds).count }
 
+    var subagentTree: [SubagentNode] {
+        let ids = Set(subagents.map(\.id))
+        let branches = Dictionary(grouping: subagents) { child in
+            child.parentID.flatMap { $0 != child.id && ids.contains($0) ? $0 : nil }
+        }
+        var seen: Set<String> = []
+        func node(_ child: Subagent) -> SubagentNode? {
+            guard seen.insert(child.id).inserted else { return nil }
+            return SubagentNode(agent: child, children: (branches[child.id] ?? []).compactMap(node))
+        }
+        var roots = (branches[nil] ?? []).compactMap(node)
+        roots += subagents.compactMap(node)
+        return roots
+    }
+
     /// "2 agents working" when subagents are the only reason the session is working,
     /// "Waiting on 2 agents" when the main thread is blocked on a foreground agent call, else nil.
     /// Never replaces a real main-thread tool activity, except the agent call it is waiting on.
@@ -265,7 +309,7 @@ extension AgentSession {
     /// A change to the displayed phase restarts `phaseSince`.
     private mutating func settle(at ts: Date) {
         let yielded = basePhase == .yourTurn || basePhase == .idle
-        let shown: Phase = if !pendingAttention.isEmpty {
+        let shown: Phase = if attention != nil {
             .attention
         } else {
             yielded && runningSubagentCount > 0 ? .working : basePhase
@@ -365,6 +409,12 @@ extension AgentSession {
         if basePhase == .idle { basePhase = .working }
         settle(at: updatedAt)
         return true
+    }
+
+    mutating func replaceCodexSubagents(_ children: [Subagent], request: CodexSubagents.Request?, at ts: Date) {
+        subagents = children
+        codexSubagentRequest = request
+        settle(at: max(phaseSince, ts, request?.time ?? ts))
     }
 
     private mutating func reduce(_ name: String, _ ev: [String: Any], at ts: Date) {
@@ -579,6 +629,24 @@ extension AgentSession {
     }
 
     // MARK: Pending requests
+
+    /// Codex workers track tool requests with the same matching and ordering as session hooks.
+    mutating func applyWorkerAttention(_ name: String, _ event: [String: Any], at ts: Date) -> Bool {
+        let before = pendingAttention
+        switch name {
+        case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
+            _ = applyToolAttention(name, event, from: nil, at: ts)
+        case "UserPromptSubmit":
+            clearRequests(from: nil, at: ts)
+        default:
+            break
+        }
+        return before != pendingAttention
+    }
+
+    var latestWorkerAttention: (attention: Attention, time: Date)? {
+        pendingAttention.last.map { ($0.attention, $0.at) }
+    }
 
     private mutating func applyToolAttention(_ name: String, _ event: [String: Any],
                                              from agentID: String?, at ts: Date) -> Bool {

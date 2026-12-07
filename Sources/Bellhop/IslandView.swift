@@ -46,6 +46,8 @@ final class IslandUI {
     var mode: IslandMode = .collapsed
     var hovering = false
     var hovered: IslandTarget?
+    /// A keyboard highlight stays in place until the pointer moves.
+    @ObservationIgnored var keyHighlighted = false
     var peekID: String?
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
@@ -65,6 +67,8 @@ final class IslandUI {
         }
     }
     var scrollRequest: IslandScrollRequest?
+    var agentTree = AgentTreeDisclosure()
+    @ObservationIgnored var agentTreeParents: [String: [String: String]] = [:]
     /// The settings view replaces the session list. The mode stays `.expanded`.
     var settingsOpen = false
     /// The settings state. Nil until the first gear press; the mount reads it from here.
@@ -181,7 +185,9 @@ enum Metrics {
     static func ear(_ m: IslandMode) -> CGFloat { m == .collapsed ? Motion.earCollapsed : Motion.earOpen }
     static func bottomRadius(_ m: IslandMode) -> CGFloat { m == .collapsed ? Motion.radiusCollapsed : Motion.radiusOpen }
 
-    static func hasChildren(_ s: AgentSession) -> Bool { !s.subagents.isEmpty || !s.shells.isEmpty }
+    static func hasChildren(_ s: AgentSession) -> Bool {
+        !s.shells.isEmpty || (s.agent == "claude" && s.subagents.contains { !$0.holds })
+    }
 
     /// 58 pt; 80 with option hints or a command; 78 with a child line. Hints win over the child
     /// line, and the peek never shows one.
@@ -249,10 +255,12 @@ enum Metrics {
     /// its toggle row counts (the empty state carries its own button).
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                               historyOpen: Bool = false, historyExpanded: Bool = false,
-                              frozen: FrozenOrder? = nil) -> CGFloat {
+                              frozen: FrozenOrder? = nil, agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
         let labels = RowLabels(ss)
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
-            sectionHeader + g.sessions.map { rowHeight($0, labels: labels, frozen: frozen) }.reduce(0, +)
+            sectionHeader + g.sessions.map {
+                rowHeight($0, labels: labels, frozen: frozen) + AgentTreeLayout(session: $0, disclosure: agentTree).height
+            }.reduce(0, +)
         }
         if ss.isEmpty { blocks.append(noticeRow + hooksRow) }
         let recent = historyRows(hist, expanded: historyExpanded)
@@ -267,9 +275,9 @@ enum Metrics {
 
     static func listHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                            historyOpen: Bool = false, historyExpanded: Bool = false,
-                           frozen: FrozenOrder? = nil) -> CGFloat {
+                           frozen: FrozenOrder? = nil, agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
         min(contentHeight(ss, hist, historyOpen: historyOpen,
-                          historyExpanded: historyExpanded, frozen: frozen), maxList)
+                          historyExpanded: historyExpanded, frozen: frozen, agentTree: agentTree), maxList)
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
@@ -292,7 +300,7 @@ enum Metrics {
             }
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + recovery + footer) }
             let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
-                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen)
+                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen, agentTree: ui.agentTree)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
             return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + usage + footer)
         }
@@ -419,6 +427,9 @@ struct IslandView: View {
                     withAnimation(Motion.reorder) { ui.frozen = nil }
                 }
             }
+            .onChange(of: sessions) { _, next in
+                ui.reconcileAgentTree(in: next)
+            }
             .onChange(of: mode) { _, new in
                 ui.frozen = new == .expanded && ui.hovering ? FrozenOrder(Metrics.groups(store.ordered)) : nil
             }
@@ -454,7 +465,7 @@ struct IslandView: View {
                 .transition(.reveal)
             } else {
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
-                             ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry,
+                             ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry, referenceDate: referenceDate,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [])
                     .transition(.reveal)
             }
@@ -716,11 +727,12 @@ struct ExpandedView: View {
     var agents = 0
     var now = Date()
     var canRetry = false
+    var referenceDate: Date?
     var matches: [SessionMatch] = []
 
     var body: some View {
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
-                                            historyExpanded: ui.historyExpanded, frozen: ui.frozen)
+                                            historyExpanded: ui.historyExpanded, frozen: ui.frozen, agentTree: ui.agentTree)
         let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight)
         let height = min(content, maxHeight)
         VStack(spacing: 0) {
@@ -749,8 +761,9 @@ struct ExpandedView: View {
                 VStack(spacing: 0) {
                     SectionHeader(title: g.title, count: g.sessions.count)
                     ForEach(Array(g.sessions.enumerated()), id: \.element.id) { i, s in
-                        SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i)
+                        SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i, referenceDate: referenceDate)
                             .id(IslandTarget.jump(s.id))
+                        AgentTreeView(session: s, ui: ui, referenceDate: referenceDate)
                     }
                 }
             }
@@ -793,6 +806,26 @@ struct IslandList<Content: View>: View {
     var firstMatch: IslandTarget?
     @ViewBuilder let content: () -> Content
     @Environment(\.bellhopSnapshot) private var snapshot
+    @State private var viewportHeight: CGFloat?
+    @State private var handledScrollRequest: UUID?
+
+    private var readyScrollRequest: IslandScrollRequest? {
+        guard let request = ui.scrollRequest, request.id != handledScrollRequest else { return nil }
+        // SwiftUI reports the expanded rows before the AppKit clip view reaches its new height.
+        if usesAgentLayout(request.target), let height {
+            guard let viewportHeight, abs(viewportHeight - height) < 1 else { return nil }
+        }
+        return request
+    }
+
+    private func usesAgentLayout(_ target: IslandTarget) -> Bool {
+        guard height != nil else { return false }
+        switch target {
+        case .agentTree, .agentNode: return true
+        case .jump(let session): return ui.agentTree.openSessions[session] != nil
+        default: return false
+        }
+    }
 
     var body: some View {
         Group {
@@ -800,14 +833,30 @@ struct IslandList<Content: View>: View {
                 content().frame(height: height, alignment: .top).clipped()
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: false, content: content)
-                        .scrollBounceBehavior(.basedOnSize)
-                        .onChange(of: ui.scrollRequest) { _, request in
-                            if let request { proxy.scrollTo(request.target) }
+                    ScrollView(.vertical, showsIndicators: false) {
+                        content().background {
+                            if height != nil {
+                                IslandListViewport { viewportHeight = $0 }
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                        .onChange(of: ui.finderQuery) {
-                            if let firstMatch { proxy.scrollTo(firstMatch, anchor: .top) }
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .onChange(of: readyScrollRequest) { _, request in
+                        guard let request, ui.scrollRequest == request else { return }
+                        handledScrollRequest = request.id
+                        if usesAgentLayout(request.target) {
+                            let rect = ui.targets.first { $0.target == request.target }?.rect
+                            if let rect, let region = ui.listRegion, region.contains(rect) { return }
+                            proxy.scrollTo(request.target, anchor: .center)
+                        } else {
+                            proxy.scrollTo(request.target)
                         }
+                    }
+                    .onChange(of: ui.finderQuery) {
+                        if let firstMatch { proxy.scrollTo(firstMatch, anchor: .top) }
+                    }
                 }
             }
         }
@@ -817,6 +866,34 @@ struct IslandList<Content: View>: View {
                 Color.clear.preference(key: ListRegionKey.self, value: g.frame(in: .named(IslandSpace.name)))
             }
         )
+    }
+}
+
+private struct IslandListViewport: NSViewRepresentable {
+    var onHeight: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> Observer { Observer() }
+    func updateNSView(_ view: Observer, context: Context) { view.onHeight = onHeight }
+
+    final class Observer: NSView {
+        var onHeight: ((CGFloat) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard window != nil, let clip = enclosingScrollView?.contentView else { return }
+            clip.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(resized),
+                                                   name: NSView.frameDidChangeNotification, object: clip)
+            resized()
+        }
+
+        @objc private func resized() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, window != nil, let clip = enclosingScrollView?.contentView else { return }
+                onHeight?(clip.bounds.height)
+            }
+        }
     }
 }
 
@@ -960,6 +1037,7 @@ struct SessionRow: View {
     var order = 0
     var animateIn = true
     var inPeek = false
+    var referenceDate: Date?
 
     var body: some View {
         let s = session
@@ -1020,7 +1098,7 @@ struct SessionRow: View {
                         .lineLimit(1)
                         .frame(height: 16)
                     ZStack(alignment: .trailing) {
-                        Elapsed(since: s.phaseSince).opacity(hot ? 0 : 1)
+                        Elapsed(since: s.phaseSince, referenceDate: referenceDate).opacity(hot ? 0 : 1)
                         HStack(spacing: 3) {
                             Text("Jump ↗")
                                 .font(.system(size: 11))
@@ -1145,12 +1223,12 @@ struct ActivityLine: View {
     }
 }
 
-/// Subagents and background shells: one line, at most three items, then "+n".
+/// Background shells: one line, at most three items, then "+n".
 struct ChildLine: View {
     let session: AgentSession
 
     var body: some View {
-        let kids = RowText.children(session)
+        let kids = RowText.children(session, includeRunningAgents: false)
         HStack(spacing: 14) {
             ForEach(kids.items) { item in
                 ChildItemView(item: item)
@@ -1340,13 +1418,22 @@ struct HistoryToggleRow: View {
 struct Elapsed: View {
     let since: Date
     var size: CGFloat = 11
+    var referenceDate: Date?
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { tl in
-            Text(Self.format(tl.date.timeIntervalSince(since)))
-                .font(.system(size: size).monospacedDigit())
-                .foregroundStyle(Theme.text3)
+        if let referenceDate {
+            text(at: referenceDate)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { tl in
+                text(at: tl.date)
+            }
         }
+    }
+
+    private func text(at now: Date) -> some View {
+        Text(Self.format(now.timeIntervalSince(since)))
+            .font(.system(size: size).monospacedDigit())
+            .foregroundStyle(Theme.text3)
     }
 
     static func format(_ t: TimeInterval) -> String {
