@@ -75,6 +75,12 @@ final class SessionStore {
     @ObservationIgnored private var sweeping = false
     /// What the Codex TUI check reads; tests replace it.
     @ObservationIgnored var codexSources: CodexTerminals.Sources = .live
+    /// Codex's thread records, for rows made from a running TUI that has sent no hook. Nil (the
+    /// default, so tests never read the real `~/.codex`) turns that discovery off.
+    @ObservationIgnored var codexThreads: CodexDiscovery.Threads?
+    /// TUI processes that already made a row. One process makes at most one, so a row removed while
+    /// its process runs (superseded by `/new`, say) is not made again at the next sweep.
+    @ObservationIgnored private var discovered: Set<CodexTerminals.Identity> = []
 
     // Store access, scheduling, and result delivery share the caller's UI thread. Workers
     // receive value snapshots only; never read observable state from the utility queue.
@@ -167,8 +173,14 @@ final class SessionStore {
         let old = s.phase
         let oldCwd = s.cwd
 
-        if let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 { s.pid = pid }
-        if let tty = envelope["tty"] as? String, !tty.isEmpty { s.tty = tty }
+        // The shared Codex daemon reports its own pid and no tty; that never replaces a TUI a sweep bound.
+        let hookTTY = (envelope["tty"] as? String) ?? ""
+        if !hookTTY.isEmpty {
+            let real = !hookTTY.allSatisfy { $0 == "?" }
+            if real || !s.tuiBound { s.tty = hookTTY }
+            if real { s.tuiBound = false }
+        }
+        if !s.tuiBound, let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 { s.pid = pid }
         if let env = envelope["env"] as? [String: String], !env.isEmpty { s.env = env }
         if let agent = envelope["agent"] as? String { s.agent = agent }
 
@@ -456,17 +468,27 @@ final class SessionStore {
     func sweepCodexTerminals(now: Date = Date()) {
         guard !sweeping else { return }
         let tracked = sessions.values.filter(Liveness.tracksTUI)
-        guard !tracked.isEmpty else { return }
+        let threads = codexThreads
+        guard !tracked.isEmpty || threads != nil else { return }
         let probes = tracked.map {
             CodexTerminals.Probe(id: $0.id, cwd: $0.tuiCwd, alsoIn: $0.otherTuiCwds, origin: $0.origin, pinned: tuiPins[$0.id],
                                  fresh: !tuiSwept.contains($0.id) && isFresh($0, now: now), creator: tuiCreators[$0.id])
         }
         let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
+        let taken = Set(sessions.keys.map { $0.lowercased() }).union(dismissed.map { $0.lowercased() })
+        let handled = discovered
         let sources = codexSources
         let deliver = metadataDelivery
         sweeping = true
         metadataWork {
-            let swept = CodexTerminals.sweep(probes, sources: sources)
+            // One read of the process table answers both the liveness check and the discovery.
+            let processes = sources.processes()
+            let swept = processes.map { CodexTerminals.sweep(probes, processes: $0) }
+            let found = processes.flatMap { table in
+                threads.map { CodexDiscovery.discover(processes: table, taken: taken, handled: handled, threads: $0) }
+            } ?? []
+            let table = Dictionary((processes ?? []).map { ($0.identity, $0.tty) },
+                                   uniquingKeysWith: { first, _ in first })
             deliver { [weak self] in
                 self?.sweeping = false
                 guard let swept else {
@@ -474,25 +496,34 @@ final class SessionStore {
                     for id in stamps.keys { self?.tuiMisses[id] = nil }
                     return
                 }
-                self?.applySweep(swept, probes: probes, stamps: stamps, now: now)
+                self?.applySweep(swept, probes: probes, stamps: stamps, now: now, ttys: table)
+                self?.addDiscovered(found, present: Set(table.keys), now: now)
             }
         }
     }
 
     private func applySweep(_ swept: CodexTerminals.Sweep, probes: [CodexTerminals.Probe], stamps: [String: Date],
-                            now: Date) {
+                            now: Date, ttys: [CodexTerminals.Identity: String]) {
+        let probed = Dictionary(uniqueKeysWithValues: probes.map { ($0.id, $0) })
         for (id, stamp) in stamps {
-            // An event since the look began says the session is in use.
-            guard let s = sessions[id], s.updatedAt == stamp, let verdict = swept.verdicts[id] else {
+            // An event since the look began says the session is in use, and so does corrected
+            // metadata: launch details can arrive without a newer event, and a verdict reached from
+            // the old directory or origin says nothing about the session as it is now.
+            guard let s = sessions[id], s.updatedAt == stamp, let verdict = swept.verdicts[id],
+                  let probe = probed[id], s.tuiCwd == probe.cwd, s.otherTuiCwds == probe.alsoIn,
+                  s.origin == probe.origin else {
                 tuiMisses[id] = nil
                 continue
             }
             tuiSwept.insert(id)
             if let creator = swept.creators[id] { tuiCreators[id] = creator }
             switch verdict {
-            case .matched(let identity, _):
+            case .matched(let identity, let exact):
                 tuiPins[id] = identity
                 tuiMisses[id] = nil
+                // A process that has a row never gets another from discovery, even after that row is removed.
+                discovered.insert(identity)
+                if exact, let tty = ttys[identity] { bind(id, to: identity, tty: tty) }
             case .alive:
                 tuiMisses[id] = nil
             case .seen:
@@ -506,6 +537,46 @@ final class SessionStore {
             }
         }
         removeSupersededThreads(swept, probes: probes, stamps: stamps)
+    }
+
+    /// Gives a row the terminal and pid of the TUI that holds its thread, so a jump finds the right
+    /// tab; a hook from the shared daemon reports neither. Only a row with no terminal of its own.
+    private func bind(_ id: String, to tui: CodexTerminals.Identity, tty: String) {
+        guard var row = sessions[id], Liveness.tracksTUI(row), row.pid != tui.pid || row.tty != tty || !row.tuiBound
+        else { return }
+        row.pid = tui.pid
+        row.tty = tty
+        row.tuiBound = true
+        sessions[id] = row
+    }
+
+    /// Makes a row for each TUI the sweep found holding a thread that has none. The row is pinned
+    /// to that process, so it goes when the process does (see `applySweep`). Silent, and its time is
+    /// the process's start, so no hook that follows can look older than the row.
+    private func addDiscovered(_ found: [CodexDiscovery.Found], present: Set<CodexTerminals.Identity>, now: Date) {
+        discovered.formIntersection(present)
+        for item in found {
+            let id = item.record.id, proc = item.proc
+            // `found` was read before this sweep's own matches were noted, so check again.
+            guard sessions[id] == nil, !dismissed.contains(id), !discovered.contains(proc.identity) else { continue }
+            var s = AgentSession(id: id, at: proc.started)
+            s.agent = CodexHistory.agent
+            s.cwd = item.record.cwd.isEmpty ? proc.cwd : item.record.cwd
+            s.foundTitle = item.record.title
+            s.firstPrompt = item.record.firstPrompt
+            s.pid = proc.pid
+            s.tty = proc.tty
+            s.tuiBound = true
+            s.setPhase(.idle, at: proc.started)
+            metadataRevision += 1
+            sessions[id] = s
+            tuiPins[id] = proc.identity
+            tuiSwept.insert(id)
+            discovered.insert(proc.identity)
+            titleContexts[id] = UUID()
+            branchRequests[id] = UUID()
+            refreshMetadata(s, revision: metadataRevision, branch: true, title: true, transcriptPath: nil)
+        }
     }
 
     /// Whether the thread was made just now: this first sighting falls within the start window of
@@ -649,6 +720,8 @@ enum Liveness {
     /// there is to go on.
     static func isGone(_ s: AgentSession, restored: Bool, now: Date,
                        alive: (Int32) -> Bool) -> Bool {
+        // A row bound to its TUI lives by the sweep, which watches that process.
+        if s.tuiBound { return false }
         let idle = now.timeIntervalSince(s.updatedAt) > idleExpiry
         if s.pid <= 0 { return idle }
         if !alive(s.pid) { return true }
@@ -660,10 +733,10 @@ enum Liveness {
         s.agent == CodexHistory.agent && !s.hasTerminal && s.origin == .vscode
     }
 
-    /// A Codex session whose life is its TUI: hooks ran in the shared daemon (no terminal), and
-    /// it is not the extension's.
+    /// A Codex session whose life is its TUI: hooks ran in the shared daemon (no terminal) or a
+    /// sweep bound the TUI's own terminal to it (`tuiBound`), and it is not the extension's.
     static func tracksTUI(_ s: AgentSession) -> Bool {
-        s.agent == CodexHistory.agent && !s.hasTerminal && s.origin != .vscode
+        s.agent == CodexHistory.agent && (!s.hasTerminal || s.tuiBound) && s.origin != .vscode
     }
 
     /// Sweeps in a row that must miss a pinned TUI before its session goes, like

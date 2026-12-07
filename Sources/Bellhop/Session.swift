@@ -143,6 +143,10 @@ struct AgentSession: Identifiable, Equatable {
     var jumpMetadataPending = false
     var pid: Int32 = 0
     var tty: String?
+    /// `pid` and `tty` are the Codex TUI's own, bound by a sweep of the process table rather than
+    /// reported by a hook. The session is still tracked as a TUI session (see `Liveness.tracksTUI`),
+    /// and a hook from the shared daemon does not overwrite them.
+    var tuiBound = false
     var env: [String: String] = [:]
     /// Outstanding requests take priority, then the main thread and running subagents.
     var phase: Phase = .idle

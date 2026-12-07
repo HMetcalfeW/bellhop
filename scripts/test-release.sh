@@ -166,6 +166,7 @@ case "$tool" in
       late-file) printf 'existing archive\n' > "$archive" ;;
       late-directory) mkdir "$archive" ;;
       late-checksum) printf 'existing checksum\n' > "$archive.sha256" ;;
+      late-notes) printf 'existing notes\n' > "build/releases/Bellhop-1.2.3-45-notes.md" ;;
     esac
     ;;
   *)
@@ -236,7 +237,7 @@ run_release 1.2.3 45 || fail 'release failed'
 [ ! -e "$case_dir/forbidden" ] || fail 'release attempted a forbidden command'
 [ -f "$archive" ] || fail 'missing versioned archive'
 [ -f "$checksum" ] || fail 'missing checksum file'
-assert_release_entries 2
+assert_release_entries 3
 grep -Fxq "Releasing 1.2.3 (45) from HEAD $head_sha. Tag v1.2.3 does not exist yet." "$case_dir/output.log" ||
   fail 'release did not print the HEAD it built from'
 # The checksum names the archive without a path and matches the published bytes.
@@ -250,6 +251,18 @@ printf 'x' >> "$case_dir/tampered/$archive_name"
 if (cd "$case_dir/tampered" && shasum -a 256 -c "$archive_name.sha256" > /dev/null 2>&1); then
   fail 'checksum accepted a modified archive'
 fi
+notes="$fixture/build/releases/Bellhop-1.2.3-45-notes.md"
+[ -f "$notes" ] || fail 'missing release notes'
+diff -u - "$notes" <<'NOTES' || fail 'release notes differ'
+## Install
+
+```sh
+brew install --cask hmetcalfew/bellhop/bellhop
+```
+
+Open Bellhop, then click Connect in the island at the top of your screen.
+NOTES
+grep -Fq "Release notes: build/releases/Bellhop-1.2.3-45-notes.md" "$case_dir/output.log" || fail 'release did not say where the notes are'
 ditto -x -k "$archive" "$fixture/unpacked"
 app="$fixture/unpacked/Bellhop.app"
 [ -d "$app" ] || fail 'missing top-level Bellhop.app'
@@ -276,6 +289,22 @@ check_plist CFBundleExecutable Bellhop
 check_plist LSMinimumSystemVersion 14.0
 check_plist NSAppleEventsUsageDescription \
   "$(plutil -extract NSAppleEventsUsageDescription raw Resources/Info.plist)"
+# The folder and volume prompts (Bellhop reads each session folder's Git branch) must say why, in the
+# source plist and in the built app.
+for key in NSDocumentsFolderUsageDescription NSDesktopFolderUsageDescription NSDownloadsFolderUsageDescription \
+           NSRemovableVolumesUsageDescription NSNetworkVolumesUsageDescription; do
+  expected="$(plutil -extract "$key" raw -expect string Resources/Info.plist)" || fail "source plist lacks $key"
+  case "$expected" in *"Git branch"*"to label sessions."*) ;; *) fail "$key does not say why Bellhop reads the folder" ;; esac
+  case "$key" in  # each string names the place its own prompt asks about
+    NSDocumentsFolderUsageDescription) place=Documents ;;
+    NSDesktopFolderUsageDescription) place=Desktop ;;
+    NSDownloadsFolderUsageDescription) place=Downloads ;;
+    NSRemovableVolumesUsageDescription) place="external drives" ;;
+    NSNetworkVolumesUsageDescription) place="network volumes" ;;
+  esac
+  case "$expected" in *"$place"*) ;; *) fail "$key does not name $place" ;; esac
+  check_plist "$key" "$expected"
+done
 [ "$(plutil -extract 'com\.apple\.security\.automation\.apple-events' raw -expect bool Resources/Release.entitlements)" = true ] ||
   fail 'Apple Events entitlement missing'
 
@@ -365,7 +394,7 @@ git_in "$fixture" tag v1.2.3
 run_release 1.2.3 45 || fail 'release at the tagged commit failed'
 grep -Fxq "Releasing 1.2.3 (45) from HEAD $head_sha, tagged v1.2.3." "$case_dir/output.log" ||
   fail 'release did not report the matching tag'
-assert_release_entries 2
+assert_release_entries 3
 
 new_case invalid-inputs
 expect_failure 'Usage:'
@@ -447,6 +476,13 @@ $diagnostic
 NOTARY
 done
 
+new_case early-notes-collision
+mkdir -p "$(dirname "$archive")"
+printf 'existing notes\n' > "$(dirname "$archive")/Bellhop-1.2.3-45-notes.md"
+expect_failure 'Release path already exists:' 1.2.3 45
+[ ! -s "$fixture/trace" ] || fail 'notes collision reached build or signing tools'
+assert_release_entries 1
+
 new_case late-file
 expect_failure 'Could not publish release archive:' 1.2.3 45
 cmp -s "$archive" <(printf 'existing archive\n') || fail 'competing archive changed'
@@ -465,6 +501,12 @@ new_case late-checksum
 expect_failure 'Could not publish release checksum:' 1.2.3 45
 cmp -s "$checksum" <(printf 'existing checksum\n') || fail 'competing checksum changed'
 [ ! -e "$archive" ] && [ ! -L "$archive" ] || fail 'archive published without its checksum'
+assert_release_entries 1
+
+new_case late-notes
+expect_failure 'Could not publish release notes:' 1.2.3 45
+cmp -s "$fixture/build/releases/Bellhop-1.2.3-45-notes.md" <(printf 'existing notes\n') || fail 'competing notes changed'
+[ ! -e "$archive" ] && [ ! -L "$archive" ] && [ ! -e "$checksum" ] || fail 'archive or checksum published without the notes'
 assert_release_entries 1
 
 echo 'Release packaging tests passed.'
