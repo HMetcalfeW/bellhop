@@ -17,7 +17,7 @@ final class PhonePairing {
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidServer, invalidPage, invalidToken, unreachable, interrupted, expired, multipleDevices
+        case invalidServer, invalidPage, invalidToken, unreachable, interrupted, setup, expired, multipleDevices
 
         var errorDescription: String? {
             switch self {
@@ -26,6 +26,7 @@ final class PhonePairing {
             case .invalidToken: return "Enter a valid ntfy access token."
             case .unreachable: return "Bellhop couldn’t reach the alert service. Check this Mac’s internet connection, then try again."
             case .interrupted: return "Pairing was interrupted. Nothing was paired. Start again and scan the new code."
+            case .setup: return "Bellhop couldn’t start pairing on this Mac. Try again."
             case .expired: return "Pairing expired. Start again to get a new code."
             case .multipleDevices: return "More than one device answered. Start again."
             }
@@ -102,10 +103,10 @@ final class PhonePairing {
         do {
             let config = try makeConfig(options, requiresPage: true)
             guard let keys = config.keys, let url = Self.pairingURL(config), let server = URL(string: config.server) else {
-                throw Failure.unreachable
+                throw Failure.setup
             }
             let nonce = randomBytes()
-            guard nonce.count == PairingCode.nonceLength else { throw Failure.unreachable }
+            guard nonce.count == PairingCode.nonceLength else { throw Failure.setup }
             let transport = try makeTransport(server, config.token)
             let browser = BrowserAttempt(url: url, keys: keys, nonce: nonce, transport: transport)
             let id = begin(config: config, browser: browser, state: .preparing)
@@ -119,7 +120,8 @@ final class PhonePairing {
                         received += 1
                         // The reply topic needs only one hello. A flood may hide a second responder.
                         guard received <= Self.maxReplyLines else {
-                            self.failConnection(id: id)
+                            // Someone else's traffic, not a dropped connection, so never `unreachable`.
+                            self.fail(.interrupted, id: id)
                             // The next read propagates this task's cancellation to the transport.
                             continue
                         }
@@ -141,13 +143,13 @@ final class PhonePairing {
         cancel()
         do {
             let config = try makeConfig(options, requiresPage: false)
-            guard let keys = config.keys else { throw Failure.interrupted }
+            guard let keys = config.keys else { throw Failure.setup }
             let setup = ManualSetup(server: config.server, topic: keys.alertTopic)
             begin(config: config, browser: nil, state: .manual(setup))
         } catch let failure as Failure {
             state = .failed(failure)
         } catch {
-            state = .failed(.interrupted)
+            state = .failed(.setup)
         }
     }
 

@@ -103,8 +103,9 @@ import Testing
     @Test(arguments: [false, true]) func secondDeviceAbortsAndReplayDoesNotRestartReveal(afterReveal: Bool) async throws {
         let gate = PairingGate()
         let transport = PairingTransport(gates: [nil, gate])
-        let pairing = makePairing(with: [transport])
-        defer { pairing.cancel(); gate.release() }
+        let timers = PairingTimers()
+        let pairing = makePairing(with: [transport], sleep: timers.sleep)
+        defer { pairing.cancel(); gate.release(); timers.releaseAll() }
         pairing.startQR()
         transport.open()
         _ = try await scanURL(pairing)
@@ -118,9 +119,16 @@ import Testing
         if afterReveal {
             gate.release()
             try await waitForState(pairing) { $0 == .compare(code: RelayVectors.code) }
+            try await timers.waitForCalls(2)
+            // A replay after the number is shown must not restart the compare limit again.
+            transport.yield(first)
+            await settle()
+            #expect(pairing.state == .compare(code: RelayVectors.code))
         }
+        #expect(timers.delays.count == (afterReveal ? 2 : 1))
         transport.yield(try sealedHelloLine(nonce: Data(repeating: 19, count: 32)))
         try await waitForState(pairing) { $0 == .failed(.multipleDevices) }
+        #expect(timers.delays.count == (afterReveal ? 2 : 1))
         #expect(pairing.confirm() == nil)
         #expect(transport.published.count == 2)
         try await transport.waitForChange { $0.closed }
@@ -308,10 +316,10 @@ import Testing
 
         let badSeed = makePairing(with: [], values: [Data()])
         badSeed.startManual()
-        #expect(badSeed.state == .failed(.interrupted))
+        #expect(badSeed.state == .failed(.setup))
         let badNonce = makePairing(with: [], values: [RelayVectors.secret, Data()])
         badNonce.startQR()
-        #expect(badNonce.state == .failed(.unreachable))
+        #expect(badNonce.state == .failed(.setup))
     }
 
     // MARK: Connected
@@ -380,14 +388,14 @@ import Testing
         #expect(pairing.confirm() == nil)
     }
 
-    @Test func aReplyFloodBeforeTheScanIsUnreachable() async throws {
+    @Test func aReplyFloodBeforeTheScanIsInterruptedNotUnreachable() async throws {
         let transport = PairingTransport()
         let pairing = makePairing(with: [transport])
         defer { pairing.cancel() }
         pairing.startQR()
         for _ in 0..<65 { transport.yield(Data("invalid".utf8)) }
 
-        try await waitForState(pairing) { $0 == .failed(.unreachable) }
+        try await waitForState(pairing) { $0 == .failed(.interrupted) }
         try await transport.waitForChange { $0.closed }
     }
 
@@ -473,6 +481,10 @@ import Testing
         #expect(unreachable != interrupted)
         #expect(unreachable.contains("internet connection"))
         #expect(interrupted.contains("Nothing was paired"))
+        // A failure on this Mac names neither the network nor scanning.
+        let setup = PhonePairing.Failure.setup.localizedDescription
+        #expect(!setup.localizedCaseInsensitiveContains("internet") && !setup.localizedCaseInsensitiveContains("scan"))
+        #expect(!setup.localizedCaseInsensitiveContains("network") && setup != interrupted)
         #expect(PhonePairing.Failure.expired.localizedDescription.contains("expired"))
         #expect(PhonePairing.Failure.multipleDevices.localizedDescription.contains("More than one"))
     }
