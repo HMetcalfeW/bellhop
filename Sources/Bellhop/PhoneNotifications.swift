@@ -1,0 +1,381 @@
+import Foundation
+import Observation
+
+/// Outbound alerts for the shared phone relay pairing.
+@MainActor @Observable
+final class PhoneNotifications {
+    struct Preferences: Equatable {
+        let paused: Bool
+        let onlyWhenAway: Bool
+        let awayMinutes: Int
+        let sessionNameOnLockScreen: Bool
+        fileprivate let alerts: [String: [String: Bool]]
+
+        func alertEnabled(bucket: String, moment: SoundMoment) -> Bool {
+            alerts[bucket]?[moment.rawValue] ?? true
+        }
+    }
+
+    enum State: Equatable {
+        case unpaired, paired(Preferences), unavailable
+    }
+
+    enum PendingStop: Equatable {
+        case pause, disconnect
+
+        var failure: Failure {
+            switch self {
+            case .pause: .pauseFailed
+            case .disconnect: .unpairFailed
+            }
+        }
+    }
+
+    struct Subscription: Equatable {
+        let server: String
+        let topic: String
+    }
+
+    enum Failure: LocalizedError, Equatable {
+        case storageUnavailable, saveFailed, invalidPairing, alreadyPaired, notPaired
+        case pauseFailed, unpairFailed, invalidThreshold
+        case paused, testInProgress, rateLimited, deliveryFailed, cancelled
+
+        var errorDescription: String? {
+            switch self {
+            case .storageUnavailable: "Bellhop couldn't read the phone pairing from Keychain."
+            case .saveFailed: "Bellhop couldn't save the phone settings to Keychain."
+            case .invalidPairing: "The phone pairing is invalid."
+            case .alreadyPaired: "Disconnect the paired phone before pairing again."
+            case .notPaired: "Pair your phone to use phone notifications."
+            case .pauseFailed:
+                "Alerts are paused for this run and may resume after restarting Bellhop. Retry saving the pause in Keychain."
+            case .unpairFailed:
+                "Alerts are stopped for this run and may resume after restarting Bellhop. "
+                    + "Retry disconnecting to remove the pairing from Keychain."
+            case .invalidThreshold: "The away time must be at least one minute."
+            case .paused: "Resume phone notifications to send a test."
+            case .testInProgress: "A test notification is already sending."
+            case .rateLimited: "Too many recent notifications. Try again later."
+            case .deliveryFailed: "Bellhop couldn't send the notification to ntfy."
+            case .cancelled: "The notification was cancelled."
+            }
+        }
+    }
+
+    private struct Pairing {
+        var config: RelayConfig
+        let subscription: Subscription
+        let transport: AlertTransport
+    }
+
+    private struct Event {
+        let sessionID: String
+        let bucket: String
+        let moment: SoundMoment
+        let title: String?
+    }
+
+    private enum Delivery {
+        case event(Event), test
+
+        var scope: Scope {
+            switch self {
+            case .event(let event): .session(event.sessionID)
+            case .test: .test
+            }
+        }
+    }
+
+    private enum Scope: Hashable { case session(String), test }
+
+    @ObservationIgnored private let secrets: SecretStore
+    @ObservationIgnored private let presence: PresenceSource
+    @ObservationIgnored private let clock: RelayClock
+    @ObservationIgnored private let limiter: RateLimiter
+    @ObservationIgnored private let makeTransport: (URL, String?) throws -> AlertTransport
+    @ObservationIgnored private let audit: (RelayAuditEntry) -> Void
+    @ObservationIgnored private var pairing: Pairing?
+    @ObservationIgnored private var pending: [Scope: Pending] = [:]
+    @ObservationIgnored private var lastRateLimitAudit: TimeInterval = -.infinity
+
+    private struct Pending {
+        let id: UUID
+        let task: Task<Result<Void, Failure>, Never>
+    }
+
+    private(set) var state: State = .unpaired
+    private(set) var subscription: Subscription?
+    private(set) var pendingStop: PendingStop?
+    private(set) var deliveryFailed = false
+
+    init(secrets: SecretStore, presence: PresenceSource, clock: RelayClock,
+         makeTransport: @escaping (URL, String?) throws -> AlertTransport,
+         audit: @escaping (RelayAuditEntry) -> Void = { _ in }) {
+        self.secrets = secrets
+        self.presence = presence
+        self.clock = clock
+        limiter = RateLimiter(clock: clock)
+        self.makeTransport = makeTransport
+        self.audit = audit
+        reload()
+    }
+
+    func reload() {
+        _ = try? loadPairing()
+    }
+
+    func installPairing(_ config: RelayConfig) throws {
+        guard try loadPairing() == nil else { throw Failure.alreadyPaired }
+        let next = try makePairing(config)
+        try save(config)
+        apply(next)
+        audit(.init(.paired))
+    }
+
+    func setPaused(_ paused: Bool) throws {
+        if paused { stopPublishing(for: .pause) }
+        do {
+            try update { $0.paused = paused }
+        } catch where paused && pendingStop == .pause {
+            throw Failure.pauseFailed
+        }
+        pendingStop = nil
+        refreshState()
+        audit(.init(paused ? .paused : .resumed))
+    }
+
+    func retryPendingStop() throws {
+        switch pendingStop {
+        case .pause: try setPaused(true)
+        case .disconnect: try unpair()
+        case nil: break
+        }
+    }
+
+    func setOnlyWhenAway(_ onlyWhenAway: Bool) throws {
+        try update { $0.onlyWhenAway = onlyWhenAway }
+    }
+
+    func setAwayMinutes(_ minutes: Int) throws {
+        guard minutes > 0 else { throw Failure.invalidThreshold }
+        try update { $0.awayMinutes = minutes }
+    }
+
+    func setAlertEnabled(_ enabled: Bool, bucket: String, moment: SoundMoment) throws {
+        try update { $0.alerts[bucket, default: [:]][moment.rawValue] = enabled }
+    }
+
+    func setSessionNameOnLockScreen(_ visible: Bool) throws {
+        try update { $0.sessionNameOnLockScreen = visible }
+    }
+
+    func unpair() throws {
+        stopPublishing(for: .disconnect)
+        do { try secrets.delete() } catch { throw Failure.unpairFailed }
+        apply(nil)
+        audit(.init(.unpaired))
+    }
+
+    private func loadPairing() throws -> Pairing? {
+        do {
+            let next = try secrets.load().map { data in
+                try makePairing(JSONDecoder().decode(RelayConfig.self, from: data))
+            }
+            apply(next)
+            return next
+        } catch {
+            apply(nil, unavailable: true)
+            throw Failure.storageUnavailable
+        }
+    }
+
+    private func update(_ change: (inout RelayConfig) -> Void) throws {
+        guard var next = try loadPairing() else { throw Failure.notPaired }
+        let previous = next.config
+        change(&next.config)
+        guard next.config != previous else { return }
+        try save(next.config)
+        apply(next)
+    }
+
+    private func save(_ config: RelayConfig) throws {
+        do { try secrets.save(StrictJSON.encode(config)) } catch { throw Failure.saveFailed }
+    }
+
+    private func makePairing(_ config: RelayConfig) throws -> Pairing {
+        if var pairing, config.secret == pairing.config.secret, config.server == pairing.config.server,
+           config.token == pairing.config.token {
+            pairing.config = config
+            return pairing
+        }
+        guard let url = URL(string: config.server, encodingInvalidCharacters: false),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              (config.token ?? "").utf8.allSatisfy({ (0x21...0x7E).contains($0) }),
+              let keys = config.keys else { throw Failure.invalidPairing }
+        let transport: AlertTransport
+        do { transport = try makeTransport(url, config.token) } catch { throw Failure.invalidPairing }
+        return Pairing(config: config, subscription: .init(server: url.absoluteString, topic: keys.alertTopic),
+                       transport: transport)
+    }
+
+    private func apply(_ next: Pairing?, unavailable: Bool = false) {
+        if next?.config != pairing?.config {
+            cancelPending()
+            deliveryFailed = false
+        }
+        pairing = next
+        subscription = next?.subscription
+        if !unavailable, next == nil || (pendingStop == .pause && next?.config.paused == true) {
+            pendingStop = nil
+        }
+        refreshState(unavailable: unavailable)
+    }
+
+    private func refreshState(unavailable: Bool = false) {
+        guard let config = pairing?.config else {
+            state = unavailable ? .unavailable : .unpaired
+            return
+        }
+        state = .paired(.init(paused: config.paused || pendingStop != nil, onlyWhenAway: config.onlyWhenAway,
+                              awayMinutes: max(1, config.awayMinutes),
+                              sessionNameOnLockScreen: config.sessionNameOnLockScreen, alerts: config.alerts))
+    }
+
+    private func stopPublishing(for intent: PendingStop) {
+        pendingStop = intent
+        cancelPending()
+        if pairing != nil { refreshState() }
+    }
+
+    private func cancelPending() {
+        for delivery in pending.values { delivery.task.cancel() }
+        pending.removeAll()
+        limiter.clearHeldAlerts()
+    }
+
+    func sessionRemoved(_ id: String) {
+        pending.removeValue(forKey: .session(id))?.task.cancel()
+        limiter.forgetHeldAlert(session: id)
+    }
+
+    @discardableResult
+    func transition(_ session: AgentSession, from old: Phase) -> Task<Result<Void, Failure>, Never>? {
+        guard session.phase != old else { return nil }
+        sessionRemoved(session.id)
+        guard let moment = SoundMoment(phase: session.phase, from: old),
+              let config = pairing?.config, allowsAlert(bucket: session.agent, moment: moment, config: config) else {
+            return nil
+        }
+        let title = config.sessionNameOnLockScreen ? Self.alertTitle(session) : nil
+        return enqueue(.event(.init(sessionID: session.id, bucket: session.agent, moment: moment, title: title)))
+    }
+
+    private static func alertTitle(_ session: AgentSession) -> String? {
+        // The island may fall back to a prompt headline. Only authored or resolved titles leave the Mac.
+        for candidate in [session.title, session.foundTitle].compactMap({ $0 }) {
+            let redacted = Redactor.scrub(candidate)
+            guard redacted.hits == 0 else { return nil }
+            let title = AgentSession.clean(redacted.text)
+            if !title.isEmpty { return title }
+        }
+        return nil
+    }
+
+    private func allowsAlert(bucket: String, moment: SoundMoment, config: RelayConfig) -> Bool {
+        guard pendingStop == nil, !config.paused, bucket == "claude" || bucket == "codex",
+              config.alertEnabled(bucket: bucket, moment: moment.rawValue) else { return false }
+        return !config.onlyWhenAway || presence.isAway(threshold: TimeInterval(max(1, config.awayMinutes)) * 60)
+    }
+
+    func sendTestAlert() async throws {
+        try Task.checkCancellation()
+        guard let config = pairing?.config else {
+            throw state == .unavailable ? Failure.storageUnavailable : Failure.notPaired
+        }
+        guard pendingStop == nil, !config.paused else { throw Failure.paused }
+        guard pending[.test] == nil else { throw Failure.testInProgress }
+        let task = enqueue(.test)
+        let result = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+        try result.get()
+    }
+
+    private func enqueue(_ delivery: Delivery) -> Task<Result<Void, Failure>, Never> {
+        let scope = delivery.scope
+        let id = UUID()
+        let task = Task<Result<Void, Failure>, Never> { [weak self] in
+            defer { self?.removePending(scope, id: id) }
+            guard let self, self.pending[scope]?.id == id, !Task.isCancelled,
+                  let pairing = self.pairing, self.pendingStop == nil, !pairing.config.paused else {
+                return .failure(.cancelled)
+            }
+            let body: [String: Any]
+            do { body = try self.message(for: delivery, pairing: pairing) } catch let failure as Failure {
+                return .failure(failure)
+            } catch {
+                return .failure(.deliveryFailed)
+            }
+            return await self.publish(body, to: pairing, delivery: delivery, id: id)
+        }
+        pending[scope] = Pending(id: id, task: task)
+        return task
+    }
+
+    private func removePending(_ scope: Scope, id: UUID) {
+        if pending[scope]?.id == id { pending[scope] = nil }
+    }
+
+    private func message(for delivery: Delivery, pairing: Pairing) throws -> [String: Any] {
+        let topic = pairing.subscription.topic
+        switch delivery {
+        case .test:
+            guard limiter.admitTestAlert() else {
+                auditRateLimit()
+                throw Failure.rateLimited
+            }
+            return ["topic": topic, "title": AlertMessage.title, "message": "Bellhop test notification", "priority": 3]
+        case .event(let event):
+            guard allowsAlert(bucket: event.bucket, moment: event.moment, config: pairing.config) else {
+                throw Failure.cancelled
+            }
+            let kind: AlertMessage.Kind
+            switch limiter.admitAlert(session: event.sessionID, moment: event.moment.rawValue) {
+            case .held, .dropped:
+                auditRateLimit(event)
+                throw Failure.rateLimited
+            case .coalesced(let count): kind = .coalesced(count)
+            case .send:
+                switch event.moment {
+                case .attention: kind = .needsYou
+                case .finished: kind = .finished
+                case .error: kind = .error
+                }
+            }
+            let title = pairing.config.sessionNameOnLockScreen ? event.title : nil
+            return AlertMessage(kind: kind, agentLabel: SoundAgent.label(event.bucket), sessionTitle: title)
+                .json(topic: topic, pageURL: pairing.config.pageURL)
+        }
+    }
+
+    private func auditRateLimit(_ event: Event? = nil) {
+        let now = clock.uptime
+        guard now - lastRateLimitAudit >= RateLimiter.bucketRefill else { return }
+        lastRateLimitAudit = now
+        audit(.init(.alertDropped, agent: event?.bucket, sid: event?.sessionID, reason: "rate_limit"))
+    }
+
+    private func publish(_ body: [String: Any], to pairing: Pairing, delivery: Delivery,
+                         id: UUID) async -> Result<Void, Failure> {
+        let sent = (try? await pairing.transport.publish(topic: pairing.subscription.topic, json: body)) != nil
+        guard !Task.isCancelled, pending[delivery.scope]?.id == id else { return .failure(.cancelled) }
+        deliveryFailed = !sent
+        if case .event(let event) = delivery {
+            audit(.init(sent ? .alertSent : .relayError, agent: event.bucket, sid: event.sessionID))
+        } else {
+            audit(.init(sent ? .alertSent : .relayError))
+        }
+        return sent ? .success(()) : .failure(.deliveryFailed)
+    }
+}

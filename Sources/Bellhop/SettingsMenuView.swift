@@ -5,7 +5,7 @@ import SwiftUI
 // (SettingsKit.swift). What each row says comes from `SystemRows`; what a tap does is a
 // `SettingsAction` the model answers. This file holds layout and drawing only.
 //
-// Colour stays out of everything here except the root's two tiles, a status dot beside its words
+// Colour stays out of everything here except the root's category tiles, a status dot beside its words
 // and a real provider icon.
 
 extension SettingsTint {
@@ -21,6 +21,7 @@ extension SettingsTint {
     static func tile(_ tile: SettingsTileKind) -> Color {
         switch tile {
         case .sounds: Theme.tileSounds
+        case .phone: Theme.tilePhone
         case .hooks: Theme.tileHooks
         case .neutral: Theme.tileNeutral
         }
@@ -28,7 +29,7 @@ extension SettingsTint {
 }
 
 /// A page of groups on black: 8 pt above the first, 10 pt in from the island's sides.
-private struct MenuPage<Content: View>: View {
+struct MenuPage<Content: View>: View {
     var top: CGFloat = SettingsMetrics.pageInset
     @ViewBuilder let content: Content
 
@@ -45,15 +46,15 @@ private let groupGap: CGFloat = 16
 
 // MARK: - Root
 
-/// Four rows in three groups: Sounds; Hooks and General; About. Each row shows its value, so the
+/// Five rows in three groups: Sounds and Phone; Hooks and General; About. Each row shows its value, so the
 /// root doubles as a status page.
 struct SettingsRootPage: View {
     let model: SettingsModel
     let ui: IslandUI
 
     var body: some View {
-        let rows = SystemRows.rootRows(model.systemState)
-        let groups = [[RootRowKind.sounds], [.hooks, .general], [.about]]
+        let rows = SystemRows.rootRows(model.systemState, phoneValue: model.phone.rootValue)
+        let groups = [[RootRowKind.sounds, .phone], [.hooks, .general], [.about]]
         MenuPage {
             ForEach(Array(groups.enumerated()), id: \.offset) { index, kinds in
                 VStack(spacing: 0) {
@@ -206,7 +207,7 @@ private struct HookRowView: View {
 
 /// When the question opens, VoiceOver moves to its text. Live only: ImageRenderer drops a view that
 /// asks for accessibility focus.
-private struct MovesVoiceOverHere: ViewModifier {
+struct MovesVoiceOverHere: ViewModifier {
     @Environment(\.bellhopSnapshot) private var snapshot
     @AccessibilityFocusState private var focused: Bool
 

@@ -1,0 +1,354 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import Bellhop
+
+@MainActor @Suite struct PhoneSettingsModelTests {
+    private enum TestFailure: Error { case unavailable }
+
+    private final class Secret: SecretStore {
+        var data: Data?
+        var failSave = false
+        var failDelete = false
+        var failLoad = false
+
+        func load() throws -> Data? {
+            if failLoad { throw TestFailure.unavailable }
+            return data
+        }
+
+        func save(_ data: Data) throws {
+            if failSave { throw TestFailure.unavailable }
+            self.data = data
+        }
+
+        func delete() throws {
+            if failDelete { throw TestFailure.unavailable }
+            data = nil
+        }
+    }
+
+    private struct Presence: PresenceSource {
+        func isAway(threshold: TimeInterval) -> Bool { false }
+    }
+
+    private struct Clock: RelayClock {
+        var now: Date { Date(timeIntervalSince1970: 0) }
+        var uptime: TimeInterval { 0 }
+    }
+
+    private final class Transport: AlertTransport {
+        var succeeds: Bool
+        init(succeeds: Bool) { self.succeeds = succeeds }
+        func publish(topic: String, json: [String: Any]) async throws {
+            if !succeeds { throw TestFailure.unavailable }
+        }
+        func stream(topic: String, since: String) -> AsyncThrowingStream<Data, Error> {
+            AsyncThrowingStream { $0.finish() }
+        }
+    }
+
+    private final class Preview: SoundPreviewing {
+        func preview(_ choice: SoundChoice, as moment: SoundMoment) {}
+        func preview(file: URL, spec: ClipSpec, as moment: SoundMoment) {}
+        func stopPreview() {}
+    }
+
+    @MainActor private final class Rig {
+        let secret = Secret()
+        let phone: PhoneSettingsModel
+        let notifications: PhoneNotifications
+        let transport: Transport
+        let model: SettingsModel
+        var effects: [SettingsEffect] { effectLog.values }
+        var copied: [String] { copies.values }
+        var copySucceeds: Bool {
+            get { copies.succeeds }
+            set { copies.succeeds = newValue }
+        }
+
+        private final class Log<Element> {
+            var values: [Element] = []
+            var succeeds = true
+        }
+        private let effectLog = Log<SettingsEffect>()
+        private let copies = Log<String>()
+
+        init(paired: Bool = false, sends: Bool = true) throws {
+            let config = RelayConfig(secret: Data(repeating: 5, count: 32))
+            if paired { secret.data = try StrictJSON.encode(config) }
+            let pairing = PhonePairing(clock: Clock(), randomBytes: { Data(repeating: 6, count: 32) },
+                                       makeTransport: { _, _ in throw TestFailure.unavailable })
+            phone = PhoneSettingsModel(pairing: pairing, copy: { [copies] topic in
+                copies.values.append(topic)
+                return copies.succeeds
+            })
+            transport = Transport(succeeds: sends)
+            notifications = PhoneNotifications(secrets: secret, presence: Presence(), clock: Clock(),
+                                               makeTransport: { [transport] _, _ in transport })
+            let dir = soundTempDir()
+            model = SettingsModel(
+                store: SoundSettingsStore(file: dir.appendingPathComponent("settings.json"), legacySound: { nil }),
+                tones: SoundLibrary(roots: []), player: Preview(),
+                search: MusicPreviewSearch(fetch: { _ in throw TestFailure.unavailable }),
+                libraries: [], phone: phone, effect: { [effectLog] in effectLog.values.append($0) })
+            model.phoneNotifications = notifications
+            model.perform(.open)
+            model.perform(.openPage(.phone))
+        }
+
+        func act(_ action: PhoneSettingsAction) { model.perform(.phone(action)) }
+        func startManual() {
+            act(.setup)
+            act(.manual)
+        }
+    }
+
+    @Test func setupRequiresExplicitEnableAndTearsDownOnBackAndClose() throws {
+        let rig = try Rig()
+        #expect(rig.phone.rootValue == "Set up")
+        #expect(rig.model.keyRows == [.phone(.setup)])
+        rig.act(.confirmPairing)
+        #expect(rig.secret.data == nil)
+        rig.act(.setup)
+        #expect(rig.model.route == .phonePairing)
+        #expect(rig.phone.setupState == .failed(.unavailable))
+        #expect(rig.model.keyRows == [.phone(.restart), .phone(.manual), .phone(.cancelPairing)])
+        rig.act(.manual)
+        guard case .manual(let setup) = rig.phone.setupState else {
+            Issue.record("Expected manual subscription details")
+            return
+        }
+        rig.act(.copyTopic)
+        #expect(rig.copied == [setup.topic] && rig.phone.copiedTopic)
+        #expect(rig.secret.data == nil)
+        rig.model.perform(.back)
+        #expect(rig.phone.setupState == .idle && rig.model.route == .phone)
+        #expect(!rig.phone.copiedTopic)
+        #expect(rig.effects.suffix(2) == [.protectPhonePairing(true), .protectPhonePairing(false)])
+        rig.startManual()
+        rig.model.islandClosed()
+        #expect(rig.phone.setupState == .idle && rig.model.route == .phone)
+        rig.act(.confirmPairing)
+        #expect(rig.secret.data == nil)
+        #expect(rig.effects.last == .protectPhonePairing(false))
+    }
+
+    @Test func failedSaveKeepsTheSameManualSubscriptionForARetryAndDetailsDoNotRotateIt() throws {
+        let rig = try Rig()
+        rig.startManual()
+        guard case .manual(let expected) = rig.phone.setupState else {
+            Issue.record("Expected manual subscription details")
+            return
+        }
+        rig.copySucceeds = false
+        rig.act(.copyTopic)
+        #expect(!rig.phone.copiedTopic && rig.phone.notice?.isError == true)
+        rig.secret.failSave = true
+        rig.act(.confirmPairing)
+        #expect(rig.secret.data == nil)
+        #expect(rig.phone.setupState == .manual(expected) && rig.phone.notice?.isError == true)
+        #expect(rig.phone.notice?.text.contains(expected.topic) == false)
+        rig.secret.failSave = false
+        rig.act(.confirmPairing)
+        #expect(rig.model.route == .phone && rig.phone.rootValue == "On")
+        #expect(rig.model.pageHeight == SettingsLayout.phoneConfigured)
+        #expect(rig.phone.subscription == expected)
+        rig.act(.subscription)
+        #expect(rig.model.route == .phoneSubscription)
+        #expect(rig.model.keyRows == [.phone(.copyTopic)])
+        let saved = try #require(rig.secret.data)
+        rig.copySucceeds = true
+        rig.act(.copyTopic)
+        #expect(rig.copied.last == expected.topic && rig.phone.copiedTopic)
+        rig.model.perform(.back)
+        #expect(rig.secret.data == saved && !rig.phone.copiedTopic)
+    }
+
+    @Test func awayControlsAndMomentsPersistIndependentlyOfPause() throws {
+        let rig = try Rig(paired: true)
+        #expect(rig.phone.preferences?.onlyWhenAway == true && rig.phone.preferences?.awayMinutes == 3)
+        rig.act(.decreaseAway)
+        rig.act(.decreaseAway)
+        rig.act(.decreaseAway)
+        #expect(rig.phone.preferences?.awayMinutes == 1)
+        #expect(!rig.model.keyRows.contains(.phone(.decreaseAway)))
+        rig.act(.increaseAway)
+        rig.act(.toggleAway)
+        #expect(rig.phone.preferences?.onlyWhenAway == false)
+        #expect(!rig.model.keyRows.contains(.phone(.increaseAway)))
+        rig.act(.increaseAway)
+        #expect(rig.phone.preferences?.awayMinutes == 2)
+        rig.act(.moments(.claude))
+        #expect(rig.model.keyRows == SoundMoment.allCases.map { .phone(.toggleMoment(.claude, $0)) })
+        rig.act(.toggleMoment(.claude, .finished))
+        rig.act(.toggleMoment(.codex, .finished))
+        let prefs = try #require(rig.phone.preferences)
+        #expect(rig.phone.summary(for: .claude, preferences: prefs) == "2 of 3")
+        #expect(rig.phone.summary(for: .codex, preferences: prefs) == "All 3")
+        rig.model.perform(.back)
+        rig.act(.togglePaused)
+        #expect(rig.phone.rootValue == "Paused")
+        #expect(!rig.model.keyRows.contains(.phone(.sendTest)))
+        rig.act(.sendTest)
+        #expect(rig.phone.testResult == nil)
+        rig.act(.togglePaused)
+        #expect(rig.phone.rootValue == "On")
+        #expect(rig.phone.preferences?.alertEnabled(bucket: "claude", moment: .finished) == false)
+    }
+
+    @Test(arguments: [true, false])
+    func testsReportTheOutcomeAndCanBeRetried(sends: Bool) async throws {
+        let rig = try Rig(paired: true, sends: sends)
+        rig.act(.sendTest)
+        #expect(rig.phone.testResult == .sending)
+        #expect(!rig.model.keyRows.contains(.phone(.sendTest)))
+        await rig.model.settled()
+        #expect(rig.phone.testResult == (sends ? .sent : .failed))
+        #expect(rig.phone.deliveryStatus?.isError == !sends)
+        #expect(rig.phone.deliveryStatus?.text.contains(sends ? "Test sent to ntfy" : "Try again") == true)
+        #expect(rig.model.keyRows.contains(.phone(.sendTest)))
+    }
+
+    @Test func disconnectNeedsConfirmationAndCanRecoverFromAStorageError() throws {
+        let rig = try Rig(paired: true)
+        rig.act(.confirmDisconnect)
+        #expect(rig.secret.data != nil)
+        rig.act(.askDisconnect)
+        #expect(rig.model.keyRows == [.phone(.cancelDisconnect), .phone(.confirmDisconnect)])
+        #expect(rig.model.keyBack() == .phone(.cancelDisconnect))
+        rig.model.perform(.back)
+        #expect(!rig.phone.confirmingDisconnect && rig.secret.data != nil)
+        rig.act(.askDisconnect)
+        rig.secret.failDelete = true
+        rig.act(.confirmDisconnect)
+        #expect(rig.secret.data != nil && rig.phone.deliveryStatus?.text.contains("still saved") == true)
+        #expect(rig.phone.confirmingDisconnect)
+        rig.act(.cancelDisconnect)
+        #expect(rig.phone.rootValue == "Paused for now")
+        #expect(rig.phone.deliveryStatus?.text.contains("may resume after restart") == true)
+        rig.act(.askDisconnect)
+        rig.secret.failDelete = false
+        rig.act(.confirmDisconnect)
+        #expect(rig.secret.data == nil && rig.model.keyRows == [.phone(.setup)])
+        #expect(rig.model.shrinking && rig.model.route == .phone)
+    }
+
+    @Test func retryingAFailedPausePersistsItInsteadOfResuming() throws {
+        let rig = try Rig(paired: true)
+        rig.secret.failSave = true
+        rig.act(.togglePaused)
+        #expect(rig.phone.rootValue == "Paused for now")
+        #expect(rig.phone.pendingStop == .pause && rig.model.keyRows.contains(.phone(.retryPause)))
+        #expect(!rig.model.keyRows.contains(.phone(.sendTest)))
+        #expect(rig.phone.deliveryStatus?.text.contains("may resume after restart") == true)
+        rig.secret.failSave = false
+        rig.act(.retryPause)
+        #expect(rig.phone.rootValue == "Paused" && rig.phone.pendingStop == nil)
+        let data = try #require(rig.secret.data)
+        let saved = try JSONDecoder().decode(RelayConfig.self, from: data)
+        #expect(saved.paused)
+    }
+
+    @Test func aReadErrorDuringPausePreservesTheRetryAfterReload() throws {
+        let rig = try Rig(paired: true)
+        rig.secret.failLoad = true
+        rig.act(.togglePaused)
+        #expect(rig.phone.pendingStop == .pause)
+        #expect(rig.model.keyRows == [.phone(.retryPause), .phone(.reload)])
+        rig.act(.retryPause)
+        #expect(rig.phone.pendingStop == .pause)
+        rig.secret.failLoad = false
+        rig.act(.reload)
+        #expect(rig.phone.rootValue == "Paused for now" && rig.model.keyRows.contains(.phone(.retryPause)))
+        rig.act(.retryPause)
+        #expect(rig.phone.rootValue == "Paused" && rig.phone.pendingStop == nil)
+        let data = try #require(rig.secret.data)
+        #expect(try JSONDecoder().decode(RelayConfig.self, from: data).paused)
+    }
+
+    @Test func anAutomaticFailureReplacesTheOldTestSuccess() async throws {
+        let rig = try Rig(paired: true)
+        rig.act(.toggleAway)
+        rig.act(.sendTest)
+        await rig.model.settled()
+        #expect(rig.phone.deliveryStatus?.text.contains("Test sent to ntfy") == true)
+        rig.transport.succeeds = false
+        var session = AgentSession(id: "fixture-session", at: Clock().now)
+        session.agent = "claude"
+        session.phase = .attention
+        let task = try #require(rig.notifications.transition(session, from: .working))
+        _ = await task.value
+        #expect(rig.phone.deliveryStatus?.isError == true)
+        #expect(rig.phone.deliveryStatus?.text.contains("couldn’t reach ntfy") == true)
+    }
+
+    @Test func theTopicPasteboardItemPreservesTextAndMarksItConcealedAndTransient() {
+        let topic = "bellhop-example-topic"
+        let item = PhoneSettingsModel.topicPasteboardItem(topic)
+        #expect(item.string(forType: .string) == topic)
+        #expect(item.types.contains(.init("org.nspasteboard.ConcealedType")))
+        #expect(item.types.contains(.init("org.nspasteboard.TransientType")))
+    }
+
+    @Test func temporarilyUnreadableSettingsCanBeReloaded() throws {
+        let rig = try Rig(paired: true)
+        rig.secret.failLoad = true
+        rig.model.perform(.back)
+        rig.model.perform(.openPage(.phone))
+        #expect(rig.phone.rootValue == "Unavailable" && rig.model.keyRows == [.phone(.reload)])
+        rig.secret.failLoad = false
+        rig.act(.reload)
+        #expect(rig.phone.rootValue == "On")
+    }
+
+    @Test func thePanelProtectsSubscriptionDetailsUntilAfterTeardown() async throws {
+        _ = TestEnv.support
+        let panel = IslandPanel(frame: CGRect(x: 0, y: 0, width: 560, height: 488))
+        panel.sharingType = .readOnly
+        panel.protectPhoneDetails(true)
+        #expect(panel.sharingType == .none)
+        panel.protectPhoneDetails(false)
+        #expect(panel.sharingType == .none, "the outgoing page still has time to fade")
+        panel.protectPhoneDetails(true)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(panel.sharingType == .none, "entering again cancels the pending restore")
+        panel.protectPhoneDetails(false)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(panel.sharingType == .readOnly)
+    }
+
+    @Test func androidSubscriptionLinksPreserveTheServerOrFallBackToManual() throws {
+        let topic = "bellhop-example-topic"
+        let url = try #require(PhonePairingPage.subscriptionLink(server: "https://relay.example:8443/", topic: topic))
+        #expect(url.absoluteString == "ntfy://relay.example:8443/\(topic)")
+        #expect(PhonePairingPage.subscriptionLink(server: "https://relay.example/ntfy", topic: topic) == nil)
+        #expect(PhonePairingPage.groupedCode("123405") == "123 405")
+    }
+
+    @Test func theKeyboardHighlightShowsOnTheCancelButton() throws {
+        let ui = IslandUI()
+        func draw() throws -> Shot {
+            let view = PhoneButton("Cancel", action: .cancelDisconnect, ui: ui)
+                .frame(width: 100, height: 32)
+                .environment(\.colorScheme, .dark)
+            return Shot(try #require(ImageRenderer(content: view).cgImage))
+        }
+        let quiet = try draw()
+        ui.hovered = .settings(.phone(.cancelDisconnect))
+        let highlighted = try draw()
+        let upperEdge = CGRect(x: 42, y: 4, width: 16, height: 1)
+        #expect(highlighted.brightest(in: upperEdge) > quiet.brightest(in: upperEdge) + 30)
+    }
+
+    @Test(arguments: PhoneSettingsDemoState.allCases)
+    func phoneSnapshotsSizeTheIslandToThePage(state: PhoneSettingsDemoState) throws {
+        let model = state.makeModel()
+        let ui = IslandUI()
+        let view = SettingsIslandFrame(model: model, ui: ui).environment(\.bellhopSnapshot, true)
+        let renderer = ImageRenderer(content: view)
+        let image = try #require(renderer.cgImage)
+        #expect(CGFloat(image.height) == ui.notch.height + model.pageHeight)
+        if state == .configured { #expect(model.phone.rootValue == "On") }
+    }
+}

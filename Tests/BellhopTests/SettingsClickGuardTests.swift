@@ -152,9 +152,12 @@ import Testing
     @Test func repeatedArrowsStillMove() {
         let rig = Rig()
         rig.c.perform(.settings(.open))
-        rig.c.key(keyCode: KeyPolicy.down, characters: nil, isRepeat: true)
-        rig.c.key(keyCode: KeyPolicy.down, characters: nil, isRepeat: true)
-        #expect(rig.c.ui.hovered == .settings(.openPage(.hooks)))
+        for kind in [RootRowKind.sounds, .phone, .hooks] {
+            rig.c.key(keyCode: KeyPolicy.down, characters: nil, isRepeat: true)
+            #expect(rig.c.ui.hovered == .settings(.openPage(kind)))
+            #expect(rig.c.settingsModel?.keyFocus == .openPage(kind))
+        }
+        #expect(rig.c.settingsModel?.route == .root)
     }
 
     @Test func aDeliberateLaterClickOnTurnOffConfirms() throws {
@@ -309,8 +312,8 @@ import Testing
         ClickInput(shown: .expanded, target: target, clickCount: count, sinceOpen: since, sinceSettingsChange: change)
     }
 
-    @Test(arguments: [SettingsAction.quit, .openPage(.about), .toggleHook(.codex), .confirmHookOff(.codex),
-                      .back, .toggleEnabled])
+    @Test(arguments: [SettingsAction.quit, .openPage(.about), .openPage(.phone), .toggleHook(.codex),
+                      .confirmHookOff(.codex), .phone(.setup), .phone(.confirmDisconnect), .back, .toggleEnabled])
     func aSecondClickOfADoubleClickNeverActs(action: SettingsAction) {
         #expect(InteractionPolicy.click(input(.settings(action), count: 2)) == .none)
         #expect(InteractionPolicy.click(input(.settings(action), count: 3)) == .none)
@@ -322,8 +325,9 @@ import Testing
         #expect(InteractionPolicy.click(input(.settings(action), count: 2)) == .perform(.settings(action)))
     }
 
-    @Test func aClickRightAfterAPageChangeIsDropped() {
-        let t = IslandTarget.settings(.quit)
+    @Test(arguments: [SettingsAction.quit, .phone(.setup)])
+    func aClickRightAfterAPageChangeIsDropped(action: SettingsAction) {
+        let t = IslandTarget.settings(action)
         #expect(InteractionPolicy.click(input(t, change: 0.1)) == .none)
         #expect(InteractionPolicy.click(input(t, change: Motion.rowClickGuard + 0.01)) == .perform(t))
         #expect(InteractionPolicy.click(input(t, change: nil)) == .perform(t))

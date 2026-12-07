@@ -413,55 +413,59 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 }
 
 @Suite struct RootRowTests {
-    @Test func theRowsAreSoundsHooksGeneralAbout() {
+    @Test func theRowsAreSoundsPhoneHooksGeneralAbout() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Sounds", "Hooks", "General", "About"])
-        #expect(rows.map(\.kind) == [.sounds, .hooks, .general, .about])
-        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "link", "gearshape.fill", "info"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Hooks", "General", "About"])
+        #expect(rows.map(\.kind) == [.sounds, .phone, .hooks, .general, .about])
+        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "link", "gearshape.fill", "info"])
     }
 
-    @Test func theTilesArePinkIndigoNeutralNeutral() {
-        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .hooks, .neutral, .neutral])
+    @Test func theTilesArePinkGreenIndigoAndTwoNeutral() {
+        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .neutral, .neutral])
     }
 
     @Test func soundsShowsOnOrOff() {
         var s = SystemSettingsState.healthy
         s.soundsOn = true
-        #expect(SystemRows.rootRows(s)[0].value == "On")
+        #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "On")
         s.soundsOn = false
-        #expect(SystemRows.rootRows(s)[0].value == "Off")
+        #expect(SystemRows.rootRows(s).first { $0.kind == .sounds }?.value == "Off")
     }
 
-    @Test func hooksCarriesTheSummaryAndItsDot() {
-        let healthy = SystemRows.rootRows(.healthy)[1]
+    @Test func hooksCarriesTheSummaryAndItsDot() throws {
+        let healthy = try #require(SystemRows.rootRows(.healthy).first { $0.kind == .hooks })
         #expect(healthy.value == "Claude Code, Codex" && healthy.dot == nil)
-        let problem = SystemRows.rootRows(.codexUntrusted)[1]
+        let problem = try #require(SystemRows.rootRows(.codexUntrusted).first { $0.kind == .hooks })
         #expect(problem.value == "Codex needs repair" && problem.dot == .amber)
     }
 
-    @Test func generalHasNoValueAndAboutShowsTheShortVersion() {
+    @Test func generalHasNoValueAndAboutShowsTheShortVersion() throws {
         var s = SystemSettingsState.healthy
         s.version = "1.2.3"
         s.build = "45"
         let rows = SystemRows.rootRows(s)
-        #expect(rows[2].value == nil)
-        #expect(rows[3].value == "1.2.3")
+        let general = try #require(rows.first { $0.kind == .general })
+        #expect(general.value == nil)
+        #expect(rows.first { $0.kind == .about }?.value == "1.2.3")
     }
 
     @Test func onlyTheHooksRowEverHasADot() {
         for s in [SystemSettingsState.healthy, .codexUntrusted, .claudePartial, .nothingInstalled,
                   .checking, .running, .failed] {
             let rows = SystemRows.rootRows(s)
-            #expect(rows[0].dot == nil && rows[2].dot == nil && rows[3].dot == nil)
+            #expect(rows.filter { $0.kind != .hooks }.allSatisfy { $0.dot == nil })
         }
     }
 
-    @Test func thereIsNoPhoneRow() {
+    @Test func thePhoneSummaryIsIndependentOfHookStatus() throws {
         for s in [SystemSettingsState.healthy, .failed, .checking] {
-            let rows = SystemRows.rootRows(s)
-            #expect(rows.count == 4)
-            #expect(!rows.contains { $0.title.localizedCaseInsensitiveContains("phone") })
-            #expect(!rows.contains { $0.symbol.contains("iphone") })
+            let initial = try #require(SystemRows.rootRows(s).first { $0.kind == .phone })
+            #expect(initial.value == "Set up")
+            for summary in ["On", "Paused", "Paused for now", "Unavailable"] {
+                let row = try #require(SystemRows.rootRows(s, phoneValue: summary).first { $0.kind == .phone })
+                #expect(row.value == summary)
+                #expect(row.dot == nil)
+            }
         }
     }
 }

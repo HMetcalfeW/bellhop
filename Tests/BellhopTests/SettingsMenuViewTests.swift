@@ -140,21 +140,17 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func noRouteIsShorterThanTheOneThatLeadsToIt() {
-        let routes: [SettingsRoute] = [.root, .main, .hooks, .general, .about, .picker(slot), .clip(slot)]
-        #expect(SettingsLayout.height(for: .root) == 216 && SettingsLayout.height(for: .main) == 488)
-        for route in routes where route != .root {
-            let parent: SettingsRoute = switch route {
-            case .clip: .picker(slot)
-            case .picker: .main
-            default: .root
-            }
-            #expect(SettingsLayout.height(for: route) >= SettingsLayout.height(for: parent), "\(route)")
+    @Test func theRootFitsFiveRowsAndOtherMenuPagesStayCompact() {
+        #expect(SettingsLayout.height(for: .root) == 256)
+        for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
+            #expect(SettingsLayout.height(for: route) == 488)
         }
-        for route in [SettingsRoute.hooks, .general, .about] { #expect(SettingsLayout.height(for: route) == 216) }
+        for route in [SettingsRoute.phone, .hooks, .general, .about] {
+            #expect(SettingsLayout.height(for: route) == 216)
+        }
     }
 
-    @Test func onlyBackShrinksTheIslandAndTheTransitionKnowsTheDirection() {
+    @Test func soundsNavigationReportsHeightChangesAndPageDirection() {
         let model = opened(EffectLog())
         model.perform(.openPage(.sounds))
         #expect(!model.shrinking && model.direction.forward, "root to Sounds grows")
@@ -309,7 +305,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func phoneApprovalsAreNotOnThePage() {
         // The relay's approve-install and approve-uninstall come later, as their own page.
         let names = [HookCommand.installing, .removing].map(\.statusText) + SystemRows.rootRows(.healthy).map(\.title)
-        #expect(!names.contains { $0.localizedCaseInsensitiveContains("approv") || $0.localizedCaseInsensitiveContains("phone") })
+        #expect(!names.contains { $0.localizedCaseInsensitiveContains("approv") })
     }
 }
 
@@ -355,13 +351,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!opened)
     }
 
-    @Test func theRootHasFourRowsNoPhoneAndTheHooksValueIsAStatus() {
+    @Test func theRootListsPhoneUnderSoundsAndTheHooksValueIsAStatus() {
         let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
-        #expect(rows.map(\.title) == ["Sounds", "Hooks", "General", "About"])
-        #expect(rows[1].value == "Claude Code needs repair" && rows[1].dot == .amber, "with the Hooks page never opened")
-        #expect(model.keyRows.count == 4)
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Hooks", "General", "About"])
+        #expect(rows[1].value == "Set up")
+        #expect(rows[2].value == "Claude Code needs repair" && rows[2].dot == .amber, "with the Hooks page never opened")
+        #expect(model.keyRows.count == 5)
     }
 }
 
@@ -370,7 +367,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @Suite struct SettingsKeyRowsTests {
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
-        #expect(model.keyRows == [.openPage(.sounds), .openPage(.hooks), .openPage(.general), .openPage(.about)])
+        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.hooks), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
         model.perform(.back)
@@ -536,11 +533,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func aPartialStatusReachesTheRootWithoutTheHooksPageEverOpening() {
         let rig = Rig(codexMentionsHooks: true)
         rig.gear()
-        #expect(SystemRows.rootRows(rig.model.systemState)[1].value == "Checking…", "until the first answers")
+        #expect(SystemRows.rootRows(rig.model.systemState)[2].value == "Checking…", "until the first answers")
         rig.answer(1, "Bellhop hooks: 9/13 events installed")
         #expect(rig.model.system.claude == .installed(count: 9, total: 13))
         #expect(rig.model.system.codex == .active, "Codex's answer came through onChange")
-        let hooks = SystemRows.rootRows(rig.model.systemState)[1]
+        let hooks = SystemRows.rootRows(rig.model.systemState)[2]
         #expect(hooks.value == "Claude Code needs repair" && hooks.dot == .amber)
     }
 
@@ -700,6 +697,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.gear()
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.sounds)), "with no highlight Down takes the first row")
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.phone)))
         rig.press(.move(1))
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.general)))
@@ -910,7 +909,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.closes.delays == [Motion.collapseExpanded], "the next leave closes as today")
     }
 
-    @Test func aRouteChangeThatKeepsOrGrowsTheHeightNeverHoldsIt() {
+    @Test func aRouteChangeWithThePointerInsideTheBodyNeverHoldsIt() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
         rig.point(rig.centre, 100)
@@ -919,7 +918,17 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!rig.controller.leaveHeld)
         rig.controller.perform(.settings(.back))
         rig.controller.perform(.settings(.openPage(.hooks)))
-        #expect(!rig.controller.leaveHeld, "root to Hooks keeps the height")
+        #expect(!rig.controller.leaveHeld, "root to Hooks shrinks while the pointer stays inside")
+    }
+
+    @Test func enteringTheCompactPhonePageHoldsWhenThePointerIsBelowIt() {
+        let rig = Rig()
+        rig.controller.perform(.settings(.open))
+        rig.point(rig.centre, 275)
+        rig.controller.perform(.settings(.openPage(.phone)))
+        #expect(rig.controller.leaveHeld)
+        rig.point(rig.centre, 100)
+        #expect(!rig.controller.leaveHeld)
     }
 
     @Test func leavingSettingsForAShorterListHoldsItToo() {
@@ -1029,36 +1038,40 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test(arguments: SettingsMenuDemoState.allCases)
     func everyMenuStateRendersAtItsPagesHeight(state: SettingsMenuDemoState) throws {
         let px = try shot(state)
+        let height = SettingsLayout.height(for: SettingsModel.demo(state).route)
         #expect(CGFloat(px.width) == Metrics.expandedWidth + 2 * ear, "\(state)")
-        #expect(CGFloat(px.height) == notch.height + 216, "\(state)")
+        #expect(CGFloat(px.height) == notch.height + height, "\(state)")
     }
 
-    @Test func theHealthyRootHasExactlyTwoColouredRegionsTheTwoTiles() async throws {
+    @Test func theHealthyRootHasExactlyThreeColouredTiles() async throws {
         let px = try shot(.root)
         let ear = ear
         #expect(px.isColour(ear + 22, notch.height + 28, "FF2D55", tolerance: 3), "Sounds is pink")
-        #expect(px.isColour(ear + 22, notch.height + 84, "5E5CE6", tolerance: 3), "Hooks is indigo")
-        let tiles = [CGRect(x: ear + 20, y: notch.height + 16, width: 24, height: 24),
-                     CGRect(x: ear + 20, y: notch.height + 72, width: 24, height: 24)]
+        #expect(px.isColour(ear + 22, notch.height + 68, "30D158", tolerance: 3), "Phone is green")
+        #expect(px.isColour(ear + 22, notch.height + 124, "5E5CE6", tolerance: 3), "Hooks is indigo")
+        let tiles = rootTiles
         let stray = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
         }
-        #expect(stray.isEmpty, "colour outside the two tiles: \(stray.prefix(3))")
+        #expect(stray.isEmpty, "colour outside the three tiles: \(stray.prefix(3))")
+    }
+
+    private var rootTiles: [CGRect] {
+        [16, 56, 112].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
     }
 
     @Test func aCodexProblemAddsOneDotSizedRegionBesideTheHooksValue() async throws {
         let px = try shot(.rootHooksProblem)
         let ear = ear
-        let tiles = [CGRect(x: ear + 20, y: notch.height + 16, width: 24, height: 24),
-                     CGRect(x: ear + 20, y: notch.height + 72, width: 24, height: 24)]
+        let tiles = rootTiles
         let extra = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
         }
         let xs = extra.map(\.x), ys = extra.map(\.y)
         #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
-        #expect(abs(ys.min()! - (notch.height + 84)) < 6, "on the Hooks row")
+        #expect(abs(ys.min()! - (notch.height + 124)) < 6, "on the Hooks row")
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 

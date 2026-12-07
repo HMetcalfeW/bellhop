@@ -109,10 +109,11 @@ hover, Open at Login, Quit. The gear in the open header opens the settings menu 
 
 ### Settings
 
-Click the gear in the open header and the island turns into the settings menu: four rows, each a
+Click the gear in the open header and the island turns into the settings menu: five rows, each a
 page of its own.
 
 - **Sounds** is the sound grid below.
+- **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
 - **Hooks** shows Claude Code and Codex, each with a switch. Turning one on installs its hooks;
   turning one off asks first, in the page, and says what stops working. A line under the name says
   whether the hooks are whole, need repair or failed, with a Repair button when they do.
@@ -121,6 +122,40 @@ page of its own.
 - **About** shows the version, links to the GitHub page and the license, and quits Bellhop.
 
 A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
+
+### Phone alerts
+
+Install ntfy on your iPhone or Android phone and allow notifications for it. On the Mac, open
+**Settings → Phone → Set up phone alerts**. [ntfy setup for iPhone and Android](https://docs.ntfy.sh/subscribe/phone/)
+
+- **Pair with the browser.** Scan the Mac’s QR code with your phone camera to open Bellhop’s
+  pairing page. Check that both devices display the same six digits before confirming on the
+  Mac and choosing **They match** on the phone. Then subscribe in ntfy. On Android the page’s
+  **Subscribe in ntfy** link can open the app directly. On iPhone, or if the link does not open
+  ntfy, use **Copy topic** on the phone and add the server and topic in the ntfy app.
+- **Set up by hand.** This works without the Bellhop pairing page. Choose **Set up by hand** on
+  the Mac and add the displayed server and topic in the ntfy app using **Add subscription** or
+  the **+** button. The Mac also shows an ntfy subscription QR for Android when the server
+  supports that link format. Choose **Enable alerts** after subscribing. The default server
+  is `https://ntfy.sh`.
+
+Choose **Send test alert** and check your phone. **Test sent to ntfy** means the server
+accepted the test. If you don’t see it on the phone, check the server and topic under
+**Subscription details**, then check ntfy’s notification permissions. The automated tests
+use a fake transport and the snapshots render sample data.
+
+Phone alerts are opt-in. By default, both agents send alerts when a session needs you,
+finishes or hits an error. **Only when I’m away** sends after three minutes idle or as soon
+as the Mac locks or its display sleeps. Use the minus and plus buttons to change the idle
+threshold. **Pause phone alerts** also pauses tests and keeps your selections. **Disconnect**
+removes the pairing from the Mac. To remove the old subscription from your phone, unsubscribe
+in the ntfy app.
+
+Bellhop’s default lock-screen text contains the agent and the kind of event. The ntfy
+server can see the topic, alert text and delivery metadata. Bellhop keeps prompts, commands,
+paths and session IDs on the Mac. An anonymous ntfy topic is accessible to anyone who knows
+its name, so keep the topic and QR codes private. Phone alerts work independently of sound
+settings.
 
 ### Sounds
 

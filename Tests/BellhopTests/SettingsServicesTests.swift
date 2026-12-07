@@ -341,7 +341,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
     @Test func theSettingsBodyFollowsThePage() {
         let rig = Rig()
         rig.controller.perform(.settings(.open))
-        #expect(Metrics.bodySize(.expanded, rig.ui, [], []).height == rig.ui.notch.height + SettingsLayout.compact)
+        #expect(Metrics.bodySize(.expanded, rig.ui, [], []).height == rig.ui.notch.height + SettingsLayout.root)
         rig.controller.perform(.settings(.openPage(.sounds)))
         #expect(Metrics.bodySize(.expanded, rig.ui, [], []).height == rig.ui.notch.height + SettingsLayout.full)
     }
