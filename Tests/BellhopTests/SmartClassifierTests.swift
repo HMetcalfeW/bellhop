@@ -778,21 +778,22 @@ struct SmartCommandProcessTests {
         build.waitUntilExit()
         try #require(build.terminationStatus == 0)
 
-        // Spawned from pool threads that have the signals blocked, as a worker thread can.
+        // Spawned from a thread of our own that has the signals blocked, as a worker thread can. The
+        // spawn is synchronous on that thread, which unblocks again before it ends; nothing process-wide
+        // changes.
         let outcome = try #require(await bounded {
-            await Task.detached {
-                var blocked = sigset_t()
-                sigemptyset(&blocked)
-                for signal in [SIGTERM, SIGINT, SIGHUP] { sigaddset(&blocked, signal) }
-                pthread_sigmask(SIG_BLOCK, &blocked, nil)
-                let previousPipe = signal(SIGPIPE, SIG_IGN)
-                defer {
-                    signal(SIGPIPE, previousPipe)
+            await withCheckedContinuation { (continuation: CheckedContinuation<SmartCommandOutcome, Never>) in
+                let thread = Thread {
+                    var blocked = sigset_t()
+                    sigemptyset(&blocked)
+                    for signal in [SIGTERM, SIGINT, SIGHUP] { sigaddset(&blocked, signal) }
+                    pthread_sigmask(SIG_BLOCK, &blocked, nil)
+                    ProcessCommandRunner().start(executable: program, input: Data(), environment: ["PATH": "/usr/bin:/bin"],
+                                                 timeout: 20, maxOutput: 1_024) { continuation.resume(returning: $0) }
                     pthread_sigmask(SIG_UNBLOCK, &blocked, nil)
                 }
-                return await ProcessCommandRunner().run(executable: program, input: Data(), environment: ["PATH": "/usr/bin:/bin"],
-                                                        timeout: 20, maxOutput: 1_024)
-            }.value
+                thread.start()
+            }
         })
         #expect(outcome == .exited(status: 0, output: Data("mask=0 ignored=0".utf8)))
     }

@@ -386,14 +386,28 @@ struct ProcessCommandRunner: SmartCommandRunning {
         self.scheduler = scheduler
     }
 
+    private func makeJob(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
+                         maxOutput: Int) -> SmartCommandJob {
+        SmartCommandJob(executable: executable, input: input, environment: environment, timeout: timeout,
+                        maxOutput: maxOutput, killGrace: killGrace, scheduler: scheduler)
+    }
+
     func run(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
              maxOutput: Int) async -> SmartCommandOutcome {
-        let job = SmartCommandJob(executable: executable, input: input, environment: environment, timeout: timeout,
-                                  maxOutput: maxOutput, killGrace: killGrace, scheduler: scheduler)
+        let job = makeJob(executable: executable, input: input, environment: environment, timeout: timeout, maxOutput: maxOutput)
         // Cancelling the caller's task stops the group the way a timeout does, so none outlives its caller.
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in job.start { continuation.resume(returning: $0) } }
         } onCancel: { job.cancel() }
+    }
+
+    /// Starts the command on the calling thread, with no suspension point in between, and reports
+    /// through `completion`. `run` is this plus cancellation; a test uses it to spawn from a thread whose
+    /// signal state it has set.
+    func start(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
+               maxOutput: Int, completion: @escaping (SmartCommandOutcome) -> Void) {
+        makeJob(executable: executable, input: input, environment: environment, timeout: timeout, maxOutput: maxOutput)
+            .start(completion)
     }
 }
 
