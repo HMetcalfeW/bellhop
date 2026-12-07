@@ -3,8 +3,26 @@ import Foundation
 import Observation
 
 enum Paths {
-    static var support = FileManager.default.homeDirectoryForCurrentUser
+    /// Bellhop's support folder. Tests must set it (`TestEnv.support`) before anything reads it: under a
+    /// test run, reading the real folder stops the run, so no test can write a spool file into the owner's.
+    static var support: URL {
+        get {
+            if let override { return override }
+            if runningUnderTests { preconditionFailure("tests must set TestEnv.support") }
+            return realSupport
+        }
+        set { override = newValue }
+    }
+    private static var override: URL?
+    private static let realSupport = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
+    /// True only in a test process: XCTest loaded, or the runner (xctest, or SwiftPM's Swift Testing helper) is the
+    /// process. The app is neither, so the guard above cannot fire in it.
+    private static let runningUnderTests: Bool = {
+        let name = ProcessInfo.processInfo.processName
+        return NSClassFromString("XCTestCase") != nil || name.hasPrefix("xctest") || name.contains("testing-helper")
+            || Bundle.main.bundlePath.hasSuffix(".xctest")
+    }()
     static var socket: String { support.appendingPathComponent("bellhop.sock").path }
     static var spool: URL { support.appendingPathComponent("sessions", isDirectory: true) }
     static var hookBinary: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bellhop-hook") }

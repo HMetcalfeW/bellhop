@@ -233,6 +233,8 @@ private final class Rig {
 
 @MainActor
 @Suite struct UpdateNoticeTests {
+    init() { _ = TestEnv.support }
+
     @Test func anUnchangedVersionRaisesNoNotice() {
         let rig = Rig()
         rig.controller.checkForUpdate()
@@ -303,6 +305,8 @@ private final class Rig {
 
 @MainActor
 @Suite struct SocketNoticeTests {
+    init() { _ = TestEnv.support }
+
     @Test func aBindFailureRaisesTheNoticeWithItsReason() {
         let rig = Rig()
         rig.binds = [Rig.denied]
@@ -380,6 +384,8 @@ private final class Rig {
 
 @MainActor
 @Suite struct NoticesAreNotSessionsTests {
+    init() { _ = TestEnv.support }
+
     private func rigWithBothNotices() -> Rig {
         let rig = Rig()
         rig.disk = BundleVersion(short: "0.3.0", build: "8")
@@ -445,6 +451,8 @@ private final class Rig {
 
 @MainActor
 @Suite struct HotKeyLineTests {
+    init() { _ = TestEnv.support }
+
     @Test func theLinesNameTheShortcut() {
         #expect(SystemRows.hotKeyProblemLine(.taken) == "Control-Option-B is in use by another app")
         #expect(SystemRows.hotKeyProblemLine(.failed) == "Control-Option-B couldn't be set up")
@@ -544,6 +552,8 @@ private final class Rig {
 
 @MainActor
 @Suite struct DifferentVersionNoticeTests {
+    init() { _ = TestEnv.support }
+
     @Test func aDowngradeRaisesTheDifferentVersionNotice() {
         let rig = Rig()
         rig.disk = BundleVersion(short: "0.1.0", build: "1")
@@ -732,6 +742,8 @@ private final class Rig {
 
 @MainActor
 @Suite struct SocketRetryTests {
+    init() { _ = TestEnv.support }
+
     private func spoolFile(_ id: String, phase event: String) throws {
         Paths.ensure()
         var e = envelope(event, session: id, ts: 1, pid: Int(getpid()))
