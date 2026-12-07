@@ -28,6 +28,10 @@ struct Attention: Equatable {
     var title: String
     var detail: String?
     var options: [String] = []
+    /// Smart summaries only: every question of the ask joined (or the elicitation message), cut to 1,200
+    /// characters, and how many questions there were. In memory only; never shown or sent as it is.
+    var fullText: String?
+    var questionCount = 1
 }
 
 struct ToolActivity: Equatable {
@@ -171,6 +175,11 @@ struct AgentSession: Identifiable, Equatable {
     var pendingSubagents: [PendingSubagent] = []
     var lastPrompt: String?
     var lastMessage: String?
+    /// A title a model wrote for `smart titles`; set by the store, never by a hook.
+    var smartTitle: String?
+    /// The end of the last assistant message, for the turn summary. In memory only.
+    private(set) var lastMessageTail: LastMessageTail?
+    private var summaryEntry: AttentionSummary?
     var branch: String?
     var checkout: Git.Checkout?
     /// The branch the transcript or Codex's database recorded; shown only when the checkout cannot be read.
@@ -460,7 +469,8 @@ extension AgentSession {
                 }
             case "elicitation_dialog":
                 raiseNotification(Attention(kind: .input,
-                                            title: message.isEmpty ? "Waiting for your input" : message),
+                                            title: message.isEmpty ? "Waiting for your input" : message,
+                                            fullText: message.isEmpty ? nil : message),
                                   from: agentID, event: ev, at: ts)
             case "idle_prompt":
                 if agentID == nil, basePhase == .working,
@@ -476,7 +486,10 @@ extension AgentSession {
             tool = nil
             clearRequests(from: nil, at: ts)
             awaitedAgentCalls = []
-            if let m = ev["last_assistant_message"] as? String, !m.isEmpty { lastMessage = Self.clean(m) }
+            if let m = ev["last_assistant_message"] as? String, !m.isEmpty {
+                lastMessage = Self.clean(m)
+                lastMessageTail = LastMessageTail(message: m)
+            }
             if let tasks = ev["background_tasks"] as? [[String: Any]] {
                 applySnapshot(tasks, at: ts)
             } else {
@@ -496,6 +509,7 @@ extension AgentSession {
             dropForegroundSubagents(at: ts)
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
             lastMessage = Self.clean(err)
+            lastMessageTail = nil
             setPhase(.error, at: ts)
 
         case "Interrupt":
@@ -892,11 +906,14 @@ extension AgentSession {
             let first = qs.first
             let q = clean(first?["question"] as? String ?? "")
             let opts = (first?["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+            let all = qs.compactMap { ($0["question"] as? String).map(clean) }.filter { !$0.isEmpty }.joined(separator: "\n")
             return Attention(
                 kind: .question,
                 title: qs.count > 1 ? "\(qs.count) questions for you" : "Question for you",
                 detail: q.isEmpty ? nil : q,
-                options: Array(opts.prefix(4))
+                options: Array(opts.prefix(4)),
+                fullText: all.isEmpty ? nil : String(all.prefix(1_200)),
+                questionCount: max(1, qs.count)
             )
         case "ExitPlanMode":
             let plan = (input["plan"] as? String ?? "")
@@ -951,15 +968,63 @@ extension AgentSession {
     }
 }
 
+// MARK: - Smart text
+
+/// The end of a finished turn's last assistant message, kept so a model can summarise the question an
+/// agent asks there. The whole message is never kept: only its last 1,200 characters, and whether the
+/// whole message looked like it held a secret, worked out while it was in hand (a cut can remove the word
+/// a secret pattern needs, so the tail alone cannot be judged).
+struct LastMessageTail: Equatable {
+    static let limit = 1_200
+    let text: String
+    /// The message was longer than the tail: the first word of `text` may be a piece of a token.
+    let startsMidMessage: Bool
+    let fullMessageHadSecret: Bool
+
+    init(message: String) {
+        let flat = message.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        startsMidMessage = flat.count > Self.limit
+        text = startsMidMessage ? String(flat.suffix(Self.limit)) : flat
+        fullMessageHadSecret = SmartText.hasSecret(message)
+    }
+}
+
+/// A model's one-line summary of an attention, tied to the attention it was written for.
+private struct AttentionSummary: Equatable {
+    let text: String
+    let matching: Attention
+}
+
+extension AgentSession {
+    /// The summary for the attention shown now; nil once the attention has changed or been answered.
+    var attentionSummary: String? {
+        guard let entry = summaryEntry, entry.matching == attention else { return nil }
+        return entry.text
+    }
+
+    /// Applies only while the session's attention still equals `matching`; true when it was kept.
+    @discardableResult
+    mutating func setAttentionSummary(_ text: String, matching: Attention) -> Bool {
+        guard !text.isEmpty, attention == matching else { return false }
+        summaryEntry = AttentionSummary(text: text, matching: matching)
+        return true
+    }
+
+    mutating func clearSmartText() {
+        smartTitle = nil
+        summaryEntry = nil
+    }
+}
+
 // MARK: - Titles
 
 extension AgentSession {
     static let titleLimit = 80
 
-    /// session_title -> found title -> headline of the first prompt -> nil. The folder never leads;
+    /// session_title -> smart title -> found title -> headline of the first prompt -> nil. The folder never leads;
     /// the view renders `nil` as "New session".
     var displayTitle: String? {
-        for candidate in [title, foundTitle] {
+        for candidate in [title, smartTitle, foundTitle] {
             guard let c = candidate else { continue }
             let t = String(Self.clean(c).prefix(Self.titleLimit)).trimmingCharacters(in: .whitespaces)
             if !t.isEmpty { return t }

@@ -13,6 +13,8 @@ enum RowText {
         /// `text` is a machine string (a file, a command): mono 11.
         var mono = false
         var style: Style = .normal
+        /// `text` is a model's summary of what the agent asked; the agent's own words stay in the tooltip.
+        var summarized = false
     }
 
     static func activity(_ s: AgentSession) -> Activity {
@@ -20,10 +22,13 @@ enum RowText {
         case .attention:
             let a = s.attention ?? Attention(kind: .input, title: "Waiting for you")
             var text = a.kind == .question ? (a.detail ?? a.title) : a.title
+            // Only a question or an input request is ever paraphrased: never a permission or a plan.
+            let summary = a.kind == .question || a.kind == .input ? s.attentionSummary : nil
+            if let summary { text = summary }
             if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }), !sub.type.isEmpty {
                 text = "\(sub.type) asks: \(text)"
             }
-            return Activity(text: text, style: .strong)
+            return Activity(text: text, style: .strong, summarized: summary != nil)
         case .working:
             return working(s)
         case .yourTurn:

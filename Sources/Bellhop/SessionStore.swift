@@ -27,6 +27,9 @@ final class SessionStore {
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
+    /// Called at the end of a live event (never during replay) with the session as it now stands and the
+    /// hook event's name. Smart text is the only user.
+    @ObservationIgnored var onLiveEvent: ((AgentSession, _ hookEvent: String) -> Void)?
     /// Called after a session is dropped (SessionEnd, /clear, or its process vanished).
     @ObservationIgnored var onRemove: ((String) -> Void)?
     /// Finds a title outside the hook stream: (agent, session id, transcript path) -> title.
@@ -193,6 +196,32 @@ final class SessionStore {
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
                         transcriptPath: ev["transcript_path"] as? String)
         if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
+        if !replay { onLiveEvent?(s, name) }
+    }
+
+    // MARK: Smart text
+
+    /// An empty title means none. Ignored for a session that is gone.
+    func setSmartTitle(_ title: String?, for id: String) {
+        guard var s = sessions[id] else { return }
+        let new = title.flatMap { $0.isEmpty ? nil : $0 }
+        guard s.smartTitle != new else { return }
+        s.smartTitle = new
+        sessions[id] = s
+    }
+
+    /// Applies only while the session's attention still equals `matching`.
+    func setAttentionSummary(_ text: String, for id: String, matching: Attention) {
+        guard var s = sessions[id], s.setAttentionSummary(text, matching: matching) else { return }
+        sessions[id] = s
+    }
+
+    /// Every session goes back to the agent's own text.
+    func clearSmartText() {
+        for (id, var s) in sessions {
+            s.clearSmartText()
+            sessions[id] = s
+        }
     }
 
     /// Keep following live hooks while a newer lifetime's SessionStart is still in flight.
