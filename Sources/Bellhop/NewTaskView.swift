@@ -16,6 +16,13 @@ enum UsageLabel {
         return Window(remaining: "\(durationLabel(limit.minutes)) \(percent) left", reset: reset)
     }
 
+    /// Whether a tile says "More headroom": this agent has at least 15 points more left than the other.
+    /// An agent that is switched off, or has no fresh reading, takes no part in the comparison.
+    static func hasMoreHeadroom(own: Double?, other: Double?, ownShown: Bool, otherShown: Bool) -> Bool {
+        guard ownShown, otherShown, let own, let other else { return false }
+        return own - other >= 15
+    }
+
     static func detail(_ summary: UsageSummary, now: Date) -> String {
         let age = summary.seenAt.map { duration(now.timeIntervalSince($0)) + " ago" } ?? ""
         switch summary.status {
@@ -149,8 +156,8 @@ struct NewTaskView: View {
         let shown = usage.shows(harness)
         let summary = usage.summary(for: harness, now: now)
         let alternate: TaskHarness = harness == .claude ? .codex : .claude
-        let other = usage.shows(alternate) ? usage.summary(for: alternate, now: now).headroom : nil
-        let more = shown ? summary.headroom.flatMap { remaining in other.map { remaining - $0 >= 15 } } ?? false : false
+        let more = UsageLabel.hasMoreHeadroom(own: summary.headroom, other: usage.summary(for: alternate, now: now).headroom,
+                                              ownShown: shown, otherShown: usage.shows(alternate))
         let selected = model.harness == harness
         let target = IslandTarget.newTask(.selectHarness(harness))
         return VStack(alignment: .leading, spacing: 3) {

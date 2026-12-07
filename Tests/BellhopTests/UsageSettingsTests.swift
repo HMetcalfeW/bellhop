@@ -253,6 +253,35 @@ private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsa
         }
     }
 
+    @Test func moreHeadroomNeedsBothAgentsShownAndAGapOfFifteen() {
+        func more(_ own: Double?, _ other: Double?, _ ownShown: Bool = true, _ otherShown: Bool = true) -> Bool {
+            UsageLabel.hasMoreHeadroom(own: own, other: other, ownShown: ownShown, otherShown: otherShown)
+        }
+        #expect(more(80, 60))
+        #expect(more(75, 60), "exactly fifteen counts")
+        #expect(!more(74, 60))
+        #expect(!more(80, 60, true, false), "the other agent is off: nothing to compare with")
+        #expect(!more(80, 60, false, true), "this agent is off: it claims nothing")
+        #expect(!more(80, nil) && !more(nil, 60))
+    }
+
+    @Test func aTileComparesOnlyWithAnAgentThatIsSwitchedOn() {
+        let on = usage(claude: .installed, codex: true)
+        on.record(reading(10), for: .claude)   // 90 left
+        on.record(reading(70), for: .codex)    // 30 left
+        let now = Date()
+        func more(_ usage: TaskUsage, _ harness: TaskHarness) -> Bool {
+            let other: TaskHarness = harness == .claude ? .codex : .claude
+            return UsageLabel.hasMoreHeadroom(own: usage.summary(for: harness, now: now).headroom,
+                                              other: usage.summary(for: other, now: now).headroom,
+                                              ownShown: usage.shows(harness), otherShown: usage.shows(other))
+        }
+        #expect(more(on, .claude) && !more(on, .codex))
+        on.showCodex = false
+        #expect(!more(on, .claude), "Codex is off, so Claude has nothing to beat")
+        #expect(!more(on, .codex))
+    }
+
     @Test func theNewTaskTilesDropTheUsageOfAnAgentThatIsSwitchedOff() {
         // Same switch, same rule: the form reads `shows`, so an off agent has no headroom to compare.
         let usage = usage(claude: .absent, codex: true)
@@ -364,6 +393,19 @@ private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsa
         #expect(!model.keyRows.contains(.toggleClaudeUsage))
     }
 
+    @Test func aReadClearsTheErrorOnlyWhenTheStatusChanged() {
+        var state = SystemSettingsState()
+        state.claudeUsage = .custom
+        state.claudeUsageError = "refused"
+        state.claudeStatusRead(.custom)
+        #expect(state.claudeUsageError == "refused" && state.claudeUsage == .custom)
+        state.claudeStatusRead(.absent)
+        #expect(state.claudeUsageError == nil && state.claudeUsage == .absent)
+        state.claudeUsageError = "again"
+        state.claudeStatusRead(.absent)
+        #expect(state.claudeUsageError == "again")
+    }
+
     @Test func codexFlipsAndAsksForTheNewValue() {
         let log = Log()
         let model = general(log, codex: true)
@@ -406,10 +448,10 @@ extension UsageHookProcessTests {
         let prefs = Prefs_()
         var model: SettingsModel { controller.settingsModel! }
 
-        init(state: String, codexStored: Bool = true) {
+        init(state: String, codexStored: Bool = true, cached: TaskUsage.ClaudeStatus? = nil, openSettings: Bool = true) {
             _ = TestEnv.support
             fake = FakeStatusLineHook.using(state: state)
-            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook)
+            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached)
             prefs.codex = codexStored
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: usage)
@@ -427,6 +469,7 @@ extension UsageHookProcessTests {
             c.sounds = SoundPlayer(store: sound, library: library, output: RecordingOutput())
             c.set(.expanded, opener: .click)
             c.wireSettings()
+            guard openSettings else { return }
             c.perform(.settings(.open))
             c.perform(.settings(.openPage(.general)))
         }
@@ -520,5 +563,76 @@ extension UsageHookProcessTests {
         rig.controller.perform(.settings(.toggleCodexUsage))
         #expect(rig.fake.calls.filter { $0 != "statusline-status" }.isEmpty)
         #expect(rig.fake.state == "absent")
+    }
+
+    // MARK: Readings are cached before the first expand
+
+    @Test func collapsingReadsTheStatusWithoutAnyExpand() async {
+        let rig = Rig(state: "installed", openSettings: false)
+        #expect(rig.usage.claudeStatus == nil && rig.fake.calls.isEmpty, "nothing has asked yet")
+        rig.controller.set(.collapsed)
+        #expect(await eventually { rig.usage.claudeStatus == .installed }, "read as the island collapsed")
+        #expect(rig.fake.calls.contains("statusline-status"))
+    }
+
+    @Test func theLaunchWarmUpReadsTheStatusAndLeavesTheRestAlone() async {
+        let rig = Rig(state: "installed", openSettings: false)
+        rig.controller.warmUsage()
+        #expect(await eventually { rig.usage.claudeStatus == .installed })
+        #expect(rig.fake.calls.allSatisfy { $0 == "statusline-status" } && rig.fake.state == "installed")
+    }
+
+    @Test func aSecondWarmUpInsideTheThrottleReadsNothingMore() async {
+        let rig = Rig(state: "installed", openSettings: false)
+        rig.controller.warmUsage()
+        #expect(await eventually { rig.usage.claudeStatus == .installed })
+        let reads = rig.fake.calls.count
+        rig.controller.warmUsage()
+        rig.controller.warmUsage()
+        #expect(rig.fake.calls.count == reads, "throttled as before")
+    }
+
+    // MARK: Settings stays in step with every read
+
+    @Test func aRefusalClearsOnceTheFileReadsDifferently() async {
+        let rig = Rig(state: "custom")
+        #expect(await eventually { rig.model.system.claudeUsage == .custom })
+        rig.controller.perform(.settings(.toggleClaudeUsage))
+        #expect(await eventually { !rig.model.system.claudeUsageBusy })
+        #expect(rig.model.systemState.claudeUsageError != nil)
+        rig.fake.state = "absent"
+        let status = await withCheckedContinuation { continuation in
+            rig.usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
+        }
+        #expect(status == .absent)
+        #expect(rig.model.systemState.claudeUsage == .absent && rig.model.systemState.claudeUsageError == nil,
+                "the condition the error described is gone")
+    }
+
+    @Test func aReadThatSeesTheSameThingKeepsTheError() async {
+        let rig = Rig(state: "custom")
+        #expect(await eventually { rig.model.system.claudeUsage == .custom })
+        rig.controller.perform(.settings(.toggleClaudeUsage))
+        #expect(await eventually { !rig.model.system.claudeUsageBusy })
+        _ = await withCheckedContinuation { continuation in
+            rig.usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
+        }
+        #expect(rig.model.systemState.claudeUsageError == SystemRows.claudeUsageError(status: .custom, installing: true))
+    }
+
+    @Test func aReadTheIslandMakesOnItsOwnMovesTheSwitch() async {
+        let rig = Rig(state: "installed")
+        #expect(await eventually { rig.model.system.claudeUsage == .installed })
+        rig.fake.state = "absent"
+        _ = await withCheckedContinuation { continuation in
+            rig.usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
+        }
+        #expect(!rig.model.systemState.claudeUsageOn, "no settings action was involved")
+    }
+
+    @Test func openingSettingsShowsWhatTheIslandAlreadyKnowsAtOnce() async {
+        let rig = Rig(state: "absent", cached: .installed)
+        #expect(rig.model.system.claudeUsage == .installed, "the cached status, before the read returns")
+        #expect(await eventually { rig.model.system.claudeUsage == .absent }, "then the read corrects it")
     }
 }

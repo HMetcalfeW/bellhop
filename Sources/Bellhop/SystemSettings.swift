@@ -134,6 +134,13 @@ struct SystemSettingsState: Equatable {
 
     var claudeUsageOn: Bool { claudeUsage == .installed }
 
+    /// A fresh read of the status line. The last refusal stands only while the file still reads as it
+    /// did when it was refused: once it reads differently, the condition it described is gone.
+    mutating func claudeStatusRead(_ status: TaskUsage.ClaudeStatus) {
+        if status != claudeUsage { claudeUsageError = nil }
+        claudeUsage = status
+    }
+
     func command(for agent: HookAgent) -> HookCommand? { running[agent] }
 }
 

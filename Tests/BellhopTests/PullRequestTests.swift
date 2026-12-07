@@ -703,8 +703,9 @@ private final class FakeGH {
 
     private var ready: Bool { FileManager.default.fileExists(atPath: f.base.appendingPathComponent("ready").path) }
 
-    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 3600) -> PullRequestWatcher {
-        PullRequestWatcher(store: store, cli: .live(locate: { path }, timeout: timeout, killGrace: 0.3),
+    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 3600,
+                         schedule: Run.Schedule? = nil) -> PullRequestWatcher {
+        PullRequestWatcher(store: store, cli: .live(locate: { path }, timeout: timeout, killGrace: 0.3, schedule: schedule),
                            now: { clock.value })
     }
 
@@ -728,10 +729,15 @@ private final class FakeGH {
     @Test func aTimedOutGhThatIgnoresSigtermIsKilledAndALaterLookupProceeds() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
         let clock = ClockBox(t0)
-        let watcher = watcher(try fakeGH(), clock, timeout: 1)
+        // The deadline is held until the script has trapped SIGTERM: a timer started with the process
+        // could fire before the shell ran its first line, and then no pid was ever recorded.
+        var deadline: DispatchWorkItem?
+        let watcher = watcher(try fakeGH(), clock, timeout: 1, schedule: Run.Schedule { _, work in deadline = work })
         watcher.expanded = true
-        #expect(await waitUntil { !pids().isEmpty })   // not `ready`: a slow start may let the timeout win the race to the trap
+        #expect(await waitUntil { ready })
         let pid = try #require(pids().first)
+        #expect(!isGone(pid))
+        try #require(deadline).perform()
         #expect(await waitUntil { isGone(pid) })
 
         clock.value = clock.value.addingTimeInterval(121)

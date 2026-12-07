@@ -269,6 +269,7 @@ final class IslandController: NSObject {
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
         super.init()
+        followClaudeStatus()
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
             self.holdsChanged()
@@ -283,6 +284,7 @@ final class IslandController: NSObject {
         ui.hooksInstalled = Hooks.isInstalled()
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
+        warmUsage()
         codexHooks.refresh()
         buildWindow()
         panel.orderFrontRegardless()
@@ -373,6 +375,10 @@ final class IslandController: NSObject {
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
     /// screen, so the first real open is not the slow one. Nothing stays resident (plan 3.1.2).
+    /// Reads the usage once at launch and again as the island collapses, so the readings are cached
+    /// before the first expand and the strip does not grow after the island opens. Throttled by `TaskUsage`.
+    func warmUsage() { taskUsage.refresh() }
+
     private func warmUp() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -694,6 +700,7 @@ final class IslandController: NSObject {
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
+        if mode == .collapsed && previous != .collapsed { warmUsage() }
         // A peek is not expanded: it shows what is cached and starts no gh call.
         pullRequests?.expanded = mode == .expanded
         syncFrame(for: mode)
@@ -1003,8 +1010,15 @@ final class IslandController: NSObject {
 
     /// Reads what Claude Code's settings hold, so the Usage switch shows the real state.
     private func readClaudeUsage() {
-        taskUsage.refreshClaudeStatus(force: true) { [weak self] status in
-            self?.settingsModel?.updateSystem { $0.claudeUsage = status }
+        // What the island already knows shows at once; the forced read below confirms it.
+        if let cached = taskUsage.claudeStatus { settingsModel?.updateSystem { $0.claudeStatusRead(cached) } }
+        taskUsage.refreshClaudeStatus(force: true)
+    }
+
+    /// Every read of the status line, from the island's own refreshes too, keeps the Usage switch in step.
+    private func followClaudeStatus() {
+        taskUsage.onClaudeStatus = { [weak self] status in
+            self?.settingsModel?.updateSystem { $0.claudeStatusRead(status) }
         }
     }
 
@@ -1585,6 +1599,8 @@ enum Hooks {
     /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
     /// when it ends (whatever its exit status) with the exit code and the output.
     static func run(_ command: String, completion: @escaping (Int32, String) -> Void = { _, _ in }) {
+        // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
+        // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(Paths.hookBinary.path, [command]) { code, output in
             if code != 0 { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
             completion(code, output)

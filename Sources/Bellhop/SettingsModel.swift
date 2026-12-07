@@ -1603,7 +1603,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
-    case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error", about
+    case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
+         generalUsageChecking = "general-usage-checking", about
 
     var fileName: String { "settings-\(rawValue)" }
 
@@ -1611,7 +1612,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone: .hooks
-        case .general, .generalUsageOff, .generalUsageError: .general
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .general
         case .about: .about
         }
     }
@@ -1627,6 +1628,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .generalUsageOff:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .absent
               s.showCodexUsage = false; return s }()
+        case .generalUsageChecking:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
@@ -1641,7 +1644,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)
-        case .general, .generalUsageOff, .generalUsageError: .toggleHoverOpen
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .toggleHoverOpen
         case .about: .openRepository
         default: nil
         }

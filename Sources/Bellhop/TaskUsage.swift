@@ -15,6 +15,9 @@ final class TaskUsage {
     @ObservationIgnored private var lastClaudeStop: Date?
     @ObservationIgnored private var claudeRevision = 0
     @ObservationIgnored private var lastClaudeStatusAt: Date?
+    /// Called with every status the hook reports from a read (not from an install or removal, which
+    /// answer their own caller), so Settings stays in step with what the island sees.
+    @ObservationIgnored var onClaudeStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored private var refreshingCodex = false
     @ObservationIgnored private var lastCodexScanAt: Date?
     @ObservationIgnored private let codexRoot: URL
@@ -58,10 +61,13 @@ final class TaskUsage {
         guard force || (lastClaudeStatusAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
         lastClaudeStatusAt = now
         let revision = claudeRevision
+        // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
+        // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(hook.path, ["statusline-status"]) { [weak self] code, _ in
             guard let self, !self.changingClaude, self.claudeRevision == revision else { return }
             let status = ClaudeStatus(rawValue: code) ?? .unavailable
             self.claudeStatus = status
+            self.onClaudeStatus?(status)
             completion?(status)
         }
     }
@@ -88,8 +94,11 @@ final class TaskUsage {
         guard !changingClaude else { return }
         claudeRevision += 1
         changingClaude = true
+        // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
+        // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(hook.path, [install ? "statusline-install" : "statusline-uninstall"]) { [weak self] code, _ in
             guard let self else { return }
+            // Same environment as above, for the same reason.
             Run.detached(self.hook.path, ["statusline-status"]) { [weak self] statusCode, _ in
                 guard let self else { return }
                 let status = ClaudeStatus(rawValue: statusCode) ?? .unavailable

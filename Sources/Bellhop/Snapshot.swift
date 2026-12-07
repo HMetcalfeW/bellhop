@@ -40,6 +40,7 @@ enum Snapshot {
                 var finderQuery: String? = nil
                 var newTask = false
                 var usage: UsageDemo? = nil
+                var newTaskUsage: UsageDemo = .fresh
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -66,6 +67,8 @@ enum Snapshot {
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
                 Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
+                Shot(name: "13-new-task-claude-off", store: full, history: history, mode: .expanded, newTask: true,
+                     newTaskUsage: .codexOnly),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
             ] + UsageDemo.allCases.map {
@@ -92,7 +95,7 @@ enum Snapshot {
                 if shot.newTask {
                     ui.newTaskOpen = true
                     ui.newTaskModel = .demo()
-                    ui.taskUsage = demoUsage(.fresh, now: referenceDate)
+                    ui.taskUsage = demoUsage(shot.newTaskUsage, now: referenceDate)
                 }
                 let sessions = shot.store.ordered
                 if let issue = shot.recovery,
