@@ -20,11 +20,15 @@ private func fileMode(_ path: String) -> mode_t? {
     return lstat(path, &info) == 0 ? info.st_mode : nil
 }
 
-/// Connects, sends `text`, closes. Nil when nothing listens at `path`.
-private func send(_ text: String, to path: String) -> Bool? {
+/// Connects, runs `afterConnect`, sends `text`, closes. Nil when nothing listens at `path`; false when the
+/// server had already closed the connection (EPIPE or ECONNRESET, which a rejected peer must expect).
+/// The socket never raises SIGPIPE: that would kill the whole test process, not fail one test.
+private func send(_ text: String, to path: String, afterConnect: () -> Void = {}) -> Bool? {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
     defer { close(fd) }
+    var noSigPipe: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8)
@@ -39,6 +43,7 @@ private func send(_ text: String, to path: String) -> Bool? {
         }
     }
     guard ok == 0 else { return nil }
+    afterConnect()
     let data = Array(text.utf8)
     return write(fd, data, data.count) == data.count
 }
@@ -302,8 +307,13 @@ fileprivate func serverWithWideSocket(
         }
         server.afterRejectingPeer = { rejected.signal() }
         try server.start()
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(rejected.wait(timeout: .now() + hangGuard) == .success, "the connection was checked and closed")
+        // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
+        // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
+        var closedFirst = false
+        #expect(send("{\"v\":1}", to: path) {
+            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
+        } != nil, "it connected")
+        #expect(closedFirst, "the connection was checked and closed before the client wrote")
         #expect(checked.value == 1)
         #expect(handled.value == 0, "another uid's event is dropped")
         peer.value = getuid()
@@ -325,8 +335,13 @@ fileprivate func serverWithWideSocket(
         }
         server.afterRejectingPeer = { rejected.signal() }
         try server.start()
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(rejected.wait(timeout: .now() + hangGuard) == .success, "the connection was checked and closed")
+        // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
+        // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
+        var closedFirst = false
+        #expect(send("{\"v\":1}", to: path) {
+            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
+        } != nil, "it connected")
+        #expect(closedFirst, "the connection was checked and closed before the client wrote")
         #expect(checked.value == 1)
         #expect(handled.value == 0)
     }
@@ -346,8 +361,13 @@ fileprivate func serverWithWideSocket(
         server.peerUID = { _ in peer.value }
         server.afterRejectingPeer = { rejected.signal() }
         try server.start()
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(rejected.wait(timeout: .now() + hangGuard) == .success, "the connection was checked and closed")
+        // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
+        // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
+        var closedFirst = false
+        #expect(send("{\"v\":1}", to: path) {
+            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
+        } != nil, "it connected")
+        #expect(closedFirst, "the connection was checked and closed before the client wrote")
         #expect(handled.value == 0)
         peer.value = getuid()
         #expect(send("{\"v\":1}", to: path) == true)
