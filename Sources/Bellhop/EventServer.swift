@@ -19,6 +19,15 @@ final class EventServer {
 
     /// Test seam: runs between `bind` and the check of what is at the path.
     var afterBind: (() -> Void)?
+    /// `listen`, replaceable so a test can fail it.
+    var listenCall: (Int32, Int32) -> Int32 = { listen($0, $1) }
+    /// The mode change, replaceable so a test can make the filesystem refuse it.
+    var chmodCall: SocketSecurity.ChmodCall = SocketSecurity.chmodByName
+    /// Where the one note about a socket left wider than owner-only goes. Never the environment.
+    var log: (String) -> Void = { NSLog("Bellhop: %@", $0) }
+
+    /// The listening descriptor, or -1 once closed. For tests only.
+    var listenerDescriptor: Int32 { fd }
 
     func start() throws {
         unlink(path)
@@ -42,13 +51,17 @@ final class EventServer {
         afterBind?()
         // Narrowed by name without following a link, and checked, before anything listens: a socket
         // that is not the one just bound, or is still wider than owner-only, is never listened on.
+        // The one exception: this socket carries every hook event, so a filesystem that cannot change
+        // the mode is accepted when the owner-only directory around the socket keeps others out.
         let identity: SocketSecurity.Identity
         do {
-            identity = try SocketSecurity.narrowAndVerify(path)
+            let narrowed = try SocketSecurity.narrowAndVerifyRelyingOnDirectory(path, chmod: chmodCall)
+            identity = narrowed.identity
+            if let note = narrowed.note { log("event socket: \(note)") }
         } catch let failure as SocketSecurity.Failure {
             throw closeListener(failure.call, failure.code)
         }
-        guard listen(listener, 64) == 0 else {
+        guard listenCall(listener, 64) == 0 else {
             let code = errno
             SocketSecurity.unlinkIfSame(path, as: identity)
             throw closeListener("listen", code)

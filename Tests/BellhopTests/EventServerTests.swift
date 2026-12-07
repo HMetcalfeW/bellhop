@@ -43,6 +43,29 @@ private func send(_ text: String, to path: String) -> Bool? {
     return write(fd, data, data.count) == data.count
 }
 
+/// What a filesystem without mode changes does to the call: refuse it, or accept it and change nothing.
+enum ModeChange: CaseIterable {
+    case notSupported, operationNotSupported, notPermitted, doesNotStick
+
+    var call: SocketSecurity.ChmodCall {
+        switch self {
+        case .notSupported: return { _, _ in errno = ENOTSUP; return -1 }
+        case .operationNotSupported: return { _, _ in errno = EOPNOTSUPP; return -1 }
+        case .notPermitted: return { _, _ in errno = EPERM; return -1 }
+        case .doesNotStick: return { _, _ in 0 }
+        }
+    }
+}
+
+/// A server whose socket comes out of `bind` wider than owner-only and whose mode cannot be narrowed.
+fileprivate func serverWithWideSocket(_ change: ModeChange, at path: String, logged: Lines) -> EventServer {
+    let server = EventServer(path: path) { _ in }
+    server.chmodCall = change.call
+    server.log = { logged.add($0) }
+    server.afterBind = { _ = chmod(path, 0o666) }
+    return server
+}
+
 @Suite(.serialized, .timeLimit(.minutes(2))) struct EventServerTests {
     @Test func theSocketIsOwnerOnlyAndDeliversAnEvent() throws {
         let directory = try makeTempDirectory()
@@ -120,6 +143,133 @@ private func send(_ text: String, to path: String) -> Bool? {
         #expect(fileMode(path).map { $0 & S_IFMT } == S_IFREG)
         #expect(send("{}", to: path) == nil)
     }
+
+    // MARK: A failed listen closes the descriptor and removes only the socket it bound
+
+    @Test func aFailedListenClosesTheDescriptorAndRemovesItsOwnSocket() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let server = EventServer(path: path) { _ in }
+        let seen = Box()
+        server.listenCall = { fd, _ in
+            seen.setDescriptor(fd)
+            errno = EINVAL
+            return -1
+        }
+        #expect(throws: EventServer.Failure.self) { try server.start() }
+        #expect(seen.descriptor.map { $0 >= 0 } == true, "listen was reached with a real descriptor")
+        // Not `fcntl` on the old number: another test may already hold it again.
+        #expect(server.listenerDescriptor == -1, "the listener is closed")
+        #expect(fileMode(path) == nil, "its own socket is unlinked")
+    }
+
+    @Test func aFailedListenLeavesAReplacementAtTheSocketPath() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let server = EventServer(path: path) { _ in }
+        let seen = Box()
+        server.listenCall = { fd, _ in
+            seen.setDescriptor(fd)
+            unlink(path)
+            try? Data("other".utf8).write(to: URL(fileURLWithPath: path))
+            errno = EINVAL
+            return -1
+        }
+        #expect(throws: EventServer.Failure.self) { try server.start() }
+        #expect(seen.descriptor.map { $0 >= 0 } == true, "listen was reached with a real descriptor")
+        // Not `fcntl` on the old number: another test may already hold it again.
+        #expect(server.listenerDescriptor == -1, "the listener is closed")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("other".utf8), "the replacement stays")
+    }
+
+    // MARK: A filesystem that cannot change the mode (B3)
+
+    @Test(arguments: ModeChange.allCases)
+    func anUnsupportedModeChangeInAnOwnerOnlyDirectoryStillListensAndLogsOnce(_ change: ModeChange) throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        #expect(chmod(directory, 0o700) == 0)
+        let path = directory + "/e.sock"
+        let logged = Lines()
+        let server = serverWithWideSocket(change, at: path, logged: logged)
+        try server.start()
+        #expect(fileMode(path).map { $0 & 0o077 } == 0o066, "the socket really is wider")
+        #expect(send("{\"v\":1}", to: path) == true)
+        #expect(logged.values.count == 1)
+        let line = try #require(logged.values.first)
+        #expect(line.contains(directory))
+        #expect(!line.contains("PATH") && !line.contains(NSHomeDirectory()))
+    }
+
+    @Test(arguments: ModeChange.allCases)
+    func anUnsupportedModeChangeInAGroupReadableDirectoryFails(_ change: ModeChange) throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        #expect(chmod(directory, 0o750) == 0)
+        let path = directory + "/e.sock"
+        let logged = Lines()
+        let server = serverWithWideSocket(change, at: path, logged: logged)
+        #expect(throws: EventServer.Failure.self) { try server.start() }
+        #expect(send("{}", to: path) == nil)
+        #expect(logged.values.isEmpty)
+    }
+
+    @Test func anUnsupportedModeChangeStillFailsForALinkOrAFileSwappedInAfterBind() throws {
+        for makeReplacement in [{ (path: String, target: String) in _ = symlink(target, path) },
+                                { (path: String, _: String) in
+                                    try? Data("other".utf8).write(to: URL(fileURLWithPath: path))
+                                }] {
+            let directory = try makeTempDirectory()
+            defer { try? FileManager.default.removeItem(atPath: directory) }
+            let target = directory + "/target"
+            try Data("keep".utf8).write(to: URL(fileURLWithPath: target))
+            #expect(chmod(target, 0o644) == 0)
+            let path = directory + "/e.sock"
+            let logged = Lines()
+            let server = serverWithWideSocket(.notSupported, at: path, logged: logged)
+            server.afterBind = {
+                unlink(path)
+                makeReplacement(path, target)
+            }
+            #expect(throws: EventServer.Failure.self) { try server.start() }
+            #expect(send("{}", to: path) == nil)
+            #expect(fileMode(target).map { $0 & 0o777 } == 0o644)
+            #expect(logged.values.isEmpty)
+        }
+    }
+
+    @Test func anotherModeChangeErrorStillFailsEvenInAnOwnerOnlyDirectory() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let server = EventServer(path: path) { _ in }
+        server.chmodCall = { _, _ in errno = EACCES; return -1 }
+        #expect(throws: EventServer.Failure.self) { try server.start() }
+        #expect(send("{}", to: path) == nil)
+    }
+
+    @Test func aDirectoryThatIsALinkIsNotOwnerOnly() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        #expect(SocketSecurity.isOwnerOnlyDirectory(directory))
+        #expect(!SocketSecurity.isOwnerOnlyDirectory(directory + "/missing"))
+        #expect(symlink(directory, directory + "/link") == 0)
+        #expect(!SocketSecurity.isOwnerOnlyDirectory(directory + "/link"))
+        #expect(chmod(directory, 0o710) == 0)
+        #expect(!SocketSecurity.isOwnerOnlyDirectory(directory))
+    }
+
+    @Test func theStrictCheckDecisionServerUsesStillFailsWhenTheModeChangeIsUnsupported() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        // The strict check takes no leniency: an unsupported change fails even in an owner-only directory.
+        #expect(chmod(directory, 0o700) == 0)
+        #expect(throws: SocketSecurity.Failure.self) {
+            try SocketSecurity.narrowAndVerify(directory + "/d.sock", chmod: { _, _ in errno = ENOTSUP; return -1 })
+        }
+    }
 }
 
 private final class Box: @unchecked Sendable {
@@ -128,4 +278,16 @@ private final class Box: @unchecked Sendable {
 
     var value: mode_t? { lock.withLock { stored } }
     func set(_ new: mode_t) { lock.withLock { stored = new } }
+
+    private var storedDescriptor: Int32?
+    var descriptor: Int32? { lock.withLock { storedDescriptor } }
+    func setDescriptor(_ new: Int32) { lock.withLock { storedDescriptor = new } }
+}
+
+private final class Lines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+
+    var values: [String] { lock.withLock { stored } }
+    func add(_ line: String) { lock.withLock { stored.append(line) } }
 }
