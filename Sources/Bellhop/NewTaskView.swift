@@ -201,7 +201,7 @@ struct NewTaskView: View {
         .padding(8)
         .frame(height: 81, alignment: .top)
         .background(selected ? Theme.fillRaised : Theme.fillHover, in: RoundedRectangle(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ui.hovered == target ? Theme.text3.color(increased: false) : Theme.hairline) }
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ui.hovered == target ? AnyShapeStyle(Theme.text3.color(increased: false)) : AnyShapeStyle(Theme.hairline)) }
         .islandTarget(target)
     }
 
