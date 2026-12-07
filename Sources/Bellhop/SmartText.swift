@@ -100,11 +100,15 @@ enum SmartText {
         return SmartRequest(task: .summary, agent: agent, input: input)
     }
 
-    /// The last message of a finished turn. The end of a message is where an agent asks its
-    /// question, so a long one keeps its last 1,200 characters rather than its first.
-    static func turnSummaryRequest(agent: String, message: String) -> SmartRequest? {
+    /// The last message of a finished turn. `lastMessageTail` is the end of the raw message (at most
+    /// the last 1,200 characters, stored for this purpose; the row's own `lastMessage` keeps only the
+    /// head), because an agent asks its question at the end. `tailStartsMidMessage` says the tail was
+    /// cut from a longer message: its first word may be a piece of a token, so it is dropped.
+    static func turnSummaryRequest(agent: String, lastMessageTail: String,
+                                   tailStartsMidMessage: Bool) -> SmartRequest? {
         guard isAgent(agent),
-              let body = sanitize(message, limit: questionLimit, keepTail: true),
+              let body = sanitize(lastMessageTail, limit: questionLimit, keepTail: true,
+                                  startsMidText: tailStartsMidMessage),
               body.count >= minimumUsable else { return nil }
         return SmartRequest(task: .turnSummary, agent: agent,
                             input: ["kind": .string("last_message"), "text": .string(body)])
@@ -137,15 +141,34 @@ enum SmartText {
     /// Every string passes through here before it can leave the process. nil means a secret was
     /// found, and the caller skips the whole request (a scrubbed prompt can still leak around its
     /// edges, so the pipeline fails closed, as the relay does). An empty result means nothing usable.
-    static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false) -> String? {
+    ///
+    /// Stored prompts and messages are cut with a trailing `truncationMark`, and a token cut in two
+    /// can be too short for the Redactor to see. So text that ends with the mark loses its last,
+    /// partial word before the secret check, and `startsMidText` drops the first word the same way.
+    static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false, startsMidText: Bool = false) -> String? {
         guard let raw else { return "" }
-        let clean = collapse(removeInvisible(raw))
+        var clean = collapse(removeInvisible(raw))
+        if clean.hasSuffix(truncationMark) { clean = dropLastWord(of: String(clean.dropLast(truncationMark.count))) }
+        if startsMidText { clean = dropFirstWord(of: clean) }
         // Control characters go before the secret check, so one hidden inside a token cannot hide it.
         guard Redactor.scrub(clean).hits == 0 else { return nil }
         let text = maskHome(protectPaths(clean))
         guard text.count > limit else { return text }
         let cut = keepTail ? String(text.suffix(limit)) : String(text.prefix(limit))
         return cut.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// What `AgentSession.clean` appends to a cut prompt, question or message.
+    static let truncationMark = "…"
+
+    private static func dropLastWord(of text: String) -> String {
+        guard let space = text.lastIndex(of: " ") else { return "" }
+        return String(text[..<space])
+    }
+
+    private static func dropFirstWord(of text: String) -> String {
+        guard let space = text.firstIndex(of: " ") else { return "" }
+        return String(text[text.index(after: space)...])
     }
 
     /// Control and format (including bidirectional) characters are removed; line and paragraph
@@ -188,22 +211,33 @@ enum SmartText {
         guard token.contains("/") || token.hasPrefix("~") || token.hasPrefix(".") else { return false }
         let parts = token.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         if ProtectedPaths.contains(parts) { return true }
-        // `~/Library`, `~/.ssh`, `/Users/<name>/.codex`: the home folder's own protected places.
+        // The home folder's own protected places, however the home is written: `~/Library`,
+        // `~bob/.ssh`, `$HOME/Library`, `${HOME}/.codex`, `/Users/<name>/.codex` (any case).
         let below: String?
-        if parts.first == "~" { below = parts.dropFirst().first }
-        else if token.hasPrefix("/"), parts.first?.lowercased() == "users", parts.count >= 3 { below = parts[2] }
-        else { below = nil }
+        if let first = parts.first, first.hasPrefix("~") || first == "$HOME" || first == "${HOME}" {
+            below = parts.dropFirst().first
+        } else if token.hasPrefix("/"), parts.first?.lowercased() == "users", parts.count >= 3 {
+            below = parts[2]
+        } else {
+            below = nil
+        }
         guard let below else { return false }
         return ProtectedPaths.homeLocations.contains { $0.caseInsensitiveCompare(below) == .orderedSame }
     }
 
-    private static let homeFolder = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9_~])/Users/[^/\s]+(?=/|\s|$)"#)
+    private static let homeFolder = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_~])/[Uu][Ss][Ee][Rr][Ss]/[^/\s]+(?=/|\s|$)"#)
+    private static let otherUsersHome = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9_~])~[A-Za-z0-9._-]+(?=/)"#)
 
-    /// `/Users/<name>/x` becomes `~/x`, so the account name is not sent.
+    /// `/Users/<name>/x` (any case) and `~<name>/x` become `~/x`, so the account name is not sent.
     private static func maskHome(_ text: String) -> String {
-        homeFolder.stringByReplacingMatches(
-            in: text, range: NSRange(location: 0, length: text.utf16.count),
-            withTemplate: NSRegularExpression.escapedTemplate(for: "~"))
+        var out = text
+        for expression in [homeFolder, otherUsersHome] {
+            out = expression.stringByReplacingMatches(
+                in: out, range: NSRange(location: 0, length: out.utf16.count),
+                withTemplate: NSRegularExpression.escapedTemplate(for: "~"))
+        }
+        return out
     }
 
     // MARK: Replies

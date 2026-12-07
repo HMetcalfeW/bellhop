@@ -84,7 +84,7 @@ struct SmartPrivacyTests {
                                          options: ["A", secret], questionCount: 1) == nil)
         #expect(SmartText.summaryRequest(agent: "claude", kind: "question", text: "Should I use \(secret) for the build step?",
                                          options: [], questionCount: 1) == nil)
-        #expect(SmartText.turnSummaryRequest(agent: "codex", message: "All done. The token is \(secret), shall I keep it?") == nil)
+        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "All done. The token is \(secret), shall I keep it?", tailStartsMidMessage: false) == nil)
     }
 
     @Test func aPlainTextWithoutASecretPasses() {
@@ -101,6 +101,16 @@ struct SmartPrivacyTests {
         let request = try #require(title(first: "look at ~/Library/Keychains/x and /Users/someone/.codex/auth and ~/Projects/app and \"/Users/someone/Library/Caches/y\""))
         let first = try #require(text(request, "first_prompt"))
         #expect(first == "look at [path] and [path] and ~/Projects/app and \"[path]\"")
+    }
+
+    @Test func everyWayOfWritingTheHomeFolderIsMasked() throws {
+        let request = try #require(title(first: "check $HOME/Library/Keychains/x and ${HOME}/Library/Caches/y and ~bob/Library/Mail and /users/Alice/Library/z and $HOME/.zshrc please"))
+        #expect(text(request, "first_prompt") == "check [path] and [path] and [path] and [path] and [path] please")
+    }
+
+    @Test func otherHomeFolderPathsLoseTheAccountNameButStayReadable() throws {
+        let request = try #require(title(first: "look in $HOME/Projects/app and ~bob/Projects/app and /USERS/Alice/Projects/app and /Users/bob please"))
+        #expect(text(request, "first_prompt") == "look in $HOME/Projects/app and ~/Projects/app and ~/Projects/app and ~ please")
     }
 
     @Test func aKeyFileNameInAnotherDirectoryIsMasked() throws {
@@ -162,15 +172,15 @@ struct SmartPrivacyTests {
 
     @Test func aTurnSummaryKeepsTheEndOfALongMessageAndScrubsItLikeTheRest() throws {
         let body = String(repeating: "filler text here. ", count: 200) + "Shall I merge the branch now, or wait for CI?"
-        let request = try #require(SmartText.turnSummaryRequest(agent: "codex", message: body + " See ~/.ssh/config."))
+        let request = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: body + " See ~/.ssh/config.", tailStartsMidMessage: true))
         let kept = try #require(text(request, "text"))
         #expect(request.task == .turnSummary)
         #expect(kept.count <= SmartText.questionLimit)
         #expect(kept.contains("Shall I merge the branch now, or wait for CI?"))
         #expect(kept.hasSuffix("See [path]."))
         #expect(request.input["kind"] == .string("last_message"))
-        #expect(SmartText.turnSummaryRequest(agent: "codex", message: "Done.") == nil)
-        #expect(SmartText.turnSummaryRequest(agent: "Codex!", message: body) == nil)
+        #expect(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: "Done.", tailStartsMidMessage: false) == nil)
+        #expect(SmartText.turnSummaryRequest(agent: "Codex!", lastMessageTail: body, tailStartsMidMessage: false) == nil)
     }
 
     @Test func theCannedTestRequestPassesThePipelineUnchanged() throws {
@@ -178,6 +188,72 @@ struct SmartPrivacyTests {
         let rebuilt = SmartText.titleRequest(agent: request.agent, firstPrompt: text(request, "first_prompt"),
                                              latestPrompt: text(request, "latest_prompt"), currentTitle: nil)
         #expect(rebuilt == request)
+    }
+}
+
+/// A prompt stored the way `AgentSession.clean` stores it, cut so that only a piece of a random token is left.
+private func storedWithCutToken() throws -> (stored: String, piece: String) {
+    let token = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ2cF4hJ6lO8rU0xPqRs"   // 46 characters, high entropy
+    let stored = AgentSession.clean(String(repeating: "ab ", count: 189) + "xy " + token + " and then some more words")
+    let piece = try #require(stored.dropLast().split(separator: " ").last.map(String.init))
+    return (stored, piece)
+}
+
+struct SmartTruncationTests {
+    @Test func theCutTokenIsTooShortForTheRedactorToSeeSoItHadBetterNeverBeSent() throws {
+        let (stored, piece) = try storedWithCutToken()
+        #expect(stored.hasSuffix("…"))
+        #expect(piece.count > 20 && piece.count < Redactor.minRun)
+        #expect(Redactor.scrub(stored).hits == 0)   // the gap this closes
+    }
+
+    @Test func aTitleRequestDropsTheCutWordOfAStoredPrompt() throws {
+        let (stored, piece) = try storedWithCutToken()
+        let request = try #require(title(first: stored, latest: stored + "!"))
+        for key in ["first_prompt", "latest_prompt"] {
+            let sent = try #require(text(request, key))
+            #expect(!sent.contains(piece), "\(key) still holds the cut token")
+            #expect(!sent.contains("…"))
+            #expect(sent.hasPrefix("ab ab ab"))
+        }
+    }
+
+    @Test func aSummaryRequestDropsTheCutWordOfAStoredQuestion() throws {
+        let (stored, piece) = try storedWithCutToken()
+        let request = try #require(SmartText.summaryRequest(agent: "claude", kind: "question", text: stored, options: [], questionCount: 1))
+        #expect(try #require(text(request, "text")).contains(piece) == false)
+    }
+
+    @Test func aWordCutAtTheEndIsDroppedButEarlierWordsStay() throws {
+        let request = try #require(title(first: "fix the parser test in the history module and then ren…"))
+        #expect(text(request, "first_prompt") == "fix the parser test in the history module and then")
+        // Nothing but a cut word leaves nothing to send.
+        #expect(title(first: "aB3dE5gH7jK9mN1pQ3sT5vW…") == nil)
+    }
+
+    @Test func aTextThatIsNotCutIsLeftWhole() throws {
+        let request = try #require(title(first: "fix the parser test in the history module and then rename it"))
+        #expect(text(request, "first_prompt") == "fix the parser test in the history module and then rename it")
+    }
+
+    @Test func aTurnTailCutAtTheStartDropsItsFirstWordOnly() throws {
+        let (_, piece) = try storedWithCutToken()
+        let tail = piece + " ok so the tests pass. Shall I merge the branch now, or wait for CI?"
+        let cut = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: true))
+        #expect(text(cut, "text") == "ok so the tests pass. Shall I merge the branch now, or wait for CI?")
+        let whole = try #require(SmartText.turnSummaryRequest(agent: "codex", lastMessageTail: tail, tailStartsMidMessage: false))
+        #expect(text(whole, "text") == tail)
+    }
+
+    @Test func aCutTokenInAnOptionLabelIsDroppedToo() throws {
+        let (stored, piece) = try storedWithCutToken()
+        let request = try #require(SmartText.summaryRequest(
+            agent: "claude", kind: "question", text: "Which of these should I use for the build?",
+            options: ["Fine", "see " + piece + "…"], questionCount: 1))
+        guard case .strings(let labels)? = request.input["options"] else { Issue.record("no options"); return }
+        #expect(labels == ["Fine", "see"])
+        #expect(!labels.joined().contains(piece))
+        _ = stored
     }
 }
 

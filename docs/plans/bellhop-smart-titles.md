@@ -747,6 +747,9 @@ files where a case is added, `docs/screens/` for the new shots.
   keep the agent's text.
 - `PhoneNotifications.alertTitle` is not edited. A test pins that a session with only a smart title
   sends no title.
+- Store a bounded tail (the last 1,200 characters) of the raw `last_assistant_message` for the turn summary,
+  in memory only, with a flag saying whether it was cut from a longer message. `AgentSession.lastMessage` keeps
+  only the head, so it cannot feed `SmartText.turnSummaryRequest(agent:lastMessageTail:tailStartsMidMessage:)`.
 - Snapshot shots: rows with smart titles and a summary, a peek with a summary, the long-title case.
 
 **Depends on:** nothing.
@@ -797,6 +800,11 @@ call. `App.swift` builds the service with `KeychainSecretStore(service: "dev.bel
 account: "anthropic-api-key")`, the live `SmartHTTP` and the Application Support URL, and sets
 `store.onLiveEvent`. `History` takes a title override so a finished session keeps its smart title in
 Recents (`History.swift:189`). With no way yet to choose a provider, the service is idle.
+
+The turn summary (D7) is built from the stored tail of the last message and its cut flag (WP2), not from
+`lastMessage`: `SmartText.turnSummaryRequest(agent:lastMessageTail:tailStartsMidMessage:)`. A stored prompt,
+question or head that ends with the truncation mark loses its last word inside `SmartText`, so the service
+passes stored text as it is.
 
 **Depends on:** WP1, WP2, WP3.
 

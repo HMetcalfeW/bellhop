@@ -34,6 +34,24 @@ private func bounded<T: Sendable>(_ operation: @escaping @Sendable () async -> T
     }
 }
 
+/// A deadline the test fires by hand: it stands in for the runner's timer. Firing before the runner
+/// has scheduled it fires the moment it is scheduled.
+private final class DeadlineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scheduled: (() -> Void)?
+    private var wanted = false
+
+    func schedule(_ seconds: TimeInterval, _ fire: @escaping () -> Void) {
+        let now = lock.withLock { () -> Bool in scheduled = fire; return wanted }
+        if now { fire() }
+    }
+
+    func fire() {
+        let action = lock.withLock { () -> (() -> Void)? in wanted = true; return scheduled }
+        action?()
+    }
+}
+
 private func fakeKey() -> String { "sk-ant-" + String(repeating: "Qw7_", count: 8) }
 
 private let titleRequest = SmartRequest(task: .title, agent: "claude", input: [
@@ -402,7 +420,7 @@ struct SmartCommandContractTests {
         let scratch = try Scratch()
         let file = try scratch.script("#!/bin/sh\n")
         let runner = FakeRunner(outcome)
-        let result = await CommandClassifier(executable: file, model: model, runner: runner).classify(request)
+        let result = await CommandClassifier(executable: file, model: model, runner: runner, parentEnvironment: [:]).classify(request)
         return (result, runner)
     }
 
@@ -443,17 +461,31 @@ struct SmartCommandContractTests {
         let call = try #require(runner.calls.first)
         #expect(call.timeout == 20)
         #expect(call.maxOutput == 16 * 1_024)
-        #expect(Set(call.environment.keys) == ["PATH", "HOME", "TMPDIR", "LANG"])
+        #expect(Set(call.environment.keys) == ["PATH", "HOME", "TMPDIR", "LANG", "BELLHOP_CLASSIFIER"])
+        #expect(call.environment["BELLHOP_CLASSIFIER"] == "1")
         #expect(call.environment["PATH"] == "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
     }
 
-    @Test func theEnvironmentCarriesNothingFromTheParentExceptLang() {
-        let parent = ["PATH": "/evil/bin", "HOME": "/evil", "TMPDIR": "/evil/tmp", "LANG": "fr_FR.UTF-8", "LC_ALL": "C",
-                      "LC_CTYPE": "C", "ANTHROPIC_KEY": "nope", "AWS_SECRET_ACCESS_KEY": "nope", "SSH_AUTH_SOCK": "/s"]
-        let env = SmartCommandEnvironment.make(parent: parent, home: "/Users/me", temporaryDirectory: "/tmp/x/")
-        #expect(env == ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/Users/me", "TMPDIR": "/tmp/x/", "LANG": "fr_FR.UTF-8"])
-        #expect(SmartCommandEnvironment.make(parent: [:], home: "/h", temporaryDirectory: "/t")["LANG"] == "en_US.UTF-8")
-        #expect(SmartCommandEnvironment.make(parent: ["LANG": ""], home: "/h", temporaryDirectory: "/t")["LANG"] == "en_US.UTF-8")
+    @Test func theEnvironmentIsTheContractsAndNothingElseFromTheParent() {
+        let parent = ["PATH": "/evil/bin", "HOME": "/Users/me", "TMPDIR": "/var/tmp/x/", "LANG": "fr_FR.UTF-8", "LC_ALL": "C",
+                      "LC_CTYPE": "UTF-8", "LC_MESSAGES": "C", "ANTHROPIC_KEY": "nope", "AWS_SECRET_ACCESS_KEY": "nope",
+                      "SSH_AUTH_SOCK": "/s", "BELLHOP_CLASSIFIER": "0"]
+        let env = SmartCommandEnvironment.make(parent: parent, home: "/fallback", temporaryDirectory: "/fallback/tmp/")
+        #expect(env == ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/Users/me", "TMPDIR": "/var/tmp/x/",
+                        "LANG": "fr_FR.UTF-8", "LC_ALL": "C", "LC_CTYPE": "UTF-8", "BELLHOP_CLASSIFIER": "1"])
+    }
+
+    @Test func theLocaleVariablesAreOnlyPassedWhenSetAndTheRestFallBack() {
+        let env = SmartCommandEnvironment.make(parent: [:], home: "/h", temporaryDirectory: "/t/")
+        #expect(env == ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": "/h", "TMPDIR": "/t/",
+                        "LANG": "en_US.UTF-8", "BELLHOP_CLASSIFIER": "1"])
+        let empty = SmartCommandEnvironment.make(parent: ["LANG": "", "LC_ALL": "", "HOME": "", "TMPDIR": ""], home: "/h", temporaryDirectory: "/t/")
+        #expect(empty == env)
+    }
+
+    @Test func theLiveParentReadsOnlyTheInheritedNames() {
+        #expect(Set(SmartCommandEnvironment.liveParent().keys).isSubset(of: ["HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]))
+        #expect(SmartCommandEnvironment.inherited == ["HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"])
     }
 
     @Test func theRequestIsOneObjectWithTheContractKeys() async throws {
@@ -549,12 +581,12 @@ struct SmartCommandProcessTests {
             names=$(env | cut -d= -f1 | sort | tr '\\n' ' ')
             printf '{"text":"%s"}' "$names"
             """)
-        let parent = ["LANG": "de_DE.UTF-8", "ANTHROPIC_KEY": "planted", "AWS_SECRET_ACCESS_KEY": "planted", "GITHUB_TOKEN": "planted",
-                      "BELLHOP_HOME": "/planted", "CODEX_HOME": "/planted"]
+        let parent = ["LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8", "ANTHROPIC_KEY": "planted", "AWS_SECRET_ACCESS_KEY": "planted",
+                      "GITHUB_TOKEN": "planted", "BELLHOP_HOME": "/planted", "CODEX_HOME": "/planted", "LC_MESSAGES": "planted"]
         guard case .success(let names) = try await run(file, parent: parent) else { Issue.record("script failed"); return }
         // The shell itself adds PWD, SHLVL and underscore; nothing else may appear.
         let seen = Set(names.split(separator: " ").map(String.init)).subtracting(["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"])
-        #expect(seen == ["PATH", "HOME", "TMPDIR", "LANG"])
+        #expect(seen == ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "BELLHOP_CLASSIFIER"])
     }
 
     @Test func theScriptGetsNoArgumentsAndAFreshWorkingDirectoryThatIsRemoved() async throws {
@@ -624,12 +656,62 @@ struct SmartCommandProcessTests {
         #expect(try await run(file) == .success(filler))
     }
 
-    @Test func aScriptThatNeverExitsIsKilledAtTheTimeoutAndLeavesNoProcess() async throws {
+    /// A classifier whose deadline the test fires itself, once the script says it is running.
+    private func classifier(for file: URL, deadline: DeadlineBox, killGrace: TimeInterval = 0.3) -> CommandClassifier {
+        CommandClassifier(executable: file, model: nil, timeout: 600,
+                          runner: ProcessCommandRunner(killGrace: killGrace, scheduler: deadline.schedule), parentEnvironment: [:])
+    }
+
+    @Test func aScriptThatNeverExitsIsKilledWhenItsDeadlineFiresAndLeavesNoProcess() async throws {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
         let file = try scratch.script("#!/bin/sh\necho $$ > '\(pidFile.path)'\nexec sleep 600\n")
-        #expect(try await run(file, timeout: 3) == .failure(.timedOut))
+        let deadline = DeadlineBox()
+        let classifier = classifier(for: file, deadline: deadline)
+        let task = Task { await classifier.classify(titleRequest) }
+        let running = await bounded { await waitForLine(in: pidFile) }
+        try #require(running == true)
+        deadline.fire()
+        #expect(try #require(await bounded { await task.value }) == .failure(.timedOut))
         try expectGone(pidFile)
+    }
+
+    @Test func aDeadlineThatFiresAfterTheScriptFinishedChangesNothing() async throws {
+        let scratch = try Scratch()
+        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nprintf '{\"text\":\"done\"}'\n")
+        let deadline = DeadlineBox()
+        let classifier = classifier(for: file, deadline: deadline)
+        #expect(try #require(await bounded { await classifier.classify(titleRequest) }) == .success("done"))
+        deadline.fire()
+    }
+
+    @Test func aTimeoutStopsTheWholeGroupNotJustTheScript() async throws {
+        let scratch = try Scratch()
+        let pidFile = scratch.file("pid")
+        let backgroundFile = scratch.file("bgpid")
+        // The background sleep is a second process that outlives a kill of the script alone.
+        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nsleep 60\n")
+        let deadline = DeadlineBox()
+        let classifier = classifier(for: file, deadline: deadline)
+        let task = Task { await classifier.classify(titleRequest) }
+        let running = await bounded { await waitForLine(in: pidFile) }
+        try #require(running == true)
+        deadline.fire()
+        #expect(try #require(await bounded { await task.value }) == .failure(.timedOut))
+        try expectGone(pidFile)
+        let background = try pid(in: backgroundFile)
+        let gone = await bounded { await waitUntilGone(background) }
+        #expect(gone == true, "the background process \(background) is still running")
+    }
+
+    @Test func aScriptThatLeavesABackgroundProcessBehindHasItKilledWhenItExits() async throws {
+        let scratch = try Scratch()
+        let backgroundFile = scratch.file("bgpid")
+        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nsleep 60 &\necho $! > '\(backgroundFile.path)'\nprintf '{\"text\":\"ok\"}'\n")
+        #expect(try await run(file) == .success("ok"))
+        let background = try pid(in: backgroundFile)
+        let gone = await bounded { await waitUntilGone(background) }
+        #expect(gone == true, "the background process \(background) is still running")
     }
 
     @Test func cancellingTheCallerStopsAScriptThatIgnoresTermAfterTheGrace() async throws {
@@ -688,6 +770,17 @@ struct SmartCommandProcessTests {
         for _ in 0..<2 { #expect(try await run(file) == .success("ok")) }
         let lines = try String(contentsOf: counter, encoding: .utf8).split(separator: "\n")
         #expect(lines.count == 2)
+    }
+
+    private func pid(in file: URL) throws -> Int32 {
+        let text = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try #require(Int32(text))
+    }
+
+    /// True once no process has that pid. A killed orphan is reaped by launchd a moment later.
+    private func waitUntilGone(_ pid: Int32) async -> Bool {
+        while kill(pid, 0) == 0 { try? await Task.sleep(nanoseconds: 10_000_000) }
+        return true
     }
 
     /// True once the script has written its pid and a newline.

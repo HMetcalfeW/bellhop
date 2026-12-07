@@ -650,6 +650,16 @@ private final class FakeGH {
     }
 }
 
+/// Holds the closure `GitHubCLI.live` hands out for ending the lookup that just started.
+private final class DeadlineHook: @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (() -> Void)?
+
+    var hook: (@escaping () -> Void) -> Void { { [self] fire in lock.withLock { action = fire } } }
+
+    func fire() { lock.withLock { action }?() }
+}
+
 /// The watcher with the real `GitHubCLI.live` and a fake `gh` that ignores SIGTERM. The real gh is never run.
 @Suite @MainActor struct PullRequestWatcherProcessTests {
     private let f = GitFixture()
@@ -728,13 +738,16 @@ private final class FakeGH {
     @Test func aTimedOutGhThatIgnoresSigtermIsKilledAndALaterLookupProceeds() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
         let clock = ClockBox(t0)
-        // 20 s is a hang guard, not a pace: the test waits on the pid file and then on the process being
-        // gone. A 1 s timeout lost the race to a slow `sh` start under load and killed gh before it
-        // wrote its pid.
-        let watcher = watcher(try fakeGH(), clock, timeout: 20)
+        // The deadline is fired by hand once gh has written its pid, so no timer races a slow start.
+        // The real timeout stays long: it is only the hang guard.
+        let deadline = DeadlineHook()
+        let gh = try fakeGH()
+        let watcher = PullRequestWatcher(store: store, cli: .live(locate: { gh }, timeout: 20, killGrace: 0.3,
+                                                                  deadline: deadline.hook), now: { clock.value })
         watcher.expanded = true
         #expect(await waitUntil { !pids().isEmpty })
         let pid = try #require(pids().first)
+        deadline.fire()
         #expect(await waitUntil { isGone(pid) })
 
         clock.value = clock.value.addingTimeInterval(121)

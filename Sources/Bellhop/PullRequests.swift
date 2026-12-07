@@ -108,9 +108,13 @@ struct GitHubCLI {
     }
 
     /// gh is looked up again on every call, so one installed later is found.
+    /// `deadline` is a test seam: it is handed a closure that ends the lookup that just started the way
+    /// the timeout would (SIGTERM, then SIGKILL after `killGrace`), so a test fires the deadline
+    /// itself instead of waiting for `timeout`. The app passes nothing.
     static func live(locate: @escaping () -> String? = { GitHubCLI.locate() },
                      timeout: TimeInterval = GitHubCLI.timeout,
-                     killGrace: TimeInterval = GitHubCLI.killGrace) -> GitHubCLI {
+                     killGrace: TimeInterval = GitHubCLI.killGrace,
+                     deadline: ((_ fire: @escaping () -> Void) -> Void)? = nil) -> GitHubCLI {
         let current = CurrentRun()
         return GitHubCLI(
             isInstalled: { locate() != nil },
@@ -122,6 +126,7 @@ struct GitHubCLI {
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
                 let handle = Run.Handle()
                 current.set(handle)
+                deadline?({ handle.terminate() })
                 Run.detached(gh, arguments, queue: .main,
                              environment: environment(gh: gh, home: home),
                              directory: URL(fileURLWithPath: directory, isDirectory: true),

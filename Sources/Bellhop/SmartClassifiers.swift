@@ -259,21 +259,29 @@ protocol SmartCommandRunning {
              maxOutput: Int) async -> SmartCommandOutcome
 }
 
-/// What a command child may see: `PATH`, `HOME`, `TMPDIR` and `LANG`, and nothing else.
+/// What a command child may see (plan section 9): a fixed `PATH`, `HOME`, `TMPDIR` and `LANG`, `LC_ALL`
+/// and `LC_CTYPE` when set, and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
 enum SmartCommandEnvironment {
     static let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    static let keys = ["PATH", "HOME", "TMPDIR", "LANG"]
+    /// The parent's variables that are read, each through `getenv`.
+    static let inherited = ["HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
 
-    /// `parent` is only asked for `LANG`; the other three come from the arguments.
+    /// `parent` holds what `liveParent` read. `home` and `temporaryDirectory` stand in when the
+    /// parent has none; `LANG` falls back to UTF-8 English so a script always has a UTF-8 locale.
     static func make(parent: [String: String], home: String, temporaryDirectory: String) -> [String: String] {
-        let lang = parent["LANG"].flatMap { $0.isEmpty ? nil : $0 } ?? "en_US.UTF-8"
-        return ["PATH": path, "HOME": home, "TMPDIR": temporaryDirectory, "LANG": lang]
+        func set(_ key: String) -> String? { parent[key].flatMap { $0.isEmpty ? nil : $0 } }
+        var env = ["PATH": path, "BELLHOP_CLASSIFIER": "1",
+                   "HOME": set("HOME") ?? home, "TMPDIR": set("TMPDIR") ?? temporaryDirectory,
+                   "LANG": set("LANG") ?? "en_US.UTF-8"]
+        for key in ["LC_ALL", "LC_CTYPE"] { if let value = set(key) { env[key] = value } }
+        return env
     }
 
-    /// The parent's `LANG` through `getenv`: no other variable of this process is ever read.
+    /// The variables above, through `getenv`: no other variable of this process is ever read.
     static func liveParent() -> [String: String] {
-        guard let value = getenv("LANG") else { return [:] }
-        return ["LANG": String(cString: value)]
+        var parent: [String: String] = [:]
+        for key in inherited { if let value = getenv(key) { parent[key] = String(cString: value) } }
+        return parent
     }
 }
 
@@ -358,20 +366,32 @@ struct CommandClassifier: SmartClassifier {
 
 // MARK: - Running the command
 
+/// Schedules `fire` to run after `seconds`. The default is a real timer; a test passes one that
+/// hands `fire` back, so it can end the wait itself instead of sleeping.
+typealias SmartDeadlineScheduler = (_ seconds: TimeInterval, _ fire: @escaping () -> Void) -> Void
+
 /// Runs the file directly: no shell, no arguments, a fresh temporary working directory, the given
-/// environment and nothing else. stdin gets the request and then end of file; stdout is read up to
-/// a cap; stderr goes to the null device. On timeout the child gets SIGTERM, then SIGKILL after
-/// `killGrace`; one that writes past the cap is killed at once.
+/// environment and nothing else. It starts in its own process group, so a timeout, a cancel or an
+/// output overflow stops the whole group, background children included: SIGTERM, then SIGKILL
+/// after `killGrace`. stdin gets the request and then end of file; stdout is read up to a cap;
+/// stderr goes to the null device.
 struct ProcessCommandRunner: SmartCommandRunning {
     let killGrace: TimeInterval
+    let scheduler: SmartDeadlineScheduler
 
-    init(killGrace: TimeInterval = 2) { self.killGrace = killGrace }
+    init(killGrace: TimeInterval = 2,
+         scheduler: @escaping SmartDeadlineScheduler = { seconds, fire in
+             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds, execute: fire)
+         }) {
+        self.killGrace = killGrace
+        self.scheduler = scheduler
+    }
 
     func run(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
              maxOutput: Int) async -> SmartCommandOutcome {
         let job = SmartCommandJob(executable: executable, input: input, environment: environment, timeout: timeout,
-                                  maxOutput: maxOutput, killGrace: killGrace)
-        // Cancelling the caller's task stops the child the way a timeout does, so none outlives its caller.
+                                  maxOutput: maxOutput, killGrace: killGrace, scheduler: scheduler)
+        // Cancelling the caller's task stops the group the way a timeout does, so none outlives its caller.
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in job.start { continuation.resume(returning: $0) } }
         } onCancel: { job.cancel() }
@@ -385,31 +405,33 @@ private final class SmartCommandJob: @unchecked Sendable {
     private let timeout: TimeInterval
     private let maxOutput: Int
     private let killGrace: TimeInterval
+    private let scheduler: SmartDeadlineScheduler
 
-    private let process = Process()
-    private let stdin = Pipe()
-    private let stdout = Pipe()
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "bellhop.smart.command")
     private let writer = DispatchQueue(label: "bellhop.smart.command.stdin")
-    private var source: DispatchSourceRead?
-    private var deadline: DispatchWorkItem?
+    private var pid: pid_t = 0
+    private var readFD: Int32 = -1
+    private var reader: DispatchSourceRead?
+    private var exitWatch: DispatchSourceProcess?
     private var output = Data()
     private var overflowed = false
     private var timedOut = false
     private var cancelled = false
     private var drained = false
-    private var finished = false
+    /// The leader has been reaped: its pid, which names the group, may be reused from now on.
+    private var reaped = false
     private var workDirectory: URL?
 
     init(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
-         maxOutput: Int, killGrace: TimeInterval) {
+         maxOutput: Int, killGrace: TimeInterval, scheduler: @escaping SmartDeadlineScheduler) {
         self.executable = executable
         self.input = input
         self.environment = environment
         self.timeout = timeout
         self.maxOutput = maxOutput
         self.killGrace = killGrace
+        self.scheduler = scheduler
     }
 
     func start(_ completion: @escaping (SmartCommandOutcome) -> Void) {
@@ -422,47 +444,79 @@ private final class SmartCommandJob: @unchecked Sendable {
             return completion(.launchFailed)
         }
         workDirectory = directory
-        process.executableURL = executable
-        process.arguments = []
-        process.environment = environment
-        process.currentDirectoryURL = directory
-        process.standardInput = stdin
-        process.standardOutput = stdout
-        process.standardError = FileHandle.nullDevice
-
-        let readFD = stdout.fileHandleForReading.fileDescriptor
-        _ = fcntl(readFD, F_SETFL, fcntl(readFD, F_GETFL) | O_NONBLOCK)
-        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let reader = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: queue)
-        reader.setEventHandler { [weak self] in self?.pump() }
-        let handle = stdout.fileHandleForReading
-        reader.setCancelHandler { try? handle.close() }
-        source = reader
-        reader.resume()
-
-        // Strong on purpose: nothing else holds the job while its child runs; `finish` lets it go.
-        process.terminationHandler = { _ in self.finish(completion) }
-        do {
-            try process.run()
-        } catch {
-            process.terminationHandler = nil
-            reader.cancel()
-            cleanUp()
-            return completion(.launchFailed)
+        var toChild: [Int32] = [-1, -1]
+        var fromChild: [Int32] = [-1, -1]
+        guard pipe(&toChild) == 0 else { return abandon(completion) }
+        guard pipe(&fromChild) == 0 else {
+            close(toChild[0]); close(toChild[1])
+            return abandon(completion)
+        }
+        for descriptor in toChild + fromChild { _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC) }
+        guard let started = spawn(stdin: toChild[0], stdout: fromChild[1], directory: directory) else {
+            for descriptor in toChild + fromChild { close(descriptor) }
+            return abandon(completion)
         }
         // The parent's copies of the child's ends must close, or the pipes never report end of file.
-        try? stdin.fileHandleForReading.close()
-        try? stdout.fileHandleForWriting.close()
-        writer.async { [self] in feed() }
-        if lock.withLock({ cancelled }) { stopChild() }
-        let item = DispatchWorkItem { [weak self] in self?.expire() }
-        lock.withLock { deadline = item }
-        queue.asyncAfter(deadline: .now() + timeout, execute: item)
+        close(toChild[0])
+        close(fromChild[1])
+        lock.withLock { pid = started }
+        readFD = fromChild[0]
+        _ = fcntl(readFD, F_SETFL, fcntl(readFD, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(toChild[1], F_SETNOSIGPIPE, 1)
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: queue)
+        source.setEventHandler { [weak self] in self?.pump() }
+        let descriptor = readFD
+        source.setCancelHandler { close(descriptor) }
+        reader = source
+        source.resume()
+
+        // Strong on purpose: nothing else holds the job while its child runs; `finish` lets it go.
+        let watch = DispatchSource.makeProcessSource(identifier: started, eventMask: .exit, queue: queue)
+        watch.setEventHandler { self.finish(completion) }
+        exitWatch = watch
+        watch.resume()
+
+        let writeFD = toChild[1]
+        writer.async { [self] in feed(to: writeFD) }
+        if lock.withLock({ cancelled }) { stop() }
+        scheduler(timeout) { [weak self] in self?.expire() }
+    }
+
+    private func abandon(_ completion: (SmartCommandOutcome) -> Void) {
+        cleanUp()
+        completion(.launchFailed)
+    }
+
+    /// posix_spawn into a new process group (group id 0 means the child's own pid), with only the
+    /// two pipes and the null device as its descriptors. nil when it could not start.
+    private func spawn(stdin: Int32, stdout: Int32, directory: URL) -> pid_t? {
+        var actions: posix_spawn_file_actions_t?
+        var attributes: posix_spawnattr_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return nil }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        guard posix_spawnattr_init(&attributes) == 0 else { return nil }
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard posix_spawn_file_actions_adddup2(&actions, stdin, 0) == 0,
+              posix_spawn_file_actions_adddup2(&actions, stdout, 1) == 0,
+              posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0) == 0,
+              posix_spawn_file_actions_addchdir_np(&actions, directory.path) == 0,
+              posix_spawnattr_setpgroup(&attributes, 0) == 0,
+              posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0
+        else { return nil }
+
+        let path = strdup(executable.path)
+        let variables = environment.map { strdup("\($0.key)=\($0.value)") }
+        defer { free(path); variables.forEach { free($0) } }
+        var arguments: [UnsafeMutablePointer<CChar>?] = [path, nil]
+        var variablePointers = variables + [nil]
+        var child: pid_t = 0
+        guard posix_spawn(&child, executable.path, &actions, &attributes, &arguments, &variablePointers) == 0 else { return nil }
+        return child
     }
 
     /// Writes the request, then closes stdin. A child that exits without reading gives EPIPE; that is fine.
-    private func feed() {
-        let descriptor = stdin.fileHandleForWriting.fileDescriptor
+    private func feed(to descriptor: Int32) {
         input.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count, let base = buffer.baseAddress {
@@ -472,23 +526,23 @@ private final class SmartCommandJob: @unchecked Sendable {
                 break
             }
         }
-        try? stdin.fileHandleForWriting.close()
+        close(descriptor)
     }
 
-    /// Reads whatever is there without blocking, and kills the child once it passes the cap.
+    /// Reads whatever is there without blocking, and kills the group once it passes the cap.
     private func pump() {
         lock.lock()
         defer { lock.unlock() }
-        guard !drained, !finished else { return }
+        guard !drained else { return }
         var chunk = [UInt8](repeating: 0, count: 4_096)
         while true {
-            let n = read(stdout.fileHandleForReading.fileDescriptor, &chunk, chunk.count)
+            let n = read(readFD, &chunk, chunk.count)
             if n > 0 {
                 output.append(chunk, count: n)
                 guard output.count > maxOutput else { continue }
                 overflowed = true
                 stopReading()
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                signalGroup(SIGKILL)
                 return
             }
             if n < 0, errno == EINTR { continue }
@@ -501,43 +555,50 @@ private final class SmartCommandJob: @unchecked Sendable {
     private func stopReading() {
         guard !drained else { return }
         drained = true
-        source?.cancel()
+        reader?.cancel()
+    }
+
+    /// Called with the lock held. Safe only while the leader is not reaped: its pid is then still ours.
+    private func signalGroup(_ signal: Int32) {
+        guard pid > 0, !reaped else { return }
+        kill(-pid, signal)
     }
 
     func cancel() {
         lock.withLock { cancelled = true }
-        stopChild()
+        stop()
     }
 
     private func expire() {
-        let expired: Bool = lock.withLock {
-            guard !finished, process.isRunning else { return false }
+        let live = lock.withLock { () -> Bool in
+            guard pid > 0, !reaped else { return false }
             timedOut = true
             return true
         }
-        if expired { stopChild() }
+        if live { stop() }
     }
 
-    /// SIGTERM now, SIGKILL after the grace if the child is still there.
-    private func stopChild() {
-        guard process.isRunning else { return }
-        process.terminate()
-        queue.asyncAfter(deadline: .now() + killGrace) { [self] in
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
+    /// SIGTERM to the whole group now, SIGKILL after the grace if anything is left.
+    private func stop() {
+        lock.withLock { signalGroup(SIGTERM) }
+        queue.asyncAfter(deadline: .now() + killGrace) { [self] in lock.withLock { signalGroup(SIGKILL) } }
     }
 
+    /// The leader exited. Whatever else is in its group is killed, so none outlives the call.
     private func finish(_ completion: (SmartCommandOutcome) -> Void) {
-        process.terminationHandler = nil
+        lock.withLock { signalGroup(SIGKILL) }
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) < 0, errno == EINTR {}
         pump()
         let outcome: SmartCommandOutcome = lock.withLock {
-            finished = true
-            deadline?.cancel()
+            reaped = true
             stopReading()
+            exitWatch?.cancel()
             if timedOut { return .timedOut }
             if cancelled { return .cancelled }
             if overflowed { return .outputTooLarge }
-            return .exited(status: process.terminationStatus, output: output)
+            let exited = (status & 0x7F) == 0
+            return .exited(status: exited ? (status >> 8) & 0xFF : 128 + (status & 0x7F), output: output)
         }
         cleanUp()
         completion(outcome)
