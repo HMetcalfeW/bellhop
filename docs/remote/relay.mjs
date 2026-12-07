@@ -769,7 +769,7 @@ function boot() {
       session.interrupt();
       $("pair-retry").hidden = true;
       showPairView("stopped", $);
-      text("pair-status", "Pairing interrupted. On your Mac, click Start Again and scan the new code.");
+      text("pair-status", "Pairing interrupted. On your Mac, click Start Again or New Code and scan the new code.");
     };
     const waitFor = async (find) => {
       for (let i = 0; i < PAIR_POLLS; i++) {
