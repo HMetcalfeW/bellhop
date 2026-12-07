@@ -177,7 +177,19 @@ new_case success
 run_release 1.2.3 45 || fail 'release failed'
 [ ! -e "$fixture/forbidden" ] || fail 'release attempted a forbidden command'
 [ -f "$archive" ] || fail 'missing versioned archive'
-assert_release_entries 1
+assert_release_entries 2
+notes="$fixture/build/releases/Bellhop-1.2.3-45-notes.md"
+[ -f "$notes" ] || fail 'missing release notes'
+diff -u - "$notes" <<'NOTES' || fail 'release notes differ'
+## Install
+
+```sh
+brew install --cask hmetcalfew/bellhop/bellhop
+```
+
+Open Bellhop, then click Connect in the island at the top of your screen.
+NOTES
+grep -Fq "Release notes: build/releases/Bellhop-1.2.3-45-notes.md" "$fixture/output.log" || fail 'release did not say where the notes are'
 ditto -x -k "$archive" "$fixture/unpacked"
 app="$fixture/unpacked/Bellhop.app"
 [ -d "$app" ] || fail 'missing top-level Bellhop.app'
@@ -300,6 +312,13 @@ Notarization submission ID: $fixture_submission_id
 $diagnostic
 NOTARY
 done
+
+new_case early-notes-collision
+mkdir -p "$(dirname "$archive")"
+printf 'existing notes\n' > "$(dirname "$archive")/Bellhop-1.2.3-45-notes.md"
+expect_failure 'Release path already exists:' 1.2.3 45
+[ ! -s "$fixture/trace" ] || fail 'notes collision reached build or signing tools'
+assert_release_entries 1
 
 new_case late-file
 expect_failure 'Could not publish release archive:' 1.2.3 45

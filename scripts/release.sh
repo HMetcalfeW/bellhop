@@ -27,9 +27,12 @@ cd "$(dirname "$0")/.."
 [ -f Resources/AppIcon.icns ] || fail 'The release requires Resources/AppIcon.icns.'
 output=build/releases
 archive="Bellhop-$version-$build.zip"
-if [ -e "$output/$archive" ] || [ -L "$output/$archive" ]; then
-  fail "Release path already exists: $output/$archive"
-fi
+notes="Bellhop-$version-$build-notes.md"
+for published in "$archive" "$notes"; do
+  if [ -e "$output/$published" ] || [ -L "$output/$published" ]; then
+    fail "Release path already exists: $output/$published"
+  fi
+done
 
 mkdir -p "$output"
 stage="$(mktemp -d "$output/.release.XXXXXXXX")"
@@ -110,6 +113,13 @@ verify_signatures "$extracted"
 xcrun stapler validate "$extracted"
 spctl --assess --type execute --verbose "$extracted"
 
+# The GitHub release's notes: how to install and what to do first, for the owner to publish with
+# `gh release create ... --notes-file`. This script never publishes anything itself.
+printf '%s\n' '## Install' '' '```sh' 'brew install --cask hmetcalfew/bellhop/bellhop' '```' '' \
+  'Open Bellhop, then click Connect in the island at the top of your screen.' > "$stage/$notes"
+
 # Link into the output directory so a competing publication cannot replace the archive.
 ln "$stage/$archive" "$output" || fail "Could not publish release archive: $output/$archive"
+ln "$stage/$notes" "$output" || fail "Could not publish release notes: $output/$notes"
 echo "Built $output/$archive"
+echo "Release notes: $output/$notes"
