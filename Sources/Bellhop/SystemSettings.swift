@@ -112,10 +112,16 @@ struct SystemSettingsState: Equatable {
     var openAtLogin = false
     var openOnHover = true
     var keepHistoryOpen = false
+    /// The preference. The row reads on only while it is on and gh was found.
+    var showPullRequests = true
+    var githubCLIFound = false
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
     var build = "1"
+
+    /// What the pull-request row shows: the preference, and gh to carry it out.
+    var pullRequestsOn: Bool { showPullRequests && githubCLIFound }
 
     func command(for agent: HookAgent) -> HookCommand? { running[agent] }
 }
@@ -358,7 +364,8 @@ enum SystemRows {
 
 extension SystemSettingsState {
     /// Both agents installed and fine.
-    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active)
+    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active,
+                                             githubCLIFound: true)
     /// Claude fine, Codex installed but not trusted.
     static let codexUntrusted = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .untrusted)
     /// Claude with 9 of 13 events, Codex fine.

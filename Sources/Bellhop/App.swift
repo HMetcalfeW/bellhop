@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var server: EventServer?
     private var island: IslandController?
     private var hotKey: HotKey?
+    private var pullRequests: PullRequestWatcher?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
@@ -66,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                     audit: { audit.log($0) })
         let island = IslandController(store: store, history: history, taskUsage: usage,
                                       phoneNotifications: phoneNotifications)
+        let pullRequests = PullRequestWatcher(store: store)
+        pullRequests.enabled = Prefs.showPullRequests
+        island.pullRequests = pullRequests
+        self.pullRequests = pullRequests
         island.show()
         self.island = island
 
