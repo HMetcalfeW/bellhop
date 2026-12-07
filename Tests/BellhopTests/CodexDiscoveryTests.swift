@@ -31,9 +31,12 @@ private func resume(_ id: String, pid: Int32 = 500, tty: String = "ttys002", sta
     CodexTerminals.Proc(pid: pid, tty: tty, started: start, argv: ["codex", "resume", id], cwd: cwd)
 }
 
+/// A plain `codex` holds its thread's rollout open; `holding` lists the threads whose rollouts it has.
 private func plain(pid: Int32 = 501, tty: String = "ttys003", start: Date, cwd: String = "/work/app",
-                   argv: [String] = ["codex"]) -> CodexTerminals.Proc {
-    CodexTerminals.Proc(pid: pid, tty: tty, started: start, argv: argv, cwd: cwd)
+                   argv: [String] = ["codex"], holding: [String] = []) -> CodexTerminals.Proc {
+    var proc = CodexTerminals.Proc(pid: pid, tty: tty, started: start, argv: argv, cwd: cwd)
+    proc.openFiles = holding.map { "/home/.codex/sessions/rollout-2026-12-05T00-00-00-\($0).jsonl" }
+    return proc
 }
 
 private func makeStore(_ machine: Machine, db: CodexFixture?, held: Held? = nil) -> SessionStore {
@@ -163,7 +166,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         f.exec("INSERT INTO threads VALUES ('x', 'T', NULL, '/work/app', 0)")
         f.close()
         let machine = Machine()
-        machine.procs = [plain(start: at(1))]
+        machine.procs = [plain(start: at(1), holding: ["x"])]
         let store = makeStore(machine, db: f)
         store.sweepCodexTerminals(now: at(5))
         #expect(store.sessions.isEmpty)
@@ -287,6 +290,19 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         #expect(store.sessions[resumed]?.pid == 600)
     }
 
+    @Test func aHookMadeRowTheOwnerRemovedIsNotMadeAgainWhileItsProcessRuns() {
+        let db = fixture { $0.codexThread(resumed, title: "T", created: millis(at(-3600))) }
+        let machine = Machine()
+        let store = makeStore(machine, db: db)
+        store.ingest(daemonHook("Stop", resumed, ts: 1))
+        machine.procs = [resume(resumed)]
+        store.sweepCodexTerminals(now: at(5))
+        #expect(store.sessions[resumed]?.pid == 500)
+        store.remove(resumed)
+        store.sweepCodexTerminals(now: at(9))
+        #expect(store.sessions[resumed] == nil)
+    }
+
     @Test func aDismissedThreadStaysOutWhileItsProcessRuns() {
         let db = fixture { $0.codexThread(resumed, title: "T", created: millis(at(-3600))) }
         let machine = Machine()
@@ -352,7 +368,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
             $0.codexThread("elsewhere", title: "Elsewhere", cwd: "/work/other", created: millis(at(60)))
         }
         let machine = Machine()
-        machine.procs = [plain(start: at(10))]
+        machine.procs = [plain(start: at(10), holding: ["second"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(Set(store.sessions.keys) == ["second"])
@@ -364,7 +380,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     @Test func aThreadCreatedBeforeTheProcessStartedIsNotItsThread() {
         let db = fixture { $0.codexThread("early", title: "Early", created: millis(at(5))) }
         let machine = Machine()
-        machine.procs = [plain(start: at(10))]
+        machine.procs = [plain(start: at(10), holding: ["early"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions.isEmpty)
@@ -382,7 +398,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     @Test func twoTUIsThatCouldEachHaveMadeTheThreadAreSkipped() {
         let db = fixture { $0.codexThread("new", title: "New", created: millis(at(40))) }
         let machine = Machine()
-        machine.procs = [plain(pid: 501, tty: "ttys003", start: at(10)), plain(pid: 502, tty: "ttys004", start: at(20))]
+        machine.procs = [plain(pid: 501, tty: "ttys003", start: at(10), holding: ["new"]), plain(pid: 502, tty: "ttys004", start: at(20), holding: ["new"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions.isEmpty)
@@ -391,7 +407,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     @Test func aTUIThatStartedAfterTheThreadWasMadeIsNotAnAmbiguity() {
         let db = fixture { $0.codexThread("new", title: "New", created: millis(at(40))) }
         let machine = Machine()
-        machine.procs = [plain(pid: 501, tty: "ttys003", start: at(10)), plain(pid: 502, tty: "ttys004", start: at(50))]
+        machine.procs = [plain(pid: 501, tty: "ttys003", start: at(10), holding: ["new"]), plain(pid: 502, tty: "ttys004", start: at(50), holding: ["new"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions["new"]?.pid == 501)
@@ -403,7 +419,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
             $0.codexThread("b", title: "B", created: millis(at(40)))
         }
         let machine = Machine()
-        machine.procs = [plain(start: at(10))]
+        machine.procs = [plain(start: at(10), holding: ["a", "b"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions.isEmpty)
@@ -413,7 +429,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         let spec = #"{"subagent":{"thread_spawn":{"parent_thread_id":"p","depth":1}}}"#
         let db = fixture { $0.codexThread("child", title: "Child", created: millis(at(40)), source: spec) }
         let machine = Machine()
-        machine.procs = [plain(start: at(10))]
+        machine.procs = [plain(start: at(10), holding: ["child"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions.isEmpty)
@@ -422,7 +438,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     @Test func aThreadFromAnotherHostIsNotMatched() {
         let db = fixture { $0.codexThread("ext", title: "Ext", created: millis(at(40)), source: "vscode") }
         let machine = Machine()
-        machine.procs = [plain(start: at(10))]
+        machine.procs = [plain(start: at(10), holding: ["ext"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions.isEmpty)
@@ -431,16 +447,63 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     @Test func aThreadAnotherTUINamesIsNotMatched() {
         let db = fixture { $0.codexThread(resumed, title: "Mine", cwd: "/work/app", created: millis(at(40))) }
         let machine = Machine()
-        machine.procs = [plain(start: at(10)), resume(resumed, pid: 502, tty: "ttys004", start: at(-100), cwd: "/work/elsewhere")]
+        machine.procs = [plain(start: at(10), holding: [resumed]), resume(resumed, pid: 502, tty: "ttys004", start: at(-100), cwd: "/work/elsewhere")]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions[resumed]?.pid == 502)
     }
 
+    @Test func aPlainCodexThatHoldsNoRolloutGetsNoRowAndCostsNoDatabaseRead() {
+        var reads = 0
+        let machine = Machine()
+        machine.procs = [plain(start: at(10), holding: [])]
+        let store = makeStore(machine, db: nil)
+        store.codexThreads = CodexDiscovery.Threads(thread: { _ in nil }, createdAfter: { _ in reads += 1; return [] })
+        store.sweepCodexTerminals(now: at(70))
+        #expect(store.sessions.isEmpty)
+        #expect(reads == 0)
+    }
+
+    @Test func aPlainTUIDoesNotClaimAnExitedTUIsThread() {
+        let other = v7(at: at(20), 2)
+        let db = fixture { $0.codexThread(other, title: "Exited", created: millis(at(20))) }
+        let machine = Machine()
+        machine.procs = [plain(pid: 501, start: t0, holding: ["someone-elses-or-nothing"])]
+        let store = makeStore(machine, db: db)
+        store.sweepCodexTerminals(now: at(60))
+        #expect(store.sessions.isEmpty, "a thread the TUI does not hold was matched: \(store.sessions.keys)")
+    }
+
+    @Test func aSupersededThreadOfAPlainTUIIsNotMadeAgain() {
+        let t1 = v7(at: at(2), 1), t2 = v7(at: at(30), 2)
+        let db = fixture {
+            $0.codexThread(t1, title: "First", created: millis(at(2)))
+            $0.codexThread(t2, title: "After new", created: millis(at(30)))
+        }
+        let machine = Machine()
+        machine.procs = [plain(pid: 501, start: t0, holding: [t2])]
+        let store = makeStore(machine, db: db)
+        store.ingest(daemonHook("Stop", t2, ts: 31))
+        store.sweepCodexTerminals(now: at(60))
+        #expect(store.sessions[t1] == nil, "the thread /new replaced came back")
+        #expect(store.sessions[t2] != nil)
+    }
+
     @Test func aThreadThatAlreadyHasARowIsNotMadeTwice() {
         let db = fixture { $0.codexThread("new", title: "New", created: millis(at(40))) }
         let machine = Machine()
-        machine.procs = [plain(start: at(10))]
+        machine.procs = [plain(start: at(10), holding: ["new"])]
+        let store = makeStore(machine, db: db)
+        store.ingest(daemonHook("Stop", "new", ts: 45))
+        store.sweepCodexTerminals(now: at(70))
+        #expect(store.sessions.count == 1)
+        #expect(store.sessions["new"]?.pid == 501, "the open rollout is proof enough to bind the hook row")
+    }
+
+    @Test func aPlainCodexWithoutTheRolloutDoesNotRebindAHookRow() {
+        let db = fixture { $0.codexThread("new", title: "New", created: millis(at(40))) }
+        let machine = Machine()
+        machine.procs = [plain(start: at(10), holding: [])]
         let store = makeStore(machine, db: db)
         store.ingest(daemonHook("Stop", "new", ts: 45))
         store.sweepCodexTerminals(now: at(70))
@@ -451,7 +514,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     @Test func aSubcommandIsNotATUI() {
         let db = fixture { $0.codexThread("new", title: "New", created: millis(at(40))) }
         let machine = Machine()
-        machine.procs = [plain(start: at(10), argv: ["codex", "login"])]
+        machine.procs = [plain(start: at(10), argv: ["codex", "login"], holding: ["new"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions.isEmpty)
@@ -460,7 +523,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     @Test func theProcessesDirectoryFlagNamesTheThreadsDirectory() {
         let db = fixture { $0.codexThread("new", title: "New", cwd: "/work/other", created: millis(at(40))) }
         let machine = Machine()
-        machine.procs = [plain(start: at(10), argv: ["codex", "-C", "/work/other"])]
+        machine.procs = [plain(start: at(10), argv: ["codex", "-C", "/work/other"], holding: ["new"])]
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(70))
         #expect(store.sessions["new"] != nil)

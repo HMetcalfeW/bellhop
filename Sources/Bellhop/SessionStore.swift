@@ -498,6 +498,8 @@ final class SessionStore {
             case .matched(let identity, let exact):
                 tuiPins[id] = identity
                 tuiMisses[id] = nil
+                // A process that has a row never gets another from discovery, even after that row is removed.
+                discovered.insert(identity)
                 if exact, let tty = ttys[identity] { bind(id, to: identity, tty: tty) }
             case .alive:
                 tuiMisses[id] = nil

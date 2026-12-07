@@ -71,8 +71,10 @@ enum CodexDiscovery {
                       let record = threads.thread(id), !record.isSubagent else { continue }
                 found.append(Found(record: record, proc: tui))
             case .plain:
+                // Without its rollout open there is no proof which thread this TUI holds, so no database read either.
+                guard holdsAnyRollout(tui) else { continue }
                 if recent == nil {
-                    let earliest = tuis.filter { kind(of: $0) == .plain }.map(\.started).min() ?? tui.started
+                    let earliest = tuis.filter { kind(of: $0) == .plain && holdsAnyRollout($0) }.map(\.started).min() ?? tui.started
                     recent = threads.createdAfter(earliest)
                 }
                 guard let record = newThread(for: tui, among: tuis, in: recent ?? [], claimed: claimed),
@@ -86,14 +88,24 @@ enum CodexDiscovery {
         return found
     }
 
-    /// The one thread a plain `codex` made, or nil when none can be told.
+    private static func holdsAnyRollout(_ tui: CodexTerminals.Proc) -> Bool {
+        tui.openFiles.contains { path in
+            let name = (path as NSString).lastPathComponent.lowercased()
+            return name.hasPrefix("rollout-") && name.hasSuffix(".jsonl")
+        }
+    }
+
+    /// The one thread a plain `codex` made, or nil when none can be told. The TUI must hold the
+    /// thread's rollout open: a thread made by a TUI that has since exited sits in the same
+    /// directory and would otherwise go to whichever older TUI is idle there.
     private static func newThread(for tui: CodexTerminals.Proc, among tuis: [CodexTerminals.Proc],
                                   in recent: [CodexHistory.ThreadRecord], claimed: Set<String>) -> CodexHistory.ThreadRecord? {
         let directory = CodexTerminals.normalized(CodexTerminals.launchDirectory(of: tui) ?? tui.cwd)
         guard !directory.isEmpty else { return nil }
         let candidates = recent.filter { record in
             guard let created = record.createdAt, created > tui.started, !record.isSubagent,
-                  record.source.lowercased() == "cli", !claimed.contains(record.id.lowercased()) else { return false }
+                  record.source.lowercased() == "cli", !claimed.contains(record.id.lowercased()),
+                  CodexTerminals.holdsRollout(tui, thread: record.id.lowercased()) else { return false }
             return CodexTerminals.normalized(record.cwd) == directory
         }
         guard let newest = candidates.max(by: { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }),
