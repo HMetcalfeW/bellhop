@@ -28,10 +28,16 @@ head_sha="$(git_in "$template" rev-parse HEAD)"
 # Two tiny thin binaries, so one case can run the script's own lipo calls against the real lipo.
 thin="$test_dir/thin"
 printf 'int main(void) { return 0; }\n' > "$test_dir/tiny.c"
+# A toolchain that cannot build one of the architectures skips only the real-lipo case.
+real_lipo=1
 for arch in arm64 x86_64; do
   mkdir -p "$thin/$arch"
   for executable in Bellhop bellhop-hook; do
-    clang -arch "$arch" -o "$thin/$arch/$executable" "$test_dir/tiny.c"
+    if ! clang -arch "$arch" -o "$thin/$arch/$executable" "$test_dir/tiny.c" > /dev/null 2>&1; then
+      echo "SKIP real-lipo: $arch compile unavailable"
+      real_lipo=0
+      break 2
+    fi
   done
 done
 
@@ -314,20 +320,22 @@ done
 [ ! -e "$case_dir/forbidden" ] || fail 'fixture lipo self-check hit a forbidden command'
 
 # The script's own lipo commands, run by the real lipo on real thin binaries.
-new_case real-lipo
-run_release 1.2.3 45 || fail 'release with real lipo failed'
-[ ! -e "$case_dir/forbidden" ] || fail 'release attempted a forbidden command'
-ditto -x -k "$archive" "$fixture/unpacked"
-for executable in Bellhop bellhop-hook; do
-  universal="$fixture/unpacked/Bellhop.app/Contents/MacOS/$executable"
-  archs="$(xcrun lipo -archs "$universal")"
-  [[ " $archs " == *' arm64 '* && " $archs " == *' x86_64 '* ]] ||
-    fail "$executable is not universal: $archs"
-  xcrun lipo "$universal" -verify_arch arm64 x86_64 || fail "$executable failed real lipo -verify_arch"
-done
-# The pre-fix order really is invalid, so the check above is not vacuous.
-if xcrun lipo -verify_arch arm64 x86_64 "$universal" > /dev/null 2>&1; then
-  fail 'real lipo accepted the old argument order'
+if [ "$real_lipo" = 1 ]; then
+  new_case real-lipo
+  run_release 1.2.3 45 || fail 'release with real lipo failed'
+  [ ! -e "$case_dir/forbidden" ] || fail 'release attempted a forbidden command'
+  ditto -x -k "$archive" "$fixture/unpacked"
+  for executable in Bellhop bellhop-hook; do
+    universal="$fixture/unpacked/Bellhop.app/Contents/MacOS/$executable"
+    archs="$(xcrun lipo -archs "$universal")"
+    [[ " $archs " == *' arm64 '* && " $archs " == *' x86_64 '* ]] ||
+      fail "$executable is not universal: $archs"
+    xcrun lipo "$universal" -verify_arch arm64 x86_64 || fail "$executable failed real lipo -verify_arch"
+  done
+  # The pre-fix order really is invalid, so the check above is not vacuous.
+  if xcrun lipo -verify_arch arm64 x86_64 "$universal" > /dev/null 2>&1; then
+    fail 'real lipo accepted the old argument order'
+  fi
 fi
 
 # The release must come from committed code.
