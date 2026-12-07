@@ -43,6 +43,11 @@ final class SessionStore {
     @ObservationIgnored private var tuiPins: [String: CodexTerminals.Identity] = [:]
     /// When a sweep last guessed an unpinned session's TUI to be there; restarts its grace.
     @ObservationIgnored private var tuiSeenAt: [String: Date] = [:]
+    /// Per Codex thread, the one TUI that could have created it, found when a sweep first saw the
+    /// thread fresh. In memory only: a restart forgets it, and supersession falls back to ambiguity.
+    @ObservationIgnored private var tuiCreators: [String: CodexTerminals.Identity] = [:]
+    /// Threads a sweep has looked at once: the creator is only ever decided on the first look.
+    @ObservationIgnored private var tuiSwept: Set<String> = []
     /// Per pinned session: consecutive sweeps that found its process gone.
     @ObservationIgnored private var tuiMisses: [String: Int] = [:]
     @ObservationIgnored private var sweeping = false
@@ -280,8 +285,10 @@ final class SessionStore {
         guard !sweeping else { return }
         let tracked = sessions.values.filter(Liveness.tracksTUI)
         guard !tracked.isEmpty else { return }
-        let probes = tracked.map { CodexTerminals.Probe(id: $0.id, cwd: $0.tuiCwd, alsoIn: $0.otherTuiCwds, origin: $0.origin,
-                                                      pinned: tuiPins[$0.id]) }
+        let probes = tracked.map {
+            CodexTerminals.Probe(id: $0.id, cwd: $0.tuiCwd, alsoIn: $0.otherTuiCwds, origin: $0.origin, pinned: tuiPins[$0.id],
+                                 fresh: !tuiSwept.contains($0.id) && isFresh($0, now: now), creator: tuiCreators[$0.id])
+        }
         let stamps = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0.updatedAt) })
         let sources = codexSources
         let deliver = metadataDelivery
@@ -308,6 +315,8 @@ final class SessionStore {
                 tuiMisses[id] = nil
                 continue
             }
+            tuiSwept.insert(id)
+            if let creator = swept.creators[id] { tuiCreators[id] = creator }
             switch verdict {
             case .matched(let identity, _):
                 tuiPins[id] = identity
@@ -327,6 +336,16 @@ final class SessionStore {
         removeSupersededThreads(swept, probes: probes, stamps: stamps)
     }
 
+    /// Whether the thread was made just now: its first event, or this first sighting, falls within
+    /// the start window of its creation time. A thread resumed from the picker is old by then.
+    private func isFresh(_ s: AgentSession, now: Date) -> Bool {
+        guard let created = CodexTerminals.creationTime(ofThread: s.id) else { return false }
+        return [s.startedAt, now].contains { event in
+            let age = event.timeIntervalSince(created)
+            return age >= -CodexTerminals.startSlack && age <= CodexTerminals.startWindow
+        }
+    }
+
     /// `/new` or `/resume` can replace a waiting thread in its sole pinned TUI. A row is removed
     /// only when all of these hold:
     /// - the older thread is waiting (your turn or idle), never working or needing the human;
@@ -336,8 +355,11 @@ final class SessionStore {
     ///   directory with a later event, created after the pinned TUI started, and not pinned to
     ///   another TUI. `codex exec` runs, the desktop app and VS Code threads share the directory
     ///   but not the TUI, so they never count;
-    /// - the newer thread's own evidence names the pinned TUI (`Sweep.supersessionTUI`), which an
-    ///   unrelated TUI elsewhere makes ambiguous;
+    /// - the newer thread's own evidence names the pinned TUI (`Sweep.supersessionTUI`). Without a
+    ///   known creator an unrelated TUI elsewhere makes that ambiguous, because a picker resume
+    ///   keeps the thread's old directory. With one (the pinned TUI was the only TUI that could
+    ///   have made the fresh newer thread, `tuiCreators`) a TUI elsewhere blocks nothing, but then
+    ///   the older thread must also have been silent since the newer one was created;
     /// - the sweep's metadata (directories, origin, last event) still matches the session.
     private func removeSupersededThreads(_ swept: CodexTerminals.Sweep, probes: [CodexTerminals.Probe],
                                          stamps: [String: Date]) {
@@ -357,6 +379,8 @@ final class SessionStore {
                     && swept.supersessionTUI[other.id] == pin
                     && (tuiPins[other.id] == nil || tuiPins[other.id] == pin)
                     && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > pin.started } ?? false)
+                    && (tuiCreators[other.id] != pin
+                        || CodexTerminals.creationTime(ofThread: other.id).map { old.updatedAt < $0 } ?? false)
             }
             if newer { remove(id) }
         }
@@ -404,6 +428,8 @@ final class SessionStore {
         tuiPins[id] = nil
         tuiMisses[id] = nil
         tuiSeenAt[id] = nil
+        tuiCreators[id] = nil
+        tuiSwept.remove(id)
         shellMisses[id] = nil
         branchRequests[id] = nil
         titleContexts[id] = nil

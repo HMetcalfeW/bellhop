@@ -301,6 +301,62 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[new] != nil)
     }
 
+    // R27-2: X runs `/new` in /work/app while Y runs plain `codex` in /work/other. `new` is created
+    // right then, and X is the only TUI that could have made it, so `old` goes whatever Y is.
+    @Test func aNewThreadMadeInTheOnlyCandidateSupersedesDespiteATUIElsewhere() {
+        let y = tui(501, start: at(500), cwd: "/work/other")
+        let store = store([resumed, y], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] == nil, "/new in X left the old row behind")
+        #expect(store.sessions[new] != nil)
+    }
+
+    @Test func aTUIWhoseCdArgumentPointsIntoTheDirectoryMakesCreationAmbiguous() {
+        let y = tui(501, start: at(500), argv: ["codex", "-C", "/work/app"], cwd: "/work/other")
+        let store = store([resumed, y], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil, "Y could have made `new`")
+    }
+
+    @Test func aTUIWithAnUnreadableDirectoryMakesCreationAmbiguous() {
+        let store = store([resumed, tui(501, start: at(500), cwd: "")], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aNewThreadSeenLateIsNotFreshSoNoCreatorIsRecorded() {
+        let y = tui(501, start: at(500), cwd: "/work/other")
+        let store = store([resumed, y], newTs: 601)
+        store.sweepCodexTerminals(now: at(700))  // first sighting 100 s after creation, first event 1 s after
+        #expect(store.sessions[old] == nil, "its first event was fresh")
+        let late = self.store([resumed, y], newTs: 700)
+        late.sweepCodexTerminals(now: at(701))
+        #expect(late.sessions[old] != nil, "first event and first sighting both late: a picker resume")
+    }
+
+    @Test func theCreatorIsDecidedOnTheFirstSweepOnly() {
+        let table = Table()
+        let cd = tui(501, start: at(500), argv: ["codex", "-C", "/work/app"], cwd: "/work/other")
+        table.procs = [resumed, cd]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))  // two candidates: no creator
+        table.procs = [resumed, tui(502, start: at(600), cwd: "/work/other")]  // `cd` quit; the candidate is gone
+        store.sweepCodexTerminals(now: at(603))  // a later look must not decide it afresh
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func anOlderThreadUpdatedAfterTheNewOneWasCreatedIsNotSuperseded() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(500), cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 605))  // spoke after `new` was created at 600
+        store.ingest(event("Stop", new, ts: 606))
+        store.sweepCodexTerminals(now: at(607))
+        #expect(store.sessions[old] != nil)
+    }
+
     @Test func aTUIWhoseDirectoryCannotBeReadAlsoMakesTheNewerThreadAmbiguous() {
         let blind = tui(501, start: at(500), cwd: "")
         let store = store([resumed, blind])
