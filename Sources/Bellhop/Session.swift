@@ -78,15 +78,18 @@ struct PendingSubagent: Equatable {
 }
 
 private struct AttentionTool: Hashable {
-    /// Fields only a permission request carries. Codex adds its `description` (the model's justification)
+    /// Fields only some permission requests carry. Codex adds its `description` (the model's justification)
     /// to the request's `tool_input`, so the request never equals the PreToolUse or PostToolUse input.
     private static let requestOnlyKeys: Set<String> = ["description"]
 
     var id: String?
     let name: String
     let inputDigest: String?
-    /// The input without `requestOnlyKeys`, compared when one side is a request and the other a tool event.
+    /// The input without `requestOnlyKeys`.
     let coreDigest: String?
+    /// The input itself carries a request-only key. Claude's tool events do (Bash, Agent), so its
+    /// requests compare whole; only a tool event without the key lets the request's copy be ignored.
+    let hasRequestOnlyKeys: Bool
     let isRequest: Bool
 
     init(_ event: [String: Any], isRequest: Bool = false) {
@@ -95,13 +98,15 @@ private struct AttentionTool: Hashable {
         let input = event["tool_input"] as? [String: Any]
         inputDigest = input.flatMap(canonicalDigest)
         coreDigest = input.flatMap { canonicalDigest($0.filter { !Self.requestOnlyKeys.contains($0.key) }) }
+        hasRequestOnlyKeys = input?.keys.contains { Self.requestOnlyKeys.contains($0) } == true
         self.isRequest = isRequest
     }
 
     func matchesInput(of other: AttentionTool) -> Bool {
-        let crossing = isRequest != other.isRequest
-        let mine = crossing ? coreDigest : inputDigest
-        let theirs = crossing ? other.coreDigest : other.inputDigest
+        let toolSide = isRequest ? other : self
+        let ignoreRequestKeys = isRequest != other.isRequest && !toolSide.hasRequestOnlyKeys
+        let mine = ignoreRequestKeys ? coreDigest : inputDigest
+        let theirs = ignoreRequestKeys ? other.coreDigest : other.inputDigest
         return (name.isEmpty || other.name.isEmpty || name == other.name)
             && (mine == nil || theirs == nil || mine == theirs)
     }

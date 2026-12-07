@@ -112,4 +112,40 @@ private func request(_ command: String, agent: String? = nil) -> [String: Any] {
         s.apply("PostToolUse", tool("make", id: "a"), at: at(6))
         #expect(s.attention == nil)
     }
+
+    @Test func aRequestThatArrivesBeforeItsToolStartsClearsAtItsCompletion() {
+        var s = session("codex-early")
+        s.apply("PermissionRequest", request("swift build"), at: at(1))
+        #expect(s.phase == .attention)
+        s.apply("PreToolUse", tool("swift build", id: "c1"), at: at(2))
+        #expect(s.phase == .attention)
+
+        s.apply("PostToolUse", tool("swift build", id: "c1"), at: at(3))
+        #expect(s.phase == .working)
+        #expect(s.attention == nil)
+    }
+
+    /// Claude's tool events carry `description` too (Bash, Agent), and its request repeats it, so the
+    /// whole input still tells two calls that differ only by description apart.
+    @Test(arguments: [false, true])
+    func claudeCallsThatDifferOnlyByDescriptionKeepIndependentRequests(newestFirst: Bool) {
+        func call(_ description: String, id: String? = nil) -> [String: Any] {
+            var event: [String: Any] = ["tool_name": "Agent",
+                                        "tool_input": ["prompt": "check the build", "description": description]]
+            event["tool_use_id"] = id
+            return event
+        }
+        var s = session("claude-descriptions")
+        s.apply("PreToolUse", call("first", id: "a"), at: at(1))
+        s.apply("PreToolUse", call("second", id: "b"), at: at(2))
+        s.apply("PermissionRequest", call("first"), at: at(3))
+        s.apply("PermissionRequest", call("second"), at: at(4))
+
+        s.apply("PostToolUse", call(newestFirst ? "second" : "first", id: newestFirst ? "b" : "a"), at: at(5))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.detail == (newestFirst ? "first" : "second"))
+        s.apply("PostToolUse", call(newestFirst ? "first" : "second", id: newestFirst ? "a" : "b"), at: at(6))
+        #expect(s.phase == .working)
+        #expect(s.attention == nil)
+    }
 }
