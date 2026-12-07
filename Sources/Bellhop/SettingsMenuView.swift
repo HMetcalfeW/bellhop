@@ -117,7 +117,6 @@ struct SettingsHooksPage: View {
                     line(item, place: RowPlace(index, of: lines.count))
                 }
             }
-            SettingsGroupFooter(text: "Restart sessions that were open before the hooks were installed.")
         }
         .animation(reduceMotion ? nil : Motion.rowHover, value: model.confirmingHookOff)
     }
@@ -146,7 +145,9 @@ private struct HookRowView: View {
     let asking: Bool
 
     var body: some View {
-        let state = SystemRows.hookRow(agent: agent, model.systemState)
+        let system = model.systemState
+        let state = SystemRows.hookRow(agent: agent, system)
+        let activity = SystemRows.hookActivity(agent: agent, system, received: model.liveHookAgents().contains(agent))
         // The pointer never lights a Hooks row; only the keyboard's highlight does.
         let hot = model.keyFocus == .toggleHook(agent)
         SettingsRow(height: 48, place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.tileEdge) {
@@ -154,6 +155,9 @@ private struct HookRowView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(agent.name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
                 status(state, hot: hot)
+                if let activity {
+                    Text(activity).font(.system(size: 10)).foregroundStyle(Theme.text3).lineLimit(1)
+                }
             }
             .padding(.leading, 12)
             Spacer(minLength: 12)
@@ -249,7 +253,7 @@ private struct HookQuestionView: View {
 
 // MARK: - General
 
-/// Four switches, the Usage group, then the hot key, which is shown and not editable.
+/// Four switches, the Usage group, then the global shortcuts: the hot key is shown and not editable.
 struct SettingsGeneralPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -266,8 +270,11 @@ struct SettingsGeneralPage: View {
             }
             usageGroup(state).padding(.top, groupGap)
             VStack(spacing: 0) {
-                hotKeyRow
-                SettingsGroupFooter(text: "Opens and closes the island from any app.")
+                openIslandRow
+                waitingShortcutRow(state.shortcuts.waiting)
+                SettingsGroupFooter(text: state.shortcuts.openIslandAvailable
+                                    ? "Keyboard shortcuts work from any app."
+                                    : "The Open island shortcut is unavailable.")
             }
             .padding(.top, groupGap)
         }
@@ -309,19 +316,90 @@ struct SettingsGeneralPage: View {
         if enabled { row.settingsTarget(action) } else { row }
     }
 
-    private var hotKeyRow: some View {
-        SettingsRow {
-            Text("Hot key").font(.system(size: 13)).foregroundStyle(Theme.text1)
+    private var openIslandRow: some View {
+        SettingsRow(place: .first) {
+            Text("Open island").font(.system(size: 13)).foregroundStyle(Theme.text1)
             Spacer(minLength: 12)
+            ShortcutCaps(combination: HotKeyCombination(keyCode: HotKey.keyCode, modifiers: HotKey.modifiers))
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Open island")
+        .accessibilityValue(SystemRows.hotKeyAccessibilityLabel())
+    }
+
+    private func waitingShortcutRow(_ shortcut: WaitingShortcut) -> some View {
+        let action = SettingsAction.openWaitingShortcut
+        return SettingsRow(place: .last, hot: ui.isHot(action)) {
+            Text("Jump to next waiting session").font(.system(size: 13)).foregroundStyle(Theme.text1)
+            Spacer(minLength: 12)
+            ShortcutCaps(combination: shortcut.combination)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(Theme.text3)
+                .padding(.leading, 8)
+                .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .accessibilityLabel("Jump to next waiting session")
+        .accessibilityValue(SystemRows.shortcutAccessibilityLabel(shortcut))
+        .settingsTarget(action)
+    }
+}
+
+struct SettingsWaitingShortcutPage: View {
+    let model: SettingsModel
+    let ui: IslandUI
+
+    var body: some View {
+        let state = model.systemState.shortcuts
+        let options = WaitingShortcut.allCases
+        MenuPage {
+            VStack(spacing: 0) {
+                ForEach(Array(options.enumerated()), id: \.element) { index, option in
+                    shortcutRow(option, selected: option == state.waiting, place: RowPlace(index, of: options.count))
+                }
+            }
+            if let unavailable = state.unavailable {
+                SettingsGroupFooter(text: "\(SystemRows.shortcutAccessibilityLabel(unavailable)) is unavailable. Choose another shortcut or try again.")
+            } else {
+                SettingsGroupFooter(text: "Press again to jump to the next live session that needs your input.")
+            }
+        }
+    }
+
+    private func shortcutRow(_ shortcut: WaitingShortcut, selected: Bool, place: RowPlace) -> some View {
+        let action = SettingsAction.setWaitingShortcut(shortcut)
+        return SettingsRow(place: place, hot: ui.isHot(action)) {
+            ShortcutCaps(combination: shortcut.combination)
+            Spacer(minLength: 12)
+            if selected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Theme.text1)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+        .accessibilityLabel(SystemRows.shortcutAccessibilityLabel(shortcut))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .settingsTarget(action)
+    }
+}
+
+private struct ShortcutCaps: View {
+    let combination: HotKeyCombination?
+
+    var body: some View {
+        if let combination {
             HStack(spacing: 4) {
-                ForEach(Array(SystemRows.hotKeyCaps().enumerated()), id: \.offset) { _, key in
+                let caps = SystemRows.hotKeyCaps(keyCode: combination.keyCode, modifiers: combination.modifiers)
+                ForEach(Array(caps.enumerated()), id: \.offset) { _, key in
                     SettingsKeyCap(key: key)
                 }
             }
+        } else {
+            Text("Off").font(.system(size: 13)).foregroundStyle(Theme.text2)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Hot key")
-        .accessibilityValue(SystemRows.hotKeyAccessibilityLabel())
     }
 }
 

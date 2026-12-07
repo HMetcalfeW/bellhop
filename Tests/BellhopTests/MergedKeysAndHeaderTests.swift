@@ -119,12 +119,19 @@ import Testing
 
     @Test func aPointerOverARowHoversItAndModifiedKeysDoNotMoveOrActivateIt() throws {
         let rig = Rig()
-        func rowRect() -> CGRect? { rig.c.ui.targets.first { $0.target == .jump("only") }?.rect }
-        let deadline = Date().addingTimeInterval(3)
-        while rowRect() == nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-        let row = try #require(rowRect())
-        let frame = rig.panel.frame
-        rig.c.pointerLocation = { NSPoint(x: frame.minX + row.midX, y: frame.maxY - row.midY) }
+        rig.c.set(.expanded)
+        let panelSize = Metrics.panelSize(notch: rig.c.ui.notch)
+        rig.panel.setFrame(NSRect(origin: rig.panel.frame.origin, size: panelSize), display: true)
+        let host = try #require(rig.panel.contentView as? IslandHostingView)
+        // Mount at the final panel size so the first target frames match the visible list.
+        host.rootView = AnyView(host.rootView.id("pointer-test"))
+        host.layoutSubtreeIfNeeded()
+        let row = try #require(rig.c.ui.targets.first { $0.target == .jump("only") }?.rect)
+        let visibleRow = row.intersection(try #require(rig.c.ui.listRegion))
+        try #require(!visibleRow.isEmpty)
+        let local = NSPoint(x: visibleRow.midX, y: host.isFlipped ? visibleRow.midY : host.bounds.height - visibleRow.midY)
+        let pointer = rig.panel.convertPoint(toScreen: host.convert(local, to: nil))
+        rig.c.pointerLocation = { pointer }
         rig.c.refreshPointer()
         #expect(rig.c.ui.hovered == .jump("only"), "the pointer, not the keyboard, lit the row")
         for flags: NSEvent.ModifierFlags in [.command, .shift, .option] {

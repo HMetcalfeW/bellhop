@@ -394,7 +394,8 @@ private enum Files {
         }
         #expect(jumped?.id == "a")
         #expect(jumped?.originator == nil)
-        #expect(jumped?.origin == .cli)  // the terminal rule applies once the wait is over
+        #expect(jumped?.origin == .cli)
+        #expect(jumped?.jumpMetadataPending == true)
         jobs.forEach { $0() }  // a late fence must not jump a second time
         #expect(calls == 1)
     }
@@ -476,7 +477,7 @@ private enum Files {
 
     private func io(_ rec: JumpRecorder, found: CodexTerminals.Terminal?) -> JumpIO {
         var io = rec.io
-        io.locateCodex = { _, _, _, done in done(found) }
+        io.findLiveCodex = { _, done in done(found.map { .found($0, evidence: .exact) } ?? .missing) }
         return io
     }
 

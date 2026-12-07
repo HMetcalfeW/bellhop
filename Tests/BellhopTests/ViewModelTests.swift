@@ -428,8 +428,8 @@ import Testing
         #expect(nextFrame(after, frozen: frozen) == original)
         #expect(nextFrame(after, frozen: frozen).contains(pointer))
         #expect(Metrics.rowHeight(after[0], frozen: frozen) == 58)
-        #expect(Metrics.contentHeight(after, [], hooksInstalled: true, frozen: frozen)
-                == Metrics.contentHeight(before, [], hooksInstalled: true, frozen: frozen))
+        #expect(Metrics.contentHeight(after, [], frozen: frozen)
+                == Metrics.contentHeight(before, [], frozen: frozen))
         #expect(Metrics.rowHeight(after[0]) == 80)
         #expect(nextFrame(after, frozen: nil).minY > original.minY)
         #expect(!nextFrame(after, frozen: nil).contains(pointer))
@@ -466,7 +466,7 @@ import Testing
                 + [Metrics.historyRow + 3 * Metrics.historyRow]  // the toggle row heads the open history
             return Metrics.listPadTop + blocks.reduce(0, +) + CGFloat(blocks.count - 1) * Metrics.sectionGap + Metrics.listPadBottom
         }
-        let live = Metrics.contentHeight(list, hist, hooksInstalled: true, historyOpen: true)
+        let live = Metrics.contentHeight(list, hist, historyOpen: true)
         #expect(live == expected(Metrics.groups(list)))
         let literal: CGFloat = 4 + 106 + 104 + 84 + 120 + 18 + 6  // pad, four blocks, three gaps, pad
         #expect(live == literal)
@@ -477,15 +477,14 @@ import Testing
         frozenSource[2].phase = .working
         let frozen = FrozenOrder(Metrics.groups(frozenSource))
         let held = Metrics.groups(list, frozen: frozen)
-        let frozenHeight = Metrics.contentHeight(list, hist, hooksInstalled: true, historyOpen: true, frozen: frozen)
+        let frozenHeight = Metrics.contentHeight(list, hist, historyOpen: true, frozen: frozen)
         #expect(frozenHeight == expected(held, frozen: frozen))
         #expect(frozenHeight < live)  // one section header fewer: the frozen grouping is what is laid out
     }
 
     @Test func theEmptyStateAddsTheNoticeAndTheHooksRow() {
-        let base = Metrics.contentHeight([], [], hooksInstalled: true)
-        #expect(base == Metrics.listPadTop + Metrics.noticeRow + Metrics.listPadBottom)
-        #expect(Metrics.contentHeight([], [], hooksInstalled: false) == base + Metrics.hooksRow)
+        let base = Metrics.contentHeight([], [])
+        #expect(base == Metrics.listPadTop + Metrics.noticeRow + Metrics.hooksRow + Metrics.listPadBottom)
     }
 
     // MARK: Wings
@@ -579,10 +578,10 @@ import Testing
 
     @Test func showMoreAddsARowToTheContentHeight() {
         let six = entries(6)
-        let collapsed = Metrics.contentHeight([], six, hooksInstalled: true, historyOpen: true)
-        let five = Metrics.contentHeight([], Array(six.prefix(5)), hooksInstalled: true, historyOpen: true)
+        let collapsed = Metrics.contentHeight([], six, historyOpen: true)
+        let five = Metrics.contentHeight([], Array(six.prefix(5)), historyOpen: true)
         #expect(collapsed == five + Metrics.historyRow)
-        #expect(Metrics.contentHeight([], six, hooksInstalled: true, historyOpen: true, historyExpanded: true)
+        #expect(Metrics.contentHeight([], six, historyOpen: true, historyExpanded: true)
                 == five + Metrics.historyRow)
     }
 
@@ -592,31 +591,31 @@ import Testing
 
     @Test func hiddenHistoryCostsOneToggleRowWhateverItsLength() {
         let ss = live(1)
-        let none = Metrics.contentHeight(ss, [], hooksInstalled: true)
+        let none = Metrics.contentHeight(ss, [])
         for n in [1, 5, 6, 30] {
-            let hidden = Metrics.contentHeight(ss, entries(n), hooksInstalled: true)
+            let hidden = Metrics.contentHeight(ss, entries(n))
             #expect(hidden == none + Metrics.sectionGap + Metrics.historyRow, "\(n) entries")
         }
     }
 
     @Test func noHistoryMeansNoToggleRowOpenOrShut() {
         let ss = live(1)
-        let none = Metrics.contentHeight(ss, [], hooksInstalled: true)
-        #expect(Metrics.contentHeight(ss, [], hooksInstalled: true, historyOpen: true) == none)
+        let none = Metrics.contentHeight(ss, [])
+        #expect(Metrics.contentHeight(ss, [], historyOpen: true) == none)
     }
 
     @Test func openHistoryAddsItsRowsBelowTheToggle() {
         let ss = live(1)
-        let hidden = Metrics.contentHeight(ss, entries(3), hooksInstalled: true)
-        let open = Metrics.contentHeight(ss, entries(3), hooksInstalled: true, historyOpen: true)
+        let hidden = Metrics.contentHeight(ss, entries(3))
+        let open = Metrics.contentHeight(ss, entries(3), historyOpen: true)
         #expect(open == hidden + 3 * Metrics.historyRow)
     }
 
     @Test func theEmptyStateCarriesItsOwnButtonSoHiddenHistoryAddsNoRow() {
-        let bare = Metrics.contentHeight([], [], hooksInstalled: true)
-        #expect(Metrics.contentHeight([], entries(3), hooksInstalled: true) == bare)
+        let bare = Metrics.contentHeight([], [])
+        #expect(Metrics.contentHeight([], entries(3)) == bare)
         // Open, the section header and the rows follow the empty line.
-        #expect(Metrics.contentHeight([], entries(3), hooksInstalled: true, historyOpen: true)
+        #expect(Metrics.contentHeight([], entries(3), historyOpen: true)
                 == bare + Metrics.sectionGap + Metrics.sectionHeader + 3 * Metrics.historyRow)
     }
 
@@ -755,7 +754,7 @@ import Testing
     @Test func theDemoExpandedContentFitsTheListCap() {
         let store = Snapshot.demoStore()
         let hist = Metrics.historyShown(HistoryStore(preview: Array(Snapshot.demoHistory().prefix(5))), store.ordered)
-        let height = Metrics.contentHeight(store.ordered, hist, hooksInstalled: true)
+        let height = Metrics.contentHeight(store.ordered, hist)
         #expect(height <= Metrics.maxList)
     }
 
