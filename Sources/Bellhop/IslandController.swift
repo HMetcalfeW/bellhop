@@ -404,21 +404,14 @@ final class IslandController: NSObject {
 
     /// The panel is created at one size and never resized; only a screen change moves it.
     private func layout() {
-        let screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
-        let f = screen.frame
-        if screen.safeAreaInsets.top > 0,
-           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-            let width = f.width - left.width - right.width
-            ui.notch = CGSize(width: width, height: screen.safeAreaInsets.top)
-            ui.hasNotch = true
-            centerX = f.minX + left.width + width / 2
-        } else {
-            // No notch (external display): draw a slim pill of menu-bar height.
-            ui.notch = CGSize(width: 180, height: max(24, f.maxY - screen.visibleFrame.maxY))
-            ui.hasNotch = false
-            centerX = f.midX
-        }
-        screenTop = f.maxY
+        let displays = NSScreen.screens.map(DisplayInfo.init)
+        // No display at all (every one asleep or unplugged): keep where the island is.
+        guard let index = DisplayGeometry.chooseScreen(screens: displays) else { return }
+        let placement = DisplayGeometry.placement(on: displays[index])
+        ui.notch = placement.notch
+        ui.hasNotch = placement.hasNotch
+        centerX = placement.centerX
+        screenTop = placement.top
         let size = Metrics.panelSize(notch: ui.notch)
         panel.setFrame(
             NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height),

@@ -277,6 +277,7 @@ enum Metrics {
         let n = ui.notch
         switch m {
         case .collapsed:
+            if !ui.hasNotch { return CGSize(width: pillWidth(ss, quiet: RowText.isQuiet(ss, now: now)), height: n.height) }
             if ss.isEmpty || RowText.isQuiet(ss, now: now) { return CGSize(width: n.width, height: n.height) }
             return CGSize(width: n.width + 2 * wing, height: n.height)
         case .peek:
@@ -386,9 +387,12 @@ struct IslandView: View {
         // Hover is acknowledged by drawing the shape wider; layout and the hit rect stay put.
         // The collapsed island is also drawn a hair wider than the hardware, so no seam of menu bar
         // shows between it and the notch's edge.
-        let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : Motion.notchBleed) : 0
+        // With no camera housing there is no seam to hide.
+        let grow = mode == .collapsed ? (ui.hovering ? Motion.hoverGrow : (ui.hasNotch ? Motion.notchBleed : 0)) : 0
         let animate = !snapshot && !reduceMotion && !ui.occluded
         let quiet = RowText.isQuiet(sessions, now: now)
+        // The idle pill under a plain menu bar is dimmed until the pointer is on it.
+        let dimmed = !ui.hasNotch && mode == .collapsed && (sessions.isEmpty || quiet) && !ui.hovering
 
         return content(mode, sessions, hist, quiet: quiet, now: now)
             .frame(width: size.width, height: size.height, alignment: .top)
@@ -399,6 +403,7 @@ struct IslandView: View {
             // The shadow is drawn on the flattened island, so a white tile is not shadowed under its own glyph.
             .compositingGroup()
             .shadow(color: .black.opacity(mode == .collapsed ? 0 : 0.55), radius: Metrics.shadowRadius, y: Metrics.shadowY)
+            .opacity(dimmed ? Metrics.idlePillOpacity : 1)
             .animation(spring, value: mode)
             .animation(spring, value: size)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
