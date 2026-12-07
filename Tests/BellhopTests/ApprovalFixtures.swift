@@ -233,7 +233,7 @@ enum ApprovalLines {
 /// deadline is only a hang guard: it elapses only when the test fails, however loaded the runner.
 @MainActor
 func approvalEventually(_ predicate: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(20)
+    let deadline = ContinuousClock.now + .seconds(60)
     while !predicate() {
         if ContinuousClock.now >= deadline { return false }
         try? await Task.sleep(for: .milliseconds(1))

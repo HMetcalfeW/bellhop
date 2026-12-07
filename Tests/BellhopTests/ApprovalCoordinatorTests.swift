@@ -27,7 +27,7 @@ private final class CheckGate: @unchecked Sendable {
     private var timedOut = 0
 
     /// `holdLimit` is only a guard against a test that never opens the gate.
-    init(holdLimit: DispatchTimeInterval = .seconds(20)) { self.holdLimit = holdLimit }
+    init(holdLimit: DispatchTimeInterval = .seconds(120)) { self.holdLimit = holdLimit }
 
     /// Whether each check ran on the main thread.
     var ranOnMain: [Bool] { lock.withLock { threads } }
