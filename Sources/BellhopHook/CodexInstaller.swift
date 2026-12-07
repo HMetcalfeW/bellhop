@@ -136,12 +136,14 @@ enum CodexInstaller {
     static func install() -> Int32 {
         guard let existing = load() else { return unparseable() }
         var doc = existing
-        let stripped = Installer.strippingOurs(existing["hooks"] as? [String: Any] ?? [:], arguments: "codex")
-        let appended = Installer.appendingOurs(to: stripped, events: events, command: Installer.command(arguments: "codex"))
-        // An existing phone-approval entry stays, last, so re-adding our group does not move it. One
-        // in an older command form is rewritten in place of the old one, so Codex trusts the new one.
-        let refreshed = Installer.refreshingApproval(appended, argument: awaitArgument, timeout: awaitTimeout)
-        doc["hooks"] = Installer.movingAwaitLast(refreshed, argument: awaitArgument)
+        // Bellhop's entries are rewritten where they stand, so a hook of the user's after one keeps
+        // its position and its trust. An event with none gets a new group at the end.
+        let set = Installer.settingOurs(
+            in: existing["hooks"] as? [String: Any] ?? [:], events: events, command: Installer.command(arguments: "codex"),
+            arguments: "codex")
+        // An existing phone-approval entry stays where it is, last in an event that just got a group.
+        let refreshed = Installer.refreshingApproval(set.hooks, argument: awaitArgument, timeout: awaitTimeout)
+        doc["hooks"] = Installer.movingAwaitLast(refreshed, argument: awaitArgument, in: set.appended)
         guard write(doc, over: existing) else { return 5 }
         print("Installed Bellhop hooks for \(events.count) Codex events → \(Installer.hookPath)")
 
@@ -161,11 +163,9 @@ enum CodexInstaller {
             print("No Bellhop hooks in \(hooksURL.path)")
             return 0
         }
-        var doc = existing
-        doc["hooks"] = stripped
-        guard write(doc, over: existing) else { return 5 }
-        print("Removed Bellhop hooks from \(hooksURL.path)")
-        return 0
+        return writeRemoval(existing, stripped, forgetRemoved: false, done: "Removed Bellhop hooks from \(hooksURL.path)",
+                            removing: { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) },
+                            isRemoved: \.isOursToRemove)
     }
 
     /// The Codex part of `bellhop-hook uninstall-all`: takes Bellhop's entries out of hooks.json
@@ -181,24 +181,59 @@ enum CodexInstaller {
             print("No Bellhop hooks in \(hooksURL.path)")
             return 0
         }
-        let codex = findCodex()
-        let keys = codex.flatMap { try? CodexRPC.keysToRemove(codex: $0, home: codexHome) }
+        return writeRemoval(existing, stripped, forgetRemoved: true, done: "Removed Bellhop hooks from \(hooksURL.path)",
+                            removing: { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) },
+                            isRemoved: \.isOursToRemove)
+    }
+
+    /// Writes hooks.json without the entries `removing` selects, then keeps Codex's trust right.
+    /// Codex keys trust by position, so a hook of the user's after a removed one gets a new key and
+    /// would read as modified: its trust, if it had any, is written under the new key and the old
+    /// key is deleted; a hook that was not trusted stays untrusted. `forgetRemoved` also deletes the
+    /// trust of the removed hooks. Codex is asked only when one of those two applies. Whatever it
+    /// cannot do is said, with the hooks that will need a review. 0, or 5 when hooks.json is not writable.
+    private static func writeRemoval(
+        _ existing: [String: Any], _ stripped: [String: Any], forgetRemoved: Bool, done: String,
+        removing: (Any) -> Bool, isRemoved: (CodexHook) -> Bool
+    ) -> Int32 {
+        let moved = Installer.movedHooks(from: existing["hooks"] as? [String: Any] ?? [:], to: stripped, removing: removing)
+        let needsCodex = forgetRemoved || !moved.isEmpty
+        let codex = needsCodex ? findCodex() : nil
+        let before = codex.flatMap { try? CodexRPC.allHooks(codex: $0, home: codexHome) }
         var doc = existing
         doc["hooks"] = stripped
         guard write(doc, over: existing) else { return 5 }
-        print("Removed Bellhop hooks from \(hooksURL.path)")
+        print(done)
+        guard needsCodex else { return 0 }
 
-        guard let codex, let keys else {
-            print("Codex's trust of the hooks was left in \(configURL.path): codex was not found or did not answer")
+        guard let codex, let before else {
+            print("Codex's trust was left in \(configURL.path): codex was not found or did not answer")
+            reportReview(moved.map { ($0.event, $0.command) })
             return 0
         }
         do {
-            try CodexRPC.forgetTrust(keys: keys, codex: codex, home: codexHome, config: configURL)
-            print("Removed Codex's trust of \(keys.count) Bellhop hooks from \(configURL.path)")
+            let plan = TrustPlan(before: before, after: try CodexRPC.allHooks(codex: codex, home: codexHome),
+                                 isRemoved: isRemoved, forgetRemoved: forgetRemoved)
+            try CodexRPC.apply(plan, codex: codex, home: codexHome, config: configURL)
+            if forgetRemoved { print("Removed Codex's trust of \(plan.removedCount) Bellhop hooks from \(configURL.path)") }
+            if !plan.carry.isEmpty { print("Kept Codex's trust of \(plan.carry.count) of your hooks that moved up") }
+            reportReview(plan.unmatched.map { ($0.event, $0.command) })
         } catch {
-            print("Codex's trust of the hooks was left in \(configURL.path): \(error)")
+            print("Codex's trust was left in \(configURL.path): \(error)")
+            reportReview(moved.map { ($0.event, $0.command) })
         }
         return 0
+    }
+
+    /// Says which hooks of the user's Codex will ask to review again, because their trust could not be carried.
+    private static func reportReview(_ hooks: [(event: String, command: String)]) {
+        guard !hooks.isEmpty else { return }
+        print("Codex will ask you to review \(hooks.count) of your hooks again, because they moved:")
+        for hook in hooks.prefix(5) {
+            let text = hook.command.count > 60 ? String(hook.command.prefix(60)) + "…" : hook.command
+            print("  \(hook.event): \(text)")
+        }
+        if hooks.count > 5 { print("  and \(hooks.count - 5) more") }
     }
 
     /// `bellhop-hook approve-install codex`: adds the `codex-await` entry (timeout 140), then has
@@ -228,11 +263,10 @@ enum CodexInstaller {
             print("No phone approval hook in \(hooksURL.path)")
             return 0
         }
-        var doc = existing
-        doc["hooks"] = stripped
-        guard write(doc, over: existing) else { return 5 }
-        print("Removed the phone approval hook from \(hooksURL.path)")
-        return 0
+        return writeRemoval(existing, stripped, forgetRemoved: false,
+                            done: "Removed the phone approval hook from \(hooksURL.path)",
+                            removing: { Installer.isAwaitEntry($0, argument: awaitArgument) },
+                            isRemoved: { Installer.isAwaitEntry(["command": $0.command], argument: awaitArgument) })
     }
 
     /// The exit code `evaluate` gives (2 untrusted, 3 restart a running host, 4 trust unknown,

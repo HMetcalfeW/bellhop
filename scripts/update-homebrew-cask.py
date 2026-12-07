@@ -85,7 +85,10 @@ def generate(archive, tap):
               must_succeed: false,
             }}
 
-  zap trash: "~/Library/Application Support/Bellhop"
+  zap trash: [
+    "~/Library/Application Support/Bellhop",
+    "~/Library/Preferences/dev.bellhop.app.plist",
+  ]
 
   caveats <<~EOS
     Open Bellhop (open -a Bellhop), then click Connect in the island at the

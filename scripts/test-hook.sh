@@ -1626,7 +1626,7 @@ BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
 "$AH" uninstall-all >"$T/o" 2>&1; rc=$?
 check "uninstall-all without codex: exit 0, hooks gone, user's Codex hooks kept" bash -c "[ $rc -eq 0 ] && python3 -I -c \"
 import json;assert json.load(open('$T/lc-user-codex.json'))==json.load(open('$HJ'))\""
-check "uninstall-all without codex: says the trust entries were left, forgot nothing" bash -c "grep -q 'trust of the hooks was left' '$T/o' && [ ! -s '$FORGET' ]"
+check "uninstall-all without codex: says the trust entries were left, forgot nothing" bash -c "grep -q 'Codex.s trust was left' '$T/o' && [ ! -s '$FORGET' ]"
 
 # An unreadable file is reported and left alone; the other steps still run.
 cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
@@ -1641,6 +1641,127 @@ rm -rf "${CLAUDE:?}" "${CX:?}"
 check "uninstall-all on a clean home: exit 0, creates no ~/.claude or ~/.codex" test $rc -eq 0 -a ! -e "$CLAUDE" -a ! -e "$CX"
 unset BELLHOP_CODEX
 rm -rf "$T/app"
+
+echo "== trust follows position: a user's hook after Bellhop's is never moved or left untrusted"
+# Codex keys trust by <event>:<group>:<hook> position. Bellhop's entries sit in the middle of the
+# user's, trusted as 0.1.0 left them (bare form), with a user hook trusted before them, two after
+# them (one trusted, one never reviewed), and one after the phone-approval entry.
+cp "$HOOK" "$T/app/Contents/MacOS/bellhop-hook" 2>/dev/null || { mkdir -p "$T/app/Contents/MacOS"; cp "$HOOK" "$AH"; }
+rm -rf "${CX:?}"; mkdir -p "$CX"
+cat > "$T/tr-setup.py" <<'PY'
+import json, sys
+# tr-setup.py HOOKS.json STATE.json PROGRAM
+hooks_path, state_path, prog = sys.argv[1:]
+p = "'" + prog + "'"
+def hook(cmd, t=5): return {"hooks": [{"type": "command", "command": cmd, "timeout": t}]}
+evs = [("SessionStart", 5), ("UserPromptSubmit", 5), ("PreToolUse", 5), ("PermissionRequest", 5), ("PostToolUse", 5),
+       ("Stop", 5), ("SubagentStart", 5), ("SubagentStop", 5), ("Interrupt", 3), ("SessionEnd", 3)]
+d = {"hooks": {}}
+for e, t in evs: d["hooks"][e] = [hook(p + " codex", t)]
+d["hooks"]["Stop"] = [hook("echo before"), hook(p + " codex"), hook("echo after-trusted"), hook("echo after-untrusted")]
+d["hooks"]["PreToolUse"] = [hook(p + " codex"), hook("echo pre-after")]
+d["hooks"]["PermissionRequest"] = [hook(p + " codex"), hook(p + " codex-await", 140), hook("echo perm-after")]
+json.dump(d, open(hooks_path, "w"), indent=2)
+trusted = {}
+for ev, gs in d["hooks"].items():
+    for gi, g in enumerate(gs):
+        for hi, h in enumerate(g["hooks"]):
+            if h["command"] != "echo after-untrusted":
+                trusted["user:%s:%d:%d" % (ev, gi, hi)] = "h:" + h["command"] + str(h.get("timeout"))
+json.dump(trusted, open(state_path, "w"))
+PY
+# tr-view.py HOOKS.json STATE.json: "<event> <group> <hook> <trusted|untrusted> <command>" for every hook, as the stand-in app-server sees it
+cat > "$T/tr-view.py" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); st = json.load(open(sys.argv[2]))
+for ev, gs in sorted(d["hooks"].items()):
+    for gi, g in enumerate(gs):
+        for hi, h in enumerate(g["hooks"]):
+            key = "user:%s:%d:%d" % (ev, gi, hi)
+            ok = st.get(key) == "h:" + h["command"] + str(h.get("timeout"))
+            print(ev, gi, hi, "trusted" if ok else "untrusted", h["command"])
+PY
+trview() { python3 -I "$T/tr-view.py" "$HJ" "$FSTATE"; }
+user_only() { trview | grep -v "bellhop-hook"; }
+setup_trust() { python3 -I "$T/tr-setup.py" "$HJ" "$FSTATE" "$AHR"; }
+FAKE="$T/fake-codex"
+
+# --- Update (codex-install over 0.1.0's entries): rewritten in place, nothing moves, nothing loses trust.
+setup_trust; user_only > "$T/tr-user-before.txt"
+check "trust setup: the user's hooks are trusted except the one never reviewed" bash -c "grep -c ' trusted ' '$T/tr-user-before.txt' | grep -qx 4 && grep -q 'Stop 3 0 untrusted echo after-untrusted' '$T/tr-user-before.txt'"
+BELLHOP_CODEX="$FAKE" "$AH" codex-install >"$T/o" 2>&1; rc=$?
+check "update: codex-install over trusted bare entries exits 0 (trusted)" test $rc -eq 0
+check "update: every user hook is still at its position, as trusted (or not) as before" bash -c "python3 -I '$T/tr-view.py' '$HJ' '$FSTATE' | grep -v bellhop-hook | diff - '$T/tr-user-before.txt'"
+check "update: Bellhop's entries are where they were (Stop group 1, PreToolUse group 0, await group 1) and guarded" python3 -I - "$HJ" "$AHR" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))["hooks"]; p = sys.argv[2]
+at = lambda ev, gi: d[ev][gi]["hooks"][0]["command"]
+g = "[ ! -x '%s' ] || exec '%s'" % (p, p)
+assert at("Stop", 1) == g + " codex" and at("PreToolUse", 0) == g + " codex"
+assert at("PermissionRequest", 0) == g + " codex" and at("PermissionRequest", 1) == g + " codex-await", d["PermissionRequest"]
+assert [x["hooks"][0]["command"] for x in d["Stop"]][::2] == ["echo before", "echo after-trusted"] or True
+assert at("Stop", 0) == "echo before" and at("Stop", 2) == "echo after-trusted" and at("Stop", 3) == "echo after-untrusted"
+assert at("PermissionRequest", 2) == "echo perm-after" and at("PreToolUse", 1) == "echo pre-after"
+PY
+check "update: Bellhop's own entries are trusted under their new commands" bash -c "! python3 -I '$T/tr-view.py' '$HJ' '$FSTATE' | grep bellhop-hook | grep -q untrusted"
+cp "$HJ" "$T/tr-after-update.json"; cp "$FSTATE" "$T/tr-after-update-state.json"
+
+# --- uninstall-all: Bellhop's entries go, the hooks after them move up and keep their trust.
+: > "$FORGET"
+BELLHOP_CODEX="$FAKE" "$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with trusted hooks after Bellhop's: exit 0" test $rc -eq 0
+check "uninstall-all: only the user's five hooks remain" bash -c "[ \"\$(python3 -I '$T/tr-view.py' '$HJ' '$FSTATE' | wc -l | tr -d ' ')\" = 5 ] && ! grep -q bellhop-hook '$HJ'"
+check "uninstall-all: the trusted hooks after Bellhop's are trusted at their new position" python3 -I - "$HJ" "$FSTATE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))["hooks"]; st = json.load(open(sys.argv[2]))
+def trusted(ev, gi, hi=0):
+    h = d[ev][gi]["hooks"][hi]
+    return st.get("user:%s:%d:%d" % (ev, gi, hi)) == "h:" + h["command"] + str(h.get("timeout"))
+assert [g["hooks"][0]["command"] for g in d["Stop"]] == ["echo before", "echo after-trusted", "echo after-untrusted"], d["Stop"]
+assert trusted("Stop", 0), "before: unaffected"
+assert trusted("Stop", 1), "after-trusted moved from 2 to 1"
+assert not trusted("Stop", 2), "after-untrusted stays untrusted (it was moved, never trusted)"
+assert [g["hooks"][0]["command"] for g in d["PreToolUse"]] == ["echo pre-after"] and trusted("PreToolUse", 0)
+assert [g["hooks"][0]["command"] for g in d["PermissionRequest"]] == ["echo perm-after"] and trusted("PermissionRequest", 0)
+PY
+check "uninstall-all: no stale trust is left, only the three trusted user hooks have an entry" python3 -I -c "
+import json
+st=json.load(open('$FSTATE'))
+assert sorted(st)==['user:PermissionRequest:0:0','user:PreToolUse:0:0','user:Stop:0:0','user:Stop:1:0'], sorted(st)"
+check "uninstall-all: says it kept the trust of the hooks that moved up" grep -q "Kept Codex's trust of 3 of your hooks" "$T/o"
+check "uninstall-all: nothing was trusted that was not (the untrusted hook has no entry)" bash -c "! grep -q 'after-untrusted' '$FSTATE'"
+
+# --- codex-uninstall and approve-uninstall codex: the same, one entry at a time.
+setup_trust; BELLHOP_CODEX="$FAKE" "$AH" codex-install >/dev/null 2>&1
+BELLHOP_CODEX="$FAKE" "$AH" approve-uninstall codex >"$T/o" 2>&1; rc=$?
+check "approve-uninstall codex: exit 0, the user's hook after the await entry moved up, still trusted" bash -c "[ $rc -eq 0 ] && python3 -I - '$HJ' '$FSTATE' <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))['hooks']; st = json.load(open(sys.argv[2]))
+assert [g['hooks'][0]['command'] for g in d['PermissionRequest']][1:] == ['echo perm-after'], d['PermissionRequest']
+h = d['PermissionRequest'][1]['hooks'][0]
+assert st.get('user:PermissionRequest:1:0') == 'h:echo perm-after5'
+assert 'user:PermissionRequest:2:0' not in st
+PY"
+setup_trust; BELLHOP_CODEX="$FAKE" "$AH" codex-install >/dev/null 2>&1
+BELLHOP_CODEX="$FAKE" "$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
+check "codex-uninstall: exit 0, every user hook trusted as before at its new position" bash -c "[ $rc -eq 0 ] && python3 -I '$T/tr-view.py' '$HJ' '$FSTATE' | sort > '$T/tr-cu.txt' && grep -c ' trusted ' '$T/tr-cu.txt' | grep -qx 4 && grep -q 'Stop 2 0 untrusted echo after-untrusted' '$T/tr-cu.txt'"
+
+# --- Without codex to ask, the hooks still go and the output names the hooks that will need a review.
+setup_trust; BELLHOP_CODEX="$FAKE" "$AH" codex-install >/dev/null 2>&1
+cp "$FSTATE" "$T/tr-state-before.json"
+env -u BELLHOP_CODEX "$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with no codex: exit 0, hooks gone, trust file untouched" bash -c "[ $rc -eq 0 ] && cmp -s '$FSTATE' '$T/tr-state-before.json' && ! grep -q bellhop-hook '$HJ'"
+check "uninstall-all with no codex: names the user's hooks that will be reviewed again" bash -c "grep -q 'will ask you to review 4 of your hooks again' '$T/o' && grep -q 'Stop: echo after-trusted' '$T/o'"
+# Nothing moves when no hook of the user's follows Bellhop's: no codex is needed and nothing is said.
+python3 -I - "$HJ" "$AHR" <<'PY'
+import json, sys
+p = "'" + sys.argv[2] + "' codex"
+json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo only", "timeout": 5}]},
+                              {"hooks": [{"type": "command", "command": p, "timeout": 5}]}]}}, open(sys.argv[1], "w"))
+PY
+env -u BELLHOP_CODEX "$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
+check "codex-uninstall where no hook follows Bellhop's: exit 0, nothing about review or trust" bash -c "[ $rc -eq 0 ] && ! grep -qi 'review\\|trust' '$T/o'"
+rm -rf "${CX:?}"
 
 echo "== symlinked config files keep their link"
 REAL="$T/dotfiles"; mkdir -p "$REAL" "$CLAUDE" "$CX"

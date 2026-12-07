@@ -80,7 +80,10 @@ Path(sys.argv[1]).write_text('''cask "bellhop" do
               must_succeed: false,
             }}
 
-  zap trash: "~/Library/Application Support/Bellhop"
+  zap trash: [
+    "~/Library/Application Support/Bellhop",
+    "~/Library/Preferences/dev.bellhop.app.plist",
+  ]
 
   caveats <<~EOS
     Open Bellhop (open -a Bellhop), then click Connect in the island at the
@@ -99,7 +102,9 @@ grep -q '^  uninstall quit:   "dev.bellhop.app",$' "$cask"
 grep -qF '"#{appdir}/Bellhop.app/Contents/MacOS/bellhop-hook"],' "$cask"
 grep -qF 'uninstall-all' "$cask"
 grep -q 'must_succeed: false' "$cask"
-grep -qx '  zap trash: "~/Library/Application Support/Bellhop"' "$cask"
+grep -qx '    "~/Library/Application Support/Bellhop",' "$cask"
+grep -qx '    "~/Library/Preferences/dev.bellhop.app.plist",' "$cask"  # CFBundleIdentifier, where UserDefaults live
+[ "$(plutil -extract CFBundleIdentifier raw Resources/Info.plist)" = dev.bellhop.app ]
 grep -qF 'Open Bellhop (open -a Bellhop), then click Connect in the island at the' "$cask"
 ! grep -qi 'before uninstalling' "$cask"
 # Valid Ruby (the system ruby only parses it; the cask DSL is Homebrew's).

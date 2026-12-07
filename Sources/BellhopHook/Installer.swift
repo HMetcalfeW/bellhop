@@ -193,17 +193,85 @@ enum Installer {
         return hooks
     }
 
-    /// Appends one Bellhop group per event, after whatever groups the event already has.
-    static func appendingOurs(
-        to hooks: [String: Any], events: [(name: String, timeout: Int)], command: String
-    ) -> [String: Any] {
-        var hooks = hooks
+    /// `hooks` with `command` set as the entry `matching` selects, for each of `events`: an entry
+    /// that is already there is rewritten where it stands (same group, same place in it), so nothing
+    /// after it moves. Codex keys its trust by position, and a moved hook of the user's would be
+    /// untrusted. Only an event with no entry gets a new group, appended after the others. A second
+    /// entry in the same event is dropped, and an entry in an event not in `events` is removed.
+    /// `appended` names the events that got a new group.
+    static func settingEntries(
+        in hooks: [String: Any], events: [(name: String, timeout: Int)], command: String,
+        matching: (Any) -> Bool
+    ) -> (hooks: [String: Any], appended: [String]) {
+        let names = Set(events.map(\.name))
+        var result = strippingHooks(hooks.filter { !names.contains($0.key) }, where: matching)
+        var appended: [String] = []
         for event in events {
-            var groups = hooks[event.name] as? [Any] ?? []
-            groups.append(["hooks": [["type": "command", "command": command, "timeout": event.timeout]]])
-            hooks[event.name] = groups
+            var found = false
+            var groups: [Any] = []
+            for group in hooks[event.name] as? [Any] ?? [] {
+                guard var g = group as? [String: Any], let list = g["hooks"] as? [Any] else {
+                    groups.append(group)
+                    continue
+                }
+                var kept: [Any] = []
+                for hook in list {
+                    guard matching(hook) else {
+                        kept.append(hook)
+                        continue
+                    }
+                    if found { continue }
+                    found = true
+                    var entry = hook as? [String: Any] ?? [:]
+                    entry["type"] = "command"
+                    entry["command"] = command
+                    entry["timeout"] = event.timeout
+                    kept.append(entry)
+                }
+                if kept.isEmpty { continue }
+                g["hooks"] = kept
+                groups.append(g)
+            }
+            if !found {
+                groups.append(["hooks": [["type": "command", "command": command, "timeout": event.timeout]]])
+                appended.append(event.name)
+            }
+            result[event.name] = groups
         }
-        return hooks
+        return (result, appended)
+    }
+
+    /// Bellhop's fast-path entry for each of `events`, set in place (see `settingEntries`).
+    static func settingOurs(
+        in hooks: [String: Any], events: [(name: String, timeout: Int)], command: String, arguments: String = ""
+    ) -> (hooks: [String: Any], appended: [String]) {
+        settingEntries(in: hooks, events: events, command: command) { isOurs($0, arguments: arguments) }
+    }
+
+    /// The hooks of the user's, those `removing` does not select, that change place when `after`
+    /// replaces `before`: a group or hook that sat after a removed one moves up, and Codex, which
+    /// keys its trust by position, sees a new hook. Matched event by event in file order.
+    static func movedHooks(
+        from before: [String: Any], to after: [String: Any], removing: (Any) -> Bool
+    ) -> [(event: String, command: String)] {
+        func positions(_ groups: [Any], keeping: (Any) -> Bool) -> [(group: Int, hook: Int, command: String)] {
+            var found: [(Int, Int, String)] = []
+            for (g, group) in groups.enumerated() {
+                for (h, hook) in ((group as? [String: Any])?["hooks"] as? [Any] ?? []).enumerated() where keeping(hook) {
+                    found.append((g, h, (hook as? [String: Any])?["command"] as? String ?? ""))
+                }
+            }
+            return found
+        }
+        var moved: [(event: String, command: String)] = []
+        for (event, value) in before.sorted(by: { $0.key < $1.key }) {
+            let old = positions(value as? [Any] ?? []) { !removing($0) }
+            let new = positions(after[event] as? [Any] ?? []) { _ in true }
+            for (a, b) in zip(old, new) where a.group != b.group || a.hook != b.hook {
+                moved.append((event, a.command))
+            }
+        }
+        return moved
     }
 
     /// The events in `names` that have a Bellhop hook. With `exact`, only a hook whose command is
@@ -254,11 +322,12 @@ enum Installer {
             try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
 
-        // Take out any earlier Bellhop entries, keeping everything else.
-        var hooks = strippingOurs(settings["hooks"] as? [String: Any] ?? [:], awaitArgument: install ? nil : "await")
+        // Uninstall takes out Bellhop's entries, keeping everything else; install rewrites them in place.
+        var hooks = install ? settings["hooks"] as? [String: Any] ?? [:]
+            : strippingOurs(settings["hooks"] as? [String: Any] ?? [:], awaitArgument: "await")
 
         if install {
-            hooks = appendingOurs(to: hooks, events: events.map { ($0, 5) }, command: command())
+            hooks = settingOurs(in: hooks, events: events.map { ($0, 5) }, command: command()).hooks
             hooks = refreshingApproval(hooks, argument: "await", timeout: awaitTimeout)
         }
 
@@ -371,23 +440,26 @@ enum Installer {
         return stale ? approvalHooks(hooks, argument: argument, timeout: timeout, install: true) : hooks
     }
 
-    /// `hooks` with the one `argument` entry added (install) or removed. Nothing else changes: the
-    /// fast-path entries and the user's hooks stay as they were. When the entry is already right,
-    /// `hooks` comes back untouched, so a repeat run changes no bytes.
+    /// `hooks` with the one `argument` entry added (install; an existing one is rewritten in place)
+    /// or removed. Nothing else changes: the fast-path entries and the user's hooks stay as they
+    /// were. When the entry is already right, `hooks` comes back untouched, so a repeat run changes
+    /// no bytes.
     static func approvalHooks(_ hooks: [String: Any], argument: String, timeout: Int, install: Bool) -> [String: Any] {
         if install && awaitUpToDate(hooks, argument: argument, timeout: timeout) { return hooks }
-        let stripped = strippingHooks(hooks) { isAwaitEntry($0, argument: argument) }
-        guard install else { return stripped }
-        return appendingOurs(to: stripped, events: [("PermissionRequest", timeout)], command: command(arguments: argument))
+        guard install else { return strippingHooks(hooks) { isAwaitEntry($0, argument: argument) } }
+        return settingEntries(in: hooks, events: [("PermissionRequest", timeout)], command: command(arguments: argument)) {
+            isAwaitEntry($0, argument: argument)
+        }.hooks
     }
 
-    /// `hooks` with every group made only of `argument` entries moved after the event's other
-    /// groups, so an install of the fast path that re-appends its own group leaves the entry's
-    /// position (which Codex's trust may be keyed on) where it was.
-    static func movingAwaitLast(_ hooks: [String: Any], argument: String) -> [String: Any] {
+    /// `hooks` with every group made only of `argument` entries moved after the other groups of
+    /// the events in `events`: those that just got a new fast-path group of their own, which must
+    /// not land after the entry. Anywhere else a group stays where it is, because Codex's trust is
+    /// keyed on position.
+    static func movingAwaitLast(_ hooks: [String: Any], argument: String, in events: [String]) -> [String: Any] {
         var hooks = hooks
-        for (name, value) in hooks {
-            guard let groups = value as? [Any] else { continue }
+        for name in events {
+            guard let groups = hooks[name] as? [Any] else { continue }
             func onlyAwait(_ group: Any) -> Bool {
                 guard let list = (group as? [String: Any])?["hooks"] as? [Any], !list.isEmpty else { return false }
                 return list.allSatisfy { isAwaitEntry($0, argument: argument) }
