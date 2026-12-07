@@ -20,6 +20,7 @@ enum SettingsRoute: Equatable {
     case phoneAlerts(PhoneAlertAgent)
     case hooks
     case general
+    case waitingShortcut
     case about
     case picker(SoundSlot)
     case clip(SoundSlot)
@@ -29,7 +30,7 @@ enum SettingsRoute: Equatable {
         switch self {
         case .root: 1
         case .main, .phone, .hooks, .general, .about: 2
-        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts: 3
+        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut: 3
         case .clip: 4
         }
     }
@@ -53,7 +54,7 @@ extension RootRowKind {
 }
 
 enum SettingsAction: Hashable {
-    case open, back, toggleEnabled
+    case open, openHooks, back, toggleEnabled
     case editSlot(SoundSlot), playSlot(SoundSlot), resetSlot(SoundSlot)
     case tab(PickerTab)
     case choose(SoundChoice), clipTone(String), chooseFile, deleteClip(String)
@@ -67,6 +68,7 @@ enum SettingsAction: Hashable {
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage
+    case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
@@ -75,7 +77,7 @@ enum SettingsAction: Hashable {
     /// `.libraryAction` are rows.
     var inList: Bool {
         switch self {
-        case .choose, .clipTone, .chooseFile, .deleteClip,
+        case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
              .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction, .searchResult:
             true
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
@@ -83,7 +85,7 @@ enum SettingsAction: Hashable {
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
-             .openRepository, .quit:
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             false
         }
     }
@@ -104,9 +106,9 @@ enum SettingsAction: Hashable {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult,
              .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             true
-        case .open, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
+        case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .confirmHookOff, .cancelHookOff, .repairHook:
             false
@@ -116,7 +118,7 @@ enum SettingsAction: Hashable {
     /// The row opens a page or a list: Right performs it.
     var hasChevron: Bool {
         switch self {
-        case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist: true
+        case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
         case .phone(.setup), .phone(.subscription), .phone(.moments): true
         default: false
         }
@@ -128,8 +130,8 @@ enum SettingsLayout {
     static let compact: CGFloat = 216
     static let root: CGFloat = compact + SettingsMetrics.playRowHeight
     static let phonePairing: CGFloat = 256
-    /// General holds the Usage group as well as the four switches and the hot key.
-    static let general: CGFloat = 320
+    /// General holds the Usage group, the four switches, the hot key and the waiting-session shortcut row.
+    static let general: CGFloat = 320 + SettingsMetrics.rowHeight
     static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488
@@ -140,8 +142,8 @@ enum SettingsLayout {
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
         case .root, nil: root
-        case .hooks, .about, .phoneAlerts: compact
         case .general: general
+        case .hooks, .waitingShortcut, .about, .phoneAlerts: compact
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .clip: full

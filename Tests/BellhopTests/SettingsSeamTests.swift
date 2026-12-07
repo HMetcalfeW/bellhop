@@ -61,7 +61,7 @@ private let sampleActions: [SettingsAction] = [
 
 @Suite struct TargetInListTests {
     @Test func sessionRowsAreInTheList() {
-        for t in [IslandTarget.jump("a"), .resume("h"), .installHooks, .showMore, .historyToggle, .dismiss("a")] { #expect(t.inList) }
+        for t in [IslandTarget.jump("a"), .resume("h"), .settings(.openHooks), .showMore, .historyToggle, .dismiss("a")] { #expect(t.inList) }
     }
 
     @Test func theNotchTargetIsNot() {
@@ -113,7 +113,7 @@ private let sampleActions: [SettingsAction] = [
     @Test func settingsBodyIsTheExpandedWidthByNotchPlusThePagesHeight() {
         let routes: [(SettingsRoute?, CGFloat)] = [
             (.root, SettingsLayout.root), (.hooks, SettingsLayout.compact), (.general, SettingsLayout.general),
-            (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
+            (.waitingShortcut, SettingsLayout.compact), (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
             (.phone, SettingsLayout.compact), (.phoneAlerts(.claude), SettingsLayout.compact),
             (.phonePairing, SettingsLayout.phonePairing), (.phoneSubscription, SettingsLayout.phonePairing),
             (.picker(SoundSlot(bucket: "claude", moment: .attention)), SettingsLayout.full),
@@ -154,7 +154,6 @@ private let sampleActions: [SettingsAction] = [
                     }), ss)
                 let full = ui(n, settings: true)
                 full.historyExpanded = true
-                full.hooksInstalled = false
                 #expect(Metrics.bodySize(.expanded, full, ss, hist) == empty)
             }
         }
@@ -164,7 +163,7 @@ private let sampleActions: [SettingsAction] = [
         let n = notches[0]
         let ss = sessions(3).ordered
         let closed = Metrics.bodySize(.expanded, ui(n, settings: false), ss, [])
-        #expect(closed.height == n.height + Metrics.listHeight(ss, [], hooksInstalled: true) + Metrics.footer)
+        #expect(closed.height == n.height + Metrics.listHeight(ss, []) + Metrics.footer)
         #expect(closed != Metrics.bodySize(.expanded, ui(n, settings: true), ss, []))
     }
 

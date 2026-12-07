@@ -130,7 +130,7 @@ let processEnv = ProcessInfo.processInfo.environment
 var env: [String: String] = [:]
 for k in envKeys { if let v = processEnv[k], !v.isEmpty { env[k] = v } }
 
-let envelope: [String: Any] = [
+var envelope: [String: Any] = [
     "v": 1,
     "agent": agentName,
     "pid": Int(agentPid),
@@ -139,6 +139,7 @@ let envelope: [String: Any] = [
     "env": env,
     "event": payload,
 ]
+if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
 guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)

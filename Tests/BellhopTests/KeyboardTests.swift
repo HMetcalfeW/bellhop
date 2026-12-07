@@ -56,7 +56,7 @@ import Testing
     }
 
     @Test func jumpIndexBeyondTheRowCountIsIgnored() {
-        let order: [IslandTarget] = [.resume("h"), .jump("a"), .installHooks, .jump("b")]
+        let order: [IslandTarget] = [.resume("h"), .jump("a"), .settings(.openHooks), .jump("b")]
         #expect(KeyPolicy.jumpTarget(index: 0, order: order) == .jump("a"))  // live rows only
         #expect(KeyPolicy.jumpTarget(index: 1, order: order) == .jump("b"))
         #expect(KeyPolicy.jumpTarget(index: 2, order: order) == nil)
@@ -94,7 +94,7 @@ import Testing
     @Test func aTargetNamesItsSession() {
         #expect(IslandTarget.jump("a").sessionID == "a")
         #expect(IslandTarget.dismiss("b").sessionID == "b")
-        for t in [IslandTarget.open, .resume("a"), .historyToggle, .showMore, .installHooks, .settings(.open)] {
+        for t in [IslandTarget.open, .resume("a"), .historyToggle, .showMore, .settings(.openHooks), .settings(.open)] {
             #expect(t.sessionID == nil)
         }
     }
@@ -703,9 +703,10 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         rig.controller.jump(liveSession("s1"))
         await rig.turn()
         try #require(rig.resumeCompletions.value.count == 1)
-        try #require(rig.jumpCompletions.value.count == 1)
+        #expect(rig.jumpCompletions.value.isEmpty)
         rig.resumeCompletions.value[0](.terminalLaunchFailed)
         #expect(rig.controller.ui.jumpRecovery == nil)
+        try #require(rig.jumpCompletions.value.count == 1)
         rig.jumpCompletions.value[0](.tabUnavailable)
         #expect(rig.controller.ui.jumpRecovery?.sessionID == "s1")
         #expect(rig.controller.ui.jumpRecovery?.isRecent == false)
@@ -739,9 +740,10 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         try #require(rig.closedResumeCompletions.value.count == 1)
         rig.controller.perform(.resume(entry.id))
         await rig.turn()
-        try #require(rig.resumeCompletions.value.count == 1)
+        #expect(rig.resumeCompletions.value.isEmpty)
         rig.closedResumeCompletions.value[0](.terminalLaunchFailed)
         #expect(rig.controller.ui.jumpRecovery == nil)
+        try #require(rig.resumeCompletions.value.count == 1)
         rig.resumeCompletions.value[0](.automationDenied)
         #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
         #expect(rig.controller.ui.jumpRecovery?.issue == .automationDenied)
@@ -764,10 +766,12 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         await rig.turn()
         rig.controller.perform(.resume(entry.id))
         await rig.turn()
-        try #require(rig.resumeCompletions.value.count == 1)
+        #expect(rig.resumeCompletions.value.isEmpty)
         try #require(rig.jumpCompletions.value.count == 1)
-        rig.resumeCompletions.value[0](.terminalLaunchFailed)
         rig.jumpCompletions.value[0](.tabUnavailable)
+        #expect(rig.controller.ui.jumpRecovery == nil)
+        try #require(rig.resumeCompletions.value.count == 1)
+        rig.resumeCompletions.value[0](.terminalLaunchFailed)
         #expect(rig.controller.ui.jumpRecovery?.sessionID == entry.id)
         #expect(rig.controller.ui.jumpRecovery?.issue == .terminalLaunchFailed)
     }
@@ -782,7 +786,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func installHooksReturnsBeforeTheRunEnds() {
         let rig = Rig()
-        rig.controller.installHooks()
+        rig.controller.runHook(.claude, .installing)
         #expect(rig.hookRuns.value == ["install"])
         #expect(rig.pendingHookCompletions.value.count == 1, "completion is the caller's later turn, not a wait")
         rig.pendingHookCompletions.value.forEach { $0() }
@@ -882,7 +886,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         let remove = try #require(menu.item(withTitle: "Remove Claude Code Hooks"))
         remove.isEnabled = true
         _ = (remove.target as AnyObject).perform(remove.action!, with: remove)
-        #expect(rig.hookRuns.value == ["uninstall"])
+        #expect(rig.hookRuns.value == ["status", "uninstall"])
     }
 
     @Test func settingsIsAnInertClickTargetNeverACloseOrToggle() {

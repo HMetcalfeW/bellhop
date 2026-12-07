@@ -40,6 +40,141 @@ import Testing
         #expect(throws: TaskLaunch.Failure.unavailable) { try spec.publish(in: link) }
     }
 
+    @Test func receiptCanOnlyBeWrittenOnceAndCannotBeRecreated() throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let spec = TaskLaunch(harness: .claude, cwd: dir.path, prompt: "A private draft")
+        let launch = dir.appendingPathComponent("launch")
+        let id = try spec.publish(in: launch)
+        let receipt = launch.appendingPathComponent("\(id.uuidString).receipt")
+        #expect(permissions(receipt) == 0o600)
+        #expect(TaskLaunch.takeReceipt(for: id, in: launch) == nil)
+        _ = try TaskLaunch.consume(id, in: launch)
+        TaskLaunch.acknowledge(.started, for: id, in: launch)
+        TaskLaunch.acknowledge(.folder, for: id, in: launch)
+        #expect(try String(contentsOf: receipt, encoding: .utf8) == "started")
+        #expect(TaskLaunch.takeReceipt(for: id, in: launch) == .started)
+        TaskLaunch.acknowledge(.started, for: id, in: launch)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
+    }
+
+    @Test func receiptRejectsSymlinksAndUnsafeModesAndExpiresWithRequest() throws {
+        let dir = try scratch()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        let spec = TaskLaunch(harness: .claude, cwd: dir.path, prompt: "hello")
+        let launch = dir.appendingPathComponent("launch")
+        let id = try spec.publish(in: launch)
+        let receipt = launch.appendingPathComponent("\(id.uuidString).receipt")
+        let outside = dir.appendingPathComponent("outside")
+        try fm.moveItem(at: receipt, to: outside)
+        try fm.createSymbolicLink(at: receipt, withDestinationURL: outside)
+        TaskLaunch.acknowledge(.started, for: id, in: launch)
+        #expect(try Data(contentsOf: outside).isEmpty)
+        try Data("started".utf8).write(to: outside)
+        #expect(TaskLaunch.takeReceipt(for: id, in: launch) == nil)
+        try fm.removeItem(at: receipt)
+        try fm.copyItem(at: outside, to: receipt)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: receipt.path)
+        #expect(TaskLaunch.takeReceipt(for: id, in: launch) == nil)
+        TaskLaunch.removeExpired(in: launch, now: Date().addingTimeInterval(TaskLaunch.lifetime + 5))
+        #expect(try fm.contentsOfDirectory(atPath: launch.path).isEmpty)
+        #expect(try String(contentsOf: outside, encoding: .utf8) == "started")
+    }
+
+    @MainActor @Test func terminalDeliveryWaitsForTheStartupReceipt() async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let launch = dir.appendingPathComponent("launch")
+        let spec = TaskLaunch(harness: .codex, cwd: dir.path, prompt: "hello")
+        var finished = false
+        let message: String? = await withCheckedContinuation { done in
+            start(spec, in: launch) { id, deliveryFinished in
+                deliveryFinished(0, "")
+                DispatchQueue.main.async {
+                    #expect(!finished)
+                    #expect((try? TaskLaunch.consume(id, in: launch)) == spec)
+                    TaskLaunch.acknowledge(.started, for: id, in: launch)
+                }
+            } completion: { message in
+                finished = true
+                done.resume(returning: message)
+            }
+        }
+        #expect(message == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
+    }
+
+    @MainActor @Test(arguments: [TaskLaunch.Receipt.folder, .prompt, .request, .missingCLI, .executable])
+    func failedStartupKeepsDraftAndCleansSpool(receipt: TaskLaunch.Receipt) async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let launch = dir.appendingPathComponent("launch")
+        let model = NewTaskModel()
+        model.finishChoosing(dir)
+        model.select(.codex)
+        model.prompt = "Keep the draft"
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            model.launch { spec, reply in
+                start(spec, in: launch) { id, deliveryFinished in
+                    _ = try? TaskLaunch.consume(id, in: launch)
+                    TaskLaunch.acknowledge(receipt, for: id, in: launch)
+                    deliveryFinished(1, "Terminal could not activate after dispatch")
+                } completion: { message in
+                    reply(message)
+                    done.resume()
+                }
+            } didLaunch: { Issue.record("A failed launch closed the task form.") }
+        }
+        switch receipt {
+        case .folder: #expect(model.message?.contains("folder is unavailable") == true)
+        case .prompt: #expect(model.message?.contains("prompt is invalid") == true)
+        case .request: #expect(model.message?.contains("request expired") == true)
+        case .missingCLI: #expect(model.message?.contains("Codex CLI not found") == true)
+        case .executable: #expect(model.message?.contains("Could not start Codex") == true)
+        case .started: Issue.record("Expected a failure receipt.")
+        }
+        #expect(model.prompt == "Keep the draft")
+        #expect(!model.launching)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func missingReceiptTimesOutAndRevokesTheRequest(claimed: Bool) async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let launch = dir.appendingPathComponent("launch")
+        let spec = TaskLaunch(harness: .claude, cwd: dir.path, prompt: "hello")
+        var request: UUID?
+        let message: String? = await withCheckedContinuation { done in
+            start(spec, in: launch, timeout: 0.02) { id, _ in
+                request = id
+                if claimed { _ = try? TaskLaunch.consume(id, in: launch) }
+            } completion: { done.resume(returning: $0) }
+        }
+        #expect(message?.contains(claimed ? "Couldn’t confirm Claude started" : "launcher in time") == true)
+        let id = try #require(request)
+        #expect(throws: TaskLaunch.Failure.unavailable) { try TaskLaunch.consume(id, in: launch) }
+        TaskLaunch.acknowledge(.started, for: id, in: launch)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
+    }
+
+    @MainActor @Test(arguments: ["(-1743)", "Terminal is unavailable"])
+    func terminalDispatchFailureRevokesRequest(output: String) async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let launch = dir.appendingPathComponent("launch")
+        let spec = TaskLaunch(harness: .claude, cwd: dir.path, prompt: "hello")
+        let message: String? = await withCheckedContinuation { done in
+            start(spec, in: launch) { id, deliveryFinished in
+                deliveryFinished(1, output)
+                #expect(throws: TaskLaunch.Failure.unavailable) { try TaskLaunch.consume(id, in: launch) }
+            } completion: { done.resume(returning: $0) }
+        }
+        #expect(message?.contains(output == "(-1743)" ? "Automation settings" : "Could not open Terminal") == true)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
+    }
+
     @Test func missingAndDuplicateHistoryFoldersAreFiltered() throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -81,11 +216,29 @@ import Testing
         #expect(requests.map(\.arguments) == [["codex", " hello"]])
         #expect(requests.first?.cwd == dir.path)
         #expect(model.holdsOpen)
+        let firstCompletion = completion
         completion?("Terminal failed")
         #expect(model.prompt == "hello" && model.message == "Terminal failed" && !model.holdsOpen)
         model.launch(using: start) { successes += 1 }
+        firstCompletion?(nil)
+        #expect(model.prompt == "hello" && model.launching && successes == 0)
         completion?(nil)
         #expect(model.prompt.isEmpty && successes == 1)
+    }
+
+    @Test func acknowledgementPreservesEditsMadeWhileLaunching() throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = NewTaskModel()
+        model.finishChoosing(dir)
+        model.prompt = "Original draft"
+        var completion: ((String?) -> Void)?
+        model.launch { _, reply in completion = reply } didLaunch: {
+            Issue.record("The edited draft should stay open.")
+        }
+        model.prompt = "Edited draft"
+        completion?(nil)
+        #expect(model.prompt == "Edited draft" && !model.launching)
     }
 
     @Test func usageStripAndNewTaskFitWithinPanel() {
@@ -145,5 +298,19 @@ import Testing
 
     private func permissions(_ url: URL) -> Int? {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions]) as? Int
+    }
+
+    private func start(_ spec: TaskLaunch, in directory: URL, timeout: TimeInterval = 2,
+                       deliver: (UUID, @escaping (Int32, String) -> Void) -> Void,
+                       completion: @escaping (String?) -> Void) {
+        TaskLauncher.start(spec, hook: URL(fileURLWithPath: "/usr/bin/true"), directory: directory, timeout: timeout) {
+            command, finished in
+            guard let id = command.split(separator: " ").last.flatMap({ UUID(uuidString: String($0)) }) else {
+                Issue.record("The Terminal command did not contain a request UUID.")
+                finished(-1, "")
+                return
+            }
+            deliver(id, finished)
+        } completion: { completion($0) }
     }
 }

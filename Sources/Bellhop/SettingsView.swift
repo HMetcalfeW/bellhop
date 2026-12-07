@@ -97,6 +97,7 @@ extension SettingsModel {
         case .phoneAlerts(let agent): return agent.label
         case .hooks: return "Hooks"
         case .general: return "General"
+        case .waitingShortcut: return "Jump shortcut"
         case .about: return "About"
         }
     }
@@ -165,6 +166,7 @@ private struct SettingsContent: View {
         case .phoneAlerts: "phone-alerts"
         case .hooks: "hooks"
         case .general: "general"
+        case .waitingShortcut: "waiting-shortcut"
         case .about: "about"
         case .picker: "picker"
         case .clip: "clip"
@@ -195,6 +197,7 @@ private struct SettingsContent: View {
         case .phoneAlerts(let agent): PhoneAlertMomentsPage(model: model, ui: ui, agent: agent)
         case .hooks: SettingsHooksPage(model: model, ui: ui)
         case .general: SettingsGeneralPage(model: model, ui: ui)
+        case .waitingShortcut: SettingsWaitingShortcutPage(model: model, ui: ui)
         case .about: SettingsAboutPage(model: model, ui: ui)
         }
     }

@@ -13,7 +13,7 @@ HOOK="$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")"
 # Unix socket paths max out near 104 bytes, so keep this short (not $TMPDIR).
 T="$(mktemp -d /tmp/bh.XXXXXX)"
 export BELLHOP_HOME="$T"
-unset BELLHOP_PID CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
+unset BELLHOP_PID BELLHOP_DEMO CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
 SUPPORT="$T/Library/Application Support/Bellhop"
 SOCK="$SUPPORT/bellhop.sock"
 SPOOL="$SUPPORT/sessions"
@@ -84,6 +84,7 @@ check "stdout empty" test -z "$out"
 check "stderr empty" test ! -s "$T/stderr"
 check "envelope: v/agent" test "$(q 1 "d['v'],d['agent']")" = "1 claude"
 check "envelope: pid (BELLHOP_PID override)" test "$(q 1 "d['pid']")" = "4242"
+check "envelope: pid override alone is not synthetic" test "$(q 1 "'synthetic' in d")" = "False"
 check "envelope: tty key present" test "$(q 1 "'tty' in d")" = "True"
 check "envelope: ts is recent" python3 -I -c "import json,time;d=json.loads(open('$OUT').read().splitlines()[0]);assert abs(time.time()-d['ts'])<30"
 check "envelope: env forwarded" test "$(q 1 "d['env'].get('TERM_PROGRAM')")" = "TestTerm"
@@ -106,6 +107,9 @@ check "spool file is the envelope" test "$(python3 -I -c "import json;d=json.loa
 wait_lines 2
 check "spool file deleted on SessionEnd" test ! -e "$SPOOL/sess-1.json"
 check "SessionEnd still forwarded" test "$(q 2 "d['event']['hook_event_name']")" = "SessionEnd"
+BELLHOP_DEMO=1 "$HOOK" <<<'{"session_id":"demo","hook_event_name":"SessionEnd"}' >/dev/null
+wait_lines 3
+check "demo events are marked synthetic" test "$(q 3 "d.get('synthetic')")" = "True"
 "$HOOK" <<<'{"session_id":"../evil","hook_event_name":"Stop"}' >/dev/null
 check "unsafe session id is not spooled" bash -c "[ ! -e '$SUPPORT/evil.json' ] && [ ! -e '$T/Library/Application Support/evil.json' ] && [ -z \"\$(ls '$SPOOL')\" ]"
 "$HOOK" <<<'{"hook_event_name":"Stop"}' >/dev/null
@@ -231,6 +235,13 @@ backups() { ls "$CLAUDE"/settings.json.bellhop-backup-* 2>/dev/null | wc -l | tr
 "$HOOK" status >/dev/null; rc=$?
 check "status before install: exit 1" test $rc -eq 1
 check "status before install: 0/13" bash -c "'$HOOK' status | grep -q '0/13'"
+
+STATUSLINE_HOME="$T/statusline-home"
+check "Claude status line setup succeeds" env BELLHOP_HOME="$STATUSLINE_HOME" "$HOOK" statusline-install
+check "Claude status line setup writes the helper into settings" grep -q 'bellhop-hook.*statusline' "$STATUSLINE_HOME/.claude/settings.json"
+BELLHOP_HOME="$STATUSLINE_HOME" "$HOOK" status >"$T/o" 2>&1; rc=$?
+check "statusline-only settings: hooks status exits 1" test "$rc" -eq 1
+check "statusline-only settings: 0/13 hooks" grep -q 'Bellhop hooks: 0/13 events installed' "$T/o"
 
 "$HOOK" install >/dev/null 2>&1; rc=$?
 check "install exit 0" test $rc -eq 0

@@ -362,58 +362,86 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
     @Test func theRowKeysBelongToSettingsNotTheList() {
         let rig = Rig()
-        rig.ui.hooksInstalled = false
-        rig.ui.hovered = .installHooks
+        rig.ui.hovered = .settings(.openHooks)
 
         rig.controller.handle(.activate)
-        #expect(rig.hookRuns.value == ["install"], "the highlighted row runs while the list shows")
+        #expect(rig.model.route == .hooks)
+        #expect(rig.hookRuns.value == ["status"], "opening Hooks does not install anything")
 
-        rig.controller.perform(.settings(.open))
-        let runs = rig.hookRuns.value.count  // opening settings asked for the statuses
-        rig.ui.hovered = .installHooks
+        rig.ui.hovered = .settings(.openHooks)
+        let runs = rig.hookRuns.value.count
         for action in [KeyAction.activate, .jumpIndex(0), .move(1)] { rig.controller.handle(action) }
         #expect(rig.hookRuns.value.count == runs, "no row key reaches the list under settings")
-        #expect(rig.hookRuns.value.first == "install")
         #expect(rig.ui.mode == .expanded)
     }
 
-    // Jump recovery under settings.
+    // Jump recovery in the settings footer.
 
-    @Test func recoveryRowsAndKeysAreInertWhileSettingsAreOpen() {
+    @Test func recoveryIgnoresOldPageClicksAndAnUnfocusedReturn() {
         let rig = Rig()
+        let clock = Box<TimeInterval>(100)
+        rig.controller.uptime = { clock.value }
+        var settingsOpens = 0
+        rig.controller.openAutomationSettings = { _ in settingsOpens += 1; return true }
         rig.store.ingest(envelope("SessionStart", session: "s1"))
         rig.ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: .automationDenied)
-        rig.ui.targets = [TargetFrame(target: .retryJump, rect: CGRect(x: 10, y: 40, width: 100, height: 20))]
+        let oldFrame = CGRect(x: 10, y: 40, width: 100, height: 20)
+        rig.ui.targets = [TargetFrame(target: .automationSettings, rect: oldFrame)]
 
         rig.controller.perform(.settings(.open))
-        rig.controller.perform(.retryJump)
-        rig.controller.perform(.automationSettings)
-        rig.controller.perform(.dismissJumpRecovery)
         rig.ui.hovered = .retryJump
         rig.controller.handle(.activate)
-        #expect(rig.jumps.value.isEmpty, "Retry does nothing under settings")
-        #expect(rig.ui.jumpRecovery != nil, "Dismiss does nothing under settings")
-        #expect(rig.ui.settingsOpen && rig.ui.mode == .expanded)
+        #expect(rig.jumps.value.isEmpty)
+        #expect(rig.ui.jumpRecovery?.issue == .automationDenied)
+
+        func click(_ target: IslandTarget?, at time: TimeInterval) -> ClickAction {
+            InteractionPolicy.click(ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5,
+                                               sinceSettingsChange: rig.controller.settingsChangeSince(time, for: target)))
+        }
+        let oldTarget = rig.controller.hit(CGPoint(x: oldFrame.midX, y: oldFrame.midY))
+        #expect(oldTarget == .automationSettings)
+        #expect(click(oldTarget, at: clock.value - 0.01) == .none)
+        #expect(click(oldTarget, at: clock.value + Motion.rowClickGuard / 2) == .none)
+        #expect(settingsOpens == 0)
+
+        clock.value += Motion.rowClickGuard + 0.01
+        guard case .perform(let target) = click(.automationSettings, at: clock.value) else {
+            Issue.record("A fresh click on the recovery footer should run")
+            return
+        }
+        rig.controller.perform(target)
+        rig.controller.perform(target)   // the notice was dismissed by the first action
+        #expect(settingsOpens == 1)
+        #expect(rig.ui.jumpRecovery == nil)
+        #expect(rig.ui.settingsOpen && rig.model.route == .root && rig.ui.mode == .expanded)
     }
 
-    @Test func resumeInTerminalIsInertWhileSettingsAreOpen() {
+    @Test func theSettingsFooterCanResumeAClosedTerminalWithoutLeavingThePage() async {
         let rig = Rig()
         var resumed: [String] = []
-        rig.controller.runResumeClosed = { session, _ in resumed.append(session.id) }
+        rig.controller.runResumeClosed = { session, completion in resumed.append(session.id); completion(nil) }
         rig.controller.codexAvailable = { true }
         rig.store.ingest(envelope("SessionStart", session: "s1"))
         rig.ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
         rig.controller.perform(.settings(.open))
-        rig.controller.perform(.resumeClosedSession)
-        #expect(resumed.isEmpty)
-        #expect(rig.ui.jumpRecovery?.issue == .codexTerminalClosed)
-        #expect(rig.ui.settingsOpen && rig.ui.mode == .expanded)
+        rig.controller.perform(.settings(.openPage(.general)))
+        for _ in 0...rig.model.keyRows.count { rig.controller.handle(.move(1)) }
+        #expect(rig.ui.hovered == .resumeClosedSession)
+        rig.controller.handle(.activate)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        #expect(resumed == ["s1"])
+        #expect(rig.ui.jumpRecovery == nil)
+        #expect(rig.ui.settingsOpen && rig.model.route == .general && rig.ui.mode == .expanded)
     }
 
     @Test func recoveryStillWorksWhenSettingsAreClosed() {
         let rig = Rig()
         rig.store.ingest(envelope("SessionStart", session: "s1"))
+        rig.controller.set(.peek)
         rig.ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: .tabUnavailable)
+        rig.controller.perform(.dismissJumpRecovery)
+        #expect(rig.ui.jumpRecovery?.issue == .tabUnavailable, "the recovery footer is hidden during a peek")
+        rig.ui.mode = .expanded
         rig.controller.perform(.dismissJumpRecovery)
         #expect(rig.ui.jumpRecovery == nil)
     }
@@ -435,16 +463,20 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 @MainActor
 @Suite struct SettingsMountTests {
     /// `IslandView` drawn live in an off-screen window, as the controller hosts it.
-    private func mounted(settingsOpen: Bool, model: SettingsModel?) -> IslandUI {
+    private func mounted(settingsOpen: Bool, model: SettingsModel?, recovery: JumpIssue? = nil) -> IslandUI {
         _ = TestEnv.support
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
         ui.mode = .expanded
         ui.settingsOpen = settingsOpen
         ui.settingsModel = model
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        if let recovery {
+            store.ingest(envelope("SessionStart", session: "s1"))
+            ui.jumpRecovery = JumpRecovery(sessionID: "s1", issue: recovery)
+        }
         let size = Metrics.panelSize(notch: ui.notch)
-        let root = IslandView(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                              history: HistoryStore(preview: []), ui: ui)
+        let root = IslandView(store: store, history: HistoryStore(preview: []), ui: ui)
             .frame(width: size.width, height: size.height)
         let host = NSHostingView(rootView: root)
         host.frame = CGRect(origin: .zero, size: size)
@@ -463,6 +495,17 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(targets.contains(.settings(.editSlot(SoundSlot(bucket: "claude", moment: .attention)))))
         #expect(!targets.contains(.settings(.open)), "the gear belongs to the list's header")
         #expect(ui.nativeRegions.map(\.kind) == [.drag], "the volume strip")
+    }
+
+    @Test func activeRecoveryDrawsItsActionsBelowTheSettingsPage() {
+        let model = SettingsModel.demo(route: .general)
+        let ui = mounted(settingsOpen: true, model: model, recovery: .codexTerminalClosed)
+        let actions = ui.targets.filter { $0.target.isJumpRecoveryAction }
+        let pageBottom = ui.notch.height + model.pageHeight
+        #expect(Set(actions.map(\.target)) == [.resumeClosedSession, .retryJump, .dismissJumpRecovery])
+        #expect(actions.allSatisfy {
+            $0.rect.minY >= pageBottom && $0.rect.maxY <= pageBottom + Metrics.jumpRecoveryHeight
+        })
     }
 
     @Test func aSilentSlotOffersNoPlayButton() {

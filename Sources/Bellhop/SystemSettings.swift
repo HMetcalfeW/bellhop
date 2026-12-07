@@ -124,6 +124,7 @@ struct SystemSettingsState: Equatable {
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
+    var shortcuts = ShortcutSettings()
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
@@ -295,6 +296,18 @@ enum SystemRows {
         }
     }
 
+    static func hookActivity(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> String? {
+        guard state.command(for: agent) == nil else { return nil }
+        switch agent {
+        case .claude:
+            guard state.claude.isComplete else { return nil }
+        case .codex:
+            guard state.codex.installed, state.codex != .untrusted else { return nil }
+            if state.codex == .needsReload, !received { return "Awaiting first event" }
+        }
+        return received ? "Receiving events" : "Awaiting first event · Start or restart \(agent.name)"
+    }
+
     private static func claudeRow(_ status: ClaudeHookStatus) -> HookRowModel {
         switch status {
         case .unknown:
@@ -354,6 +367,11 @@ enum SystemRows {
     /// `Version 0.1.0 (1)`; without a build number, `Version 0.1.0`.
     static func versionLine(_ state: SystemSettingsState) -> String {
         state.build.isEmpty ? "Version \(state.version)" : "Version \(state.version) (\(state.build))"
+    }
+
+    static func shortcutAccessibilityLabel(_ shortcut: WaitingShortcut) -> String {
+        guard let combination = shortcut.combination else { return "Off" }
+        return hotKeyAccessibilityLabel(keyCode: combination.keyCode, modifiers: combination.modifiers)
     }
 
     /// The hot key's caps in the system's order (control, option, shift, command, then the key).

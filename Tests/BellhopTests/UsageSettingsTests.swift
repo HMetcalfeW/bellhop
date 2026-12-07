@@ -472,7 +472,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     @Test func bothSwitchesAreRowsTheArrowsReach() {
         let model = general(Log(), claude: .absent)
-        #expect(model.keyRows.suffix(2) == [.toggleClaudeUsage, .toggleCodexUsage])
+        #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])
         for action in [SettingsAction.toggleClaudeUsage, .toggleCodexUsage] {
             #expect(action.isRow && !action.inList && !action.hasChevron)
         }
