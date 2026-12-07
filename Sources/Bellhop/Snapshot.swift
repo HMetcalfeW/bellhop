@@ -224,12 +224,19 @@ enum Snapshot {
         ]
     }
 
+    /// A store that looks up metadata on the calling thread. The default hands lookups to a
+    /// background queue and writes the results back on the main queue, which races any caller
+    /// that builds a fixture off the main thread, as the tests do.
+    private static func inlineStore() -> SessionStore {
+        SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+    }
+
     /// Five sessions: four in one folder, one Codex, one working row with two subagents and a
     /// shell, one with a dev server still running, one untitled.
     static func demoStore(only: Set<String>? = nil) -> SessionStore {
         let projects = demoRoot.appendingPathComponent("Projects").path
         let site = "\(projects)/site"
-        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let store = inlineStore()
         store.branchLookup = { $0 == site ? "hero-motion" : nil }
         // The fixture's Codex session represents a terminal rollout.
         store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
@@ -284,7 +291,7 @@ enum Snapshot {
     static let longTitle = "Refactor the Codex hook installer to preserve user hooks and back up config"
 
     static func demoMatchingFolders() -> SessionStore {
-        let store = SessionStore()
+        let store = inlineStore()
         let now = Date().timeIntervalSince1970
         for (project, tty) in [("api", "ttys001"), ("web", "ttys002")] {
             let cwd = demoRoot.appendingPathComponent("\(project)/src").path
@@ -297,7 +304,7 @@ enum Snapshot {
 
     /// Three sessions in long, similar folders: the label keeps each one's first component and the basename.
     static func demoLongFolders() -> SessionStore {
-        let store = SessionStore()
+        let store = inlineStore()
         let now = Date().timeIntervalSince1970
         for (project, tty) in [("customer-portal", "ttys001"), ("customer-admin", "ttys002"), ("tools", "ttys003")] {
             let cwd = demoRoot.appendingPathComponent("\(project)/service-platform-integration-production/src").path
@@ -311,7 +318,7 @@ enum Snapshot {
     /// A title that fills the column, with folder and branch to fit beside it: the meta has to
     /// move under the title, and a plainly long one next to it.
     static func demoLongTitleStore() -> SessionStore {
-        let store = SessionStore()
+        let store = inlineStore()
         let projects = demoRoot.appendingPathComponent("Projects").path
         let site = "\(projects)/site"
         let siteGit = demoRoot.appendingPathComponent("Projects/site/.git", isDirectory: true)
@@ -352,7 +359,7 @@ enum Snapshot {
 
     /// Nothing is working or needs you, and the only finished session is 20 minutes old.
     static func demoQuietStore() -> SessionStore {
-        let store = SessionStore()
+        let store = inlineStore()
         let projects = demoRoot.appendingPathComponent("Projects").path
         let now = Date().timeIntervalSince1970
         for (id, ago) in [("q1", 25 * 60.0), ("q2", 20 * 60.0)] {

@@ -90,7 +90,8 @@ import Testing
         #expect(store.sessions["a"]?.model == "lookup")
     }
 
-    @Test func ambiguousCodexJumpWaitsForPendingOriginAndUsesCurrentSession() {
+    // The deferral's fallback timer fires on the main queue, so the test runs there too.
+    @Test @MainActor func ambiguousCodexJumpWaitsForPendingOriginAndUsesCurrentSession() {
         var jobs: [() -> Void] = []
         let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
         store.detailsLookup = { _, _, _ in .init(originator: "codex-tui") }
@@ -105,7 +106,8 @@ import Testing
         #expect(!store.deferJumpIfNeeded("a") { _ in Issue.record("Unexpected deferral") })
     }
 
-    @Test func ambiguousJumpFallsBackAfterNilAndCancelsAfterReplacement() {
+    // The deferral's fallback timer fires on the main queue, so the test runs there too.
+    @Test @MainActor func ambiguousJumpFallsBackAfterNilAndCancelsAfterReplacement() {
         var jobs: [() -> Void] = []
         let store = SessionStore(metadataWork: { jobs.append($0) }, metadataDelivery: { $0() })
         store.detailsLookup = { _, _, _ in nil }
@@ -234,5 +236,22 @@ import Testing
         #expect(store.sessions["a"]?.branch == "/live")
         #expect(store.sessions["a"]?.updatedAt == at(2))
         #expect(transitions == 1)
+    }
+
+    /// The demo fixtures are built on whatever thread a test runs on. With the default worker they
+    /// would hand their branch lookups to the metadata queue and write the results back on the
+    /// main queue, racing the test thread's own reads of the store (the CI crash in
+    /// `refreshMetadata`'s delivery block). Built inline, the branch is there on return.
+    @Test func demoStoresResolveMetadataInlineSoNothingLandsOnTheMainQueueLater() {
+        for _ in 0..<20 {
+            let store = Snapshot.demoLongTitleStore()
+            #expect(store.sessions["l1"]?.branch == "hero-motion")
+            #expect(store.sessions["l3"]?.branch == "hero-motion")
+            #expect(store.ordered.count == 3)
+        }
+        for build in [Snapshot.demoQuietStore, Snapshot.demoMatchingFolders, Snapshot.demoLongFolders] {
+            let store = build()
+            #expect(!store.ordered.isEmpty)
+        }
     }
 }
