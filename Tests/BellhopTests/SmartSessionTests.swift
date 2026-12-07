@@ -18,7 +18,8 @@ private func threeQuestions() -> [String: Any] {
 @Suite struct SmartAttentionTextTests {
     @Test func oneQuestionKeepsItsTextAndCountsOne() {
         let a = AgentSession.blockingAttention("AskUserQuestion", askQuestion["tool_input"] as? [String: Any] ?? [:])
-        #expect(a?.fullText == "Which database? Pick one")
+        // The raw text, whitespace and all: `SmartText.sanitize` collapses it.
+        #expect(a?.fullText == "Which   database?\nPick one")
         #expect(a?.questionCount == 1)
         #expect(a?.detail == "Which database? Pick one")
     }
@@ -38,8 +39,49 @@ private func threeQuestions() -> [String: Any] {
         let long = String(repeating: "word ", count: 150)
         let input: [String: Any] = ["questions": [["question": long], ["question": long], ["question": long]]]
         let a = try #require(AgentSession.blockingAttention("AskUserQuestion", input))
-        #expect((a.fullText ?? "").count == 1_200)
+        // 1,200 characters and the mark that says the text was cut.
+        let text = a.fullText ?? ""
+        #expect(text.count == 1_201 && text.hasSuffix("…"))
         #expect(a.questionCount == 3)
+    }
+
+    @Test func textAtTheLimitIsNotMarkedCut() throws {
+        let exact = String(repeating: "x", count: 1_200)
+        let a = try #require(AgentSession.blockingAttention("AskUserQuestion", ["questions": [["question": exact]]]))
+        #expect(a.fullText == exact)
+    }
+
+    @Test func aTokenSplitAcrossTheCutNeverReachesTheSummaryRequest() throws {
+        // The key starts at 1,190 and the cut falls inside it. The first question is cut by `clean` at
+        // 600 for the row, which must not move the cut in the joined text.
+        let key = fakeKey()
+        let head = String(repeating: "word ", count: 238)
+        let input: [String: Any] = ["questions": [["question": head + key + " tail"], ["question": "Second?"]]]
+        let a = try #require(AgentSession.blockingAttention("AskUserQuestion", input))
+        let text = try #require(a.fullText)
+        #expect(text.hasSuffix("…") && text.contains("sk-ant"))
+        let request = try #require(SmartText.summaryRequest(agent: "claude", kind: "question", text: text,
+                                                             options: [], questionCount: a.questionCount))
+        let sent = request.input.values.map { "\($0)" }.joined()
+        #expect(!sent.contains("sk-ant"))
+        #expect(!sent.contains("Qw7"))
+    }
+
+    @Test func questionsAreJoinedFromTheirRawTextNotTheirRowCuts() throws {
+        // `clean` cuts a long question at 600 for the row; the summary text keeps all of it.
+        let long = String(repeating: "word ", count: 150) + "END"
+        let a = try #require(AgentSession.blockingAttention("AskUserQuestion", ["questions": [["question": long], ["question": "Next?"]]]))
+        #expect(a.fullText == long + "\nNext?")
+        #expect(a.detail?.hasSuffix("…") == true)
+    }
+
+    @Test func aLongElicitationMessageCarriesTheCutMarkFromClean() {
+        var s = session()
+        s.apply("UserPromptSubmit", [:], at: at(1))
+        s.apply("Notification", ["notification_type": "elicitation_dialog",
+                                 "message": String(repeating: "word ", count: 400)], at: at(2))
+        let text = s.attention?.fullText ?? ""
+        #expect(text.hasSuffix("…") && text.count <= 1_200)
     }
 
     @Test func noQuestionTextGivesNoFullText() throws {
@@ -166,6 +208,22 @@ private func threeQuestions() -> [String: Any] {
         #expect(t.attentionSummary == nil)
     }
 
+    @Test func aSummarizedRowKeepsTheAgentsOwnWordsForTheTooltip() throws {
+        var q = asking()
+        #expect(RowText.activity(q).original == nil)
+        q.setAttentionSummary("Postgres or SQLite?", matching: try #require(q.attention))
+        #expect(RowText.activity(q).original == "Which database? Pick one")
+
+        var sub = session()
+        sub.apply("UserPromptSubmit", [:], at: at(1))
+        sub.apply("SubagentStart", ["agent_id": "a1", "agent_type": "reviewer"], at: at(2))
+        var event = askQuestion
+        event["agent_id"] = "a1"
+        sub.apply("PreToolUse", event, at: at(3))
+        sub.setAttentionSummary("Postgres or SQLite?", matching: try #require(sub.attention))
+        #expect(RowText.activity(sub).original == "reviewer asks: Which database? Pick one")
+    }
+
     @Test func theRowShowsTheSummaryForAQuestionAndAnInputAndMarksIt() throws {
         var q = asking()
         let plain = RowText.activity(q)
@@ -285,13 +343,29 @@ private func threeQuestions() -> [String: Any] {
                                              fullMessageHadSecret: bad.fullMessageHadSecret) == nil)
     }
 
-    @Test func aStopWithoutAMessageKeepsTheEarlierTailAndAFailureClearsIt() throws {
+    @Test func aNewPromptClearsTheTailSoAStopWithoutAMessageHasNothingToSummarise() throws {
+        var s = stopped("Shall I merge the branch now?")
+        #expect(s.lastMessageTail?.text == "Shall I merge the branch now?")
+        s.apply("UserPromptSubmit", [:], at: at(3))
+        #expect(s.lastMessageTail == nil)
+        s.apply("Stop", [:], at: at(4))
+        #expect(s.lastMessageTail == nil)
+        // A Stop that does bring a message sets it again.
+        s.apply("UserPromptSubmit", [:], at: at(5))
+        s.apply("Stop", ["last_assistant_message": "Merged. Anything else?"], at: at(6))
+        #expect(s.lastMessageTail?.text == "Merged. Anything else?")
+    }
+
+    @Test func aSubagentsPromptDoesNotClearTheMainTail() {
+        var s = stopped("Shall I merge the branch now?")
+        s.apply("UserPromptSubmit", ["agent_id": "a1"], at: at(3))
+        #expect(s.lastMessageTail != nil)
+    }
+
+    @Test func aFailureClearsTheTail() {
         var s = stopped("Shall I merge the branch now?")
         s.apply("UserPromptSubmit", [:], at: at(3))
-        s.apply("Stop", [:], at: at(4))
-        #expect(s.lastMessageTail?.text == "Shall I merge the branch now?")
-        s.apply("UserPromptSubmit", [:], at: at(5))
-        s.apply("StopFailure", ["error": "rate limited"], at: at(6))
+        s.apply("StopFailure", ["error": "rate limited"], at: at(4))
         #expect(s.lastMessageTail == nil)
     }
 

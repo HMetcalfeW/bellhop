@@ -403,6 +403,8 @@ extension AgentSession {
                 lastPrompt = Self.clean(p)
                 if firstPrompt == nil, let p = lastPrompt, !p.isEmpty { firstPrompt = p }
             }
+            // A new turn: a Stop without a message must not summarise the last one.
+            if agentID == nil { lastMessageTail = nil }
             clearRequests(from: agentID, at: ts)
             tool = nil
             awaitedAgentCalls = []
@@ -898,6 +900,15 @@ extension AgentSession {
         }
     }
 
+    /// The agent's full question text for a summary request, at most `fullTextLimit` characters. A cut
+    /// ends in "…" so `SmartText.sanitize` drops the partial word (or partial token) before the cut.
+    static let fullTextLimit = 1_200
+
+    static func boundedFullText(_ text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        return text.count > fullTextLimit ? String(text.prefix(fullTextLimit)) + "…" : text
+    }
+
     /// Tools that stop and wait for the human.
     static func blockingAttention(_ tool: String, _ input: [String: Any]) -> Attention? {
         switch tool {
@@ -906,13 +917,17 @@ extension AgentSession {
             let first = qs.first
             let q = clean(first?["question"] as? String ?? "")
             let opts = (first?["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
-            let all = qs.compactMap { ($0["question"] as? String).map(clean) }.filter { !$0.isEmpty }.joined(separator: "\n")
+            // The RAW texts, joined and cut once: a cut hidden inside one question's `clean` could leave a
+            // half token in the middle of the text that the summary request sends.
+            let all = qs.compactMap { $0["question"] as? String }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .joined(separator: "\n")
             return Attention(
                 kind: .question,
                 title: qs.count > 1 ? "\(qs.count) questions for you" : "Question for you",
                 detail: q.isEmpty ? nil : q,
                 options: Array(opts.prefix(4)),
-                fullText: all.isEmpty ? nil : String(all.prefix(1_200)),
+                fullText: boundedFullText(all),
                 questionCount: max(1, qs.count)
             )
         case "ExitPlanMode":
