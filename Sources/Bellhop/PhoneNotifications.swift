@@ -1,6 +1,14 @@
 import Foundation
 import Observation
 
+/// What the approval coordinator may read of the pairing: a QR pairing that is armed to send
+/// (not paused, no stop pending). The coordinator never opens the Keychain; this is its only view.
+struct ApprovalLink {
+    let config: RelayConfig
+    let keys: RelayKeys
+    let transport: AlertTransport
+}
+
 /// Outbound alerts for the shared phone relay pairing.
 @MainActor @Observable
 final class PhoneNotifications {
@@ -10,9 +18,16 @@ final class PhoneNotifications {
         let awayMinutes: Int
         let sessionNameOnLockScreen: Bool
         fileprivate let alerts: [String: [String: Bool]]
+        /// False for a manual pairing: it has no phone key, so approval cannot be offered.
+        let canApprove: Bool
+        fileprivate let approval: [String: Bool]
 
         func alertEnabled(bucket: String, moment: SoundMoment) -> Bool {
             alerts[bucket]?[moment.rawValue] ?? true
+        }
+
+        func approvalEnabled(bucket: String) -> Bool {
+            approval[bucket] ?? false
         }
     }
 
@@ -41,7 +56,7 @@ final class PhoneNotifications {
     enum Failure: LocalizedError, Equatable {
         case storageUnavailable, saveFailed, invalidPairing, alreadyPaired, notPaired
         case pauseFailed, unpairFailed, invalidThreshold
-        case paused, testInProgress, rateLimited, deliveryFailed, cancelled
+        case paused, testInProgress, rateLimited, deliveryFailed, cancelled, approvalUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -61,6 +76,7 @@ final class PhoneNotifications {
             case .rateLimited: "Too many recent notifications. Try again later."
             case .deliveryFailed: "Bellhop couldn't send the notification to ntfy."
             case .cancelled: "The notification was cancelled."
+            case .approvalUnavailable: "Approving from your phone needs a phone paired with the QR code."
             }
         }
     }
@@ -76,6 +92,9 @@ final class PhoneNotifications {
         let bucket: String
         let moment: SoundMoment
         let title: String?
+        /// An attention alert for an agent with phone approval on waits `approvalGrace`, so the
+        /// approval alert for the same prompt can claim it first.
+        var waitsForApproval = false
     }
 
     private enum Delivery {
@@ -87,6 +106,11 @@ final class PhoneNotifications {
             case .test: .test
             }
         }
+
+        var moment: SoundMoment? {
+            if case .event(let event) = self { return event.moment }
+            return nil
+        }
     }
 
     private enum Scope: Hashable { case session(String), test }
@@ -97,12 +121,26 @@ final class PhoneNotifications {
     @ObservationIgnored private let limiter: RateLimiter
     @ObservationIgnored private let makeTransport: (URL, String?) throws -> AlertTransport
     @ObservationIgnored private let audit: (RelayAuditEntry) -> Void
+    @ObservationIgnored private let sleep: (TimeInterval) async throws -> Void
     @ObservationIgnored private var pairing: Pairing?
     @ObservationIgnored private var pending: [Scope: Pending] = [:]
     @ObservationIgnored private var lastRateLimitAudit: TimeInterval = -.infinity
+    /// Session id -> `uptime` of the last approval alert sent for it.
+    @ObservationIgnored private var approvalClaims: [String: TimeInterval] = [:]
+    /// In-flight approval alerts. They are not in `pending`, which a phase change clears.
+    @ObservationIgnored private var approvalSends: [UUID: Task<Bool, Never>] = [:]
+
+    /// How long a plain attention alert waits for an approval alert, and how long a sent approval
+    /// alert suppresses the plain one.
+    static let approvalGrace: TimeInterval = 3
+
+    /// Called on the main actor after anything that can change `approvalLink`. It may be called
+    /// when nothing changed; the caller compares.
+    @ObservationIgnored var onApprovalLinkChange: (() -> Void)?
 
     private struct Pending {
         let id: UUID
+        let moment: SoundMoment?
         let task: Task<Result<Void, Failure>, Never>
     }
 
@@ -114,14 +152,24 @@ final class PhoneNotifications {
 
     init(secrets: SecretStore, presence: PresenceSource, clock: RelayClock,
          makeTransport: @escaping (URL, String?) throws -> AlertTransport,
-         audit: @escaping (RelayAuditEntry) -> Void = { _ in }) {
+         audit: @escaping (RelayAuditEntry) -> Void = { _ in },
+         sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.secrets = secrets
         self.presence = presence
         self.clock = clock
         limiter = RateLimiter(clock: clock)
         self.makeTransport = makeTransport
         self.audit = audit
+        self.sleep = sleep
         reload()
+    }
+
+    /// The pairing as the approval coordinator may use it, or nil unless a record is loaded, it
+    /// came from the QR (it has a phone key), it is not paused and no stop is pending.
+    var approvalLink: ApprovalLink? {
+        guard pendingStop == nil, let pairing, !pairing.config.paused, pairing.config.canApprove,
+              let keys = pairing.config.keys else { return nil }
+        return ApprovalLink(config: pairing.config, keys: keys, transport: pairing.transport)
     }
 
     func reload() {
@@ -154,6 +202,7 @@ final class PhoneNotifications {
         }
         pendingStop = nil
         refreshState()
+        onApprovalLinkChange?()
         audit(.init(paused ? .paused : .resumed))
     }
 
@@ -184,6 +233,16 @@ final class PhoneNotifications {
 
     func setSessionNameOnLockScreen(_ visible: Bool) throws {
         try update { $0.sessionNameOnLockScreen = visible }
+    }
+
+    /// Switches remote approval for one agent. Turning it on needs a pairing with a phone key;
+    /// a manual pairing throws `approvalUnavailable` and nothing is written.
+    func setApprovalEnabled(_ enabled: Bool, bucket: String) throws {
+        guard bucket == "claude" || bucket == "codex" else { throw Failure.approvalUnavailable }
+        if enabled, let config = pairing?.config, !config.canApprove { throw Failure.approvalUnavailable }
+        let before = pairing?.config.approvalEnabled(bucket: bucket) ?? false
+        try update { $0.approval[bucket] = enabled }
+        if enabled != before { audit(.init(enabled ? .approvalOn : .approvalOff, agent: bucket)) }
     }
 
     func unpair() throws {
@@ -264,6 +323,7 @@ final class PhoneNotifications {
             pendingStop = nil
         }
         refreshState(unavailable: unavailable)
+        onApprovalLinkChange?()
     }
 
     private func refreshState(unavailable: Bool = false) {
@@ -273,18 +333,22 @@ final class PhoneNotifications {
         }
         state = .paired(.init(paused: config.paused || pendingStop != nil, onlyWhenAway: config.onlyWhenAway,
                               awayMinutes: max(1, config.awayMinutes),
-                              sessionNameOnLockScreen: config.sessionNameOnLockScreen, alerts: config.alerts))
+                              sessionNameOnLockScreen: config.sessionNameOnLockScreen, alerts: config.alerts,
+                              canApprove: config.canApprove, approval: config.approval))
     }
 
     private func stopPublishing(for intent: PendingStop) {
         pendingStop = intent
         cancelPending()
         if pairing != nil { refreshState() }
+        onApprovalLinkChange?()
     }
 
     private func cancelPending() {
         for delivery in pending.values { delivery.task.cancel() }
         pending.removeAll()
+        for send in approvalSends.values { send.cancel() }
+        approvalSends.removeAll()
         limiter.clearHeldAlerts()
     }
 
@@ -301,11 +365,51 @@ final class PhoneNotifications {
               let config = pairing?.config, allowsAlert(bucket: session.agent, moment: moment, config: config) else {
             return nil
         }
+        if moment == .attention, hasRecentClaim(session.id) { return nil }
         let title = config.sessionNameOnLockScreen ? Self.alertTitle(session) : nil
-        return enqueue(.event(.init(sessionID: session.id, bucket: session.agent, moment: moment, title: title)))
+        let waits = moment == .attention && config.canApprove && config.approvalEnabled(bucket: session.agent)
+        return enqueue(.event(.init(sessionID: session.id, bucket: session.agent, moment: moment, title: title,
+                                    waitsForApproval: waits)))
     }
 
-    private static func alertTitle(_ session: AgentSession) -> String? {
+    /// An approval alert went out for this session within `approvalGrace`.
+    private func hasRecentClaim(_ sessionID: String) -> Bool {
+        guard let at = approvalClaims[sessionID] else { return false }
+        if clock.uptime - at < Self.approvalGrace { return true }
+        approvalClaims[sessionID] = nil
+        return false
+    }
+
+    /// Publishes the approval alert: `<Agent> needs you`, with a link to the request and nothing
+    /// else, whatever "Session name on lock screen" says. Success claims the session, so a plain
+    /// attention alert waiting for it (or arriving within `approvalGrace`) is not sent. False when
+    /// there is no link, the budget is spent, the publish fails or the record changes meanwhile.
+    func sendApprovalAlert(sessionID: String, bucket: String, requestID: String) async -> Bool {
+        guard bucket == "claude" || bucket == "codex", let link = approvalLink else { return false }
+        guard limiter.admitAlert(session: sessionID, moment: SoundMoment.attention.rawValue,
+                                 approval: true) == .send else {
+            audit(.init(.alertDropped, agent: bucket, sid: sessionID, reason: "rate_limit"))
+            return false
+        }
+        let topic = link.keys.alertTopic
+        let body = AlertMessage(kind: .needsYou, agentLabel: SoundAgent.label(bucket), requestId: requestID)
+            .json(topic: topic, pageURL: link.config.pageURL)
+        let transport = link.transport
+        let send = Task<Bool, Never> { (try? await transport.publish(topic: topic, json: body)) != nil }
+        let id = UUID()
+        approvalSends[id] = send
+        let sent = await withTaskCancellationHandler(operation: { await send.value }, onCancel: { send.cancel() })
+        guard approvalSends.removeValue(forKey: id) != nil, approvalLink?.config == link.config else { return false }
+        audit(.init(sent ? .alertSent : .relayError, agent: bucket, sid: sessionID, rid: requestID))
+        guard sent else { return false }
+        approvalClaims[sessionID] = clock.uptime
+        if pending[.session(sessionID)]?.moment == .attention {
+            pending.removeValue(forKey: .session(sessionID))?.task.cancel()
+        }
+        return true
+    }
+
+    static func alertTitle(_ session: AgentSession) -> String? {
         // The island may fall back to a prompt headline. Only authored or resolved titles leave the Mac.
         for candidate in [session.title, session.foundTitle].compactMap({ $0 }) {
             let redacted = Redactor.scrub(candidate)
@@ -343,6 +447,10 @@ final class PhoneNotifications {
         let id = UUID()
         let task = Task<Result<Void, Failure>, Never> { [weak self] in
             defer { self?.removePending(scope, id: id) }
+            if case .event(let event) = delivery, event.waitsForApproval {
+                guard let sleep = self?.sleep else { return .failure(.cancelled) }
+                do { try await sleep(PhoneNotifications.approvalGrace) } catch { return .failure(.cancelled) }
+            }
             guard let self, self.pending[scope]?.id == id, !Task.isCancelled,
                   let pairing = self.pairing, self.pendingStop == nil, !pairing.config.paused else {
                 return .failure(.cancelled)
@@ -355,7 +463,7 @@ final class PhoneNotifications {
             }
             return await self.publish(body, to: pairing, delivery: delivery, id: id)
         }
-        pending[scope] = Pending(id: id, task: task)
+        pending[scope] = Pending(id: id, moment: delivery.moment, task: task)
         return task
     }
 

@@ -1,0 +1,572 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+// Plan 6.5.3: the coordinator over a real PhoneNotifications and fakes. Time is the manual
+// scheduler; every wait is on an event, never on wall time.
+
+private func settled(_ probe: WaiterProbe) async -> Bool {
+    await approvalEventually { !probe.finishes.isEmpty }
+}
+
+@MainActor
+@Suite(.timeLimit(.minutes(1))) struct ApprovalCoordinatorTests {
+    // MARK: happy paths
+
+    @Test func aSignedAllowIsDeliveredOnceAfterTheStreamOpensAndTheDetailAndAlertGoOut() async throws {
+        let rig = try ApprovalRig()
+        let probe = rig.send(rig.editLine())
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        await approvalSettle()
+        #expect(rig.transport.published.isEmpty)  // nothing before the open line
+        rig.transport.emitOpen()
+        try #require(await approvalEventually { rig.transport.published.count == 2 })
+
+        #expect(rig.transport.streamCalls == [.init(topic: rig.keys.replyTopic, since: "30s")])
+        let published = rig.transport.published
+        #expect(published.map(\.topic) == [rig.keys.dataTopic, rig.keys.alertTopic])
+        let opened = try #require(rig.details().first)
+        let detail = opened.detail
+        #expect(detail.rid.count == 22)
+        #expect(detail.sid == "session-1" && detail.agent == "Claude" && detail.tool == "Edit")
+        #expect(detail.cat == "edit" && detail.place == "project")
+        #expect(detail.show.hasPrefix("Edit \(rig.project)/a.txt\n"))
+        let input: [String: Any] = ["file_path": rig.project + "/a.txt", "old_string": "hello", "new_string": "bye"]
+        #expect(detail.digest == canonicalDigest(input))
+        #expect(detail.exp == Int(rig.scheduler.now.timeIntervalSince1970) + 300)
+        let alert = published[1].json
+        #expect(alert["message"] as? String == "Claude needs you")
+        #expect(alert["priority"] as? Int == 4)
+        #expect((alert["click"] as? String)?.hasSuffix("#r=" + detail.rid) == true)
+        #expect(Set(alert.keys) == ["topic", "title", "message", "priority", "click"])
+        #expect(probe.finishes.isEmpty)
+
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await settled(probe))
+        #expect(probe.finishes == [.allow])
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        #expect(rig.acks().first?.rid == detail.rid && rig.acks().first?.result == "applied")
+        let events = rig.log.audit.map(\.event)
+        #expect(events.contains(.approvalRequested) && events.contains(.replyAccepted))
+        #expect(events.contains(.decisionDelivered))
+        #expect(rig.log.events(.replyRejected).isEmpty)  // the open line is never a rejected reply
+    }
+
+    @Test func aSignedDenyIsDelivered() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        rig.transport.emit(rig.phone.reply(opened, decision: "deny"))
+        try #require(await settled(probe))
+        #expect(probe.finishes == [.deny])
+    }
+
+    @Test func aCodexRequestLivesOneHundredTwentySeconds() async throws {
+        let rig = try ApprovalRig(approval: ["claude": true, "codex": true])
+        let (probe, opened) = try await rig.request(agent: "codex")
+        #expect(opened.detail.agent == "Codex")
+        #expect(opened.detail.exp == Int(rig.scheduler.now.timeIntervalSince1970) + 120)
+        rig.scheduler.advance(by: 119)
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty)
+        rig.scheduler.advance(by: 1)
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+    }
+
+    @Test func twoSessionsWithCrossedRepliesEachGetTheirOwnDecisionOverOneStream() async throws {
+        let rig = try ApprovalRig()
+        let (first, openedFirst) = try await rig.request(sid: "session-a")
+        let (second, openedSecond) = try await rig.request(sid: "session-b", newText: "other")
+        #expect(rig.transport.streamCalls.count == 1)
+        rig.transport.emit(rig.phone.reply(openedSecond, decision: "deny"))
+        rig.transport.emit(rig.phone.reply(openedFirst, decision: "allow"))
+        try #require(await settled(first))
+        try #require(await settled(second))
+        #expect(first.finishes == [.allow])
+        #expect(second.finishes == [.deny])
+    }
+
+    @Test func aReplyForOneRequestSignedOverAnothersFieldsAnswersNeither() async throws {
+        let rig = try ApprovalRig()
+        let (first, openedFirst) = try await rig.request(sid: "session-a")
+        let (second, openedSecond) = try await rig.request(sid: "session-b", newText: "other")
+        rig.transport.emit(rig.phone.reply(openedSecond, over: openedFirst))
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("bad_sig") })
+        await approvalSettle()
+        #expect(first.finishes.isEmpty && second.finishes.isEmpty)
+    }
+
+    // MARK: replay and second replies
+
+    @Test func aReplayedLineGetsNoSecondFinishAndNoSecondAcknowledgement() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        let line = rig.phone.reply(opened)
+        rig.transport.emit(line)
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        rig.transport.emit(line)
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("replay") })
+        await approvalSettle()
+        #expect(probe.finishes == [.allow])
+        #expect(rig.acks().count == 1)
+    }
+
+    @Test func aReplayAgainstAnotherRequestLeavesItsWaiterAlone() async throws {
+        let rig = try ApprovalRig()
+        let (first, openedFirst) = try await rig.request(sid: "session-a")
+        let (second, openedSecond) = try await rig.request(sid: "session-b", newText: "other")
+        let line = rig.phone.reply(openedFirst)
+        rig.transport.emit(line)
+        try #require(await settled(first))
+        rig.transport.emit(line)
+        rig.transport.emit(rig.phone.reply(openedSecond, rid: openedSecond.detail.rid, over: openedFirst))
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).count >= 2 })
+        await approvalSettle()
+        #expect(second.finishes.isEmpty)
+        #expect(first.finishes == [.allow])
+    }
+
+    @Test func aSecondReplyAfterDeliveryReachesNeitherTheWaiterNorTheDataTopic() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        rig.transport.emit(rig.phone.reply(opened, decision: "allow"))
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        let published = rig.transport.published.count
+        rig.transport.emit(rig.phone.reply(opened, decision: "deny"))
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("replay") })
+        await approvalSettle()
+        #expect(probe.finishes == [.allow])
+        #expect(rig.transport.published.count == published)
+    }
+
+    // MARK: expiry
+
+    @Test func atTheDeadlineTheWaiterIsUnansweredAndALateReplyGetsOneLateAcknowledgement() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        rig.scheduler.advance(by: 299)
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty)
+        rig.scheduler.advance(by: 1)
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        #expect(rig.log.events(.expired).count == 1)
+        let line = rig.phone.reply(opened)
+        rig.transport.emit(line)
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        rig.transport.emit(line)
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).count == 2 })
+        await approvalSettle()
+        #expect(rig.acks().map(\.result) == ["late"])
+        #expect(probe.decisions.isEmpty)
+    }
+
+    @Test func aReplyAfterTheDeadlineIsNeverAnAllowEvenIfTheTimerHasNotRun() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        rig.scheduler.jumpWithoutWaking(by: 301)
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        #expect(rig.acks().map(\.result) == ["late"])
+        rig.scheduler.advance(by: 1)
+        await approvalSettle()
+        #expect(probe.finishes.count == 1)
+    }
+
+    // MARK: unknown ids and bad signatures
+
+    @Test func aCorrectlySignedReplyForAnIdNeverIssuedChangesNothing() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        rig.transport.emit(rig.phone.reply(opened, rid: "ZZZZZZZZZZZZZZZZZZZZZZ"))
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("unknown_rid") })
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty)
+        #expect(rig.acks().isEmpty)
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await settled(probe))
+        #expect(probe.finishes == [.allow])
+    }
+
+    @Test func fiveBadSignaturesForOneIdCancelItAndAValidReplyThenChangesNothing() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        for _ in 0..<5 { rig.transport.emit(rig.phone.reply(opened, decision: "allow", signedDecision: "deny")) }
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        #expect(rig.acks().map(\.result) == ["rejected"])
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("replay") })
+        await approvalSettle()
+        #expect(probe.finishes.count == 1 && probe.decisions.isEmpty)
+        #expect(rig.acks().count == 1)
+    }
+
+    @Test func aReplySignedByAnotherPhoneIsABadSignature() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        rig.transport.emit(rig.phone.reply(opened, signer: RelayTestPhone()))
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("bad_sig") })
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty)
+    }
+
+    // MARK: flood
+
+    @Test func thirtyOneLinesInTenSecondsEndsEverythingAndBlocksApprovalsForFiveMinutes() async throws {
+        let rig = try ApprovalRig()
+        let (first, _) = try await rig.request(sid: "session-a")
+        let (second, _) = try await rig.request(sid: "session-b", newText: "other")
+        // Two open lines so far; 28 more make 30, still not a flood.
+        for _ in 0..<28 { rig.transport.emit(Data("junk".utf8)) }
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).count == 28 })
+        #expect(first.finishes.isEmpty && second.finishes.isEmpty)
+        rig.transport.emit(Data("junk".utf8))
+        try #require(await settled(first))
+        try #require(await settled(second))
+        #expect(first.unanswered && second.unanswered)
+        #expect(rig.log.events(.flood).count == 1)
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
+
+        let published = rig.transport.published.count
+        rig.scheduler.advance(by: 240)
+        let blocked = rig.send(rig.editLine(sid: "session-c"))
+        try #require(await settled(blocked))
+        await approvalSettle()
+        #expect(blocked.unanswered)
+        #expect(rig.transport.published.count == published && rig.transport.streamCalls.count == 1)
+        #expect(rig.log.reasons(.approvalSkipped).last == "flood_block")
+
+        rig.scheduler.advance(by: 61)
+        let (after, _) = try await rig.request(sid: "session-d")
+        #expect(after.finishes.isEmpty)
+        #expect(rig.transport.streamCalls.count == 2)
+    }
+
+    // MARK: relay trouble
+
+    @Test func ifTheStreamNeverOpensTheWaiterIsUnansweredAndNothingIsPublished() async throws {
+        let rig = try ApprovalRig()
+        let probe = rig.send(rig.editLine())
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        rig.scheduler.advance(by: 4)
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty)
+        rig.scheduler.advance(by: 1)
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        #expect(rig.transport.published.isEmpty)
+        #expect(rig.log.reasons(.relayError) == ["stream_not_open"])
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
+    }
+
+    @Test(arguments: [false, true])
+    func aFailedPublishLeavesTheWaiterUnanswered(alertFails: Bool) async throws {
+        let rig = try ApprovalRig()
+        let topic = alertFails ? rig.keys.alertTopic : rig.keys.dataTopic
+        rig.transport.failPublishes { $0.topic == topic }
+        let probe = rig.send(rig.editLine())
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        rig.transport.emitOpen()
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        await approvalSettle()
+        #expect(rig.transport.publishes(on: rig.keys.alertTopic).count == (alertFails ? 1 : 0))
+        #expect(rig.transport.publishes(on: rig.keys.dataTopic).count == 1)
+        #expect(!rig.log.events(.relayError).isEmpty)
+        #expect(rig.log.events(.approvalRequested).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func aStreamThatThrowsOrEndsLeavesTheWaiterUnansweredAndIsNotReopened(throwing: Bool) async throws {
+        let rig = try ApprovalRig()
+        let (probe, _) = try await rig.request()
+        if throwing { rig.transport.failStream() } else { rig.transport.endStream() }
+        try #require(await settled(probe))
+        await approvalSettle()
+        #expect(probe.unanswered)
+        #expect(rig.transport.streamCalls.count == 1)
+        #expect(rig.log.reasons(.relayError).contains("stream_ended"))
+    }
+
+    // MARK: the phone disconnected, paused, or the record changed
+
+    @Test func disconnectingTheMidRequestPhoneEndsTheStreamAndIgnoresALaterReply() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        try rig.notifications.unpair()
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        #expect(rig.log.listening == [true, false])
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
+        let published = rig.transport.published.count
+        rig.transport.emit(rig.phone.reply(opened))
+        await approvalSettle()
+        #expect(probe.finishes.count == 1)
+        #expect(rig.transport.published.count == published)
+        #expect(rig.acks().isEmpty)
+    }
+
+    @Test func aNewPhoneOnTheSamePairingNeverAcceptsTheOldPhonesReply() async throws {
+        let rig = try ApprovalRig()
+        let (old, _) = try await rig.request()
+        try rig.notifications.unpair()
+        try #require(await settled(old))
+        let newPhone = FakePhone()
+        try rig.notifications.installPairing(ApprovalRig.qrConfig(newPhone))
+        #expect(rig.log.listening == [true, false, true])
+        let (probe, opened) = try await rig.request(sid: "session-2")
+        rig.transport.emit(rig.phone.reply(opened))  // the old phone's key signs
+        try #require(await approvalEventually { rig.log.reasons(.replyRejected).contains("bad_sig") })
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty)
+        rig.transport.emit(newPhone.reply(opened))
+        try #require(await settled(probe))
+        #expect(probe.finishes == [.allow])
+    }
+
+    @Test(arguments: [false, true])
+    func pausingMidRequestEndsItWhetherOrNotTheSaveSucceeds(saveFails: Bool) async throws {
+        let rig = try ApprovalRig()
+        let (probe, _) = try await rig.request()
+        rig.secrets.failSave = saveFails
+        if saveFails {
+            #expect(throws: PhoneNotifications.Failure.pauseFailed) { try rig.notifications.setPaused(true) }
+        } else {
+            try rig.notifications.setPaused(true)
+        }
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        #expect(rig.log.listening == [true, false])
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
+    }
+
+    @Test func anyOtherChangeToTheRecordEndsWhatIsWaiting() async throws {
+        let rig = try ApprovalRig()
+        let (probe, _) = try await rig.request()
+        try rig.notifications.setAlertEnabled(false, bucket: "claude", moment: .finished)
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        #expect(rig.log.listening == [true])  // still armed
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
+    }
+
+    @Test func theWaiterLeavingFirstIsALocalAnswerAndALaterReplyOnlyGetsALateAcknowledgement() async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        probe.gone?()
+        try #require(await settled(probe))
+        #expect(probe.unanswered)
+        #expect(rig.log.events(.localAnswer).count == 1)
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        await approvalSettle()
+        #expect(rig.acks().map(\.result) == ["late"])
+        #expect(probe.finishes.count == 1 && probe.decisions.isEmpty)
+    }
+
+    // MARK: approval unavailable or off
+
+    @Test func aManualPairingNeverListensAndRefusesARequestHandedInAnyway() async throws {
+        var manual = RelayConfig(secret: RelayVectors.secret)
+        manual.approval = ["claude": true]  // planted
+        let rig = try ApprovalRig(config: manual)
+        #expect(rig.notifications.approvalLink == nil)
+        #expect(!rig.log.listening.contains(true))
+        let probe = rig.send(rig.editLine())
+        try #require(await settled(probe))
+        await approvalSettle()
+        #expect(probe.unanswered)
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty)
+    }
+
+    @Test func approvalIsOffUntilSwitchedOnAndListensOnlyWhileOn() async throws {
+        let rig = try ApprovalRig(approval: [:])
+        #expect(rig.log.listening.isEmpty)
+        let off = rig.send(rig.editLine())
+        try #require(await settled(off))
+        #expect(off.unanswered)
+        #expect(rig.log.reasons(.approvalSkipped) == ["approval_off"])
+        #expect(rig.transport.published.isEmpty)
+        try rig.notifications.setApprovalEnabled(true, bucket: "claude")
+        #expect(rig.log.listening == [true])
+        try rig.notifications.setApprovalEnabled(false, bucket: "claude")
+        #expect(rig.log.listening == [true, false])
+        let again = rig.send(rig.editLine())
+        try #require(await settled(again))
+        #expect(again.unanswered && rig.transport.streamCalls.isEmpty)
+    }
+
+    // MARK: never remote
+
+    private static let neverRemote: [(name: String, reason: String)] = [
+        ("Bash", "shell_not_remote"),
+        ("an MCP tool", "unsupported_tool"),
+        ("Grep with no path", "directory_search"),
+        ("Grep on a directory", "directory_search"),
+        ("Glob of ./**", "protected_path"),
+        ("WebFetch", "category_off"),
+        ("plan mode", "mode"),
+        ("oversize input", "oversize"),
+        ("a path outside the project", "outside_project"),
+        ("a protected path", "protected_path"),
+        ("a detail over 2,600 bytes", "too_large"),
+    ]
+
+    private static func neverRemoteLine(_ name: String, _ rig: ApprovalRig) -> Data {
+        let project = rig.project
+        let edit: [String: Any] = ["old_string": "a", "new_string": "b"]
+        switch name {
+        case "Bash": return ApprovalLines.waiter(tool: "Bash", input: ["command": "swift build"], cwd: project)
+        case "an MCP tool": return ApprovalLines.waiter(tool: "mcp__x__y", input: ["a": "b"], cwd: project)
+        case "Grep with no path": return ApprovalLines.waiter(tool: "Grep", input: ["pattern": "hello"], cwd: project)
+        case "Grep on a directory":
+            return ApprovalLines.waiter(tool: "Grep", input: ["pattern": "hello", "path": project + "/sub"], cwd: project)
+        case "Glob of ./**": return ApprovalLines.waiter(tool: "Glob", input: ["pattern": "./**"], cwd: project)
+        case "WebFetch":
+            return ApprovalLines.waiter(tool: "WebFetch", input: ["url": "https://example.com"], cwd: project)
+        case "plan mode":
+            return ApprovalLines.waiter(tool: "Edit", input: edit.merging(["file_path": project + "/a.txt"]) { $1 },
+                                        cwd: project, mode: "plan")
+        case "oversize input": return ApprovalLines.waiter(tool: "Edit", input: nil, cwd: project, oversize: true)
+        case "a path outside the project":
+            return ApprovalLines.waiter(tool: "Edit", input: edit.merging(["file_path": "/etc/hosts"]) { $1 }, cwd: project)
+        case "a protected path":
+            return ApprovalLines.waiter(tool: "Edit", input: edit.merging(["file_path": project + "/.env"]) { $1 },
+                                        cwd: project)
+        default:
+            return ApprovalLines.waiter(tool: "Write", input: ["file_path": project + "/a.txt",
+                                                               "content": String(repeating: "x", count: 3000)],
+                                        cwd: project)
+        }
+    }
+
+    @Test(arguments: neverRemote.map(\.name))
+    func whatIsNeverRemoteIsUnansweredAndNeverSent(_ name: String) async throws {
+        let rig = try ApprovalRig()
+        let probe = rig.send(Self.neverRemoteLine(name, rig))
+        try #require(await settled(probe))
+        await approvalSettle()
+        #expect(probe.unanswered)
+        #expect(rig.transport.streamCalls.isEmpty)
+        #expect(rig.transport.published.isEmpty)
+        #expect(rig.log.reasons(.approvalSkipped) == [Self.neverRemote.first { $0.name == name }?.reason])
+    }
+
+    @Test func notBeingAwayIsUnanswered() async throws {
+        let rig = try ApprovalRig()
+        rig.presence.away = false
+        let probe = rig.send(rig.editLine())
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.transport.published.isEmpty && rig.transport.streamCalls.isEmpty)
+        #expect(rig.log.reasons(.approvalSkipped) == ["not_away"])
+    }
+
+    // MARK: bad waiter lines
+
+    private static let badLines: [(String, Data)] = {
+        let event: [String: Any] = ["session_id": "s1", "cwd": "/tmp", "permission_mode": "default",
+                                    "tool_name": "Edit", "tool_input": ["file_path": "/tmp/a"]]
+        func envelope(_ edit: (inout [String: Any]) -> Void, _ eventEdit: (inout [String: Any]) -> Void = { _ in })
+            -> Data {
+            var object: [String: Any] = ["v": 1, "agent": "claude", "pid": 1, "tty": "", "event": event]
+            edit(&object)
+            var inner = event
+            eventEdit(&inner)
+            object["event"] = inner
+            return ApprovalLines.waiter(object)
+        }
+        return [
+            ("not JSON", Data("nope".utf8)),
+            ("v 2", envelope({ $0["v"] = 2 })),
+            ("v true", envelope({ $0["v"] = true })),
+            ("agent other", envelope({ $0["agent"] = "other" })),
+            ("no session id", envelope({ _ in }, { $0["session_id"] = nil })),
+            ("session id with a newline", envelope({ _ in }, { $0["session_id"] = "s1\nallow" })),
+            ("session id too long", envelope({ _ in }, { $0["session_id"] = String(repeating: "a", count: 129) })),
+            ("tool input a string", envelope({ _ in }, { $0["tool_input"] = "rm -rf" })),
+            ("no tool input", envelope({ _ in }, { $0["tool_input"] = nil })),
+            ("empty cwd", envelope({ _ in }, { $0["cwd"] = "" })),
+        ]
+    }()
+
+    @Test(arguments: badLines.map(\.0))
+    func aBadWaiterLineIsUnansweredAndNothingIsPublished(_ name: String) async throws {
+        let rig = try ApprovalRig()
+        let line = try #require(Self.badLines.first { $0.0 == name }?.1)
+        let probe = rig.send(line)
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.transport.published.isEmpty && rig.transport.streamCalls.isEmpty)
+    }
+
+    // MARK: limits and lifetime
+
+    @Test func theFifthConcurrentRequestIsUnansweredAndAFinishedOneFreesASlot() async throws {
+        let rig = try ApprovalRig()
+        var requests: [(WaiterProbe, FakePhone.Opened)] = []
+        for i in 0..<4 { requests.append(try await rig.request(sid: "session-\(i)", newText: "n\(i)")) }
+        let published = rig.transport.published.count
+        let fifth = rig.send(rig.editLine(sid: "session-4"))
+        try #require(await settled(fifth))
+        await approvalSettle()
+        #expect(fifth.unanswered)
+        #expect(rig.transport.published.count == published)
+        #expect(rig.log.reasons(.approvalSkipped) == ["too_many_pending"])
+        for (probe, opened) in requests {
+            rig.transport.emit(rig.phone.reply(opened))
+            try #require(await settled(probe))
+        }
+        let (next, _) = try await rig.request(sid: "session-5")
+        #expect(next.finishes.isEmpty)
+    }
+
+    @Test func theStreamStaysOpenForThirtySecondsAfterTheLastRequestAndThenCloses() async throws {
+        let rig = try ApprovalRig()
+        let (first, openedFirst) = try await rig.request(sid: "session-a")
+        let (second, openedSecond) = try await rig.request(sid: "session-b", newText: "other")
+        #expect(rig.transport.streamCalls.count == 1)
+        rig.transport.emit(rig.phone.reply(openedFirst))
+        rig.transport.emit(rig.phone.reply(openedSecond))
+        try #require(await settled(first))
+        try #require(await settled(second))
+        rig.scheduler.advance(by: 29)
+        await approvalSettle()
+        #expect(rig.transport.streamsEnded == 0)
+        rig.scheduler.advance(by: 1)
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
+        let (third, _) = try await rig.request(sid: "session-c", newText: "third")
+        #expect(third.finishes.isEmpty)
+        #expect(rig.transport.streamCalls.count == 2)
+    }
+
+    // MARK: what leaves the Mac
+
+    @Test func nothingPlantedLeavesInClearTextOrReachesTheAuditLog() async throws {
+        let rig = try ApprovalRig()
+        let sid = "SESSIONPLANTED1234567"
+        rig.log.titles[sid] = "Quarterly pricing plan"
+        let marker = "PLANTEDTEXT"
+        let (probe, opened) = try await rig.request(sid: sid, newText: marker)
+        #expect(opened.detail.show.contains(marker) && opened.detail.title == "Quarterly pricing plan")
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await settled(probe))
+        try #require(await approvalEventually { rig.acks().count == 1 })
+
+        let planted = [sid, "Quarterly pricing plan", marker, rig.project, "a.txt", "hello"]
+        for item in rig.transport.published {
+            let text = String(decoding: try JSONSerialization.data(withJSONObject: item.json), as: UTF8.self)
+            for value in planted { #expect(!text.contains(value), "\(value) leaked in a published field") }
+        }
+        let written = try rig.log.audit.map { entry in
+            String(decoding: try RelayAudit.encode(entry, at: rig.scheduler.now), as: UTF8.self)
+        }
+        for line in written {
+            for value in planted { #expect(!line.contains(value), "\(value) in the audit log") }
+        }
+        #expect(written.contains { $0.contains(String(sid.prefix(8))) })
+        #expect(written.allSatisfy { !$0.contains(String(sid.prefix(9))) })
+    }
+}
