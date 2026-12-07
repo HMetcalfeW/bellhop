@@ -1,0 +1,170 @@
+# AGENTS.md — Bellhop
+
+Rules for every agent working in this repo: Claude Code sessions and their subagents, and Codex
+sessions and their role agents. The owner's direct instructions win over this file, and this file
+wins over a tool's defaults, including any global "never commit or push" rule (see Git and PRs).
+Each rule gives its reason, which usually comes from a real incident.
+
+## Repo map
+
+- `Sources/Bellhop/`: the app (SwiftUI island, session store, relay, settings). `Theme.swift` holds
+  every colour; `Snapshot.swift` lists every rendered state.
+- `Sources/BellhopHook/`: `bellhop-hook`, the hook binary and its installers. `Sources/BellhopSupport/`: shared code.
+- `Tests/BellhopTests/`: Swift Testing (`import Testing`, `@Test`, `@Suite`). `scripts/test-*.sh|py`:
+  end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
+- `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
+- `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
+- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main`.
+
+## Commands
+
+```sh
+scripts/test.sh                       # the test gate: Swift tests, hook, task-hook, release, cask, relaunch, helper scripts
+scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
+scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
+swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
+```
+
+## Toolchain traps
+
+- **Plain `swift test` runs 0 tests here.** With only the Command Line Tools it builds and passes
+  while running nothing. Use `scripts/test.sh`, and check that the output reports a non-zero test count.
+- **zsh: never name a variable `path`** (or `fpath`, `cdpath`, `manpath`). zsh ties `path` to `PATH`,
+  so `path=...` wipes `PATH` and every later command fails with "command not found". Write scripts in
+  bash (`#!/usr/bin/env bash`, `set -euo pipefail`), as `scripts/` already does.
+- **Process limit.** Many parallel builds and test runs exhaust the per-user process limit
+  ("fork failed: resource temporarily unavailable"), and that breaks every session on the Mac. Run
+  at most two `scripts/test.sh` or release builds at once across all sessions. Give builders
+  focused runs; one session runs the full gate. If a shell says "fork failed", wait 30 s and retry.
+- **Sandboxed sessions** (Codex sets `CODEX_SANDBOX`). Set `BELLHOP_SWIFTPM_FLAGS=--disable-sandbox`;
+  `scripts/test.sh` and `scripts/gate.sh` pass it to SwiftPM. A sandbox may still be unable to bind
+  the hook test's Unix socket, reach DNS or `gh`, remove worktrees (EPERM) or launch the app bundle
+  (exit 134). Do not retry those with escalation. Partial runs are not a pass: report what you could
+  not run in the item, and hand the gate, the push or the cleanup to a session that can do it.
+
+## Safety (hard rules, no exceptions without the owner)
+
+- **Run Bellhop only as `--snapshot <dir>`.** Any other launch starts a second island next to the
+  owner's, `--help` included. `scripts/install-main.sh` (it relaunches the app) runs only on the
+  owner's Mac after a merge. `scripts/demo.sh` drives the real app, so leave it to the owner.
+  Script tests use fakes and never run the real install, relaunch or app.
+- **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
+  Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
+  `homeDirectoryForCurrentUser` ignores it.
+- **Credentials:** never read `~/.codex/auth.json`, Keychain items or OAuth tokens. Never call usage
+  or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+- **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
+  `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
+- **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,
+  `CODEX_HOME`). Never log or persist the environment. A child that inherits it needs a comment saying why.
+- **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
+  verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
+- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json` or
+  `~/.claude/settings.json`, and don't run `bellhop-hook install`/`codex-install` against real homes, without asking.
+- **No certificates in the System keychain.** Local signing uses its own keychain
+  (`scripts/make-signing-identity.sh`). Installing or trusting any certificate needs the owner's approval.
+- **Releases are the owner's.** Never run `scripts/release.sh` for real, publish a GitHub release or
+  push the Homebrew tap without the owner. Signing identities, team IDs and notary profiles come
+  from the environment at release time and are never written down.
+- **No secrets in the repo**, its logs, PR text or the queue. If you find one, stop and say so.
+- **No third-party logos.** Committed renders use the fallback glyphs. Never commit a
+  `--local-icons` render or a vendor icon file.
+
+## Tests
+
+- Every behaviour change ships with tests for the positive and the negative case. A fix gets a
+  test that fails without it, so prove it by reverting the fix.
+- No wall-clock deadlines in tests. Wait on the state change, or inject a clock or a seam. Fixed
+  3–4 s waits passed alone and failed under the full parallel run.
+- Test fixtures use the real command syntax. A fixture that accepted the wrong `lipo` argument
+  order let a release script that could never run ship green.
+- Codex fixtures live in `Tests/BellhopTests/Codex*Tests.swift` and the fake `codex` in
+  `scripts/test-hook.sh`; extend those rather than building new ones.
+- A new script gets a `scripts/test-<name>.sh` wired into `scripts/test.sh`, using fakes or a
+  throwaway repo in a temp dir.
+
+## Design
+
+- Apple-native: flat black island, System Settings-style menus, and settings live inside the island
+  (no separate windows or NSMenu pages). Read `docs/plans/bellhop-apple-settings.md`.
+- **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
+  root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
+- **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it
+  works (the `bellhop-snapshots` skill). Builder reports have called truncated titles "matching".
+  Include long-title and real notch fixtures.
+- **Keep `docs/screens/` in step.** Every shot in `Snapshot.swift` has a committed PNG. Re-render
+  after any UI change and every merge from `main`, and commit the shots that changed.
+
+## Git and PRs
+
+- **This repo overrides the global "never commit or push" rule.** Agents commit with
+  `git commit --signoff`, push their own branches and open **draft** PRs (`gh pr create --draft`).
+  A sandbox that cannot push or reach `gh` hands those steps to a host session.
+- Branch from a fresh `origin/main` (`git fetch origin` first). Sync with `main` by merge, never by rebase.
+  Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
+  Conventional commits: `fix(scope): …`, under 72 characters.
+- **`main` is branch-protected:** a PR is required, the "Swift and hook tests" check must pass, and
+  admins have no bypass. Never rename that CI job, and never use `gh pr merge --admin`. A red check
+  is fixed, not bypassed.
+- **"Ready for review" means safe to merge.** Only `gh pr ready <n>` after the PR passes the grade,
+  and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
+  could not release.
+- **The grade** (the `bellhop-grade-pr` skill): `swift build -c release` with zero warnings, the FULL
+  `scripts/test.sh` green on a Mac (twice if you touched timing), an independent review with no high
+  findings, snapshots rendered and inspected for UI changes, and hosted CI green on the exact head. A
+  reviewer is never the agent that wrote the code.
+- A graded, ready PR is squash-merged on green CI by a host Claude session, pinned to the graded
+  head (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR
+  comments that start with the reviewer's tool and role, because `gh` comments show the owner's
+  account, and link the review from the queue item.
+- **The everyday app is the source build in `~/Applications`**, installed after each merge that
+  changes `Sources/`, `Resources/` or `Package.swift` by running `scripts/install-main.sh` on the
+  owner's Mac. The Homebrew cask copy is not used on the dev Mac. Never install from a feature worktree.
+- Fold related fixes into the open PR, not follow-up PRs. **A merged branch is closed**: never push
+  to it again, because a push recreates it. Before pushing, check `gh pr list --head <branch>
+  --state merged`; follow-ups start a new branch from `origin/main`. Before deleting a remote branch,
+  run `gh pr list --base <branch>`, because deleting a base closes the PRs stacked on it.
+
+## Skills
+
+Repo skills live in `.agents/skills/<name>/` (Codex reads that path; `.claude/skills/<name>` links
+to it for Claude Code). Use them instead of improvising the steps:
+
+- `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge, install.
+- `bellhop-snapshots`: render the UI, open the changed images, keep `docs/screens` in step.
+- `bellhop-workstream`: claim, hand over and close queue items; worktrees; `queue-check.py` lint.
+
+They hold only Bellhop specifics; the owner's user-level `implement`, `review` and `playbook` skills still apply.
+
+## Coordination: the workstream queue
+
+The queue is `.workstreams/` in the **main checkout**. It is git-excluded, so linked worktrees do
+not contain it. From any worktree:
+
+```sh
+Q="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.workstreams"
+```
+
+- Read `$Q/README.md`, then `$Q/BOARD.md`, before starting or resuming work. The README sets out the
+  claim protocol, states and item template. Use `mkdir "$Q/claims/<id>"` to claim atomically. If it
+  fails, someone else owns the item. The `bellhop-workstream` skill walks through it.
+- Every state change updates the item log and the board row: claimed, PR opened, graded, merged, installed.
+- **Hand over, don't hold.** When you pass work to another tool, move `claims/<id>/owner.txt` and
+  the item's `owner:` in the same step. Release claims as soon as you stop. A stale claim blocked a
+  Codex session for an hour.
+- Facts private to the owner's machine (absolute paths, account names, CI logs) go in the queue, never in committed files.
+
+## Worktrees
+
+- One worktree per item, beside the main checkout: `scripts/worktree.sh new <item> <type>/<slug>`
+  (a fresh `origin/main`, in `<main checkout>-worktrees/<item>`).
+- A role checkout (scout, check, review, grade, design) only exists when that role must build or
+  run something: `scripts/worktree.sh role <item> <role>` makes `<item>-<role>` with the staged
+  diff. List it in the item. Read-only roles read the item's worktree or `git show`/`git diff`.
+- **Clean up after merge and install, including every `<item>-*` role checkout:**
+  `scripts/worktree.sh clean <name>...` is a dry run, `--apply` removes. It skips a tree with a
+  process running in it, untracked files or work not on `origin/main`, and a dirty tree needs
+  `--save-dirty` (it saves a patch first). Never delete a worktree by hand. (One day left 48
+  worktrees, about 30 of them detached role checkouts.)
+- `install-main` is the shared install checkout that `scripts/install-main.sh` moves to
+  `origin/main`. Never remove it, and `git worktree list | grep detached` should show only it.
