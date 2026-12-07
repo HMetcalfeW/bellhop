@@ -1,0 +1,82 @@
+import SwiftUI
+
+struct SessionFinderView: View {
+    let ui: IslandUI
+    let results: [SessionMatch]
+    @Environment(\.bellhopSnapshot) private var snapshot
+
+    private let placeholder = "Title, project, worktree, branch, or harness"
+
+    private var selection: IslandTarget? {
+        if let hover = ui.hovered, results.contains(where: { $0.target == hover }) { return hover }
+        return results.first?.target
+    }
+
+    var body: some View {
+        let selection = selection
+        VStack(spacing: 8) {
+            Group {
+                if snapshot {
+                    Text(ui.finderQuery.isEmpty ? placeholder : ui.finderQuery)
+                        .font(.system(size: 12))
+                        .foregroundStyle(ui.finderQuery.isEmpty ? Theme.text3 : Theme.text1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    SearchField(text: Binding(get: { ui.finderQuery }, set: { ui.finderQuery = $0 }),
+                                placeholder: placeholder, onSubmit: {}, onFocus: { _ in },
+                                focusOnMount: { ui.finderOpen })
+                }
+            }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.fillRaised))
+                .nativeRegion(.text)
+                .accessibilityLabel("Find sessions")
+                .padding(.horizontal, 20)
+            if results.isEmpty {
+                Text(ui.finderQuery.isEmpty ? "No sessions to find" : "No matching sessions")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.text2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 6)
+            } else {
+                IslandList(ui: ui, height: nil, firstMatch: results.first?.target) {
+                    VStack(spacing: 0) {
+                        ForEach(results) { result in
+                            row(result, hot: selection == result.target).id(result.target)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+            }
+        }
+        .padding(.top, 6)
+        .frame(height: Metrics.finderHeight, alignment: .top)
+    }
+
+    private func row(_ result: SessionMatch, hot: Bool) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(result.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(1)
+                Text(result.context)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Text(result.target.sessionID == nil ? "Resume" : "Jump")
+                .font(.system(size: 11))
+                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 42)
+        .background(HoverFill(hot: hot))
+        .help(result.cwd)
+        .islandTarget(result.target)
+    }
+}

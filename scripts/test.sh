@@ -24,6 +24,7 @@ fi
 
 if [ "$what" != unit ]; then
   swift build --product bellhop-hook
+  python3 -I scripts/test-task-hook.py .build/debug/bellhop-hook
   scripts/test-hook.sh
 fi
 

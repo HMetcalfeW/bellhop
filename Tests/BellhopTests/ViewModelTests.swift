@@ -551,7 +551,7 @@ import Testing
         }
     }
 
-    @Test func recentShowsFiveRowsAndTwentyAfterShowMore() {
+    @Test func recentShowsFiveRowsAndTheCachedListAfterShowMore() {
         let store = HistoryStore(preview: entries(30))
         let shown = Metrics.historyShown(store, [])
         let collapsed = Metrics.historyRows(shown, expanded: false)
@@ -560,7 +560,7 @@ import Testing
 
         let more = Metrics.historyShown(store, [], expanded: true)
         let expanded = Metrics.historyRows(more, expanded: true)
-        #expect(expanded.rows.count == 20)
+        #expect(expanded.rows.count == 30)
         #expect(!expanded.more)
     }
 

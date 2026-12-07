@@ -19,6 +19,11 @@ var agentName = "claude"
 if args.count > 1 {
     switch args[1] {
     case "codex": agentName = "codex"  // hook mode, for Codex's hooks
+    case "launch": exit(TaskCommand.run(args.dropFirst(2)))
+    case "statusline": exit(ClaudeStatusLine.capture())
+    case "statusline-status": exit(ClaudeStatusLine.status().rawValue)
+    case "statusline-install": exit(ClaudeStatusLine.configure(install: true))
+    case "statusline-uninstall": exit(ClaudeStatusLine.configure(install: false))
     case "codex-install": exit(CodexInstaller.install())
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
@@ -36,6 +41,9 @@ if args.count > 1 {
           bellhop-hook install          add Bellhop's hooks to ~/.claude/settings.json
           bellhop-hook uninstall        remove them
           bellhop-hook status           say whether they're installed
+
+          bellhop-hook statusline-install    enable Bellhop usage when no other status line is set
+          bellhop-hook statusline-uninstall  remove the status line Bellhop installed
 
           bellhop-hook codex-install    add Bellhop's hooks to $CODEX_HOME/hooks.json (default ~/.codex)
                                         and have Codex trust them
