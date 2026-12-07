@@ -336,14 +336,14 @@ final class SessionStore {
         removeSupersededThreads(swept, probes: probes, stamps: stamps)
     }
 
-    /// Whether the thread was made just now: its first event, or this first sighting, falls within
-    /// the start window of its creation time. A thread resumed from the picker is old by then.
+    /// Whether the thread was made just now: this first sighting falls within the start window of
+    /// its creation time. A thread resumed from the picker is old by then. Only the sighting
+    /// counts, never `startedAt`: the spool keeps just a thread's last event, so after a restart
+    /// that event can sit right after a long-ago creation and make an old thread look new.
     private func isFresh(_ s: AgentSession, now: Date) -> Bool {
         guard let created = CodexTerminals.creationTime(ofThread: s.id) else { return false }
-        return [s.startedAt, now].contains { event in
-            let age = event.timeIntervalSince(created)
-            return age >= -CodexTerminals.startSlack && age <= CodexTerminals.startWindow
-        }
+        let age = now.timeIntervalSince(created)
+        return age >= -CodexTerminals.startSlack && age <= CodexTerminals.startWindow
     }
 
     /// `/new` or `/resume` can replace a waiting thread in its sole pinned TUI. A row is removed
@@ -358,8 +358,11 @@ final class SessionStore {
     /// - the newer thread's own evidence names the pinned TUI (`Sweep.supersessionTUI`). Without a
     ///   known creator an unrelated TUI elsewhere makes that ambiguous, because a picker resume
     ///   keeps the thread's old directory. With one (the pinned TUI was the only TUI that could
-    ///   have made the fresh newer thread, `tuiCreators`) a TUI elsewhere blocks nothing, but then
-    ///   the older thread must also have been silent since the newer one was created;
+    ///   have made the fresh newer thread, `tuiCreators`) a TUI elsewhere does not make the newer
+    ///   thread ambiguous, but then the older thread must also have been silent since the newer one
+    ///   was created, and no TUI outside the older thread's directories may have started before its
+    ///   last update (`Sweep.earliestOutside`): such a TUI may have picker-resumed the older thread
+    ///   and still hold it, while the creator only made the newer one;
     /// - the sweep's metadata (directories, origin, last event) still matches the session.
     private func removeSupersededThreads(_ swept: CodexTerminals.Sweep, probes: [CodexTerminals.Probe],
                                          stamps: [String: Date]) {
@@ -380,10 +383,19 @@ final class SessionStore {
                     && (tuiPins[other.id] == nil || tuiPins[other.id] == pin)
                     && (CodexTerminals.creationTime(ofThread: other.id).map { $0 > pin.started } ?? false)
                     && (tuiCreators[other.id] != pin
-                        || CodexTerminals.creationTime(ofThread: other.id).map { old.updatedAt < $0 } ?? false)
+                        || (CodexTerminals.creationTime(ofThread: other.id).map { old.updatedAt < $0 } ?? false)
+                        && olderThreadIsOnlyHeldHere(old, swept))
             }
             if newer { remove(id) }
         }
+    }
+
+    /// Whether no TUI outside the older thread's directories could hold it. Resuming a thread
+    /// updates it, so a TUI that started after the thread's last update cannot have resumed it;
+    /// one that started before may have, without naming it. `startSlack` covers clock rounding.
+    private func olderThreadIsOnlyHeldHere(_ old: AgentSession, _ swept: CodexTerminals.Sweep) -> Bool {
+        guard let earliest = swept.earliestOutside[old.id] else { return true }
+        return earliest > old.updatedAt.addingTimeInterval(CodexTerminals.startSlack)
     }
 
     /// Forget sessions whose process has gone away without a SessionEnd, drop background

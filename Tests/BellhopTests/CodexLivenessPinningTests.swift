@@ -324,14 +324,64 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[old] != nil)
     }
 
+    // Freshness is the first sighting alone: a first event close to the creation proves nothing,
+    // because after a restart the spool hands back a long-ago thread's last event.
     @Test func aNewThreadSeenLateIsNotFreshSoNoCreatorIsRecorded() {
         let y = tui(501, start: at(500), cwd: "/work/other")
         let store = store([resumed, y], newTs: 601)
         store.sweepCodexTerminals(now: at(700))  // first sighting 100 s after creation, first event 1 s after
-        #expect(store.sessions[old] == nil, "its first event was fresh")
+        #expect(store.sessions[old] != nil, "a late first sighting is a picker resume as far as anyone can tell")
         let late = self.store([resumed, y], newTs: 700)
         late.sweepCodexTerminals(now: at(701))
-        #expect(late.sessions[old] != nil, "first event and first sighting both late: a picker resume")
+        #expect(late.sessions[old] != nil)
+    }
+
+    // F1 (restart): the spool replays only each thread's last event, so `new` replays with a first
+    // event right after its creation although Y has been using it for hours. The sweep that sees it
+    // for the first time is long after the creation: no creator, `old` stays live in X.
+    @Test func aRestartThatReplaysALongAgoThreadDoesNotMakeItFresh() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(4000), argv: ["codex", "resume"], cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 601))  // replayed: created at 600
+        store.ingest(event("Stop", new, ts: 4990))  // Y, which resumed `new` from the picker
+        store.ingest(event("Stop", new, ts: 4995))
+        store.sweepCodexTerminals(now: at(5000))
+        #expect(store.sessions[old] != nil, "a live row was removed")
+        #expect(store.sessions[new] != nil)
+    }
+
+    // F2: Y picker-resumed `old` at 500 (no claim in its argv), then X ran `/new` at 600. X made
+    // `new`, but Y may still hold `old`: it started before `old`'s last update.
+    @Test func aTUIElsewhereThatMayHaveResumedTheOlderThreadKeepsItsRow() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(400), argv: ["codex", "resume"], cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 500))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil, "old is live in Y")
+    }
+
+    @Test func aTUIElsewhereWithAnUnreadableDirectoryAlsoKeepsTheOlderRow() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(400), cwd: "")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 500))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aTUIElsewhereThatStartedAfterTheOlderThreadsLastUpdateCannotHoldIt() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(510), cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 500))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] == nil, "Y started after old went quiet, so it never resumed old")
     }
 
     @Test func theCreatorIsDecidedOnTheFirstSweepOnly() {

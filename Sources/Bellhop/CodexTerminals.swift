@@ -178,9 +178,17 @@ enum CodexTerminals {
         /// that made it (or its `-C/--cd`), and only a resume keeps an older one. When a fresh
         /// thread had exactly one TUI that could have made it (`creator`), that TUI is the evidence
         /// and a TUI elsewhere cannot have made the thread, so it no longer makes it ambiguous.
+        /// That says nothing about the OLDER thread, which a TUI elsewhere may have picker-resumed:
+        /// the caller checks `earliestOutside` for it. A thread is fresh only on its first
+        /// sighting, so after a restart no creator is known and the ambiguity stands.
         var supersessionTUI: [String: Identity]
         /// The creators found this sweep for probes that had none, for the caller to keep.
         var creators: [String: Identity] = [:]
+        /// Per thread, when the earliest TUI outside its directories (or with an unreadable cwd)
+        /// started. Absent when there is none. Such a TUI may hold the thread without naming it, so
+        /// as the older thread of a creator-made supersession it must not predate the thread's
+        /// last update: resuming it would have updated it.
+        var earliestOutside: [String: Date] = [:]
     }
 
     /// How a thread was tied to a TUI when deciding whether it is alive.
@@ -213,11 +221,13 @@ enum CodexTerminals {
         var sole: Set<String> = []
         var supersessionTUI: [String: Identity] = [:]
         var creators: [String: Identity] = [:]
+        var earliestOutside: [String: Date] = [:]
         for probe in probes {
             let (verdict, tied) = judge(probe, present: present, tuis: tuis)
             verdicts[probe.id] = verdict
             let directories = [probe.cwd] + probe.alsoIn
             let only = onlyTUI(inDirectories: directories, of: tuis)
+            earliestOutside[probe.id] = tuis.filter { outside(directories, $0) }.map(\.started).min()
             let claims = exactClaimants(probe.id.lowercased(), in: tuis)
             // As the older thread, `only` is the whole question; as the newer one it must also be
             // the sole candidate on the machine (`hasTUI(outside:)`).
@@ -238,7 +248,8 @@ enum CodexTerminals {
             }
             if let tied, tied == only, tied == evidence { sole.insert(probe.id) }
         }
-        return Sweep(verdicts: verdicts, soleTUI: sole, supersessionTUI: supersessionTUI, creators: creators)
+        return Sweep(verdicts: verdicts, soleTUI: sole, supersessionTUI: supersessionTUI, creators: creators,
+                     earliestOutside: earliestOutside)
     }
 
     /// The verdict for one probe, and the process it is now tied to, if any.
@@ -260,8 +271,11 @@ enum CodexTerminals {
     /// Whether some TUI is outside these directories, or has no readable cwd. With no claim in its
     /// argv or open files, that TUI may be where the thread really runs.
     private static func hasTUI(outside cwds: [String], in tuis: [Proc]) -> Bool {
-        let here = Set(cwds.map(normalized))
-        return tuis.contains { !here.contains(normalized($0.cwd)) }
+        tuis.contains { outside(cwds, $0) }
+    }
+
+    private static func outside(_ cwds: [String], _ tui: Proc) -> Bool {
+        !Set(cwds.map(normalized)).contains(normalized(tui.cwd))
     }
 
     /// The one TUI that could have created a thread now first seen in these directories: a TUI

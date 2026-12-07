@@ -891,6 +891,14 @@ private func uuid7(at date: Date) -> String {
         #expect(swept?.supersessionTUI == [threadB: mine.identity])
     }
 
+    @Test func theEarliestTUIOutsideTheThreadsDirectoriesIsReported() {
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, elsewhere, tui(3, tty: "ttys005", start: 50, cwd: "/x")]))
+        #expect(swept?.earliestOutside == [threadB: created.addingTimeInterval(50)])
+        #expect(CodexTerminals.sweep([fresh()], sources: sources([mine]))?.earliestOutside == [:])
+        let blind = tui(3, tty: "ttys005", start: 7, cwd: "")
+        #expect(CodexTerminals.sweep([fresh()], sources: sources([mine, blind]))?.earliestOutside[threadB] == blind.started)
+    }
+
     @Test func aThreadThatIsNotFreshHasNoCreator() {
         let swept = CodexTerminals.sweep([fresh(isFresh: false)], sources: sources([mine, elsewhere]))
         #expect(swept?.creators == [:])
