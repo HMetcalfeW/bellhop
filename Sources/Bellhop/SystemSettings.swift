@@ -115,6 +115,7 @@ struct SystemSettingsState: Equatable {
     /// The preference. The row reads on only while it is on and gh was found.
     var showPullRequests = true
     var githubCLIFound = false
+    var shortcuts = ShortcutSettings()
     /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
     var showCodexUsage = true
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
@@ -122,8 +123,6 @@ struct SystemSettingsState: Equatable {
     var claudeUsage: TaskUsage.ClaudeStatus?
     /// An install or a removal is running; the switch waits for it.
     var claudeUsageBusy = false
-    /// Whether the hot key is ours. Anything else is said under the shortcut in General.
-    var hotKey = HotKeyStatus.registered
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
@@ -297,6 +296,18 @@ enum SystemRows {
         }
     }
 
+    static func hookActivity(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> String? {
+        guard state.command(for: agent) == nil else { return nil }
+        switch agent {
+        case .claude:
+            guard state.claude.isComplete else { return nil }
+        case .codex:
+            guard state.codex.installed, state.codex != .untrusted else { return nil }
+            if state.codex == .needsReload, !received { return "Awaiting first event" }
+        }
+        return received ? "Receiving events" : "Awaiting first event · Start or restart \(agent.name)"
+    }
+
     private static func claudeRow(_ status: ClaudeHookStatus) -> HookRowModel {
         switch status {
         case .unknown:
@@ -358,20 +369,20 @@ enum SystemRows {
         state.build.isEmpty ? "Version \(state.version)" : "Version \(state.version) (\(state.build))"
     }
 
+    static func shortcutAccessibilityLabel(_ shortcut: WaitingShortcut) -> String {
+        guard let combination = shortcut.combination else { return "Off" }
+        return hotKeyAccessibilityLabel(keyCode: combination.keyCode, modifiers: combination.modifiers)
+    }
+
     /// The hot key's caps in the system's order (control, option, shift, command, then the key).
     static func hotKeyCaps(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> [String] {
         modifierGlyphs(modifiers).map(\.glyph) + [keyName(keyCode)]
     }
 
-    /// The line under the shortcut when registering it failed: another app holding it, or some other failure.
-    static func hotKeyProblemLine(_ status: HotKeyStatus, keyCode: UInt32 = HotKey.keyCode,
-                                  modifiers: UInt32 = HotKey.modifiers) -> String? {
-        let name = (modifierGlyphs(modifiers).map(\.name) + [keyName(keyCode)]).joined(separator: "-")
-        switch status {
-        case .registered: return nil
-        case .taken: return "\(name) is in use by another app"
-        case .failed: return "\(name) couldn't be set up"
-        }
+    /// The line under the shortcuts when Open island could not be registered, named and worded like the
+    /// waiting shortcut's own "is unavailable" line. Carbon's refusal does not say why, so it only suggests another app.
+    static func openIslandUnavailableLine(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
+        "\(hotKeyAccessibilityLabel(keyCode: keyCode, modifiers: modifiers)) is unavailable. Another app may be using it."
     }
 
     /// What VoiceOver reads for the caps: `Control Option B`.

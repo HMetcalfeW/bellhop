@@ -453,62 +453,53 @@ private final class Rig {
 @Suite struct HotKeyLineTests {
     init() { _ = TestEnv.support }
 
-    @Test func theLinesNameTheShortcut() {
-        #expect(SystemRows.hotKeyProblemLine(.taken) == "Control-Option-B is in use by another app")
-        #expect(SystemRows.hotKeyProblemLine(.failed) == "Control-Option-B couldn't be set up")
-        #expect(SystemRows.hotKeyProblemLine(.registered) == nil)
+    @Test func theLineNamesTheShortcutInTheWaitingShortcutsWording() {
+        #expect(SystemRows.openIslandUnavailableLine() == "Control Option B is unavailable. Another app may be using it.")
     }
 
     @Test func aFailedRegistrationShowsInGeneralAndASuccessDoesNot() {
         let rig = Rig()
+        rig.controller.general.shortcuts = { ShortcutSettings(openIslandAvailable: false) }
         rig.controller.wireSettings()
-        #expect(rig.controller.settingsModel?.systemState.hotKey == .registered)
-        rig.controller.hotKeyRegistration(.taken)
-        #expect(rig.controller.settingsModel?.systemState.hotKey == .taken)
-        rig.controller.hotKeyRegistration(.registered)
-        #expect(rig.controller.settingsModel?.systemState.hotKey == .registered)
-    }
-
-    @Test func aFailureBeforeSettingsWereOpenedIsThereWhenTheyOpen() {
-        let rig = Rig()
-        rig.controller.hotKeyRegistration(.failed)
-        #expect(rig.controller.settingsModel == nil)
+        #expect(rig.controller.settingsModel?.systemState.shortcuts.openIslandAvailable == false)
+        rig.controller.general.shortcuts = { ShortcutSettings(openIslandAvailable: true) }
         rig.controller.wireSettings()
-        #expect(rig.controller.settingsModel?.systemState.hotKey == .failed)
+        #expect(rig.controller.settingsModel?.systemState.shortcuts.openIslandAvailable == true)
     }
 
     @Test func aFailedRegistrationRaisesNoIslandNotice() {
         let rig = Rig()
-        rig.controller.hotKeyRegistration(.taken)
+        rig.controller.general.shortcuts = { ShortcutSettings(openIslandAvailable: false) }
+        rig.controller.wireSettings()
         #expect(rig.kinds.isEmpty)
     }
 
-    @Test func openingGeneralTriesTheHotKeyAgainAndClearsTheLineOnSuccess() {
+    @Test func openingGeneralTriesAgainAndClearsTheLineOnSuccess() {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
+        rig.controller.general.shortcuts = { ShortcutSettings(openIslandAvailable: false) }
         rig.controller.wireSettings()
-        rig.controller.hotKeyRegistration(.taken)
         var tries = 0
-        rig.controller.retryHotKey = { tries += 1; return .registered }
+        rig.controller.general.retryShortcuts = { tries += 1; return ShortcutSettings(openIslandAvailable: true) }
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.general)))
         #expect(tries == 1)
-        #expect(rig.controller.settingsModel?.systemState.hotKey == .registered)
+        #expect(rig.controller.settingsModel?.systemState.shortcuts.openIslandAvailable == true)
     }
 
-    @Test func aStillTakenKeyKeepsItsLineAndOtherPagesDoNotRetry() {
+    @Test func aKeyThatIsStillTakenKeepsItsLineAndOtherPagesDoNotRetry() {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
         rig.controller.wireSettings()
         var tries = 0
-        rig.controller.retryHotKey = { tries += 1; return .taken }
+        rig.controller.general.retryShortcuts = { tries += 1; return ShortcutSettings(openIslandAvailable: false) }
         rig.controller.perform(.settings(.open))
         rig.controller.perform(.settings(.openPage(.about)))
         #expect(tries == 0, "only General shows the shortcut")
         rig.controller.perform(.settings(.back))
         rig.controller.perform(.settings(.openPage(.general)))
         #expect(tries == 1)
-        #expect(rig.controller.settingsModel?.systemState.hotKey == .taken)
+        #expect(rig.controller.settingsModel?.systemState.shortcuts.openIslandAvailable == false)
     }
 }
 

@@ -62,6 +62,82 @@ import Testing
         }
     }
 
+    @Test(arguments: [false, true])
+    func theEmptyHooksRowOpensHooksFromItsFullHitAreaAndKeyboard(useKeyboard: Bool) throws {
+        let rig = Rig(hosted: true)
+        let model = try #require(rig.c.settingsModel)
+        model.updateSystem {
+            $0.claude = .installed(count: useKeyboard ? 0 : 13, total: 13)
+            $0.codex = useKeyboard ? .active : .notInstalled
+        }
+        let target = IslandTarget.settings(.openHooks)
+        #expect(rig.c.keyRows() == [target], "the other harness can still be set up")
+        rig.settle { rig.rect(.openHooks) != nil }
+        let row = try #require(rig.rect(.openHooks))
+        #expect(row.height == Metrics.hooksRow)
+        let point = CGPoint(x: row.maxX - 2, y: row.midY)
+        #expect(rig.c.hit(point) == target)
+        if useKeyboard {
+            rig.c.handle(.move(1))
+            #expect(rig.c.ui.hovered == target)
+            rig.c.handle(.activate)
+        } else {
+            rig.click(point, count: 1)
+        }
+        #expect(model.route == .hooks && rig.c.ui.settingsOpen)
+        #expect(rig.runs.value == ["status"])
+        #expect(!rig.codexRuns.value.contains("codex-install"))
+
+        let agent: HookAgent = useKeyboard ? .codex : .claude
+        rig.completions.value.removeFirst()(useKeyboard ? 1 : 0,
+                                             "Bellhop hooks: \(useKeyboard ? 0 : 13)/13 events installed")
+        if useKeyboard { model.updateSystem { $0.codex = .active } }
+        let session: [String: Any] = [
+            "agent": agent.rawValue,
+            "event": ["session_id": "first", "hook_event_name": "SessionStart"],
+        ]
+        rig.c.store.ingest(session, replay: true)
+        #expect(model.liveHookAgents().isEmpty)
+        rig.c.store.ingest(session)
+        #expect(model.liveHookAgents() == [agent])
+        #expect(SystemRows.hookActivity(agent: agent, model.systemState,
+                                        received: model.liveHookAgents().contains(agent)) == "Receiving events")
+    }
+
+    enum HookConfigurationOutcome: CaseIterable {
+        case success, eventDuringUpdate, failure
+    }
+
+    @Test(arguments: HookAgent.allCases, [HookCommand.installing, .removing])
+    func changingHooksResetsOnlyItsHarnessUnlessAnEventArrivedOrTheCommandFailed(
+        agent: HookAgent, command: HookCommand
+    ) throws {
+        let sibling: HookAgent = agent == .claude ? .codex : .claude
+        for outcome in HookConfigurationOutcome.allCases {
+            let rig = Rig(holdCodex: true)
+            func deliver(_ harness: HookAgent, at ts: Double) {
+                var value = envelope("SessionStart", session: harness.rawValue, ts: ts)
+                value["agent"] = harness.rawValue
+                rig.c.store.ingest(value)
+            }
+            for harness in HookAgent.allCases { deliver(harness, at: 1) }
+            rig.c.runSettingsEffect(.runHook(agent, command))
+            if outcome == .eventDuringUpdate { deliver(agent, at: 2) }
+
+            switch agent {
+            case .claude:
+                let finish = try #require(rig.completions.value.first)
+                finish(outcome == .failure ? 1 : 0, "")
+            case .codex:
+                let finish = try #require(rig.codexDone.value)
+                finish(outcome == .failure ? 5 : 0, "")
+            }
+
+            let expected: Set<HookAgent> = outcome == .success ? [sibling] : [agent, sibling]
+            #expect(rig.c.store.liveHookAgents == expected, "\(outcome)")
+        }
+    }
+
     enum PairingConfirmation: CaseIterable {
         case pointer, keyboard, manual
     }

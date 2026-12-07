@@ -97,14 +97,14 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
 /// exhaustive on purpose: a new `SettingsAction` will not compile until someone decides.
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
-    case .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
+    case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
          .libraryAction, .searchResult:
         true
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .submitSearch, .openStore, .playDraft, .saveDraft,
          .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
-         .openRepository, .quit:
+         .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
         false
     }
 }
@@ -573,6 +573,13 @@ struct Shot: Sendable, CustomStringConvertible {
         var best = 0
         forEach(in: rect) { _, _, r, g, b in best = max(best, r, g, b) }
         return best
+    }
+
+    /// The brightest channel of every pixel in `rect`, row by row.
+    nonisolated func brightness(in rect: CGRect) -> [Int] {
+        var all: [Int] = []
+        forEach(in: rect) { _, _, r, g, b in all.append(max(r, g, b)) }
+        return all
     }
 
     nonisolated func darkest(in rect: CGRect) -> Int {

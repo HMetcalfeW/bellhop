@@ -141,12 +141,12 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func theRootFitsFiveRowsAndOtherMenuPagesStayCompact() {
+    @Test func theRootFitsFiveRowsAndShortMenuPagesStayCompact() {
         #expect(SettingsLayout.height(for: .root) == 256)
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
             #expect(SettingsLayout.height(for: route) == 488)
         }
-        for route in [SettingsRoute.phone, .hooks, .about] {
+        for route in [SettingsRoute.phone, .hooks, .waitingShortcut, .about] {
             #expect(SettingsLayout.height(for: route) == 216)
         }
         #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General holds the Usage group too")
@@ -344,7 +344,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.togglePullRequests)
         #expect(log.list == before, "no effect is asked for")
         #expect(model.systemState.showPullRequests, "the stored preference is left alone")
-        #expect(!model.keyRows.contains(.togglePullRequests))
+        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .toggleCodexUsage, .openWaitingShortcut])
     }
 
     @Test func theSwitchDoesNothingOffTheGeneralPage() {
@@ -363,6 +363,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theGeneralPageIsTallerThanTheRootThatLeadsToIt() {
         #expect(SettingsLayout.general > SettingsLayout.root, "a page is never shorter than its parent")
         #expect(SettingsLayout.general < SettingsLayout.full)
+        #expect(SettingsLayout.general == 320 + SettingsMetrics.rowHeight, "the Usage group and the waiting-shortcut row both fit")
     }
 
     @Test func aboutAsksToOpenTheRepositoryAndToQuitAndNothingElseDoes() {
@@ -409,10 +410,11 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
         model.perform(.back)
         model.perform(.openPage(.general))
-        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleCodexUsage],
+        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+                                  .toggleCodexUsage, .openWaitingShortcut],
                 "Claude's usage switch joins once its status has been read")
         model.updateSystem { $0.claudeUsage = .absent }
-        #expect(model.keyRows.suffix(2) == [.toggleClaudeUsage, .toggleCodexUsage])
+        #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])
         model.perform(.back)
         model.perform(.openPage(.about))
         #expect(model.keyRows == [.openRepository, .quit])
@@ -891,6 +893,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             c.sounds = SoundPlayer(store: store, library: library, output: RecordingOutput())
             c.buildWindow()
             c.islandPanel?.ordersFront = false
+            panel.setFrame(NSRect(origin: panel.frame.origin, size: Metrics.panelSize(notch: c.ui.notch)), display: true)
             c.set(.expanded, opener: .click)
         }
 
@@ -1147,11 +1150,12 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "\(state): a glyph tile on fillTile")
     }
 
-    @Test func theHotKeyLineIsGreyTextUnderTheShortcutAndTheUsualFootnoteIsGone() async throws {
-        let line = CGRect(x: ear + 20, y: notch.height + 290, width: 300, height: 18)  // under the hot key row
+    @Test func theHotKeyLineReplacesTheFootnoteUnderTheShortcutsAndHasNoHue() async throws {
+        let line = CGRect(x: ear + 20, y: notch.height + 310, width: 300, height: 18)  // under the shortcut rows
         let with = try shot(.generalHotKeyInUse), without = try shot(.general)
-        #expect(with.brightest(in: line) > without.brightest(in: line), "the line is drawn in the secondary grey")
-        #expect(with.brightest(in: line) < 200, "grey, not white")
+        let (a, b) = (with.brightness(in: line), without.brightness(in: line))
+        #expect(a.contains { $0 > 60 }, "something is drawn there")
+        #expect(a != b, "a different line from the usual footnote")
         let hue = await with.scan { $0.chroma(in: line, over: 24) }
         #expect(hue.isEmpty, "no dot and no hue: \(hue.prefix(3))")
     }

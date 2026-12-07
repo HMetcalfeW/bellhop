@@ -17,7 +17,6 @@ enum JumpLog {
         case .open?: "open"
         case .jump(let id)?: "jump(\(id))"
         case .resume(let id)?: "resume(\(id))"
-        case .installHooks?: "installHooks"
         case .showMore?: "showMore"
         case .historyToggle?: "historyToggle"
         case .find?: "find"
@@ -54,16 +53,11 @@ struct JumpIO {
     var codexBinary: () -> URL?
     var gitRoot: (_ cwd: String) -> URL?
     var log: (_ message: String) -> Void
-    /// Finds the terminal running a Codex thread's TUI. The completion runs on the main queue,
-    /// after the process table has been read off it. Without a lookup there is never a match.
-    var locateCodex: (_ threadID: String, _ cwd: String, _ lookup: CodexTerminals.Lookup,
-                      _ completion: @escaping (CodexTerminals.Terminal?) -> Void) -> Void
-        = { _, _, _, completion in completion(nil) }
-    /// The TUIs in a session's directory; nil when the process table could not be read. Same
-    /// threading as `locateCodex`; without it there are none.
-    var codexNearby: (_ threadID: String, _ cwd: String,
-                      _ completion: @escaping (CodexTerminals.Nearby?) -> Void) -> Void
-        = { _, _, completion in completion(CodexTerminals.Nearby(candidates: [], namingOthers: 0)) }
+    /// The process table is read off the main queue and results are delivered on it.
+    var findLiveCodex: (_ session: AgentSession, _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void
+        = { _, completion in completion(.unjudged) }
+    var findCodexByProof: (_ threadID: String, _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void
+        = { _, completion in completion(.missing) }
     /// Where the route taken is recorded.
     var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
 
@@ -101,15 +95,15 @@ struct JumpIO {
         codexBinary: { Jumper.liveCodexBinary() },
         gitRoot: { Git.root(for: $0) },
         log: { NSLog("Bellhop: %@", $0) },
-        locateCodex: { id, cwd, lookup, completion in
+        findLiveCodex: { session, completion in
             DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.locate(threadID: id, cwd: cwd, lookup: lookup)
+                let found = CodexTerminals.jumpMatch(for: session)
                 DispatchQueue.main.async { completion(found) }
             }
         },
-        codexNearby: { id, cwd, completion in
+        findCodexByProof: { id, completion in
             DispatchQueue.global(qos: .userInitiated).async {
-                let found = CodexTerminals.nearbyTerminals(threadID: id, cwd: cwd)
+                let found = CodexTerminals.proofMatch(threadID: id)
                 DispatchQueue.main.async { completion(found) }
             }
         }
@@ -183,16 +177,19 @@ enum Jumper {
         // The hook envelope of a Codex session describes the app-server daemon, not the TUI, so
         // the TUI is looked up first; the envelope is only a fallback.
         io.trace("jump session=\(s.id) agent=codex origin=\(s.origin): looking for its TUI")
-        findTUI(for: s, io: io) { match in
+        io.findLiveCodex(s) { match in
             switch match {
-            case .found(let found, let how):
-                io.trace("jump session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none")\(how)")
+            case .found(let found, let evidence):
+                io.trace("jump session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none") match=\(evidence.rawValue)")
                 let target = terminalSession(for: s.id, cwd: s.cwd, found: found)
                 focusTerminal(of: target, io: io, completion: completion)
-            case .several(let count):
+            case .ambiguous(let count):
                 io.trace("jump session=\(s.id): route=codex-tui-ambiguous candidates=\(count)")
                 completion(.codexTabNotFound)
-            case .none:
+            case .metadataPending:
+                io.trace("jump session=\(s.id): route=codex-tui-metadata-pending")
+                completion(.codexTabNotFound)
+            case .missing:
                 // A CLI session whose TUI is gone has no tab to go to, and the app's own tab would be
                 // some other thread's: offer to reopen it instead of activating the app.
                 io.trace("jump session=\(s.id): route=codex-tui-missing")
@@ -204,65 +201,6 @@ enum Jumper {
         }
     }
 
-    private enum TUIMatch {
-        /// `how` says which rule found it, for the trace.
-        case found(CodexTerminals.Terminal, how: String)
-        case several(Int)
-        case none
-        /// No TUI found, and nothing known about the session that makes that mean anything.
-        case unjudged
-    }
-
-    /// Exact proof or the start window first; then the TUIs left in the session's directory: one is
-    /// its own, several (or only ones that name other threads) cannot be told apart, and no codex
-    /// TUI at all means its terminal is closed. Only a CLI
-    /// session with a recorded originator is judged that way; for any other a miss is just a miss.
-    /// The directory is the one the TUI was launched in; the event's, which follows the agent
-    /// elsewhere, is tried after it, and closed is only said when neither has a TUI.
-    private static func findTUI(for s: AgentSession, io: JumpIO, completion: @escaping (TUIMatch) -> Void) {
-        let directories = [s.tuiCwd] + s.otherTuiCwds
-        locate(s, in: directories[...], io: io) { found in
-            if let found { return completion(.found(found, how: "")) }
-            guard judgesMissingTUI(s) else { return completion(.unjudged) }
-            nearby(s, in: directories[...], io: io, gathered: CodexTerminals.Nearby(candidates: [], namingOthers: 0)) { nearby in
-                guard let nearby else { return completion(.unjudged) }
-                switch nearby.candidates.count {
-                case 1: completion(.found(nearby.candidates[0], how: " match=only-tui-in-directory"))
-                case 0 where nearby.namingOthers == 0: completion(.none)
-                // TUIs that name other threads may have moved on to this one: not provably closed.
-                case 0: completion(.several(nearby.namingOthers))
-                default: completion(.several(nearby.candidates.count))
-                }
-            }
-        }
-    }
-
-    private static func locate(_ s: AgentSession, in directories: ArraySlice<String>, io: JumpIO,
-                               completion: @escaping (CodexTerminals.Terminal?) -> Void) {
-        guard let directory = directories.first else { return completion(nil) }
-        io.locateCodex(s.id, directory, .jump(s.origin)) { found in
-            if found != nil { return completion(found) }
-            locate(s, in: directories.dropFirst(), io: io, completion: completion)
-        }
-    }
-
-    /// The TUIs of every directory together; nil when any table read failed.
-    private static func nearby(_ s: AgentSession, in directories: ArraySlice<String>, io: JumpIO,
-                               gathered: CodexTerminals.Nearby, completion: @escaping (CodexTerminals.Nearby?) -> Void) {
-        guard let directory = directories.first else { return completion(gathered) }
-        io.codexNearby(s.id, directory) { found in
-            guard let found else { return completion(nil) }
-            var merged = gathered
-            merged.candidates += found.candidates.filter { new in !gathered.candidates.contains { $0.pid == new.pid } }
-            merged.namingOthers += found.namingOthers
-            nearby(s, in: directories.dropFirst(), io: io, gathered: merged, completion: completion)
-        }
-    }
-
-    private static func judgesMissingTUI(_ s: AgentSession) -> Bool {
-        s.originator != nil && s.origin == .cli && !isExec(s)
-    }
-
     /// The Resume action of the "terminal is closed" notice. The lookup runs again first: a TUI that
     /// has appeared since is focused, because resuming would start a second one on the same thread.
     /// Several candidate TUIs cannot be told apart, so nothing is resumed: the caller is told to say so.
@@ -271,27 +209,22 @@ enum Jumper {
             io.log("not resuming a session with a bad id")
             return completion(.codexTabNotFound)
         }
-        findTUI(for: s, io: io) { match in
+        io.findLiveCodex(s) { match in
             switch match {
             case .found(let found, _):
                 io.trace("resume session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
                 focusTerminal(of: terminalSession(for: s.id, cwd: s.cwd, found: found), io: io, completion: completion)
-            case .several, .unjudged:
+            case .ambiguous, .metadataPending, .unjudged:
                 // Not provably closed (or the process table was unreadable): never start a second TUI.
                 io.trace("resume session=\(s.id): route=codex-tui-ambiguous, not resuming")
                 completion(.codexTabNotFound)
-            case .none:
+            case .missing:
                 io.trace("resume session=\(s.id): no TUI holds this thread, resuming")
                 let entry = HistoryEntry(id: s.id, agent: s.agent, cwd: s.tuiCwd, title: s.title ?? "", lastActive: s.updatedAt,
                                          origin: s.origin, originator: s.originator)
                 resumeCodex(entry, io: io, completion: completion)
             }
         }
-    }
-
-    /// `codex exec` runs without a TUI, so a missing TUI says nothing about its terminal.
-    private static func isExec(_ s: AgentSession) -> Bool {
-        s.originator?.lowercased().contains("exec") == true
     }
 
     /// A stand-in session whose terminal fields come from the TUI, never from a hook envelope.
@@ -374,8 +307,7 @@ enum Jumper {
             runScript(script, route: route, session: s.id, io: io) { issue in
                 guard let issue else { return completion(nil) }
                 // The tab was not selected; the app still comes forward, and the notice reports the miss.
-                fallback { _ in }
-                completion(issue)
+                fallback { _ in completion(issue) }
             }
         case "com.github.wez.wezterm":
             let args = s.env["WEZTERM_PANE"].map { pane in
@@ -476,13 +408,18 @@ enum Jumper {
         if h.agent == CodexHistory.agent, h.origin != .vscode {
             // A thread that is still open in a terminal is focused, not resumed a second time, but only
             // on exact proof that a TUI holds it: a closed thread must never focus an unrelated TUI.
-            io.locateCodex(h.id, h.cwd, .proofOnly) { found in
-                guard let found else {
+            io.findCodexByProof(h.id) { match in
+                switch match {
+                case .missing:
                     io.trace("resume session=\(h.id): no TUI holds this thread, resuming")
-                    return resumeCodex(h, io: io, completion: completion)
+                    resumeCodex(h, io: io, completion: completion)
+                case .found(let found, _):
+                    io.trace("resume session=\(h.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
+                    focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io, completion: completion)
+                case .ambiguous, .metadataPending, .unjudged:
+                    io.trace("resume session=\(h.id): route=codex-tui-unresolved")
+                    completion(.codexTabNotFound)
                 }
-                io.trace("resume session=\(h.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
-                focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io, completion: completion)
             }
         } else if h.agent == CodexHistory.agent {
             resumeCodex(h, io: io, completion: completion)
@@ -617,15 +554,24 @@ enum Jumper {
 
     static func terminalScript(_ tty: String) -> String {
         """
-        tell application "Terminal"
+        tell application "/System/Applications/Utilities/Terminal.app"
           repeat with w in windows
-            repeat with t in tabs of w
-              if tty of t is "/dev/\(tty)" then
-                if miniaturized of w then set miniaturized of w to false
-                set selected tab of w to t
-                set index of w to 1
+            set windowID to id of w
+            set targetWindow to window id windowID
+            repeat with tabNumber from 1 to (count of tabs of targetWindow)
+              if tty of tab tabNumber of targetWindow is "/dev/\(tty)" then
                 activate
-                return true
+                if miniaturized of targetWindow then set miniaturized of targetWindow to false
+                set frontmost of targetWindow to true
+                if tty of tab tabNumber of targetWindow is not "/dev/\(tty)" then return false
+                set selected tab of targetWindow to tab tabNumber of targetWindow
+                repeat 10 times
+                  if frontmost and frontmost of targetWindow and not (miniaturized of targetWindow) then
+                    if tty of selected tab of targetWindow is "/dev/\(tty)" then return true
+                  end if
+                  delay 0.05
+                end repeat
+                return false
               end if
             end repeat
           end repeat
@@ -645,7 +591,15 @@ enum Jumper {
                   tell t to select
                   tell s to select
                   activate
-                  return true
+                  repeat 10 times
+                    if frontmost and (exists current window) then
+                      if not (miniaturized of current window) then
+                        if tty of current session of current window is "/dev/\(tty)" then return true
+                      end if
+                    end if
+                    delay 0.05
+                  end repeat
+                  return false
                 end if
               end repeat
             end repeat

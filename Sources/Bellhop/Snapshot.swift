@@ -31,7 +31,6 @@ enum Snapshot {
                 var history: HistoryStore
                 var mode: IslandMode
                 var peek: String? = nil
-                var hooks = true
                 var hover: IslandTarget? = nil
                 var historyOpen = false
                 var freezeBeforeQuestion = false
@@ -39,6 +38,7 @@ enum Snapshot {
                 var recentRecovery = false
                 var finderQuery: String? = nil
                 var newTask = false
+                var settings: SettingsDemoState? = nil
                 var usage: UsageDemo? = nil
                 var newTaskUsage: UsageDemo = .fresh
                 var notices: [StatusNotice] = []
@@ -55,7 +55,8 @@ enum Snapshot {
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
                 Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded),
                 Shot(name: "4-empty-history-shown", store: empty, history: history, mode: .expanded, historyOpen: true),
-                Shot(name: "5-empty-no-hooks", store: empty, history: history, mode: .expanded, hooks: false),
+                Shot(name: "5-empty-no-hooks", store: empty, history: noHistory, mode: .expanded),
+                Shot(name: "5-empty-hooks-focus", store: empty, history: noHistory, mode: .expanded, hover: EmptyLine.hooksTarget),
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
                 Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
@@ -67,7 +68,13 @@ enum Snapshot {
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
+                Shot(name: "12-session-finder-recovery", store: full, history: history, mode: .expanded,
+                     recovery: .automationDenied, finderQuery: "site"),
                 Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
+                Shot(name: "13-new-task-recovery", store: full, history: history, mode: .expanded,
+                     recovery: .tabUnavailable, newTask: true),
+                Shot(name: "settings-clip-recovery", store: full, history: history, mode: .expanded,
+                     recovery: .codexTerminalClosed, settings: .clip),
                 Shot(name: "13-new-task-claude-off", store: full, history: history, mode: .expanded, newTask: true,
                      newTaskUsage: .codexOnly),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
@@ -94,7 +101,6 @@ enum Snapshot {
                 ui.mode = shot.mode
                 ui.peekID = shot.peek
                 ui.peekGeneration = 1
-                ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
                 for notice in shot.notices { ui.notices.raise(notice) }
                 ui.historyOpen = shot.historyOpen
@@ -111,6 +117,10 @@ enum Snapshot {
                     ui.newTaskOpen = true
                     ui.newTaskModel = .demo()
                     ui.taskUsage = demoUsage(shot.newTaskUsage, now: referenceDate)
+                }
+                if let settings = shot.settings {
+                    ui.settingsOpen = true
+                    ui.settingsModel = .demo(settings)
                 }
                 let sessions = shot.store.ordered
                 if let issue = shot.recovery,

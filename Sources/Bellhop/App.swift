@@ -128,6 +128,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pullRequests.enabled = Prefs.showPullRequests
         island.pullRequests = pullRequests
         self.pullRequests = pullRequests
+
+        let hotKey = HotKey(open: { [weak island] in island?.hotKeyPressed() },
+                            jump: { [weak island] in island?.jumpToNextWaitingSession() })
+        hotKey.start()
+        island.general.shortcuts = { hotKey.settings }
+        island.general.setWaitingShortcut = hotKey.setWaiting
+        island.general.retryShortcuts = {
+            hotKey.registerSavedShortcuts()
+            return hotKey.settings
+        }
+        self.hotKey = hotKey
+
         island.show()
         self.island = island
 
@@ -140,11 +152,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             island?.checkForUpdate()
         }
         island.checkForUpdate()
-
-        let hotKey = HotKey { [weak island] in island?.hotKeyPressed() }
-        island.hotKeyRegistration(hotKey.register())
-        island.retryHotKey = { [weak self] in self?.hotKey?.register() ?? .failed }
-        self.hotKey = hotKey
 
         store.startHousekeeping()
     }
