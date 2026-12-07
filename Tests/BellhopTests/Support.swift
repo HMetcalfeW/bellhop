@@ -11,6 +11,8 @@ enum TestEnv {
         Paths.support = dir
         // Never the live app's preview folder: `buildWindow()` clears it in the background.
         SettingsServices.previewsDirectory = dir.appendingPathComponent("previews", isDirectory: true)
+        // Never the machine's real cursor: one over the island would hover a row and change the result.
+        IslandController.systemPointer = { NSPoint(x: -5000, y: -5000) }
         return dir
     }()
 }

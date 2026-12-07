@@ -203,8 +203,11 @@ final class IslandController: NSObject {
     lazy var soundLibrary = SoundLibrary()
     lazy var sounds = SoundPlayer(store: soundStore, library: soundLibrary)
 
+    /// The live system pointer. The test target swaps this (see `TestEnv`) so no run reads the
+    /// machine's real cursor; a controller copies it when it is made.
+    static var systemPointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// Where the pointer is, in screen coordinates. Tests replace it.
-    var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
+    var pointerLocation: () -> NSPoint = IslandController.systemPointer
     /// The panel, once `buildWindow()` has run.
     var islandPanel: IslandPanel? { panel }
 
