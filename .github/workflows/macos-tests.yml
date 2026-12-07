@@ -23,6 +23,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Run tests
+        # Under the job's limit, so a hang fails this step and the log is kept.
+        timeout-minutes: 12
         run: scripts/test.sh
       - name: Release build has no warnings
         shell: bash

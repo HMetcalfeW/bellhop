@@ -13,11 +13,35 @@ import Testing
 /// `custom` (the user's own status line), `broken` (every command fails), `locked-off` and `locked-on`
 /// (reads answer, writes fail; the file stays as it was).
 ///
-/// One script serves the whole run, and the suites that run it are serialized. A new executable file
-/// for every test slows the first exec of every other script in the run (the system looks at each one
-/// first), and a test elsewhere that gives its fake `gh` one second to start then loses that race.
+/// One script serves the whole run, and each test gets its own folder holding a link to it, with its own
+/// `state` and `calls`. A new executable file for every test slows the first exec of every other script in
+/// the run (the system looks at each one first), and a test elsewhere that gives its fake `gh` one second
+/// to start then loses that race. A link costs none of that, and a read left running by an earlier test
+/// writes to that test's folder, never to this one's.
 private final class FakeStatusLineHook {
-    static let shared = FakeStatusLineHook()
+    private static let script: URL = {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("bellhop-hook")
+        let body = """
+        #!/bin/sh
+        dir="$(cd "$(dirname "$0")" && pwd)"
+        echo "$1" >> "$dir/calls"
+        state="$(cat "$dir/state")"
+        case "$1" in
+          statusline-status)
+            case "$state" in installed|locked-on) exit 0;; absent|locked-off) exit 1;; custom) exit 2;; *) exit 3;; esac ;;
+          statusline-install)
+            case "$state" in absent|installed) echo installed > "$dir/state"; exit 0;; custom) exit 2;; *) exit 3;; esac ;;
+          statusline-uninstall)
+            case "$state" in absent|installed) echo absent > "$dir/state"; exit 0;; custom) exit 2;; *) exit 3;; esac ;;
+        esac
+        exit 64
+        """
+        try? body.write(to: url, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }()
 
     private let dir: URL
     var hook: URL { dir.appendingPathComponent("bellhop-hook") }
@@ -34,33 +58,19 @@ private final class FakeStatusLineHook {
             .split(separator: "\n").map(String.init)
     }
 
-    /// The fake, with its state set and its call log emptied.
+    /// A fake of its own, with its state set and its call log empty.
     static func using(state: String) -> FakeStatusLineHook {
-        shared.state = state
-        try? "".write(to: shared.dir.appendingPathComponent("calls"), atomically: true, encoding: .utf8)
-        return shared
+        let fake = FakeStatusLineHook()
+        fake.state = state
+        try? "".write(to: fake.dir.appendingPathComponent("calls"), atomically: true, encoding: .utf8)
+        return fake
     }
 
     private init() {
-        dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
+        dir = Self.script.deletingLastPathComponent()
+            .appendingPathComponent("run-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let script = """
-        #!/bin/sh
-        dir="$(cd "$(dirname "$0")" && pwd)"
-        echo "$1" >> "$dir/calls"
-        state="$(cat "$dir/state")"
-        case "$1" in
-          statusline-status)
-            case "$state" in installed|locked-on) exit 0;; absent|locked-off) exit 1;; custom) exit 2;; *) exit 3;; esac ;;
-          statusline-install)
-            case "$state" in absent|installed) echo installed > "$dir/state"; exit 0;; custom) exit 2;; *) exit 3;; esac ;;
-          statusline-uninstall)
-            case "$state" in absent|installed) echo absent > "$dir/state"; exit 0;; custom) exit 2;; *) exit 3;; esac ;;
-        esac
-        exit 64
-        """
-        try? script.write(to: hook, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        try? FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("bellhop-hook"), withDestinationURL: Self.script)
     }
 }
 
@@ -68,15 +78,54 @@ private func reading(_ used: Double = 40, at seen: Date = Date()) -> UsageReadin
     UsageReading(windows: [LimitWindow(minutes: 300, used: used, reset: nil)!], seenAt: seen)
 }
 
+/// How long a callback may take before the test gives up on it. Far under the CI job's limit.
+private let hangGuard: TimeInterval = 20
+
+/// Resumes a continuation once, from whichever of the callback and the ceiling comes first.
+private final class Once<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+    init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
+
+    /// Whether this call was the one that resumed it.
+    @discardableResult
+    func finish(_ value: T) -> Bool {
+        lock.lock()
+        let waiting = continuation
+        continuation = nil
+        lock.unlock()
+        waiting?.resume(returning: value)
+        return waiting != nil
+    }
+}
+
+/// The answer a callback-style call gives. If none comes within `hangGuard` the test records a failure
+/// and goes on with `fallback`, so a callback that is never made fails one test and cannot hang the run.
+private func answer<T>(_ what: String, fallback: T, _ start: (@escaping @Sendable (T) -> Void) -> Void) async -> T {
+    await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+        let once = Once(continuation)
+        start { once.finish($0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + hangGuard) {
+            if once.finish(fallback) { Issue.record("no answer from \(what) within \(Int(hangGuard)) s") }
+        }
+    }
+}
+
 private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsage.ClaudeStatus, succeeded: Bool) {
-    await withCheckedContinuation { continuation in
-        usage.setClaudeStatusLine(install: install) { continuation.resume(returning: ($0, $1)) }
+    await answer("the status line change", fallback: (status: .unavailable, succeeded: false)) { done in
+        usage.setClaudeStatusLine(install: install) { done(($0, $1)) }
+    }
+}
+
+private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.ClaudeStatus {
+    await answer("the status line read", fallback: .unavailable) { done in
+        usage.refreshClaudeStatus(force: force) { done($0) }
     }
 }
 
 // MARK: - The switch's work: install, remove, fail
 
-@MainActor @Suite(.serialized) struct UsageHookProcessTests {
+@MainActor @Suite(.serialized, .timeLimit(.minutes(2))) struct UsageHookProcessTests {
     init() { _ = TestEnv.support }
 
     private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil) -> TaskUsage {
@@ -138,8 +187,8 @@ private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsa
         let fake = FakeStatusLineHook.using(state: "absent")
         let usage = usage(fake, status: .absent)
         var ignored = false
-        let succeeded = await withCheckedContinuation { continuation in
-            usage.setClaudeStatusLine(install: true) { continuation.resume(returning: $1) }
+        let succeeded = await answer("the status line change", fallback: false) { done in
+            usage.setClaudeStatusLine(install: true) { done($1) }
             #expect(usage.changingClaude)
             usage.setClaudeStatusLine(install: false) { _, _ in ignored = true }
         }
@@ -150,16 +199,12 @@ private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsa
     @Test func aForcedReadReportsTheStatusAndAnUnforcedOneWithinAMinuteIsThrottled() async {
         let fake = FakeStatusLineHook.using(state: "installed")
         let usage = usage(fake)
-        let first = await withCheckedContinuation { continuation in
-            usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
-        }
+        let first = await read(usage)
         #expect(first == .installed && usage.claudeStatus == .installed)
         var asked = false
         usage.refreshClaudeStatus { _ in asked = true }
-        let forced = await withCheckedContinuation { continuation in
-            fake.state = "absent"
-            usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
-        }
+        fake.state = "absent"
+        let forced = await read(usage)
         #expect(forced == .absent && !asked, "the throttled call never started")
         #expect(fake.calls == ["statusline-status", "statusline-status"])
     }
@@ -169,9 +214,7 @@ private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsa
         let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook)
         usage.record(reading(), for: .claude)
         #expect(!usage.shows(.claude), "until the status is read")
-        let status = await withCheckedContinuation { continuation in
-            usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
-        }
+        let status = await read(usage)
         #expect(status == .installed && usage.shows(.claude), "no switch was flipped; the file already said so")
         #expect(fake.calls == ["statusline-status"], "reading changes nothing")
     }
@@ -477,7 +520,7 @@ extension UsageHookProcessTests {
 
     /// Hook processes answer on the main queue; waits on the state, with a ceiling only so a hang fails.
     private func eventually(_ done: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(30)
+        let end = Date().addingTimeInterval(hangGuard)
         while Date() < end {
             if done() { return true }
             try? await Task.sleep(nanoseconds: 10_000_000)
@@ -601,9 +644,7 @@ extension UsageHookProcessTests {
         #expect(await eventually { !rig.model.system.claudeUsageBusy })
         #expect(rig.model.systemState.claudeUsageError != nil)
         rig.fake.state = "absent"
-        let status = await withCheckedContinuation { continuation in
-            rig.usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
-        }
+        let status = await read(rig.usage)
         #expect(status == .absent)
         #expect(rig.model.systemState.claudeUsage == .absent && rig.model.systemState.claudeUsageError == nil,
                 "the condition the error described is gone")
@@ -614,9 +655,7 @@ extension UsageHookProcessTests {
         #expect(await eventually { rig.model.system.claudeUsage == .custom })
         rig.controller.perform(.settings(.toggleClaudeUsage))
         #expect(await eventually { !rig.model.system.claudeUsageBusy })
-        _ = await withCheckedContinuation { continuation in
-            rig.usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
-        }
+        _ = await read(rig.usage)
         #expect(rig.model.systemState.claudeUsageError == SystemRows.claudeUsageError(status: .custom, installing: true))
     }
 
@@ -624,9 +663,7 @@ extension UsageHookProcessTests {
         let rig = Rig(state: "installed")
         #expect(await eventually { rig.model.system.claudeUsage == .installed })
         rig.fake.state = "absent"
-        _ = await withCheckedContinuation { continuation in
-            rig.usage.refreshClaudeStatus(force: true) { continuation.resume(returning: $0) }
-        }
+        _ = await read(rig.usage)
         #expect(!rig.model.systemState.claudeUsageOn, "no settings action was involved")
     }
 

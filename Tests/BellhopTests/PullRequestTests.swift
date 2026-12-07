@@ -651,7 +651,7 @@ private final class FakeGH {
 }
 
 /// The watcher with the real `GitHubCLI.live` and a fake `gh` that ignores SIGTERM. The real gh is never run.
-@Suite @MainActor struct PullRequestWatcherProcessTests {
+@Suite(.timeLimit(.minutes(2))) @MainActor struct PullRequestWatcherProcessTests {
     private let f = GitFixture()
     private let store: SessionStore
     private let repo: URL
@@ -677,7 +677,7 @@ private final class FakeGH {
         return script.path
     }
 
-    private func waitUntil(_ seconds: TimeInterval = 60, _ condition: () -> Bool) async -> Bool {
+    private func waitUntil(_ seconds: TimeInterval = 20, _ condition: () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if condition() { return true }
