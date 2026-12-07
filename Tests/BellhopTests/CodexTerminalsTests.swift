@@ -870,3 +870,97 @@ private func uuid7(at date: Date) -> String {
         #expect(CodexTerminals.sweep([pinned], sources: sources(busy))?.soleTUI == [])
     }
 }
+
+/// Who created a fresh thread: a new thread takes the cwd of the TUI that made it (or its
+/// `-C/--cd`), so the one TUI that could have made it is the evidence, whatever runs elsewhere.
+@Suite struct CodexCreatorTests {
+    private func sources(_ procs: [CodexTerminals.Proc]) -> CodexTerminals.Sources {
+        CodexTerminals.Sources(processes: { procs }, parents: { [:] }, appBundle: { _ in nil }, environment: { _ in nil })
+    }
+
+    private func fresh(creator: CodexTerminals.Identity? = nil, isFresh: Bool = true) -> CodexTerminals.Probe {
+        CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli, fresh: isFresh, creator: creator)
+    }
+
+    private let mine = tui(1, start: -3600)
+    private var elsewhere: CodexTerminals.Proc { tui(2, tty: "ttys004", start: 100, cwd: "/work/other") }
+
+    @Test func theOnlyTUIThatCouldHaveMadeAFreshThreadIsItsCreatorWhateverRunsElsewhere() {
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, elsewhere]))
+        #expect(swept?.creators == [threadB: mine.identity])
+        #expect(swept?.supersessionTUI == [threadB: mine.identity])
+    }
+
+    @Test func theEarliestTUIOutsideTheThreadsDirectoriesIsReported() {
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, elsewhere, tui(3, tty: "ttys005", start: 50, cwd: "/x")]))
+        #expect(swept?.earliestOutside == [threadB: created.addingTimeInterval(50)])
+        #expect(CodexTerminals.sweep([fresh()], sources: sources([mine]))?.earliestOutside == [:])
+        let blind = tui(3, tty: "ttys005", start: 7, cwd: "")
+        #expect(CodexTerminals.sweep([fresh()], sources: sources([mine, blind]))?.earliestOutside[threadB] == blind.started)
+    }
+
+    @Test func aThreadThatIsNotFreshHasNoCreator() {
+        let swept = CodexTerminals.sweep([fresh(isFresh: false)], sources: sources([mine, elsewhere]))
+        #expect(swept?.creators == [:])
+        #expect(swept?.supersessionTUI[threadB] == nil, "a picker resume keeps the old cwd: ambiguous")
+    }
+
+    @Test func twoTUIsInTheDirectoryLeaveNoCreator() {
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, tui(3, tty: "ttys005", start: -2), elsewhere]))
+        #expect(swept?.creators == [:])
+        #expect(swept?.supersessionTUI[threadB] == nil)
+    }
+
+    @Test func aTUIWithAnUnreadableDirectoryCouldHaveMadeItToo() {
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, tui(3, tty: "ttys005", start: 0, cwd: "")]))
+        #expect(swept?.creators == [:])
+        #expect(swept?.supersessionTUI[threadB] == nil)
+    }
+
+    @Test(arguments: [["codex", "-C", "/work/app"], ["codex", "--cd", "/work/app"], ["codex", "--cd=/work/app"],
+                      ["codex", "-C/work/app"], ["codex", "-C", "../app"], ["codex", "--cd", "./../app"]])
+    func aTUIWhoseCdArgumentPointsIntoTheDirectoryIsACandidate(argv: [String]) {
+        let cd = tui(2, tty: "ttys004", start: 0, cwd: "/work/other", argv: argv)
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, cd]))
+        #expect(swept?.creators == [:], "\(argv)")
+        #expect(swept?.supersessionTUI[threadB] == nil)
+    }
+
+    @Test(arguments: [["codex", "resume"], ["codex", "resume", "--last"], ["codex", "resume", "11111111-2222-7333-8444-555555555555"]])
+    func aResumeAnywhereIsACandidateForAnyThread(argv: [String]) {
+        let resumer = tui(2, tty: "ttys004", start: 0, cwd: "/work/other", argv: argv)
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, resumer]))
+        #expect(swept?.creators == [:], "\(argv)")
+        #expect(swept?.supersessionTUI[threadB] == nil)
+    }
+
+    @Test func aPlainTUIElsewhereIsNotACandidate() {
+        let plain = tui(2, tty: "ttys004", start: 0, cwd: "/work/other", argv: ["codex"])
+        #expect(CodexTerminals.sweep([fresh()], sources: sources([mine, plain]))?.creators == [threadB: mine.identity])
+    }
+
+    @Test func aCdArgumentPointingElsewhereIsNotACandidate() {
+        let cd = tui(2, tty: "ttys004", start: 0, cwd: "/work/other", argv: ["codex", "-C", "/work/third"])
+        #expect(CodexTerminals.sweep([fresh()], sources: sources([mine, cd]))?.creators == [threadB: mine.identity])
+    }
+
+    @Test func aRecycledPidDoesNotMatchTheRecordedCreator() {
+        let recycled = tui(1, start: 500)  // same pid as `mine`, a different process
+        let swept = CodexTerminals.sweep([fresh(creator: mine.identity, isFresh: false)], sources: sources([recycled, elsewhere]))
+        #expect(swept?.supersessionTUI[threadB] == nil)
+        let same = CodexTerminals.sweep([fresh(creator: mine.identity, isFresh: false)], sources: sources([mine, elsewhere]))
+        #expect(same?.supersessionTUI == [threadB: mine.identity])
+        #expect(same?.creators == [:], "a creator already known is not reported again")
+    }
+
+    @Test func withNoCreatorKnownAfterARestartAmbiguityStands() {
+        let swept = CodexTerminals.sweep([fresh(creator: nil, isFresh: false)], sources: sources([mine, elsewhere]))
+        #expect(swept?.supersessionTUI[threadB] == nil)
+    }
+
+    @Test func anExactClaimBeatsTheCreator() {
+        let claimant = tui(3, tty: "ttys005", start: 0, cwd: "/work/other", argv: ["codex", "resume", threadB])
+        let swept = CodexTerminals.sweep([fresh()], sources: sources([mine, claimant]))
+        #expect(swept?.supersessionTUI == [threadB: claimant.identity])
+    }
+}

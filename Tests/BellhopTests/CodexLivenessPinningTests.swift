@@ -289,6 +289,167 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[old] != nil)
     }
 
+    // F1: X resumed `old` in /work/app; Y runs in /work/other, holds no rollout open and names
+    // neither thread. Codex reports `new`'s original cwd after a resume from elsewhere, so Y may be
+    // the TUI `new` is really in, and the live `old` row in X must stay.
+    @Test(arguments: [["codex"], ["codex", "resume"], ["codex", "resume", "--last"]])
+    func aPickerResumeInAnotherDirectoryLeavesTheOlderRowAlone(argv: [String]) {
+        let y = tui(501, start: at(500), argv: argv, cwd: "/work/other")
+        let store = store([resumed, y])
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil, "a live row was removed")
+        #expect(store.sessions[new] != nil)
+    }
+
+    // R27-2: X runs `/new` in /work/app while Y runs plain `codex` in /work/other. `new` is created
+    // right then, and X is the only TUI that could have made it, so `old` goes whatever Y is.
+    @Test func aNewThreadMadeInTheOnlyCandidateSupersedesDespiteATUIElsewhere() {
+        let y = tui(501, start: at(500), cwd: "/work/other")
+        let store = store([resumed, y], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] == nil, "/new in X left the old row behind")
+        #expect(store.sessions[new] != nil)
+    }
+
+    // P1: B (cwd elsewhere) picker-resumed a thread in /work/app, chose "Use session directory" and
+    // ran `/new`, so `new` is in /work/app but B made it. A is the only TUI in /work/app, yet it is
+    // not the only one that could have made `new`, and B may hold `old`: the row stays.
+    @Test(arguments: [["codex", "resume"], ["codex", "resume", "--last"], ["codex", "resume", "11111111-2222-7333-8444-555555555555"]])
+    func aResumeElsewhereCouldHaveMadeTheNewThreadSoTheOlderRowStays(argv: [String]) {
+        let b = tui(501, start: at(500), argv: argv, cwd: "/x")
+        let store = store([resumed, b], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil, "B may have made `new`, and may hold `old`")
+        #expect(store.sessions[new] != nil)
+    }
+
+    @Test func aPlainTUIOrOneWithAnotherCdElsewhereStillLeavesTheCreatorKnown() {
+        for argv in [["codex"], ["codex", "-C", "/work/third"]] {
+            let y = tui(501, start: at(500), argv: argv, cwd: "/work/other")
+            let store = store([resumed, y], newTs: 601)
+            store.sweepCodexTerminals(now: at(602))
+            #expect(store.sessions[old] == nil, "\(argv): only X could have made `new`")
+        }
+    }
+
+    @Test func aTUIWhoseCdArgumentPointsIntoTheDirectoryMakesCreationAmbiguous() {
+        let y = tui(501, start: at(500), argv: ["codex", "-C", "/work/app"], cwd: "/work/other")
+        let store = store([resumed, y], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil, "Y could have made `new`")
+    }
+
+    @Test func aTUIWithAnUnreadableDirectoryMakesCreationAmbiguous() {
+        let store = store([resumed, tui(501, start: at(500), cwd: "")], newTs: 601)
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil)
+    }
+
+    // Freshness is the first sighting alone: a first event close to the creation proves nothing,
+    // because after a restart the spool hands back a long-ago thread's last event.
+    @Test func aNewThreadSeenLateIsNotFreshSoNoCreatorIsRecorded() {
+        let y = tui(501, start: at(500), cwd: "/work/other")
+        let store = store([resumed, y], newTs: 601)
+        store.sweepCodexTerminals(now: at(700))  // first sighting 100 s after creation, first event 1 s after
+        #expect(store.sessions[old] != nil, "a late first sighting is a picker resume as far as anyone can tell")
+        let late = self.store([resumed, y], newTs: 700)
+        late.sweepCodexTerminals(now: at(701))
+        #expect(late.sessions[old] != nil)
+    }
+
+    // F1 (restart): the spool replays only each thread's last event, so `new` replays with a first
+    // event right after its creation although Y has been using it for hours. The sweep that sees it
+    // for the first time is long after the creation: no creator, `old` stays live in X.
+    @Test func aRestartThatReplaysALongAgoThreadDoesNotMakeItFresh() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(4000), argv: ["codex", "resume"], cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 601))  // replayed: created at 600
+        store.ingest(event("Stop", new, ts: 4990))  // Y, which resumed `new` from the picker
+        store.ingest(event("Stop", new, ts: 4995))
+        store.sweepCodexTerminals(now: at(5000))
+        #expect(store.sessions[old] != nil, "a live row was removed")
+        #expect(store.sessions[new] != nil)
+    }
+
+    // F2: Y picker-resumed `old` at 500 (no claim in its argv), then X ran `/new` at 600. X made
+    // `new`, but Y may still hold `old`: it started before `old`'s last update.
+    @Test func aTUIElsewhereThatMayHaveResumedTheOlderThreadKeepsItsRow() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(400), argv: ["codex", "resume"], cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 500))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil, "old is live in Y")
+    }
+
+    @Test func aTUIElsewhereWithAnUnreadableDirectoryAlsoKeepsTheOlderRow() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(400), cwd: "")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 500))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aTUIElsewhereThatStartedAfterTheOlderThreadsLastUpdateCannotHoldIt() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(510), cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 500))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))
+        #expect(store.sessions[old] == nil, "Y started after old went quiet, so it never resumed old")
+    }
+
+    @Test func theCreatorIsDecidedOnTheFirstSweepOnly() {
+        let table = Table()
+        let cd = tui(501, start: at(500), argv: ["codex", "-C", "/work/app"], cwd: "/work/other")
+        table.procs = [resumed, cd]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 1))
+        store.ingest(event("Stop", new, ts: 601))
+        store.sweepCodexTerminals(now: at(602))  // two candidates: no creator
+        table.procs = [resumed, tui(502, start: at(600), cwd: "/work/other")]  // `cd` quit; the candidate is gone
+        store.sweepCodexTerminals(now: at(603))  // a later look must not decide it afresh
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func anOlderThreadUpdatedAfterTheNewOneWasCreatedIsNotSuperseded() {
+        let table = Table()
+        table.procs = [resumed, tui(501, start: at(500), cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", old, ts: 605))  // spoke after `new` was created at 600
+        store.ingest(event("Stop", new, ts: 606))
+        store.sweepCodexTerminals(now: at(607))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func aTUIWhoseDirectoryCannotBeReadAlsoMakesTheNewerThreadAmbiguous() {
+        let blind = tui(501, start: at(500), cwd: "")
+        let store = store([resumed, blind])
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[old] != nil)
+    }
+
+    @Test func theAmbiguityNeverCostsTheOlderThreadItsOwnSupersession() {
+        // `old` is a window pin in a plain TUI; another TUI elsewhere cannot hide that it is the
+        // only one in its directory, and `new` is named by a rollout fd held by the same TUI.
+        let table = Table()
+        let oldID = thread(at: at(-86_400), 1)
+        table.procs = [tui(500, start: at(-86_400 - 3), holding: new), tui(501, start: at(-50), cwd: "/work/other")]
+        let store = makeStore(table)
+        store.ingest(event("Stop", oldID, ts: -86_000))
+        store.sweepCodexTerminals(now: at(-85_999))
+        store.ingest(event("Stop", new, ts: 700))
+        store.sweepCodexTerminals(now: at(701))
+        #expect(store.sessions[oldID] == nil)
+        #expect(store.sessions[new] != nil)
+    }
+
     // `codex`, then /new: the plain TUI has no UUID in its argv, so `old` is tied to it by the
     // creation window alone, and that is enough.
     @Test func aWindowPinIsSupersededByANewThreadInAPlainTUI() {

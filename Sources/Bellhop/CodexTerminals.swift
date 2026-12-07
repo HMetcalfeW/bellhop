@@ -135,6 +135,12 @@ enum CodexTerminals {
         var origin: CodexOrigin
         /// The TUI an earlier sweep matched to this thread; from then on it is the only evidence.
         var pinned: Identity?
+        /// Whether this is the thread's first sighting and it is fresh (see `creator`): only then
+        /// may the sweep name who created it.
+        var fresh = false
+        /// The TUI an earlier sweep found to be the only one that could have created this thread.
+        /// Held per thread in memory only, so a restart forgets it.
+        var creator: Identity?
     }
 
     /// What one sweep learned about one thread.
@@ -158,9 +164,31 @@ enum CodexTerminals {
         /// Threads whose pinned or matched process is the only TUI across their directories,
         /// and agrees with the current supersession evidence.
         var soleTUI: Set<String>
-        /// A unique exact claimant or, if there is no claim and every TUI's cwd is readable,
-        /// the only TUI across the thread's directories. `/new` can leave the old id in its argv.
+        /// The TUI the thread's own evidence names, for deciding whether it replaced an older
+        /// thread: a unique exact claimant or, if there is no claim, every TUI's cwd is readable
+        /// and no TUI sits outside the thread's directories, the only TUI across them. `/new` can
+        /// leave the old id in its argv. A TUI elsewhere whose argv names nothing here (plain
+        /// `codex`, or a picker `codex resume`) could have resumed this thread with no rollout
+        /// file open, and Codex reports the original cwd after a resume from another directory,
+        /// so that TUI may be the thread's real one: the evidence is ambiguous and names nothing.
+        /// Removing a live row is worse than keeping a stale one, so there is no tie-break on
+        /// start time: a TUI started before or after the thread's creation can resume it.
+        ///
+        /// The exception is a thread whose creator is known: a new thread takes the cwd of the TUI
+        /// that made it (or its `-C/--cd`), and only a resume keeps an older one. When a fresh
+        /// thread had exactly one TUI that could have made it (`creator`), that TUI is the evidence
+        /// and a TUI elsewhere cannot have made the thread, so it no longer makes it ambiguous.
+        /// That says nothing about the OLDER thread, which a TUI elsewhere may have picker-resumed:
+        /// the caller checks `earliestOutside` for it. A thread is fresh only on its first
+        /// sighting, so after a restart no creator is known and the ambiguity stands.
         var supersessionTUI: [String: Identity]
+        /// The creators found this sweep for probes that had none, for the caller to keep.
+        var creators: [String: Identity] = [:]
+        /// Per thread, when the earliest TUI outside its directories (or with an unreadable cwd)
+        /// started. Absent when there is none. Such a TUI may hold the thread without naming it, so
+        /// as the older thread of a creator-made supersession it must not predate the thread's
+        /// last update: resuming it would have updated it.
+        var earliestOutside: [String: Date] = [:]
     }
 
     /// How a thread was tied to a TUI when deciding whether it is alive.
@@ -185,23 +213,43 @@ enum CodexTerminals {
         guard let processes = sources.processes() else { return nil }
         let present = Set(processes.map(\.identity))
         let tuis = processes.filter(isTUI)
+        // Global on purpose: a TUI whose cwd could not be read may be in any thread's directory, so
+        // no thread's "only TUI in its directory" can be trusted while one exists. A TUI with a
+        // known cwd elsewhere cannot change `onlyTUI`, so scoping this further would not help.
         let allCwdsKnown = tuis.allSatisfy { !$0.cwd.isEmpty }
         var verdicts: [String: Verdict] = [:]
         var sole: Set<String> = []
         var supersessionTUI: [String: Identity] = [:]
+        var creators: [String: Identity] = [:]
+        var earliestOutside: [String: Date] = [:]
         for probe in probes {
             let (verdict, tied) = judge(probe, present: present, tuis: tuis)
             verdicts[probe.id] = verdict
-            let only = onlyTUI(inDirectories: [probe.cwd] + probe.alsoIn, of: tuis)
+            let directories = [probe.cwd] + probe.alsoIn
+            let only = onlyTUI(inDirectories: directories, of: tuis)
+            earliestOutside[probe.id] = tuis.filter { outside(directories, $0) }.map(\.started).min()
             let claims = exactClaimants(probe.id.lowercased(), in: tuis)
+            // As the older thread, `only` is the whole question; as the newer one it must also be
+            // the sole candidate on the machine (`hasTUI(outside:)`).
+            var evidence: Identity?
             if claims.count == 1 {
-                supersessionTUI[probe.id] = claims.first
+                evidence = claims.first
             } else if claims.isEmpty, allCwdsKnown {
-                supersessionTUI[probe.id] = only
+                evidence = only
             }
-            if let tied, tied == only, tied == supersessionTUI[probe.id] { sole.insert(probe.id) }
+            let creator = probe.creator ?? (probe.fresh ? soleCreator(in: directories, among: tuis) : nil)
+            if probe.creator == nil, let creator { creators[probe.id] = creator }
+            if claims.isEmpty, let creator, present.contains(creator) {
+                supersessionTUI[probe.id] = creator
+            } else if claims.isEmpty, hasTUI(outside: directories, in: tuis) {
+                supersessionTUI[probe.id] = nil
+            } else {
+                supersessionTUI[probe.id] = evidence
+            }
+            if let tied, tied == only, tied == evidence { sole.insert(probe.id) }
         }
-        return Sweep(verdicts: verdicts, soleTUI: sole, supersessionTUI: supersessionTUI)
+        return Sweep(verdicts: verdicts, soleTUI: sole, supersessionTUI: supersessionTUI, creators: creators,
+                     earliestOutside: earliestOutside)
     }
 
     /// The verdict for one probe, and the process it is now tied to, if any.
@@ -218,6 +266,54 @@ enum CodexTerminals {
         case .lone?: return (.seen, nil)
         case nil: return (.unmatched, nil)
         }
+    }
+
+    /// Whether some TUI is outside these directories, or has no readable cwd. With no claim in its
+    /// argv or open files, that TUI may be where the thread really runs.
+    private static func hasTUI(outside cwds: [String], in tuis: [Proc]) -> Bool {
+        tuis.contains { outside(cwds, $0) }
+    }
+
+    private static func outside(_ cwds: [String], _ tui: Proc) -> Bool {
+        !Set(cwds.map(normalized)).contains(normalized(tui.cwd))
+    }
+
+    /// The one TUI that could have created a thread now first seen in these directories: a TUI
+    /// whose cwd is in them, whose cwd cannot be read, whose `-C/--cd` points into them, or that
+    /// was started as `codex resume` (with or without a thread id) wherever it is: a resume can
+    /// choose "Use session directory" for a thread in them and then `/new`, which makes the new
+    /// thread there. Nil when none or several could have, because then the creator cannot be told.
+    private static func soleCreator(in cwds: [String], among tuis: [Proc]) -> Identity? {
+        let here = Set(cwds.map(normalized))
+        let candidates = tuis.filter { tui in
+            tui.cwd.isEmpty || here.contains(normalized(tui.cwd)) || isResume(tui)
+                || launchDirectory(of: tui).map { here.contains(normalized($0)) } == true
+        }
+        return candidates.count == 1 ? candidates[0].identity : nil
+    }
+
+    /// Whether the TUI was started as `codex resume ...`, whatever follows (a thread id, the
+    /// picker, `--last`). Read as `launchDirectory` reads argv: by scanning it, not by parsing
+    /// options, so it errs toward counting a TUI, which only keeps a row.
+    private static func isResume(_ tui: Proc) -> Bool {
+        tui.argv.dropFirst().contains("resume")
+    }
+
+    /// The directory a TUI's `-C <dir>`, `-C<dir>`, `--cd <dir>` or `--cd=<dir>` argument names,
+    /// made absolute against its cwd. A new thread takes this directory, not the TUI's own cwd.
+    private static func launchDirectory(of tui: Proc) -> String? {
+        var dir: String?
+        for (i, arg) in tui.argv.enumerated() {
+            if arg == "-C" || arg == "--cd" {
+                dir = i + 1 < tui.argv.count ? tui.argv[i + 1] : nil
+            } else if arg.hasPrefix("--cd=") {
+                dir = String(arg.dropFirst(5))
+            } else if arg.hasPrefix("-C"), arg.count > 2 {
+                dir = String(arg.dropFirst(2).drop { $0 == "=" })
+            }
+        }
+        guard let dir, !dir.isEmpty else { return nil }
+        return dir.hasPrefix("/") ? dir : (tui.cwd as NSString).appendingPathComponent(dir)
     }
 
     private static func onlyTUI(inDirectories cwds: [String], of tuis: [Proc]) -> Identity? {
