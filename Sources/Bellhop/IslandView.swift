@@ -688,6 +688,7 @@ enum RowMeasure {
         return RowText.metaPlan(
             title: labels.titles[s.id] ?? "New session", harness: s.harnessLabel, model: s.modelLabel,
             folder: m?.folder, branch: m?.branch, keepsFolder: m?.distinguishesFolder == true,
+            compactFolder: m?.compactFolder,
             width: peek ? Metrics.peekTextColumn : Metrics.textColumn,
             measureTitle: title, measureMeta: meta)
     }

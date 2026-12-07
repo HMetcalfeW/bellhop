@@ -48,7 +48,7 @@ intel_bin="$(swift build -c release --triple "$intel_target" --show-bin-path)"
 mkdir "$stage/universal"
 for binary in Bellhop bellhop-hook; do
   xcrun lipo -create "$arm_bin/$binary" "$intel_bin/$binary" -output "$stage/universal/$binary"
-  xcrun lipo -verify_arch arm64 x86_64 "$stage/universal/$binary"
+  xcrun lipo "$stage/universal/$binary" -verify_arch arm64 x86_64
   chmod +x "$stage/universal/$binary"
 done
 

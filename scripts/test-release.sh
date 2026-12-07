@@ -65,8 +65,12 @@ case "$tool" in
         [ -f "$3" ] && [ -f "$4" ]
         cp "$3" "$6"
         ;;
-      'lipo -verify_arch')
-        [ "$#" -eq 5 ] && [ "$3 $4" = 'arm64 x86_64' ] && [ -f "$5" ]
+      'lipo '*)
+        if [ "$#" -ne 5 ] || [ ! -f "$2" ] || [ "$3" != -verify_arch ] ||
+           [ "$4" != arm64 ] || [ "$5" != x86_64 ]; then
+          echo 'Fixture expected lipo INPUT -verify_arch arm64 x86_64.' >&2
+          exit 1
+        fi
         ;;
       'notarytool submit')
         ditto -x -k "$3" submitted
@@ -210,9 +214,9 @@ diff -u - "$fixture/trace" <<TRACE || fail 'release command sequence or argument
 <swift><build><-c><release><--triple><x86_64-apple-macosx14.0>
 <swift><build><-c><release><--triple><x86_64-apple-macosx14.0><--show-bin-path>
 <xcrun><lipo><-create><products/arm64/Bellhop><products/x86_64/Bellhop><-output><STAGE/universal/Bellhop>
-<xcrun><lipo><-verify_arch><arm64><x86_64><STAGE/universal/Bellhop>
+<xcrun><lipo><STAGE/universal/Bellhop><-verify_arch><arm64><x86_64>
 <xcrun><lipo><-create><products/arm64/bellhop-hook><products/x86_64/bellhop-hook><-output><STAGE/universal/bellhop-hook>
-<xcrun><lipo><-verify_arch><arm64><x86_64><STAGE/universal/bellhop-hook>
+<xcrun><lipo><STAGE/universal/bellhop-hook><-verify_arch><arm64><x86_64>
 <codesign><--force><--sign><$fixture_identity><--identifier><dev.bellhop.hook><--options><runtime><--timestamp><STAGE/Bellhop.app/Contents/MacOS/bellhop-hook>
 <codesign><--force><--sign><$fixture_identity><--identifier><dev.bellhop.app><--options><runtime><--timestamp><--entitlements><Resources/Release.entitlements><STAGE/Bellhop.app>
 <codesign><--verify><--strict><-R><=identifier "dev.bellhop.hook" and $developer_id><STAGE/Bellhop.app/Contents/MacOS/bellhop-hook>
