@@ -290,19 +290,16 @@ final class DecisionServer {
 
         unlink(path)
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        // The socket is created owner-only, so there is no moment (and no `chmod` on a path that
-        // could have been swapped for a symlink) in which it is wider.
-        let previousMask = umask(0o177)
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
         }
-        let bindErrno = errno
-        umask(previousMask)
-        guard rc == 0 else {
-            errno = bindErrno
-            throw Self.fail("bind", closing: fd)
-        }
+        guard rc == 0 else { throw Self.fail("bind", closing: fd) }
         afterBind?()
+        // `bind` makes the file with the process umask, which this code never changes (it is shared
+        // with every other thread). Narrow it by name without following a link: a symlink swapped in
+        // since the bind is itself changed, never its target. Nothing can connect yet, because the
+        // socket does not listen until the check below has passed.
+        guard fchmodat(AT_FDCWD, path, 0o600, AT_SYMLINK_NOFOLLOW) == 0 else { throw Self.fail("chmod", closing: fd) }
         // What is at the path must be the socket just bound: a socket, ours, owner-only. Anything
         // else was swapped in, is not unlinked here, and nothing listens through it.
         var info = stat()
