@@ -68,7 +68,7 @@ func makeApprovalPath(
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
     let history = HistoryStore()
-    private let usage = TaskUsage()
+    private let usage = TaskUsage(showCodex: Prefs.showCodexUsage)
     private var server: EventServer?
     private var approval: ApprovalPath?
     private var island: IslandController?

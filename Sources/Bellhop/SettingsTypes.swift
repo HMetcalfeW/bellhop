@@ -67,6 +67,7 @@ enum SettingsAction: Hashable {
     case phone(PhoneSettingsAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
+    case toggleClaudeUsage, toggleCodexUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
 
@@ -83,7 +84,7 @@ enum SettingsAction: Hashable {
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             false
         }
@@ -105,7 +106,7 @@ enum SettingsAction: Hashable {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult,
              .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             true
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
@@ -127,9 +128,10 @@ enum SettingsAction: Hashable {
 enum SettingsLayout {
     /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
-    static let general: CGFloat = compact + SettingsMetrics.rowHeight
     static let root: CGFloat = compact + SettingsMetrics.playRowHeight
     static let phonePairing: CGFloat = 256
+    /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
+    static let general: CGFloat = 320 + SettingsMetrics.rowHeight
     static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488
@@ -140,8 +142,8 @@ enum SettingsLayout {
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
         case .root, nil: root
-        case .general: general
         case .hooks, .waitingShortcut, .about, .phoneAlerts: compact
+        case .general: general
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .clip: full

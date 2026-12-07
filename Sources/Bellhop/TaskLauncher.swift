@@ -15,8 +15,9 @@ enum TaskLauncher {
               completion: completion)
     }
 
+    /// `now` is the clock the timeout runs on, so a test moves it by hand instead of waiting.
     static func start(_ spec: TaskLaunch, hook: URL, directory: URL, timeout: TimeInterval,
-                      deliver: Deliver, completion: @escaping (String?) -> Void) {
+                      now: @escaping () -> Date = Date.init, deliver: Deliver, completion: @escaping (String?) -> Void) {
         guard FileManager.default.isExecutableFile(atPath: hook.path) else {
             completion("The Bellhop launcher is missing. Reinstall Bellhop and try again.")
             return
@@ -29,7 +30,7 @@ enum TaskLauncher {
             return
         }
         let launch = PendingLaunch(id: id, directory: directory, harness: spec.harness,
-                                   deadline: .now() + timeout, completion: completion)
+                                   deadline: now().addingTimeInterval(timeout), now: now, completion: completion)
         deliver(command(hook: hook, id: id)) { [weak launch] status, output in
             launch?.terminalFinished(status, output)
         }
@@ -46,15 +47,17 @@ enum TaskLauncher {
         let id: UUID
         let directory: URL
         let harness: TaskHarness
-        let deadline: DispatchTime
+        let deadline: Date
+        let now: () -> Date
         var completion: ((String?) -> Void)?
 
-        init(id: UUID, directory: URL, harness: TaskHarness, deadline: DispatchTime,
+        init(id: UUID, directory: URL, harness: TaskHarness, deadline: Date, now: @escaping () -> Date,
              completion: @escaping (String?) -> Void) {
             self.id = id
             self.directory = directory
             self.harness = harness
             self.deadline = deadline
+            self.now = now
             self.completion = completion
         }
 
@@ -70,7 +73,7 @@ enum TaskLauncher {
             guard completion != nil else { return }
             if let receipt = TaskLaunch.takeReceipt(for: id, in: directory) {
                 finish(message(for: receipt))
-            } else if DispatchTime.now() >= deadline {
+            } else if now() >= deadline {
                 let revoked = TaskLaunch.revoke(id, in: directory)
                 if let receipt = TaskLaunch.takeReceipt(for: id, in: directory) {
                     finish(message(for: receipt))
@@ -79,7 +82,8 @@ enum TaskLauncher {
                            : "Couldn’t confirm \(harness.name) started. Check Terminal before trying again.")
                 }
             } else {
-                DispatchQueue.main.asyncAfter(deadline: min(.now() + .milliseconds(100), deadline)) { self.poll() }
+                let wait = min(0.1, max(0, deadline.timeIntervalSince(now())))
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { self.poll() }
             }
         }
 

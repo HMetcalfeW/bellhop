@@ -753,7 +753,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(ProcessTree.parentTable()[getpid()] != nil)
     }
 
-    @Test func seesARealChildWrapperCommandLine() throws {
+    @Test func seesARealChildWrapperCommandLine() async throws {
         // The shell blocks on its stdin, so it is alive however slow the machine is; closing the
         // pipe in the defer lets it finish on its own. Nothing is signalled.
         let marker = "read line; echo bellhop-wp7-probe"
@@ -768,7 +768,15 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
             try? stdin.fileHandleForWriting.close()
             child.waitUntilExit()
         }
-        let commands = ProcessTree.descendantCommands(of: getpid())
+        // One read of the process table can miss a live child: the kernel refuses `KERN_PROCARGS2` now
+        // and then while many processes start and exit. A miss is a missed read, not a verdict, so the
+        // read is repeated until the child shows. The bound only catches a child that never does.
+        var commands: [String] = []
+        let end = ContinuousClock.now + .seconds(60)
+        while !commands.contains(where: { $0.contains(marker) }), ContinuousClock.now < end {
+            commands = ProcessTree.descendantCommands(of: getpid())
+            if !commands.contains(where: { $0.contains(marker) }) { try await Task.sleep(for: .milliseconds(5)) }
+        }
         #expect(commands.contains { $0.contains(marker) })
         let probe = try #require(ShellLiveness.probe(marker))
         #expect(ShellLiveness.step(shells: [BackgroundShell(id: "x", command: marker)], misses: [:], commands: commands)

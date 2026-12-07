@@ -338,4 +338,50 @@ private func bash(_ command: String, id: String? = nil, agent: String? = nil) ->
         #expect(store.sessions[id]?.attention == nil)
         #expect(store.sessions[id]?.updatedAt == at(2))
     }
+
+    // Claude Code sends no PostToolUse for a denied permission, but a denial and a parallel request that
+    // is still pending look the same. Missing a request that needs the user is the worse failure, so an
+    // ID-less request stays until its own completion, a Stop or a UserPromptSubmit.
+    @Test(arguments: ["Stop", "UserPromptSubmit"])
+    func aDeniedRequestStaysWaitingUntilTheTurnEnds(ending: String) {
+        var s = session()
+        s.apply("PreToolUse", bash("rm -rf build", id: "denied"), at: at(1))
+        s.apply("PermissionRequest", bash("rm -rf build"), at: at(2))
+        s.apply("PreToolUse", bash("ls", id: "next"), at: at(3))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.detail == "rm -rf build")
+
+        s.apply(ending, [:], at: at(4))
+        #expect(s.attention == nil)
+        #expect(s.phase != .attention)
+    }
+
+    @Test func aRequestStaysWaitingWhenAParallelCallStartsAfterIt() {
+        var s = session()
+        s.apply("PreToolUse", bash("make x", id: "x"), at: at(1))
+        s.apply("PermissionRequest", bash("make x"), at: at(2))
+        s.apply("PreToolUse", bash("make y", id: "y"), at: at(3))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.detail == "make x")
+        s.apply("PostToolUse", bash("make x", id: "x"), at: at(4))
+        #expect(s.attention == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func parallelPermissionRequestsStayPendingUntilTheirOwnCompletion(newestFirst: Bool) {
+        var s = session()
+        let a = bash("make a", id: "a")
+        let b = bash("make b", id: "b")
+        s.apply("PreToolUse", a, at: at(1))
+        s.apply("PreToolUse", b, at: at(2))
+        s.apply("PermissionRequest", bash("make a"), at: at(3))
+        s.apply("PermissionRequest", bash("make b"), at: at(4))
+        #expect(s.phase == .attention)
+
+        s.apply("PostToolUse", newestFirst ? b : a, at: at(5))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.detail == (newestFirst ? "make a" : "make b"))
+        s.apply("PostToolUse", newestFirst ? a : b, at: at(6))
+        #expect(s.attention == nil)
+    }
 }

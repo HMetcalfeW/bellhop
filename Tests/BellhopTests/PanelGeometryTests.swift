@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -123,7 +124,11 @@ import Testing
         let ui = IslandUI()
         ui.notch = notch
         ui.peekID = sessions.first?.id
-        ui.taskUsage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support)
+        // Both agents on with a reading each: the tallest the usage strip ever is.
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed)
+        let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
+        for harness in TaskHarness.allCases { usage.record(UsageReading(windows: [window], seenAt: Date()), for: harness) }
+        ui.taskUsage = usage
         let panel = Metrics.panelSize(notch: notch)
         let expanded = Metrics.windowSize(for: Metrics.frameSize(.expanded, ui, sessions, hist), .expanded)
         // 12 sessions with history overflow the list, so the expanded body is at its cap.

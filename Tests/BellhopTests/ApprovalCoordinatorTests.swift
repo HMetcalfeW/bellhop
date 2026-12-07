@@ -9,6 +9,13 @@ private func settled(_ probe: WaiterProbe) async -> Bool {
     await approvalEventually { !probe.finishes.isEmpty }
 }
 
+/// Waits until a timer of `seconds` is sleeping. Time must not move before the coordinator's timer
+/// has registered, or its deadline is computed from the moved clock and the advance never wakes it.
+@MainActor
+private func awaitTimer(_ rig: ApprovalRig, _ seconds: TimeInterval) async throws {
+    try #require(await approvalEventually { rig.scheduler.sleepRequests.contains(seconds) })
+}
+
 /// A check the test holds shut until `open()`, so a request can be left mid-check. It runs on a
 /// background queue, so blocking it never blocks the main actor.
 private final class CheckGate: @unchecked Sendable {
@@ -121,13 +128,14 @@ private final class CheckGate: @unchecked Sendable {
         #expect(again.unanswered)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
         gate.open()
-        await approvalSettle()
+        // The three checks that were still waiting return and register as waiters; that is the state
+        // that says the slots are free, however long the hops take.
+        try #require(await approvalEventually { rig.coordinator.waitingCount == ApprovalCoordinator.maxChecks - 1 })
         // The checks returned, so the slots are free again and a new request goes out.
         let next = rig.send(rig.editLine(sid: "session-next"))
-        await approvalSettle()
+        try #require(await approvalEventually { gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1 })
         #expect(next.finishes.isEmpty)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
-        #expect(gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1)
     }
 
     // MARK: happy paths
@@ -159,12 +167,19 @@ private final class CheckGate: @unchecked Sendable {
         #expect((alert["click"] as? String)?.hasSuffix("#r=" + detail.rid) == true)
         #expect(Set(alert.keys) == ["topic", "title", "message", "priority", "click"])
         #expect(probe.finishes.isEmpty)
+        // The request is audited once the alert call returns. A reply that lands first ends the
+        // request before that line is written, so the reply waits for it.
+        try #require(await approvalEventually { !rig.log.events(.approvalRequested).isEmpty })
 
         rig.transport.emit(rig.phone.reply(opened))
         try #require(await settled(probe))
         #expect(probe.finishes == [.allow])
         try #require(await approvalEventually { rig.acks().count == 1 })
         #expect(rig.acks().first?.rid == detail.rid && rig.acks().first?.result == "applied")
+        // The audit entries are written on their own schedule, so wait for the entries themselves.
+        try #require(await approvalEventually {
+            [.approvalRequested, .replyAccepted, .decisionDelivered].allSatisfy { !rig.log.events($0).isEmpty }
+        })
         let events = rig.log.audit.map(\.event)
         #expect(events.contains(.approvalRequested) && events.contains(.replyAccepted))
         #expect(events.contains(.decisionDelivered))
@@ -184,6 +199,7 @@ private final class CheckGate: @unchecked Sendable {
         let (probe, opened) = try await rig.request(agent: "codex")
         #expect(opened.detail.agent == "Codex")
         #expect(opened.detail.exp == Int(rig.scheduler.now.timeIntervalSince1970) + 120)
+        try await awaitTimer(rig, 120)
         rig.scheduler.advance(by: 119)
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
@@ -263,6 +279,7 @@ private final class CheckGate: @unchecked Sendable {
     @Test func atTheDeadlineTheWaiterIsUnansweredAndALateReplyGetsOneLateAcknowledgement() async throws {
         let rig = try ApprovalRig()
         let (probe, opened) = try await rig.request()
+        try await awaitTimer(rig, 300)
         rig.scheduler.advance(by: 299)
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
@@ -371,6 +388,7 @@ private final class CheckGate: @unchecked Sendable {
         let rig = try ApprovalRig()
         let probe = rig.send(rig.editLine())
         try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        try await awaitTimer(rig, ApprovalCoordinator.openTimeout)
         rig.scheduler.advance(by: 4)
         await approvalSettle()
         #expect(probe.finishes.isEmpty)
@@ -649,6 +667,7 @@ private final class CheckGate: @unchecked Sendable {
         rig.transport.emit(rig.phone.reply(openedSecond))
         try #require(await settled(first))
         try #require(await settled(second))
+        try await awaitTimer(rig, ApprovalCoordinator.linger)
         rig.scheduler.advance(by: 29)
         await approvalSettle()
         #expect(rig.transport.streamsEnded == 0)

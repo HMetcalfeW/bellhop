@@ -127,6 +127,9 @@ import Testing
             if delayMetadata {
                 holdMetadata = { [weak self] in self?.metadata.append($0) }
                 store.detailsLookup = { _, _, _ in TitleLookup.Details(originator: "codex_cli_rs") }
+                // The held metadata is released by hand. The store's wall-clock fallback (1 s) would
+                // let a deferred jump go ahead by itself on a loaded runner, between two presses.
+                store.jumpDeferralLimit = 3600
             }
             controller.general = fakeGeneralControls()
             controller.scheduleClose = { _, _ in }
