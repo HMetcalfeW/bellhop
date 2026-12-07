@@ -227,6 +227,13 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> Jump
         #expect(s.sessions[thread] != nil)
     }
 
+    @Test func storesMetadataWhenOnlyTheLaunchDirectoryChanges() {
+        let s = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        s.detailsLookup = { _, _, _ in TitleLookup.Details(launchCwd: launchDir) }
+        s.ingest(agentEnvelope("Stop", session: thread, agent: "codex", ts: 1, pid: 900, cwd: worktree))
+        #expect(s.sessions[thread]?.launchCwd == launchDir)
+    }
+
     @Test func theSameSessionWithoutALaunchDirectoryIsTheOldDrop() {
         let s = store([tui(35431, start: 0)], launch: nil)
         s.sweepCodexTerminals(now: at(2))

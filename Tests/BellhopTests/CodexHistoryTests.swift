@@ -82,6 +82,17 @@ final class CodexFixture {
         #expect(CodexHistory.load(db: f.db).first?.lastActive == Date(timeIntervalSince1970: 1_700_000_000))
     }
 
+    @Test func readsAnOptionalRecordedBranchWithoutAWorkingDirectory() {
+        let f = CodexFixture()
+        f.thread("a", title: "A", cwd: "", ms: 5)
+        f.thread("b", title: "B", ms: 4)
+        f.exec("UPDATE threads SET git_branch = 'feature/old' WHERE id = 'a'")
+        f.close()
+        let rows = CodexHistory.load(db: f.db)
+        #expect(rows.map(\.branch) == ["feature/old", nil])
+        #expect(rows.first?.cwd == "")
+    }
+
     @Test func titlePrecedenceIsNameThenTitleThenFirstMessage() {
         let f = CodexFixture()
         f.thread("a", name: "Named", title: "Generated", first: "Prompt", ms: 3)

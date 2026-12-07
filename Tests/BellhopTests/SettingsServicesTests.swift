@@ -362,7 +362,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
     @Test func theRowKeysBelongToSettingsNotTheList() {
         let rig = Rig()
-        rig.ui.targets = [TargetFrame(target: .installHooks, rect: CGRect(x: 10, y: 40, width: 300, height: 40))]
+        rig.ui.hooksInstalled = false
         rig.ui.hovered = .installHooks
 
         rig.controller.handle(.activate)
