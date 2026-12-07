@@ -15,7 +15,7 @@ final class FakeHookRunner {
         }
     }
 
-    func answer(_ index: Int, _ code: Int32) { pending[index](code, "") }
+    func answer(_ index: Int, _ code: Int32, _ output: String = "") { pending[index](code, output) }
 }
 
 private func hooksFile(_ contents: String?) -> URL {
@@ -46,6 +46,33 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
     ])
     func exitCodeMapsToState(_ code: Int32, _ state: CodexHookState) {
         #expect(CodexHookState(exitCode: code) == state)
+    }
+
+    @Test(arguments: [
+        ("Codex hooks: 10/10 events installed, trusted, outdated", true),
+        ("Codex hooks: 10/10 events installed, trusted, outdated; restart Codex (VS Code or terminal sessions)", true),
+        ("Codex hooks: 10/10 events installed, untrusted, outdated; run bellhop-hook codex-install", true),
+        ("bellhop-hook: using codex /x (BELLHOP_CODEX)\nCodex hooks: 10/10 events installed, trusted, outdated", true),
+        ("Codex hooks: 10/10 events installed, trusted", false),
+        ("Codex hooks: 0/10 events installed", false),
+        ("", false),
+        ("outdated", false),
+    ])
+    func statusTextSaysWhetherTheEntriesAreOutdated(_ output: String, _ expected: Bool) {
+        #expect(CodexHookState.isOutdated(output: output) == expected)
+    }
+
+    @Test(arguments: [
+        ("Bellhop hooks: 13/13 events installed\nBellhop hooks: outdated (the entries still work; bellhop-hook install updates them)", true),
+        ("Bellhop hooks: 13/13 events installed", false),
+        ("Bellhop hooks: 1/13 events installed", false),
+        ("Could not parse /x/settings.json", false),
+    ])
+    func claudeStatusTextSaysWhetherTheEntriesAreOutdated(_ output: String, _ expected: Bool) {
+        #expect(ClaudeHookStatus.isOutdated(output: output) == expected)
+        if output.hasPrefix("Bellhop hooks: 13/13") {
+            #expect(ClaudeHookStatus(output: output, exitCode: 0) == .installed(count: 13, total: 13), "the count still parses")
+        }
     }
 
     @Test(arguments: [Int32(6), 7, 127, 255, -1, 139])
@@ -326,5 +353,39 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         fake.answer(0, 2)
         hooks.refresh(force: true)
         #expect(fake.calls == [["codex-install"], ["codex-status"]])
+    }
+}
+
+@Suite struct CodexHooksOutdatedTests {
+    @Test func anOutdatedStatusIsActiveWithTheFlagSetAndAnInstallClearsIt() {
+        let file = hooksFile(installedJSON)
+        let fake = FakeHookRunner()
+        let hooks = make(file, fake)
+        var changes = 0
+        hooks.onChange = { changes += 1 }
+        hooks.refresh()
+        fake.answer(0, 0, "Codex hooks: 10/10 events installed, trusted, outdated")
+        #expect(hooks.state == .active && hooks.outdated && changes == 1)
+        hooks.install()
+        fake.answer(1, 0, "Installed Bellhop hooks for 10 Codex events\nCodex hooks: 10/10 events installed, trusted")
+        #expect(hooks.state == .active && !hooks.outdated && changes == 2, "the flag alone is a change worth publishing")
+    }
+
+    @Test func anOutdatedFlagAloneIsPublishedAndAPlainStatusLeavesItOff() {
+        let file = hooksFile(installedJSON)
+        let fake = FakeHookRunner()
+        let hooks = make(file, fake)
+        hooks.refresh()
+        fake.answer(0, 0, "Codex hooks: 10/10 events installed, trusted")
+        #expect(hooks.state == .active && !hooks.outdated)
+    }
+
+    @Test func anUntrustedOutdatedStatusIsStillUntrusted() {
+        let file = hooksFile(installedJSON)
+        let fake = FakeHookRunner()
+        let hooks = make(file, fake)
+        hooks.refresh()
+        fake.answer(0, 2, "Codex hooks: 10/10 events installed, untrusted, outdated; run bellhop-hook codex-install")
+        #expect(hooks.state == .untrusted, "a real problem is not hidden by the update line")
     }
 }

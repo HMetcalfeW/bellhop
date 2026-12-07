@@ -507,14 +507,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         var model: SettingsModel { controller.settingsModel! }
         var ui: IslandUI { controller.ui }
 
-        init(codexMentionsHooks: Bool = false, codexExit: Int32 = 0) {
+        init(codexMentionsHooks: Bool = false, codexExit: Int32 = 0, codexOutput: String = "") {
             _ = TestEnv.support
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
             if codexMentionsHooks { try? "{\"hooks\":\"'/x/bellhop-hook' codex\"}".write(to: file, atomically: true, encoding: .utf8) }
             let codexRuns = codexRuns
             let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, args, completion in
                 codexRuns.value.append(args)
-                completion(codexExit, "")
+                completion(codexExit, codexOutput)
             })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: codex)
@@ -653,6 +653,81 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             }
             #expect(rig.runs.value == ["status", "uninstall"], byKey ? "Return" : "click")
         }
+    }
+
+    // MARK: Hooks in 0.1.0's form: connected, with a quiet Update
+
+    private static let outdatedClaude = "Bellhop hooks: 13/13 events installed\nBellhop hooks: outdated (the entries still work; bellhop-hook install updates them)"
+    private static let outdatedCodex = "Codex hooks: 10/10 events installed, trusted, outdated"
+
+    @Test func outdatedHooksAreConnectedWithTheUpdateLineAndNoRepairOrAlarm() {
+        let rig = Rig(codexMentionsHooks: true, codexOutput: Self.outdatedCodex)
+        rig.gear()
+        rig.answer(0, Self.outdatedClaude)
+        #expect(rig.model.system.claude == .installed(count: 13, total: 13))
+        #expect(rig.model.system.codex == .active)
+        #expect(rig.model.system.claudeOutdated && rig.model.system.codexOutdated)
+        for agent in HookAgent.allCases {
+            let row = SystemRows.hookRow(agent: agent, rig.model.systemState)
+            #expect(row.status == "Update available: protects against a deleted Bellhop")
+            #expect(row.level == .secondary && row.dot == nil, "quiet: no hue")
+            #expect(row.switchOn && row.switchEnabled, "still connected")
+            #expect(row.offersUpdate && !row.offersRepair, "an Update, never a Repair")
+        }
+        let root = SystemRows.rootRows(rig.model.systemState)[2]
+        #expect(root.value == "Claude Code, Codex" && root.dot == nil, "the root says connected, with no alarm")
+    }
+
+    @Test func plainStatusesAreNotOutdated() {
+        let rig = Rig(codexMentionsHooks: true, codexOutput: "Codex hooks: 10/10 events installed, trusted")
+        rig.gear()
+        rig.answer(0, "Bellhop hooks: 13/13 events installed")
+        #expect(!rig.model.system.claudeOutdated && !rig.model.system.codexOutdated)
+        for agent in HookAgent.allCases { #expect(!SystemRows.hookRow(agent: agent, rig.model.systemState).offersUpdate) }
+    }
+
+    @Test func updateRunsTheInstallPathAndTheNextStatusClearsTheLine() {
+        let rig = Rig()
+        rig.gear()
+        rig.answer(0, Self.outdatedClaude)
+        rig.go(.hooks)
+        rig.controller.perform(.settings(.repairHook(.claude)))
+        #expect(rig.runs.value == ["status", "install"], "the existing install, which migrates the entries")
+        #expect(SystemRows.hookRow(agent: .claude, rig.model.systemState).status == "Installing…")
+        rig.answer(0)
+        rig.answer(0, "Bellhop hooks: 13/13 events installed")
+        let row = SystemRows.hookRow(agent: .claude, rig.model.systemState)
+        #expect(row.status == "13 of 13 events" && !row.offersUpdate && !rig.model.system.claudeOutdated)
+    }
+
+    @Test func updateOnCodexRunsCodexInstall() {
+        let rig = Rig(codexMentionsHooks: true, codexOutput: Self.outdatedCodex)
+        rig.gear()
+        #expect(rig.model.system.codexOutdated)
+        rig.go(.hooks)
+        rig.controller.codexHooks.refresh(force: true)
+        rig.controller.perform(.settings(.repairHook(.codex)))
+        #expect(rig.codexRuns.value.last == ["codex-install"])
+    }
+
+    @Test func updateIsOnlyWhereItIsOffered() {
+        let log = EffectLog()
+        let model = opened(log, .outdated)
+        model.perform(.openPage(.hooks))
+        model.perform(.repairHook(.claude))
+        #expect(log.hookRuns == [.runHook(.claude, .installing)])
+        let healthyLog = EffectLog()
+        let healthy = opened(healthyLog, .healthy)
+        healthy.perform(.openPage(.hooks))
+        healthy.perform(.repairHook(.claude))
+        #expect(healthyLog.hookRuns.isEmpty, "not outdated, not broken: nothing to do")
+    }
+
+    @Test func aPartialClaudeInstallIsStillARepairEvenIfTheFlagIsStale() {
+        var state = SystemSettingsState.claudePartial
+        state.claudeOutdated = true
+        let row = SystemRows.hookRow(agent: .claude, state)
+        #expect(row.offersRepair && !row.offersUpdate && row.dot == .amber)
     }
 
     @Test func repairRunsTheInstallAndCodexUsesItsOwnCommands() {
@@ -1139,7 +1214,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(found.isEmpty, "\(state): \(found.prefix(3))")
     }
 
-    @Test(arguments: [SettingsMenuDemoState.hooks, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone])
+    @Test(arguments: [SettingsMenuDemoState.hooks, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate])
     func hooksPagesWithNothingWrongHaveNoHueAndShowGlyphTiles(state: SettingsMenuDemoState) async throws {
         let px = try shot(state)
         let ear = ear

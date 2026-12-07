@@ -17,6 +17,24 @@ NAME = re.compile(r"Bellhop-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-
 PLIST = "Bellhop.app/Contents/Info.plist"
 REQUIRED = (PLIST, "Bellhop.app/Contents/MacOS/Bellhop", "Bellhop.app/Contents/MacOS/bellhop-hook")
 
+# The cask's `uninstall script:` runs this with `sh -c`, the hook program's path as $1. Homebrew runs
+# the same stanza when it replaces the old version on `brew upgrade` or `brew reinstall`, and gives
+# the script no way to tell, so it looks at its parent and grandparent (Homebrew's ruby, which runs
+# it directly) and acts only when one of them is `brew.rb uninstall`. Anything else (an upgrade, a reinstall, a Homebrew that names its processes
+# differently) leaves the hooks alone: they guard themselves and do nothing once the program is
+# gone, and disconnecting every user on every upgrade is the worse mistake. No single quotes or
+# backslashes: it sits inside a single-quoted Ruby string.
+UNINSTALL_SCRIPT = (
+    'hook="$1"; [ -x "$hook" ] || exit 0; pid=$$; n=0; '
+    'while [ "$n" -lt 2 ]; do '
+    'pid=$(ps -o ppid= -p "$pid" | tr -d " "); '
+    '[ -n "$pid" ] && [ "$pid" -gt 1 ] || exit 0; '
+    'case " $(ps -o args= -p "$pid") " in *"/brew.rb uninstall "*) exec "$hook" uninstall-all;; esac; '
+    'n=$((n+1)); '
+    'done; exit 0'
+)
+assert "'" not in UNINSTALL_SCRIPT and "\\" not in UNINSTALL_SCRIPT
+
 
 def generate(archive, tap):
     match = NAME.fullmatch(archive.name)
@@ -59,11 +77,22 @@ def generate(archive, tap):
 
   app "Bellhop.app"
 
-  uninstall quit: "dev.bellhop.app"
+  uninstall quit:   "dev.bellhop.app",
+            script: {{
+              executable:   "/bin/sh",
+              args:         ["-c", '{UNINSTALL_SCRIPT}', "bellhop-uninstall",
+                             "#{{appdir}}/Bellhop.app/Contents/MacOS/bellhop-hook"],
+              must_succeed: false,
+            }}
+
+  zap trash: [
+    "~/Library/Application Support/Bellhop",
+    "~/Library/Preferences/dev.bellhop.app.plist",
+  ]
 
   caveats <<~EOS
-    Before uninstalling, turn off Bellhop's Claude and Codex hooks in Bellhop's
-    settings (Hooks), so they don't point at a removed helper.
+    Open Bellhop (open -a Bellhop), then click Connect in the island at the
+    top of your screen.
   EOS
 end
 '''
