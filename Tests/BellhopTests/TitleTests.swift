@@ -96,6 +96,8 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(titled(cwd: "/Users/h/Projects/atlas").location(home: home) == "atlas")
         #expect(titled(cwd: "/tmp/x/y").location(home: home) == "y")
         #expect(titled(cwd: "/Users/hh").location(home: home) == "hh")  // a sibling prefix is not home
+        #expect(titled(cwd: "/tmp/~").location(home: home) == "/tmp/~")  // a folder named ~ is not home
+        #expect(titled(cwd: "/Users/h/~").location(home: home) == "~/~")
     }
 
     @Test func emptyCwdIsSession() {

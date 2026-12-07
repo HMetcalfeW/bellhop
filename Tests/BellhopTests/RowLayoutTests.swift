@@ -6,9 +6,9 @@ import Testing
 /// own line. Fake measures (7 pt a character for the title, 5 for the meta) keep the numbers plain.
 private func plan(title: String = "Landing page hero animation", model: String? = "Sonnet 5.5",
                   folder: String? = "site", branch: String? = "hero-motion",
-                  keepsFolder: Bool = false, width: CGFloat) -> RowText.MetaPlan {
+                  keepsFolder: Bool = false, compactFolder: String? = nil, width: CGFloat) -> RowText.MetaPlan {
     RowText.metaPlan(title: title, harness: "Claude Code", model: model, folder: folder, branch: branch,
-                     keepsFolder: keepsFolder, width: width,
+                     keepsFolder: keepsFolder, compactFolder: compactFolder, width: width,
                      measureTitle: { CGFloat($0.count) * 7 }, measureMeta: { CGFloat($0.count) * 5 })
 }
 
@@ -47,6 +47,20 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
             #expect(result.text.contains(folder))
             #expect(plan(folder: folder, width: width).fullFolder == nil)
         }
+    }
+
+    @Test func aFolderTooLongForItsOwnLineUsesTheCompactFormInsteadOfBeingCutAcrossTheLine() {
+        let folder = "customer-portal/service-platform-integration-production/src", compact = "customer-portal/…/src"
+        let parts = ["Claude Code", "Sonnet 5.5", compact]
+        let narrow = metaWidth(parts) + 1
+        let p = plan(folder: folder, keepsFolder: true, compactFolder: compact, width: narrow)
+        #expect(p == RowText.MetaPlan(parts: parts, placement: .below, fullFolder: folder))
+        #expect(p.text == "Claude Code · Sonnet 5.5 · customer-portal/…/src")
+        // Wide enough for the whole folder on its own line, the whole folder is drawn.
+        let roomy = plan(folder: folder, keepsFolder: true, compactFolder: compact, width: metaWidth(["Claude Code", "Sonnet 5.5", folder]))
+        #expect(roomy.parts.contains(folder))
+        #expect(plan(folder: folder, keepsFolder: true, width: narrow).parts.contains(folder), "no compact form, no change")
+        #expect(plan(folder: folder, compactFolder: compact, width: narrow).fullFolder == nil, "a folder that need not stay is dropped")
     }
 
     @Test func whenHarnessAndModelStillDoNotFitBesideTheTitleTheMetaGetsItsOwnLine() {
@@ -172,6 +186,36 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         let frozenPlan = RowMeasure.plan(api, labels: labels, peek: false, frozen: frozen)
         #expect(frozenPlan.parts.contains("api/src"))
         #expect(frozenPlan.placement == frozen.placements[api.id])
+    }
+
+    /// F1: three live sessions in long, similar folders. What is drawn is `plan.text` in the 11 pt
+    /// meta font at the row's text column, so its measured width is the test.
+    @Test func longSimilarFoldersDrawDistinctLabelsThatFitTheColumn() {
+        let tails = ["customer-portal", "customer-admin", "tools"]
+        let rows = tails.enumerated().map { i, dir -> AgentSession in
+            var s = AgentSession(id: "f\(i)", at: t0)
+            s.cwd = "/Users/h/work/\(dir)/service-platform-integration-production/src"
+            s.model = "claude-sonnet-5-5"
+            s.title = "Fix the parser"
+            return s
+        }
+        let labels = RowLabels(rows)
+        var drawn: [String] = []
+        for peek in [false, true] {
+            let column = peek ? Metrics.peekTextColumn : Metrics.textColumn
+            drawn = []
+            for (row, dir) in zip(rows, tails) {
+                let p = RowMeasure.plan(row, labels: labels, peek: peek)
+                drawn.append(p.text)
+                #expect(RowMeasure.meta(p.text) <= column, "\(p.text) is wider than \(column)")
+                #expect(p.text.contains("\(dir)/"), "the distinguishing first component survives: \(p.text)")
+                #expect(p.text.hasSuffix("/src"), "the basename survives: \(p.text)")
+                #expect(p.text.contains("Claude Code · Sonnet 5.5"), "harness and model survive: \(p.text)")
+                #expect(p.fullFolder == "\(dir)/service-platform-integration-production/src")
+            }
+            #expect(Set(drawn).count == drawn.count, "every row draws its own label: \(drawn)")
+        }
+        #expect(drawn.contains { $0.contains("customer-portal/…/src") })
     }
 
     @Test func aShortTitleKeepsTheMetaBesideItAndTheRowAtItsUsualHeight() {
