@@ -430,6 +430,7 @@ echo "== ownership rule: lookalikes are neither trusted nor stripped"
 cat > "$T/fake-codex.py" <<'PY'
 import json, os, sys
 home, log = os.environ["CODEX_HOME"], os.environ["FAKE_LOG"]
+open(os.environ["FAKE_ENV"], "w").write("\n".join(sorted(os.environ)) + "\n")
 state = os.path.join(home, "fake-trusted.json")
 trusted = json.load(open(state)) if os.path.exists(state) else {}
 cmds = {}
@@ -458,9 +459,9 @@ for line in sys.stdin:
         json.dump(trusted, open(state, "w"))
     print(json.dumps({"id": msg["id"], "result": res}), flush=True)
 PY
-# The log path is baked in: codex app-server is spawned with an allowlisted environment, so a
+# The log paths are baked in: codex app-server is spawned with an allowlisted environment, so a
 # FAKE_LOG exported by the test would never reach it.
-printf '#!/bin/sh\nFAKE_LOG="%s" exec python3 -I "%s" "$@"\n' "$T/trust.log" "$T/fake-codex.py" > "$T/fake-codex"; chmod +x "$T/fake-codex"
+printf '#!/bin/sh\nFAKE_LOG="%s" FAKE_ENV="%s" exec python3 -I "%s" "$@"\n' "$T/trust.log" "$T/fake-env.txt" "$T/fake-codex.py" > "$T/fake-codex"; chmod +x "$T/fake-codex"
 TLOG="$T/trust.log"; : > "$TLOG"
 cat > "$T/cmds.py" <<'PY'
 import json, sys
@@ -489,8 +490,13 @@ hooks = {"Stop": [{"hooks": [{"type": "command", "command": c}]} for c in cmds[:
 json.dump({"hooks": hooks}, open(sys.argv[1], "w"))
 PY
 rm -rf "$CX"; mkdir -p "$CX"; cp "$T/look.json" "$HJ"
+export BELLHOP_TEST_SECRET_TOKEN=x
 BELLHOP_CODEX="$T/fake-codex" "$HOOK" codex-install >"$T/o" 2>&1; rc=$?
+unset BELLHOP_TEST_SECRET_TOKEN
 check "ownership: install with a fake app-server exits 0" test $rc -eq 0
+check "app-server env: the spawned child saw its environment" test -s "$T/fake-env.txt"
+check "app-server env: a secret-looking variable is dropped" test -s "$T/fake-env.txt" -a "$(grep -c '^BELLHOP_TEST_SECRET_TOKEN$' "$T/fake-env.txt")" = "0"
+check "app-server env: CODEX_HOME is passed" grep -qx CODEX_HOME "$T/fake-env.txt"
 check "ownership: exactly ten commands were trusted" test "$(grep -c . "$TLOG")" = "10"
 check "ownership: every trusted command is our exact command" python3 -I -c "
 import sys
