@@ -526,3 +526,30 @@ private enum Files {
         #expect(without.urls.isEmpty)
     }
 }
+
+@Suite struct ClaudeRecordedBranchTests {
+    private func transcript(_ text: String) -> String {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-rec-\(UUID().uuidString).jsonl")
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+        return url.path
+    }
+
+    private let none = FileManager.default.temporaryDirectory.appendingPathComponent("none-\(UUID().uuidString).sqlite")
+
+    @Test func detailsCarryTheTranscriptsRecordedBranchWithOrWithoutAModel() {
+        let user = #"{"type":"user","cwd":"/w","gitBranch":"feature/old","message":{"role":"user","content":"hi"}}"#
+        let reply = #"{"type":"assistant","message":{"model":"claude-opus-5-1","content":"ok"}}"#
+        let both = TitleLookup.details(agent: "claude", id: "a", transcriptPath: transcript(user + "\n" + reply + "\n"), db: none)
+        #expect(both == TitleLookup.Details(model: "claude-opus-5-1", branch: "feature/old"))
+        let branchOnly = TitleLookup.details(agent: "claude", id: "a", transcriptPath: transcript(user + "\n"), db: none)
+        #expect(branchOnly == TitleLookup.Details(branch: "feature/old"))
+    }
+
+    @Test func aTranscriptWithNeitherGivesNothing() {
+        let user = #"{"type":"user","cwd":"/w","message":{"role":"user","content":"hi"}}"#
+        #expect(TitleLookup.details(agent: "claude", id: "a", transcriptPath: transcript(user + "\n"), db: none) == nil)
+        #expect(TitleLookup.details(agent: "claude", id: "a", transcriptPath: "/nonexistent/x.jsonl", db: none) == nil)
+        #expect(TitleLookup.details(agent: "claude", id: "a", transcriptPath: nil, db: none) == nil)
+        #expect(TitleLookup.details(agent: "claude", id: "a", transcriptPath: "/x/not-a-transcript.txt", db: none) == nil)
+    }
+}

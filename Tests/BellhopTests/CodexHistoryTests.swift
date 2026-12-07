@@ -259,3 +259,42 @@ final class CodexFixture {
         #expect(store.entries.map(\.id) == ["c1"])
     }
 }
+
+@Suite struct CodexRecordedBranchTests {
+    @Test func theRecordedBranchIsReadForOneThread() {
+        let f = CodexFixture()
+        f.thread("a", title: "A", ms: 2)
+        f.thread("b", title: "B", ms: 1)
+        f.exec("UPDATE threads SET git_branch = 'feature/old' WHERE id = 'a'")
+        f.close()
+        #expect(CodexHistory.branch(forThread: "a", db: f.db) == "feature/old")
+        #expect(CodexHistory.branch(forThread: "b", db: f.db) == nil)
+        #expect(CodexHistory.branch(forThread: "missing", db: f.db) == nil)
+        #expect(TitleLookup.details(agent: "codex", id: "a", transcriptPath: nil, db: f.db)?.branch == "feature/old")
+    }
+
+    @Test func aBlankBranchIsNoBranch() {
+        let f = CodexFixture()
+        f.thread("a", title: "A", ms: 1)
+        f.exec("UPDATE threads SET git_branch = '  ' WHERE id = 'a'")
+        f.close()
+        #expect(CodexHistory.branch(forThread: "a", db: f.db) == nil)
+        #expect(TitleLookup.details(agent: "codex", id: "a", transcriptPath: nil, db: f.db) == nil)
+    }
+
+    @Test func aDatabaseWithoutTheColumnGivesNoBranchAndNoError() {
+        let f = CodexFixture(schema: """
+            CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, first_user_message TEXT,
+              cwd TEXT, updated_at_ms INTEGER, updated_at INTEGER, archived INTEGER NOT NULL DEFAULT 0)
+            """)
+        f.thread("a", title: "A", ms: 1)
+        f.close()
+        #expect(CodexHistory.branch(forThread: "a", db: f.db) == nil)
+        #expect(TitleLookup.details(agent: "codex", id: "a", transcriptPath: nil, db: f.db) == nil)
+    }
+
+    @Test func aMissingDatabaseGivesNoBranch() {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("no-\(UUID().uuidString).sqlite")
+        #expect(CodexHistory.branch(forThread: "a", db: missing) == nil)
+    }
+}

@@ -30,6 +30,9 @@ enum TitleLookup {
         var originator: String?
         /// The directory the Codex TUI was launched in, from the rollout's `session_meta`.
         var launchCwd: String?
+        /// The branch the transcript's first entry or Codex's database recorded: where the session
+        /// started. The fallback when the live checkout cannot be read.
+        var branch: String?
     }
 
     /// Claude: the newest assistant model in the transcript tail. Codex: the thread's model and
@@ -42,10 +45,12 @@ enum TitleLookup {
     static func details(agent: String, id: String, transcriptPath: String?, db: URL) -> Details? {
         switch agent {
         case "claude":
-            guard let path = transcriptPath, path.hasSuffix(".jsonl"),
-                  let model = Transcript.lastModel(URL(fileURLWithPath: path))
-            else { return nil }
-            return Details(model: model)
+            guard let path = transcriptPath, path.hasSuffix(".jsonl") else { return nil }
+            let url = URL(fileURLWithPath: path)
+            let model = Transcript.lastModel(url)
+            let branch = Transcript.head(url).branch
+            guard model != nil || branch != nil else { return nil }
+            return Details(model: model, branch: branch)
         case CodexHistory.agent:
             guard !id.isEmpty else { return nil }
             let row = CodexHistory.details(forThread: id, db: db)
@@ -53,8 +58,9 @@ enum TitleLookup {
             let metas = [CodexHistory.rolloutMeta(path: hooked), CodexHistory.rolloutMeta(path: row?.rollout)]
             let originator = metas.lazy.compactMap(\.originator).first
             let launchCwd = metas.lazy.compactMap(\.launchCwd).first
-            guard row?.model != nil || originator != nil || launchCwd != nil else { return nil }
-            return Details(model: row?.model, originator: originator, launchCwd: launchCwd)
+            let branch = CodexHistory.branch(forThread: id, db: db)
+            guard row?.model != nil || originator != nil || launchCwd != nil || branch != nil else { return nil }
+            return Details(model: row?.model, originator: originator, launchCwd: launchCwd, branch: branch)
         default:
             return nil
         }

@@ -7,7 +7,7 @@ import Testing
         var current = session("current")
         current.title = "Café page"
         current.cwd = "/work/checkouts/hotfix/Sources"
-        current.checkout = Git.Checkout(path: "/work/checkouts/hotfix", repository: "/repos/website", branch: "fix/unicode")
+        current.checkout = Git.Checkout(path: "/work/checkouts/hotfix", repository: "/repos/website", head: .branch("fix/unicode"))
         let recent = HistoryEntry(id: "recent", agent: "codex", cwd: "/old/checkouts/review", title: "Café page", lastActive: t0,
                                   branch: "fix/historical")
         let live = [current]
@@ -56,7 +56,7 @@ import Testing
     }
 
     @Test func recordedHistoryBranchWinsOverCurrentCheckoutBranch() {
-        let checkout = Git.Checkout(path: "/work/reused", repository: "/repos/project", branch: "now")
+        let checkout = Git.Checkout(path: "/work/reused", repository: "/repos/project", head: .branch("now"))
         let entry = HistoryEntry(id: "old", cwd: checkout.path, title: "Old work", lastActive: t0,
                                  branch: "back-then", checkout: checkout)
         #expect(SessionMatch.find("back-then project", live: [], history: [entry]).map(\.target) == [.resume("old")])
@@ -78,8 +78,8 @@ import Testing
         try "../..\n".write(to: metadata.appendingPathComponent("commondir"), atomically: true, encoding: .utf8)
         try "ref: refs/heads/feature/the-branch\n".write(to: metadata.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
         try "ref: refs/heads/main\n".write(to: git.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
-        #expect(Git.checkout(for: cwd.path) == Git.Checkout(path: checkout.path, repository: project.path, branch: "feature/the-branch"))
-        #expect(Git.checkout(for: project.path) == Git.Checkout(path: project.path, repository: project.path, branch: "main"))
+        #expect(Git.checkout(for: cwd.path) == Git.Checkout(path: checkout.path, repository: project.path, head: .branch("feature/the-branch")))
+        #expect(Git.checkout(for: project.path) == Git.Checkout(path: project.path, repository: project.path, head: .branch("main")))
         #expect(Git.checkout(for: checkout.appendingPathComponent("deleted").path) == nil)
         #expect(Git.checkout(for: base.path) == nil)
         #expect(Git.checkout(for: "") == nil)

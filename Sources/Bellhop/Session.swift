@@ -117,6 +117,10 @@ struct AgentSession: Identifiable, Equatable {
     var lastMessage: String?
     var branch: String?
     var checkout: Git.Checkout?
+    /// The branch the transcript or Codex's database recorded; shown only when the checkout cannot be read.
+    var recordedBranch: String?
+    /// The open pull request for `checkout`'s branch, derived by the store.
+    var pullRequest: PullRequest?
     var startedAt: Date
     var updatedAt: Date
     var phaseSince: Date

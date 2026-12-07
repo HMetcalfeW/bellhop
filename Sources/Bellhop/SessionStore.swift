@@ -60,6 +60,12 @@ final class SessionStore {
     @ObservationIgnored private let metadataWork: (@escaping () -> Void) -> Void
     @ObservationIgnored private let metadataDelivery: (@escaping () -> Void) -> Void
     @ObservationIgnored var branchLookup: ((String) -> String?)?
+    /// Called after each checkout sweep has been applied; the pull request watcher decides what to do.
+    @ObservationIgnored var onCheckoutSweep: (() -> Void)?
+    @ObservationIgnored private var headCache = Git.HeadCache()
+    @ObservationIgnored private var checkoutSweeping = false
+    /// Open pull requests by head branch, per repository (`Git.Checkout.repository`).
+    @ObservationIgnored private var pullRequests: [String: [String: PullRequest]] = [:]
     @ObservationIgnored private var branchRequests: [String: UUID] = [:]
     @ObservationIgnored private var titleContexts: [String: UUID] = [:]
     @ObservationIgnored private var titleApplied: [String: Int] = [:]
@@ -126,6 +132,7 @@ final class SessionStore {
         if s.cwd != oldCwd {
             s.branch = nil
             s.checkout = nil
+            s.pullRequest = nil
         }
         let refreshBranch = s.cwd != oldCwd || name == "SessionStart" || name == "Stop"
         let refreshTitle = replay || ["SessionStart", "UserPromptSubmit", "Stop"].contains(name)
@@ -167,8 +174,7 @@ final class SessionStore {
         if details != nil { pendingDetails[id] = revision }
         metadataWork { [weak self] in
             let checkout = branch ? Git.checkout(for: cwd) : nil
-            var foundBranch = checkout?.branch
-            if branch, let branchLookup { foundBranch = branchLookup(cwd) }
+            let foundBranch = branch ? branchLookup?(cwd) : nil
             let foundTitle = lookup?(agent, id, transcriptPath)
             let foundDetails = details?(agent, id, transcriptPath)
             deliver { [weak self] in
@@ -176,9 +182,10 @@ final class SessionStore {
                 if self.titleContexts[id] == titleContext, self.pendingDetails[id] == revision {
                     self.pendingDetails[id] = nil
                 }
+                var applyBranch = false
                 if let branchToken, self.branchRequests[id] == branchToken, current.cwd == cwd {
-                    current.branch = foundBranch
                     current.checkout = checkout
+                    applyBranch = true
                 }
                 // An unrelated hook must not throw away a useful title. A newer nil or
                 // empty lookup also leaves the last successful lookup intact.
@@ -193,14 +200,26 @@ final class SessionStore {
                         current.model = model
                         self.modelRevision[id] = revision
                     }
-                    if foundDetails.originator != nil || foundDetails.launchCwd != nil,
+                    if foundDetails.originator != nil || foundDetails.launchCwd != nil || foundDetails.branch != nil,
                        revision > (self.originatorRevision[id] ?? 0) {
                         if let originator = foundDetails.originator { current.originator = originator }
                         if let launchCwd = foundDetails.launchCwd { current.launchCwd = launchCwd }
+                        if let recorded = foundDetails.branch { current.recordedBranch = recorded }
                         self.originatorRevision[id] = revision
                     }
                 }
+                // One rule for the branch: the test seam's answer, else what was read from disk, else the
+                // recorded one. A checkout read earlier stands until a read says otherwise.
+                if applyBranch {
+                    current.branch = Self.branch(checkout: current.checkout, seam: branchLookup != nil,
+                                                 lookedUp: foundBranch, recorded: current.recordedBranch)
+                } else if branchLookup == nil, current.checkout == nil {
+                    current.branch = current.recordedBranch
+                }
+                current.pullRequest = self.pullRequest(for: current)
                 if current.branch != self.sessions[id]?.branch || current.checkout != self.sessions[id]?.checkout ||
+                    current.recordedBranch != self.sessions[id]?.recordedBranch ||
+                    current.pullRequest != self.sessions[id]?.pullRequest ||
                     current.foundTitle != self.sessions[id]?.foundTitle ||
                     current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator ||
                     current.launchCwd != self.sessions[id]?.launchCwd {
@@ -263,6 +282,73 @@ final class SessionStore {
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             self?.prune()
             self?.sweepCodexTerminals()
+            self?.refreshCheckouts()
+        }
+    }
+
+    /// The row's branch. `seam` is true when a test or snapshot replaced the lookup, whose answer
+    /// (even nil) wins; else a checkout that was read decides (nil when detached); else the branch
+    /// the transcript or Codex recorded.
+    static func branch(checkout: Git.Checkout?, seam: Bool, lookedUp: String?, recorded: String?) -> String? {
+        if seam { return lookedUp }
+        if let checkout { return checkout.branch }
+        return recorded
+    }
+
+    /// Re-reads every live session's checkout from disk, off the main thread, so a `git switch` that
+    /// no hook reports still reaches the row. One sweep at a time; the `HEAD` cache keeps a quiet
+    /// repository down to one `stat` per session. Each answer is applied to the sessions still in
+    /// the directory that was read. Called on the housekeeping tick.
+    func refreshCheckouts() {
+        guard !checkoutSweeping else { return }
+        let cwds = Set(sessions.values.map(\.cwd).filter { !$0.isEmpty })
+        guard !cwds.isEmpty else {
+            onCheckoutSweep?()
+            return
+        }
+        let cache = headCache
+        let branchLookup = self.branchLookup
+        let deliver = metadataDelivery
+        checkoutSweeping = true
+        metadataWork {
+            let read = Git.checkouts(for: cwds, cache: cache)
+            let looked = branchLookup.map { lookup in Dictionary(uniqueKeysWithValues: cwds.map { ($0, lookup($0)) }) }
+            deliver { [weak self] in
+                guard let self else { return }
+                self.checkoutSweeping = false
+                self.headCache = read.cache
+                self.applyCheckouts(read.found, read: cwds, lookedUp: looked)
+                self.onCheckoutSweep?()
+            }
+        }
+    }
+
+    private func applyCheckouts(_ found: [String: Git.Checkout], read: Set<String>, lookedUp: [String: String?]?) {
+        for (id, session) in sessions where read.contains(session.cwd) {
+            var current = session
+            current.checkout = found[session.cwd]
+            current.branch = Self.branch(checkout: current.checkout, seam: lookedUp != nil,
+                                         lookedUp: lookedUp?[session.cwd] ?? nil, recorded: current.recordedBranch)
+            current.pullRequest = pullRequest(for: current)
+            if current != session { sessions[id] = current }
+        }
+    }
+
+    /// The open pull request for a session's checked-out branch, from its own repository's list.
+    /// A detached session, one with no checkout and one showing only a recorded branch have none.
+    private func pullRequest(for session: AgentSession) -> PullRequest? {
+        guard let checkout = session.checkout, let branch = checkout.branch else { return nil }
+        return pullRequests[checkout.repository]?[branch]
+    }
+
+    /// Stores a repository's open pull requests by head branch, or drops them when `byBranch` is nil
+    /// (gh failed, the switch went off, or no session is left there), and re-derives every session's.
+    func setPullRequests(_ byBranch: [String: PullRequest]?, forRepository repository: String) {
+        pullRequests[repository] = byBranch
+        for (id, session) in sessions {
+            var current = session
+            current.pullRequest = pullRequest(for: current)
+            if current != session { sessions[id] = current }
         }
     }
 
@@ -519,10 +605,48 @@ enum Liveness {
 }
 
 enum Git {
+    /// What HEAD points at.
+    enum Head: Equatable {
+        /// `ref: refs/heads/<name>`. The branch may not exist yet (an unborn branch).
+        case branch(String)
+        /// A commit: its first 7 hex digits.
+        case detached(String)
+
+        /// The branch name, nil when detached.
+        var branch: String? {
+            if case .branch(let name) = self { return name }
+            return nil
+        }
+
+        /// The branch name, or "detached 1a2b3c4".
+        var label: String {
+            switch self {
+            case .branch(let name): return name
+            case .detached(let short): return "detached \(short)"
+            }
+        }
+    }
+
     struct Checkout: Equatable {
+        /// The working tree's root: the directory that holds `.git`.
         let path: String
+        /// The main working tree's root, or the bare repository; `path` outside a linked worktree.
         let repository: String
-        let branch: String?
+        let head: Head
+
+        var branch: String? { head.branch }
+        var isLinked: Bool { path != repository }
+    }
+
+    /// `HEAD` files already parsed, by path, with the modification date each was read at. A value
+    /// handed in and handed back, so it needs no lock and drops unused entries by construction.
+    /// Only the file's content is cached: the `.git` pointer and `commondir` are read every time.
+    struct HeadCache {
+        struct Entry {
+            let modified: Date
+            let head: Head?
+        }
+        fileprivate(set) var entries: [String: Entry] = [:]
     }
 
     /// The repository root containing `cwd`, if any.
@@ -537,35 +661,87 @@ enum Git {
         return nil
     }
 
+    /// Uncached: History and tests.
     static func checkout(for cwd: String) -> Checkout? {
+        var used = HeadCache()
+        return locate(cwd, cache: HeadCache(), used: &used)
+    }
+
+    /// One answer per readable cwd. The returned cache holds only the `HEAD` files this call used.
+    static func checkouts(for cwds: Set<String>, cache: HeadCache)
+        -> (found: [String: Checkout], cache: HeadCache) {
+        var used = HeadCache()
+        var found: [String: Checkout] = [:]
+        for cwd in cwds {
+            if let checkout = locate(cwd, cache: cache, used: &used) { found[cwd] = checkout }
+        }
+        return (found, used)
+    }
+
+    static func branch(for cwd: String) -> String? { checkout(for: cwd)?.branch }
+
+    private static func locate(_ cwd: String, cache: HeadCache, used: inout HeadCache) -> Checkout? {
         var isDirectory: ObjCBool = false
         guard cwd.hasPrefix("/"), FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory),
               isDirectory.boolValue, let root = root(for: cwd)
         else { return nil }
         let marker = root.appendingPathComponent(".git", isDirectory: false)
         guard FileManager.default.fileExists(atPath: marker.path, isDirectory: &isDirectory) else { return nil }
-        if isDirectory.boolValue { return Checkout(path: root.path, repository: root.path, branch: branch(in: marker)) }
-        guard let link = read(marker), link.hasPrefix("gitdir:") else { return nil }
+        if isDirectory.boolValue {
+            guard let head = head(in: marker, cache: cache, used: &used) else { return nil }
+            return Checkout(path: root.path, repository: root.path, head: head)
+        }
+        guard let link = firstLine(of: marker), link.hasPrefix("gitdir:") else { return nil }
         let pointer = link.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
         guard !pointer.isEmpty else { return nil }
         let directory = URL(fileURLWithPath: pointer, isDirectory: true, relativeTo: root).standardizedFileURL
-        let common = read(directory.appendingPathComponent("commondir")).flatMap { path -> URL? in
+        let common = firstLine(of: directory.appendingPathComponent("commondir")).flatMap { path -> URL? in
             guard !path.isEmpty else { return nil }
             return URL(fileURLWithPath: path, isDirectory: true, relativeTo: directory).standardizedFileURL
         }
         let repository = common.map { $0.lastPathComponent == ".git" ? $0.deletingLastPathComponent() : $0 } ?? root
-        return Checkout(path: root.path, repository: repository.path, branch: branch(in: directory))
+        guard let head = head(in: directory, cache: cache, used: &used) else { return nil }
+        return Checkout(path: root.path, repository: repository.path, head: head)
     }
 
-    static func branch(for cwd: String) -> String? { checkout(for: cwd)?.branch }
+    /// The files read here are all tiny; a first line past this many bytes is not a git file.
+    private static let lineLimit = 4096
+    private static let branchLimit = 255
 
-    private static func read(_ url: URL) -> String? {
-        (try? String(contentsOf: url, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func firstLine(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: lineLimit) else { return nil }
+        let line = data.prefix { $0 != UInt8(ascii: "\n") }
+        return String(data: line, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func branch(in directory: URL) -> String? {
-        guard let ref = read(directory.appendingPathComponent("HEAD")), !ref.isEmpty else { return nil }
-        if ref.hasPrefix("ref: refs/heads/") { return String(ref.dropFirst(16)) }
-        return String(ref.prefix(7))
+    /// `directory`'s `HEAD` through the cache. An unreadable file is not cached: a permission
+    /// change leaves its modification date alone.
+    private static func head(in directory: URL, cache: HeadCache, used: inout HeadCache) -> Head? {
+        let file = directory.appendingPathComponent("HEAD")
+        guard let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        else { return nil }
+        if let entry = used.entries[file.path] ?? cache.entries[file.path], entry.modified == modified {
+            used.entries[file.path] = entry
+            return entry.head
+        }
+        guard let line = firstLine(of: file) else { return nil }
+        let head = parse(head: line)
+        used.entries[file.path] = HeadCache.Entry(modified: modified, head: head)
+        return head
+    }
+
+    private static func parse(head line: String) -> Head? {
+        let prefix = "ref: refs/heads/"
+        if line.hasPrefix(prefix) {
+            let name = String(line.dropFirst(prefix.count))
+            let clean = !name.isEmpty && name.count <= branchLimit
+                && name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
+            return clean ? .branch(name) : nil
+        }
+        guard line.count == 40 || line.count == 64, line.allSatisfy(\.isHexDigit), line.allSatisfy(\.isASCII)
+        else { return nil }
+        return .detached(String(line.prefix(7)))
     }
 }

@@ -5,25 +5,40 @@ import Foundation
 enum Run {
     /// Launches the executable and delivers its exit status and combined stdout and stderr on
     /// the requested queue when the process exits. Returns false if it could not start.
+    ///
+    /// By default the child inherits the app's environment and working directory and may run
+    /// forever. `environment` replaces the child's whole environment; `directory` is its working
+    /// directory; `timeout` sends it SIGTERM after that many seconds (the completion still arrives,
+    /// with a non-zero status); `discardStderr` sends stderr to the null device instead of the
+    /// captured text, so a caller that parses stdout never sees diagnostics in it.
     @discardableResult
     static func detached(_ executable: String, _ args: [String], queue: DispatchQueue = .main,
+                         environment: [String: String]? = nil, directory: URL? = nil,
+                         timeout: TimeInterval? = nil, discardStderr: Bool = false,
                          completion: ((Int32, String) -> Void)? = nil) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
         process.standardInput = FileHandle.nullDevice
+        if let environment { process.environment = environment }
+        if let directory { process.currentDirectoryURL = directory }
+        let deadline = timeout == nil ? nil : DispatchWorkItem { if process.isRunning { process.terminate() } }
 
         do {
             let capture = try makeCapture()
             process.standardOutput = capture.writer
-            process.standardError = capture.writer
+            process.standardError = discardStderr ? FileHandle.nullDevice : capture.writer
             process.terminationHandler = { finished in
+                deadline?.cancel()
                 let status = finished.terminationStatus
                 let text = capturedText(from: capture.reader)
                 queue.async { completion?(status, text) }
             }
             try process.run()
             try? capture.writer.close()
+            if let deadline, let timeout {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
+            }
             return true
         } catch {
             NSLog("Bellhop: could not start \(executable): \(error)")
