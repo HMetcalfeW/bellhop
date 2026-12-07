@@ -107,6 +107,57 @@ enum CodexHistory {
         return rows.first
     }
 
+    /// One thread's record, as far as finding its TUI needs it.
+    struct ThreadRecord: Equatable {
+        var id: String
+        var cwd: String
+        /// The thread's own name, else its generated title; nil when neither is set.
+        var title: String?
+        var firstPrompt: String?
+        var createdAt: Date?
+        /// The raw `source`: "cli", "vscode" or a JSON spec for a subagent thread.
+        var source: String
+
+        /// A thread a subagent runs; the subagent tree is Codex's own workstream.
+        var isSubagent: Bool { source.lowercased().contains("subagent") }
+    }
+
+    private static func recordSQL(_ columns: Set<String>) -> String {
+        let created = columns.contains("created_at_ms") ? "created_at_ms"
+            : columns.contains("created_at") ? "created_at * 1000" : "NULL"
+        let source = columns.contains("source") ? "source" : "''"
+        return "SELECT id, name, title, first_user_message, cwd, \(created), \(source) FROM threads WHERE archived = 0"
+    }
+
+    private static func recordRow(_ stmt: OpaquePointer) -> ThreadRecord? {
+        let id = text(stmt, 0)
+        guard !id.isEmpty else { return nil }
+        let title = [text(stmt, 1), text(stmt, 2)].first(where: { !blank($0) }).map(AgentSession.clean)
+        let prompt = blank(text(stmt, 3)) ? nil : AgentSession.clean(text(stmt, 3))
+        let created = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil
+            : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5) / 1000)
+        return ThreadRecord(id: id, cwd: text(stmt, 4), title: title, firstPrompt: prompt, createdAt: created,
+                            source: text(stmt, 6))
+    }
+
+    /// The non-archived thread with this id; nil when it is missing or the database cannot be read.
+    static func record(forThread id: String, db: URL = defaultDB) -> ThreadRecord? {
+        query(db, recordSQL(columns(db)) + " AND id = ? LIMIT 1", bind: { bindText($0, 1, id) }, row: recordRow).first
+    }
+
+    /// The newest non-archived threads created after `date`; empty when none exist or the database
+    /// cannot be read. A database without a creation time yields none.
+    static func records(createdAfter date: Date, limit: Int = 100, db: URL = defaultDB) -> [ThreadRecord] {
+        let columns = columns(db)
+        guard columns.contains("created_at_ms") || columns.contains("created_at") else { return [] }
+        let created = columns.contains("created_at_ms") ? "created_at_ms" : "created_at * 1000"
+        let sql = recordSQL(columns) + " AND \(created) > ? ORDER BY \(created) DESC LIMIT ?"
+        return query(db, sql, bind: {
+            sqlite3_bind_int64($0, 1, Int64(date.timeIntervalSince1970 * 1000))
+            sqlite3_bind_int64($0, 2, Int64(limit))
+        }, row: recordRow)
+    }
+
     /// What a rollout's `session_meta` line says about where its thread began.
     struct RolloutMeta: Equatable {
         /// The raw `originator`.

@@ -49,6 +49,13 @@ enum ClaudeHookStatus: Equatable {
         self = .installed(count: count, total: total)
     }
 
+    /// Whether `status` said the entries are in the bare form 0.1.0 wrote: they count as installed
+    /// (the line above reads 13/13) and still work, but would break if Bellhop were deleted. A line
+    /// of its own, so nothing that reads the count changes.
+    static func isOutdated(output: String) -> Bool {
+        output.split(whereSeparator: \.isNewline).contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("Bellhop hooks: outdated") }
+    }
+
     /// The status after an install or uninstall exited non-zero, keeping what was last read.
     func afterUpdateFailure() -> ClaudeHookStatus { .failed(.update, last: lastCount) }
 
@@ -118,6 +125,10 @@ struct SystemSettingsState: Equatable {
     var shortcuts = ShortcutSettings()
     /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
     var showCodexUsage = true
+    /// The hooks are in 0.1.0's bare form: Connected and working, with an optional Update (never a
+    /// Repair). Only meaningful while the agent reads as complete.
+    var claudeOutdated = false
+    var codexOutdated = false
     /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
     /// the first answer. The switch is on only while Bellhop's own status line is installed.
     var claudeUsage: TaskUsage.ClaudeStatus?
@@ -190,6 +201,8 @@ struct HookRowModel: Equatable {
     /// False while the status is unknown or a command runs: drawn at 40 % and not a target.
     var switchEnabled: Bool
     var offersRepair: Bool
+    /// Outdated but working: the quiet "Update" button, in the place Repair takes.
+    var offersUpdate = false
 }
 
 /// The confirm line shown before a switch is turned off (8.5).
@@ -291,10 +304,25 @@ enum SystemRows {
                                 switchOn: command == .installing, switchEnabled: false, offersRepair: false)
         }
         switch agent {
-        case .claude: return claudeRow(state.claude)
-        case .codex: return codexRow(state.codex)
+        case .claude:
+            let row = claudeRow(state.claude)
+            return state.claudeOutdated && state.claude.isComplete ? outdatedRow(row) : row
+        case .codex:
+            let row = codexRow(state.codex)
+            return state.codexOutdated && state.codex == .active ? outdatedRow(row) : row
         }
     }
+
+    /// The row of hooks that work in 0.1.0's form: still on, with a quiet line and an Update button.
+    private static func outdatedRow(_ row: HookRowModel) -> HookRowModel {
+        var row = row
+        row.status = outdatedStatus
+        row.level = .secondary
+        row.offersUpdate = true
+        return row
+    }
+
+    static let outdatedStatus = "Update available: protects against a deleted Bellhop"
 
     static func hookActivity(agent: HookAgent, _ state: SystemSettingsState, received: Bool) -> String? {
         guard state.command(for: agent) == nil else { return nil }
@@ -379,6 +407,12 @@ enum SystemRows {
         modifierGlyphs(modifiers).map(\.glyph) + [keyName(keyCode)]
     }
 
+    /// The line under the shortcuts when Open island could not be registered, named and worded like the
+    /// waiting shortcut's own "is unavailable" line. Carbon's refusal does not say why, so it only suggests another app.
+    static func openIslandUnavailableLine(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
+        "\(hotKeyAccessibilityLabel(keyCode: keyCode, modifiers: modifiers)) is unavailable. Another app may be using it."
+    }
+
     /// What VoiceOver reads for the caps: `Control Option B`.
     static func hotKeyAccessibilityLabel(keyCode: UInt32 = HotKey.keyCode, modifiers: UInt32 = HotKey.modifiers) -> String {
         (modifierGlyphs(modifiers).map(\.name) + [keyName(keyCode)]).joined(separator: " ")
@@ -422,6 +456,9 @@ extension SystemSettingsState {
     /// Claude's install is running.
     static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active,
                                              running: [.claude: .installing])
+    /// Both agents' hooks are in 0.1.0's form: working, with an Update on each.
+    static let outdated = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active,
+                                              claudeOutdated: true, codexOutdated: true)
     /// Claude's last update failed on a full install, so its switch stays on.
     static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active)
 }

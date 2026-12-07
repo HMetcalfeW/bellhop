@@ -20,6 +20,7 @@ enum IslandTarget: Hashable {
     case resumeClosedSession  // reopens a live Codex row whose terminal is gone, in Terminal
     case automationSettings
     case dismissJumpRecovery
+    case notice(NoticeAction)  // the button on a status notice
 
     var isJumpRecoveryAction: Bool {
         self == .retryJump || self == .resumeClosedSession || self == .automationSettings || self == .dismissJumpRecovery
@@ -38,7 +39,7 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .resume, .showMore, .historyToggle, .dismiss: true
-        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask: false
+        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice: false
         case .settings(let action): action.inList
         }
     }

@@ -6,7 +6,7 @@ import SwiftUI
 
 /// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
 enum Opener: String {
-    case click, hover, hotKey, peek, jumpRecovery
+    case click, hover, hotKey, peek, jumpRecovery, notice
 }
 
 final class IslandPanel: NSPanel {
@@ -57,7 +57,17 @@ final class IslandPanel: NSPanel {
     private(set) var keyRequests = 0
     /// Tests turn this off so a headless run never puts the panel on screen.
     var ordersFront = true
-    override func orderFrontRegardless() { if ordersFront { super.orderFrontRegardless() } }
+    /// The last ordering asked of the panel, so tests can tell "stays up" from "taken down".
+    private(set) var lastOrdering: Ordering?
+    enum Ordering { case front, out }
+    override func orderFrontRegardless() {
+        lastOrdering = .front
+        if ordersFront { super.orderFrontRegardless() }
+    }
+    override func orderOut(_ sender: Any?) {
+        lastOrdering = .out
+        super.orderOut(sender)
+    }
     override func makeKey() {
         keyRequests += 1
         super.makeKey()
@@ -144,6 +154,11 @@ final class IslandHostingView: NSHostingView<AnyView> {
     }
 }
 
+/// A weak reference that may cross into a @Sendable closure; it is only read on the main queue.
+private struct WeakController: @unchecked Sendable {
+    weak var value: IslandController?
+}
+
 final class IslandController: NSObject {
     let store: SessionStore
     let history: HistoryStore
@@ -188,6 +203,12 @@ final class IslandController: NSObject {
     }
     /// Looks up open pull requests with gh. Nil in tests and snapshots; `App` builds the live one.
     var pullRequests: PullRequestWatcher?
+    /// Starts the updated copy and quits this one. Nil until `App` wires the live one, so no test relaunches anything.
+    var restartApp: (() -> Void)?
+    /// Tries to bind the event socket again. Nil until `App` wires it.
+    var retryEventSocket: (() -> Void)?
+    /// Compares this process with the bundle on disk. Nil when the app is not running from a bundle.
+    var updateWatch: UpdateWatch?
     /// Ends the app. Tests replace it.
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
@@ -208,7 +229,26 @@ final class IslandController: NSObject {
     static var systemPointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// Where the pointer is, in screen coordinates. Tests replace it.
     var pointerLocation: () -> NSPoint = IslandController.systemPointer
-    var layoutScreens: () -> (screens: [NSScreen], main: NSScreen?) = { (NSScreen.screens, NSScreen.main) }
+    /// The displays macOS reports. The test target swaps this so a run never depends on the machine's screens.
+    static var systemDisplays: () -> [DisplayInfo] = { NSScreen.screens.map(DisplayInfo.init) }
+    /// The displays the island lays itself out against. Tests replace it.
+    var layoutScreens: () -> [DisplayInfo] = IslandController.systemDisplays
+    /// Makes the menu bar item for a display without a notch; the argument is its click handler.
+    /// Tests replace it so no run adds an item to the real menu bar.
+    var makeStatusItem: (@escaping (Bool) -> Void) -> StatusItemPresenting = { StatusBarItem(onClick: $0) }
+    /// How the island is presented on the display it lives on.
+    private(set) var presentation = Presentation.notch
+    /// The menu bar item; present only while the presentation is `.statusItem`.
+    private(set) var statusItem: StatusItemPresenting?
+    /// Set by `show()`: only the live app adds a menu bar item. Tests turn it on with a fake item.
+    var showsStatusItem = false
+    private var statusEpoch = 0
+    private var statusTimer: Timer?
+    private var hideWork: DispatchWorkItem?
+    /// Runs the delayed hide of the panel under the menu bar item. Tests replace it to fire the hide without waiting.
+    var scheduleHide: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     /// The panel, once `buildWindow()` has run.
     var islandPanel: IslandPanel? { panel }
 
@@ -295,7 +335,9 @@ final class IslandController: NSObject {
         warmUsage()
         codexHooks.refresh()
         buildWindow()
-        panel.orderFrontRegardless()
+        showsStatusItem = true
+        layout()
+        if presentation == .notch { panel.orderFrontRegardless() }
         installMonitors()
 
         NotificationCenter.default.addObserver(
@@ -355,7 +397,8 @@ final class IslandController: NSObject {
         codexHooks.onChange = { [weak self] in
             guard let self else { return }
             let state = self.codexHooks.state
-            self.settingsModel?.updateSystem { $0.codex = state }
+            let outdated = self.codexHooks.outdated
+            self.settingsModel?.updateSystem { $0.codex = state; $0.codexOutdated = outdated }
         }
         codexHooks.onFinish = { [weak self] in
             self?.settingsModel?.updateSystem { $0.running[.codex] = nil }
@@ -409,33 +452,113 @@ final class IslandController: NSObject {
 
     // MARK: Geometry
 
-    @objc private func screensChanged() { layout() }
+    @objc func screensChanged() { layout() }
 
     /// The panel is created at one size and never resized; only a screen change moves it.
     private func layout() {
-        let (screens, main) = layoutScreens()
-        guard let screen = screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? main ?? screens.first else { return }
-        let f = screen.frame
-        if screen.safeAreaInsets.top > 0,
-           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-            let width = f.width - left.width - right.width
-            ui.notch = CGSize(width: width, height: screen.safeAreaInsets.top)
-            ui.hasNotch = true
-            centerX = f.minX + left.width + width / 2
-        } else {
-            // No notch (external display): draw a slim pill of menu-bar height.
-            ui.notch = CGSize(width: 180, height: max(24, f.maxY - screen.visibleFrame.maxY))
-            ui.hasNotch = false
-            centerX = f.midX
-        }
-        screenTop = f.maxY
-        let size = Metrics.panelSize(notch: ui.notch)
-        panel.setFrame(
-            NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height),
-            display: true
-        )
+        let displays = layoutScreens()
+        // No display at all (every one asleep or unplugged): keep where the island is.
+        guard let index = DisplayGeometry.chooseScreen(screens: displays) else { return }
+        let placement = DisplayGeometry.placement(on: displays[index])
+        ui.notch = placement.notch
+        ui.hasNotch = placement.hasNotch
+        centerX = placement.centerX
+        screenTop = placement.top
+        applyPresentation(placement.presentation)
+        positionPanel()
         syncFrame(for: ui.mode)
+        updatePanelVisibility(for: ui.mode)
         refreshPointer()
+    }
+
+    /// Where the panel goes: under the menu bar item when there is one, else on the placement.
+    private func positionPanel() {
+        let size = Metrics.panelSize(notch: ui.notch)
+        var frame = NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height)
+        if presentation == .statusItem, let anchor = statusItem?.anchorFrame,
+           let under = DisplayGeometry.anchoredFrame(anchor: anchor, panel: size,
+                                                     bodyWidth: frameSize.width > 0 ? frameSize.width : Metrics.expandedWidth + 2 * Metrics.ear(.expanded),
+                                                     displays: layoutScreens()) {
+            frame = under
+        }
+        panel.setFrame(frame, display: true)
+    }
+
+    /// Switches between the notch island and the menu bar item as displays come and go.
+    private func applyPresentation(_ new: Presentation) {
+        let old = presentation
+        presentation = new
+        guard showsStatusItem else { return }
+        switch new {
+        case .statusItem:
+            guard statusItem == nil else { return }
+            statusItem = makeStatusItem { [weak self] secondary in self?.statusItemClicked(secondary: secondary) }
+            statusItem?.setHighlighted(ui.mode != .collapsed)
+            trackStatusItem()
+            statusTimer = Timer.scheduledTimer(withTimeInterval: Motion.quietCheck, repeats: true) { [weak self] _ in
+                self?.refreshStatusItem()
+            }
+        case .notch:
+            statusEpoch += 1
+            statusTimer?.invalidate()
+            statusTimer = nil
+            statusItem?.remove()
+            statusItem = nil
+            if old == .statusItem {
+                hideWork?.cancel()
+                hideWork = nil
+                panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    /// Redraws the menu bar item whenever the sessions change.
+    private func trackStatusItem() {
+        statusEpoch += 1
+        let epoch = statusEpoch
+        // The change handler is @Sendable; it only hops to the main queue, where the controller lives.
+        let weakSelf = WeakController(value: self)
+        let sessions = withObservationTracking { store.ordered } onChange: {
+            DispatchQueue.main.async {
+                guard let self = weakSelf.value, self.statusEpoch == epoch else { return }
+                self.trackStatusItem()
+            }
+        }
+        statusItem?.update(StatusItemContent.make(sessions, now: Date()))
+    }
+
+    private func refreshStatusItem() {
+        statusItem?.update(StatusItemContent.make(store.ordered, now: Date()))
+    }
+
+    /// With the menu bar item the panel exists on screen only while the island is open or peeking.
+    /// Closing lets the close animation finish before the panel goes.
+    private func updatePanelVisibility(for mode: IslandMode) {
+        guard presentation == .statusItem, let panel else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        if mode != .collapsed {
+            positionPanel()
+            panel.orderFrontRegardless()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.presentation == .statusItem, self.ui.mode == .collapsed else { return }
+            self.panel.orderOut(nil)
+        }
+        hideWork = work
+        scheduleHide(Motion.statusItemHideDelay, work)
+    }
+
+    /// A click on the menu bar item opens or closes the island under it; a right click shows the menu.
+    func statusItemClicked(secondary: Bool) {
+        if secondary {
+            present(makeMenu(), using: presentSettingsMenu ?? { [weak self] in self?.statusItem?.popUp($0) })
+            return
+        }
+        triggerTime = now
+        let target: IslandMode = ui.mode == .expanded && recoveryPresentation != .passive ? .collapsed : .expanded
+        set(target, opener: .click)
     }
 
     /// Records the frame and effective mode for `mode` from `Metrics`, without waiting for the view.
@@ -596,6 +719,8 @@ final class IslandController: NSObject {
             }
             if ui.editorOpen { leaveHeld = true }
             if ui.editorOpen { clearJumpRecovery() } else { set(.collapsed) }
+        case .notice(let action):
+            performNotice(action)
         case .dismissJumpRecovery:
             clearJumpRecovery()
             if recoveryPresentation == .passive { set(.collapsed) }
@@ -611,7 +736,9 @@ final class IslandController: NSObject {
 
     private func pointer(_ p: CGPoint?) {
         let t = now
-        let inside = p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false
+        // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
+        let hidden = presentation == .statusItem && shown == .collapsed
+        let inside = !hidden && (p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false)
         let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
@@ -652,7 +779,7 @@ final class IslandController: NSObject {
         let timer = hover.sample(
             at: t, point: point,
             inside: collapsed && ui.hovering,
-            eligible: collapsed && Prefs.hoverOpen,
+            eligible: collapsed && Prefs.hoverOpen && presentation == .notch,
             pinnedTop: (point?.y ?? .infinity) <= Motion.topPin
         )
         switch timer {
@@ -673,7 +800,7 @@ final class IslandController: NSObject {
             guard let self else { return }
             self.openWork = nil
             let fired = self.now
-            guard self.ui.mode == .collapsed, Prefs.hoverOpen, self.hover.shouldOpen(at: max(fired, deadline)) else { return }
+            guard self.ui.mode == .collapsed, self.presentation == .notch, Prefs.hoverOpen, self.hover.shouldOpen(at: max(fired, deadline)) else { return }
             self.triggerTime = fired
             self.set(.expanded, opener: .hover)
         }
@@ -691,7 +818,7 @@ final class IslandController: NSObject {
         let previous = ui.mode
         let wasPassive = recoveryPresentation == .passive
         if mode != .peek || wasPassive {
-            recoveryPresentation = opener == .jumpRecovery ? .passive : nil
+            recoveryPresentation = opener == .jumpRecovery || opener == .notice ? .passive : nil
         }
         // A peek that replaces the passive notice ends it: it must not come back when the peek opens.
         if mode == .peek, wasPassive { ui.jumpRecovery = nil }
@@ -709,6 +836,7 @@ final class IslandController: NSObject {
         }
         if mode == .expanded && previous != .expanded {
             history.refresh()
+            checkForUpdate(announce: false)  // before the frame is measured: a notice adds a row
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
@@ -725,6 +853,8 @@ final class IslandController: NSObject {
         } else if mode != previous || opener == .peek {
             openedAt = now
         }
+        updatePanelVisibility(for: mode)
+        statusItem?.setHighlighted(mode != .collapsed)
         updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
         // Starts the re-arm clock at once for a pointer that is already outside.
@@ -742,7 +872,8 @@ final class IslandController: NSObject {
         if mode == .collapsed {
             guard panel.keyAllowed || panel.isKeyWindow else { return }
             panel.keyAllowed = false
-            // Ordering out and back in gives key to the active app's window again.
+            // Ordering out and back in gives key to the active app's window again. With the menu bar
+            // item the panel stays up for the close animation; `hideWork` takes it down after.
             panel.orderOut(nil)
             panel.orderFrontRegardless()
         } else if mode != previous || wasPassive {
@@ -797,6 +928,57 @@ final class IslandController: NSObject {
         }
         collapseWork = work
         scheduleClose(delay, work)
+    }
+
+    // MARK: Status notices
+
+    /// Shows a notice. The first time it appears while the island is closed, the island opens
+    /// itself for the passive dwell, once; the dot stays until the notice is cleared.
+    func raiseNotice(_ notice: StatusNotice, announce: Bool = true) {
+        let isNew = ui.notices.raise(notice)
+        syncFrame(for: ui.mode)
+        guard isNew, announce, ui.mode == .collapsed else { return }
+        set(.expanded, opener: .notice)
+    }
+
+    func clearNotice(_ kind: StatusNotice.Kind) {
+        guard ui.notices.contains(kind) else { return }
+        ui.notices.clear(kind)
+        syncFrame(for: ui.mode)
+    }
+
+    /// Re-reads the bundle on disk. Called as the island opens and by the app's timer.
+    func checkForUpdate(announce: Bool = true) {
+        guard let updateWatch else { return }
+        if let notice = updateWatch.notice() {
+            raiseNotice(notice, announce: announce)
+        } else {
+            clearNotice(.restartAfterUpdate)
+        }
+    }
+
+    /// Runs one attempt to bind the event socket (replaying the spool when it works) and keeps its notice in step.
+    func attemptEventSocket(_ start: () throws -> Void) {
+        eventSocketResult(EventSocket.bind(start, replaying: store))
+    }
+
+    /// The outcome of a bind: nil clears the notice, a failure raises it.
+    func eventSocketResult(_ failure: Error?) {
+        guard let failure else { return clearNotice(.eventSocketFailed) }
+        NSLog("Bellhop: could not listen on \(Paths.socket): \(failure)")
+        raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
+    }
+
+    private func performNotice(_ action: NoticeAction) {
+        guard !ui.settingsOpen else { return }
+        switch action {
+        case .restart:
+            guard ui.notices.contains(.restartAfterUpdate) else { return }
+            restartApp?()
+        case .retrySocket:
+            guard ui.notices.contains(.eventSocketFailed) else { return }
+            retryEventSocket?()
+        }
     }
 
     // MARK: Session transitions
@@ -999,6 +1181,11 @@ final class IslandController: NSObject {
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
+        // Another app may have let go of the shortcut since launch.
+        if model.route == .general, before != .general, let retry = general.retryShortcuts {
+            let shortcuts = retry()
+            model.updateSystem { $0.shortcuts = shortcuts }
+        }
         if model.route != before || model.pageHeight != oldPageHeight {
             settingsRouteChangedAt = now
             panel?.makeFirstResponder(nil)
@@ -1132,6 +1319,7 @@ final class IslandController: NSObject {
             self.claudeHookStatus = ClaudeHookStatus(output: output, exitCode: code, previous: self.claudeHookStatus)
             self.settingsModel?.updateSystem {
                 $0.claude = self.claudeHookStatus
+                $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
                 if ends { $0.running[.claude] = nil }
             }
         }
@@ -1353,7 +1541,8 @@ final class IslandController: NSObject {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        var rows = Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
+        var rows = ui.notices.targets  // above the list, so first
+        rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
         if !hist.isEmpty { rows.append(.historyToggle) }
         if sessions.isEmpty { rows.append(EmptyLine.hooksTarget) }
         if ui.historyOpen {
@@ -1689,6 +1878,9 @@ struct GeneralControls {
     var githubCLIFound: () -> Bool
     var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
     var setWaitingShortcut: (WaitingShortcut) -> ShortcutSettings = { ShortcutSettings(waiting: $0) }
+    /// Registers the shortcuts again and returns how that went. General calls it as it opens, since
+    /// another app may have let go of a shortcut since launch. Nil in tests and snapshots.
+    var retryShortcuts: (() -> ShortcutSettings)?
     var showCodexUsage: () -> Bool = { true }
     var setShowCodexUsage: (Bool) -> Void = { _ in }
 

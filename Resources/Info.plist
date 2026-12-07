@@ -28,5 +28,15 @@
 	<string>Bellhop asks your terminal to bring the right tab forward when you click a session.</string>
 	<key>NSAppleMusicUsageDescription</key>
 	<string>Bellhop lists your songs so you can pick one as an alert sound. Nothing leaves your Mac until you pick a song.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Bellhop reads the Git branch and open pull request of projects in your Documents folder to label sessions.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Bellhop reads the Git branch and open pull request of projects on your Desktop to label sessions.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Bellhop reads the Git branch and open pull request of projects in your Downloads folder to label sessions.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Bellhop reads the Git branch and open pull request of projects on external drives to label sessions.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Bellhop reads the Git branch and open pull request of projects on network volumes to label sessions.</string>
 </dict>
 </plist>

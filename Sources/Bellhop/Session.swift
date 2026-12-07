@@ -82,19 +82,37 @@ struct PendingSubagent: Equatable {
 }
 
 private struct AttentionTool: Hashable {
+    /// Fields only some permission requests carry. Codex adds its `description` (the model's justification)
+    /// to the request's `tool_input`, so the request never equals the PreToolUse or PostToolUse input.
+    private static let requestOnlyKeys: Set<String> = ["description"]
+
     var id: String?
     let name: String
     let inputDigest: String?
+    /// The input without `requestOnlyKeys`.
+    let coreDigest: String?
+    /// The input itself carries a request-only key. Claude's tool events do (Bash, Agent), so its
+    /// requests compare whole; only a tool event without the key lets the request's copy be ignored.
+    let hasRequestOnlyKeys: Bool
+    let isRequest: Bool
 
-    init(_ event: [String: Any]) {
+    init(_ event: [String: Any], isRequest: Bool = false) {
         id = (event["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         name = event["tool_name"] as? String ?? ""
-        inputDigest = (event["tool_input"] as? [String: Any]).flatMap(canonicalDigest)
+        let input = event["tool_input"] as? [String: Any]
+        inputDigest = input.flatMap(canonicalDigest)
+        coreDigest = input.flatMap { canonicalDigest($0.filter { !Self.requestOnlyKeys.contains($0.key) }) }
+        hasRequestOnlyKeys = input?.keys.contains { Self.requestOnlyKeys.contains($0) } == true
+        self.isRequest = isRequest
     }
 
     func matchesInput(of other: AttentionTool) -> Bool {
-        (name.isEmpty || other.name.isEmpty || name == other.name)
-            && (inputDigest == nil || other.inputDigest == nil || inputDigest == other.inputDigest)
+        let toolSide = isRequest ? other : self
+        let ignoreRequestKeys = isRequest != other.isRequest && !toolSide.hasRequestOnlyKeys
+        let mine = ignoreRequestKeys ? coreDigest : inputDigest
+        let theirs = ignoreRequestKeys ? other.coreDigest : other.inputDigest
+        return (name.isEmpty || other.name.isEmpty || name == other.name)
+            && (mine == nil || theirs == nil || mine == theirs)
     }
 }
 
@@ -147,6 +165,10 @@ struct AgentSession: Identifiable, Equatable {
     var jumpMetadataPending = false
     var pid: Int32 = 0
     var tty: String?
+    /// `pid` and `tty` are the Codex TUI's own, bound by a sweep of the process table rather than
+    /// reported by a hook. The session is still tracked as a TUI session (see `Liveness.tracksTUI`),
+    /// and a hook from the shared daemon does not overwrite them.
+    var tuiBound = false
     var env: [String: String] = [:]
     /// Outstanding requests take priority, then the main thread and running subagents.
     var phase: Phase = .idle
@@ -600,7 +622,7 @@ extension AgentSession {
                                              from agentID: String?, at ts: Date) -> Bool {
         // Hooks can share a timestamp. Within a tie, apply state changes in delivery order.
         guard ts >= resetTime(for: agentID) else { return false }
-        let tool = AttentionTool(event)
+        let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
         if name == "PostToolUse" || name == "PostToolUseFailure" {
             finishRequest(tool, from: agentID, at: ts)
             return true
