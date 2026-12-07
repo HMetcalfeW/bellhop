@@ -13,6 +13,10 @@ enum TestEnv {
         SettingsServices.previewsDirectory = dir.appendingPathComponent("previews", isDirectory: true)
         // Never the machine's real cursor: one over the island would hover a row and change the result.
         IslandController.systemPointer = { NSPoint(x: -5000, y: -5000) }
+        // Never the machine's real screens: a notch laptop, so no test adds a menu bar item or moves with the monitor.
+        IslandController.systemDisplays = { [DisplayInfo(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982), visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
+            safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)] }
         return dir
     }()
 }

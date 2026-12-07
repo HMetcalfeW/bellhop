@@ -138,6 +138,7 @@ enum Snapshot {
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
             writeSettingsShots(out)
+            writeStatusItemShots(out, full: full, recent: recent)
             print("Wrote snapshots to \(out.path)")
         }
     }
