@@ -293,10 +293,11 @@ An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 
 and must start with something other than a dash. The usual harness permissions apply.
 
 The usage readings show remaining capacity, reset time when reported, and the age of the
-reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, choose
-**Enable** on the Claude usage row and start a new interactive Claude session. Bellhop preserves
-an existing custom status line. A stale or missing reading leaves either harness available to
-launch.
+reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
+**Settings → General → Show Claude usage** and start a new interactive Claude session. Bellhop
+leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
+hides or shows Codex's line. The usage strip appears only for the agents switched on that have a
+reading. A stale or missing reading leaves either harness available to launch.
 
 ## How it works
 

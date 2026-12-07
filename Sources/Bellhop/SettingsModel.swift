@@ -47,6 +47,8 @@ enum SettingsEffect: Equatable {
     case refreshHookStatus   // settings became visible: read both agents' hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
+    case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
+    case setShowCodexUsage(Bool)   // a display preference only
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
     case protectPhonePairing(Bool)
     case quit
@@ -343,7 +345,8 @@ final class SettingsModel {
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .openRepository, .quit:
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .toggleClaudeUsage, .toggleCodexUsage, .openRepository, .quit:
             menu(a)
         }
     }
@@ -674,6 +677,16 @@ extension SettingsModel {
             guard route == .general, system.githubCLIFound else { return }
             system.showPullRequests.toggle()
             effect(.setShowPullRequests(system.showPullRequests))
+        case .toggleClaudeUsage:
+            // The switch shows what is installed, so it moves when the answer arrives, not on the click.
+            guard route == .general, !system.claudeUsageBusy, let status = system.claudeUsage else { return }
+            system.claudeUsageBusy = true
+            system.claudeUsageError = nil
+            effect(.setClaudeUsage(status != .installed))
+        case .toggleCodexUsage:
+            guard route == .general else { return }
+            system.showCodexUsage.toggle()
+            effect(.setShowCodexUsage(system.showCodexUsage))
         case .openRepository:
             guard route == .about else { return }
             effect(.openRepository)
@@ -763,6 +776,7 @@ extension SettingsModel {
         case .hooks: HookAgent.allCases.map { .toggleHook($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
+                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
         case .about: [.openRepository, .quit]
         case .phone, .phonePairing, .phoneSubscription, .phoneAlerts:
             phone.keyActions(for: route).map(SettingsAction.phone)
@@ -1589,7 +1603,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
-    case general, about
+    case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
+         generalUsageChecking = "general-usage-checking", about
 
     var fileName: String { "settings-\(rawValue)" }
 
@@ -1597,7 +1612,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone: .hooks
-        case .general: .general
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .general
         case .about: .about
         }
     }
@@ -1609,7 +1624,15 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksRunning: .running
         case .hooksNone: .nothingInstalled
         case .general:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed; return s }()
+        case .generalUsageOff:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .absent
+              s.showCodexUsage = false; return s }()
+        case .generalUsageChecking:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
+        case .generalUsageError:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
+              s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
         case .root, .rootHover, .hooks, .hooksConfirm, .about: .healthy
         }
     }
@@ -1621,7 +1644,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)
-        case .general: .toggleHoverOpen
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking: .toggleHoverOpen
         case .about: .openRepository
         default: nil
         }

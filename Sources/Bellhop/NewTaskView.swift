@@ -16,6 +16,13 @@ enum UsageLabel {
         return Window(remaining: "\(durationLabel(limit.minutes)) \(percent) left", reset: reset)
     }
 
+    /// Whether a tile says "More headroom": this agent has at least 15 points more left than the other.
+    /// An agent that is switched off, or has no fresh reading, takes no part in the comparison.
+    static func hasMoreHeadroom(own: Double?, other: Double?, ownShown: Bool, otherShown: Bool) -> Bool {
+        guard ownShown, otherShown, let own, let other else { return false }
+        return own - other >= 15
+    }
+
     static func detail(_ summary: UsageSummary, now: Date) -> String {
         let age = summary.seenAt.map { duration(now.timeIntervalSince($0)) + " ago" } ?? ""
         switch summary.status {
@@ -42,73 +49,55 @@ enum UsageLabel {
 }
 
 struct UsageStrip: View {
-    static let height: CGFloat = 57
+    static let lineHeight: CGFloat = 28
+    /// The tallest strip: a hairline and one line for each agent.
+    static let height = height(lines: TaskHarness.allCases.count)
     let usage: TaskUsage
     let now: Date
-    let ui: IslandUI
+
+    /// The strip's height for that many lines; no lines, no strip.
+    static func height(lines: Int) -> CGFloat { lines == 0 ? 0 : 1 + CGFloat(lines) * lineHeight }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Hairline(leading: 0, trailing: 0)
-            ForEach(TaskHarness.allCases, id: \.self) { harness in
-                let summary = usage.summary(for: harness, now: now)
-                HStack(spacing: 8) {
-                    Text(harness.name)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.text1)
-                        .frame(width: 40, alignment: .leading)
-                    if summary.reportedLimit {
-                        Text("Rate limit reported").foregroundStyle(Phase.error.tint)
-                    } else {
-                        ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
-                            let label = UsageLabel.window(limit, now: now)
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(label.remaining)
-                                    .foregroundStyle(limit.used >= 100 ? Phase.error.tint : limit.used >= 80 ? Phase.attention.tint
-                                                     : Theme.text2.color(increased: false))
-                                Text(label.reset).foregroundStyle(Theme.text3)
-                            }
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(label.full)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if harness == .claude { claudeControl }
-                    Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
-                }
-                .font(Theme.mono(10))
-                .lineLimit(1)
-                .frame(height: 28)
+        let lines = usage.stripLines(now: now)
+        if !lines.isEmpty {
+            VStack(spacing: 0) {
+                Hairline(leading: 0, trailing: 0)
+                ForEach(lines, id: \.self) { line($0) }
             }
+            .padding(.horizontal, 20)
+            .frame(height: Self.height(lines: lines.count))
         }
-        .padding(.horizontal, 20)
-        .frame(height: Self.height)
     }
 
-    @ViewBuilder private var claudeControl: some View {
-        let target = IslandTarget.newTask(.toggleClaudeUsage)
-        if let state = usage.claudeStatus {
-            switch state {
-            case .absent, .installed:
-                if usage.changingClaude {
-                    Text("Updating Claude…").foregroundStyle(Theme.text3)
-                } else {
-                    let title = state == .absent ? "Enable Claude limits" : "Disable Claude limits"
-                    Text(state == .absent ? "Enable" : "Disable")
-                        .foregroundStyle(Theme.text1)
-                        .padding(.horizontal, 6)
-                        .frame(height: 23)
-                        .background(HoverFill(hot: ui.hovered == target, radius: 5))
-                        .accessibilityLabel(title)
-                        .help(title)
-                        .islandTarget(target)
+    private func line(_ harness: TaskHarness) -> some View {
+        let summary = usage.summary(for: harness, now: now)
+        return HStack(spacing: 8) {
+            Text(harness.name)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.text1)
+                .frame(width: 40, alignment: .leading)
+            if summary.reportedLimit {
+                Text("Rate limit reported").foregroundStyle(Phase.error.tint)
+            } else {
+                ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
+                    let label = UsageLabel.window(limit, now: now)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(label.remaining)
+                            .foregroundStyle(limit.used >= 100 ? Phase.error.tint : limit.used >= 80 ? Phase.attention.tint
+                                             : Theme.text2.color(increased: false))
+                        Text(label.reset).foregroundStyle(Theme.text3)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(label.full)
                 }
-            case .custom:
-                Text("Custom status line").foregroundStyle(Theme.text3)
-            case .unavailable:
-                Text("Status line unavailable").foregroundStyle(Theme.text3)
             }
+            Spacer(minLength: 0)
+            Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
         }
+        .font(Theme.mono(10))
+        .lineLimit(1)
+        .frame(height: Self.lineHeight)
     }
 }
 
@@ -164,10 +153,11 @@ struct NewTaskView: View {
     }
 
     private func tile(_ harness: TaskHarness) -> some View {
+        let shown = usage.shows(harness)
         let summary = usage.summary(for: harness, now: now)
         let alternate: TaskHarness = harness == .claude ? .codex : .claude
-        let other = usage.summary(for: alternate, now: now).headroom
-        let more = summary.headroom.flatMap { remaining in other.map { remaining - $0 >= 15 } } ?? false
+        let more = UsageLabel.hasMoreHeadroom(own: summary.headroom, other: usage.summary(for: alternate, now: now).headroom,
+                                              ownShown: shown, otherShown: usage.shows(alternate))
         let selected = model.harness == harness
         let target = IslandTarget.newTask(.selectHarness(harness))
         return VStack(alignment: .leading, spacing: 3) {
@@ -179,14 +169,16 @@ struct NewTaskView: View {
                 Spacer(minLength: 0)
                 if more { Text("More headroom").foregroundStyle(Phase.yourTurn.tint) }
             }
-            if summary.reportedLimit {
-                Text("Rate limit reported").foregroundStyle(Phase.error.tint)
-            } else {
-                ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
-                    Text(UsageLabel.window(limit, now: now).full).foregroundStyle(Theme.text2)
+            if shown {
+                if summary.reportedLimit {
+                    Text("Rate limit reported").foregroundStyle(Phase.error.tint)
+                } else {
+                    ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
+                        Text(UsageLabel.window(limit, now: now).full).foregroundStyle(Theme.text2)
+                    }
                 }
+                Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
             }
-            Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
             Spacer(minLength: 0)
         }
         .font(Theme.mono(10))
