@@ -26,10 +26,10 @@ echo "Built $APP"
 
 if [ "${1:-}" = "install" ]; then
   DEST="$HOME/Applications/Bellhop.app"
-  pkill -x Bellhop 2>/dev/null || true
+  scripts/relaunch.sh stop
   mkdir -p "$HOME/Applications"
   rm -rf "$DEST"
   ditto "$APP" "$DEST"
-  open "$DEST"
+  scripts/relaunch.sh start "$DEST"
   echo "Installed and launched $DEST"
 fi

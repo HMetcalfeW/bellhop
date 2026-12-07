@@ -3,6 +3,7 @@
 #   scripts/test.sh            everything
 #   scripts/test.sh unit       Swift tests only
 #   scripts/test.sh hook       scripts/test-hook.sh only
+#   (the full run also covers scripts/test-release.sh and scripts/test-relaunch.sh)
 #
 # With only the Command Line Tools (no Xcode), Swift Testing lives in a private
 # Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
@@ -29,4 +30,5 @@ fi
 
 if [ "$what" = all ]; then
   scripts/test-release.sh
+  scripts/test-relaunch.sh
 fi
