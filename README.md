@@ -16,6 +16,10 @@ Requires macOS 14 or later.
    brew install --cask hmetcalfew/bellhop/bellhop
    ```
 
+   Use the full name as shown: Homebrew 6 and later refuses casks from a tap you have not trusted,
+   and the install command trusts this one. To look first, run
+   `brew trust --cask hmetcalfew/bellhop/bellhop` before `brew info --cask hmetcalfew/bellhop/bellhop`.
+
    Homebrew installs the app and does not start it. The next step is below.
 
 2. Open Bellhop:
