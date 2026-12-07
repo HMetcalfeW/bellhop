@@ -958,6 +958,10 @@ final class IslandController: NSObject {
         case .setShowPullRequests(let on):
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
+        case .setClaudeUsage(let on): setClaudeUsage(on)
+        case .setShowCodexUsage(let on):
+            general.setShowCodexUsage(on)
+            taskUsage.showCodex = on
         case .openRepository: openExternal(AboutInfo.repositoryURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .quit: quitApp()
@@ -984,12 +988,35 @@ final class IslandController: NSObject {
     private func readGeneral() {
         let login = general.loginEnabled(), hover = general.hoverOpen(), history = general.keepHistoryOpen()
         let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
+        let codexUsage = general.showCodexUsage()
+        taskUsage.showCodex = codexUsage
+        readClaudeUsage()
         settingsModel?.updateSystem {
+            $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
             $0.openOnHover = hover
             $0.keepHistoryOpen = history
             $0.showPullRequests = pullRequests
             $0.githubCLIFound = gh
+        }
+    }
+
+    /// Reads what Claude Code's settings hold, so the Usage switch shows the real state.
+    private func readClaudeUsage() {
+        taskUsage.refreshClaudeStatus(force: true) { [weak self] status in
+            self?.settingsModel?.updateSystem { $0.claudeUsage = status }
+        }
+    }
+
+    /// The Usage switch was flipped in the running app: the one place Bellhop edits `~/.claude/settings.json`
+    /// for usage. The switch moves to what the file holds afterwards, and a refusal says why.
+    private func setClaudeUsage(_ on: Bool) {
+        taskUsage.setClaudeStatusLine(install: on) { [weak self] status, succeeded in
+            self?.settingsModel?.updateSystem {
+                $0.claudeUsage = status
+                $0.claudeUsageBusy = false
+                $0.claudeUsageError = succeeded ? nil : SystemRows.claudeUsageError(status: status, installing: on)
+            }
         }
     }
 
@@ -1079,10 +1106,6 @@ final class IslandController: NSObject {
             guard ui.taskUsage != nil, !ui.newTaskOpen else { return }
             setNewTaskOpen(true)
             return
-        case .toggleClaudeUsage:
-            guard !ui.settingsOpen, !ui.newTaskOpen, !ui.finderOpen else { return }
-            taskUsage.toggleClaudeStatusLine()
-            return
         default: break
         }
         guard ui.newTaskOpen else { return }
@@ -1098,7 +1121,7 @@ final class IslandController: NSObject {
                 guard let self, self.ui.newTaskOpen else { return }
                 self.set(.collapsed)
             }
-        case .open, .toggleClaudeUsage: break
+        case .open: break
         }
     }
 
@@ -1509,6 +1532,17 @@ enum Prefs {
         get { UserDefaults.standard.object(forKey: "showPullRequests") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "showPullRequests") }
     }
+
+    /// Whether the island's usage strip shows Codex. On unless switched off, so installs that had the
+    /// strip keep it.
+    static var showCodexUsage: Bool {
+        get { codexUsageShown(in: .standard) }
+        set { UserDefaults.standard.set(newValue, forKey: "showCodexUsage") }
+    }
+
+    static func codexUsageShown(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: "showCodexUsage") as? Bool ?? true
+    }
 }
 
 /// What the General page reads and writes, as closures so a test replaces the login item and the defaults.
@@ -1522,6 +1556,8 @@ struct GeneralControls {
     var showPullRequests: () -> Bool
     var setShowPullRequests: (Bool) -> Void
     var githubCLIFound: () -> Bool
+    var showCodexUsage: () -> Bool = { true }
+    var setShowCodexUsage: (Bool) -> Void = { _ in }
 
     static let live = GeneralControls(
         loginEnabled: { SMAppService.mainApp.status == .enabled },
@@ -1534,7 +1570,9 @@ struct GeneralControls {
         setKeepHistoryOpen: { Prefs.keepHistoryOpen = $0 },
         showPullRequests: { Prefs.showPullRequests },
         setShowPullRequests: { Prefs.showPullRequests = $0 },
-        githubCLIFound: { GitHubCLI.locate() != nil })
+        githubCLIFound: { GitHubCLI.locate() != nil },
+        showCodexUsage: { Prefs.showCodexUsage },
+        setShowCodexUsage: { Prefs.showCodexUsage = $0 })
 }
 
 enum Hooks {

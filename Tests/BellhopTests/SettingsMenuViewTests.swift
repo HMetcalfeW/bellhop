@@ -146,9 +146,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
             #expect(SettingsLayout.height(for: route) == 488)
         }
-        for route in [SettingsRoute.phone, .hooks, .general, .about] {
+        for route in [SettingsRoute.phone, .hooks, .about] {
             #expect(SettingsLayout.height(for: route) == 216)
         }
+        #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General holds the Usage group too")
     }
 
     @Test func soundsNavigationReportsHeightChangesAndPageDirection() {
@@ -359,8 +360,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!log.list.contains(.setShowPullRequests(false)))
     }
 
-    @Test func theGeneralPageStaysTheCompactHeight() {
-        #expect(SettingsLayout.height(for: .general) == 216)
+    @Test func theGeneralPageIsTallerThanTheRootThatLeadsToIt() {
+        #expect(SettingsLayout.general > SettingsLayout.root, "a page is never shorter than its parent")
+        #expect(SettingsLayout.general < SettingsLayout.full)
     }
 
     @Test func aboutAsksToOpenTheRepositoryAndToQuitAndNothingElseDoes() {
@@ -407,7 +409,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
         model.perform(.back)
         model.perform(.openPage(.general))
-        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests])
+        #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleCodexUsage],
+                "Claude's usage switch joins once its status has been read")
+        model.updateSystem { $0.claudeUsage = .absent }
+        #expect(model.keyRows.suffix(2) == [.toggleClaudeUsage, .toggleCodexUsage])
         model.perform(.back)
         model.perform(.openPage(.about))
         #expect(model.keyRows == [.openRepository, .quit])
@@ -1122,7 +1127,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 
-    @Test(arguments: [SettingsMenuDemoState.general, .about])
+    @Test(arguments: [SettingsMenuDemoState.general, .generalUsageOff, .about])
     func generalAndAboutHaveNoHueAtAll(state: SettingsMenuDemoState) async throws {
         let px = try shot(state)
         let found = await px.scan { shot in
@@ -1140,6 +1145,15 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
         #expect(found.isEmpty, "\(state): \(found.prefix(3))")
         #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "\(state): a glyph tile on fillTile")
+    }
+
+    @Test func aUsageErrorHasOnlyItsDotAsHue() async throws {
+        let px = try shot(.generalUsageError)
+        let found = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+        }
+        let xs = found.map(\.x), ys = found.map(\.y)
+        #expect(!found.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one dot")
     }
 
     @Test func aHooksProblemHasOnlyItsDotAsHue() async throws {

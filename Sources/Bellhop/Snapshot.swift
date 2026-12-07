@@ -181,16 +181,19 @@ enum Snapshot {
 
     // MARK: Demo data
 
+    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
+    /// switches are off, so there is no strip.
     private enum UsageDemo: String, CaseIterable {
-        case missing, fresh, stale, enable
+        case fresh, stale, codexOnly = "codex-only", none
     }
 
     private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
+        let claudeOn = demo == .fresh || demo == .stale
         let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
-                              claudeStatus: demo == .enable ? .absent : nil)
-        guard demo == .fresh || demo == .stale else { return usage }
-        let seenAt = now.addingTimeInterval(demo == .fresh ? -120 : -3600)
-        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] {
+                              claudeStatus: claudeOn ? .installed : .absent, showCodex: demo != .none)
+        guard demo != .none else { return usage }
+        let seenAt = now.addingTimeInterval(demo == .stale ? -3600 : -120)
+        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] where claudeOn || harness == .codex {
             let limits = [
                 LimitWindow(minutes: 300, used: used, reset: now.timeIntervalSince1970 + 8700),
                 LimitWindow(minutes: 10_080, used: used / 2, reset: now.timeIntervalSince1970 + 201_600)

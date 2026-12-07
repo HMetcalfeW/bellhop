@@ -293,7 +293,7 @@ enum Metrics {
             let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
                                   historyExpanded: ui.historyExpanded, frozen: ui.frozen)
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
-            let usage = ui.taskUsage == nil ? 0 : UsageStrip.height
+            let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
             return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + usage + footer)
         }
     }
@@ -719,7 +719,7 @@ struct ExpandedView: View {
                 if let recovery = ui.jumpRecovery {
                     JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
                 }
-                if let usage = ui.taskUsage { UsageStrip(usage: usage, now: now, ui: ui) }
+                if let usage = ui.taskUsage { UsageStrip(usage: usage, now: now) }
             }
             Color.clear.frame(height: Metrics.footer)
         }

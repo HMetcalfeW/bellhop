@@ -115,6 +115,15 @@ struct SystemSettingsState: Equatable {
     /// The preference. The row reads on only while it is on and gh was found.
     var showPullRequests = true
     var githubCLIFound = false
+    /// Whether the island shows Codex's usage line. A display preference: there is nothing to install.
+    var showCodexUsage = true
+    /// What Claude Code's `~/.claude/settings.json` holds for the status line, as last read. Nil until
+    /// the first answer. The switch is on only while Bellhop's own status line is installed.
+    var claudeUsage: TaskUsage.ClaudeStatus?
+    /// An install or a removal is running; the switch waits for it.
+    var claudeUsageBusy = false
+    /// Why the last switch did not take, shown under the Usage group until the next try.
+    var claudeUsageError: String?
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
@@ -122,6 +131,8 @@ struct SystemSettingsState: Equatable {
 
     /// What the pull-request row shows: the preference, and gh to carry it out.
     var pullRequestsOn: Bool { showPullRequests && githubCLIFound }
+
+    var claudeUsageOn: Bool { claudeUsage == .installed }
 
     func command(for agent: HookAgent) -> HookCommand? { running[agent] }
 }
@@ -191,6 +202,15 @@ enum AboutInfo {
 // MARK: - Rows and copy
 
 enum SystemRows {
+    static let usageFootnote = "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on."
+
+    /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
+    static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
+        if status == .custom { return "Claude Code already has a status line of its own, so Bellhop left it alone." }
+        return installing ? "Couldn’t add Bellhop’s status line to Claude Code’s settings."
+                          : "Couldn’t remove Bellhop’s status line from Claude Code’s settings."
+    }
+
     // MARK: Root
 
     static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up") -> [RootRow] {

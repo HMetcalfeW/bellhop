@@ -249,7 +249,7 @@ private struct HookQuestionView: View {
 
 // MARK: - General
 
-/// Four switches, then the hot key, which is shown and not editable.
+/// Four switches, the Usage group, then the hot key, which is shown and not editable.
 struct SettingsGeneralPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -264,11 +264,39 @@ struct SettingsGeneralPage: View {
                 switchRow("Show pull requests (uses GitHub CLI)", on: state.pullRequestsOn,
                           action: .togglePullRequests, place: .last, enabled: state.githubCLIFound)
             }
+            usageGroup(state).padding(.top, groupGap)
             VStack(spacing: 0) {
                 hotKeyRow
                 SettingsGroupFooter(text: "Opens and closes the island from any app.")
             }
             .padding(.top, groupGap)
+        }
+    }
+
+    /// Which agents' limits the island shows. Claude's switch is the installed status line, so it
+    /// waits while the file is being read or written. A refusal replaces the footnote, in the same line.
+    private func usageGroup(_ state: SystemSettingsState) -> some View {
+        VStack(spacing: 0) {
+            switchRow("Show Claude usage", on: state.claudeUsageOn, action: .toggleClaudeUsage, place: .first,
+                      enabled: state.claudeUsage != nil && !state.claudeUsageBusy)
+            switchRow("Show Codex usage", on: state.showCodexUsage, action: .toggleCodexUsage, place: .last)
+            if let error = state.claudeUsageError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    SettingsDot(color: SettingsTint.dot(.red))
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text2)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, SettingsGrid.pad)
+                .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.updatesFrequently)
+            } else {
+                SettingsGroupFooter(text: SystemRows.usageFootnote)
+            }
         }
     }
 
