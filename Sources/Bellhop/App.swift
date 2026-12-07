@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 
 @main
 enum BellhopMain {
@@ -21,6 +22,7 @@ enum BellhopMain {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
     let history = HistoryStore()
+    private let usage = TaskUsage()
     private var server: EventServer?
     private var island: IslandController?
     private var hotKey: HotKey?
@@ -34,11 +36,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.register(defaults: ["hoverOpen": true])
 
         Paths.ensure()
+        let launchDirectory = TaskLauncher.directory
+        DispatchQueue.global(qos: .utility).async { TaskLaunch.removeExpired(in: launchDirectory) }
         store.titleLookup = TitleLookup.resolve
         store.detailsLookup = TitleLookup.details
         store.loadSpool()
 
-        let server = EventServer(path: Paths.socket) { [weak self] in self?.store.ingest($0) }
+        let server = EventServer(path: Paths.socket) { [weak self] envelope in
+            self?.usage.receive(envelope)
+            self?.store.ingest(envelope)
+        }
         do {
             try server.start()
         } catch {
@@ -52,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.island?.sessionRemoved(id)
         }
 
-        let island = IslandController(store: store, history: history)
+        let island = IslandController(store: store, history: history, taskUsage: usage)
         island.show()
         self.island = island
 

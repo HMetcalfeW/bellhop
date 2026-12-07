@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import CoreImage
 import SwiftUI
 
@@ -22,6 +23,7 @@ enum Snapshot {
             let recent = HistoryStore(preview: Array(demoHistory().prefix(5)))
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
+            let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
             struct Shot {
                 var name: String
                 var store: SessionStore
@@ -34,6 +36,9 @@ enum Snapshot {
                 var freezeBeforeQuestion = false
                 var recovery: JumpIssue? = nil
                 var recentRecovery = false
+                var finderQuery: String? = nil
+                var newTask = false
+                var usage: UsageDemo? = nil
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -57,7 +62,11 @@ enum Snapshot {
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
-            ]
+                Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
+                Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
+            ] + UsageDemo.allCases.map {
+                Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
+            }
             for shot in shots {
                 let ui = IslandUI()
                 ui.notch = CGSize(width: 200, height: 37)
@@ -67,6 +76,20 @@ enum Snapshot {
                 ui.hooksInstalled = shot.hooks
                 ui.hovered = shot.hover
                 ui.historyOpen = shot.historyOpen
+                if let query = shot.finderQuery {
+                    ui.finderOpen = true
+                    ui.finderQuery = query
+                    ui.newTaskModel = NewTaskModel()
+                }
+                if let demo = shot.usage {
+                    ui.newTaskModel = NewTaskModel()
+                    ui.taskUsage = demoUsage(demo, now: referenceDate)
+                }
+                if shot.newTask {
+                    ui.newTaskOpen = true
+                    ui.newTaskModel = .demo()
+                    ui.taskUsage = demoUsage(.fresh, now: referenceDate)
+                }
                 let sessions = shot.store.ordered
                 if let issue = shot.recovery,
                    let id = shot.recentRecovery ? shot.history.entries.first?.id : sessions.first?.id {
@@ -86,7 +109,8 @@ enum Snapshot {
                 let h = max(90, frame.height + 60)
                 let view = ZStack(alignment: .top) {
                     Backdrop().frame(width: w, height: h)
-                    IslandView(store: shot.store, history: shot.history, ui: ui)
+                    IslandView(store: shot.store, history: shot.history, ui: ui,
+                               referenceDate: shot.newTask || shot.usage != nil ? referenceDate : nil)
                         .frame(width: w, height: h, alignment: .top)
                 }
                 .frame(width: w, height: h)
@@ -152,6 +176,25 @@ enum Snapshot {
     }
 
     // MARK: Demo data
+
+    private enum UsageDemo: String, CaseIterable {
+        case missing, fresh, stale, enable
+    }
+
+    private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
+        let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
+                              claudeStatus: demo == .enable ? .absent : nil)
+        guard demo == .fresh || demo == .stale else { return usage }
+        let seenAt = now.addingTimeInterval(demo == .fresh ? -120 : -3600)
+        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] {
+            let limits = [
+                LimitWindow(minutes: 300, used: used, reset: now.timeIntervalSince1970 + 8700),
+                LimitWindow(minutes: 10_080, used: used / 2, reset: now.timeIntervalSince1970 + 201_600)
+            ].compactMap { $0 }
+            usage.record(UsageReading(windows: limits, seenAt: seenAt), for: harness)
+        }
+        return usage
+    }
 
     /// Where the demo sessions live. Only `site` is a repository, so its branch shows.
     static var demoRoot: URL {

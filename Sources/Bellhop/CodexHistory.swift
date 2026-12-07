@@ -41,14 +41,14 @@ enum CodexHistory {
     private static let columnsSQL = "PRAGMA table_info(threads)"
     private static let titleSQL = "SELECT name, title FROM threads WHERE id = ? LIMIT 1"
 
-    /// `model` and `rollout_path` are read only when the columns exist, so an older database
-    /// still lists its threads.
+    /// Optional columns are read only when they exist, so an older database still lists its threads.
     private static func listSQL(_ columns: Set<String>) -> String {
         let model = columns.contains("model") ? "model" : "NULL"
         let rollout = columns.contains("rollout_path") ? "rollout_path" : "NULL"
+        let branch = columns.contains("git_branch") ? "git_branch" : "NULL"
         return """
         SELECT id, name, title, first_user_message, cwd, COALESCE(updated_at_ms, updated_at * 1000), \
-        \(model), \(rollout) \
+        \(model), \(rollout), \(branch) \
         FROM threads WHERE archived = 0 ORDER BY 6 DESC LIMIT ?
         """
     }
@@ -72,10 +72,11 @@ enum CodexHistory {
             else { return nil }
             let ms = sqlite3_column_double(stmt, 5)
             let originator = rolloutOriginator(path: text(stmt, 7))
+            let branch = text(stmt, 8)
             return HistoryEntry(id: id, agent: agent, cwd: text(stmt, 4), title: AgentSession.clean(raw),
                                 lastActive: Date(timeIntervalSince1970: ms / 1000),
                                 origin: CodexOrigin(originator: originator), originator: originator,
-                                model: blank(text(stmt, 6)) ? nil : text(stmt, 6))
+                                model: blank(text(stmt, 6)) ? nil : text(stmt, 6), branch: blank(branch) ? nil : branch)
         }
     }
 

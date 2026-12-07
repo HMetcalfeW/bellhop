@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 enum KeyAction: Equatable {
     case none
     case close
+    case find
     /// Move the highlight by one row: -1 up, +1 down.
     case move(Int)
     /// Perform the highlighted row.
@@ -30,9 +31,12 @@ enum KeyPolicy {
     static let delete = 51  // the key labelled delete or backspace
     static let forwardDelete = 117
 
-    static func action(keyCode: Int, characters: String?) -> KeyAction {
+    static func action(keyCode: Int, characters: String?, modifiers: NSEvent.ModifierFlags = []) -> KeyAction {
+        let held = modifiers.intersection([.command, .shift, .option, .control])
+        if held == .command, characters?.lowercased() == "f" { return .find }
+        if keyCode == escape { return .close }
+        guard held.isEmpty else { return .none }
         switch keyCode {
-        case escape: return .close
         case up: return .move(-1)
         case down: return .move(1)
         case returnKey, enterKey: return .activate
@@ -68,15 +72,6 @@ enum KeyPolicy {
     /// The hot key toggles: an expanded island closes, anything else opens fully.
     static func hotKeyTarget(from mode: IslandMode) -> IslandMode {
         mode == .expanded ? .collapsed : .expanded
-    }
-
-    /// Whether a target is a row the keyboard can reach (the header, gear and notch are not).
-    static func isRow(_ t: IslandTarget) -> Bool {
-        switch t {
-        case .jump, .resume, .installHooks, .showMore, .historyToggle, .retryJump, .resumeClosedSession,
-             .automationSettings, .dismissJumpRecovery: true
-        case .open, .settings, .dismiss: false
-        }
     }
 
     /// The nth live row's target, or nil when there are fewer rows than that.

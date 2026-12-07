@@ -34,8 +34,8 @@ at a glance:
   and branch show only where they differ between rows. Each row leads with the agent's own icon
   (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
   a permission prompt the exact command, and running subagents and background shells sit on
-  one line under the row. **Recent** lists past sessions, newest first; **Show more** lists
-  twenty.
+  one line under the row. **Recent** lists past sessions, newest first. **Show more** reveals
+  the rest of the cached history.
 
 ![peek](docs/screens/2-peek-question.png)
 
@@ -159,8 +159,8 @@ What is sent to Apple, and when. Typing in the search field sends nothing; press
 the search term to `itunes.apple.com`, with fixed parameters and no identifiers. Choosing a song
 from your library uses its own file when Bellhop can read it; when it cannot, the song's title
 and artist go to the same search to find the matching preview. Choosing a result downloads its
-preview from Apple. Nothing else leaves the Mac, and your Music
-library is never uploaded. "Listen on Apple Music" opens the song's page in `music.apple.com` in
+preview from Apple. Your Music library stays on the Mac.
+"Listen on Apple Music" opens the song's page in `music.apple.com` in
 your browser; Bellhop opens no other address.
 
 Apple offers these previews to promote its store, and keeping a trimmed one as a personal alert
@@ -173,14 +173,37 @@ the settings: you return to the same page and clip.
 ### Keyboard
 
 Control-Option-B opens and closes the island from anywhere (no Accessibility permission
-needed). While it is open: **Esc** closes, **↑ ↓** move the highlight, **Return** jumps to
-(or resumes) the highlighted row, and **1** to **9** jump straight to the nth live session.
+needed). Use **↑** and **↓** to move through the list. The island scrolls to keep the highlighted
+row in view. **Return** jumps to a live session, resumes a recent one, or activates **Show more**.
+**1** to **9** jump straight to the nth live session. **Esc** closes the list.
 An island opened by hover never takes the keyboard.
 
 In the settings, **Esc** or **←** goes back one level (a focused search field gives up its focus
 first, and an open "turn off hooks?" question closes), **↑ ↓** move through the rows and scroll them
 into view, **Return** opens a row or presses its switch (**→** on rows with a chevron), and **Space** does what Return
 does, except that on a sound slot it plays the sound. Digits and Delete do nothing there.
+
+### Find a session
+
+Open the island with **Control-Option-B** and press **Command-F**, or use the magnifying glass
+in the header. Search by session title, project, worktree, branch, or harness. For example, type
+`relay codex` to narrow the list to Codex sessions whose title or checkout matches “relay”.
+Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
+one. **Esc** returns to the session list.
+
+### Start a task
+
+Click **+** in the expanded island to open **New task**. Pick Claude or Codex, select a recent
+folder or choose another checkout, then enter a prompt and click **Launch in Claude** or
+**Launch in Codex**. Bellhop opens an interactive session in Terminal using the chosen folder.
+An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
+and must start with something other than a dash. The usual harness permissions apply.
+
+The usage readings show remaining capacity, reset time when reported, and the age of the
+reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, choose
+**Enable** on the Claude usage row and start a new interactive Claude session. Bellhop preserves
+an existing custom status line. A stale or missing reading leaves either harness available to
+launch.
 
 ## How it works
 
