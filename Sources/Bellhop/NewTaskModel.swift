@@ -12,12 +12,13 @@ final class NewTaskModel {
     private(set) var folder: String?
     private(set) var recent: [String] = []
     private(set) var message: String?
-    private(set) var launching = false
+    private var launchAttempt: UUID?
     private(set) var choosing = false
     private(set) var textFocused = false
     var prompt = ""
     @ObservationIgnored var holdsChanged: () -> Void = {}
 
+    var launching: Bool { launchAttempt != nil }
     var holdsOpen: Bool { launching || choosing || textFocused }
 
     func opened(sessions: [AgentSession], history: [HistoryEntry]) {
@@ -87,16 +88,17 @@ final class NewTaskModel {
                 : "Use a prompt up to \(TaskLaunch.promptLimit.formatted()) characters."
             return
         }
-        launching = true
+        let attempt = UUID()
+        launchAttempt = attempt
         holdsChanged()
         message = nil
         start(spec) { [weak self] error in
-            guard let self else { return }
-            self.launching = false
+            guard let self, self.launchAttempt == attempt else { return }
+            self.launchAttempt = nil
             self.holdsChanged()
             self.message = error
-            if error == nil {
-                if self.prompt == spec.prompt { self.prompt = "" }
+            if error == nil, self.prompt == spec.prompt, self.harness == spec.harness, self.folder == spec.cwd {
+                self.prompt = ""
                 didLaunch()
             }
         }

@@ -4,6 +4,10 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import pty
+import select
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,7 +31,8 @@ class TaskHookTests(unittest.TestCase):
         self.workspace.mkdir()
         self.bin = self.home / "bin"
         self.bin.mkdir()
-        self.env = {"BELLHOP_HOME": str(self.home), "PATH": str(self.bin)}
+        self.env = {"BELLHOP_HOME": str(self.home), "CODEX_HOME": str(self.home / "codex"),
+                    "HOME": str(self.home), "PATH": str(self.bin)}
 
     def invoke(self, *arguments, input=b"", env=None):
         return subprocess.run([HOOK, *arguments], input=input, capture_output=True,
@@ -40,11 +45,20 @@ class TaskHookTests(unittest.TestCase):
         spec = self.launch / f"{token}.json"
         spec.write_text(json.dumps(fields), encoding="utf-8")
         spec.chmod(0o600)
+        self.receipt(token).touch(mode=0o600)
         return token, spec
 
-    def fake_cli(self, name):
+    def receipt(self, token):
+        return self.launch / f"{token}.receipt"
+
+    def assert_receipt(self, token, expected):
+        receipt = self.receipt(token)
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(receipt.read_text(encoding="utf-8"), expected)
+
+    def fake_cli(self, name, program='#!/bin/sh\nprintf \'%s\\0\' "$PWD" "$#" "$@"\n'):
         tool = self.bin / name
-        tool.write_text('#!/bin/sh\nprintf \'%s\\0\' "$PWD" "$#" "$@"\n', encoding="utf-8")
+        tool.write_text(program, encoding="utf-8")
         tool.chmod(0o700)
         return tool
 
@@ -59,8 +73,10 @@ class TaskHookTests(unittest.TestCase):
                 self.assertEqual(result.stdout.split(b"\0"),
                                  [os.fsencode(self.workspace.resolve()), b"1", prompt.encode(), b""])
                 self.assertFalse(spec.exists())
+                self.assert_receipt(token, "started")
                 self.assertFalse((self.workspace / "should-not-run").exists())
                 self.assertNotEqual(self.invoke("launch", token).returncode, 0)
+                self.assert_receipt(token, "started")
 
     def test_empty_and_single_word_prompts(self):
         # Every single word stays a prompt, including subcommands missing from any list
@@ -84,15 +100,16 @@ class TaskHookTests(unittest.TestCase):
         self.assertEqual(sorted(item.returncode for item in results), [0, 1], results)
         self.assertEqual(sum(bool(item.stdout) for item in results), 1, results)
         self.assertFalse(spec.exists())
+        self.assert_receipt(token, "started")
 
     def test_expired_invalid_and_missing_executable(self):
-        for changes, message in (
-            ({"created": time.time() - 300}, b"expired"),
-            ({"cwd": str(self.workspace / "deleted")}, b"folder is unavailable"),
-            ({"prompt": "--dangerously-skip-permissions"}, b"prompt is invalid"),
-            ({"cwd": "relative"}, b"folder is unavailable"),
-            ({"harness": "unexpected"}, b"could not be read"),
-            ({}, b"CLI not found"),
+        for changes, message, receipt in (
+            ({"created": time.time() - 300}, b"expired", "request"),
+            ({"cwd": str(self.workspace / "deleted")}, b"folder is unavailable", "folder"),
+            ({"prompt": "--dangerously-skip-permissions"}, b"prompt is invalid", "prompt"),
+            ({"cwd": "relative"}, b"folder is unavailable", "folder"),
+            ({"harness": "unexpected"}, b"could not be read", "request"),
+            ({}, b"CLI not found", "missingCLI"),
         ):
             with self.subTest(changes=changes):
                 token, spec = self.spec(**changes)
@@ -100,6 +117,7 @@ class TaskHookTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
                 self.assertFalse(spec.exists())
+                self.assert_receipt(token, receipt)
         self.assertIn(b"Invalid launch", self.invoke("launch", "../not-a-uuid").stderr)
 
     def test_symlink_and_unsafe_modes_are_rejected(self):
@@ -109,9 +127,25 @@ class TaskHookTests(unittest.TestCase):
         spec.symlink_to(original)
         self.assertNotEqual(self.invoke("launch", token).returncode, 0)
         self.assertTrue(original.exists())
+        self.assert_receipt(token, "")
         token, spec = self.spec()
         spec.chmod(0o644)
         self.assertNotEqual(self.invoke("launch", token).returncode, 0)
+        self.assert_receipt(token, "")
+
+    @unittest.skipIf(os.geteuid() == 0, "Root can change into a directory without search permission")
+    def test_chdir_failure_is_reported_after_directory_validation(self):
+        self.fake_cli("claude")
+        folder = self.home / "no search permission"
+        folder.mkdir(mode=0o600)
+        self.addCleanup(folder.chmod, 0o700)
+        self.assertTrue(folder.is_dir())
+        token, spec = self.spec(cwd=str(folder))
+        result = self.invoke("launch", token)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"Could not open the selected folder", result.stderr)
+        self.assertFalse(spec.exists())
+        self.assert_receipt(token, "folder")
 
     def test_relative_cli_discovery_and_bad_executable(self):
         cli = self.fake_cli("codex")
@@ -120,12 +154,71 @@ class TaskHookTests(unittest.TestCase):
         result = self.invoke("launch", token, env={**self.env, "PATH": ".", "BELLHOP_CODEX": "./codex"})
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"CLI not found", result.stderr)
-        cli.write_text("#!/definitely/missing/interpreter\n", encoding="utf-8")
-        cli.chmod(0o700)
+        self.assert_receipt(token, "missingCLI")
+        for program in ("#!/definitely/missing/interpreter\n", "invalid executable contents\n"):
+            with self.subTest(program=program):
+                self.fake_cli("codex", program)
+                token, _ = self.spec(harness="codex")
+                result = self.invoke("launch", token)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"Could not start Codex", result.stderr)
+                self.assert_receipt(token, "executable")
+
+    def test_acknowledgement_precedes_exit_and_preserves_the_terminal_job(self):
+        self.fake_cli("codex", """#!/usr/bin/python3
+import os
+import signal
+import sys
+
+assert all(os.isatty(fd) for fd in (0, 1, 2))
+assert os.tcgetpgrp(0) == os.getpgrp()
+assert os.environ["BELLHOP_TEST_INTERACTIVE"] == "fixture"
+signal.signal(signal.SIGINT, lambda *_: print("cli-interrupt", flush=True))
+signal.signal(signal.SIGCONT, lambda *_: print("cli-continued", flush=True))
+print("cli-ready", flush=True)
+assert sys.stdin.readline() == "preserved input\\n"
+sys.exit(23)
+""")
         token, _ = self.spec(harness="codex")
-        result = self.invoke("launch", token)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(b"Could not start Codex", result.stderr)
+        shell, terminal = pty.fork()
+        if shell == 0:
+            os.chdir(self.workspace)
+            os.execve("/bin/zsh", ["/bin/zsh", "-f", "-i"],
+                      {**self.env, "TERM": "dumb", "BELLHOP_TEST_INTERACTIVE": "fixture"})
+
+        def read_until(marker):
+            deadline = time.monotonic() + 10
+            seen = b""
+            while marker not in seen:
+                ready, _, _ = select.select([terminal], [], [], max(0, deadline - time.monotonic()))
+                self.assertTrue(ready, (marker, seen))
+                data = os.read(terminal, 8192)
+                self.assertTrue(data, (marker, seen))
+                seen += data
+
+        try:
+            command = f"{shlex.quote(str(HOOK))} launch {token}\n"
+            os.write(terminal, command.encode())
+            read_until(b"cli-ready\r\n")
+            deadline = time.monotonic() + 5
+            while not self.receipt(token).stat().st_size and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assert_receipt(token, "started")
+            os.write(terminal, b"\x1a")
+            read_until(b"suspended")
+            os.write(terminal, b"fg\n")
+            read_until(b"cli-continued\r\n")
+            os.write(terminal, b"\x03")
+            read_until(b"cli-interrupt\r\n")
+            os.write(terminal, b"preserved input\nprintf 'fixture-status-%d\\n' $?\n")
+            read_until(b"fixture-status-23\r\n")
+        finally:
+            os.close(terminal)
+            try:
+                os.kill(shell, signal.SIGHUP)
+            except ProcessLookupError:
+                pass
+            os.waitpid(shell, 0)
 
     def test_claude_status_line_keeps_only_status_fields(self):
         payload = {"session_id": "fixture-session", "cwd": str(self.workspace), "cost": {"value": 1},

@@ -7,26 +7,71 @@ enum TaskCommand {
         guard args.count == 1, let token = args.first, let id = UUID(uuidString: token) else {
             return fail("Invalid launch request.")
         }
+        let directory = supportDir.appendingPathComponent("launch", isDirectory: true)
+        func report(_ receipt: TaskLaunch.Receipt, _ message: String) -> Int32 {
+            TaskLaunch.acknowledge(receipt, for: id, in: directory)
+            return fail(message)
+        }
         let spec: TaskLaunch
         do {
-            spec = try TaskLaunch.consume(id, in: supportDir.appendingPathComponent("launch", isDirectory: true))
+            spec = try TaskLaunch.consume(id, in: directory)
         } catch TaskLaunch.Failure.folder {
-            return fail("The selected folder is unavailable.")
+            return report(.folder, "The selected folder is unavailable.")
         } catch TaskLaunch.Failure.prompt {
-            return fail("The prompt is invalid.")
+            return report(.prompt, "The prompt is invalid.")
+        } catch TaskLaunch.Failure.invalid, TaskLaunch.Failure.expired {
+            return report(.request, "The launch request expired or could not be read.")
         } catch {
             return fail("The launch request expired, was already used, or could not be read.")
         }
         guard let binary = binary(for: spec.harness) else {
-            return fail("\(spec.harness.name) CLI not found. Install it or add it to your terminal’s PATH.")
+            return report(.missingCLI, "\(spec.harness.name) CLI not found. Install it or add it to your terminal’s PATH.")
         }
-        guard chdir(spec.cwd) == 0 else { return fail("Could not open the selected folder.") }
-        var argv = spec.arguments.map { strdup($0) }
+        guard chdir(spec.cwd) == 0 else { return report(.folder, "Could not open the selected folder.") }
+        do {
+            let child = try spawn(binary, arguments: spec.arguments)
+            TaskLaunch.acknowledge(.started, for: id, in: directory)
+            return wait(for: child)
+        } catch {
+            return report(.executable, "Could not start \(spec.harness.name): \(error.localizedDescription).")
+        }
+    }
+
+    private static func spawn(_ binary: String, arguments: [String]) throws -> pid_t {
+        func check(_ result: Int32) throws {
+            guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
+        }
+        var argv = arguments.map { strdup($0) }
         defer { argv.forEach { free($0) } }
-        guard argv.allSatisfy({ $0 != nil }) else { return fail("Could not prepare the prompt.") }
+        guard argv.allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
         argv.append(nil)
-        execv(binary, &argv)
-        return fail("Could not start \(spec.harness.name): \(String(cString: strerror(errno))).")
+
+        // Keep the shell’s foreground process group and standard streams. Forward terminal
+        // interrupts to the CLI through the group and keep the launcher alive to reap it.
+        var terminalSignals = sigset_t()
+        sigemptyset(&terminalSignals)
+        sigaddset(&terminalSignals, SIGINT)
+        sigaddset(&terminalSignals, SIGQUIT)
+        var originalMask = sigset_t()
+        try check(pthread_sigmask(SIG_BLOCK, &terminalSignals, &originalMask))
+        var attributes: posix_spawnattr_t?
+        try check(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+        try check(posix_spawnattr_setsigmask(&attributes, &originalMask))
+        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGMASK)))
+        var child: pid_t = 0
+        // Preserve the shell configuration the interactive CLI expects when invoked directly.
+        try check(posix_spawn(&child, binary, nil, &attributes, &argv, environ))
+        return child
+    }
+
+    private static func wait(for child: pid_t) -> Int32 {
+        var status: Int32 = 0
+        while waitpid(child, &status, 0) == -1 {
+            guard errno == EINTR else { return fail("Could not get the CLI’s exit status.") }
+        }
+        let signal = status & 0x7f
+        return signal == 0 ? (status >> 8) & 0xff : 128 + signal
     }
 
     private static func binary(for harness: TaskHarness) -> String? {

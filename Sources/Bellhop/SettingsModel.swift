@@ -47,6 +47,7 @@ enum SettingsEffect: Equatable {
     case refreshHookStatus   // settings became visible: read both agents' hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
+    case setWaitingShortcut(WaitingShortcut)
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
     case protectPhonePairing(Bool)
     case quit
@@ -207,6 +208,7 @@ final class SettingsModel {
     @ObservationIgnored private let previewsDir: URL
     @ObservationIgnored private let makeID: () -> String
     @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored let liveHookAgents: () -> Set<HookAgent>
 
     @ObservationIgnored private var opToken = 0                  // bumped by navigation and by each pick
     @ObservationIgnored private var draftToken = 0
@@ -223,6 +225,7 @@ final class SettingsModel {
          makeID: @escaping () -> String = { UUID().uuidString },
          now: @escaping () -> Date = Date.init,
          phone: PhoneSettingsModel = PhoneSettingsModel(),
+         liveHookAgents: @escaping () -> Set<HookAgent> = { [] },
          effect: @escaping (SettingsEffect) -> Void) {
         self.store = store
         self.tones = tones
@@ -234,6 +237,7 @@ final class SettingsModel {
         self.makeID = makeID
         self.now = now
         self.phone = phone
+        self.liveHookAgents = liveHookAgents
         self.effect = effect
     }
 
@@ -268,7 +272,7 @@ final class SettingsModel {
     var currentSlot: SoundSlot? {
         switch route {
         case .picker(let s), .clip(let s): s
-        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .about, nil: nil
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut, .about, nil: nil
         }
     }
 
@@ -333,7 +337,7 @@ final class SettingsModel {
 
     func perform(_ a: SettingsAction) {
         switch a {
-        case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
+        case .open, .openHooks, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
         case .choose, .clipTone, .chooseFile, .deleteClip: pick(a)
         case .librarySongs, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction:
             browse(a)
@@ -343,17 +347,18 @@ final class SettingsModel {
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .openRepository, .quit:
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             menu(a)
         }
     }
 
     private func navigate(_ a: SettingsAction) {
         switch a {
-        case .open:
+        case .open, .openHooks:
             guard !isShown else { return }
             isShown = true
-            if route == nil { go(.root) }
+            if a == .openHooks { go(.hooks) } else if route == nil { go(.root) }
             effect(.setOpen(true))
             effect(.refreshHookStatus)
         case .back:
@@ -366,6 +371,7 @@ final class SettingsModel {
                 // Out of an open playlist to Playlists, out of Playlists to the songs, then the main page.
                 let step = backAction
                 if step == .back { go(.main) } else { perform(step) }
+            case .waitingShortcut: go(.general)
             case .main, .hooks, .general, .about: go(.root)
             case .root:
                 go(nil)
@@ -674,6 +680,12 @@ extension SettingsModel {
             guard route == .general, system.githubCLIFound else { return }
             system.showPullRequests.toggle()
             effect(.setShowPullRequests(system.showPullRequests))
+        case .openWaitingShortcut:
+            guard route == .general else { return }
+            go(.waitingShortcut)
+        case .setWaitingShortcut(let shortcut):
+            guard route == .waitingShortcut else { return }
+            effect(.setWaitingShortcut(shortcut))
         case .openRepository:
             guard route == .about else { return }
             effect(.openRepository)
@@ -762,7 +774,9 @@ extension SettingsModel {
             }
         case .hooks: HookAgent.allCases.map { .toggleHook($0) }
         case .general:
-            [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
+            [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] +
+                (system.githubCLIFound ? [.togglePullRequests] : []) + [.openWaitingShortcut]
+        case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about: [.openRepository, .quit]
         case .phone, .phonePairing, .phoneSubscription, .phoneAlerts:
             phone.keyActions(for: route).map(SettingsAction.phone)
@@ -1137,7 +1151,7 @@ enum SettingsRows {
     static func headerContext(_ route: SettingsRoute?) -> String {
         switch route {
         case .picker(let s), .clip(let s): context(s)
-        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .about, nil: ""
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut, .about, nil: ""
         }
     }
 
@@ -1315,7 +1329,8 @@ extension SettingsModel {
     /// Fixed data for snapshots: a throwaway folder (new on every call) of empty tone files, a throwaway settings
     /// file, a computed waveform. Nothing is read from this Mac and nothing is ever played.
     static func demo(route: SettingsRoute = .main, tab: PickerTab = .builtin,
-                     phone: PhoneSettingsModel = PhoneSettingsModel()) -> SettingsModel {
+                     phone: PhoneSettingsModel = PhoneSettingsModel(),
+                     liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
         let tones = demoTones(in: dir)
@@ -1328,7 +1343,7 @@ extension SettingsModel {
             store: store, tones: tones, player: SilentPreview(),
             search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
             libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"),
-            phone: phone, effect: { _ in })
+            phone: phone, liveHookAgents: liveHookAgents, effect: { _ in })
         model.isShown = true
         model.route = route
         model.tab = tab
@@ -1431,7 +1446,7 @@ extension SettingsModel {
 
     /// One demo state per menu snapshot: the menu's pages with fixed hook states.
     static func demo(_ state: SettingsMenuDemoState) -> SettingsModel {
-        let model = demo(route: state.route)
+        let model = demo(route: state.route, liveHookAgents: { state == .hooksReceiving ? [.codex] : [] })
         model.system = state.system
         model.confirmingHookOff = state.confirming
         return model
@@ -1589,15 +1604,18 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
+    case hooksReceiving = "hooks-receiving"
     case general, about
+    case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
     var fileName: String { "settings-\(rawValue)" }
 
     var route: SettingsRoute {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
-        case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone: .hooks
+        case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksReceiving: .hooks
         case .general: .general
+        case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
         case .about: .about
         }
     }
@@ -1610,7 +1628,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksNone: .nothingInstalled
         case .general:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
-        case .root, .rootHover, .hooks, .hooksConfirm, .about: .healthy
+        case .waitingShortcutUnavailable:
+            { var s = SystemSettingsState.healthy; s.shortcuts.unavailable = .controlOptionShiftJ; return s }()
+        case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .about: .healthy
         }
     }
 

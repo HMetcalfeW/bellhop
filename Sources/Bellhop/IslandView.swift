@@ -73,9 +73,9 @@ final class IslandUI {
     var newTaskOpen = false
     var newTaskModel: NewTaskModel?
     var jumpRecovery: JumpRecovery?
+    var editorOpen: Bool { finderOpen || newTaskOpen || settingsOpen }
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
-    var hooksInstalled = true
     /// The window is hidden: every animation stops.
     var occluded = false
     /// Row order frozen while the pointer is inside an open island (nil: sorted live).
@@ -247,14 +247,14 @@ enum Metrics {
 
     /// Full height of the scrolling content: every header, row and gap. With history hidden only
     /// its toggle row counts (the empty state carries its own button).
-    static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry], hooksInstalled: Bool,
+    static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                               historyOpen: Bool = false, historyExpanded: Bool = false,
                               frozen: FrozenOrder? = nil) -> CGFloat {
         let labels = RowLabels(ss)
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
             sectionHeader + g.sessions.map { rowHeight($0, labels: labels, frozen: frozen) }.reduce(0, +)
         }
-        if ss.isEmpty { blocks.append(noticeRow + (hooksInstalled ? 0 : hooksRow)) }
+        if ss.isEmpty { blocks.append(noticeRow + hooksRow) }
         let recent = historyRows(hist, expanded: historyExpanded)
         if !hist.isEmpty, historyOpen {
             // The toggle row heads the list; with no live sessions the section header does, and the toggle is the empty line's.
@@ -265,10 +265,10 @@ enum Metrics {
         return listPadTop + blocks.reduce(0, +) + CGFloat(max(blocks.count - 1, 0)) * sectionGap + listPadBottom
     }
 
-    static func listHeight(_ ss: [AgentSession], _ hist: [HistoryEntry], hooksInstalled: Bool,
+    static func listHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                            historyOpen: Bool = false, historyExpanded: Bool = false,
                            frozen: FrozenOrder? = nil) -> CGFloat {
-        min(contentHeight(ss, hist, hooksInstalled: hooksInstalled, historyOpen: historyOpen,
+        min(contentHeight(ss, hist, historyOpen: historyOpen,
                           historyExpanded: historyExpanded, frozen: frozen), maxList)
     }
 
@@ -284,15 +284,15 @@ enum Metrics {
             let row = ss.first { $0.id == ui.peekID }.map { rowHeight($0, peek: true, labels: labels) } ?? rowBase
             return CGSize(width: peekWidth, height: n.height + row + 10)
         case .expanded:
-            if ui.newTaskOpen { return CGSize(width: expandedWidth, height: n.height + NewTaskView.height) }
-            // Settings are one of two heights by page, whatever the sessions or history.
-            if ui.settingsOpen {
-                return SettingsView.bodySize(notch: n, pageHeight: ui.settingsModel?.pageHeight ?? SettingsLayout.root)
-            }
-            if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + footer) }
-            let list = listHeight(ss, hist, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
-                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen)
             let recovery = ui.jumpRecovery == nil ? 0 : jumpRecoveryHeight
+            if ui.newTaskOpen { return CGSize(width: expandedWidth, height: n.height + NewTaskView.height + recovery) }
+            if ui.settingsOpen {
+                let pageHeight = ui.settingsModel?.pageHeight ?? SettingsLayout.root
+                return SettingsView.bodySize(notch: n, pageHeight: pageHeight + recovery)
+            }
+            if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + recovery + footer) }
+            let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
+                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen)
             let usage = ui.taskUsage == nil ? 0 : UsageStrip.height
             return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + usage + footer)
         }
@@ -438,20 +438,33 @@ struct IslandView: View {
                     .transition(.reveal)
             }
         case .expanded:
+            let canRetry = ui.jumpRecovery?.canRetry(store: store, history: history) ?? false
             if ui.newTaskOpen, let model = ui.newTaskModel, let usage = ui.taskUsage {
-                NewTaskView(ui: ui, model: model, usage: usage, now: now)
-                    .transition(.reveal)
+                VStack(spacing: 0) {
+                    NewTaskView(ui: ui, model: model, usage: usage, now: now)
+                    editorRecovery(canRetry: canRetry)
+                }
+                .transition(.reveal)
             } else if ui.settingsOpen {
-                SettingsView(ui: ui)
-                    .environment(\.settingsModel, ui.settingsModel)
-                    .transition(.reveal)
+                VStack(spacing: 0) {
+                    SettingsView(ui: ui)
+                        .environment(\.settingsModel, ui.settingsModel)
+                    editorRecovery(canRetry: canRetry)
+                }
+                .transition(.reveal)
             } else {
-                let canRetry = ui.jumpRecovery?.canRetry(store: store, history: history) ?? false
                 ExpandedView(sessions: sessions, history: hist, historyTotal: Metrics.historyCount(history, sessions),
                              ui: ui, agents: store.runningSubagentTotal, now: now, canRetry: canRetry,
                              matches: ui.finderOpen ? SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries) : [])
                     .transition(.reveal)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func editorRecovery(canRetry: Bool) -> some View {
+        if let recovery = ui.jumpRecovery {
+            JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
         }
     }
 }
@@ -706,7 +719,7 @@ struct ExpandedView: View {
     var matches: [SessionMatch] = []
 
     var body: some View {
-        let content = Metrics.contentHeight(sessions, history, hooksInstalled: ui.hooksInstalled, historyOpen: ui.historyOpen,
+        let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen)
         let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight)
         let height = min(content, maxHeight)
@@ -716,11 +729,11 @@ struct ExpandedView: View {
                 SessionFinderView(ui: ui, results: matches)
             } else {
                 IslandList(ui: ui, height: height) { list }
-                if let recovery = ui.jumpRecovery {
-                    JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
-                }
-                if let usage = ui.taskUsage { UsageStrip(usage: usage, now: now, ui: ui) }
             }
+            if let recovery = ui.jumpRecovery {
+                JumpRecoveryNotice(recovery: recovery, ui: ui, canRetry: canRetry)
+            }
+            if !ui.finderOpen, let usage = ui.taskUsage { UsageStrip(usage: usage, now: now, ui: ui) }
             Color.clear.frame(height: Metrics.footer)
         }
     }
@@ -862,21 +875,16 @@ struct SectionHeader: View {
     }
 }
 
-/// "No active sessions", with the history button when there is history, or a hint when there is none;
-/// plus an install prompt when hooks are missing.
+/// The empty list keeps Hooks setup available for either harness.
 struct EmptyLine: View {
     let ui: IslandUI
     var historyAvailable = false
+    static let hooksTarget = IslandTarget.settings(.openHooks)
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text("No active sessions").font(.system(size: 12))
-                if !historyAvailable {
-                    Text(". Start ").font(.system(size: 12))
-                    Text("claude").font(Theme.mono(11))
-                    Text(" in a terminal and it appears here.").font(.system(size: 12))
-                }
+                Text("Start a session after enabling its hooks.").font(.system(size: 12))
                 Spacer(minLength: 0)
                 if historyAvailable {
                     let hot = ui.hovered == .historyToggle
@@ -893,24 +901,24 @@ struct EmptyLine: View {
             .foregroundStyle(Theme.text2)
             .padding(.horizontal, 10)
             .frame(height: Metrics.noticeRow)
-            if !ui.hooksInstalled {
-                HStack(spacing: 0) {
-                    Text("hooks: not installed · ")
-                        .foregroundStyle(Theme.text3)
-                    Text("Install")
-                        .foregroundStyle(Theme.text1)
-                        .underline(ui.hovered == .installHooks)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .islandTarget(.installHooks)
-                        .id(IslandTarget.installHooks)
-                    Spacer()
-                }
-                .font(Theme.mono(10.5))
-                .padding(.leading, 4)
-                .padding(.trailing, 10)
-                .frame(height: Metrics.hooksRow)
+            HStack(spacing: 8) {
+                Image(systemName: "link")
+                    .accessibilityHidden(true)
+                Text("Set Up Hooks")
+                    .fontWeight(.medium)
+                Text("Claude Code and Codex")
+                    .foregroundStyle(Theme.text3)
+                Spacer(minLength: 0)
+                SettingsChevron()
+                    .accessibilityHidden(true)
             }
+            .font(.system(size: 12))
+            .foregroundStyle(Theme.text1)
+            .padding(.horizontal, 10)
+            .frame(height: Metrics.hooksRow)
+            .background(HoverFill(hot: ui.hovered == Self.hooksTarget, radius: 8))
+            .islandTarget(Self.hooksTarget)
+            .id(Self.hooksTarget)
         }
         .modifier(Stagger(index: 0))
     }

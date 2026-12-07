@@ -22,6 +22,8 @@ enum Paths {
 @Observable
 final class SessionStore {
     private(set) var sessions: [String: AgentSession] = [:]
+    private(set) var liveHookAgents: Set<HookAgent> = []
+    @ObservationIgnored private var hookReceiptRevisions: [HookAgent: Int] = [:]
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
@@ -38,6 +40,8 @@ final class SessionStore {
     @ObservationIgnored private var shellMisses: [String: [String: Int]] = [:]
     /// Removed by the user. Hidden until a prompt, a session start or a tool call says it is in use again.
     @ObservationIgnored private var dismissed: Set<String> = []
+    /// A delayed hook from the previous lifetime must not recreate an explicitly ended session.
+    @ObservationIgnored private var endedSessions: [String: EndedSession] = [:]
     /// Per Codex session, the exact TUI process (pid and start time) a sweep first matched to it.
     /// From then on that process is the only evidence of the session being alive.
     @ObservationIgnored private var tuiPins: [String: CodexTerminals.Identity] = [:]
@@ -74,6 +78,13 @@ final class SessionStore {
     @ObservationIgnored private var originatorRevision: [String: Int] = [:]
     @ObservationIgnored private var pendingDetails: [String: Int] = [:]
 
+    private struct EndedSession {
+        static let attentionLifetime: TimeInterval = 15
+        let at: Date
+        var suspended: AgentSession.SuspendedAttention?
+        let suspendedUntil: Date
+    }
+
     init(metadataWork: @escaping (@escaping () -> Void) -> Void = { SessionStore.metadataQueue.async(execute: $0) },
          metadataDelivery: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
         self.metadataWork = metadataWork
@@ -94,13 +105,19 @@ final class SessionStore {
     func ingest(_ envelope: [String: Any], replay: Bool = false) {
         guard let ev = envelope["event"] as? [String: Any],
               let id = ev["session_id"] as? String, !id.isEmpty,
-              let name = ev["hook_event_name"] as? String
+              let name = ev["hook_event_name"] as? String, !name.isEmpty
         else { return }
         let ts = Date(timeIntervalSince1970: (envelope["ts"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
 
+        if let ended = endedSessions[id], ts < ended.at { return }
         if name == "SessionEnd" {
+            if let session = sessions[id], ts < session.lastSessionStartAt { return }
+            let suspended = replay || restored.contains(id) ? nil : sessions[id]?.suspendAttention(after: ts)
+            endedSessions[id] = EndedSession(at: ts, suspended: suspended,
+                                            suspendedUntil: Date().addingTimeInterval(EndedSession.attentionLifetime))
             dismissed.remove(id)
             remove(id)
+            if !replay { recordHookReceipt(envelope) }
             return
         }
         if dismissed.contains(id) {
@@ -112,9 +129,16 @@ final class SessionStore {
             dismissed.remove(id)
         }
 
-        var s = sessions[id] ?? AgentSession(id: id, at: ts)
-        if ts < s.updatedAt {  // hooks can race; drop stale ones
-            if name == "SubagentStop" { endOvertakenSubagent(&s, ev) }
+        var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
+        if ts < s.updatedAt {
+            let old = s.phase
+            let applied = s.applyOvertakenAttention(name, ev, at: ts)
+            let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
+            guard applied != .ignored || recoveredAttention else { return }
+            if !replay, applied == .applied || recoveredAttention { recordHookReceipt(envelope) }
+            sessions[id] = s
+            if !replay, !recoveredAttention, !restored.contains(id), old != s.phase { onTransition?(s, old) }
             return
         }
         metadataRevision += 1
@@ -128,6 +152,7 @@ final class SessionStore {
         if let agent = envelope["agent"] as? String { s.agent = agent }
 
         s.apply(name, ev, at: ts)
+        let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
 
         if s.cwd != oldCwd {
             s.branch = nil
@@ -156,10 +181,44 @@ final class SessionStore {
         }
 
         sessions[id] = s
-        if replay { restored.insert(id) } else { restored.remove(id) }
+        if replay {
+            restored.insert(id)
+        } else {
+            restored.remove(id)
+            recordHookReceipt(envelope)
+        }
         refreshMetadata(s, revision: revision, branch: refreshBranch, title: refreshTitle,
                         transcriptPath: ev["transcript_path"] as? String)
-        if !replay, old != s.phase { onTransition?(s, old) }
+        if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
+    }
+
+    /// Keep following live hooks while a newer lifetime's SessionStart is still in flight.
+    private func attentionAtResume(id: String, event: String, fields: [String: Any], at ts: Date,
+                                   session: AgentSession) -> AgentSession.SuspendedAttention? {
+        guard var ended = endedSessions[id] else { return nil }
+        if Date() >= ended.suspendedUntil { ended.suspended = nil }
+        if event == "SessionStart", fields["source"] as? String != "compact", ts >= session.lastSessionStartAt {
+            endedSessions[id] = nil
+            return ended.suspended
+        }
+        ended.suspended?.observe(event, fields, at: ts)
+        endedSessions[id] = ended
+        return nil
+    }
+
+    private func recordHookReceipt(_ envelope: [String: Any]) {
+        guard envelope["synthetic"] as? Bool != true,
+              let name = envelope["agent"] as? String, let agent = HookAgent(rawValue: name) else { return }
+        hookReceiptRevisions[agent, default: 0] += 1
+        if !liveHookAgents.contains(agent) { liveHookAgents.insert(agent) }
+    }
+
+    func hookReceiptRevision(for agent: HookAgent) -> Int { hookReceiptRevisions[agent] ?? 0 }
+
+    /// Keep an event that arrived while the hook command was running.
+    func resetHookReceipt(for agent: HookAgent, ifUnchangedSince revision: Int) {
+        guard hookReceiptRevision(for: agent) == revision, liveHookAgents.contains(agent) else { return }
+        liveHookAgents.remove(agent)
     }
 
     private func refreshMetadata(_ session: AgentSession, revision: Int, branch: Bool, title: Bool, transcriptPath: String?) {
@@ -229,22 +288,21 @@ final class SessionStore {
         }
     }
 
-    /// How long a deferred jump waits for origin metadata before it goes ahead without it.
+    /// How long a deferred jump waits for routing metadata before it goes ahead without it.
     @ObservationIgnored var jumpDeferralLimit: TimeInterval = 1
 
-    /// Wait behind already submitted origin metadata before choosing a Codex jump route.
+    /// Wait behind already submitted origin or launch-directory metadata before a Codex jump.
     /// The fence performs no I/O and cancels if the session was replaced in the meantime. If the
     /// metadata queue has not got there within `jumpDeferralLimit`, the jump goes ahead with
     /// what is known, so a click is never swallowed by a slow lookup.
     func deferJumpIfNeeded(_ id: String, completion: @escaping (AgentSession) -> Void) -> Bool {
-        guard let session = sessions[id], session.agent == "codex", session.originator == nil,
-              pendingDetails[id] != nil, let context = titleContexts[id] else { return false }
+        guard let session = sessions[id], needsJumpMetadata(session), let context = titleContexts[id] else { return false }
         let deliver = metadataDelivery
         let settled = Flag()
         let finish: (SessionStore?) -> Void = { store in
             guard !settled.value else { return }
             settled.value = true
-            guard let store, store.titleContexts[id] == context, let current = store.sessions[id] else { return }
+            guard let store, store.titleContexts[id] == context, let current = store.sessionForJump(id) else { return }
             completion(current)
         }
         metadataWork { [weak self] in
@@ -254,18 +312,20 @@ final class SessionStore {
         return true
     }
 
-    private final class Flag: @unchecked Sendable { var value = false }
-
-    /// A subagent's `SubagentStop` comes from its own loop and can arrive after the main thread's
-    /// `Stop`, whose snapshot still lists it. Dropping it would leave the session held at working
-    /// with no sound until the subagent expires, so it is applied even though it is older.
-    private func endOvertakenSubagent(_ s: inout AgentSession, _ ev: [String: Any]) {
-        guard let agent = AgentSession.agentID(ev), let id = ev["session_id"] as? String else { return }
-        let old = s.phase
-        guard s.endSubagent(agent) else { return }
-        sessions[id] = s
-        if !restored.contains(id), old != s.phase { onTransition?(s, old) }
+    /// Routing metadata can settle while a prepared jump waits for an earlier focus action.
+    func sessionForJump(_ id: String) -> AgentSession? {
+        guard var session = sessions[id] else { return nil }
+        session.jumpMetadataPending = needsJumpMetadata(session)
+        return session
     }
+
+    private func needsJumpMetadata(_ session: AgentSession) -> Bool {
+        guard session.agent == CodexHistory.agent, pendingDetails[session.id] != nil else { return false }
+        return session.originator == nil
+            || (session.origin == .cli && (session.launchCwd ?? "").isEmpty)
+    }
+
+    private final class Flag: @unchecked Sendable { var value = false }
 
     func loadSpool() {
         let files = (try? FileManager.default.contentsOfDirectory(at: Paths.spool, includingPropertiesForKeys: nil)) ?? []
@@ -493,6 +553,10 @@ final class SessionStore {
     /// shells whose process is gone, then expire silent subagents. `descendants` lists the command lines under a pid.
     func prune(now: Date = Date(), alive: (Int32) -> Bool = Liveness.processExists,
                descendants: (Int32) -> [String] = ProcessTree.descendantCommands) {
+        endedSessions = endedSessions.filter { now.timeIntervalSince($0.value.at) <= Liveness.idleExpiry }
+        for id in endedSessions.keys where endedSessions[id]?.suspended != nil {
+            if let expires = endedSessions[id]?.suspendedUntil, now >= expires { endedSessions[id]?.suspended = nil }
+        }
         for (id, s) in sessions where Liveness.isGone(s, restored: restored.contains(id), now: now, alive: alive) {
             remove(id)
         }
