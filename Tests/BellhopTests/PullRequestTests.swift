@@ -650,18 +650,8 @@ private final class FakeGH {
     }
 }
 
-/// Holds the closure `GitHubCLI.live` hands out for ending the lookup that just started.
-private final class DeadlineHook: @unchecked Sendable {
-    private let lock = NSLock()
-    private var action: (() -> Void)?
-
-    var hook: (@escaping () -> Void) -> Void { { [self] fire in lock.withLock { action = fire } } }
-
-    func fire() { lock.withLock { action }?() }
-}
-
 /// The watcher with the real `GitHubCLI.live` and a fake `gh` that ignores SIGTERM. The real gh is never run.
-@Suite @MainActor struct PullRequestWatcherProcessTests {
+@Suite(.timeLimit(.minutes(2))) @MainActor struct PullRequestWatcherProcessTests {
     private let f = GitFixture()
     private let store: SessionStore
     private let repo: URL
@@ -687,7 +677,7 @@ private final class DeadlineHook: @unchecked Sendable {
         return script.path
     }
 
-    private func waitUntil(_ seconds: TimeInterval = 60, _ condition: () -> Bool) async -> Bool {
+    private func waitUntil(_ seconds: TimeInterval = 20, _ condition: () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if condition() { return true }
@@ -713,8 +703,9 @@ private final class DeadlineHook: @unchecked Sendable {
 
     private var ready: Bool { FileManager.default.fileExists(atPath: f.base.appendingPathComponent("ready").path) }
 
-    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 3600) -> PullRequestWatcher {
-        PullRequestWatcher(store: store, cli: .live(locate: { path }, timeout: timeout, killGrace: 0.3),
+    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 3600,
+                         schedule: Run.Schedule? = nil) -> PullRequestWatcher {
+        PullRequestWatcher(store: store, cli: .live(locate: { path }, timeout: timeout, killGrace: 0.3, schedule: schedule),
                            now: { clock.value })
     }
 
@@ -738,16 +729,15 @@ private final class DeadlineHook: @unchecked Sendable {
     @Test func aTimedOutGhThatIgnoresSigtermIsKilledAndALaterLookupProceeds() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
         let clock = ClockBox(t0)
-        // The deadline is fired by hand once gh has written its pid, so no timer races a slow start.
-        // The real timeout stays long: it is only the hang guard.
-        let deadline = DeadlineHook()
-        let gh = try fakeGH()
-        let watcher = PullRequestWatcher(store: store, cli: .live(locate: { gh }, timeout: 20, killGrace: 0.3,
-                                                                  deadline: deadline.hook), now: { clock.value })
+        // The deadline is held until the script has trapped SIGTERM: a timer started with the process
+        // could fire before the shell ran its first line, and then no pid was ever recorded.
+        var deadline: DispatchWorkItem?
+        let watcher = watcher(try fakeGH(), clock, timeout: 1, schedule: Run.Schedule { _, work in deadline = work })
         watcher.expanded = true
-        #expect(await waitUntil { !pids().isEmpty })
+        #expect(await waitUntil { ready })
         let pid = try #require(pids().first)
-        deadline.fire()
+        #expect(!isGone(pid))
+        try #require(deadline).perform()
         #expect(await waitUntil { isGone(pid) })
 
         clock.value = clock.value.addingTimeInterval(121)

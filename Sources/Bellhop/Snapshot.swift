@@ -40,6 +40,7 @@ enum Snapshot {
                 var finderQuery: String? = nil
                 var newTask = false
                 var usage: UsageDemo? = nil
+                var newTaskUsage: UsageDemo = .fresh
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -66,6 +67,8 @@ enum Snapshot {
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
                 Shot(name: "13-new-task", store: full, history: history, mode: .expanded, newTask: true),
+                Shot(name: "13-new-task-claude-off", store: full, history: history, mode: .expanded, newTask: true,
+                     newTaskUsage: .codexOnly),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
             ] + UsageDemo.allCases.map {
@@ -92,7 +95,7 @@ enum Snapshot {
                 if shot.newTask {
                     ui.newTaskOpen = true
                     ui.newTaskModel = .demo()
-                    ui.taskUsage = demoUsage(.fresh, now: referenceDate)
+                    ui.taskUsage = demoUsage(shot.newTaskUsage, now: referenceDate)
                 }
                 let sessions = shot.store.ordered
                 if let issue = shot.recovery,
@@ -181,16 +184,19 @@ enum Snapshot {
 
     // MARK: Demo data
 
+    /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
+    /// switches are off, so there is no strip.
     private enum UsageDemo: String, CaseIterable {
-        case missing, fresh, stale, enable
+        case fresh, stale, codexOnly = "codex-only", none
     }
 
     private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
+        let claudeOn = demo == .fresh || demo == .stale
         let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
-                              claudeStatus: demo == .enable ? .absent : nil)
-        guard demo == .fresh || demo == .stale else { return usage }
-        let seenAt = now.addingTimeInterval(demo == .fresh ? -120 : -3600)
-        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] {
+                              claudeStatus: claudeOn ? .installed : .absent, showCodex: demo != .none)
+        guard demo != .none else { return usage }
+        let seenAt = now.addingTimeInterval(demo == .stale ? -3600 : -120)
+        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] where claudeOn || harness == .codex {
             let limits = [
                 LimitWindow(minutes: 300, used: used, reset: now.timeIntervalSince1970 + 8700),
                 LimitWindow(minutes: 10_080, used: used / 2, reset: now.timeIntervalSince1970 + 201_600)

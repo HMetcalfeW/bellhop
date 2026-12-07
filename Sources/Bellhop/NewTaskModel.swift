@@ -3,7 +3,7 @@ import Foundation
 import Observation
 
 enum NewTaskAction: Hashable {
-    case open, back, selectHarness(TaskHarness), chooseFolder, recentFolder(Int), launch, toggleClaudeUsage
+    case open, back, selectHarness(TaskHarness), chooseFolder, recentFolder(Int), launch
 }
 
 @Observable
