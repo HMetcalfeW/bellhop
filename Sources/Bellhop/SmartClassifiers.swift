@@ -1,0 +1,549 @@
+import Darwin
+import Foundation
+
+// The two providers behind smart titles: the Claude API and a command the user chose
+// (docs/plans/bellhop-smart-titles.md sections 8 and 9). A classifier returns the model's text as
+// it came off the wire; the caller applies `SmartText.accept`, the one place replies are judged.
+// Nothing here logs, stores or shows a response body: a failure is one of the cases below.
+
+enum SmartFailure: Error, Equatable {
+    case keyRejected, modelNotFound, modelRejected, rateLimited, server, timedOut, transport,
+         badReply, refused, truncated, commandMissing, commandFailed, tooMuchOutput
+    /// The command's own `error` string, cut to 60 characters. For the Test row only; never stored.
+    case commandError(String)
+
+    /// Repeating the request cannot help; cleared by a new key, model or command, or a passing test.
+    var isHardStop: Bool {
+        switch self {
+        case .keyRejected, .modelNotFound, .modelRejected, .commandMissing: return true
+        default: return false
+        }
+    }
+}
+
+protocol SmartClassifier {
+    func classify(_ request: SmartRequest) async -> Result<String, SmartFailure>
+}
+
+/// The only way the Claude provider touches the network. Tests inject a fake.
+protocol SmartHTTP {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
+}
+
+// MARK: - Claude API
+
+enum ClaudeAPI {
+    static let host = "api.anthropic.com"
+    static let messagesURL = URL(string: "https://api.anthropic.com/v1/messages")!
+    static let modelsURL = URL(string: "https://api.anthropic.com/v1/models?limit=100")!
+    /// One constant, so a change of API version is one line.
+    static let version = "2026-10-21"
+    static let defaultModel = "claude-haiku-5-5"
+    static let maxTokens = 512
+    static let requestTimeout: TimeInterval = 10
+    static let listTimeout: TimeInterval = 10
+
+    /// A key goes into a header: printable ASCII without spaces, so nothing in it can add a header line.
+    static func isHeaderSafe(_ key: String) -> Bool {
+        !key.isEmpty && key.utf8.allSatisfy { $0 > 0x20 && $0 < 0x7F }
+    }
+
+    static func headers(key: String) -> [String: String] {
+        ["x-api-key": key, "anthropic-version": version, "content-type": "application/json"]
+    }
+
+    /// Maps a non-200 status to the failure that names it. The body is never read.
+    static func failure(forStatus status: Int) -> SmartFailure {
+        switch status {
+        case 401, 403: return .keyRejected
+        case 404: return .modelNotFound
+        case 400: return .modelRejected
+        case 429: return .rateLimited
+        case 500...599: return .server
+        default: return .badReply
+        }
+    }
+
+    static func failure(for error: Error) -> SmartFailure {
+        (error as? URLError)?.code == .timedOut ? .timedOut : .transport
+    }
+}
+
+struct ClaudeClassifier: SmartClassifier {
+    let model: String
+    let key: () -> String?
+    let http: SmartHTTP
+    let timeout: TimeInterval
+
+    init(model: String = ClaudeAPI.defaultModel, key: @escaping () -> String?, http: SmartHTTP,
+         timeout: TimeInterval = ClaudeAPI.requestTimeout) {
+        self.model = model
+        self.key = key
+        self.http = http
+        self.timeout = timeout
+    }
+
+    func classify(_ request: SmartRequest) async -> Result<String, SmartFailure> {
+        guard let secret = key(), ClaudeAPI.isHeaderSafe(secret) else { return .failure(.keyRejected) }
+        var urlRequest = URLRequest(url: ClaudeAPI.messagesURL, cachePolicy: .reloadIgnoringLocalCacheData,
+                                    timeoutInterval: timeout)
+        urlRequest.httpMethod = "POST"
+        urlRequest.httpBody = Self.body(model: model, request: request)
+        for (name, value) in ClaudeAPI.headers(key: secret) { urlRequest.setValue(value, forHTTPHeaderField: name) }
+        do {
+            let (data, response) = try await http.send(urlRequest)
+            return Self.read(data, status: response.statusCode, task: request.task)
+        } catch {
+            return .failure(ClaudeAPI.failure(for: error))
+        }
+    }
+
+    // MARK: Request
+
+    /// The JSON key the schema asks for: `title` for a title, `summary` for both summaries.
+    static func replyKey(for task: SmartTask) -> String { task == .title ? "title" : "summary" }
+
+    /// One shape for every model. No thinking field (a model without it thinks adaptively, and one
+    /// that cannot switch it off still works), no sampling settings, and the last message is the
+    /// user's, so there is no prefill.
+    static func body(model: String, request: SmartRequest) -> Data {
+        let key = replyKey(for: request.task)
+        let schema: [String: Any] = [
+            "type": "object",
+            "properties": [key: ["type": "string"]],
+            "required": [key],
+            "additionalProperties": false,
+        ]
+        let object: [String: Any] = [
+            "model": model,
+            "max_tokens": ClaudeAPI.maxTokens,
+            "system": SmartText.instructions(for: request.task),
+            "messages": [["role": "user", "content": SmartText.canonicalJSON(request.input)]],
+            "output_config": ["effort": "low", "format": ["type": "json_schema", "schema": schema]],
+        ]
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+    }
+
+    // MARK: Reply
+
+    /// The status picks the failure; a 200 is read only after `stop_reason` is checked, because a
+    /// refusal or a cut-off reply has content that must not be used.
+    static func read(_ data: Data, status: Int, task: SmartTask) -> Result<String, SmartFailure> {
+        guard status == 200 else { return .failure(ClaudeAPI.failure(forStatus: status)) }
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let stop = object["stop_reason"] as? String else { return .failure(.badReply) }
+        switch stop {
+        case "end_turn": break
+        case "refusal": return .failure(.refused)
+        case "max_tokens": return .failure(.truncated)
+        default: return .failure(.badReply)
+        }
+        // With adaptive thinking a thinking block can come first; the answer is the first text block.
+        let blocks = object["content"] as? [[String: Any]] ?? []
+        guard let text = blocks.first(where: { $0["type"] as? String == "text" })?["text"] as? String,
+              let reply = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+              let line = reply[replyKey(for: task)] as? String else { return .failure(.badReply) }
+        return .success(line)
+    }
+}
+
+struct ClaudeModel: Equatable {
+    let id: String
+    let name: String
+    let created: Date
+}
+
+enum ClaudeModels {
+    /// The models this key can use for Bellhop's one request shape, newest first. It reads one page
+    /// and ignores `has_more`. Sends the key and nothing else; no session data.
+    static func list(key: String, http: SmartHTTP) async -> Result<[ClaudeModel], SmartFailure> {
+        guard ClaudeAPI.isHeaderSafe(key) else { return .failure(.keyRejected) }
+        var request = URLRequest(url: ClaudeAPI.modelsURL, cachePolicy: .reloadIgnoringLocalCacheData,
+                                 timeoutInterval: ClaudeAPI.listTimeout)
+        request.httpMethod = "GET"
+        for (name, value) in ClaudeAPI.headers(key: key) where name != "content-type" {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        do {
+            let (data, response) = try await http.send(request)
+            return parse(data, status: response.statusCode)
+        } catch {
+            return .failure(ClaudeAPI.failure(for: error))
+        }
+    }
+
+    static func parse(_ data: Data, status: Int) -> Result<[ClaudeModel], SmartFailure> {
+        guard status == 200 else { return .failure(ClaudeAPI.failure(forStatus: status)) }
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let entries = object["data"] as? [[String: Any]] else { return .failure(.badReply) }
+        let models = entries.compactMap(model(from:)).sorted { $0.created > $1.created }
+        return .success(models)
+    }
+
+    /// Active models whose capabilities say they take structured output and low effort. An entry
+    /// with null or missing capabilities is left out: Bellhop cannot tell that it accepts its request.
+    private static func model(from entry: [String: Any]) -> ClaudeModel? {
+        guard let id = entry["id"] as? String, !id.isEmpty,
+              entry["lifecycle"] as? String == "active",
+              let capabilities = entry["capabilities"] as? [String: Any],
+              supported(capabilities["structured_outputs"]),
+              supported((capabilities["effort"] as? [String: Any])?["low"]) else { return nil }
+        let name = (entry["display_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+        let created = (entry["created_at"] as? String).flatMap(date(from:)) ?? .distantPast
+        return ClaudeModel(id: id, name: name, created: created)
+    }
+
+    private static func supported(_ capability: Any?) -> Bool {
+        (capability as? [String: Any])?["supported"] as? Bool == true
+    }
+
+    private static func date(from text: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+    }
+}
+
+// MARK: - The live transport
+
+/// Refuses every redirect: one could carry the key to another host.
+private final class SmartRedirectRefuser: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var refused: Bool { lock.withLock { flag } }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        lock.withLock { flag = true }
+        completionHandler(nil)
+        task.cancel()
+    }
+}
+
+/// An ephemeral session per request: no cookies, cache or stored credentials, redirects refused,
+/// and only the one host. It is the only code here that opens a connection.
+struct LiveSmartHTTP: SmartHTTP {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let url = request.url, url.scheme == "https", url.host == ClaudeAPI.host else {
+            throw URLError(.unsupportedURL)
+        }
+        var request = request
+        request.setValue("Bellhop", forHTTPHeaderField: "User-Agent")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let refuser = SmartRedirectRefuser()
+        let configuration = NtfyTransport.makeConfiguration(
+            base: .ephemeral, timeout: request.timeoutInterval, total: request.timeoutInterval)
+        let session = URLSession(configuration: configuration, delegate: refuser, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
+        guard !refuser.refused, let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, http)
+    }
+}
+
+// MARK: - Custom command
+
+enum SmartCommandOutcome: Equatable {
+    case exited(status: Int32, output: Data)
+    case timedOut
+    case outputTooLarge
+    case launchFailed
+    /// The caller's task was cancelled: the child was stopped like a timeout, and the result is not wanted.
+    case cancelled
+}
+
+protocol SmartCommandRunning {
+    func run(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
+             maxOutput: Int) async -> SmartCommandOutcome
+}
+
+/// What a command child may see: `PATH`, `HOME`, `TMPDIR` and `LANG`, and nothing else.
+enum SmartCommandEnvironment {
+    static let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    static let keys = ["PATH", "HOME", "TMPDIR", "LANG"]
+
+    /// `parent` is only asked for `LANG`; the other three come from the arguments.
+    static func make(parent: [String: String], home: String, temporaryDirectory: String) -> [String: String] {
+        let lang = parent["LANG"].flatMap { $0.isEmpty ? nil : $0 } ?? "en_US.UTF-8"
+        return ["PATH": path, "HOME": home, "TMPDIR": temporaryDirectory, "LANG": lang]
+    }
+
+    /// The parent's `LANG` through `getenv`: no other variable of this process is ever read.
+    static func liveParent() -> [String: String] {
+        guard let value = getenv("LANG") else { return [:] }
+        return ["LANG": String(cString: value)]
+    }
+}
+
+struct CommandClassifier: SmartClassifier {
+    static let timeout: TimeInterval = 20
+    static let maxOutput = 16 * 1_024
+    static let errorLimit = 60
+
+    let executable: URL
+    let model: String?
+    let timeout: TimeInterval
+    let runner: SmartCommandRunning
+    let parentEnvironment: [String: String]
+
+    init(executable: URL, model: String?, timeout: TimeInterval = CommandClassifier.timeout,
+         runner: SmartCommandRunning = ProcessCommandRunner(),
+         parentEnvironment: [String: String] = SmartCommandEnvironment.liveParent()) {
+        self.executable = executable
+        self.model = model
+        self.timeout = timeout
+        self.runner = runner
+        self.parentEnvironment = parentEnvironment
+    }
+
+    func classify(_ request: SmartRequest) async -> Result<String, SmartFailure> {
+        guard Self.isRunnable(executable) else { return .failure(.commandMissing) }
+        let environment = SmartCommandEnvironment.make(
+            parent: parentEnvironment, home: NSHomeDirectory(), temporaryDirectory: NSTemporaryDirectory())
+        let outcome = await runner.run(
+            executable: executable, input: Self.requestJSON(model: model, request: request),
+            environment: environment, timeout: timeout, maxOutput: Self.maxOutput)
+        switch outcome {
+        case .launchFailed: return .failure(.commandMissing)
+        case .timedOut: return .failure(.timedOut)
+        case .cancelled: return .failure(.commandFailed)
+        case .outputTooLarge: return .failure(.tooMuchOutput)
+        case .exited(let status, let output):
+            guard status == 0 else { return .failure(.commandFailed) }
+            return Self.read(output)
+        }
+    }
+
+    /// Checked at each run: the file exists, is a regular file and is executable.
+    static func isRunnable(_ url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: url.path)
+    }
+
+    // MARK: Contract v1
+
+    /// The one JSON object on stdin.
+    static func requestJSON(model: String?, request: SmartRequest) -> Data {
+        let limits = SmartText.limits(for: request.task)
+        var bounds: [String: Any] = ["max_chars": limits.maxChars]
+        if let words = limits.maxWords { bounds["max_words"] = words }
+        var object: [String: Any] = [
+            "bellhop_classifier": 1,
+            "task": request.task.rawValue,
+            "agent": request.agent,
+            "instructions": SmartText.instructions(for: request.task),
+            "limits": bounds,
+            "input": request.input.mapValues(\.jsonObject),
+        ]
+        if let model, !model.isEmpty { object["model"] = model }
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+    }
+
+    /// One JSON object with a string `text` (empty means no result). A non-empty string `error`
+    /// makes the run a failure.
+    static func read(_ output: Data) -> Result<String, SmartFailure> {
+        guard let object = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any] else {
+            return .failure(.badReply)
+        }
+        if let message = object["error"] as? String, !message.isEmpty {
+            return .failure(.commandError(String(message.prefix(errorLimit))))
+        }
+        guard let text = object["text"] as? String else { return .failure(.badReply) }
+        return .success(text)
+    }
+}
+
+// MARK: - Running the command
+
+/// Runs the file directly: no shell, no arguments, a fresh temporary working directory, the given
+/// environment and nothing else. stdin gets the request and then end of file; stdout is read up to
+/// a cap; stderr goes to the null device. On timeout the child gets SIGTERM, then SIGKILL after
+/// `killGrace`; one that writes past the cap is killed at once.
+struct ProcessCommandRunner: SmartCommandRunning {
+    let killGrace: TimeInterval
+
+    init(killGrace: TimeInterval = 2) { self.killGrace = killGrace }
+
+    func run(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
+             maxOutput: Int) async -> SmartCommandOutcome {
+        let job = SmartCommandJob(executable: executable, input: input, environment: environment, timeout: timeout,
+                                  maxOutput: maxOutput, killGrace: killGrace)
+        // Cancelling the caller's task stops the child the way a timeout does, so none outlives its caller.
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in job.start { continuation.resume(returning: $0) } }
+        } onCancel: { job.cancel() }
+    }
+}
+
+private final class SmartCommandJob: @unchecked Sendable {
+    private let executable: URL
+    private let input: Data
+    private let environment: [String: String]
+    private let timeout: TimeInterval
+    private let maxOutput: Int
+    private let killGrace: TimeInterval
+
+    private let process = Process()
+    private let stdin = Pipe()
+    private let stdout = Pipe()
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "bellhop.smart.command")
+    private let writer = DispatchQueue(label: "bellhop.smart.command.stdin")
+    private var source: DispatchSourceRead?
+    private var deadline: DispatchWorkItem?
+    private var output = Data()
+    private var overflowed = false
+    private var timedOut = false
+    private var cancelled = false
+    private var drained = false
+    private var finished = false
+    private var workDirectory: URL?
+
+    init(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
+         maxOutput: Int, killGrace: TimeInterval) {
+        self.executable = executable
+        self.input = input
+        self.environment = environment
+        self.timeout = timeout
+        self.maxOutput = maxOutput
+        self.killGrace = killGrace
+    }
+
+    func start(_ completion: @escaping (SmartCommandOutcome) -> Void) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bellhop-classifier-" + UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            return completion(.launchFailed)
+        }
+        workDirectory = directory
+        process.executableURL = executable
+        process.arguments = []
+        process.environment = environment
+        process.currentDirectoryURL = directory
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+
+        let readFD = stdout.fileHandleForReading.fileDescriptor
+        _ = fcntl(readFD, F_SETFL, fcntl(readFD, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let reader = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: queue)
+        reader.setEventHandler { [weak self] in self?.pump() }
+        let handle = stdout.fileHandleForReading
+        reader.setCancelHandler { try? handle.close() }
+        source = reader
+        reader.resume()
+
+        // Strong on purpose: nothing else holds the job while its child runs; `finish` lets it go.
+        process.terminationHandler = { _ in self.finish(completion) }
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            reader.cancel()
+            cleanUp()
+            return completion(.launchFailed)
+        }
+        // The parent's copies of the child's ends must close, or the pipes never report end of file.
+        try? stdin.fileHandleForReading.close()
+        try? stdout.fileHandleForWriting.close()
+        writer.async { [self] in feed() }
+        if lock.withLock({ cancelled }) { stopChild() }
+        let item = DispatchWorkItem { [weak self] in self?.expire() }
+        lock.withLock { deadline = item }
+        queue.asyncAfter(deadline: .now() + timeout, execute: item)
+    }
+
+    /// Writes the request, then closes stdin. A child that exits without reading gives EPIPE; that is fine.
+    private func feed() {
+        let descriptor = stdin.fileHandleForWriting.fileDescriptor
+        input.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count, let base = buffer.baseAddress {
+                let n = write(descriptor, base + offset, buffer.count - offset)
+                if n > 0 { offset += n; continue }
+                if n < 0, errno == EINTR { continue }
+                break
+            }
+        }
+        try? stdin.fileHandleForWriting.close()
+    }
+
+    /// Reads whatever is there without blocking, and kills the child once it passes the cap.
+    private func pump() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !drained, !finished else { return }
+        var chunk = [UInt8](repeating: 0, count: 4_096)
+        while true {
+            let n = read(stdout.fileHandleForReading.fileDescriptor, &chunk, chunk.count)
+            if n > 0 {
+                output.append(chunk, count: n)
+                guard output.count > maxOutput else { continue }
+                overflowed = true
+                stopReading()
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                return
+            }
+            if n < 0, errno == EINTR { continue }
+            if n == 0 { stopReading() }
+            return
+        }
+    }
+
+    /// Called with the lock held.
+    private func stopReading() {
+        guard !drained else { return }
+        drained = true
+        source?.cancel()
+    }
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+        stopChild()
+    }
+
+    private func expire() {
+        let expired: Bool = lock.withLock {
+            guard !finished, process.isRunning else { return false }
+            timedOut = true
+            return true
+        }
+        if expired { stopChild() }
+    }
+
+    /// SIGTERM now, SIGKILL after the grace if the child is still there.
+    private func stopChild() {
+        guard process.isRunning else { return }
+        process.terminate()
+        queue.asyncAfter(deadline: .now() + killGrace) { [self] in
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
+    }
+
+    private func finish(_ completion: (SmartCommandOutcome) -> Void) {
+        process.terminationHandler = nil
+        pump()
+        let outcome: SmartCommandOutcome = lock.withLock {
+            finished = true
+            deadline?.cancel()
+            stopReading()
+            if timedOut { return .timedOut }
+            if cancelled { return .cancelled }
+            if overflowed { return .outputTooLarge }
+            return .exited(status: process.terminationStatus, output: output)
+        }
+        cleanUp()
+        completion(outcome)
+    }
+
+    private func cleanUp() {
+        if let workDirectory { try? FileManager.default.removeItem(at: workDirectory) }
+    }
+}

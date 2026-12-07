@@ -728,9 +728,12 @@ private final class FakeGH {
     @Test func aTimedOutGhThatIgnoresSigtermIsKilledAndALaterLookupProceeds() async throws {
         store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
         let clock = ClockBox(t0)
-        let watcher = watcher(try fakeGH(), clock, timeout: 1)
+        // 20 s is a hang guard, not a pace: the test waits on the pid file and then on the process being
+        // gone. A 1 s timeout lost the race to a slow `sh` start under load and killed gh before it
+        // wrote its pid.
+        let watcher = watcher(try fakeGH(), clock, timeout: 20)
         watcher.expanded = true
-        #expect(await waitUntil { !pids().isEmpty })   // not `ready`: a slow start may let the timeout win the race to the trap
+        #expect(await waitUntil { !pids().isEmpty })
         let pid = try #require(pids().first)
         #expect(await waitUntil { isGone(pid) })
 
