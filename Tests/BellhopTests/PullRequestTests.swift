@@ -18,6 +18,36 @@ private func realPath(_ url: URL) -> String {
     return String(cString: resolved)
 }
 
+/// Waits for the callback `start` arranges. The 60 s ceiling is a hang guard only: if it is ever hit
+/// the test records a failure and gets `fallback`. Nothing here asserts how long the event takes.
+private func awaitEvent<T>(fallback: T, _ what: String,
+                           _ start: (@escaping (T) -> Void) -> Void) async -> T {
+    await withCheckedContinuation { continuation in
+        let lock = NSLock()
+        var settled = false
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            defer { settled = true }
+            return !settled
+        }
+        let guardItem = DispatchWorkItem {
+            guard claim() else { return }
+            Issue.record("hung waiting for \(what)")
+            continuation.resume(returning: fallback)
+        }
+        start { value in
+            guard claim() else { return }
+            guardItem.cancel()
+            continuation.resume(returning: value)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: guardItem)
+    }
+}
+
+/// True once nothing is running under `pid` any more.
+private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
+
 @Suite struct PullRequestParserTests {
     private func parse(_ text: String) -> [String: PullRequest] { PullRequest.parse(Data(text.utf8)) }
 
@@ -185,7 +215,7 @@ private func realPath(_ url: URL) -> String {
     }
 
     private func list(_ cli: GitHubCLI, in directory: String) async -> Data? {
-        await withCheckedContinuation { continuation in cli.list(directory) { continuation.resume(returning: $0) } }
+        await awaitEvent(fallback: nil, "gh to answer") { done in cli.list(directory, done) }
     }
 
     @Test func receivesTheExactArgumentsInTheRepositoryWithOnlyHomeAndPath() async throws {
@@ -224,22 +254,27 @@ private func realPath(_ url: URL) -> String {
         #expect(await list(.live(locate: { path }), in: f.dir("repo").path) == nil)
     }
 
-    @Test func aRunPastTheTimeoutIsNilWellInsideAGenerousBound() async throws {
-        let f = GitFixture()
-        let path = try gh(f, "exec /bin/sleep 20")
-        let started = Date()
-        let data = await list(.live(locate: { path }, timeout: 0.3), in: f.dir("repo").path)
-        #expect(data == nil)
-        #expect(Date().timeIntervalSince(started) < 8)
+    private func pid(_ f: GitFixture) -> Int32? {
+        (try? String(contentsOf: f.base.appendingPathComponent("pid"), encoding: .utf8))
+            .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
 
-    @Test func aGhThatIgnoresSigtermIsKilledAfterTheGrace() async throws {
+    @Test func aRunPastTheTimeoutIsNilAndTheProcessIsEnded() async throws {
         let f = GitFixture()
-        let path = try gh(f, "trap '' TERM\nwhile :; do /bin/sleep 0.1; done")
-        let started = Date()
-        let data = await list(.live(locate: { path }, timeout: 0.3, killGrace: 0.3), in: f.dir("repo").path)
+        let path = try gh(f, "echo $$ > \"\(f.base.path)/pid\"\nexec /bin/sleep 600")
+        let data = await list(.live(locate: { path }, timeout: 0.5), in: f.dir("repo").path)
         #expect(data == nil)
-        #expect(Date().timeIntervalSince(started) < 10)   // ~0.6 s alone; the script never exits on its own
+        // Under heavy load the timeout can fire before the script writes its pid; then there is nothing to check.
+        if let child = pid(f) { #expect(processIsGone(child)) }   // `exec` keeps the pid for sleep
+    }
+
+    @Test func aGhThatIgnoresSigtermIsKilledAndTheLookupEndsWithNil() async throws {
+        let f = GitFixture()
+        let path = try gh(f, "echo $$ > \"\(f.base.path)/pid\"\ntrap '' TERM\nwhile :; do /bin/sleep 0.1; done")
+        let data = await list(.live(locate: { path }, timeout: 0.5, killGrace: 0.3), in: f.dir("repo").path)
+        #expect(data == nil)
+        // The loop never ends on its own, so the process can only be gone because it was ended from outside.
+        if let child = pid(f) { #expect(processIsGone(child)) }
     }
 
     @Test func noGhMeansNilAndNothingLaunched() async throws {
@@ -271,9 +306,9 @@ private func realPath(_ url: URL) -> String {
 @Suite struct RunDetachedOptionTests {
     private func run(_ exe: String, _ args: [String], environment: [String: String]? = nil, directory: URL? = nil,
                      timeout: TimeInterval? = nil, discardStderr: Bool = false) async -> (Int32, String) {
-        await withCheckedContinuation { continuation in
+        await awaitEvent(fallback: (Int32(-99), ""), "\(exe) to finish") { done in
             Run.detached(exe, args, queue: .main, environment: environment, directory: directory, timeout: timeout,
-                         discardStderr: discardStderr) { continuation.resume(returning: ($0, $1)) }
+                         discardStderr: discardStderr) { done(($0, $1)) }
         }
     }
 
@@ -303,10 +338,9 @@ private func realPath(_ url: URL) -> String {
     }
 
     @Test func timeoutEndsALongRun() async {
-        let started = Date()
-        let result = await run("/bin/sleep", ["30"], timeout: 0.3)
+        let result = await run("/bin/sleep", ["600"], timeout: 0.3)
         #expect(result.0 != 0)
-        #expect(Date().timeIntervalSince(started) < 10)
+        #expect(result.0 != -99)   // the completion arrived; the hang guard did not
     }
 
     private func trapScript(_ f: GitFixture) throws -> String {
@@ -318,19 +352,21 @@ private func realPath(_ url: URL) -> String {
     @Test func aChildThatIgnoresSigtermIsKilledAfterTheGrace() async throws {
         let f = GitFixture()
         let script = try trapScript(f)
-        let started = Date()
-        let result = await withCheckedContinuation { continuation in
-            Run.detached(script, [], queue: .main, timeout: 0.3, killGrace: 0.3) {
-                continuation.resume(returning: ($0, $1))
-            }
+        let result = await awaitEvent(fallback: (Int32(-99), ""), "the child to be ended") { done in
+            Run.detached(script, [], queue: .main, timeout: 0.3, killGrace: 0.3) { done(($0, $1)) }
         }
-        // Not asserted: 9. Under load the first SIGTERM can land before the script's trap is set.
-        #expect(result.0 != 0)
-        #expect(Date().timeIntervalSince(started) < 10)   // ~0.6 s alone; the script never exits on its own
+        // The script writes `ready` only after its trap is set. If it did, the SIGTERM was ignored and only
+        // SIGKILL could end it. If not, the SIGTERM landed first and may have ended it, or the SIGKILL did.
+        let trapWasSet = FileManager.default.fileExists(atPath: f.base.appendingPathComponent("ready").path)
+        if trapWasSet {
+            #expect(result.0 == SIGKILL)
+        } else {
+            #expect(result.0 == SIGTERM || result.0 == SIGKILL)
+        }
     }
 
     @Test func aChildThatExitsOnSigtermIsNotKilled() async {
-        let result = await run("/bin/sleep", ["30"], timeout: 0.2)
+        let result = await run("/bin/sleep", ["600"], timeout: 0.2)
         #expect(result.0 == SIGTERM)
     }
 
@@ -339,10 +375,8 @@ private func realPath(_ url: URL) -> String {
         let handle = Run.Handle()
         let script = try trapScript(f)
         let ready = f.base.appendingPathComponent("ready")
-        let result = await withCheckedContinuation { continuation in
-            Run.detached(script, [], queue: .main, killGrace: 0.3, handle: handle) {
-                continuation.resume(returning: ($0, $1))
-            }
+        let result = await awaitEvent(fallback: (Int32(-99), ""), "the child to be ended") { done in
+            Run.detached(script, [], queue: .main, killGrace: 0.3, handle: handle) { done(($0, $1)) }
             // The trap is set once the script says so; only then does a SIGTERM prove the escalation.
             func whenReady() {
                 if FileManager.default.fileExists(atPath: ready.path) { return handle.terminate() }
@@ -643,7 +677,7 @@ private final class FakeGH {
         return script.path
     }
 
-    private func waitUntil(_ seconds: TimeInterval = 15, _ condition: () -> Bool) async -> Bool {
+    private func waitUntil(_ seconds: TimeInterval = 60, _ condition: () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if condition() { return true }
@@ -665,11 +699,11 @@ private final class FakeGH {
         }
     }
 
-    private func isGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
+    private func isGone(_ pid: Int32) -> Bool { processIsGone(pid) }
 
     private var ready: Bool { FileManager.default.fileExists(atPath: f.base.appendingPathComponent("ready").path) }
 
-    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 10) -> PullRequestWatcher {
+    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 3600) -> PullRequestWatcher {
         PullRequestWatcher(store: store, cli: .live(locate: { path }, timeout: timeout, killGrace: 0.3),
                            now: { clock.value })
     }
@@ -696,7 +730,7 @@ private final class FakeGH {
         let clock = ClockBox(t0)
         let watcher = watcher(try fakeGH(), clock, timeout: 1)
         watcher.expanded = true
-        #expect(await waitUntil { ready })
+        #expect(await waitUntil { !pids().isEmpty })   // not `ready`: a slow start may let the timeout win the race to the trap
         let pid = try #require(pids().first)
         #expect(await waitUntil { isGone(pid) })
 

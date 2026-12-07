@@ -40,7 +40,7 @@ enum Run {
             handle?.attach(process, grace: killGrace)
             try? capture.writer.close()
             if let deadline, let timeout {
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
+                watchdog.asyncAfter(deadline: .now() + timeout, execute: deadline)
             }
             return true
         } catch {
@@ -51,6 +51,10 @@ enum Run {
     }
 
     static let defaultKillGrace: TimeInterval = 2
+
+    /// Runs every timeout and SIGKILL escalation. Its own serial queue, never the main queue and
+    /// never a shared global one, so a stuck process is ended on time however busy the app is.
+    private static let watchdog = DispatchQueue(label: "bellhop.run.watchdog", qos: .userInitiated)
 
     /// Lets a caller end a process it started with `detached`: SIGTERM now, SIGKILL after the grace
     /// if the process ignored it. Safe from any thread, and a no-op once the process has exited.
@@ -79,7 +83,7 @@ enum Run {
     fileprivate static func stop(_ process: Process, grace: TimeInterval) {
         guard process.isRunning else { return }
         process.terminate()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + grace) {
+        watchdog.asyncAfter(deadline: .now() + grace) {
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
     }
