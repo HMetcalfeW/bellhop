@@ -11,12 +11,15 @@ enum Run {
     /// directory; `timeout` sends it SIGTERM after that many seconds and SIGKILL `killGrace` seconds
     /// after that if it is still running (the completion still arrives, with a non-zero status);
     /// `handle` lets the caller end it early the same way; `discardStderr` sends stderr to the null device instead of the
-    /// captured text, so a caller that parses stdout never sees diagnostics in it.
+    /// captured text, so a caller that parses stdout never sees diagnostics in it. `schedule` arms the
+    /// `timeout` deadline (the default runs it on the watchdog queue after the delay); a test passes its
+    /// own to decide when the deadline fires.
     @discardableResult
     static func detached(_ executable: String, _ args: [String], queue: DispatchQueue = .main,
                          environment: [String: String]? = nil, directory: URL? = nil,
                          timeout: TimeInterval? = nil, killGrace: TimeInterval = defaultKillGrace,
                          handle: Handle? = nil, discardStderr: Bool = false,
+                         schedule: Schedule? = nil,
                          completion: ((Int32, String) -> Void)? = nil) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -40,7 +43,8 @@ enum Run {
             handle?.attach(process, grace: killGrace)
             try? capture.writer.close()
             if let deadline, let timeout {
-                watchdog.asyncAfter(deadline: .now() + timeout, execute: deadline)
+                if let schedule { schedule.arm(timeout, deadline) }
+                else { watchdog.asyncAfter(deadline: .now() + timeout, execute: deadline) }
             }
             return true
         } catch {
@@ -51,6 +55,12 @@ enum Run {
     }
 
     static let defaultKillGrace: TimeInterval = 2
+
+    /// How a `timeout` deadline is armed. A struct and not a bare closure, so a trailing completion
+    /// closure at a call site still binds to `completion`.
+    struct Schedule {
+        let arm: (TimeInterval, DispatchWorkItem) -> Void
+    }
 
     /// Runs every timeout and SIGKILL escalation. Its own serial queue, never the main queue and
     /// never a shared global one, so a stuck process is ended on time however busy the app is.

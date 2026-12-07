@@ -110,7 +110,8 @@ struct GitHubCLI {
     /// gh is looked up again on every call, so one installed later is found.
     static func live(locate: @escaping () -> String? = { GitHubCLI.locate() },
                      timeout: TimeInterval = GitHubCLI.timeout,
-                     killGrace: TimeInterval = GitHubCLI.killGrace) -> GitHubCLI {
+                     killGrace: TimeInterval = GitHubCLI.killGrace,
+                     schedule: Run.Schedule? = nil) -> GitHubCLI {
         let current = CurrentRun()
         return GitHubCLI(
             isInstalled: { locate() != nil },
@@ -126,7 +127,7 @@ struct GitHubCLI {
                              environment: environment(gh: gh, home: home),
                              directory: URL(fileURLWithPath: directory, isDirectory: true),
                              timeout: timeout, killGrace: killGrace, handle: handle,
-                             discardStderr: true) { status, output in
+                             discardStderr: true, schedule: schedule) { status, output in
                     completion(status == 0 ? Data(output.utf8) : nil)
                 }
             },

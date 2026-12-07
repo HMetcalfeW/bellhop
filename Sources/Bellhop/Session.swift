@@ -594,6 +594,8 @@ extension AgentSession {
         if name == "PreToolUse" {
             guard !wasFinished(tool, from: agentID, after: ts) else { return false }
             noteToolStart(tool, from: agentID, at: ts)
+            // A request without an ID clears only on its matching completion, Stop or UserPromptSubmit,
+            // never here. Ambiguous: a denial and a still-pending parallel request look the same; prefer showing waiting.
             clearNotificationAttention(from: agentID, at: ts)
             if let blocking { raise(blocking, for: tool, from: agentID, at: ts) }
         } else {
