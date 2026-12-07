@@ -624,12 +624,14 @@ extension AgentSession {
         return Headline.make(firstPrompt)
     }
 
-    /// "atlas", or "~/Projects" when cwd is the home directory or a direct child of it.
+    /// "atlas", or "~/Projects" when cwd is the home directory or a direct child of it. Only home is
+    /// ever a bare "~": a directory literally named `~` elsewhere gets its full path.
     func location(home: String = NSHomeDirectory()) -> String {
         guard !cwd.isEmpty else { return "session" }
         let dir = Self.trimmed(cwd), base = Self.trimmed(home)
         if dir == base { return "~" }
         let last = (dir as NSString).lastPathComponent
+        if last == "~", (dir as NSString).deletingLastPathComponent != base { return dir }
         return (dir as NSString).deletingLastPathComponent == base ? "~/\(last)" : last
     }
 

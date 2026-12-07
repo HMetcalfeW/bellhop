@@ -255,6 +255,12 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m["e"]?.folder == "~/Projects")
     }
 
+    @Test func aFolderLiterallyNamedTildeNeverTakesHomesLabel() {
+        let m = meta([row("a", cwd: "/tmp/~"), row("b", cwd: "/Users/h")])
+        #expect(m["a"]?.folder == "/tmp/~")
+        #expect(m["b"]?.folder == "~")
+    }
+
     @Test func homeChildrenWithTheSameNameAsAnotherRowKeepTheirTildeLabel() {
         let m = meta([row("a", cwd: "/Users/h/app"), row("b", cwd: "/srv/app"), row("c", cwd: "/opt/app")])
         #expect(m["a"]?.folder == "~/app")
