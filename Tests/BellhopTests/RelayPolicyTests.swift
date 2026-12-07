@@ -36,10 +36,9 @@ private func request(
 
 private func evaluate(
     _ req: ApprovalRequest, _ cfg: ApprovalPolicyConfig = config(), away: Bool = true,
-    links: [String: String] = [:], isFile: @escaping (String) -> Bool = { _ in true }
+    links: [String: String] = [:]
 ) -> Eligibility {
-    ApprovalPolicy.evaluate(request: req, config: cfg, away: away, home: home, resolve: fakeResolve(links),
-                            isFile: isFile)
+    ApprovalPolicy.evaluate(request: req, config: cfg, away: away, home: home, resolve: fakeResolve(links))
 }
 
 private func edit(_ path: String, cwd: String = project, links: [String: String] = [:]) -> Eligibility {
@@ -238,7 +237,7 @@ struct ApprovalGateTests {
     }
 
     @Test("a glob with a wildcard in a dot segment is refused, for Grep and for Glob", arguments: [
-        ".e*", "*.pe*", ".gi*/config", ".en*", ".git/**", "**/.ss*/*", ".*", "**/.*/x", "src/.c*", ".{g}it",
+        ".e*", ".gi*/config", ".en*", ".git/**", "**/.ss*/*", ".*", "**/.*/x", "src/.c*", ".{g}it",
         "**/.[gG]it/**", "{.g*,x}/y", "!.gi*", "x/.cl*/x",
     ])
     func dotWildcards(_ glob: String) {
@@ -246,13 +245,18 @@ struct ApprovalGateTests {
         #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
     }
 
+    @Test("a Grep glob with a wildcard that reaches a protected extension is refused")
+    func grepGlobProtectedExtensionWildcard() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "*.pe*", "path": "a.swift"])) == .no(.protectedPath))
+    }
+
     @Test("a glob segment that matches a protected name is refused, whatever its spelling", arguments: [
         "*", "src/*", "**/*", "*.md", "*rc", "*.pem", "*gi*", "*it", "*ssh", "*claude*", "*env", "*.pe*", "*_rsa",
         "*.ke*", "*GIT", "*.MD", "id_*", "*git*/x", "**/*/config", "a/**/*.{md,txt}",
     ])
     func segmentMatchesProtected(_ glob: String) {
+        // A Grep glob would read the contents of what it matches; a Glob lists names only (below).
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
-        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
     }
 
     @Test("a plain extension glob stays eligible for Grep and for Glob", arguments: [
@@ -270,68 +274,92 @@ struct ApprovalGateTests {
         #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
     }
 
-    @Test("a Grep is remote only on one existing regular file: no path, a directory or a missing file is Mac-only")
-    func grepOnlyOnAFile() {
-        let notFile: (String) -> Bool = { $0.hasSuffix("/a.swift") }
-        func grep(_ input: [String: Any]) -> Eligibility {
-            evaluate(request("Grep", input), isFile: notFile)
-        }
+    @Test("a Grep is remote with no path, a directory path or a file path, and the phone sees where")
+    func grepAnywhereInTheProject() {
+        func grep(_ input: [String: Any]) -> Eligibility { evaluate(request("Grep", input)) }
+        #expect(grep(["pattern": "TOKEN"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj"))
+        #expect(grep(["pattern": "TOKEN", "path": "."]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj"))
+        #expect(grep(["pattern": "TOKEN", "path": "src"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj/src"))
         #expect(grep(["pattern": "TOKEN", "path": "a.swift"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj/a.swift"))
-        #expect(grep(["pattern": "TOKEN"]) == .no(.directorySearch))
-        #expect(grep(["pattern": "TOKEN", "path": "."]) == .no(.directorySearch))
-        #expect(grep(["pattern": "TOKEN", "path": "src"]) == .no(.directorySearch))
-        #expect(grep(["pattern": "TOKEN", "path": "missing.swift"]) == .no(.directorySearch))
-        #expect(grep(["pattern": "TOKEN", "path": "src/b.swift"]) == .no(.directorySearch))
-        // The broad searches that read hidden, unignored files, without a glob that names them.
-        for glob in ["**", "**/*.json", "!*.swift"] {
-            #expect(!isEligible(grep(["pattern": "TOKEN", "glob": glob])), "\(glob)")
-            #expect(!isEligible(grep(["pattern": "TOKEN", "glob": glob, "path": "src"])), "\(glob)")
-        }
-        #expect(grep(["pattern": "TOKEN", "type": "json"]) == .no(.directorySearch))
-        #expect(evaluate(request("Grep", ["pattern": "TOKEN", "type": "json", "path": "src"]),
-                         isFile: { _ in false }) == .no(.directorySearch))
-        // A protected file or folder is refused before the file test.
-        for path in [".envrc", ".npmrc", ".claude/settings.json", ".claude/settings.local.json", ".git"] {
-            #expect(evaluate(request("Grep", ["pattern": "TOKEN", "path": path])) == .no(.protectedPath), "\(path)")
-        }
-        #expect(evaluate(request("Grep", ["pattern": "x", "path": "/etc/hosts"])) == .no(.outsideProject))
+        #expect(grep(["pattern": "TOKEN", "type": "json"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj\ntype: json"))
+        #expect(isEligible(grep(["pattern": "TOKEN", "path": "src", "glob": "*.swift"])))
     }
 
-    @Test("the real file test accepts a regular file only")
-    func realIsFile() throws {
-        let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-isfile-\(UUID().uuidString)")
-        defer { try? fm.removeItem(at: base) }
-        try fm.createDirectory(at: base, withIntermediateDirectories: true)
-        let file = base.appendingPathComponent("f.txt")
-        try Data("x".utf8).write(to: file)
-        try fm.createSymbolicLink(at: base.appendingPathComponent("l"), withDestinationURL: file)
-        #expect(ApprovalPolicy.systemIsFile(file.path))
-        #expect(ApprovalPolicy.systemIsFile(base.appendingPathComponent("l").path))
-        #expect(!ApprovalPolicy.systemIsFile(base.path))
-        #expect(!ApprovalPolicy.systemIsFile(base.appendingPathComponent("nope").path))
-        #expect(!ApprovalPolicy.systemIsFile("/dev/null"))
-    }
-
-    @Test("a Glob made only of ** reaches everything and is refused", arguments: [
-        "**", "**/**", "**/", "/**", "**/**/**", "!**", "{**,**}",
-        "./**", "**/.", "**/./**", ".", "./", "./.", "**/./**/.", "{./**,**/.}", "//**//",
+    @Test("a Grep aimed at a protected path or outside the project is refused", arguments: [
+        ".envrc", ".env", ".env.local", "src/.env", ".npmrc", ".claude/settings.json", ".claude", ".git", ".ssh",
+        "~/.ssh", "~/.ssh/id_ed25519", "~/.claude", "~/Library", "id_rsa", "server.pem",
     ])
-    func globOnlyStars(_ glob: String) {
+    func grepProtectedPath(_ path: String) {
+        let verdict = evaluate(request("Grep", ["pattern": "TOKEN", "path": path]))
+        #expect(!isEligible(verdict), "\(path)")
+        #expect(verdict == .no(.protectedPath) || verdict == .no(.outsideProject), "\(path)")
+    }
+
+    @Test("a Grep outside the project is refused")
+    func grepOutside() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "/etc/hosts"])) == .no(.outsideProject))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "/"])) == .no(.outsideProject))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "../other"])) == .no(.outsideProject))
+    }
+
+    @Test("a Grep project-wide whose glob would read a protected file stays refused", arguments: [
+        ".env", "**/.env.local", ".git/**", "*", "**", "**/*.json",
+    ])
+    func grepProjectWideProtectedGlob(_ glob: String) {
+        #expect(!isEligible(evaluate(request("Grep", ["pattern": "TOKEN", "glob": glob]))), "\(glob)")
+        #expect(!isEligible(evaluate(request("Grep", ["pattern": "TOKEN", "glob": glob, "path": "src"]))), "\(glob)")
+    }
+
+    @Test("a Grep without a pattern is malformed, and Bash and every MCP tool are still refused")
+    func otherToolsStayRefused() {
+        #expect(evaluate(request("Grep", ["path": "src"])) == .no(.malformed))
+        #expect(evaluate(request("Grep", nil)) == .no(.malformed))
+        #expect(evaluate(request("Grep", [:])) == .no(.malformed))
+        #expect(evaluate(request("Bash", ["command": "rg TOKEN"])) == .no(.shellNotRemote))
+        #expect(evaluate(request("Bash", ["command": "ls"])) == .no(.shellNotRemote))
+        #expect(evaluate(request("mcp__fs__search", ["pattern": "x"])) == .no(.unsupportedTool))
+        #expect(evaluate(request("mcp__x__grep", ["pattern": "x", "path": "src"])) == .no(.unsupportedTool))
+    }
+
+    @Test("a Glob of any breadth is eligible: it lists names only", arguments: [
+        "**", "**/**", "**/", "**/**/**", "!**", "{**,**}", "./**", "**/.", "**/./**", ".", "./", "./.",
+        "**/./**/.", "{./**,**/.}", "*", "*.md", "src/*", "**/*", "*.json", "*.toml", "*rc", "*env", "*.MD",
+        "a/**/*.{md,txt}", "*git*/x", "[a-b]*.swift", "file?.swift",
+    ])
+    func globAnyBreadth(_ glob: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+    }
+
+    @Test("a Glob that starts outside the project is refused, even a bare ** there", arguments: [
+        "/**", "//**//", "/etc/*", "~/**", "../**", "src/../../*",
+    ])
+    func globOutside(_ glob: String) {
         #expect(!isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
     }
 
-    @Test("a Glob with a name beside the ** stays eligible: it lists names only", arguments: [
+    @Test("a Glob that targets a protected path is refused, however it is spelled", arguments: [
+        "**/.env", ".env", "**/.env.*", "**/*.pem", "**/id_rsa", "id_*", ".ssh/**", "**/.ssh/*", ".git/**",
+        "**/.git/config", ".claude/*", "CLAUDE.md", "**/AGENTS.md", ".npmrc", "**/.aws/credentials",
+        "node_modules/.bin/*", "**/{.env,x}", ".*", ".e*", "**/.*/x", "**/.e?v", "[.]env*", "*.?em", "id_rs?",
+        "CLAUDE.m?", #"src/\.env"#, "*.{swift", String(repeating: "{a,b}", count: 7),
+    ])
+    func globProtected(_ glob: String) {
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a Glob whose path is protected or outside the project is refused", arguments: [
+        ".ssh", ".git", ".claude", "~/.ssh", "/etc", "src/.env",
+    ])
+    func globPath(_ path: String) {
+        #expect(!isEligible(evaluate(request("Glob", ["pattern": "**", "path": path]))), "\(path)")
+    }
+
+    @Test("a Glob with a name beside the ** is eligible", arguments: [
         "src/**", "**/*.swift", "**/Package.swift", "Sources/**/*.swift",
         "./src/**", "src/./*.swift", "./**/*.swift", "**/./Package.swift",
     ])
     func globWithNames(_ glob: String) {
         #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
-    }
-
-    @Test("an extension that is a protected file's own is refused", arguments: ["*.json", "*.rs", "*.toml", "*.yml", "*.yaml", "*.md"])
-    func protectedExtensions(_ glob: String) {
-        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
     }
 
     @Test("the phone is shown the Grep's glob, type and path")
