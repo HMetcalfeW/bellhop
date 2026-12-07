@@ -273,6 +273,11 @@ final class SessionStore {
             guard let data = try? Data(contentsOf: file),
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             else { continue }
+            // Safe to run again once sessions are live (Try Again after a failed bind): a file no newer
+            // than what the session already holds is the same event, and replaying it would only mark
+            // the row restored.
+            if let id = (obj["event"] as? [String: Any])?["session_id"] as? String, let known = sessions[id],
+               let ts = (obj["ts"] as? NSNumber)?.doubleValue, Date(timeIntervalSince1970: ts) <= known.updatedAt { continue }
             ingest(obj, replay: true)
         }
         prune()

@@ -81,6 +81,15 @@ enum KeyPolicy {
     }
 }
 
+/// How registering the hot key went.
+enum HotKeyStatus: Equatable {
+    case registered
+    /// Another app holds the combination (`eventHotKeyExistsErr`).
+    case taken
+    /// Anything else: the handler or the registration failed for another reason.
+    case failed
+}
+
 /// A global hot key through Carbon's `RegisterEventHotKey`, which needs no permission.
 final class HotKey {
     /// The one place the combination is defined: control-option-B (Chrome and Safari use
@@ -98,10 +107,10 @@ final class HotKey {
 
     deinit { unregister() }
 
-    /// Returns whether the combination is now ours (another app may already hold it).
+    /// Whether the combination is now ours. Safe to call again: a key we hold stays held.
     @discardableResult
-    func register() -> Bool {
-        guard hotKeyRef == nil else { return true }
+    func register() -> HotKeyStatus {
+        guard hotKeyRef == nil else { return .registered }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let installed = InstallEventHandler(
             GetApplicationEventTarget(),
@@ -114,16 +123,16 @@ final class HotKey {
         )
         guard installed == noErr else {
             NSLog("Bellhop: hot key handler failed (\(installed))")
-            return false
+            return .failed
         }
         let id = EventHotKeyID(signature: OSType(0x42_48_4F_50), id: 1)  // "BHOP"
         let status = RegisterEventHotKey(Self.keyCode, Self.modifiers, id, GetApplicationEventTarget(), 0, &hotKeyRef)
         guard status == noErr else {
             NSLog("Bellhop: hot key unavailable (\(status))")
             unregister()
-            return false
+            return status == OSStatus(eventHotKeyExistsErr) ? .taken : .failed
         }
-        return true
+        return .registered
     }
 
     func unregister() {

@@ -8,6 +8,8 @@ final class EventServer {
     private let path: String
     private let handler: ([String: Any]) -> Void
     private var fd: Int32 = -1
+    /// The socket's descriptor while one is held, else -1. A failed start holds none.
+    var heldDescriptor: Int32 { fd }
     private var source: DispatchSourceRead?
     private let acceptQueue = DispatchQueue(label: "bellhop.accept")
     private let readQueue = DispatchQueue(label: "bellhop.read")  // serial: keeps events in order
@@ -18,7 +20,7 @@ final class EventServer {
     }
 
     func start() throws {
-        // A retry after a failed attempt must not leak the failed attempt's descriptor.
+        // A retry after a failed attempt must not leak a descriptor, so every failure closes its own.
         if source == nil, fd >= 0 {
             close(fd)
             fd = -1
@@ -26,6 +28,13 @@ final class EventServer {
         unlink(path)
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Failure(call: "socket", code: errno) }
+        var bound = false
+        defer {
+            if !bound {
+                close(fd)
+                fd = -1
+            }
+        }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -48,6 +57,7 @@ final class EventServer {
         src.setEventHandler { [weak self] in self?.acceptAll() }
         src.resume()
         source = src
+        bound = true
     }
 
     private func acceptAll() {

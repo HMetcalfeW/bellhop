@@ -194,8 +194,10 @@ final class IslandController: NSObject {
     var retryEventSocket: (() -> Void)?
     /// Compares this process with the bundle on disk. Nil when the app is not running from a bundle.
     var updateWatch: UpdateWatch?
-    /// The hot key could not be registered. Settings → General says so under the shortcut.
-    private(set) var hotKeyUnavailable = false
+    /// How the last registration of the hot key went. Settings → General says so under the shortcut.
+    private(set) var hotKeyStatus = HotKeyStatus.registered
+    /// Tries to register the hot key again; General calls it as it opens. Nil until `App` wires it.
+    var retryHotKey: (() -> HotKeyStatus)?
     /// Ends the app. Tests replace it.
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
@@ -818,27 +820,28 @@ final class IslandController: NSObject {
     /// Re-reads the bundle on disk. Called as the island opens and by the app's timer.
     func checkForUpdate(announce: Bool = true) {
         guard let updateWatch else { return }
-        if updateWatch.needsRestart() {
-            raiseNotice(.restartAfterUpdate, announce: announce)
+        if let notice = updateWatch.notice() {
+            raiseNotice(notice, announce: announce)
         } else {
             clearNotice(.restartAfterUpdate)
         }
     }
 
-    /// Runs one attempt to bind the event socket and keeps its notice in step with the result.
+    /// Runs one attempt to bind the event socket (replaying the spool when it works) and keeps its notice in step.
     func attemptEventSocket(_ start: () throws -> Void) {
-        do {
-            try start()
-            clearNotice(.eventSocketFailed)
-        } catch {
-            NSLog("Bellhop: could not listen on \(Paths.socket): \(error)")
-            raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(error)))
-        }
+        eventSocketResult(EventSocket.bind(start, replaying: store))
     }
 
-    func hotKeyRegistration(succeeded: Bool) {
-        hotKeyUnavailable = !succeeded
-        settingsModel?.updateSystem { $0.hotKeyUnavailable = !succeeded }
+    /// The outcome of a bind: nil clears the notice, a failure raises it.
+    func eventSocketResult(_ failure: Error?) {
+        guard let failure else { return clearNotice(.eventSocketFailed) }
+        NSLog("Bellhop: could not listen on \(Paths.socket): \(failure)")
+        raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
+    }
+
+    func hotKeyRegistration(_ status: HotKeyStatus) {
+        hotKeyStatus = status
+        settingsModel?.updateSystem { $0.hotKey = status }
     }
 
     private func performNotice(_ action: NoticeAction) {
@@ -1001,6 +1004,8 @@ final class IslandController: NSObject {
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
+        // Another app may have let go of the shortcut since launch.
+        if model.route == .general, before != .general, let retryHotKey { hotKeyRegistration(retryHotKey()) }
         if model.route != before || model.pageHeight != oldPageHeight {
             settingsRouteChangedAt = now
             panel?.makeFirstResponder(nil)
@@ -1071,7 +1076,7 @@ final class IslandController: NSObject {
             $0.keepHistoryOpen = history
             $0.showPullRequests = pullRequests
             $0.githubCLIFound = gh
-            $0.hotKeyUnavailable = hotKeyUnavailable
+            $0.hotKey = hotKeyStatus
         }
     }
 

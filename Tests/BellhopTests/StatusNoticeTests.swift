@@ -77,15 +77,16 @@ import Testing
     @Test func theCommandWaitsForTheOldProcessThenOpensANewInstanceOfTheBundle() {
         let command = AppRelauncher.command(bundleURL: bundle, waitingFor: 4242)
         #expect(command.executable == "/bin/sh")
-        #expect(command.arguments == ["-c", AppRelauncher.script, "bellhop-relaunch", "4242", "/Applications/Bellhop.app"])
+        #expect(command.arguments == ["-c", AppRelauncher.script, "bellhop-relaunch", "4242", "/Applications/Bellhop.app",
+                                      "/usr/bin/open", "50", "0.1"])
         #expect(AppRelauncher.script.contains("kill -0 \"$1\""))
-        #expect(AppRelauncher.script.contains("exec /usr/bin/open -n \"$2\""))
+        #expect(AppRelauncher.script.contains("--args --relaunched \"$1\""), "the new copy is told whom to wait for")
     }
 
     @Test func aPathIsAnArgumentNeverPartOfTheScript() {
         let odd = URL(fileURLWithPath: "/Volumes/My Disk/it's; rm -rf ~/Bellhop.app")
         let command = AppRelauncher.command(bundleURL: odd, waitingFor: 1)
-        #expect(command.arguments.last == odd.path)
+        #expect(command.arguments[4] == odd.path)
         #expect(!command.arguments[1].contains("rm -rf"))
     }
 
@@ -102,7 +103,7 @@ import Testing
     @Test func restartSpawnsTheCommandAndThenQuits() {
         var events: [String] = []
         let relauncher = AppRelauncher(bundleURL: bundle, pid: 9,
-                                       spawn: { events.append("spawn \($0.arguments.suffix(2).joined(separator: " "))") },
+                                       spawn: { events.append("spawn \($0.arguments[3]) \($0.arguments[4])") },
                                        terminate: { events.append("quit") })
         #expect(relauncher.restart())
         #expect(events == ["spawn 9 /Applications/Bellhop.app", "quit"])
@@ -146,22 +147,35 @@ import Testing
     @Test func theWordsAndButtons() {
         #expect(StatusNotice.restartAfterUpdate.title == "Bellhop was updated · Restart to finish")
         #expect(StatusNotice.restartAfterUpdate.button == ("Restart", .restart))
-        let socket = StatusNotice.eventSocketFailed(reason: "Another copy may be running.")
+        let socket = StatusNotice.eventSocketFailed(reason: "No permission to create Bellhop's socket.")
         #expect(socket.title == "Bellhop can't receive session events")
-        #expect(socket.detail == "Another copy may be running.")
+        #expect(socket.detail == "No permission to create Bellhop's socket.")
         #expect(socket.button == ("Try Again", .retrySocket))
     }
 
     @Test(arguments: [
-        (EADDRINUSE, "Another copy may be running."),
-        (EACCES, "Bellhop can't write to its support folder."),
-        (EPERM, "Bellhop can't write to its support folder."),
-        (ENOENT, "Bellhop's support folder is missing."),
-        (ENAMETOOLONG, "The socket's path is too long."),
-        (EIO, "The bind call failed (error \(EIO))."),
+        (EACCES, "No permission to create Bellhop's socket."),
+        (EPERM, "No permission to create Bellhop's socket."),
+        (ENOENT, "Bellhop's support folder isn't writable."),
+        (ENOTDIR, "Bellhop's support folder isn't writable."),
+        (EROFS, "Bellhop's support folder isn't writable."),
+        (ENAMETOOLONG, "Bellhop's support folder isn't writable."),
+        (EADDRINUSE, "Bellhop couldn't create its socket (error \(EADDRINUSE))."),
+        (EIO, "Bellhop couldn't create its socket (error \(EIO))."),
     ])
-    func aBindFailureGetsAShortReason(code: Int32, reason: String) {
+    func aBindFailureGetsAnHonestReason(code: Int32, reason: String) {
         #expect(StatusNotice.socketReason(EventServer.Failure(call: "bind", code: code)) == reason)
+    }
+
+    @Test func noReasonBlamesAnotherRunningCopy() {
+        for code in [EACCES, EPERM, ENOENT, ENOTDIR, EROFS, ENAMETOOLONG, EADDRINUSE, EIO] {
+            #expect(!StatusNotice.socketReason(EventServer.Failure(call: "bind", code: code)).contains("another copy"))
+        }
+    }
+
+    @Test func theButtonsSayWhatTheyDoToVoiceOver() {
+        #expect(StatusNotice.restartAfterUpdate.buttonAccessibilityLabel == "Restart Bellhop to finish updating")
+        #expect(StatusNotice.eventSocketFailed(reason: "x").buttonAccessibilityLabel == "Try again to receive session events")
     }
 
     @Test func anUnknownErrorIsNotPrintedRaw() {
@@ -214,7 +228,7 @@ private final class Rig {
     }
 
     var kinds: [StatusNotice.Kind] { controller.ui.notices.items.map(\.kind) }
-    static let inUse = EventServer.Failure(call: "bind", code: EADDRINUSE)
+    static let denied = EventServer.Failure(call: "bind", code: EACCES)
 }
 
 @MainActor
@@ -291,10 +305,10 @@ private final class Rig {
 @Suite struct SocketNoticeTests {
     @Test func aBindFailureRaisesTheNoticeWithItsReason() {
         let rig = Rig()
-        rig.binds = [Rig.inUse]
+        rig.binds = [Rig.denied]
         rig.attempt()
         #expect(rig.kinds == [.eventSocketFailed])
-        #expect(rig.controller.ui.notices.items[0].detail == "Another copy may be running.")
+        #expect(rig.controller.ui.notices.items[0].detail == "No permission to create Bellhop's socket.")
     }
 
     @Test func aBindThatWorksRaisesNothing() {
@@ -305,7 +319,7 @@ private final class Rig {
 
     @Test func tryAgainRetriesAndASuccessClearsTheNotice() {
         let rig = Rig()
-        rig.binds = [Rig.inUse, nil]
+        rig.binds = [Rig.denied, nil]
         rig.attempt()
         rig.controller.perform(.notice(.retrySocket))
         #expect(rig.retries == 1 && rig.bindAttempts == 2)
@@ -314,11 +328,11 @@ private final class Rig {
 
     @Test func aFailedRetryKeepsTheNoticeAndUpdatesItsReason() {
         let rig = Rig()
-        rig.binds = [Rig.inUse, EventServer.Failure(call: "bind", code: EACCES)]
+        rig.binds = [Rig.denied, EventServer.Failure(call: "bind", code: ENOENT)]
         rig.attempt()
         rig.controller.perform(.notice(.retrySocket))
         #expect(rig.kinds == [.eventSocketFailed])
-        #expect(rig.controller.ui.notices.items[0].detail == "Bellhop can't write to its support folder.")
+        #expect(rig.controller.ui.notices.items[0].detail == "Bellhop's support folder isn't writable.")
     }
 
     @Test func tryAgainWithNoNoticeRetriesNothing() {
@@ -329,7 +343,7 @@ private final class Rig {
 
     @Test func theClosedIslandOpensItselfOnceForTheNoticeAndNotForTheRetry() {
         let rig = Rig()
-        rig.binds = [Rig.inUse, Rig.inUse]
+        rig.binds = [Rig.denied, Rig.denied]
         rig.attempt()
         #expect(rig.controller.ui.mode == .expanded)
         #expect(rig.scheduled.map(\.delay) == [Motion.jumpRecoveryDwell], "the passive dwell, like any notice")
@@ -344,7 +358,7 @@ private final class Rig {
 
     @Test func aNoticeThatCameBackPeeksAgain() {
         let rig = Rig()
-        rig.binds = [Rig.inUse, nil, Rig.inUse]
+        rig.binds = [Rig.denied, nil, Rig.denied]
         rig.attempt()
         rig.scheduled[0].work.perform()
         rig.attempt()  // bound: cleared
@@ -357,7 +371,7 @@ private final class Rig {
     @Test func aNoticeWhileTheIslandIsOpenDoesNotReopenIt() {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
-        rig.binds = [Rig.inUse]
+        rig.binds = [Rig.denied]
         rig.attempt()
         #expect(rig.scheduled.isEmpty)
         #expect(rig.controller.ui.mode == .expanded)
@@ -369,7 +383,7 @@ private final class Rig {
     private func rigWithBothNotices() -> Rig {
         let rig = Rig()
         rig.disk = BundleVersion(short: "0.3.0", build: "8")
-        rig.binds = [Rig.inUse]
+        rig.binds = [Rig.denied]
         rig.attempt()
         rig.controller.checkForUpdate()
         return rig
@@ -431,31 +445,382 @@ private final class Rig {
 
 @MainActor
 @Suite struct HotKeyLineTests {
-    @Test func theLineNamesTheShortcut() {
-        #expect(SystemRows.hotKeyUnavailableLine() == "Control-Option-B is in use by another app")
+    @Test func theLinesNameTheShortcut() {
+        #expect(SystemRows.hotKeyProblemLine(.taken) == "Control-Option-B is in use by another app")
+        #expect(SystemRows.hotKeyProblemLine(.failed) == "Control-Option-B couldn't be set up")
+        #expect(SystemRows.hotKeyProblemLine(.registered) == nil)
     }
 
     @Test func aFailedRegistrationShowsInGeneralAndASuccessDoesNot() {
         let rig = Rig()
         rig.controller.wireSettings()
-        #expect(rig.controller.settingsModel?.systemState.hotKeyUnavailable == false)
-        rig.controller.hotKeyRegistration(succeeded: false)
-        #expect(rig.controller.settingsModel?.systemState.hotKeyUnavailable == true)
-        rig.controller.hotKeyRegistration(succeeded: true)
-        #expect(rig.controller.settingsModel?.systemState.hotKeyUnavailable == false)
+        #expect(rig.controller.settingsModel?.systemState.hotKey == .registered)
+        rig.controller.hotKeyRegistration(.taken)
+        #expect(rig.controller.settingsModel?.systemState.hotKey == .taken)
+        rig.controller.hotKeyRegistration(.registered)
+        #expect(rig.controller.settingsModel?.systemState.hotKey == .registered)
     }
 
     @Test func aFailureBeforeSettingsWereOpenedIsThereWhenTheyOpen() {
         let rig = Rig()
-        rig.controller.hotKeyRegistration(succeeded: false)
+        rig.controller.hotKeyRegistration(.failed)
         #expect(rig.controller.settingsModel == nil)
         rig.controller.wireSettings()
-        #expect(rig.controller.settingsModel?.systemState.hotKeyUnavailable == true)
+        #expect(rig.controller.settingsModel?.systemState.hotKey == .failed)
     }
 
     @Test func aFailedRegistrationRaisesNoIslandNotice() {
         let rig = Rig()
-        rig.controller.hotKeyRegistration(succeeded: false)
+        rig.controller.hotKeyRegistration(.taken)
         #expect(rig.kinds.isEmpty)
+    }
+
+    @Test func openingGeneralTriesTheHotKeyAgainAndClearsTheLineOnSuccess() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.wireSettings()
+        rig.controller.hotKeyRegistration(.taken)
+        var tries = 0
+        rig.controller.retryHotKey = { tries += 1; return .registered }
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.general)))
+        #expect(tries == 1)
+        #expect(rig.controller.settingsModel?.systemState.hotKey == .registered)
+    }
+
+    @Test func aStillTakenKeyKeepsItsLineAndOtherPagesDoNotRetry() {
+        let rig = Rig()
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.wireSettings()
+        var tries = 0
+        rig.controller.retryHotKey = { tries += 1; return .taken }
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.about)))
+        #expect(tries == 0, "only General shows the shortcut")
+        rig.controller.perform(.settings(.back))
+        rig.controller.perform(.settings(.openPage(.general)))
+        #expect(tries == 1)
+        #expect(rig.controller.settingsModel?.systemState.hotKey == .taken)
+    }
+}
+
+// MARK: - Versions
+
+@Suite struct VersionOrderTests {
+    private func v(_ short: String, _ build: String = "1") -> BundleVersion { BundleVersion(short: short, build: build) }
+
+    @Test(arguments: [("0.10.0", "0.9.0"), ("0.2.1", "0.2.0"), ("1.0", "0.9.9"), ("0.2.0.1", "0.2.0")])
+    func aLaterVersionIsNewerByNumberNotByText(newer: String, older: String) {
+        #expect(v(newer).isNewer(than: v(older)))
+        #expect(!v(older).isNewer(than: v(newer)))
+    }
+
+    @Test func theBuildDecidesWhenTheVersionsMatchAndNumbersCompareAsNumbers() {
+        #expect(v("0.2.0", "10").isNewer(than: v("0.2.0", "9")))
+        #expect(!v("0.2.0", "9").isNewer(than: v("0.2.0", "10")))
+        #expect(!v("0.2.0", "7").isNewer(than: v("0.2.0", "7")))
+        #expect(!v("1.0").isNewer(than: v("1.0.0")), "trailing zeros are the same version")
+    }
+
+    private func notice(running: BundleVersion, disk: BundleVersion?) -> StatusNotice? {
+        UpdateWatch(running: running, readDisk: { disk }).notice()
+    }
+
+    @Test func aNewerBundleIsAnUpdateAndAnythingElseIsADifferentVersion() {
+        #expect(notice(running: v("0.9.0"), disk: v("0.10.0")) == .restartAfterUpdate)
+        #expect(notice(running: v("0.10.0"), disk: v("0.9.0")) == .restartAfterDifferentVersion, "a downgrade")
+        #expect(notice(running: v("0.2.0"), disk: v("0.2.0-beta")) == .restartAfterDifferentVersion, "cannot be ordered")
+        #expect(notice(running: v("0.2.0"), disk: v("0.2.0")) == nil)
+        #expect(notice(running: v("0.2.0"), disk: nil) == nil)
+    }
+
+    @Test func theWordsFollowTheOrder() {
+        #expect(StatusNotice.restartAfterUpdate.title == "Bellhop was updated · Restart to finish")
+        #expect(StatusNotice.restartAfterDifferentVersion.title
+                == "A different version of Bellhop was installed · Restart to finish")
+        #expect(StatusNotice.restartAfterDifferentVersion.button == ("Restart", .restart))
+    }
+}
+
+@MainActor
+@Suite struct DifferentVersionNoticeTests {
+    @Test func aDowngradeRaisesTheDifferentVersionNotice() {
+        let rig = Rig()
+        rig.disk = BundleVersion(short: "0.1.0", build: "1")
+        rig.controller.checkForUpdate()
+        #expect(rig.controller.ui.notices.items.first == .restartAfterDifferentVersion)
+        rig.disk = BundleVersion(short: "0.3.0", build: "9")
+        rig.controller.checkForUpdate()
+        #expect(rig.controller.ui.notices.items == [.restartAfterUpdate], "reworded in place, one notice")
+    }
+}
+
+// MARK: - The second copy
+
+@Suite struct LaunchGuardTests {
+    @Test func theFlagCarriesTheOldPid() {
+        #expect(LaunchGuard.relaunchedFrom(["Bellhop", "--relaunched", "4242"]) == 4242)
+        #expect(LaunchGuard.relaunchedFrom(["Bellhop"]) == nil)
+        #expect(LaunchGuard.relaunchedFrom(["Bellhop", "--relaunched"]) == nil)
+        #expect(LaunchGuard.relaunchedFrom(["Bellhop", "--relaunched", "x"]) == nil)
+        #expect(LaunchGuard.relaunchedFrom(["Bellhop", "--relaunched", "-3"]) == nil)
+    }
+
+    @Test func anOrdinaryLaunchBesideAnotherCopyIsADuplicateAtOnce() {
+        var slept = 0
+        let duplicate = LaunchGuard.isDuplicate(otherCopies: { 1 }, relaunchedFrom: nil,
+                                                isAlive: { _ in true }, sleep: { _ in slept += 1 })
+        #expect(duplicate && slept == 0)
+    }
+
+    @Test func anOrdinaryLaunchAloneIsNotADuplicate() {
+        #expect(!LaunchGuard.isDuplicate(otherCopies: { 0 }, relaunchedFrom: nil, isAlive: { _ in true }, sleep: { _ in }))
+    }
+
+    @Test func aRelaunchedCopyWaitsForTheOldProcessThenIsNotADuplicate() {
+        var alive = 3
+        var others = 1
+        var slept: [TimeInterval] = []
+        let duplicate = LaunchGuard.isDuplicate(
+            otherCopies: { others }, relaunchedFrom: 77,
+            isAlive: { _ in alive > 0 },
+            sleep: { slept.append($0); alive -= 1; if alive == 0 { others = 0 } })
+        #expect(!duplicate)
+        #expect(slept.count == 3)
+    }
+
+    @Test func aRelaunchedCopyGivesUpAtTheCapAndThenAppliesTheRule() {
+        var slept: TimeInterval = 0
+        let duplicate = LaunchGuard.isDuplicate(
+            otherCopies: { 1 }, relaunchedFrom: 77, isAlive: { _ in true },
+            sleep: { slept += $0 }, cap: 1, step: 0.25)
+        #expect(duplicate)
+        #expect(slept == 1, "waited the cap, no longer")
+    }
+
+    @Test func aRelaunchedCopyWhoseOldProcessIsAlreadyGoneDoesNotWait() {
+        var slept = 0
+        let duplicate = LaunchGuard.isDuplicate(otherCopies: { 0 }, relaunchedFrom: 77,
+                                                isAlive: { _ in false }, sleep: { _ in slept += 1 })
+        #expect(!duplicate && slept == 0)
+    }
+
+    @Test func theWaitCapOutlastsTheScriptsOwn() {
+        let script = Double(AppRelauncher.defaultPolls) * (Double(AppRelauncher.defaultPollSeconds) ?? 0)
+        #expect(LaunchGuard.waitCap >= 2 * script)
+    }
+}
+
+// MARK: - Running the relaunch script (fakes only)
+
+@Suite struct RelaunchScriptRunTests {
+    private struct Fakes {
+        let dir: URL
+        var openLog: URL { dir.appendingPathComponent("open.log") }
+        var sleepLog: URL { dir.appendingPathComponent("sleep.log") }
+        var killTarget: URL { dir.appendingPathComponent("kill-target") }
+        var open: String { dir.appendingPathComponent("open").path }
+    }
+
+    /// A fake `open` that logs one argument per line, and a fake `sleep` that logs a call and, on
+    /// the call number in `kill-after`, ends the pid in `kill-target`.
+    private func fakes() throws -> Fakes {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bh-relaunch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = Fakes(dir: dir)
+        try write("""
+            #!/bin/sh
+            printf '%s\\n' "$@" > '\(f.openLog.path)'
+            """, to: "open", in: dir)
+        try write("""
+            #!/bin/sh
+            echo "$1" >> '\(f.sleepLog.path)'
+            n=$(wc -l < '\(f.sleepLog.path)' | tr -d ' ')
+            if [ -f '\(dir.path)/kill-after' ] && [ "$n" -ge "$(cat '\(dir.path)/kill-after')" ]; then
+              kill "$(cat '\(f.killTarget.path)')" 2>/dev/null
+              sleep_pid=$(cat '\(f.killTarget.path)')
+              while kill -0 "$sleep_pid" 2>/dev/null; do :; done
+            fi
+            """, to: "sleep", in: dir)
+        return f
+    }
+
+    private func write(_ text: String, to name: String, in dir: URL) throws {
+        let url = dir.appendingPathComponent(name)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    /// Runs the real command with the fakes. Returns when the script is done; the fake `open` never opens anything.
+    private func run(_ f: Fakes, bundle: String, pid: Int32, polls: Int) throws {
+        let command = AppRelauncher.command(bundleURL: URL(fileURLWithPath: bundle), waitingFor: pid,
+                                            opener: f.open, polls: polls, pollSeconds: "0")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: command.executable)
+        process.arguments = command.arguments
+        process.environment = ["PATH": "\(f.dir.path):/usr/bin:/bin"]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    private func lines(_ url: URL) -> [String] {
+        ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    /// A process that is gone: it has exited and been reaped.
+    private func deadPid() throws -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try p.run()
+        p.waitUntilExit()
+        return p.processIdentifier
+    }
+
+    /// A live process that is not our child, so ending it leaves no zombie behind.
+    private func livePid() throws -> Int32 {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"]
+        p.standardOutput = out
+        try p.run()
+        p.waitUntilExit()
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+    }
+
+    @Test func aPathWithSpacesQuotesSemicolonsAndSubstitutionsArrivesAsOneArgumentAndRunsNothing() throws {
+        let f = try fakes()
+        let marker = f.dir.appendingPathComponent("ran")
+        let odd = "/Volumes/My Disk/it's; touch '\(marker.path)'; $(touch \(marker.path)) `touch \(marker.path)`.app"
+        let pid = try deadPid()
+        try run(f, bundle: odd, pid: pid, polls: 3)
+        #expect(lines(f.openLog) == ["-n", odd, "--args", "--relaunched", String(pid)])
+        #expect(!FileManager.default.fileExists(atPath: marker.path), "nothing in the path was executed")
+    }
+
+    @Test func aProcessThatIsAlreadyGoneIsNotWaitedFor() throws {
+        let f = try fakes()
+        try run(f, bundle: "/Applications/Bellhop.app", pid: try deadPid(), polls: 5)
+        #expect(lines(f.sleepLog).isEmpty)
+        #expect(lines(f.openLog).count == 5)
+    }
+
+    @Test func aProcessThatNeverExitsIsWaitedForExactlyTheCapThenTheNewCopyOpens() throws {
+        let f = try fakes()
+        let pid = try livePid()
+        defer { kill(pid, SIGKILL) }
+        try run(f, bundle: "/Applications/Bellhop.app", pid: pid, polls: 4)
+        #expect(lines(f.sleepLog) == ["0", "0", "0", "0"], "four polls, no more")
+        #expect(lines(f.openLog) == ["-n", "/Applications/Bellhop.app", "--args", "--relaunched", String(pid)])
+    }
+
+    @Test func aProcessThatExitsDuringTheWaitEndsTheWaitEarly() throws {
+        let f = try fakes()
+        let pid = try livePid()
+        defer { kill(pid, SIGKILL) }
+        try "\(pid)".write(to: f.killTarget, atomically: true, encoding: .utf8)
+        try "2".write(to: f.dir.appendingPathComponent("kill-after"), atomically: true, encoding: .utf8)
+        try run(f, bundle: "/Applications/Bellhop.app", pid: pid, polls: 50)
+        #expect(lines(f.sleepLog).count == 2, "the second poll ended it; the cap of 50 was not used")
+        #expect(lines(f.openLog).first == "-n")
+    }
+}
+
+// MARK: - The socket and the spool
+
+@MainActor
+@Suite struct SocketRetryTests {
+    private func spoolFile(_ id: String, phase event: String) throws {
+        Paths.ensure()
+        var e = envelope(event, session: id, ts: 1, pid: Int(getpid()))
+        e["ts"] = Date().timeIntervalSince1970
+        try JSONSerialization.data(withJSONObject: e).write(to: try #require(Paths.spoolFile(id)))
+    }
+
+    @Test func anEventSpooledDuringTheOutageAppearsAfterTryAgain() throws {
+        let rig = Rig()
+        let id = "outage-\(UUID().uuidString)"
+        rig.binds = [Rig.denied, nil]
+        rig.attempt()
+        #expect(rig.store.sessions[id] == nil)
+        try spoolFile(id, phase: "UserPromptSubmit")  // the hook wrote it and gave up on the send
+        #expect(rig.store.sessions[id] == nil, "nothing is listening, so nothing arrives yet")
+        rig.controller.perform(.notice(.retrySocket))
+        #expect(rig.store.sessions[id]?.phase == .working)
+        rig.store.remove(id)
+    }
+
+    @Test func aFailedRetryReplaysNothing() throws {
+        let rig = Rig()
+        let id = "outage-\(UUID().uuidString)"
+        rig.binds = [Rig.denied, Rig.denied]
+        rig.attempt()
+        try spoolFile(id, phase: "UserPromptSubmit")
+        rig.controller.perform(.notice(.retrySocket))
+        #expect(rig.store.sessions[id] == nil)
+        try? FileManager.default.removeItem(at: try #require(Paths.spoolFile(id)))
+    }
+
+    @Test func replayingTheSpoolAgainChangesNothingForSessionsThatAreLive() throws {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let id = "live-\(UUID().uuidString)"
+        try spoolFile(id, phase: "UserPromptSubmit")
+        store.loadSpool()
+        let first = try #require(store.sessions[id])
+        // A transition a live event made after the load.
+        store.ingest(["event": ["session_id": id, "hook_event_name": "Stop"], "ts": Date().timeIntervalSince1970 + 5])
+        let afterStop = try #require(store.sessions[id])
+        store.loadSpool()
+        #expect(store.sessions[id]?.phase == afterStop.phase, "the older spooled event did not roll the session back")
+        #expect(store.sessions[id]?.updatedAt == afterStop.updatedAt)
+        #expect(afterStop.updatedAt > first.updatedAt)
+        store.remove(id)
+    }
+
+    @Test func aNewerSpooledEventUpdatesALoadedSession() throws {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        let id = "newer-\(UUID().uuidString)"
+        try spoolFile(id, phase: "UserPromptSubmit")
+        store.loadSpool()
+        #expect(store.sessions[id]?.phase == .working)
+        Paths.ensure()
+        var e = envelope("Stop", session: id, ts: 1, pid: Int(getpid()))
+        e["ts"] = Date().timeIntervalSince1970 + 10
+        try JSONSerialization.data(withJSONObject: e).write(to: try #require(Paths.spoolFile(id)))
+        store.loadSpool()
+        #expect(store.sessions[id]?.phase == .yourTurn)
+        store.remove(id)
+    }
+}
+
+@Suite struct EventServerRetryTests {
+    @Test func aFailedBindLeaksNoDescriptorAndTheRetryListens() throws {
+        let dir = URL(fileURLWithPath: "/tmp/bh-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let path = dir.appendingPathComponent("s.sock").path
+        let server = EventServer(path: path) { _ in }
+        for _ in 0..<5 {
+            #expect(throws: EventServer.Failure.self) { try server.start() }  // the folder is not there yet
+            #expect(server.heldDescriptor == -1, "a failed attempt closes its own descriptor")
+        }
+
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try server.start()
+        #expect(server.heldDescriptor >= 0)
+        // A client can now connect: the retry really listens.
+        let client = socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(client) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.copyBytes(from: Array(path.utf8))
+            raw[path.utf8.count] = 0
+        }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        #expect(rc == 0)
     }
 }

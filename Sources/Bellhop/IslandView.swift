@@ -480,8 +480,9 @@ struct CollapsedView: View {
     let sessions: [AgentSession]
     let ui: IslandUI
     var quiet = false
-    /// A status notice is showing: one more dot, in the left wing, and nothing in the count.
+    /// A status notice is showing: a grey ring apart from the session dots, and nothing in the count.
     var notice = false
+    static let placement = NoticePlacement.rightEdge
 
     var body: some View {
         let lit = !sessions.isEmpty && !quiet
@@ -493,19 +494,37 @@ struct CollapsedView: View {
                             StateDot(phase: phase, diameter: 5)
                         }
                     }
-                    if notice { StateDot(phase: .attention, diameter: 5) }
+                    if notice, Self.placement == .leftEnd {
+                        if lit { Color.clear.frame(width: 6, height: 1) }
+                        NoticeMark()
+                    }
                 }
                 .padding(.leading, 14)
                 Spacer(minLength: 0)
                 if lit {
                     RightWing(sessions: sessions)
-                        .padding(.trailing, 14)
+                        .padding(.trailing, notice && Self.placement == .rightEdge ? 10 : 14)
+                }
+                if notice, Self.placement == .rightEdge {
+                    NoticeMark().padding(.trailing, 14)
                 }
             } else {
                 Color.clear
             }
         }
         .frame(height: ui.notch.height)
+    }
+}
+
+enum NoticePlacement { case leftEnd, rightEdge }
+
+/// A notice, not a session: a hollow grey ring, so it is not read as a state dot or a waiting row.
+struct NoticeMark: View {
+    var body: some View {
+        Circle()
+            .strokeBorder(Theme.text2, lineWidth: 1.25)
+            .frame(width: 6, height: 6)
+            .accessibilityLabel("Bellhop needs attention")
     }
 }
 
@@ -887,6 +906,7 @@ private struct StatusNoticeRow: View {
                 .background(HoverFill(hot: hot, radius: 8))
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
                 .islandTarget(target)
+                .accessibilityLabel(notice.buttonAccessibilityLabel)
         }
         .padding(.horizontal, 20)
         .frame(height: Metrics.statusNoticeHeight)

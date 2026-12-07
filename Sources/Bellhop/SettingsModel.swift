@@ -1633,7 +1633,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; return s }()
         case .generalHotKeyInUse:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed
-              s.hotKeyUnavailable = true; return s }()
+              s.hotKey = .taken; return s }()
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()

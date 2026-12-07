@@ -267,9 +267,9 @@ struct SettingsGeneralPage: View {
             usageGroup(state).padding(.top, groupGap)
             VStack(spacing: 0) {
                 hotKeyRow
-                if state.hotKeyUnavailable {
+                if let problem = SystemRows.hotKeyProblemLine(state.hotKey) {
                     // Grey, and no dot: the shortcut is not urgent, so nothing here is a state colour.
-                    Text(SystemRows.hotKeyUnavailableLine())
+                    Text(problem)
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.text2)
                         .lineSpacing(2)

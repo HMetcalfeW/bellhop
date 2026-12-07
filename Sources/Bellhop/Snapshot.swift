@@ -74,13 +74,17 @@ enum Snapshot {
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
                 Shot(name: "16-collapsed-notice", store: empty, history: noHistory, mode: .collapsed,
                      notices: [.restartAfterUpdate]),
+                Shot(name: "16-collapsed-notice-sessions", store: full, history: history, mode: .collapsed,
+                     notices: [.restartAfterUpdate]),
                 Shot(name: "16-notice-update", store: full, history: recent, mode: .expanded, notices: [.restartAfterUpdate]),
                 Shot(name: "16-notice-update-hover", store: full, history: recent, mode: .expanded,
                      hover: .notice(.restart), notices: [.restartAfterUpdate]),
                 Shot(name: "16-notice-socket", store: empty, history: noHistory, mode: .expanded,
-                     notices: [.eventSocketFailed(reason: "Another copy may be running.")]),
+                     notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket.")]),
+                Shot(name: "16-notice-different-version", store: working, history: noHistory, mode: .expanded,
+                     notices: [.restartAfterDifferentVersion]),
                 Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
-                     notices: [.eventSocketFailed(reason: "Another copy may be running."), .restartAfterUpdate]),
+                     notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }

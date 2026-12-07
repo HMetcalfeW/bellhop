@@ -78,7 +78,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
-           NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
+           LaunchGuard.isDuplicate(
+               otherCopies: { NSRunningApplication.runningApplications(withBundleIdentifier: id).count - 1 },
+               relaunchedFrom: LaunchGuard.relaunchedFrom(CommandLine.arguments),
+               isAlive: LaunchGuard.processIsAlive,
+               sleep: { Thread.sleep(forTimeInterval: $0) }) {
             NSApp.terminate(nil)
             return
         }
@@ -96,6 +100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.store.ingest(envelope)
         }
         self.server = server
+        // Bound before anything else, as it always was; a failure is said in the island once it exists.
+        let socketFailure = EventSocket.bind(server.start, replaying: store)
 
         history.start()
         store.onRemove = { [weak self] id in
@@ -126,8 +132,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.island = island
 
         // The island exists now, so a failure here can be said in it.
-        island.retryEventSocket = { [weak self] in self?.startEventServer() }
-        startEventServer()
+        island.retryEventSocket = { [weak self] in self?.retryEventServer() }
+        island.eventSocketResult(socketFailure)
         island.restartApp = { AppRelauncher.live().restart() }
         island.updateWatch = UpdateWatch.live()
         updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateWatch.pollInterval, repeats: true) { [weak island] _ in
@@ -136,14 +142,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island.checkForUpdate()
 
         let hotKey = HotKey { [weak island] in island?.hotKeyPressed() }
-        island.hotKeyRegistration(succeeded: hotKey.register())
+        island.hotKeyRegistration(hotKey.register())
+        island.retryHotKey = { [weak self] in self?.hotKey?.register() ?? .failed }
         self.hotKey = hotKey
 
         store.startHousekeeping()
     }
 
-    /// Binds the event socket, and says in the island when that fails. Also the notice's Try Again.
-    private func startEventServer() {
+    /// The notice's Try Again.
+    private func retryEventServer() {
         guard let server else { return }
         island?.attemptEventSocket(server.start)
     }
