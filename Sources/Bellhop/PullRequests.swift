@@ -70,11 +70,16 @@ struct GitHubCLI {
     /// Lists `directory`'s open pull requests; `completion` runs on the main queue with gh's
     /// standard output, or nil when gh is missing, exits non-zero or runs out of time.
     var list: (_ directory: String, _ completion: @escaping (Data?) -> Void) -> Void
+    /// Ends the gh process that `list` started, if it is still running: SIGTERM, then SIGKILL. Its
+    /// completion still arrives, with nil.
+    var cancel: () -> Void = {}
 
     /// Constant: nothing about a session is ever given to gh. The only input is the directory it runs in.
     static let arguments = ["pr", "list", "--state", "open",
                             "--json", "number,headRefName,isDraft,url,isCrossRepository", "--limit", "100"]
     static let timeout: TimeInterval = 10
+    /// How long gh gets to exit after SIGTERM before it is killed.
+    static let killGrace: TimeInterval = 2
 
     /// gh shells out to `git` to read the remotes, and a GUI app's own `PATH` has no Homebrew.
     private static let childPath = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
@@ -104,8 +109,10 @@ struct GitHubCLI {
 
     /// gh is looked up again on every call, so one installed later is found.
     static func live(locate: @escaping () -> String? = { GitHubCLI.locate() },
-                     timeout: TimeInterval = GitHubCLI.timeout) -> GitHubCLI {
-        GitHubCLI(
+                     timeout: TimeInterval = GitHubCLI.timeout,
+                     killGrace: TimeInterval = GitHubCLI.killGrace) -> GitHubCLI {
+        let current = CurrentRun()
+        return GitHubCLI(
             isInstalled: { locate() != nil },
             list: { directory, completion in
                 guard let gh = locate() else {
@@ -113,13 +120,35 @@ struct GitHubCLI {
                     return
                 }
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
+                let handle = Run.Handle()
+                current.set(handle)
                 Run.detached(gh, arguments, queue: .main,
                              environment: environment(gh: gh, home: home),
                              directory: URL(fileURLWithPath: directory, isDirectory: true),
-                             timeout: timeout, discardStderr: true) { status, output in
+                             timeout: timeout, killGrace: killGrace, handle: handle,
+                             discardStderr: true) { status, output in
                     completion(status == 0 ? Data(output.utf8) : nil)
                 }
-            })
+            },
+            cancel: { current.handle?.terminate() })
+    }
+
+    /// The handle of the gh process most recently started by one `live` value.
+    private final class CurrentRun {
+        private let lock = NSLock()
+        private var latest: Run.Handle?
+
+        var handle: Run.Handle? {
+            lock.lock()
+            defer { lock.unlock() }
+            return latest
+        }
+
+        func set(_ handle: Run.Handle) {
+            lock.lock()
+            latest = handle
+            lock.unlock()
+        }
     }
 }
 
@@ -155,6 +184,7 @@ final class PullRequestWatcher {
             } else {
                 queue = []
                 generation += 1
+                cli.cancel()
                 for repository in loaded { store.setPullRequests(nil, forRepository: repository) }
                 loaded = []
             }

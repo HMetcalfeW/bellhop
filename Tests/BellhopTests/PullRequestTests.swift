@@ -233,6 +233,15 @@ private func realPath(_ url: URL) -> String {
         #expect(Date().timeIntervalSince(started) < 8)
     }
 
+    @Test func aGhThatIgnoresSigtermIsKilledAfterTheGrace() async throws {
+        let f = GitFixture()
+        let path = try gh(f, "trap '' TERM\nwhile :; do /bin/sleep 0.1; done")
+        let started = Date()
+        let data = await list(.live(locate: { path }, timeout: 0.3, killGrace: 0.3), in: f.dir("repo").path)
+        #expect(data == nil)
+        #expect(Date().timeIntervalSince(started) < 10)   // ~0.6 s alone; the script never exits on its own
+    }
+
     @Test func noGhMeansNilAndNothingLaunched() async throws {
         let f = GitFixture()
         let marker = f.base.appendingPathComponent("launched")
@@ -300,6 +309,52 @@ private func realPath(_ url: URL) -> String {
         #expect(Date().timeIntervalSince(started) < 10)
     }
 
+    private func trapScript(_ f: GitFixture) throws -> String {
+        let script = f.write("#!/bin/sh\ntrap '' TERM\necho up > \"\(f.base.path)/ready\"\nwhile :; do /bin/sleep 0.1; done\n", "trap.sh")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        return script.path
+    }
+
+    @Test func aChildThatIgnoresSigtermIsKilledAfterTheGrace() async throws {
+        let f = GitFixture()
+        let script = try trapScript(f)
+        let started = Date()
+        let result = await withCheckedContinuation { continuation in
+            Run.detached(script, [], queue: .main, timeout: 0.3, killGrace: 0.3) {
+                continuation.resume(returning: ($0, $1))
+            }
+        }
+        // Not asserted: 9. Under load the first SIGTERM can land before the script's trap is set.
+        #expect(result.0 != 0)
+        #expect(Date().timeIntervalSince(started) < 10)   // ~0.6 s alone; the script never exits on its own
+    }
+
+    @Test func aChildThatExitsOnSigtermIsNotKilled() async {
+        let result = await run("/bin/sleep", ["30"], timeout: 0.2)
+        #expect(result.0 == SIGTERM)
+    }
+
+    @Test func theHandleEndsAChildEarlyAndDoesNothingOnceItHasExited() async throws {
+        let f = GitFixture()
+        let handle = Run.Handle()
+        let script = try trapScript(f)
+        let ready = f.base.appendingPathComponent("ready")
+        let result = await withCheckedContinuation { continuation in
+            Run.detached(script, [], queue: .main, killGrace: 0.3, handle: handle) {
+                continuation.resume(returning: ($0, $1))
+            }
+            // The trap is set once the script says so; only then does a SIGTERM prove the escalation.
+            func whenReady() {
+                if FileManager.default.fileExists(atPath: ready.path) { return handle.terminate() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { whenReady() }
+            }
+            whenReady()
+        }
+        #expect(result.0 == SIGKILL)
+        handle.terminate()                 // already gone: no crash, no signal to a stranger
+        Run.Handle().terminate()           // never attached
+    }
+
     @Test func aRunThatFinishesBeforeTheTimeoutKeepsItsStatus() async {
         let result = await run("/bin/sh", ["-c", "echo done; exit 3"], timeout: 30)
         #expect(result.0 == 3)
@@ -320,6 +375,7 @@ private func realPath(_ url: URL) -> String {
 private final class FakeGH {
     var installed = true
     var calls: [String] = []
+    var cancels = 0
     var pending: [(directory: String, done: (Data?) -> Void)] = []
 
     var cli: GitHubCLI {
@@ -327,7 +383,8 @@ private final class FakeGH {
                   list: { directory, done in
                       self.calls.append(directory)
                       self.pending.append((directory, done))
-                  })
+                  },
+                  cancel: { self.cancels += 1 })
     }
 
     func answer(_ index: Int = 0, _ data: Data?) {
@@ -518,6 +575,17 @@ private final class FakeGH {
         #expect(gh.calls.count == 2)
     }
 
+    @Test func turningOffAsksTheCliToCancelWhatIsRunning() {
+        start("a", in: main1)
+        let (watcher, _) = makeWatcher()
+        watcher.expanded = true
+        #expect(gh.cancels == 0)
+        watcher.enabled = false
+        #expect(gh.cancels == 1)
+        watcher.enabled = false
+        #expect(gh.cancels == 1)
+    }
+
     @Test func aRepositoryWhoseLastSessionEndedHasItsListDropped() {
         start("a", in: main1)
         let (watcher, _) = makeWatcher()
@@ -546,4 +614,99 @@ private final class FakeGH {
         watcher.expanded = true
         #expect(gh.calls.isEmpty)
     }
+}
+
+/// The watcher with the real `GitHubCLI.live` and a fake `gh` that ignores SIGTERM. The real gh is never run.
+@Suite @MainActor struct PullRequestWatcherProcessTests {
+    private let f = GitFixture()
+    private let store: SessionStore
+    private let repo: URL
+
+    init() {
+        _ = TestEnv.support
+        store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        repo = f.repo("one")
+    }
+
+    /// The first run records its pid and traps SIGTERM; every later run answers at once.
+    private func fakeGH() throws -> String {
+        let script = f.write("""
+            #!/bin/sh
+            echo $$ >> "\(f.base.path)/pids"
+            if [ "$(wc -l < "\(f.base.path)/pids")" -gt 1 ]; then echo '[{"number":7,"headRefName":"main","isDraft":false,"url":"https://github.com/o/r/pull/7","isCrossRepository":false}]'; exit 0; fi
+            trap '' TERM
+            echo up > "\(f.base.path)/ready"
+            while :; do /bin/sleep 0.1; done
+
+            """, "bin/gh")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        return script.path
+    }
+
+    private func waitUntil(_ seconds: TimeInterval = 15, _ condition: () -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return condition()
+    }
+
+    private func pids() -> [Int32] {
+        ((try? String(contentsOf: f.base.appendingPathComponent("pids"), encoding: .utf8)) ?? "")
+            .split(separator: "\n").compactMap { Int32($0) }
+    }
+
+    /// The process is gone a beat before its completion reaches the main queue and frees the slot.
+    private func refreshUntilSecondRun(_ watcher: PullRequestWatcher) async -> Bool {
+        await waitUntil {
+            watcher.refresh()
+            return pids().count == 2
+        }
+    }
+
+    private func isGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
+
+    private var ready: Bool { FileManager.default.fileExists(atPath: f.base.appendingPathComponent("ready").path) }
+
+    private func watcher(_ path: String, _ clock: ClockBox, timeout: TimeInterval = 10) -> PullRequestWatcher {
+        PullRequestWatcher(store: store, cli: .live(locate: { path }, timeout: timeout, killGrace: 0.3),
+                           now: { clock.value })
+    }
+
+    @Test func turningOffWhileRunningKillsAGhThatIgnoresSigterm() async throws {
+        store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
+        let clock = ClockBox(t0)
+        let watcher = watcher(try fakeGH(), clock)
+        watcher.expanded = true
+        #expect(await waitUntil { ready })
+        let pid = try #require(pids().first)
+        #expect(!isGone(pid))
+        watcher.enabled = false
+        #expect(await waitUntil { isGone(pid) })
+
+        // The lookup slot is free again: a later one starts and its answer is used.
+        watcher.enabled = true
+        #expect(await refreshUntilSecondRun(watcher))
+        #expect(await waitUntil { store.sessions["a"]?.pullRequest?.number == 7 })
+    }
+
+    @Test func aTimedOutGhThatIgnoresSigtermIsKilledAndALaterLookupProceeds() async throws {
+        store.ingest(envelope("SessionStart", session: "a", cwd: repo.path))
+        let clock = ClockBox(t0)
+        let watcher = watcher(try fakeGH(), clock, timeout: 1)
+        watcher.expanded = true
+        #expect(await waitUntil { ready })
+        let pid = try #require(pids().first)
+        #expect(await waitUntil { isGone(pid) })
+
+        clock.value = clock.value.addingTimeInterval(121)
+        #expect(await refreshUntilSecondRun(watcher))
+        #expect(await waitUntil { store.sessions["a"]?.pullRequest?.number == 7 })
+    }
+}
+
+private final class ClockBox {
+    var value: Date
+    init(_ value: Date) { self.value = value }
 }

@@ -133,6 +133,8 @@ private let commit64 = String(repeating: "ab12", count: 16)
         let f = GitFixture()
         let bare = f.dir("store.git")
         f.write("ref: refs/heads/main\n", "store.git/HEAD")
+        f.dir("store.git/objects")
+        f.dir("store.git/refs")
         let tree = f.worktree("trees/w", of: bare, name: "w", head: "ref: refs/heads/w\n", bare: true)
         let checkout = try #require(Git.checkout(for: tree.path))
         #expect(checkout.repository == bare.path)
@@ -229,6 +231,37 @@ private let commit64 = String(repeating: "ab12", count: 16)
         #expect(Git.checkout(for: blank.path) == nil)
     }
 
+    @Test func aCraftedGitdirPointingAtADirectoryWithoutGitStructureHasNoRepository() {
+        let f = GitFixture()
+        let elsewhere = f.dir("elsewhere")
+        let metadata = f.dir("meta")
+        f.write("ref: refs/heads/x\n", "meta/HEAD")
+        f.write("\(elsewhere.path)\n", "meta/commondir")
+        let tree = f.dir("trees/evil")
+        f.write("gitdir: \(metadata.path)\n", "trees/evil/.git")
+        #expect(Git.checkout(for: tree.path) == nil)
+        // A HEAD alone does not make a bare repository; objects and refs both must be there.
+        f.write("ref: refs/heads/main\n", "elsewhere/HEAD")
+        #expect(Git.checkout(for: tree.path) == nil)
+        f.dir("elsewhere/objects")
+        #expect(Git.checkout(for: tree.path) == nil)
+        f.dir("elsewhere/refs")
+        #expect(Git.checkout(for: tree.path)?.repository == elsewhere.path)
+    }
+
+    @Test func aCommondirEndingInDotGitNeedsItsParentToBeARepository() {
+        let f = GitFixture()
+        let metadata = f.dir("meta")
+        f.write("ref: refs/heads/x\n", "meta/HEAD")
+        let fakeParent = f.dir("fake")
+        f.write("\(fakeParent.path)/.git\n", "meta/commondir")
+        let tree = f.dir("trees/evil")
+        f.write("gitdir: \(metadata.path)\n", "trees/evil/.git")
+        #expect(Git.checkout(for: tree.path) == nil)   // `fake` exists but holds no `.git`
+        f.write("ref: refs/heads/main\n", "fake/.git/HEAD")
+        #expect(Git.checkout(for: tree.path)?.repository == fakeParent.path)
+    }
+
     @Test func aMissingHeadFileHasNoCheckout() {
         let f = GitFixture()
         f.dir("proj/.git")
@@ -283,6 +316,25 @@ private let commit64 = String(repeating: "ab12", count: 16)
         setModified(head, early.addingTimeInterval(10))
         let moved = Git.checkouts(for: [repo.path], cache: same.cache)
         #expect(moved.found[repo.path]?.head == .branch("new"))
+    }
+
+    @Test func aCachedHeadStopsShowingOnceItIsUnreadable() throws {
+        let f = GitFixture()
+        let repo = f.repo("proj", head: "ref: refs/heads/cached\n")
+        let head = f.headFile(repo)
+        setModified(head, early)
+        let first = Git.checkouts(for: [repo.path], cache: Git.HeadCache())
+        #expect(first.found[repo.path]?.head == .branch("cached"))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: head.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: head.path) }
+        #expect(modified(head) == early)   // chmod leaves the date alone, so the old key still matches
+        let locked = Git.checkouts(for: [repo.path], cache: first.cache)
+        #expect(locked.found.isEmpty)
+        #expect(locked.cache.entries.isEmpty)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: head.path)
+        #expect(Git.checkouts(for: [repo.path], cache: locked.cache).found[repo.path]?.head == .branch("cached"))
     }
 
     @Test func theReturnedCacheHoldsOnlyWhatThisCallUsed() {

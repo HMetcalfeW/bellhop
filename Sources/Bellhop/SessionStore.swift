@@ -700,8 +700,22 @@ enum Git {
             return URL(fileURLWithPath: path, isDirectory: true, relativeTo: directory).standardizedFileURL
         }
         let repository = common.map { $0.lastPathComponent == ".git" ? $0.deletingLastPathComponent() : $0 } ?? root
+        guard looksLikeRepository(repository) else { return nil }
         guard let head = head(in: directory, cache: cache, used: &used) else { return nil }
         return Checkout(path: root.path, repository: repository.path, head: head)
+    }
+
+    /// A `.git` file and its `commondir` are whatever the directory's owner wrote, and the result
+    /// becomes gh's working directory. Only a working tree (it has `.git`) or a bare repository
+    /// (`HEAD`, `objects` and `refs`) qualifies.
+    private static func looksLikeRepository(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.appendingPathComponent(".git").path) { return true }
+        var isDirectory: ObjCBool = false
+        func isDir(_ name: String) -> Bool {
+            fm.fileExists(atPath: url.appendingPathComponent(name).path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+        return fm.fileExists(atPath: url.appendingPathComponent("HEAD").path) && isDir("objects") && isDir("refs")
     }
 
     /// The files read here are all tiny; a first line past this many bytes is not a git file.
@@ -716,10 +730,11 @@ enum Git {
         return String(data: line, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// `directory`'s `HEAD` through the cache. An unreadable file is not cached: a permission
-    /// change leaves its modification date alone.
+    /// `directory`'s `HEAD` through the cache. A permission change leaves the modification date
+    /// alone, so a file that is not readable now is never answered from the cache, and never put in it.
     private static func head(in directory: URL, cache: HeadCache, used: inout HeadCache) -> Head? {
         let file = directory.appendingPathComponent("HEAD")
+        guard access(file.path, R_OK) == 0 else { return nil }
         guard let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
         else { return nil }
         if let entry = used.entries[file.path] ?? cache.entries[file.path], entry.modified == modified {
