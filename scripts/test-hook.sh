@@ -1761,6 +1761,58 @@ json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo on
 PY
 env -u BELLHOP_CODEX "$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
 check "codex-uninstall where no hook follows Bellhop's: exit 0, nothing about review or trust" bash -c "[ $rc -eq 0 ] && ! grep -qi 'review\\|trust' '$T/o'"
+# --- Install itself can move a user's hook: dropping a duplicate entry of ours, or moving the await group last.
+cat > "$T/tr-dup.py" <<'PY'
+import json, sys
+# tr-dup.py CASE HOOKS.json STATE.json PROGRAM: a hooks.json for the case, every hook trusted but "untrusted-c"
+case, hooks_path, state_path, prog = sys.argv[1:]
+g = "[ ! -x '%s' ] || exec '%s'" % (prog, prog)
+def hook(cmd, t=5): return {"hooks": [{"type": "command", "command": cmd, "timeout": t}]}
+if case == "dup":    # a duplicate of Bellhop's entry (from an old path) before the user's hooks
+    d = {"hooks": {"Stop": [hook(g + " codex"), hook("'/old/place/bellhop-hook' codex"), hook("echo user-a"), hook("echo untrusted-c")]}}
+else:                # the await group exists but the fast-path entry for its event does not
+    d = {"hooks": {"PermissionRequest": [hook(g + " codex-await", 140), hook("echo user-p")]}}
+json.dump(d, open(hooks_path, "w"), indent=2)
+st = {}
+for ev, gs in d["hooks"].items():
+    for gi, grp in enumerate(gs):
+        for hi, h in enumerate(grp["hooks"]):
+            if "untrusted" not in h["command"]:
+                st["user:%s:%d:%d" % (ev, gi, hi)] = "h:" + h["command"] + str(h.get("timeout"))
+json.dump(st, open(state_path, "w"))
+PY
+python3 -I "$T/tr-dup.py" dup "$HJ" "$FSTATE" "$AHR"
+BELLHOP_CODEX="$FAKE" "$AH" codex-install >"$T/o" 2>&1; rc=$?
+check "install over a duplicate entry of Bellhop's: exit 0" test $rc -eq 0
+check "install over a duplicate: the duplicate is gone, the user's hooks follow Bellhop's, trusted as before" python3 -I - "$HJ" "$FSTATE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))["hooks"]; st = json.load(open(sys.argv[2]))
+cmds = [g["hooks"][0]["command"] for g in d["Stop"]]
+assert len(cmds) == 3 and cmds[1:] == ["echo user-a", "echo untrusted-c"] and "old/place" not in " ".join(cmds), cmds
+trusted = lambda gi: st.get("user:Stop:%d:0" % gi) == "h:" + d["Stop"][gi]["hooks"][0]["command"] + "5"
+assert trusted(1), "user-a moved from 2 to 1 and keeps its trust"
+assert not trusted(2), "untrusted-c moved and stays untrusted"
+assert "user:Stop:3:0" not in st, sorted(st)
+PY
+check "install over a duplicate: says it kept the trust of the hook that moved" grep -q "Kept Codex's trust of 1 of your hooks that moved" "$T/o"
+python3 -I "$T/tr-dup.py" await "$HJ" "$FSTATE" "$AHR"
+BELLHOP_CODEX="$FAKE" "$AH" codex-install >"$T/o" 2>&1; rc=$?
+check "install over an await group without its fast-path entry: exit 0" test $rc -eq 0
+check "install over an await group: the user's hook that followed it keeps its position's trust" python3 -I - "$HJ" "$FSTATE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))["hooks"]; st = json.load(open(sys.argv[2]))
+cmds = [g["hooks"][0]["command"] for g in d["PermissionRequest"]]
+assert cmds[0] == "echo user-p" and cmds[-1].endswith("codex-await") and len(cmds) == 3, cmds
+assert st.get("user:PermissionRequest:0:0") == "h:echo user-p5", sorted(st)
+PY
+check "install over an await group: Bellhop's own entries are trusted too" bash -c "! python3 -I '$T/tr-view.py' '$HJ' '$FSTATE' | grep -q ' untrusted '"
+python3 -I "$T/tr-dup.py" dup "$HJ" "$FSTATE" "$AHR"
+env -u BELLHOP_CODEX "$AH" codex-install >"$T/o" 2>&1; rc=$?
+check "install over a duplicate with no codex to ask: exit 4, names the two hooks that will need a review" bash -c "[ $rc -eq 4 ] && grep -q 'will ask you to review 2 of your hooks again' '$T/o' && grep -q 'Stop: echo user-a' '$T/o' && grep -q 'Stop: echo untrusted-c' '$T/o'"
+python3 -I "$T/tr-dup.py" dup "$HJ" "$FSTATE" "$AHR"
+BELLHOP_CODEX="$FAKE" "$AH" codex-install >/dev/null 2>&1; cp "$HJ" "$T/tr-h1.json"; cp "$FSTATE" "$T/tr-s1.json"
+BELLHOP_CODEX="$FAKE" "$AH" codex-install >"$T/o" 2>&1
+check "install again: nothing moves, nothing is written or carried" bash -c "cmp -s '$HJ' '$T/tr-h1.json' && cmp -s '$FSTATE' '$T/tr-s1.json' && ! grep -q 'Kept\\|review' '$T/o'"
 rm -rf "${CX:?}"
 
 echo "== symlinked config files keep their link"

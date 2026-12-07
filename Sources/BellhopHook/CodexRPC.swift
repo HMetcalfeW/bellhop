@@ -266,7 +266,7 @@ struct TrustPlan {
         removedCount = removed.count
         if forgetRemoved { forget = removed.map(\.key) }
         let kept = Dictionary(grouping: before.filter { !isRemoved($0) }, by: \.event)
-        let now = Dictionary(grouping: after, by: \.event)
+        let now = Dictionary(grouping: after.filter { !isRemoved($0) }, by: \.event)
         for event in Set(kept.keys).union(now.keys).sorted() {
             let old = kept[event] ?? [], new = now[event] ?? []
             guard old.count == new.count, zip(old, new).allSatisfy({ $0.currentHash == $1.currentHash }) else {

@@ -248,8 +248,8 @@ enum Installer {
         settingEntries(in: hooks, events: events, command: command) { isOurs($0, arguments: arguments) }
     }
 
-    /// The hooks of the user's, those `removing` does not select, that change place when `after`
-    /// replaces `before`: a group or hook that sat after a removed one moves up, and Codex, which
+    /// The hooks of the user's, those `removing` does not select (on either side: an install rewrites
+    /// Bellhop's entries instead of removing them), that change place when `after` replaces `before`: a group or hook that sat after a removed one moves up, and Codex, which
     /// keys its trust by position, sees a new hook. Matched event by event in file order.
     static func movedHooks(
         from before: [String: Any], to after: [String: Any], removing: (Any) -> Bool
@@ -266,7 +266,7 @@ enum Installer {
         var moved: [(event: String, command: String)] = []
         for (event, value) in before.sorted(by: { $0.key < $1.key }) {
             let old = positions(value as? [Any] ?? []) { !removing($0) }
-            let new = positions(after[event] as? [Any] ?? []) { _ in true }
+            let new = positions(after[event] as? [Any] ?? []) { !removing($0) }
             for (a, b) in zip(old, new) where a.group != b.group || a.hook != b.hook {
                 moved.append((event, a.command))
             }

@@ -144,10 +144,20 @@ enum CodexInstaller {
         // An existing phone-approval entry stays where it is, last in an event that just got a group.
         let refreshed = Installer.refreshingApproval(set.hooks, argument: awaitArgument, timeout: awaitTimeout)
         doc["hooks"] = Installer.movingAwaitLast(refreshed, argument: awaitArgument, in: set.appended)
+        // A duplicate entry of ours that is dropped, or an await group moved last, can still move a
+        // hook of the user's: its trust is carried to the new position (see `settleTrust`).
+        let removing: (Any) -> Bool = { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) }
+        let moved = Installer.movedHooks(from: existing["hooks"] as? [String: Any] ?? [:],
+                                         to: doc["hooks"] as? [String: Any] ?? [:], removing: removing)
+        let codex = findCodex()
+        let before = moved.isEmpty ? nil : codex.flatMap { try? CodexRPC.allHooks(codex: $0, home: codexHome) }
         guard write(doc, over: existing) else { return 5 }
         print("Installed Bellhop hooks for \(events.count) Codex events → \(Installer.hookPath)")
+        if !moved.isEmpty {
+            settleTrust(moved: moved, before: before, codex: codex, isRemoved: \.isOursToRemove, forgetRemoved: false)
+        }
 
-        guard let codex = findCodex() else { return report(.failure(TrustFailure(reason: "codex not found"))) }
+        guard let codex else { return report(.failure(TrustFailure(reason: "codex not found"))) }
         do {
             return report(.success(try CodexRPC.trustOurs(codex: codex, home: codexHome, config: configURL)))
         } catch {
@@ -206,23 +216,34 @@ enum CodexInstaller {
         print(done)
         guard needsCodex else { return 0 }
 
+        settleTrust(moved: moved, before: before, codex: codex, isRemoved: isRemoved, forgetRemoved: forgetRemoved)
+        return 0
+    }
+
+    /// After hooks.json changed: carries the trust of the user's hooks that moved to their new keys
+    /// (and forgets the removed hooks' trust when asked) in one `config/batchWrite`. `before` is
+    /// Codex's list from before the write; without it or without codex, says so and names the hooks
+    /// that will need a review.
+    private static func settleTrust(
+        moved: [(event: String, command: String)], before: [CodexHook]?, codex: URL?,
+        isRemoved: (CodexHook) -> Bool, forgetRemoved: Bool
+    ) {
         guard let codex, let before else {
             print("Codex's trust was left in \(configURL.path): codex was not found or did not answer")
             reportReview(moved.map { ($0.event, $0.command) })
-            return 0
+            return
         }
         do {
             let plan = TrustPlan(before: before, after: try CodexRPC.allHooks(codex: codex, home: codexHome),
                                  isRemoved: isRemoved, forgetRemoved: forgetRemoved)
             try CodexRPC.apply(plan, codex: codex, home: codexHome, config: configURL)
             if forgetRemoved { print("Removed Codex's trust of \(plan.removedCount) Bellhop hooks from \(configURL.path)") }
-            if !plan.carry.isEmpty { print("Kept Codex's trust of \(plan.carry.count) of your hooks that moved up") }
+            if !plan.carry.isEmpty { print("Kept Codex's trust of \(plan.carry.count) of your hooks that moved") }
             reportReview(plan.unmatched.map { ($0.event, $0.command) })
         } catch {
             print("Codex's trust was left in \(configURL.path): \(error)")
             reportReview(moved.map { ($0.event, $0.command) })
         }
-        return 0
     }
 
     /// Says which hooks of the user's Codex will ask to review again, because their trust could not be carried.
