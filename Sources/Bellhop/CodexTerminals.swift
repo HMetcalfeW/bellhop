@@ -122,7 +122,7 @@ enum CodexTerminals {
         return exact.first.map { .found(terminal(of: $0, sources: sources), evidence: .exact) }
     }
 
-    private static func distinctTUIs(in processes: [Proc]) -> [Proc] {
+    static func distinctTUIs(in processes: [Proc]) -> [Proc] {
         var seen: Set<Identity> = []
         return processes.filter { isTUI($0) && seen.insert($0.identity).inserted }
     }
@@ -207,7 +207,12 @@ enum CodexTerminals {
     /// heuristic is never run again for it, only exact proof (the thread resumed in a new TUI).
     /// An unpinned thread can also be matched by directory and start time.
     static func sweep(_ probes: [Probe], sources: Sources = .live) -> Sweep? {
-        guard let processes = sources.processes() else { return nil }
+        sources.processes().map { sweep(probes, processes: $0) }
+    }
+
+    /// `sweep(_:sources:)` over a process table that was already read, so one read can answer
+    /// both the liveness check and the discovery of TUIs that have no row yet.
+    static func sweep(_ probes: [Probe], processes: [Proc]) -> Sweep {
         let present = Set(processes.map(\.identity))
         let tuis = distinctTUIs(in: processes)
         // Global on purpose: a TUI whose cwd could not be read may be in any thread's directory, so
@@ -293,7 +298,7 @@ enum CodexTerminals {
 
     /// The directory a TUI's `-C <dir>`, `-C<dir>`, `--cd <dir>` or `--cd=<dir>` argument names,
     /// made absolute against its cwd. A new thread takes this directory, not the TUI's own cwd.
-    private static func launchDirectory(of tui: Proc) -> String? {
+    static func launchDirectory(of tui: Proc) -> String? {
         var dir: String?
         for (i, arg) in tui.argv.enumerated() {
             if arg == "-C" || arg == "--cd" {
@@ -388,7 +393,7 @@ enum CodexTerminals {
         isUUID(arg) && arg.lowercased() != id
     }
 
-    private static func isUUID(_ s: String) -> Bool {
+    static func isUUID(_ s: String) -> Bool {
         let parts = s.split(separator: "-", omittingEmptySubsequences: false)
         return parts.map(\.count) == [8, 4, 4, 4, 12] && parts.allSatisfy { $0.allSatisfy(\.isHexDigit) }
     }
