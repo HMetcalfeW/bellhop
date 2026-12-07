@@ -149,8 +149,10 @@ private func bash(_ command: String, background: Bool?, id: String = "toolu_1") 
         #expect(s.phase == .working)
     }
 
-    @Test func mainThreadPostToolUseClearsASubagentsAttention() {
+    @Test func mainThreadStopClearsAForegroundSubagentsAttention() {
         var s = session()
+        s.apply("PreToolUse", agentCall("Explore", "foreground"), at: at(0))
+        s.apply("SubagentStart", start("a1", "Explore"), at: at(0))
         s.apply("PermissionRequest", inside("a1", tool: "Bash", input: ["command": "ls"]), at: at(1))
         s.apply("Stop", [:], at: at(2))
         #expect(s.attention == nil)
@@ -164,7 +166,7 @@ private func bash(_ command: String, background: Bool?, id: String = "toolu_1") 
         s.apply("PreToolUse", q, at: at(1))
         #expect(s.phase == .attention)
         #expect(s.attentionFrom == "a1")
-        s.apply("PostToolUse", inside("a1", tool: "AskUserQuestion", input: [:]), at: at(2))
+        s.apply("PostToolUse", q, at: at(2))
         #expect(s.phase == .working)
     }
 

@@ -208,6 +208,7 @@ final class IslandController: NSObject {
     static var systemPointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// Where the pointer is, in screen coordinates. Tests replace it.
     var pointerLocation: () -> NSPoint = IslandController.systemPointer
+    var layoutScreens: () -> (screens: [NSScreen], main: NSScreen?) = { (NSScreen.screens, NSScreen.main) }
     /// The panel, once `buildWindow()` has run.
     var islandPanel: IslandPanel? { panel }
 
@@ -222,6 +223,10 @@ final class IslandController: NSObject {
     var peekFuseArmed: Bool { peekWork != nil }
     private var openWork: DispatchWorkItem?
     private var jumpAttempt: UUID?
+    private var runningJump: UUID?
+    private var pendingJump: (() -> Void)?
+    private var waitingCycle = WaitingSessionCycle()
+    private var preserveFinderOnResign = false
     private enum RecoveryPresentation { case afterPeek, passive }
     private var recoveryPresentation: RecoveryPresentation?
     private static let automationSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
@@ -238,6 +243,8 @@ final class IslandController: NSObject {
     /// When the settings page last changed, and when the Turn Off question last opened or moved:
     /// clicks aimed at what was there before are dropped for a moment.
     private var settingsRouteChangedAt: TimeInterval?
+    /// Recovery buttons move between the list and editor footers.
+    private var recoveryLayoutChangedAt: TimeInterval?
     private var hookQuestionChangedAt: TimeInterval?
     private var phoneQuestionChangedAt: TimeInterval?
     private var phoneComparisonShownAt: TimeInterval?
@@ -260,6 +267,7 @@ final class IslandController: NSObject {
     private(set) var leaveHeld = false
     /// Bumped by each Claude `status` request, so only the latest answer is applied.
     private var claudeEpoch = 0
+    private var claudeHookStatus: ClaudeHookStatus = .unknown
 
     init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(),
          taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil) {
@@ -281,7 +289,7 @@ final class IslandController: NSObject {
     private var now: TimeInterval { uptime() }
 
     func show() {
-        ui.hooksInstalled = Hooks.isInstalled()
+        readClaudeStatus(thenEnd: false)
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
         warmUsage()
@@ -338,6 +346,7 @@ final class IslandController: NSObject {
                 guard let self else { return }
                 self.phoneComparisonShownAt = self.now
             }),
+            liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
         settingsModel = model
@@ -356,6 +365,7 @@ final class IslandController: NSObject {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         model.updateSystem {
+            $0.claude = claudeHookStatus
             $0.codex = codex
             if let version { $0.version = version }
             if let build { $0.build = build }
@@ -388,7 +398,6 @@ final class IslandController: NSObject {
                 let warm = IslandUI()
                 warm.notch = self.ui.notch
                 warm.hasNotch = self.ui.hasNotch
-                warm.hooksInstalled = self.ui.hooksInstalled
                 warm.mode = .expanded
                 let view = IslandView(store: self.store, history: self.history, ui: warm)
                     .frame(width: Metrics.panelSize(notch: warm.notch).width, height: Metrics.panelSize(notch: warm.notch).height)
@@ -405,7 +414,8 @@ final class IslandController: NSObject {
 
     /// The panel is created at one size and never resized; only a screen change moves it.
     private func layout() {
-        let screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
+        let (screens, main) = layoutScreens()
+        guard let screen = screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? main ?? screens.first else { return }
         let f = screen.frame
         if screen.safeAreaInsets.top > 0,
            let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
@@ -513,6 +523,9 @@ final class IslandController: NSObject {
     /// How long before `timestamp` the page or the target's confirmation last changed.
     func settingsChangeSince(_ timestamp: TimeInterval, for target: IslandTarget?) -> TimeInterval? {
         var changed = settingsRouteChangedAt
+        if target?.isJumpRecoveryAction == true {
+            changed = [changed, recoveryLayoutChangedAt].compactMap { $0 }.max()
+        }
         if target == .settings(.confirmHookOff(.claude)) || target == .settings(.confirmHookOff(.codex)) {
             changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
         }
@@ -528,6 +541,7 @@ final class IslandController: NSObject {
 
     func perform(_ t: IslandTarget) {
         if ui.finderOpen, t.inList, !keyRows().contains(t) { return }
+        if t.isJumpRecoveryAction, ui.mode != .expanded || !recoveryKeys.contains(t) { return }
         switch t {
         case .open:
             if ui.mode != .expanded || recoveryPresentation == .passive { set(.expanded, opener: .click) }
@@ -539,10 +553,7 @@ final class IslandController: NSObject {
             JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
             jump(s)
         case .resume(let id):
-            guard let h = history.entries.first(where: { $0.id == id }) else { return }
-            resume(id: id, isRecent: true) { [runResume] in runResume(h, $0) }
-        case .installHooks:
-            installHooks()
+            resumeRecent(id: id)
         case .showMore:
             let selected = keyHighlighted && ui.hovered == .showMore
             let next = selected ? Metrics.historyShown(history, store.ordered).dropFirst(Metrics.historyLimit).first : nil
@@ -562,30 +573,32 @@ final class IslandController: NSObject {
         case .newTask(let action):
             performNewTask(action)
         case .retryJump:
-            guard !ui.settingsOpen, let recovery = ui.jumpRecovery,
-                  recovery.buttons(canRetry: recovery.canRetry(store: store, history: history))
-                    .contains(where: { $0.target == .retryJump }) else { return }
+            guard let recovery = ui.jumpRecovery else { return }
             if let session = store.sessions[recovery.sessionID] {
-                jump(session)
+                startLiveJump(session, preserveEditor: ui.editorOpen, action: runJump)
             } else if recovery.isRecent {
-                perform(.resume(recovery.sessionID))
+                resumeRecent(id: recovery.sessionID, preserveEditor: ui.editorOpen)
             }
         case .resumeClosedSession:
-            guard !ui.settingsOpen, let recovery = ui.jumpRecovery, !recovery.isRecent, recovery.issue == .codexTerminalClosed,
-                  let s = store.sessions[recovery.sessionID] else { return }
+            guard let recovery = ui.jumpRecovery, let s = store.sessions[recovery.sessionID] else { return }
             guard codexAvailable() else {
                 JumpLog.notice("jump session=\(s.id): no codex command to resume with")
                 ui.jumpRecovery = JumpRecovery(sessionID: s.id, issue: .codexCommandMissing)
                 return
             }
             JumpLog.notice("jump session=\(s.id): resuming a closed Codex terminal")
-            resume(id: s.id, isRecent: false) { [runResumeClosed] in runResumeClosed(s, $0) }
+            startLiveJump(s, preserveEditor: ui.editorOpen, action: runResumeClosed)
         case .automationSettings:
-            guard !ui.settingsOpen, ui.jumpRecovery?.issue == .automationDenied else { return }
-            if openAutomationSettings(Self.automationSettings) { set(.collapsed) }
+            let alreadyPreservingFinder = preserveFinderOnResign
+            if ui.finderOpen { preserveFinderOnResign = true }
+            guard openAutomationSettings(Self.automationSettings) else {
+                preserveFinderOnResign = alreadyPreservingFinder
+                return
+            }
+            if ui.editorOpen { leaveHeld = true }
+            if ui.editorOpen { clearJumpRecovery() } else { set(.collapsed) }
         case .dismissJumpRecovery:
-            guard !ui.settingsOpen else { return }
-            ui.jumpRecovery = nil
+            clearJumpRecovery()
             if recoveryPresentation == .passive { set(.collapsed) }
         }
     }
@@ -697,7 +710,6 @@ final class IslandController: NSObject {
         }
         if mode == .expanded && previous != .expanded {
             history.refresh()
-            ui.hooksInstalled = Hooks.isInstalled()
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
@@ -824,7 +836,7 @@ final class IslandController: NSObject {
             MainActor.assumeIsolated { phoneNotifications.sessionRemoved(id) }
         }
         if let recovery = ui.jumpRecovery, !recovery.isRecent, recovery.sessionID == id {
-            ui.jumpRecovery = nil
+            clearJumpRecovery()
             if recoveryPresentation == .afterPeek { recoveryPresentation = nil }
         }
         reconcilePeek(after: id)
@@ -876,49 +888,101 @@ final class IslandController: NSObject {
     // MARK: Actions
 
     func jump(_ s: AgentSession) {
-        let attempt = beginJump()
+        startLiveJump(s, action: runJump)
+    }
+
+    private func startLiveJump(_ s: AgentSession, waitingOnly: Bool = false, preserveEditor: Bool = false,
+                               action: @escaping (AgentSession, @escaping (JumpIssue?) -> Void) -> Void) {
+        let attempt = beginJump(preserveEditor: preserveEditor)
         let run: (AgentSession) -> Void = { [weak self] session in
-            guard let self, self.jumpAttempt == attempt else { return }
-            self.runJump(session, self.jumpCompletion(attempt, sessionID: session.id))
+            self?.queueJump(attempt, sessionID: session.id) { [weak self] done in
+                if waitingOnly {
+                    guard let current = self?.store.sessionForJump(session.id), current.startedAt == session.startedAt,
+                          current.phase == .attention else {
+                        return done(nil)
+                    }
+                    action(current, done)
+                } else {
+                    action(session, done)
+                }
+            }
         }
         if store.deferJumpIfNeeded(s.id, completion: run) { return }
         // One runloop turn later, so the close spring commits first.
         DispatchQueue.main.async { run(s) }
     }
 
-    private func resume(id: String, isRecent: Bool, run: @escaping (@escaping (JumpIssue?) -> Void) -> Void) {
-        let attempt = beginJump()
-        // One runloop turn later, so the close spring commits first.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.jumpAttempt == attempt else { return }
-            run(self.jumpCompletion(attempt, sessionID: id, isRecent: isRecent))
+    private func resumeRecent(id: String, preserveEditor: Bool = false) {
+        guard let entry = history.entries.first(where: { $0.id == id }) else { return }
+        let attempt = beginJump(preserveEditor: preserveEditor)
+        DispatchQueue.main.async { [weak self, runResume] in
+            self?.queueJump(attempt, sessionID: id, isRecent: true) { runResume(entry, $0) }
         }
     }
 
-    private func beginJump() -> UUID {
+    private func beginJump(preserveEditor: Bool = false) -> UUID {
         let attempt = UUID()
         jumpAttempt = attempt
-        ui.jumpRecovery = nil
-        set(.collapsed)
+        pendingJump = nil
+        clearJumpRecovery()
+        preserveFinderOnResign = preserveEditor && ui.finderOpen
+        if preserveEditor {
+            collapseWork?.cancel()
+            leaveHeld = true
+        } else {
+            set(.collapsed)
+        }
         return attempt
     }
 
-    private func jumpCompletion(_ attempt: UUID, sessionID: String, isRecent: Bool = false) -> (JumpIssue?) -> Void {
-        { [weak self] issue in
-            guard let self, self.jumpAttempt == attempt else { return }
-            self.jumpAttempt = nil
-            guard let issue else { return }
-            self.ui.jumpRecovery = JumpRecovery(sessionID: sessionID, issue: issue, isRecent: isRecent)
-            switch self.ui.mode {
-            case .collapsed: self.set(.expanded, opener: .jumpRecovery)
-            case .peek: self.recoveryPresentation = .afterPeek
-            case .expanded: break
+    /// Finish an already-started activation before issuing a newer one so the older
+    /// terminal command cannot take focus back. Keep only the latest waiting action.
+    private func queueJump(_ attempt: UUID, sessionID: String, isRecent: Bool = false,
+                           run: @escaping (@escaping (JumpIssue?) -> Void) -> Void) {
+        guard jumpAttempt == attempt else { return }
+        let start = { [weak self] in
+            guard let self else { return }
+            self.runningJump = attempt
+            run { [weak self] issue in
+                guard let self, self.runningJump == attempt else { return }
+                self.runningJump = nil
+                if self.jumpAttempt == attempt {
+                    self.jumpAttempt = nil
+                    self.presentJumpIssue(issue, sessionID: sessionID, isRecent: isRecent)
+                }
+                let pending = self.pendingJump
+                self.pendingJump = nil
+                pending?()
             }
+        }
+        if runningJump == nil { start() } else { pendingJump = start }
+    }
+
+    private func presentJumpIssue(_ issue: JumpIssue?, sessionID: String, isRecent: Bool) {
+        guard let issue else { return }
+        let height = frameSize.height
+        recoveryLayoutChangedAt = now
+        ui.jumpRecovery = JumpRecovery(sessionID: sessionID, issue: issue, isRecent: isRecent)
+        switch ui.mode {
+        case .collapsed: set(.expanded, opener: .jumpRecovery)
+        case .peek: recoveryPresentation = .afterPeek
+        case .expanded: frameChanged(from: height)
         }
     }
 
+    private func clearJumpRecovery() {
+        guard ui.jumpRecovery != nil else { return }
+        let height = frameSize.height
+        ui.jumpRecovery = nil
+        if ui.hovered?.isJumpRecoveryAction == true {
+            keyHighlighted = false
+            ui.hovered = nil
+        }
+        if ui.mode == .expanded { frameChanged(from: height) }
+    }
+
     func installHooks() {
-        runHooks("install") { [weak self] _, _ in self?.ui.hooksInstalled = Hooks.isInstalled() }
+        runClaudeHook("install")
     }
 
     // MARK: Settings
@@ -966,6 +1030,9 @@ final class IslandController: NSObject {
         case .setShowPullRequests(let on):
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
+        case .setWaitingShortcut(let shortcut):
+            let shortcuts = general.setWaitingShortcut(shortcut)
+            settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .setClaudeUsage(let on): setClaudeUsage(on)
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
@@ -978,10 +1045,10 @@ final class IslandController: NSObject {
 
     private func setSettingsOpen(_ on: Bool) {
         let height = frameSize.height
+        settingsRouteChangedAt = now  // a click may be aimed at the old page
         if on {
             setFinderOpen(false)
             if ui.newTaskOpen { setNewTaskOpen(false) }
-            settingsRouteChangedAt = now  // a click aimed at the page that was there before the island closed
             promoteToClickOpened()
             readGeneral()
         }
@@ -996,6 +1063,7 @@ final class IslandController: NSObject {
     private func readGeneral() {
         let login = general.loginEnabled(), hover = general.hoverOpen(), history = general.keepHistoryOpen()
         let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
+        let shortcuts = general.shortcuts()
         let codexUsage = general.showCodexUsage()
         taskUsage.showCodex = codexUsage
         readClaudeUsage()
@@ -1006,6 +1074,7 @@ final class IslandController: NSObject {
             $0.keepHistoryOpen = history
             $0.showPullRequests = pullRequests
             $0.githubCLIFound = gh
+            $0.shortcuts = shortcuts
         }
     }
 
@@ -1058,11 +1127,12 @@ final class IslandController: NSObject {
         let epoch = claudeEpoch
         if thenEnd { claudeStatusEndsRunning = true }
         runHooks("status") { [weak self] code, output in
-            guard let self, self.claudeEpoch == epoch, let model = self.settingsModel else { return }
+            guard let self, self.claudeEpoch == epoch else { return }
             let ends = self.claudeStatusEndsRunning
             self.claudeStatusEndsRunning = false
-            model.updateSystem {
-                $0.claude = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
+            self.claudeHookStatus = ClaudeHookStatus(output: output, exitCode: code, previous: self.claudeHookStatus)
+            self.settingsModel?.updateSystem {
+                $0.claude = self.claudeHookStatus
                 $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
                 if ends { $0.running[.claude] = nil }
             }
@@ -1072,33 +1142,40 @@ final class IslandController: NSObject {
     /// An install or an uninstall from the Hooks page, through the same runner as the right-click menu.
     private func runHook(_ agent: HookAgent, _ command: HookCommand) {
         switch (agent, command) {
-        case (.claude, .installing): runClaudeHook("install", command)
-        case (.claude, .removing): runClaudeHook("uninstall", command)
-        case (.codex, .installing):
-            codexHooks.install()
-        case (.codex, .removing):
-            codexHooks.uninstall()
+        case (.claude, .installing): runClaudeHook("install")
+        case (.claude, .removing): runClaudeHook("uninstall")
+        case (.codex, _): runCodexHook(command)
         }
     }
 
-    private func runClaudeHook(_ name: String, _ command: HookCommand) {
-        runHooks(name) { [weak self] code, _ in self?.hookFinished(.claude, command, code: code) }
-    }
-
-    private func hookFinished(_ agent: HookAgent, _ command: HookCommand, code: Int32) {
-        guard let model = settingsModel else { return }
-        ui.hooksInstalled = Hooks.isInstalled()
-        guard code == 0 else {
-            model.updateSystem {
-                $0.claude = $0.claude.afterUpdateFailure()
-                $0.running[.claude] = nil
+    private func runClaudeHook(_ name: String) {
+        let revision = store.hookReceiptRevision(for: .claude)
+        runHooks(name) { [weak self] code, _ in
+            guard let self else { return }
+            if code == 0 {
+                self.store.resetHookReceipt(for: .claude, ifUnchangedSince: revision)
+                self.readClaudeStatus(thenEnd: true)
+            } else {
+                self.claudeHookStatus = self.claudeHookStatus.afterUpdateFailure()
+                self.settingsModel?.updateSystem {
+                    $0.claude = self.claudeHookStatus
+                    $0.running[.claude] = nil
+                }
             }
-            return
         }
-        readClaudeStatus(thenEnd: true)
+    }
+
+    private func runCodexHook(_ command: HookCommand) {
+        let revision = store.hookReceiptRevision(for: .codex)
+        let configured = { [store] in store.resetHookReceipt(for: .codex, ifUnchangedSince: revision) }
+        switch command {
+        case .installing: codexHooks.install(onConfigured: configured)
+        case .removing: codexHooks.uninstall(onConfigured: configured)
+        }
     }
 
     private func setNewTaskOpen(_ open: Bool) {
+        recoveryLayoutChangedAt = now
         if open {
             setFinderOpen(false)
             if ui.settingsOpen {
@@ -1174,7 +1251,8 @@ final class IslandController: NSObject {
     /// The panel lost key (Cmd-Tab, another app, the file chooser). The field cannot keep typing
     /// focus, so the hold ends and a pointer that is outside starts the leave timer.
     func panelResignedKey() {
-        if ui.finderOpen { setFinderOpen(false) }
+        if ui.finderOpen, !preserveFinderOnResign { setFinderOpen(false) }
+        preserveFinderOnResign = false
         if ui.newTaskOpen && newTaskModel.textFocused {
             panel?.makeFirstResponder(nil)
             newTaskModel.focus(false)
@@ -1229,7 +1307,10 @@ final class IslandController: NSObject {
             case .none, .jumpIndex, .remove, .left, .right, .space: return true
             }
         }
-        if ui.newTaskOpen { return newTaskModel.textFocused && keyCode != KeyPolicy.escape }
+        if ui.newTaskOpen {
+            if case .move = action, !composing, !recoveryKeys.isEmpty { return false }
+            return newTaskModel.textFocused && keyCode != KeyPolicy.escape
+        }
         return SettingsServices.keyGoesToField(
             settingsOpen: ui.settingsOpen, textFocused: settingsModel?.textFocused ?? false, keyCode: keyCode)
     }
@@ -1243,8 +1324,15 @@ final class IslandController: NSObject {
         set(target, opener: .hotKey)
     }
 
+    func jumpToNextWaitingSession() {
+        guard let target = waitingCycle.next(in: store.ordered) else { return }
+        startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
+    }
+
     private func setFinderOpen(_ open: Bool) {
         guard ui.finderOpen != open, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen else { return }
+        recoveryLayoutChangedAt = now
+        preserveFinderOnResign = false
         if open {
             ensureKeyForTyping()
             collapseWork?.cancel()
@@ -1264,22 +1352,24 @@ final class IslandController: NSObject {
     func keyRows() -> [IslandTarget] {
         let sessions = store.ordered
         if ui.finderOpen {
-            return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target)
+            return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
         if !hist.isEmpty { rows.append(.historyToggle) }
-        if sessions.isEmpty, !ui.hooksInstalled { rows.append(.installHooks) }
+        if sessions.isEmpty { rows.append(EmptyLine.hooksTarget) }
         if ui.historyOpen {
             let recent = Metrics.historyRows(hist, expanded: ui.historyExpanded)
             rows += recent.rows.map { .resume($0.id) }
             if recent.more { rows.append(.showMore) }
         }
-        if let recovery = ui.jumpRecovery {
-            rows += recovery.buttons(canRetry: recovery.canRetry(store: store, history: history)).map(\.target)
-            rows.append(.dismissJumpRecovery)
-        }
-        return rows
+        return rows + recoveryKeys
+    }
+
+    private var recoveryKeys: [IslandTarget] {
+        guard let recovery = ui.jumpRecovery else { return [] }
+        return recovery.buttons(canRetry: recovery.canRetry(store: store, history: history)).map(\.target)
+            + [.dismissJumpRecovery]
     }
 
     /// A key press while the panel is key. Keyboard performs skip the row click guard.
@@ -1299,13 +1389,12 @@ final class IslandController: NSObject {
             return
         }
         if ui.newTaskOpen {
-            // The form handles its own input. Esc closes it first, then the island.
-            if action == .close { setNewTaskOpen(false) }
+            handleNewTaskKey(action)
             return
         }
         let rows = keyRows()
         let hovered = ui.hovered.flatMap { rows.contains($0) ? $0 : nil }
-        let current = hovered ?? (ui.finderOpen ? rows.first : nil)
+        let current = hovered ?? (ui.finderOpen ? rows.first(where: \.inList) : nil)
         switch action {
         case .none, .left, .right, .space:
             break
@@ -1330,6 +1419,27 @@ final class IslandController: NSObject {
         if target.inList { ui.scrollRequest = IslandScrollRequest(target: target) }
     }
 
+    private var highlightedRecovery: IslandTarget? {
+        guard keyHighlighted, let target = ui.hovered, recoveryKeys.contains(target) else { return nil }
+        return target
+    }
+
+    private func handleNewTaskKey(_ action: KeyAction) {
+        switch action {
+        case .close: setNewTaskOpen(false)
+        case .move(let delta):
+            guard let next = KeyPolicy.next(current: highlightedRecovery, order: recoveryKeys, delta: delta) else { return }
+            if newTaskModel.textFocused {
+                panel?.makeFirstResponder(nil)
+                newTaskModel.focus(false)
+            }
+            selectWithKeyboard(next)
+        case .activate, .space:
+            if let target = highlightedRecovery { perform(target) }
+        default: break
+        }
+    }
+
     /// Keys in settings (plan section 10). The rows are the model's, in layout order, so the
     /// arrows reach rows that are scrolled out of view. Digits and Delete do nothing.
     private func handleSettingsKey(_ action: KeyAction) {
@@ -1351,15 +1461,22 @@ final class IslandController: NSObject {
         case .left:
             settingsBack(model)
         case .move(let delta):
-            let current: SettingsAction? = if case .settings(let a) = ui.hovered { a } else { nil }
-            guard let next = KeyPolicy.step(current: current, order: model.keyRows, delta: delta) else { return }
-            keyHighlighted = true
-            ui.hovered = .settings(next)
-            model.highlight(next)
+            let order = model.keyRows.map(IslandTarget.settings) + recoveryKeys
+            guard let next = KeyPolicy.next(current: ui.hovered, order: order, delta: delta) else { return }
+            if case .settings(let row) = next {
+                keyHighlighted = true
+                ui.hovered = next
+                model.highlight(row)
+            } else {
+                model.clearKeyFocus()
+                selectWithKeyboard(next)
+            }
         case .activate:
-            if let row = highlightedSettingsRow(model) { performSettings(model.activation(of: row)) }
+            if let target = highlightedRecovery { perform(target) }
+            else if let row = highlightedSettingsRow(model) { performSettings(model.activation(of: row)) }
         case .space:
-            if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
+            if let target = highlightedRecovery { perform(target) }
+            else if let row = highlightedSettingsRow(model) { performSettings(model.spaceAction(of: row)) }
         case .right:
             if let row = highlightedSettingsRow(model), row.hasChevron { performSettings(row) }
         }
@@ -1424,8 +1541,9 @@ final class IslandController: NSObject {
     }
 
     func makeMenu(removing sessionID: String? = nil) -> NSMenu {
-        ui.hooksInstalled = Hooks.isInstalled()
-        codexHooks.refresh()  // the menu shows the cached state; this brings the next one up to date
+        // The menu shows cached statuses and refreshes both for the next open.
+        readClaudeStatus(thenEnd: false)
+        codexHooks.refresh()
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -1451,8 +1569,9 @@ final class IslandController: NSObject {
             menu.addItem(i)
         }
 
-        item(ui.hooksInstalled ? "Reinstall Claude Code Hooks" : "Install Claude Code Hooks", #selector(menuInstall))
-        item("Remove Claude Code Hooks", #selector(menuUninstall), enabled: ui.hooksInstalled)
+        let claudeInstalled = (claudeHookStatus.lastCount ?? 0) > 0
+        item(claudeInstalled ? "Reinstall Claude Code Hooks" : "Install Claude Code Hooks", #selector(menuInstall))
+        item("Remove Claude Code Hooks", #selector(menuUninstall), enabled: claudeInstalled)
         menu.addItem(.separator())
         let codex = codexHooks.state
         item(codex.menuStatus, nil, enabled: false)
@@ -1501,13 +1620,11 @@ final class IslandController: NSObject {
 
     @objc private func menuInstall() { installHooks() }
 
-    @objc private func menuUninstall() {
-        runHooks("uninstall") { [weak self] _, _ in self?.ui.hooksInstalled = Hooks.isInstalled() }
-    }
+    @objc private func menuUninstall() { runClaudeHook("uninstall") }
 
-    @objc private func menuCodexInstall() { codexHooks.install() }
+    @objc private func menuCodexInstall() { runCodexHook(.installing) }
 
-    @objc private func menuCodexUninstall() { codexHooks.uninstall() }
+    @objc private func menuCodexUninstall() { runCodexHook(.removing) }
 
     @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
 
@@ -1572,6 +1689,8 @@ struct GeneralControls {
     var showPullRequests: () -> Bool
     var setShowPullRequests: (Bool) -> Void
     var githubCLIFound: () -> Bool
+    var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
+    var setWaitingShortcut: (WaitingShortcut) -> ShortcutSettings = { ShortcutSettings(waiting: $0) }
     var showCodexUsage: () -> Bool = { true }
     var setShowCodexUsage: (Bool) -> Void = { _ in }
 
@@ -1592,19 +1711,13 @@ struct GeneralControls {
 }
 
 enum Hooks {
-    static func isInstalled() -> Bool {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
-        return text.contains("bellhop-hook")
-    }
-
     /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
     /// when it ends (whatever its exit status) with the exit code and the output.
     static func run(_ command: String, completion: @escaping (Int32, String) -> Void = { _, _ in }) {
         // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
         // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(Paths.hookBinary.path, [command]) { code, output in
-            if code != 0 { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
+            if code != 0, command != "status" { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
             completion(code, output)
         }
     }

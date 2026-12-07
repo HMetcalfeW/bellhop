@@ -50,6 +50,11 @@ collapsed island's pulsing dot holds still (the peek countdown still runs).
 
 Requires macOS 14 or later.
 
+After installing, open the island and choose **Set Up Hooks**. In **Settings → Hooks**,
+turn on Claude Code, Codex, or both. Start or restart each harness you enabled. Its row
+shows **Awaiting first event** until Bellhop gets a live event from that harness, then
+shows **Receiving events**.
+
 ### With Homebrew
 
 For a new installation, Homebrew places Bellhop in `/Applications`:
@@ -95,7 +100,7 @@ Bellhop, then move `Bellhop.app` to your existing install location (usually
 `~/Applications`.
 
 Replacing the app in place keeps your settings. Open Bellhop and check the Claude Code
-and Codex hook status in the island's right-click menu. If your previous copy used a
+and Codex hook status in **Settings → Hooks**. If your previous copy used a
 local signature, macOS may ask for Automation permission again on the first terminal jump.
 Install the first release with an updater manually using these same steps.
 
@@ -109,8 +114,7 @@ scripts/build.sh install                                   # builds, copies to ~
 ```
 
 The hook installer backs up `settings.json` first and only touches its own entries.
-`bellhop-hook uninstall` removes them; `bellhop-hook status` checks them. You can also
-install from the island itself (click it with no sessions, or right-click → Install).
+`bellhop-hook uninstall` removes them and `bellhop-hook status` checks them.
 Claude Code sessions that were already running need a restart to pick up the hooks.
 
 ### Stable code signing (recommended)
@@ -138,9 +142,10 @@ Bellhop also follows Codex (the VS Code extension and the bundled CLI):
 ~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-uninstall
 ```
 
-`CODEX_HOME` overrides `~/.codex`. After installing, reload the VS Code window
-(*Developer: Reload Window*) so the extension's Codex picks the hooks up; `codex-status`
-exits 3 until you do. The right-click menu shows the same status and can install or remove them.
+`CODEX_HOME` overrides `~/.codex`. After installing, start a new Codex CLI session or
+reload the VS Code window (*Developer: Reload Window*) so Codex picks up the hooks.
+`codex-status` exits 3 when the extension needs a reload. The right-click menu shows the
+same status and can install or remove the hooks.
 
 Right-click (or control-click) the island for: Claude Code and Codex hooks, Play Sounds, open on
 hover, Open at Login, Quit. The gear in the open header opens the settings menu instead.
@@ -254,6 +259,11 @@ row in view. **Return** jumps to a live session, resumes a recent one, or activa
 **1** to **9** jump straight to the nth live session. **Esc** closes the list.
 An island opened by hover never takes the keyboard.
 
+**Control-Option-J** jumps directly to the first live session waiting for your input.
+Press it again to cycle through waiting sessions in list order, including when the island is
+closed. In **Settings → General → Jump to next waiting session**, choose **Control-Option-Shift-J**
+or **Off**. If a combination is unavailable, the settings page shows which one could not be registered.
+
 In the settings, **Esc** or **←** goes back one level (a focused search field gives up its focus
 first, and an open "turn off hooks?" question closes), **↑ ↓** move through the rows and scroll them
 into view, **Return** opens a row or presses its switch (**→** on rows with a chevron), and **Space** does what Return
@@ -291,6 +301,10 @@ folder or choose another checkout, then enter a prompt and click **Launch in Cla
 **Launch in Codex**. Bellhop opens an interactive session in Terminal using the chosen folder.
 An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
 and must start with something other than a dash. The usual harness permissions apply.
+
+Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
+the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm
+startup, check Terminal before trying again.
 
 The usage readings show remaining capacity, reset time when reported, and the age of the
 reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on

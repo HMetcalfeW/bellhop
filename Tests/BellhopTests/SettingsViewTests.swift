@@ -97,14 +97,14 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
 /// exhaustive on purpose: a new `SettingsAction` will not compile until someone decides.
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
-    case .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
+    case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
          .libraryAction, .searchResult:
         true
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .submitSearch, .openStore, .playDraft, .saveDraft,
          .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
-         .openRepository, .quit:
+         .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
         false
     }
 }

@@ -255,8 +255,8 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         let s = long()
         var quiet = long()
         quiet.title = "Fix the parser"
-        let tall = Metrics.contentHeight([s], [], hooksInstalled: true)
-        let flat = Metrics.contentHeight([quiet], [], hooksInstalled: true)
+        let tall = Metrics.contentHeight([s], [])
+        let flat = Metrics.contentHeight([quiet], [])
         #expect(tall - flat == Metrics.metaLine)
     }
 
