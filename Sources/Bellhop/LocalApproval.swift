@@ -23,6 +23,10 @@ struct ApprovalDetail: Equatable {
         case text(String)
         /// A scalar that is not drawn as itself; the view draws a chip with its code.
         case escape(UInt32)
+        /// The first run of a row that is the rest of a line that did not fit: the view draws
+        /// `wrapGlyph` in a Theme grey. A real newline starts a row without it, so a wrapped line
+        /// can never pass for a new command.
+        case wrap
     }
 
     /// `Allow <tool>?` on one row. Drawn in `font`: `isComplete` measures it there.
@@ -49,6 +53,9 @@ struct ApprovalDetail: Equatable {
     /// constants, so a row of chips cannot measure as fitting and draw wider.
     static let chipInset: CGFloat = 3
     static let chipGap: CGFloat = 1
+    /// The mark at the start of a continuation row, and the gap after it. Part of the row's width.
+    static let wrapGlyph = "\u{21B3}"
+    static let wrapGap: CGFloat = 4
 
     /// The code a chip shows, and what VoiceOver says after "escaped character".
     static func chipLabel(_ code: UInt32) -> String { String(format: "U+%04X", code) }
@@ -59,6 +66,7 @@ struct ApprovalDetail: Equatable {
             switch run {
             case .text(let s): s
             case .escape(let c): " escaped character \(chipLabel(c)) "
+            case .wrap: " continued "
             }
         }.joined()
     }
@@ -70,11 +78,14 @@ struct ApprovalDetail: Equatable {
     /// The width of `text` in `font`, left to right whatever it holds (a left-to-right override).
     static func textWidth(_ text: String) -> CGFloat {
         guard !text.isEmpty else { return 0 }
-        let attributed = NSAttributedString(string: text, attributes: [
+        return CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(attributed(text)), nil, nil, nil))
+    }
+
+    private static func attributed(_ text: String) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [
             .font: font,
             writingDirection: [NSNumber(value: CTWritingDirection.leftToRight.rawValue | 2)],
         ])
-        return CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(attributed), nil, nil, nil))
     }
 
     /// The width of a row as the view draws it: each text run through Core Text, each escape as its
@@ -84,8 +95,46 @@ struct ApprovalDetail: Equatable {
             switch run {
             case .text(let s): total + textWidth(s)
             case .escape(let c): total + chipWidth(c)
+            case .wrap: total + wrapWidth
             }
         }
+    }
+
+    static var wrapWidth: CGFloat { textWidth(wrapGlyph) + wrapGap }
+
+    /// Where a row draws, left to right: the advance and the ink of every text run, so a glyph
+    /// that reaches past its advance (or a mark that reaches left of the start) is seen.
+    static func extent(of runs: [Run]) -> ClosedRange<CGFloat> {
+        var x: CGFloat = 0
+        var low: CGFloat = 0
+        var high: CGFloat = 0
+        for run in runs {
+            switch run {
+            case .text(let s):
+                let line = CTLineCreateWithAttributedString(attributed(s))
+                let ink = CTLineGetImageBounds(line, nil)
+                if !ink.isNull, !ink.isEmpty {
+                    low = min(low, x + ink.minX)
+                    high = max(high, x + ink.maxX)
+                }
+                x += CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            case .escape(let c): x += chipWidth(c)
+            case .wrap: x += wrapWidth
+            }
+            high = max(high, x)
+        }
+        return low...high
+    }
+
+    /// How far a glyph's ink may reach past [0, boxWidth]: the rounding of a letter's side
+    /// bearing, not a glyph that is drawn outside its cell.
+    static let inkSlack: CGFloat = 0.5
+
+    /// A row fits when both its advance and its ink lie inside [0, boxWidth].
+    static func fits(_ runs: [Run]) -> Bool {
+        let e = extent(of: runs)
+        return e.lowerBound >= -inkSlack && e.upperBound <= boxWidth + inkSlack
+            && width(of: runs) <= boxWidth
     }
 
     static func chipWidth(_ code: UInt32) -> CGFloat {
@@ -97,7 +146,7 @@ struct ApprovalDetail: Equatable {
     /// rows, an oversize request, a directory that is not absolute, an unreadable input).
     static func isComplete(question: [Run], directory: [[Run]], rows: [[Run]], overflow: Bool) -> Bool {
         guard !overflow, directory.count <= maxDirectoryRows, rows.count <= maxRows else { return false }
-        return ([question] + directory + rows).allSatisfy { width(of: $0) <= boxWidth }
+        return ([question] + directory + rows).allSatisfy(fits)
     }
 
     // MARK: Render
@@ -109,16 +158,19 @@ struct ApprovalDetail: Equatable {
                        home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> ApprovalDetail {
         var measure = Measurer()
         var overflow = oversize
+        // No input at all, and no oversize flag to explain it, is not a request that was shown.
+        if input == nil { overflow = true }
+        let asciiOnly = isCommandLike(tool: tool, input: input)
 
-        let question = questionRuns(tool)
+        let question = questionRuns(tool, asciiOnly: asciiOnly)
 
-        var directoryBuilder = Builder(limit: maxDirectoryRows)
-        directoryBuilder.add("in " + abbreviated(cwd, home: home), measure: &measure)
+        var directoryBuilder = Builder(limit: maxDirectoryRows, asciiOnly: asciiOnly)
+        directoryBuilder.add(prefix: "in ", abbreviated(cwd, home: home), measure: &measure)
         // A directory that does not start at the root (a literal "~/x", say) would read like a real
         // one, so it is not allowable.
         if !cwd.hasPrefix("/") { overflow = true }
 
-        var detail = Builder(limit: maxRows)
+        var detail = Builder(limit: maxRows, asciiOnly: asciiOnly)
         if let input, !oversize {
             if !fill(&detail, tool: tool, input: input, measure: &measure) { overflow = true }
         }
@@ -137,6 +189,13 @@ struct ApprovalDetail: Equatable {
         self.complete = complete
     }
 
+    /// A tool that runs a command: by name, or by an input with a top-level `command`, `cmd`,
+    /// `argv` or `script` (an MCP shell too). Everything shown for it that is not ASCII is a chip.
+    static func isCommandLike(tool: String, input: [String: Any]?) -> Bool {
+        if ApprovalPolicy.isShellTool(tool) { return true }
+        return ["command", "cmd", "argv", "script"].contains { input?[$0] != nil }
+    }
+
     private static func abbreviated(_ cwd: String, home: String) -> String {
         var root = home
         while root.count > 1, root.hasSuffix("/") { root.removeLast() }
@@ -148,13 +207,13 @@ struct ApprovalDetail: Equatable {
     /// `Allow <tool>?`; an MCP tool reads `server · tool`, as the sessions list writes it. The
     /// separator is Bellhop's own and the parts around it are escaped like everything else, so a
     /// middle dot in a request's tool name is a chip.
-    private static func questionRuns(_ tool: String) -> [Run] {
+    private static func questionRuns(_ tool: String, asciiOnly: Bool) -> [Run] {
         var units: [Unit] = [.text("Allow ")]
         let parts = tool.hasPrefix("mcp__") ? tool.components(separatedBy: "__").dropFirst().map { $0 } : [tool]
         let named = parts.contains { !$0.isEmpty } ? parts : [tool]
         for (i, part) in named.enumerated() {
             if i > 0 { units.append(.text(" · ")) }
-            units.append(contentsOf: Self.units(part))
+            units.append(contentsOf: Self.units(part, asciiOnly: asciiOnly))
         }
         units.append(.text("?"))
         return runs(units[...])
@@ -169,39 +228,62 @@ struct ApprovalDetail: Equatable {
     /// answered in the terminal, not allowed from the island.
     static func isDrawnAsItself(_ s: Unicode.Scalar) -> Bool {
         if (0x20...0x7E).contains(s.value) { return true }
-        guard s.value > 0x7F, s.value <= 0xFFFF, !s.properties.isDefaultIgnorableCodePoint else { return false }
-        return isLetterOrDigit(s) && Bidi.isLeftToRight(s.value)
+        guard s.value > 0x7F, s.value <= 0xFFFF, !s.properties.isDefaultIgnorableCodePoint,
+              !excludedBlocks.contains(where: { $0.contains(s.value) }) else { return false }
+        return isLetterOrDigit(s) && Bidi.isLeftToRight(s.value) && !decomposesToAnOddMark(s)
+    }
+
+    /// Latin Extended-D (saltillo, modifier and bar-like letters that ICU's skeleton leaves
+    /// alone but that read as quotes and bars). Rare letters: a request using them can be denied
+    /// or answered in the terminal.
+    private static let excludedBlocks: [ClosedRange<UInt32>] = [0xA720...0xA7FF]
+
+    /// A letter whose compatibility decomposition holds a mark that is not directly below or above
+    /// (Thai and Lao SARA AM, which contain a nikhahit).
+    private static func decomposesToAnOddMark(_ s: Unicode.Scalar) -> Bool {
+        String(s).decomposedStringWithCompatibilityMapping.unicodeScalars.contains { part in
+            switch part.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark:
+                let cls = ICU.combiningClass?(Int32(part.value))
+                return cls != 220 && cls != 230
+            default:
+                return false
+            }
+        }
     }
 
     private static func isLetterOrDigit(_ s: Unicode.Scalar) -> Bool {
         switch s.properties.generalCategory {
-        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .otherLetter, .decimalNumber:
             true
         default:
             false
         }
     }
 
-    /// Rule 3: a combining mark that does not hide or reorder anything.
+    /// Rule 3: a nonspacing mark that sits directly below or above its letter (combining class 220
+    /// or 230). Enclosing and overlay marks, and marks that rearrange a syllable (U+0E33, U+0EB3),
+    /// are escapes.
     private static func isDrawableMark(_ s: Unicode.Scalar) -> Bool {
-        guard s.value > 0x7F, s.value <= 0xFFFF, !s.properties.isDefaultIgnorableCodePoint else { return false }
-        switch s.properties.generalCategory {
-        case .nonspacingMark, .spacingMark, .enclosingMark:
-            return Bidi.isLeftToRightOrMark(s.value)
-        default:
-            return false
-        }
+        guard s.value > 0x7F, s.value <= 0xFFFF, !s.properties.isDefaultIgnorableCodePoint,
+              s.properties.generalCategory == .nonspacingMark,
+              let cls = ICU.combiningClass?(Int32(s.value)), cls == 220 || cls == 230 else { return false }
+        return Bidi.isLeftToRightOrMark(s.value)
     }
 
     /// The bidirectional class from ICU, which the Swift standard library does not expose and
     /// the app does not link directly. If it cannot be found no non-ASCII scalar is drawn as itself.
+    private enum ICU {
+        static let handle = dlopen("/usr/lib/libicucore.dylib", RTLD_LAZY) ?? UnsafeMutableRawPointer(bitPattern: -2)
+        static func symbol(_ name: String) -> UnsafeMutableRawPointer? { dlsym(handle, name) }
+
+        typealias CombiningClass = @convention(c) (Int32) -> UInt8
+        static let combiningClass: CombiningClass? = symbol("u_getCombiningClass").map { unsafeBitCast($0, to: CombiningClass.self) }
+    }
+
     private enum Bidi {
         typealias CharDirection = @convention(c) (Int32) -> Int32
-        static let charDirection: CharDirection? = {
-            let handle = dlopen("/usr/lib/libicucore.dylib", RTLD_LAZY) ?? UnsafeMutableRawPointer(bitPattern: -2)
-            guard let symbol = dlsym(handle, "u_charDirection") else { return nil }
-            return unsafeBitCast(symbol, to: CharDirection.self)
-        }()
+        static let charDirection: CharDirection? = ICU.symbol("u_charDirection").map { unsafeBitCast($0, to: CharDirection.self) }
         static let leftToRight: Int32 = 0
         static let nonspacingMark: Int32 = 17
 
@@ -212,10 +294,39 @@ struct ApprovalDetail: Equatable {
         }
     }
 
+    /// Look-alikes (UTS #39): ICU's confusable skeleton of a string. A scalar or a token whose
+    /// skeleton is all ASCII is something that can read as ASCII, so it is never drawn as itself.
+    /// If the checker cannot be had, no non-ASCII scalar is drawn as itself.
+    private enum Spoof {
+        typealias Open = @convention(c) (UnsafeMutablePointer<Int32>) -> OpaquePointer?
+        typealias Skeleton = @convention(c) (OpaquePointer?, UInt32, UnsafePointer<CChar>?, Int32,
+                                             UnsafeMutablePointer<CChar>?, Int32, UnsafeMutablePointer<Int32>) -> Int32
+
+        private static let skeleton: Skeleton? = ICU.symbol("uspoof_getSkeletonUTF8").map { unsafeBitCast($0, to: Skeleton.self) }
+        /// Opened once and never closed; ICU allows concurrent skeleton calls on one checker.
+        private static let checker: OpaquePointer? = {
+            guard let open = ICU.symbol("uspoof_open").map({ unsafeBitCast($0, to: Open.self) }) else { return nil }
+            var status: Int32 = 0
+            let made = open(&status)
+            return status <= 0 ? made : nil
+        }()
+
+        /// True or false when ICU answered; nil when it could not (treated as unsafe by the caller).
+        static func skeletonIsASCII(_ text: String) -> Bool? {
+            guard let skeleton, let checker else { return nil }
+            let capacity = text.utf8.count * 24 + 64
+            var out = [CChar](repeating: 0, count: capacity)
+            var status: Int32 = 0
+            let written = text.withCString { skeleton(checker, 0, $0, Int32(text.utf8.count), &out, Int32(capacity), &status) }
+            guard status <= 0, written >= 0, Int(written) <= capacity else { return nil }
+            return out.prefix(Int(written)).allSatisfy { $0 >= 0 }
+        }
+    }
+
     // MARK: Units, rows and wrapping
 
     /// What layout places: a cluster of text drawn as itself, or one escape.
-    private enum Unit: Hashable {
+    enum Unit: Hashable {
         case text(String)
         case escape(UInt32)
     }
@@ -238,17 +349,58 @@ struct ApprovalDetail: Equatable {
     }
 
     /// Splits one line into units. Everything that is not allowlisted is an escape, a newline, a
-    /// carriage return and a tab included: the caller splits lines before it gets here.
-    private static func units(_ line: String) -> [Unit] {
+    /// carriage return and a tab included: the caller splits lines before it gets here. Tokens
+    /// are the runs between spaces.
+    static func units(_ line: String, asciiOnly: Bool) -> [Unit] {
+        var out: [Unit] = []
+        var token: [Unicode.Scalar] = []
+        for scalar in line.unicodeScalars {
+            if scalar.value == 0x20 {
+                out.append(contentsOf: tokenUnits(token, asciiOnly: asciiOnly))
+                token = []
+                out.append(.text(" "))
+            } else {
+                token.append(scalar)
+            }
+        }
+        out.append(contentsOf: tokenUnits(token, asciiOnly: asciiOnly))
+        return out
+    }
+
+    /// Which scalars of a token may not be drawn as themselves because they can pass for ASCII.
+    /// Scalars that are escapes already take no part.
+    private static func lookAlikes(_ token: [Unicode.Scalar], asciiOnly: Bool) -> [Bool] {
+        var forced = token.map { asciiOnly && $0.value > 0x7F }
+        let candidates = token.indices.filter { !forced[$0] && (isDrawnAsItself(token[$0]) || isDrawableMark(token[$0])) }
+        let foreign = candidates.filter { token[$0].value > 0x7F }
+        guard !foreign.isEmpty else { return forced }
+        let whole = String(String.UnicodeScalarView(candidates.map { token[$0] }))
+        switch Spoof.skeletonIsASCII(whole) {
+        case nil:
+            for i in foreign { forced[i] = true }
+            return forced
+        case true?:
+            for i in candidates { forced[i] = true }
+            return forced
+        case false?:
+            break
+        }
+        for i in foreign where Spoof.skeletonIsASCII(String(token[i])) != false { forced[i] = true }
+        return forced
+    }
+
+    private static func tokenUnits(_ token: [Unicode.Scalar], asciiOnly: Bool) -> [Unit] {
+        guard !token.isEmpty else { return [] }
+        let forced = lookAlikes(token, asciiOnly: asciiOnly)
         var out: [Unit] = []
         var takesMarks = false
         var marks = 0
-        for scalar in line.unicodeScalars {
-            if isDrawnAsItself(scalar) {
+        for (i, scalar) in token.enumerated() {
+            if !forced[i], isDrawnAsItself(scalar) {
                 out.append(.text(String(scalar)))
                 takesMarks = isLetterOrDigit(scalar)
                 marks = 0
-            } else if takesMarks, marks < 2, isDrawableMark(scalar), case .text(let base)? = out.last {
+            } else if !forced[i], takesMarks, marks < 2, isDrawableMark(scalar), case .text(let base)? = out.last {
                 out[out.count - 1] = .text(base + String(scalar))
                 marks += 1
             } else {
@@ -257,6 +409,11 @@ struct ApprovalDetail: Equatable {
             }
         }
         return out
+    }
+
+    /// The runs one line gives, before any wrapping. For tests.
+    static func lineRuns(_ line: String, asciiOnly: Bool = false) -> [Run] {
+        runs(units(line, asciiOnly: asciiOnly)[...])
     }
 
     /// Unit widths for one render, so a long line is measured per distinct unit.
@@ -278,40 +435,53 @@ struct ApprovalDetail: Equatable {
     /// Rows so far, capped at `limit`; anything past it sets `overflow` and is dropped.
     private struct Builder {
         let limit: Int
+        let asciiOnly: Bool
         private(set) var rows: [[Run]] = []
         private(set) var overflow = false
 
-        init(limit: Int) { self.limit = limit }
+        init(limit: Int, asciiOnly: Bool) {
+            self.limit = limit
+            self.asciiOnly = asciiOnly
+        }
 
-        /// One line of text, wrapped into rows.
-        mutating func add(_ line: String, measure: inout Measurer) {
+        /// One line of text, wrapped into rows. `prefix` is Bellhop's own ASCII (`+ `, `in `);
+        /// spaces at the end of `text` are chips, so a line cannot end in blank that looks empty.
+        mutating func add(prefix: String = "", _ text: String, measure: inout Measurer) {
             if overflow { return }
-            layout(ApprovalDetail.units(line), measure: &measure)
+            var units = ApprovalDetail.units(text, asciiOnly: asciiOnly)
+            var end = units.count
+            while end > 0, units[end - 1] == .text(" ") {
+                end -= 1
+                units[end] = .escape(0x20)
+            }
+            layout(prefix.unicodeScalars.map { .text(String($0)) } + units, measure: &measure)
         }
 
         /// Fills a row until the next cluster would pass the box, by the sum of the clusters'
-        /// own widths, then measures the row whole and gives clusters back until it fits. A
-        /// single cluster wider than the box stays alone on its row and makes the request
-        /// incomplete when the rows are checked. Nothing is trimmed or collapsed.
+        /// own widths, then measures the row whole and gives clusters back until it fits. Rows
+        /// after the first start with `.wrap`, which is part of what is measured. A single cluster
+        /// wider than the box stays alone on its row and makes the request incomplete when the
+        /// rows are checked. Nothing is trimmed or collapsed.
         private mutating func layout(_ units: [Unit], measure: inout Measurer) {
             var start = 0
             repeat {
+                let lead: [Run] = start == 0 ? [] : [.wrap]
                 var end = start
-                var sum: CGFloat = 0
+                var sum: CGFloat = start == 0 ? 0 : ApprovalDetail.wrapWidth
                 while end < units.count {
                     let w = measure.width(units[end])
                     if end > start, sum + w > ApprovalDetail.boxWidth { break }
                     sum += w
                     end += 1
                 }
-                while end > start + 1, ApprovalDetail.width(of: ApprovalDetail.runs(units[start..<end])) > ApprovalDetail.boxWidth {
+                while end > start + 1, !ApprovalDetail.fits(lead + ApprovalDetail.runs(units[start..<end])) {
                     end -= 1
                 }
                 if rows.count >= limit {
                     overflow = true
                     return
                 }
-                rows.append(ApprovalDetail.runs(units[start..<end]))
+                rows.append(lead + ApprovalDetail.runs(units[start..<end]))
                 start = end
             } while start < units.count
         }
@@ -353,12 +523,12 @@ struct ApprovalDetail: Equatable {
             pieces = [Piece(json, multiline: true)]
         }
         for piece in pieces {
-            var lines = [piece.prefix + piece.text]
+            var lines = [piece.text]
             if piece.multiline {
                 lines = piece.text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
-                    .map { piece.prefix + String(String.UnicodeScalarView($0)) }
+                    .map { String(String.UnicodeScalarView($0)) }
             }
-            for line in lines { builder.add(line, measure: &measure) }
+            for line in lines { builder.add(prefix: piece.prefix, line, measure: &measure) }
         }
         return true
     }
