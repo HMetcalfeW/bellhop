@@ -192,7 +192,7 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - Prefer Apple system frameworks. Bellhop has no third-party Swift packages today and a new one
   needs a reason the system frameworks cannot meet.
-- A new package is pinned to an exact version (`exact:`), with `Package.resolved` committed.
+- A new package is pinned to an exact version (`exact:`), with the resolved-versions file committed (there is none yet).
 - Its license must be compatible with this repo's MIT license, and the license text is recorded
   under `Resources/ThirdPartyLicenses`.
 - A new dependency, framework, system tool or external service gets an entry in this file in the
