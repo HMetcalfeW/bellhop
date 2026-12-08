@@ -106,12 +106,14 @@ swift build -c release                # must finish with zero warnings (CI fails
   Conventional commits: `fix(scope): …`, under 72 characters.
 - **`main` is branch-protected:** a PR is required, commits must be signed, the branch must be up to
   date with `main`, every conversation must be resolved, the "Swift and hook tests" check must pass,
-  and the code owner (@HMetcalfeW, see `.github/CODEOWNERS`) must approve. Admins have no bypass.
+  and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner approval
+  will be enforced). Admins have no bypass.
   Never rename that CI job, and never use `gh pr merge --admin`. A red check is fixed, not bypassed.
 - **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
   a rebase. Resolve review conversations before merge.
-- **Agent PRs are opened by the bot account so the owner can approve them.** Agents never approve or
-  dismiss reviews. The host merges only after the owner's approval and green CI.
+- **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
+  after @HMetcalfeW approves; until then the grade-and-merge flow above applies. Agents never approve
+  or dismiss reviews.
 - **"Ready for review" means safe to merge.** Only `gh pr ready <n>` after the PR passes the grade,
   and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
   could not release.
@@ -119,7 +121,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   `scripts/test.sh` green on a Mac (twice if you touched timing), an independent review with no high
   findings, snapshots rendered and inspected for UI changes, and hosted CI green on the exact head. A
   reviewer is never the agent that wrote the code.
-- A graded, ready, approved PR is squash-merged on green CI by a host Claude session, pinned to the graded
+- A graded, ready PR is squash-merged on green CI by a host Claude session, pinned to the graded
   head (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR
   comments that start with the reviewer's tool and role, because `gh` comments show the owner's
   account, and link the review from the queue item.
@@ -137,7 +139,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 Repo skills live in `.agents/skills/<name>/` (Codex reads that path; `.claude/skills/<name>` links
 to it for Claude Code). Use them instead of improvising the steps:
 
-- `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge, install.
+- `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge (after the owner's approval once the bot account is in place), install.
 - `bellhop-snapshots`: render the UI, open the changed images, keep `docs/screens` in step.
 - `bellhop-workstream`: claim, hand over and close queue items; worktrees; `queue-check.py` lint.
 

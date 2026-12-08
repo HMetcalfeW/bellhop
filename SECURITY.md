@@ -45,6 +45,7 @@ In scope:
   never auto-allows, and shell commands are never approvable remotely.
 - **Release signing and distribution.** The release workflow, the signed and notarized app, the
   Homebrew cask, and anything that would let an unreviewed build be published.
+- **Updates.** The update feed and in-app updates (once shipped).
 - Handling of local files, sockets and credentials. Bellhop is meant never to read agent
   credentials, so a path that does is a bug.
 

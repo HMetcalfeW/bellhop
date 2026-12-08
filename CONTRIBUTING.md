@@ -75,6 +75,10 @@ swift build -c release
 .build/release/Bellhop --snapshot /tmp/bellhop-shots
 ```
 
+To see fake sessions in your own running copy, `scripts/demo.sh` fills the island with four sessions
+in every state and `scripts/demo.sh clear` removes them. They drive the running app, so use them
+only with your own installed copy, never in tests or CI.
+
 For any UI change, render the snapshots and open the PNGs before you call it done. Include long
 titles and the real notch fixtures, because truncated text is easy to mistake for a match. Every
 shot listed in `Snapshot.swift` has a committed PNG in `docs/screens/`: re-render after any UI
@@ -137,8 +141,9 @@ change. [AGENTS.md](AGENTS.md) has the full list and the reasons.
    pass and you have looked it over yourself.
 6. Keep the branch up to date with `main` by merging `main` into it. Do not rebase; `main`
    requires branches to be up to date, and a force push loses review context.
-7. Resolve every conversation. The "Swift and hook tests" check must pass, and a code owner
-   ([CODEOWNERS](.github/CODEOWNERS)) must approve. Pull requests are squash-merged by a maintainer.
+7. Resolve every conversation. The "Swift and hook tests" check must pass, and a maintainer reviews
+   every pull request. Code-owner approval ([CODEOWNERS](.github/CODEOWNERS)) will be enforced
+   too. Pull requests are squash-merged by a maintainer.
 
 Do not add `Co-Authored-By` trailers or "generated with" lines to commits, pull requests or files.
 

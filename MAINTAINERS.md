@@ -6,8 +6,9 @@
 
 ## What maintainers own
 
-- **Merges.** Every change to `main` goes through a pull request that needs a code owner's
-  approval and a passing "Swift and hook tests" check. Maintainers squash-merge.
+- **Merges.** Every change to `main` goes through a pull request that a maintainer reviews and that
+  passes the "Swift and hook tests" check. Code-owner approval will be enforced. Maintainers
+  squash-merge.
 - **Releases.** Cutting a version, the release workflow and its approval, the Homebrew tap. See
   [Releasing](CONTRIBUTING.md#releasing-maintainers).
 - **Signing.** The Developer ID certificate, the notary key and the release secrets. They are
