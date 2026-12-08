@@ -341,7 +341,10 @@ archive, which is intended.
 
 `scripts/sign-update.sh ARCHIVE OUTPUT` (key on standard input):
 
-1. Read the key once, into one shell variable (`IFS= read -r key`). Every later use is
+1. Read the key once, into one shell variable, with `IFS= read -r key || [ -n "$key" ]`. Plain
+   `read` returns 1 at end of input when the last line has no newline, which under `set -e`
+   would stop the script on every workflow release: the workflow pipes `printf '%s'`, with no
+   newline, while the Keychain path (`security … -w`) ends with one. Every later use is
    `printf '%s' "$key" | sign_update --ed-key-file - …`: a builtin writing to a pipe. The script
    contains no here-document and no here-string anywhere (the feed is written with `printf`),
    because bash before 5.1 writes those to a temporary file, and macOS ships bash 3.2. The key is
@@ -605,7 +608,7 @@ Scripts (the full `scripts/test.sh`):
 | Test | Positive | Negative |
 |---|---|---|
 | `test-release.sh` | The WP-U1 assertions. | The six WP-U1 failing cases. |
-| `test-sign-update.sh` | With the real pinned `sign_update` and a seed made in the test: a fixture archive whose plist carries the matching public key gives a feed with the right version, build, length, URL and minimum system version, a signature the Swift verifier accepts, and a feed `sign_update --verify` accepts. The key appears in no output and no file, and is not in the environment of the `sign_update` the script runs (a recording fake checks). The script's own text has no `<<`: a copy with a here-document or a here-string added fails the check. | **Bad signature:** an archive whose `SUPublicEDKey` is another key's fails and writes nothing; `verify-update-signature.swift` rejects a changed byte, another key and a malformed signature. A failing `sign_update` (a fake); a key of two lines or with other characters; a terminal on standard input; an existing output; a name that is not `Bellhop-X.Y.Z-B.zip`, including a prerelease suffix; a plist whose version or build differs from the name; a plist without `SUFeedURL` (a source build's archive): each fails and writes nothing. |
+| `test-sign-update.sh` | The key is fed twice, and both must succeed with the same feed: exactly as the workflow does (`printf '%s' "$key" \|`, no trailing newline), and once with a trailing newline (the Keychain path). With the real pinned `sign_update` and a seed made in the test: a fixture archive whose plist carries the matching public key gives a feed with the right version, build, length, URL and minimum system version, a signature the Swift verifier accepts, and a feed `sign_update --verify` accepts. The key appears in no output and no file, and is not in the environment of the `sign_update` the script runs (a recording fake checks). The script's own text has no `<<`: a copy with a here-document or a here-string added fails the check. | **Bad signature:** an archive whose `SUPublicEDKey` is another key's fails and writes nothing; `verify-update-signature.swift` rejects a changed byte, another key and a malformed signature. A failing `sign_update` (a fake); empty input; a key of two lines or with other characters; a terminal on standard input; an existing output; a name that is not `Bellhop-X.Y.Z-B.zip`, including a prerelease suffix; a plist whose version or build differs from the name; a plist without `SUFeedURL` (a source build's archive): each fails and writes nothing. |
 | `test-check-newer-release.sh` | Empty previous; 0.2.0/2 to 0.3.0/3; 0.9.0/9 to 0.10.0/10. | **Downgrade and no bump:** same build; lower build; same version with a higher build; lower version with a higher build; a previous name that does not parse; a non-numeric build. |
 | `test-release-workflow.sh` | The real workflow passes every check. | Each new mutation in WP-U4 is rejected. |
 | `test-homebrew-cask.sh` | The cask has `auto_updates true` and the two new `zap` paths. | An archive without the framework binary is refused; one that lists it twice is refused. |
