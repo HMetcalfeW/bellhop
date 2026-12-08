@@ -55,7 +55,8 @@ for ((run = 1; run <= runs; run++)); do
   echo "== $test_cmd ($run of $runs), temp home $home"
   # BELLHOP_TEST_HOMES_PROVIDED tells test.sh to use these homes, kept under $out, instead of making its own.
   # -u: a floor or seam inherited from the caller must not weaken the gate's test run.
-  if ! env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_SWIFT -u BELLHOP_TEST_STAGE_DIR BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
+  if ! env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_SWIFT -u BELLHOP_TEST_STAGE_DIR \
+      -u BELLHOP_TEST_MOUNT -u BELLHOP_TEST_DETACH -u BELLHOP_TEST_RM BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
       "$test_cmd" >"$out/test-$run.log" 2>&1; then
     tail -n 40 "$out/test-$run.log"; echo "FAIL $test_cmd run $run (log: $out/test-$run.log)"; exit 1
   fi

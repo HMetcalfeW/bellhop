@@ -8,7 +8,8 @@ SCRIPT="$PWD/scripts/test.sh"
 # BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
-      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE
+      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE \
+      BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_RM_FAILS
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
@@ -29,6 +30,38 @@ case "$1" in
   build) [ -z "${FAKE_BUILD_FAILS:-}" ] ;;
   *) echo "unexpected swift $*" >&2; exit 9 ;;
 esac
+STUB
+# Fake mount, detach and rm for test.sh's cleanup. mount lists FAKE_MOUNTS mounts, under the temp home
+# (HOME at cleanup) and not: 1 = two nested under it (outer listed first), a lookalike prefix and one
+# elsewhere; canon = one under the home spelled the other way (/private/var vs /var). detach logs its
+# args and whether the home still exists, and fails a plain detach when FAKE_DETACH_PLAIN_FAILS is set.
+# rm fails with noise when FAKE_RM_FAILS is set, else is the real rm.
+cat > "$fakes/mount" <<'STUB'
+#!/bin/bash
+echo "/dev/disk1s1 on / (apfs, local, journaled)"
+case "${FAKE_MOUNTS:-}" in
+  1) echo "/dev/disk4s1 on $HOME/Library/Developer/DVTDownloads/MetalToolchain/mounts/abc (hfs, local)"
+     echo "/dev/disk5s1 on $HOME/Library/Developer/DVTDownloads/MetalToolchain/mounts/abc/inner (hfs, local)"
+     echo "/dev/disk6s1 on $HOME-other/mnt (hfs, local)"
+     echo "/dev/disk7s1 on $FAKE_DIR/caller-home/x (hfs, local)" ;;
+  canon) case "$HOME" in
+           /private/*) echo "/dev/disk4s1 on ${HOME#/private}/mnt (hfs, local)" ;;
+           *) echo "/dev/disk4s1 on /private$HOME/mnt (hfs, local)" ;;
+         esac ;;
+esac
+STUB
+cat > "$fakes/detach" <<'STUB'
+#!/bin/bash
+echo "$* home=$([ -d "$HOME" ] && echo present || echo gone)" >> "$FAKE_DIR/detach.log"
+[ -z "${FAKE_DETACH_PLAIN_FAILS:-}" ] || [ "$2" = -force ]
+STUB
+cat > "$fakes/rm" <<'STUB'
+#!/bin/bash
+if [ -n "${FAKE_RM_FAILS:-}" ]; then
+  for i in 1 2 3 4 5; do echo "rm: $2/Library/air-opt-$i: Read-only file system" >&2; done
+  exit 1
+fi
+exec /bin/rm "$@"
 STUB
 # Fake stage scripts: one per real stage, each logging the homes it ran under and failing when
 # FAKE_FAIL_STAGE names it.
@@ -51,7 +84,7 @@ with open(os.environ["FAKE_DIR"] + "/stages.log", "a") as f:
     f.write("|".join([name, os.environ["HOME"], os.environ["BELLHOP_HOME"], os.environ["CODEX_HOME"], os.environ["CFFIXED_USER_HOME"]]) + "\n")
 sys.exit(1 if os.environ.get("FAKE_FAIL_STAGE") == name else 0)
 STUB
-chmod +x "$fakes/swift" "$fakes"/stages/*
+chmod +x "$fakes/mount" "$fakes/detach" "$fakes/rm" "$fakes/swift" "$fakes"/stages/*
 
 fail=0
 out=""
@@ -61,7 +94,7 @@ GOOD="Test run with 2870 tests in 100 suites passed after 3.2 seconds."
 # run ARGS... : fresh state; runs test.sh with the fakes as a caller whose real HOME is
 # $dir/caller-home. Extra variables come from the environment of the call (FAKE_*, BELLHOP_*).
 run() {
-  rm -rf "$dir"/{swift.log,stages.log,realhome.log} "$dir/tmp" "$dir/caller-home"
+  rm -rf "$dir"/{swift.log,stages.log,realhome.log,detach.log} "$dir/tmp" "$dir/caller-home"
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
   out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
@@ -69,6 +102,7 @@ run() {
     HOME="${RUN_HOME:-$dir/caller-home}" CFFIXED_USER_HOME="${RUN_HOME:-$dir/caller-home}" \
     BELLHOP_HOME="${RUN_HOME:-$dir/caller-home}/bellhop" CODEX_HOME="${RUN_HOME:-$dir/caller-home}/codex" \
     TMPDIR="$dir/tmp" BELLHOP_TEST_SWIFT="$fakes/swift" BELLHOP_TEST_STAGE_DIR="$fakes/stages" \
+    BELLHOP_TEST_MOUNT="$fakes/mount" BELLHOP_TEST_DETACH="$fakes/detach" BELLHOP_TEST_RM="$fakes/rm" \
     ${RUN_ENV[@]+"${RUN_ENV[@]}"} \
     "$SCRIPT" "$@" 2>&1)" || code=$?
 }
@@ -87,6 +121,7 @@ lacks() { ! has "$1"; }
 ran() { [ -f "$dir/stages.log" ] && grep -q "^$1|" "$dir/stages.log"; }
 # shellcheck disable=SC2329
 never_ran() { ! ran "$1"; }
+detach_count() { if [ -f "$dir/detach.log" ]; then wc -l < "$dir/detach.log" | tr -d ' '; else echo 0; fi; }
 stage_count() { if [ -f "$dir/stages.log" ]; then wc -l < "$dir/stages.log" | tr -d ' '; else echo 0; fi; }
 
 # (a) A count above the floor passes, every stage runs once, and each reports a line.
@@ -208,6 +243,49 @@ check "the temp home is removed after the run" test -z "$(ls -A "$dir/tmp")"
 FAKE_FAIL_STAGE=test-hook.sh run
 check "the temp home is removed after a failing run" test -z "$(ls -A "$dir/tmp")"
 
+prov_early="$dir/provided-early"
+mkdir -p "$prov_early"
+# Cleanup: a mount under the temp home (Xcode mounts the Metal toolchain image there) is detached
+# before the home is removed, deepest first; mounts elsewhere are left alone.
+check "no mounts, no detach" test ! -e "$dir/detach.log"
+FAKE_MOUNTS=1 run
+check "a run with mounts under the temp home exits 0" test "$code" -eq 0
+check "exactly the two mounts under the temp home are detached" test "$(detach_count)" -eq 2
+check "the inner mount is detached first" grep -Eq "^detach $dir/tmp/bellhop-test-home\\.[^/]*/Library/Developer/DVTDownloads/MetalToolchain/mounts/abc/inner home=present\$" <(sed -n 1p "$dir/detach.log")
+check "the outer mount is detached second" grep -Eq "^detach $dir/tmp/bellhop-test-home\\.[^/]*/Library/Developer/DVTDownloads/MetalToolchain/mounts/abc home=present\$" <(sed -n 2p "$dir/detach.log")
+check "a lookalike prefix and a mount elsewhere are not detached" test "$(grep -c -e '-other' -e caller-home "$dir/detach.log" || true)" -eq 0
+check "the temp home is removed after detaching" test -z "$(ls -A "$dir/tmp")"
+FAKE_MOUNTS=1 FAKE_DETACH_PLAIN_FAILS=1 run
+check "a failed plain detach is retried with -force" test "$(grep -c '^detach -force ' "$dir/detach.log")" -eq 2
+check "a forced detach lets the run exit 0" test "$code" -eq 0
+case "$dir" in
+  /var/*|/tmp/*|/private/*)
+    case "$dir" in /private/*) other="${dir#/private}" ;; *) other="/private$dir" ;; esac
+    FAKE_MOUNTS=canon run
+    check "a mount spelled the other way (/private) is still found" grep -Eq "^detach $other/tmp/bellhop-test-home\\.[^/]*/mnt home=present\$" "$dir/detach.log" ;;
+esac
+RUN_HOME="$prov_early"
+RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
+FAKE_MOUNTS=1 FAKE_RM_FAILS=1 run
+check "provided homes are never detached" test ! -e "$dir/detach.log"
+check "provided homes are never removed" test -d "$prov_early"
+check "provided homes print no cleanup warning" lacks "could not remove"
+RUN_ENV=()
+RUN_HOME=""
+
+# A removal that fails prints one warning and never changes the exit status.
+FAKE_RM_FAILS=1 run
+check "a passing run still exits 0 when removal fails" test "$code" -eq 0
+check "a passing run still says all stages passed" has "all stages passed"
+check "one warning names the leftover temp home" test "$(grep -c '^warning: could not remove the temp home '"$dir"'/tmp/bellhop-test-home\.' <<<"$out")" -eq 1
+check "the warning counts rm's lines instead of printing them" has "(5 error lines from rm)"
+check "none of rm's own output is shown" lacks "Read-only file system"
+FAKE_RM_FAILS=1 FAKE_FAIL_STAGE=test-hook.sh run
+check "a failing run keeps exit 1 when removal fails" test "$code" -eq 1
+check "a failing run still warns once" test "$(grep -c '^warning: could not remove' <<<"$out")" -eq 1
+FAKE_RM_FAILS=1 FAKE_SWIFT_KILL=TERM run
+check "SIGTERM keeps exit 143 when removal fails" test "$code" -eq 143
+
 # The caller's original HOME is handed to the stages in BELLHOP_TEST_REAL_HOME (test-hook.sh looks
 # for the bundled Codex there) and is never written to.
 run
@@ -227,9 +305,14 @@ FAKE_SWIFT_KILL=TERM run
 check "SIGTERM exits 143" test "$code" -eq 143
 check "SIGTERM leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
 check "SIGTERM stops before the later stages" test "$(stage_count)" -eq 0
-FAKE_SWIFT_KILL=INT run
-check "SIGINT exits 130" test "$code" -eq 130
-check "SIGINT leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
+# A shell started in the background (cron, `&` in a script) inherits SIGINT ignored and cannot trap it.
+if [ "$(bash -c 'kill -INT $$; echo ignored' 2>/dev/null)" = ignored ]; then
+  echo "skip SIGINT checks: SIGINT is ignored in this environment"
+else
+  FAKE_SWIFT_KILL=INT run
+  check "SIGINT exits 130" test "$code" -eq 130
+  check "SIGINT leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
+fi
 FAKE_SWIFT_KILL=HUP run
 check "SIGHUP exits 129" test "$code" -eq 129
 check "SIGHUP leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
@@ -290,7 +373,8 @@ if [ -z "${BELLHOP_TEST_ENTRY_NESTED:-}" ]; then
   BELLHOP_TEST_ENTRY_NESTED=1 BELLHOP_TEST_REAL_HOME=/somewhere/else BELLHOP_TEST_HOMES_PROVIDED=1 \
     HOME="$dir/nested-home" CFFIXED_USER_HOME="$dir/nested-home" BELLHOP_HOME="$dir/nested-home/bellhop" \
     CODEX_HOME="$dir/nested-home/codex" BELLHOP_TEST_MIN_TESTS=1 BELLHOP_TEST_SWIFT=/usr/bin/false \
-    BELLHOP_TEST_STAGE_DIR=/nowhere BELLHOP_SWIFTPM_FLAGS=--bogus FAKE_FAIL_STAGE=test-hook.sh \
+    BELLHOP_TEST_STAGE_DIR=/nowhere BELLHOP_TEST_MOUNT=/usr/bin/false BELLHOP_TEST_DETACH=/usr/bin/false \
+    BELLHOP_TEST_RM=/usr/bin/false FAKE_MOUNTS=1 FAKE_RM_FAILS=1 BELLHOP_SWIFTPM_FLAGS=--bogus FAKE_FAIL_STAGE=test-hook.sh \
     bash "$0" > "$dir/nested.log" 2>&1 || nested=$?
   code=$nested; out="$(grep -v '^ok' "$dir/nested.log" | tail -n 14)"
   check "the script passes with another test.sh's environment in its caller" test "$nested" -eq 0

@@ -31,7 +31,10 @@
 # silently runs nothing. The extra flags below fix that; with Xcode they are harmless.
 #
 # Test seams (scripts/test-test-entry.sh): BELLHOP_TEST_SWIFT (default swift) and
-# BELLHOP_TEST_STAGE_DIR (default scripts), the directory the stage scripts are read from.
+# BELLHOP_TEST_STAGE_DIR (default scripts), the directory the stage scripts are read from, and the
+# cleanup commands BELLHOP_TEST_MOUNT (lists mounts, default mount), BELLHOP_TEST_DETACH (default
+# hdiutil) and BELLHOP_TEST_RM (default rm). Before the temp home is removed, any mount under it
+# is detached; a removal that still fails prints one warning and never changes the exit status.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage="Usage: scripts/test.sh [all|unit|hook] [--filter PATTERN, unit only]"
@@ -55,9 +58,57 @@ case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number 
 
 swift_log=""
 tmp_home=""
+mount_cmd="${BELLHOP_TEST_MOUNT:-mount}"
+detach_cmd="${BELLHOP_TEST_DETACH:-hdiutil}"
+rm_cmd="${BELLHOP_TEST_RM:-rm}"
+
+# Detach every mount at or under the temp home, deepest first. Xcode tools run with HOME redirected
+# can mount a disk image (the Metal toolchain) under $HOME/Library/Developer, and rm cannot remove
+# a mounted image. Matches both spellings of the path (/var/... and /private/var/...).
+detach_mounts_under() { # DIR
+  local dir="$1" canon prefixes mp p hit list
+  canon="$(cd "$dir" && pwd -P)" || canon="$dir"
+  prefixes="$dir"$'\n'"$canon"$'\n'
+  for p in "$dir" "$canon"; do
+    case "$p" in
+      /private/*) prefixes="$prefixes${p#/private}"$'\n' ;;
+      /var/*|/tmp/*|/etc/*) prefixes="$prefixes/private$p"$'\n' ;;
+    esac
+  done
+  list="$("$mount_cmd" 2>/dev/null | sed -n 's/^[^ ]* on \(.*\) ([^()]*)$/\1/p' || true)"
+  # Longest path first, so a mount inside another is detached before its parent.
+  list="$(while IFS= read -r mp; do [ -z "$mp" ] || printf '%s %s\n' "${#mp}" "$mp"; done <<<"$list" | sort -rn | cut -d' ' -f2-)"
+  while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    hit=""
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      case "$mp" in "$p"|"$p"/*) hit=1 ;; esac
+    done <<<"$prefixes"
+    [ -z "$hit" ] || "$detach_cmd" detach "$mp" >/dev/null 2>&1 || "$detach_cmd" detach -force "$mp" >/dev/null 2>&1 || true
+  done <<<"$list"
+}
+
+# Removes the temp home. Never changes the run's result: a failure is one warning line, not rm's
+# own output, which can run to hundreds of lines.
+remove_tmp_home() {
+  local errs n
+  detach_mounts_under "$tmp_home"
+  errs="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-rm.XXXXXX")" || errs=/dev/null
+  if "$rm_cmd" -rf "$tmp_home" 2>"$errs" && [ ! -e "$tmp_home" ]; then
+    [ "$errs" = /dev/null ] || rm -f "$errs"
+    return 0
+  fi
+  n="$(wc -l <"$errs" | tr -d ' ')"
+  [ "$errs" = /dev/null ] || rm -f "$errs"
+  echo "warning: could not remove the temp home $tmp_home ($n error lines from rm); the run's result is unchanged" >&2
+}
+
 cleanup() {
+  local status=$?
   [ -z "$swift_log" ] || rm -f "$swift_log"
-  [ -z "$tmp_home" ] || rm -rf "$tmp_home"
+  [ -z "$tmp_home" ] || remove_tmp_home || true
+  exit "$status"
 }
 # Signals exit through the EXIT trap so the temp files are removed on Ctrl-C and kill too.
 trap cleanup EXIT
