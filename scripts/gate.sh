@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The merge gate as one command, for the checkout it runs in:
 #   1. release build from a fresh build path, failing on any compiler warning
-#   2. scripts/test.sh (everything) under throwaway homes, RUNS times
+#   2. scripts/test.sh (everything) under throwaway homes, RUNS times; a run whose log has no
+#      "Test run with N tests ... passed" line fails the gate
 #   3. a snapshot render from that release binary (`Bellhop --snapshot`), listing images that are
 #      new or stale against docs/screens. Changed images are for you to open and look at.
 #
@@ -12,7 +13,7 @@
 # In a sandboxed agent that blocks SwiftPM's nested sandbox, set BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
 # Exit 0 only when every step passed. Logs and renders stay in DIR.
 # Test seams (scripts/test-gate.sh): BELLHOP_GATE_SWIFT (default swift) and BELLHOP_GATE_TEST
-# (default scripts/test.sh).
+# (default scripts/test.sh). The test command gets BELLHOP_TEST_HOMES_PROVIDED=1 and the four homes.
 set -euo pipefail
 
 abs() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
@@ -52,11 +53,17 @@ for ((run = 1; run <= runs; run++)); do
   home="$out/run-$run/home"
   mkdir -p "$home/bellhop" "$home/codex"
   echo "== $test_cmd ($run of $runs), temp home $home"
-  if ! env HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
+  # BELLHOP_TEST_HOMES_PROVIDED tells test.sh to use these homes, kept under $out, instead of making its own.
+  # -u: a floor or seam inherited from the caller must not weaken the gate's test run.
+  if ! env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_SWIFT -u BELLHOP_TEST_STAGE_DIR BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
       "$test_cmd" >"$out/test-$run.log" 2>&1; then
     tail -n 40 "$out/test-$run.log"; echo "FAIL $test_cmd run $run (log: $out/test-$run.log)"; exit 1
   fi
-  echo "ok   $(grep -Eo 'Test run with [0-9,]+ tests?[^.]*passed' "$out/test-$run.log" | tail -n 1 || echo 'test.sh passed')"
+  count_line="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*passed' "$out/test-$run.log" | tail -n 1 || true)"
+  [ -n "$count_line" ] || {
+    tail -n 40 "$out/test-$run.log"
+    echo "FAIL $test_cmd run $run printed no \"Test run with N tests ... passed\" line (log: $out/test-$run.log)"; exit 1; }
+  echo "ok   $count_line"
 done
 
 echo "== snapshots"

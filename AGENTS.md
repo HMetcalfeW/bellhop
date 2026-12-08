@@ -19,7 +19,7 @@ Each rule gives its reason, which usually comes from a real incident.
 ## Commands
 
 ```sh
-scripts/test.sh                       # the test gate: Swift tests, hook, task-hook, release, cask, relaunch, helper scripts
+scripts/test.sh                       # the test gate: Swift tests (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
 scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
 scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
 swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
@@ -28,7 +28,8 @@ swift build -c release                # must finish with zero warnings (CI fails
 ## Toolchain traps
 
 - **Plain `swift test` runs 0 tests here.** With only the Command Line Tools it builds and passes
-  while running nothing. Use `scripts/test.sh`, and check that the output reports a non-zero test count.
+  while running nothing. Use `scripts/test.sh`, which fails when the Swift run reports no "Test run with
+  N tests" line or fewer tests than its floor.
 - **zsh: never name a variable `path`** (or `fpath`, `cdpath`, `manpath`). zsh ties `path` to `PATH`,
   so `path=...` wipes `PATH` and every later command fails with "command not found". Write scripts in
   bash (`#!/usr/bin/env bash`, `set -euo pipefail`), as `scripts/` already does.
@@ -50,7 +51,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   Script tests use fakes and never run the real install, relaunch or app.
 - **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
-  `homeDirectoryForCurrentUser` ignores it.
+  `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
 - **Credentials:** never read `~/.codex/auth.json`, Keychain items or OAuth tokens. Never call usage
   or OAuth endpoints. Usage readings come only from files the harnesses write locally.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
