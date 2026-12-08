@@ -384,4 +384,41 @@ private func bash(_ command: String, id: String? = nil, agent: String? = nil) ->
         s.apply("PostToolUse", newestFirst ? a : b, at: at(6))
         #expect(s.attention == nil)
     }
+
+    /// A real builder call: a multi-line heredoc with quotes and `$`, a literal `\n` and a `timeout`.
+    /// The request and the tool events carry the same input, so the completion finds its request.
+    @Test(arguments: [false, true])
+    func aSubagentsHeredocRequestClearsOnItsCompletion(requestFirst: Bool) {
+        let command = """
+            cd /w/slop-tests-truth && S=/p/scratchpad; pgrep -f 'bash.*scripts/(test|gate)\\.sh' | wc -l; python3 -I - <<'EOF'
+            p='Sources/Bellhop/DecisionServer.swift'
+            a="                buffer.append(contentsOf: chunk[0..<n])"
+            open(p,'w').write(s.replace(a,"                timer?.schedule(deadline: .now() + 0.2)\\n"+a))
+            EOF
+            scripts/test.sh unit --filter slow > $S/mut1b.log 2>&1; echo exit $?; git checkout -- Sources/Bellhop/DecisionServer.swift
+            """
+        func call(id: String? = nil) -> [String: Any] {
+            var event: [String: Any] = ["agent_id": "builder1", "agent_type": "builder", "tool_name": "Bash",
+                                        "tool_input": ["command": command, "timeout": 600_000]]
+            event["tool_use_id"] = id
+            return event
+        }
+        var s = session()
+        s.apply("SubagentStart", ["agent_id": "builder1", "agent_type": "builder"], at: at(0))
+        if requestFirst {
+            s.apply("PermissionRequest", call(), at: at(1))
+            s.apply("PreToolUse", call(id: "toolu_1"), at: at(2))
+        } else {
+            s.apply("PreToolUse", call(id: "toolu_1"), at: at(1))
+            s.apply("PermissionRequest", call(), at: at(2))
+        }
+        #expect(s.phase == .attention)
+        #expect(s.attentionFrom == "builder1")
+
+        s.apply("PostToolUse", call(id: "toolu_1"), at: at(210))
+        #expect(s.attention == nil)
+        #expect(s.phase == .working)
+        s.apply("PreToolUse", call(id: "toolu_2"), at: at(213))
+        #expect(s.attention == nil)
+    }
 }

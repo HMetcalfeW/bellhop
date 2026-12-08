@@ -118,6 +118,8 @@ private struct PendingAttention: Equatable {
     var attention: Attention
     var at: Date = .distantPast
     var possibleToolIDs: Set<String>?
+    /// The Codex thread (its transcript path) that raised a permission request; see `codexThread`.
+    var thread: String?
 }
 
 private struct AttentionToolEvent: Equatable {
@@ -334,7 +336,7 @@ extension AgentSession {
                 guard ts >= resetTime(for: agentID) else { return .ignored }
                 _ = endSubagent(agentID, at: ts)
             } else {
-                clearRequests(from: agentID, at: ts)
+                clearRequests(from: agentID, thread: codexThread(ev), at: ts)
             }
             if agentID == nil, name != "UserPromptSubmit" {
                 if name == "Stop", let tasks = ev["background_tasks"] as? [[String: Any]],
@@ -416,7 +418,7 @@ extension AgentSession {
                 lastPrompt = Self.clean(p)
                 if firstPrompt == nil, let p = lastPrompt, !p.isEmpty { firstPrompt = p }
             }
-            clearRequests(from: agentID, at: ts)
+            clearRequests(from: agentID, thread: codexThread(ev), at: ts)
             tool = nil
             awaitedAgentCalls = []
             setPhase(.working, at: ts)
@@ -496,7 +498,7 @@ extension AgentSession {
 
         case "Stop":
             tool = nil
-            clearRequests(from: nil, at: ts)
+            clearRequests(from: nil, thread: codexThread(ev), at: ts)
             awaitedAgentCalls = []
             if let m = ev["last_assistant_message"] as? String, !m.isEmpty { lastMessage = Self.clean(m) }
             if let tasks = ev["background_tasks"] as? [[String: Any]] {
@@ -513,7 +515,7 @@ extension AgentSession {
                 break
             }
             tool = nil
-            clearRequests(from: nil, at: ts)
+            clearRequests(from: nil, thread: codexThread(ev), at: ts)
             awaitedAgentCalls = []
             dropForegroundSubagents(at: ts)
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
@@ -526,7 +528,7 @@ extension AgentSession {
                 break
             }
             tool = nil
-            clearRequests(from: nil, at: ts)
+            clearRequests(from: nil, thread: codexThread(ev), at: ts)
             awaitedAgentCalls = []
             dropForegroundSubagents(at: ts)
             setPhase(.yourTurn, at: ts)
@@ -607,6 +609,8 @@ extension AgentSession {
         // Hooks can share a timestamp. Within a tie, apply state changes in delivery order.
         guard ts >= resetTime(for: agentID) else { return false }
         let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
+        let thread = codexThread(event)
+        if name != "PermissionRequest" { clearAnsweredRequests(movedOnBy: tool, from: agentID, thread: thread, at: ts) }
         if name == "PostToolUse" || name == "PostToolUseFailure" {
             finishRequest(tool, from: agentID, at: ts)
             return true
@@ -619,15 +623,15 @@ extension AgentSession {
             // A request without an ID clears only on its matching completion, Stop or UserPromptSubmit,
             // never here. Ambiguous: a denial and a still-pending parallel request look the same; prefer showing waiting.
             clearNotificationAttention(from: agentID, at: ts)
-            if let blocking { raise(blocking, for: tool, from: agentID, at: ts) }
+            if let blocking { raise(blocking, for: tool, from: agentID, thread: thread, at: ts) }
         } else {
             let a = blocking ?? Attention(kind: .permission, title: "Allow \(Self.toolLabel(tool.name))?",
                                           detail: Self.summarize(tool.name, input))
             if tool.id == nil, a.kind == .permission {
-                noteAnonymousPermission(a, for: tool, from: agentID, at: ts)
+                noteAnonymousPermission(a, for: tool, from: agentID, thread: thread, at: ts)
             } else {
                 guard !wasFinished(tool, from: agentID, after: ts) else { return false }
-                raise(a, for: tool, from: agentID, at: ts)
+                raise(a, for: tool, from: agentID, thread: thread, at: ts)
             }
         }
         return true
@@ -657,7 +661,7 @@ extension AgentSession {
     }
 
     private mutating func noteAnonymousPermission(_ a: Attention, for tool: AttentionTool, from agentID: String?,
-                                                  at ts: Date) {
+                                                  thread: String?, at ts: Date) {
         let possibleIDs = Set(activeAttentionTools.compactMap { active -> String? in
             guard active.agentID == agentID, active.at <= ts, !tool.name.isEmpty,
                   tool.matchesInput(of: active.tool) else { return nil }
@@ -665,14 +669,15 @@ extension AgentSession {
             return pendingAttention.contains { $0.agentID == agentID && $0.tool?.id == id } ? nil : id
         })
         if possibleIDs.isEmpty {
-            if !wasFinished(tool, from: agentID, after: ts) { raise(a, for: tool, from: agentID, at: ts) }
+            if !wasFinished(tool, from: agentID, after: ts) { raise(a, for: tool, from: agentID, thread: thread, at: ts) }
             return
         }
         let existing = pendingAttention.filter { $0.agentID == agentID && $0.tool == tool }
         let allPossibleIDs = existing.reduce(possibleIDs) { $0.union($1.possibleToolIDs ?? []) }
         guard existing.count < allPossibleIDs.count else { return }
         removePermissionNotification(from: agentID, at: ts)
-        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs))
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs,
+                                    thread: thread))
     }
 
     private mutating func addRequest(_ pending: PendingAttention) {
@@ -702,7 +707,8 @@ extension AgentSession {
         return matches.count == 1 ? matches.first : nil
     }
 
-    private mutating func raise(_ a: Attention, for tool: AttentionTool, from agentID: String?, at ts: Date) {
+    private mutating func raise(_ a: Attention, for tool: AttentionTool, from agentID: String?, thread: String?,
+                                at ts: Date) {
         removePermissionNotification(from: agentID, at: ts)
         if let index = matchingRequest(tool, from: agentID, through: .distantFuture) {
             if tool.id != nil { pendingAttention[index].tool?.id = tool.id }
@@ -713,7 +719,7 @@ extension AgentSession {
         if tool.id == nil, pendingAttention.contains(where: {
                $0.agentID == agentID && $0.tool.map { tool.matchesInput(of: $0) } == true
            }) { return }
-        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts))
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, thread: thread))
     }
 
     private mutating func raiseNotification(_ a: Attention, from agentID: String?, event: [String: Any], at ts: Date) {
@@ -785,6 +791,50 @@ extension AgentSession {
         pendingAttention.removeAll { $0.at <= ts }
         activeAttentionTools.removeAll { $0.at <= ts }
         finishedAttentionTools.removeAll { $0.at <= ts }
+    }
+
+    /// The thread a Codex event came from: its transcript path. Codex subagent threads report the parent's
+    /// `session_id` and no `agent_id`, so the path is the only thing that tells threads apart. Nil for
+    /// Claude (its parallel tool calls keep a prompt visible) and for an event with no path, so such an
+    /// event never proves a request answered: that fails toward showing the request.
+    private func codexThread(_ event: [String: Any]) -> String? {
+        guard agent == CodexHistory.agent,
+              let path = event["transcript_path"] as? String, !path.isEmpty else { return nil }
+        return path
+    }
+
+    /// Codex blocks a thread while its own prompt is up, so a later tool event from the same thread for a
+    /// different call proves the prompt was answered, even though Codex sends no "approved" event and the
+    /// call's own PostToolUse can be minutes away (or never come, for a background terminal).
+    private mutating func clearAnsweredRequests(movedOnBy tool: AttentionTool, from agentID: String?,
+                                                thread: String?, at ts: Date) {
+        guard let thread else { return }
+        pendingAttention.removeAll { request in
+            request.agentID == agentID && request.thread == thread && request.at <= ts
+                && request.attention.kind == .permission && !Self.isSameCall(request, as: tool)
+        }
+    }
+
+    /// Whether `tool` may be the call `request` is asking about. Unknown counts as the same call.
+    private static func isSameCall(_ request: PendingAttention, as tool: AttentionTool) -> Bool {
+        guard let asked = request.tool else { return true }
+        if let id = tool.id {
+            if asked.id == id || request.possibleToolIDs?.contains(id) == true { return true }
+            if asked.id != nil { return false }
+        }
+        return tool.matchesInput(of: asked)
+    }
+
+    /// A turn boundary from `thread` ends that thread's requests. While another Codex thread of the
+    /// session still has one, only this thread's go, and the tool bookkeeping stays for the other.
+    private mutating func clearRequests(from agentID: String?, thread: String?, at ts: Date) {
+        let othersWaiting = thread != nil && pendingAttention.contains {
+            $0.agentID == agentID && $0.at <= ts && $0.thread != nil && $0.thread != thread
+        }
+        guard othersWaiting else { return clearRequests(from: agentID, at: ts) }
+        pendingAttention.removeAll {
+            $0.agentID == agentID && $0.at <= ts && ($0.thread == nil || $0.thread == thread)
+        }
     }
 
     private mutating func clearRequests(from agentID: String?, at ts: Date) {
