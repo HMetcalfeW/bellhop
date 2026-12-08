@@ -27,7 +27,7 @@ esac
 STUB
 # Fake stage scripts: one per real stage, each logging the homes it ran under and failing when
 # FAKE_FAIL_STAGE names it.
-for name in test-hook.sh test-release.sh test-homebrew-cask.sh test-relaunch.sh test-gate.sh \
+for name in test-hook.sh test-release.sh test-release-workflow.sh test-homebrew-cask.sh test-relaunch.sh test-gate.sh \
             test-worktree.sh test-install-main.sh test-queue-check.sh test-test-entry.sh; do
   cat > "$fakes/stages/$name" <<'STUB'
 #!/bin/bash
@@ -89,7 +89,7 @@ run
 check "all green exits 0" test "$code" -eq 0
 check "all green says so" has "all stages passed"
 check "the count is shown" has "swift test ran 2870 tests (floor 2000)"
-check "all 10 scripted stages ran" test "$(stage_count)" -eq 10
+check "all 11 scripted stages ran" test "$(stage_count)" -eq 11
 check "a stage prints name, result and seconds" has "== release: PASS ("
 check "the summary table lists the swift stage" has "swift tests"
 check "the hook binary is built before the hook stages" grep -q "^build|build --product bellhop-hook|" "$dir/swift.log"
@@ -108,7 +108,7 @@ check "zero tests names the swift stage" has "FAILED: swift tests"
 FAKE_SWIFT_OUTPUT="Build complete!" run
 check "no count line exits non-zero" test "$code" -ne 0
 check "no count line says so" has "printed no \"Test run with N tests\" line"
-check "no count line still runs the later stages" test "$(stage_count)" -eq 10
+check "no count line still runs the later stages" test "$(stage_count)" -eq 11
 FAKE_SWIFT_OUTPUT="" run
 check "empty swift output exits non-zero" test "$code" -ne 0
 
@@ -141,7 +141,7 @@ check "a failing swift test reports its exit code" has "swift test exited 1"
 FAKE_SWIFT_OUTPUT="Test run with 2870 tests in 100 suites failed after 3.2 seconds with 1 issue." run
 check "a failed count line exits non-zero" test "$code" -ne 0
 check "a failed count line says so" has "does not say passed"
-check "a failed count line still runs the later stages" test "$(stage_count)" -eq 10
+check "a failed count line still runs the later stages" test "$(stage_count)" -eq 11
 
 # (d) A focused run needs only one test, runs only the Swift stage, and passes the filter on.
 FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo
@@ -166,11 +166,14 @@ check "the summary names the failed stage" has "FAILED: hook"
 check "a stage after the failure still ran" ran test-release.sh
 check "the last stage still ran" ran test-test-entry.sh
 check "stages before the failure passed" has "== task-hook: PASS ("
+FAKE_FAIL_STAGE=test-release-workflow.sh run
+check "a failing release-workflow stage is named" has "FAILED: release-workflow"
+check "the stage after release-workflow still ran" ran test-homebrew-cask.sh
 FAKE_FAIL_STAGE=test-task-hook.py run
 check "a failing python stage exits non-zero" test "$code" -ne 0
 check "a failing python stage still lets the hook stage run" ran test-hook.sh
 FAKE_SWIFT_EXIT=1 run
-check "a failing swift stage does not stop the stages after it" test "$(stage_count)" -eq 10
+check "a failing swift stage does not stop the stages after it" test "$(stage_count)" -eq 11
 FAKE_FAIL_STAGE=test-release.sh FAKE_SWIFT_EXIT=1 run
 check "two failures are both named" has "FAILED: swift tests, release"
 FAKE_BUILD_FAILS=1 run
@@ -185,7 +188,7 @@ check "later stages still ran after a failed build" ran test-release.sh
 run
 caller="$dir/caller-home"
 check "stages do not run under the caller's HOME" test "$(grep -c "|$caller" "$dir/stages.log" || true)" -eq 0
-check "every stage gets a HOME under TMPDIR" test "$(grep -c "^[^|]*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/stages.log")" -eq 10
+check "every stage gets a HOME under TMPDIR" test "$(grep -c "^[^|]*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/stages.log")" -eq 11
 check "BELLHOP_HOME and CODEX_HOME sit under that HOME" grep -Eq "^test-release\\.sh\\|($dir/tmp/[^|]*)\\|\\1/bellhop\\|\\1/codex\\|\\1\$" "$dir/stages.log"
 check "swift runs under the same temp home" grep -q "^test|.*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/swift.log"
 check "the temp home is removed after the run" test -z "$(ls -A "$dir/tmp")"
@@ -196,11 +199,11 @@ check "the temp home is removed after a failing run" test -z "$(ls -A "$dir/tmp"
 # for the bundled Codex there) and is never written to.
 run
 check "every stage gets the caller's original HOME as BELLHOP_TEST_REAL_HOME" \
-  test "$(grep -cx "$caller" "$dir/realhome.log")" -eq 9
+  test "$(grep -cx "$caller" "$dir/realhome.log")" -eq 10
 check "the caller's HOME is left empty" test -z "$(ls -A "$caller")"
 RUN_ENV=(BELLHOP_TEST_REAL_HOME=/already/set)
 run
-check "an already-set BELLHOP_TEST_REAL_HOME is kept" test "$(grep -cx /already/set "$dir/realhome.log")" -eq 9
+check "an already-set BELLHOP_TEST_REAL_HOME is kept" test "$(grep -cx /already/set "$dir/realhome.log")" -eq 10
 RUN_ENV=()
 
 # No swift log is left behind, after a pass, a failure, or a signal.
@@ -225,16 +228,16 @@ RUN_HOME="$prov"
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
 run
 check "provided homes exit 0" test "$code" -eq 0
-check "provided homes reach every stage" test "$(grep -c "^[^|]*|$prov|$prov/bellhop|$prov/codex|$prov\$" "$dir/stages.log")" -eq 10
+check "provided homes reach every stage" test "$(grep -c "^[^|]*|$prov|$prov/bellhop|$prov/codex|$prov\$" "$dir/stages.log")" -eq 11
 check "no temp home is made when homes are provided" test -z "$(ls -A "$dir/tmp")"
 check "provided homes are not removed" test -d "$prov"
-check "provided homes leave BELLHOP_TEST_REAL_HOME unset" test "$(grep -cx UNSET "$dir/realhome.log")" -eq 9
+check "provided homes leave BELLHOP_TEST_REAL_HOME unset" test "$(grep -cx UNSET "$dir/realhome.log")" -eq 10
 FAKE_SWIFT_EXIT=1 run
 check "no swift log remains after a failing run with provided homes" test -z "$(ls -A "$dir/tmp")"
 check "provided homes get no swift log either" test -z "$(ls -A "$prov")"
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1 BELLHOP_TEST_REAL_HOME=/owner/home)
 run
-check "provided homes keep an already-set BELLHOP_TEST_REAL_HOME" test "$(grep -cx /owner/home "$dir/realhome.log")" -eq 9
+check "provided homes keep an already-set BELLHOP_TEST_REAL_HOME" test "$(grep -cx /owner/home "$dir/realhome.log")" -eq 10
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1 BELLHOP_HOME=)
 run
