@@ -112,7 +112,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
   a rebase. Resolve review conversations before merge.
 - **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
-  after @HMetcalfeW approves; until then the grade-and-merge flow above applies. Agents never approve
+  after @HMetcalfeW approves; until then the grade-and-merge flow below applies. Agents never approve
   or dismiss reviews.
 - **"Ready for review" means safe to merge.** Only `gh pr ready <n>` after the PR passes the grade,
   and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
