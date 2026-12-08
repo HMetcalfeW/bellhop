@@ -74,7 +74,9 @@ the item, and AGENTS.md. Never the author's summary. Add these Bellhop checks to
 
 Post it: `gh pr comment "$n" --body-file <review.md>`. First line: `Review (<session>) of <short
 head>: MERGE | MERGE AFTER FIXES | DO NOT MERGE`. Comments show under the account owner's name, so
-also put the comment URL in the item's Next step: `ws next <id> "<verdict>: <comment URL>"`.
+also put the comment URL in the item's Next step: `ws next <id> "<verdict>: <comment URL>"`. Only the
+claim's holder can change the Next step or the state, so if the author has not handed the item to
+you (`ws handover`, step 8), record it with `ws log <id> "<verdict>: <comment URL>"` instead.
 
 ## 6. Fixes
 
@@ -120,4 +122,5 @@ These are known to fail. Do not retry them with escalation:
 Grade what you can: steps 1 to 6 from fetched refs, with headless tests and renders. Record the rest
 under COULD NOT RUN. Hand the host steps to a host session as one command, for example
 `scripts/gate.sh --runs 2`. A sandbox cannot push or reach `gh`, so hand commits, pushes, `gh pr
-ready` and the merge to a host session too. Set the item to `review` and name who will merge.
+ready` and the merge to a host session too. If you hold the claim, set the item to `review` and name
+who will merge (`ws state <id> review -m "<who merges>"`); otherwise say so with `ws log`.
