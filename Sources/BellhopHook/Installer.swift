@@ -294,7 +294,9 @@ enum Installer {
     }
 
     /// Copies `url` (the file a symlink points at, not the link) to `<name>.bellhop-backup-<stamp>`
-    /// beside it, never overwriting an earlier backup. The name comes from `BackupNames.next`.
+    /// beside it, never overwriting an earlier backup. The name comes from `BackupNames.next`; if
+    /// that name turns out to be taken (a directory that could not be listed, a case-insensitive
+    /// match, another process choosing it at the same moment), the next higher one is tried.
     @discardableResult
     static func backUp(_ url: URL) -> Bool {
         let fm = FileManager.default
@@ -302,11 +304,19 @@ enum Installer {
         let directory = url.deletingLastPathComponent()
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
         let existing = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
-        let backup = directory.appendingPathComponent(
-            BackupNames.next(existing: existing, name: url.lastPathComponent, stamp: stamp))
-        guard (try? fm.copyItem(at: url, to: backup)) != nil else { return false }
-        pruneBackups(of: url, keeping: backup)
-        return true
+        var file = BackupNames.next(existing: existing, name: url.lastPathComponent, stamp: stamp)
+        for _ in 0..<8 {
+            let backup = directory.appendingPathComponent(file)
+            if (try? fm.copyItem(at: url, to: backup)) != nil {
+                pruneBackups(of: url, keeping: backup)
+                return true
+            }
+            // `attributesOfItem` does not follow a symlink, so a dangling link in the way counts as taken.
+            guard (try? fm.attributesOfItem(atPath: backup.path)) != nil,
+                  let higher = BackupNames.following(file, of: url.lastPathComponent) else { return false }
+            file = higher
+        }
+        return false
     }
 
     /// How many `<name>.bellhop-backup-*` files of one config file are kept.

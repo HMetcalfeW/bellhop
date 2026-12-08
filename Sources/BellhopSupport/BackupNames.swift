@@ -9,7 +9,7 @@ public enum BackupNames {
         public let n: Int
     }
 
-    public static func prefix(of name: String) -> String { name + ".bellhop-backup-" }
+    private static func prefix(of name: String) -> String { name + ".bellhop-backup-" }
 
     private static let pattern = try! NSRegularExpression(
         pattern: "^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z)(?:-([2-9]|[1-9][0-9]+))?\\z")
@@ -39,6 +39,14 @@ public enum BackupNames {
             .map(\.n).max() ?? 0
         let n = highest + 1
         return prefix + stamp + (n == 1 ? "" : "-\(n)")
+    }
+
+    /// The next higher name in the same second as `file`, a backup of `name`, for when `file` turned out
+    /// to be taken after all; nil when `file` is not a Bellhop backup name of `name`.
+    public static func following(_ file: String, of name: String) -> String? {
+        let prefix = prefix(of: name)
+        guard file.hasPrefix(prefix), let parsed = parse(String(file.dropFirst(prefix.count))) else { return nil }
+        return prefix + parsed.stamp + "-\(parsed.n + 1)"
     }
 
     /// The names that are Bellhop backups of `name`, newest first: by stamp, then by suffix.

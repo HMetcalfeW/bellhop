@@ -44,6 +44,30 @@ struct BackupNamesTests {
         #expect(BackupNames.next(existing: existing + [name(stamp)], name: file, stamp: stamp) == name(stamp + "-2"))
     }
 
+    // MARK: stepping past a taken name
+
+    @Test func steppingFromTheUnsuffixedNameGivesSuffixTwo() {
+        #expect(BackupNames.following(name(stamp), of: file) == name(stamp + "-2"))
+    }
+
+    @Test func steppingCarriesIntoTwoDigits() {
+        #expect(BackupNames.following(name(stamp + "-9"), of: file) == name(stamp + "-10"))
+        #expect(BackupNames.following(name(stamp + "-10"), of: file) == name(stamp + "-11"))
+    }
+
+    @Test func aSteppedNameRanksAboveTheOneItReplaces() {
+        let taken = name(stamp + "-4")
+        let stepped = try? #require(BackupNames.following(taken, of: file))
+        #expect(BackupNames.newestFirst([taken, stepped ?? ""], name: file).first == stepped)
+    }
+
+    @Test func steppingFromANameThatIsNotABackupNameGivesNil() {
+        #expect(BackupNames.following(name("old"), of: file) == nil)
+        #expect(BackupNames.following(name(stamp), of: "hooks.json") == nil)
+        #expect(BackupNames.following(file, of: file) == nil)
+        #expect(BackupNames.following(name(stamp + "-9223372036854775807"), of: file) == nil)
+    }
+
     // MARK: ranking
 
     @Test func rankingIsByStampThenSuffixWithTheUnsuffixedNameFirstInItsSecond() {
