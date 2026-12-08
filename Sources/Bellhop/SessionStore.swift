@@ -560,7 +560,13 @@ final class SessionStore {
             }
             tuiSwept.insert(id)
             if let creator = swept.creators[id] { tuiCreators[id] = creator }
-            if tuiLone[id] == nil, let lone = swept.loneTUI[id] { tuiLone[id] = lone }
+            // A TUI that started after the thread went quiet cannot be the thread's own, so it is
+            // never recorded as its lone TUI: after a restart the thread's own TUI may be gone and
+            // only a stranger left.
+            if tuiLone[id] == nil, let lone = swept.loneTUI[id],
+               lone.started <= s.updatedAt.addingTimeInterval(CodexTerminals.startSlack) {
+                tuiLone[id] = lone
+            }
             tuiEvidence[id] = swept.supersessionTUI[id]
             switch verdict {
             case .matched(let identity, let exact):

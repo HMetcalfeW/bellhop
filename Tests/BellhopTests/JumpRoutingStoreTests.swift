@@ -247,7 +247,7 @@ private func codexEvent(_ name: String, _ id: String, ts: Double) -> [String: An
     private let loneID = thread(at: t0, 3)
 
     @Test func anUnpinnedRowOnlyTakesTheTUIItWasSeenWith() throws {
-        let mine = tui(600, start: at(5000))  // long after the thread: never pinned, only guessed
+        let mine = tui(600, start: at(-100))  // well before the thread: never pinned, only guessed
         let table = Table()
         table.procs = [mine]
         let st = codexStore(table)
@@ -273,6 +273,29 @@ private func codexEvent(_ name: String, _ id: String, ts: Double) -> [String: An
         table.procs = [tui(601, start: at(9000))]
         st.sweepCodexTerminals(now: at(9001))
         #expect(st.jumpHints(for: try #require(st.sessions[loneID])).loneTUI == mine.identity)
+    }
+
+    @Test func aTUIThatStartedAfterTheThreadWentQuietIsNeverItsLoneTUI() throws {
+        // The app restarted after the thread's own TUI closed: the first TUI a sweep sees is a stranger.
+        let stranger = tui(601, start: at(5000))
+        let table = Table()
+        table.procs = [stranger]
+        let st = codexStore(table)
+        st.ingest(codexEvent("UserPromptSubmit", loneID, ts: 1), replay: true)
+        st.sweepCodexTerminals(now: at(5001))
+        let row = try #require(st.sessions[loneID])
+        let hints = st.jumpHints(for: row)
+        #expect(hints.restrictLone && hints.loneTUI == nil)
+        var cli = row
+        cli.originator = "codex_cli_rs"
+        #expect(CodexTerminals.jumpMatch(for: cli, hints: hints, sources: codexProcessFixture([stranger])) == .ambiguous(1))
+        // A TUI that started a moment after the last event is within the clocks' slack.
+        let table2 = Table()
+        table2.procs = [tui(602, start: at(1 + CodexTerminals.startSlack))]
+        let st2 = codexStore(table2)
+        st2.ingest(codexEvent("UserPromptSubmit", loneID, ts: 1))
+        st2.sweepCodexTerminals(now: at(2))
+        #expect(st2.jumpHints(for: try #require(st2.sessions[loneID])).loneTUI == table2.procs?.first?.identity)
     }
 
     @Test func aPinnedRowIsNotRestrictedAndAnUnknownThreadHasNoHints() throws {
