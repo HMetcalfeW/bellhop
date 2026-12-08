@@ -3,9 +3,28 @@ import Foundation
 
 /// Reads the process table with `sysctl`. No subprocess, no signal.
 enum ProcessTree {
-    /// The command lines of every descendant of `pid`, each argv joined with single spaces.
-    static func descendantCommands(of pid: Int32) -> [String] {
-        descendants(of: pid, parents: parentTable()).compactMap { arguments(of: $0).map { $0.joined(separator: " ") } }
+    /// A process under a session: its argv joined with single spaces, and when it started.
+    struct Descendant: Equatable {
+        var pid: Int32 = 0
+        var command: String
+        var started: Date = .distantPast
+    }
+
+    /// Every descendant of `pid` whose argv can be read, from one read of the process table.
+    static func descendantProcesses(of pid: Int32) -> [Descendant] {
+        let procs = kernelProcesses()
+        let parents = Dictionary(procs.map { ($0.kp_proc.p_pid, $0.kp_eproc.e_ppid) }, uniquingKeysWith: { first, _ in first })
+        let starts = Dictionary(procs.map { ($0.kp_proc.p_pid, startTime($0)) }, uniquingKeysWith: { first, _ in first })
+        return descendants(of: pid, parents: parents).compactMap { child in
+            arguments(of: child).map {
+                Descendant(pid: child, command: $0.joined(separator: " "), started: starts[child] ?? .distantPast)
+            }
+        }
+    }
+
+    private static func startTime(_ proc: kinfo_proc) -> Date {
+        let t = proc.kp_proc.p_un.__p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(t.tv_sec) + TimeInterval(t.tv_usec) / 1_000_000)
     }
 
     /// Every transitive child of `root` (not `root` itself), given a pid -> ppid table.
@@ -175,6 +194,40 @@ enum ShellLiveness {
         let line = command.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
         let prefix = String(line.prefix { !stop.contains($0) })
         return prefix.trimmingCharacters(in: .whitespaces).count < minProbe ? nil : prefix
+    }
+
+    /// The text between `eval '` and `' < /dev/null` in the shell Claude Code runs a Bash command
+    /// in, unquoted. Nil for any other process. The wrapper sources a file from Claude's
+    /// `shell-snapshots` folder, which is what tells it apart from a shell the command itself started.
+    static func claudeCommand(_ commandLine: String) -> String? {
+        guard commandLine.contains("/shell-snapshots/snapshot-"),
+              let open = commandLine.range(of: "eval '"),
+              let close = commandLine.range(of: "' < /dev/null", options: .backwards),
+              open.upperBound <= close.lowerBound else { return nil }
+        let quoted = commandLine[open.upperBound..<close.lowerBound]
+        let text = quoted.replacingOccurrences(of: "'\"'\"'", with: "'").replacingOccurrences(of: "'\\''", with: "'")
+        return text.isEmpty ? nil : text
+    }
+
+    /// Background shells found running that no hook announced: a turn ended, so a Claude command
+    /// shell still under the session is background work. Only one started within `within` of
+    /// `now`, whose probe can later tell that it ended, and that no `known` shell already covers.
+    /// Each is put down to `owner` (a subagent id, nil for the main thread) and holds only with one.
+    static func discover(_ processes: [ProcessTree.Descendant], known: [BackgroundShell], owner: String?,
+                         now: Date, within: TimeInterval) -> [BackgroundShell] {
+        var found: [BackgroundShell] = []
+        for process in processes.sorted(by: { $0.started < $1.started }) {
+            guard now.timeIntervalSince(process.started) <= within,
+                  let command = claudeCommand(process.command), probe(command) != nil else { continue }
+            // A subshell the command forks carries the same argv, so one command is one shell.
+            let covered = (known + found).contains { shell in
+                shell.command == command || probe(shell.command).map { process.command.contains($0) } == true
+            }
+            guard !covered else { continue }
+            found.append(BackgroundShell(id: "pid:\(process.pid)", command: command, startedAt: process.started,
+                                         agentID: owner, discovered: true, holds: owner != nil))
+        }
+        return found
     }
 
     /// One tick: shells whose probe is in `commands` reset their miss count; absent ones count up

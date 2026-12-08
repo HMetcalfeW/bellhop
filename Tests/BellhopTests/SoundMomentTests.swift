@@ -98,6 +98,39 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(rig.played == ["Glass"])
     }
 
+    // MARK: Background shells
+
+    @Test func aMainThreadDevServerPlaysFinishedAtStop() {
+        var rig = Rig()
+        rig.send("UserPromptSubmit", ["prompt": "go"])
+        rig.send("PreToolUse", ["tool_name": "Bash", "tool_use_id": "t1",
+                                "tool_input": ["command": "npm run dev", "run_in_background": true]])
+        rig.send("Stop", ["last_assistant_message": "Running on :5173.",
+                          "background_tasks": [["id": "b1", "type": "shell", "status": "running", "command": "npm run dev"]]])
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played == ["Tink"])
+    }
+
+    @Test func aSubagentsBackgroundTestRunIsSilentUntilItEnds() {
+        let rig = Rig()
+        let send: (String, Double, [String: Any]) -> Void = { name, ts, extra in
+            rig.store.ingest(agentEnvelope(name, session: "s", ts: ts, pid: 6200, extra: extra))
+        }
+        send("UserPromptSubmit", 1, ["prompt": "go"])
+        send("SubagentStart", 2, sub("a1"))
+        send("Stop", 3, snapshot(["a1"]))
+        send("PreToolUse", 4, ["agent_id": "a1", "agent_type": "Explore", "tool_name": "Bash", "tool_use_id": "t2",
+                               "tool_input": ["command": "go test ./...", "run_in_background": true]])
+        send("SubagentStop", 5, sub("a1"))  // waiting on its own background work
+        #expect(rig.store.sessions["s"]?.phase == .working)
+        #expect(rig.played.isEmpty)
+        let gone: (Int32) -> [ProcessTree.Descendant] = { _ in [] }
+        rig.store.prune(now: t0.addingTimeInterval(10), alive: { _ in true }, descendants: gone)
+        rig.store.prune(now: t0.addingTimeInterval(14), alive: { _ in true }, descendants: gone)
+        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
+        #expect(rig.played == ["Tink"])
+    }
+
     // MARK: Background subagents
 
     @Test func stopWhileASubagentRunsIsSilentAndItsEndPlaysFinishedOnce() {

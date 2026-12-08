@@ -591,7 +591,8 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     }
 
     private func prune(_ st: SessionStore, _ commands: [String], times: Int = 1) {
-        for _ in 0..<times { st.prune(now: at(10), alive: { _ in true }, descendants: { _ in commands }) }
+        let processes = commands.map { ProcessTree.Descendant(command: $0) }
+        for _ in 0..<times { st.prune(now: at(10), alive: { _ in true }, descendants: { _ in processes }) }
     }
 
     @Test func aShellInTheDescendantListStays() {
@@ -649,10 +650,13 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(asked == 0)
     }
 
-    @Test func droppingAShellChangesNoPhase() {
+    @Test func droppingAMainThreadShellChangesNoPhase() {
         let st = store()
+        var moves = 0
+        st.onTransition = { _, _ in moves += 1 }
         st.ingest(agentEnvelope("Notification", session: "a", ts: 3, pid: 700, extra: ["notification_type": "idle_prompt"]))
-        #expect(st.sessions["a"]?.phase == .yourTurn)
+        #expect(st.sessions["a"]?.phase == .yourTurn)  // a main-thread shell does not hold the row
+        moves = 0
         let before = st.sessions["a"]
         prune(st, [], times: 2)
         let after = st.sessions["a"]
@@ -661,6 +665,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(after?.phaseSince == before?.phaseSince)
         #expect(after?.attention == before?.attention)
         #expect(after?.updatedAt == before?.updatedAt)
+        #expect(moves == 0)
     }
 
     @Test func aShellQueuedBehindAPermissionPromptIsNotDropped() {
@@ -757,6 +762,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         // The shell blocks on its stdin, so it is alive however slow the machine is; closing the
         // pipe in the defer lets it finish on its own. Nothing is signalled.
         let marker = "read line; echo bellhop-wp7-probe"
+        let testStart = Date()
         let child = Process()
         let stdin = Pipe()
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -771,17 +777,21 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         // One read of the process table can miss a live child: the kernel refuses `KERN_PROCARGS2` now
         // and then while many processes start and exit. A miss is a missed read, not a verdict, so the
         // read is repeated until the child shows. The bound only catches a child that never does.
-        var commands: [String] = []
+        var processes: [ProcessTree.Descendant] = []
+        var commands: [String] { processes.map(\.command) }
         let end = ContinuousClock.now + .seconds(60)
         while !commands.contains(where: { $0.contains(marker) }), ContinuousClock.now < end {
-            commands = ProcessTree.descendantCommands(of: getpid())
+            processes = ProcessTree.descendantProcesses(of: getpid())
             if !commands.contains(where: { $0.contains(marker) }) { try await Task.sleep(for: .milliseconds(5)) }
         }
         #expect(commands.contains { $0.contains(marker) })
+        // The start time is the kernel's: after this test began, not in the future.
+        let started = try #require(processes.first { $0.command.contains(marker) }?.started)
+        #expect(started <= Date() && started > testStart.addingTimeInterval(-1))
         let probe = try #require(ShellLiveness.probe(marker))
         #expect(ShellLiveness.step(shells: [BackgroundShell(id: "x", command: marker)], misses: [:], commands: commands)
             .misses.isEmpty)
         #expect(commands.contains { $0.contains(probe) })
-        #expect(ProcessTree.descendantCommands(of: Int32.max).isEmpty)
+        #expect(ProcessTree.descendantProcesses(of: Int32.max).isEmpty)
     }
 }
