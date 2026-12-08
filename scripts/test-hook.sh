@@ -832,10 +832,14 @@ done
 
 echo "== await: no app, dead socket, silence"
 stop_fakeapp
-out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
+# The hook must not wait when no app socket exists. The only thing it could wait on is its own
+# self-alarm, so lengthen that to 100 s (the override is honoured because BELLHOP_HOME is set) and
+# bound the run at half of it: a hook that waited would take the whole 100 s, while a runner stall
+# (30 s at a time on hosted macOS) cannot reach 50 s. No millisecond bound, so a slow start is not a failure.
+out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=100 run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
 check "no socket: stdout empty, exit 0" test "$2" = "0" -a ! -s "$T/o"
-check "no socket: under 100 ms (took $1 ms)" test "$1" -lt 100
+check "no socket: it did not wait for its 100 s self-alarm (took $1 ms)" test "$1" -lt 50000
 python3 -I -c "import socket;s=socket.socket(socket.AF_UNIX);s.bind('$DSOCK')"  # dead inode, nobody listening
 out="$(BELLHOP_APP_PATH="$APP_PATH" "$HOOK" codex-await <<<"$PERM" 2>&1)"; rc=$?
 check "dead socket file: stdout empty, exit 0" test $rc -eq 0 -a -z "$out"
