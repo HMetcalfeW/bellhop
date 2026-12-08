@@ -35,6 +35,12 @@ final class EventServer {
     var afterRejectingPeer: (() -> Void)?
     /// The volume flags of the socket's directory, replaceable so a test can report an ignore-ownership volume.
     var filesystemFlags: SocketSecurity.FilesystemFlags = SocketSecurity.filesystemFlagsOf
+    /// How long, in seconds, a connected client may go without sending before its read gives up. Tests shorten it.
+    /// Kept between a microsecond and a day when applied (see `receiveTimeout`), so no value can switch the timeout off.
+    var readTimeout: TimeInterval = 2
+    /// The most bytes read from one connection; what comes after is dropped with the connection. Tests lower it.
+    /// Checked between reads of up to 64 KB, so slightly more than this can be read.
+    var maxPayload = 8_000_000
     /// Where the one note about a socket left wider than owner-only goes. Never the environment.
     var log: (String) -> Void = { NSLog("Bellhop: %@", $0) }
 
@@ -93,6 +99,23 @@ final class EventServer {
         source = src
     }
 
+    /// `readTimeout` as the kernel's receive timeout. A zero `timeval` means no timeout at all and an invalid one is
+    /// ignored, so the value is clamped to between a microsecond and a day (NaN counts as the shortest): a bad
+    /// value can only make the timeout short, never remove it. `tv_usec` is always in 0..<1_000_000.
+    static func receiveTimeout(_ seconds: TimeInterval) -> timeval {
+        let shortest: TimeInterval = 0.000_001
+        let longest: TimeInterval = 86_400
+        let bounded = seconds.isNaN ? shortest : min(max(seconds, shortest), longest)
+        let whole = bounded.rounded(.down)
+        var micros = Int32(((bounded - whole) * 1_000_000).rounded())
+        var secs = Int(whole)
+        if micros >= 1_000_000 {
+            secs += 1
+            micros = 0
+        }
+        return timeval(tv_sec: secs, tv_usec: micros)
+    }
+
     private func closeListener(_ call: String, _ code: Int32) -> Failure {
         close(fd)
         fd = -1
@@ -110,15 +133,16 @@ final class EventServer {
                 continue
             }
             _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK)
-            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            var tv = Self.receiveTimeout(readTimeout)
             setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             var one: Int32 = 1
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
+            let cap = maxPayload
             readQueue.async { [handler] in
                 var data = Data()
                 var buf = [UInt8](repeating: 0, count: 64 * 1024)
-                while data.count < 8_000_000 {
+                while data.count < cap {
                     let n = read(c, &buf, buf.count)
                     if n <= 0 { break }
                     data.append(buf, count: n)
