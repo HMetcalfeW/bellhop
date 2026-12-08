@@ -38,8 +38,11 @@ jumps to the session's terminal.
 ```
 
 If the app is not running, the hook still writes the spool file and exits 0. The app reads the spool
-when it starts, so sessions that began while it was closed still appear. The hook never prints to
-stdout and has a 3 second alarm, so it cannot hold an agent up.
+when it starts, so sessions that began while it was closed still appear. In event mode the hook
+never prints to stdout and has a 3 second alarm, so it cannot hold an agent up. Two modes differ:
+`bellhop-hook await` prints the phone verdict and waits longer (its own alarm: 310 seconds for Claude
+Code, 130 for Codex; `Await.swift`), and `bellhop-hook statusline` prints the usage line with a
+2 second limit (`ClaudeStatusLine.swift`).
 
 Not in the shipping code: the Codex `model/list` call. It is gated in
 [the model picker plan](docs/plans/bellhop-model-picker.md) and appears nowhere under `Sources/`.
@@ -50,7 +53,7 @@ Not in the shipping code: the Codex `model/list` call. It is gated in
 |---|---|---|
 | Language | Swift, `swift-tools-version: 6.0`; every target builds in Swift 5 language mode | `Package.swift` |
 | Minimum macOS | 14 (`.macOS(.v14)`, `LSMinimumSystemVersion` 14.0) | `Package.swift`, `Resources/Info.plist` |
-| UI | SwiftUI views hosted in one AppKit `NSPanel` subclass (`IslandPanel`) through `NSHostingView`; `NSStatusItem` for the menu bar item; `NSOpenPanel` for file choosers; clicks are routed by `IslandController`, not SwiftUI gestures, because the panel never becomes key | `Sources/Bellhop/IslandController.swift`, `StatusItem.swift`, `SettingsServices.swift` |
+| UI | SwiftUI views hosted in one AppKit `NSPanel` subclass (`IslandPanel`) through `NSHostingView`; `NSStatusItem` for the menu bar item; `NSOpenPanel` for file choosers; clicks are routed by `IslandController`, not SwiftUI gestures, because the panel rarely becomes key: it can only when a click or the hot key opened the island (`keyAllowed`), so the user keeps typing in their terminal otherwise | `Sources/Bellhop/IslandController.swift`, `StatusItem.swift`, `SettingsServices.swift` |
 | App type | Agent app (`LSUIElement`): no Dock icon, no window | `Resources/Info.plist` |
 | Concurrency | Grand Central Dispatch (`DispatchQueue`, `DispatchSource` for sockets and timers), `@MainActor` for UI state, `async`/`await` for networking and the relay, the `@Observable` macro (Observation) for models. No Combine | `Sources/Bellhop` |
 | Persistence | `UserDefaults`, JSON files in `~/Library/Application Support/Bellhop`, one Keychain item for the phone pairing | see section 3 |
@@ -60,7 +63,7 @@ Not in the shipping code: the Codex `model/list` call. It is gated in
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
 | Distribution | GitHub Releases, and a Homebrew cask in the tap `HMetcalfeW/homebrew-bellhop` that `scripts/update-homebrew-cask.py` regenerates | `.github/workflows/release.yml`, `docs/releasing.md` |
 | CI | GitHub Actions, workflow "macOS tests", job "Swift and hook tests" on the `macos-26` runner: `scripts/test.sh`, then a release build that fails on any `warning:`. The release workflow has a tag-check job on `ubuntu-latest` and a "Sign, notarize and publish" job on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/release.yml` |
-| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator, the queue linter and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
+| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator, the queue linter (`.agents/skills/bellhop-workstream/scripts/queue-check.py`) and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
 | Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
 
 ## 3. Dependencies
@@ -107,9 +110,10 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 |---|---|---|
 | `/usr/bin/osascript` | Focus the right Terminal or iTerm2 tab, open a new task, resume a session | `Jumper.swift`, `TaskLauncher.swift` |
 | `/usr/bin/open` | Relaunch the app after an update or restart | `StatusNotices.swift` |
-| `codex` | `codex app-server` (hook trust and status) from `bellhop-hook`; located in `/opt/homebrew/bin`, `/usr/local/bin` and `PATH` | `CodexRPC.swift`, `CodexLocator.swift` |
-| `claude` | Detected on `PATH` to know Claude Code is installed; launched by New Task | `Setup.swift`, `TaskCommand.swift` |
+| `codex` | `codex app-server` (hook trust and status) from `bellhop-hook`; New Task starts it. Found in `/opt/homebrew/bin`, `/usr/local/bin`, `PATH`, and the copies bundled inside the VS Code and Cursor `openai.chatgpt-*` extensions | `CodexRPC.swift`, `TaskCommand.swift`, `CodexLocator.swift` |
+| `claude` | Detected on `PATH` to know Claude Code is installed; New Task starts it | `Setup.swift`, `TaskCommand.swift` |
 | `gh` (GitHub CLI) | `gh pr list` in a session's folder to label rows with pull requests; skipped when `gh` is not installed, and the setting is on by default | `PullRequests.swift` |
+| `bellhop-hook` (inside the app bundle) | The app runs it for hook install, removal and status, and for the usage status line | `IslandController.swift`, `TaskUsage.swift`, `CodexHooks.swift` |
 | `wezterm`, `kitty`, `tmux` | Focus a pane or window (`wezterm cli activate-pane`, `kitty @ focus-window`, `tmux select-pane` and friends) | `Jumper.swift` |
 | `/bin/sh` | The relaunch command | `StatusNotices.swift` |
 
@@ -123,19 +127,21 @@ CLIs; the rest come forward as an app.
 
 ### 3.4 External services
 
-The app talks to the network in three places, and each one is opt-in or user-triggered.
+The app talks to the network in three places. ntfy and the iTunes Search API are opt-in or
+user-triggered. The `gh` lookup is on by default when `gh` is installed, and **Settings → Show pull
+requests (uses GitHub CLI)** turns it off.
 
 | Service | What is sent | When |
 |---|---|---|
 | ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
-| GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login | While the pull-request setting is on and `gh` is installed. Bellhop reads no token |
+| GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login | On by default, while the pull-request setting is on and `gh` is installed. Bellhop reads no token |
 
 The phone page itself is served from `https://hmetcalfew.github.io/bellhop/remote/` (the default
 `RelayConfig.defaultPageURL`; its source is `docs/remote/`).
 
 Code that is present but not used by the running app: `SmartClassifiers.swift` contains a client for
-the Anthropic Messages API (`api.anthropic.com`) and a user-chosen-command provider for smart titles.
+the Anthropic API (`api.anthropic.com`: `/v1/messages` and `/v1/models`) and a user-chosen-command provider for smart titles.
 Nothing under `Sources/` constructs either one, and the provider defaults to off, so the shipping app
 makes no such request today.
 
@@ -144,7 +150,9 @@ credentials. Usage readings come only from files the agents write locally.
 
 ### 3.5 Files Bellhop reads and writes
 
-Paths are under the home folder. `BELLHOP_HOME` and `CODEX_HOME` override the roots (tests use them).
+Paths are under the home folder. `bellhop-hook` honours `BELLHOP_HOME` and `CODEX_HOME` as
+overrides. The app reads the real home folder (`homeDirectoryForCurrentUser`) and takes a test-only
+override for its support folder (`Paths.support` in `SessionStore.swift`); tests use temp homes.
 
 | Path | Access | What |
 |---|---|---|
@@ -152,6 +160,8 @@ Paths are under the home folder. `BELLHOP_HOME` and `CODEX_HOME` override the ro
 | `~/.codex/hooks.json` (`$CODEX_HOME`) | Read and write | `bellhop-hook codex-install` adds and removes Bellhop's hook entries |
 | `~/.codex/config.toml` | Written only by Codex | Trust for the hooks is written through `codex app-server` (`config/batchWrite`), after a backup. Bellhop never edits the file itself |
 | `~/.claude/projects/` | Read only | Claude Code transcripts, for session history and titles |
+| `~/.vscode/extensions`, `~/.cursor/extensions` | Read only | Extension icons (`Marks.swift`) and the Codex binary bundled in the OpenAI extension (`CodexLocator.swift`) |
+| `settings.json.bellhop-backup-<time>`, and the same suffix beside `hooks.json` and `config.toml` | Write | A timestamped backup copy made before Bellhop or Codex changes the file (`Installer.backUp`) |
 | `~/.codex/state_5.sqlite` | Read only | Codex thread history (opened `SQLITE_OPEN_READONLY`) |
 | `~/.codex/sessions/` | Read only | Codex rollout files, for titles and usage |
 | `~/Library/Application Support/Bellhop/` | Read and write | `bellhop.sock`, `decide.sock`, `sessions/` (the spool), `usage/`, `launch/`, `sound-settings.json`, `Sounds/`, `relay-audit.jsonl` |
