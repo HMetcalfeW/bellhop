@@ -21,10 +21,17 @@ decision is marked `architect decided: <why>` or `needs Hunter`.
   changes for a user who does not turn it on.
 - **A decision needs three things at once**: an island the user opened by a click or the hot key
   (never a hover or a peek); a card that has been on screen, unmoved, for one second; and an
-  explicit click on the button or Command-Return (Allow) / Command-D (Deny). No global shortcut,
-  timer, default or remembered answer decides. Bellhop only ever sends the bare `allow` or `deny`.
-- **Never allow what was not shown.** The card draws every character of the request. A request
-  too long to draw in full can be denied or answered in the terminal, not allowed.
+  explicit click on the button, or Command-Return (Allow) / Command-D (Deny) once the pointer has
+  moved or clicked inside the island. Plain Return never decides. The decision is bound to the
+  request id the card was armed for. No global shortcut, timer, default or remembered answer
+  decides. Bellhop only ever sends the bare `allow` or `deny`.
+- **Never allow what was not shown.** The card prints every field of the request. Only an
+  allowlist of characters is drawn as itself; everything else is an escape. Rows are wrapped by
+  measured width in the real font, and a request that does not fit whole inside its box can be
+  denied or answered in the terminal, not allowed.
+- **One queue per session, and a way out that is not a decision.** One card is open; other
+  sessions' requests are one-line stubs the user can open. "Answer in Terminal" hands a
+  session's requests back to the agent's own prompt, for Claude and Codex alike.
 - **Shell commands are allowed locally** (`architect decided`, section 5.3). They stay excluded
   from the phone.
 - **One coordinator, one waiter, two channels.** `ApprovalCoordinator` keeps the only route to a
@@ -33,8 +40,10 @@ decision is marked `architect decided: <why>` or `needs Hunter`.
   built once, in WP-A2, for both. Phone package R7-3 reuses them.
 - Seven work packages after a spike pass. Three run in parallel, then two, then two in sequence.
   One draft PR, one Opus security review, then the grade.
-- Two items are `needs Hunter` (section 11): the exact wording of the new `AGENTS.md` Safety
-  rule, and which release carries the feature.
+- One item is `needs Hunter` (section 11): the exact wording of the new `AGENTS.md` Safety rule.
+  The release is decided: after 0.2.0.
+- Revised after the Opus review of PR #55 (findings N1 to N11): sections 5.1, 5.2, 5.4, 5.5, 5.7,
+  7, 8 and 12.
 
 ## 1. Goal
 
@@ -55,8 +64,8 @@ opened, on a request shown in full.
 - Typing into the terminal on the user's behalf.
 - A diff viewer. The card shows the request's own text; a change too long to show goes to the
   terminal.
-- Picking which waiting request to answer first. The card shows the oldest; the others wait
-  behind it (decision L9).
+- Reordering one session's requests: within a session the oldest is answered first. Across
+  sessions the user picks (5.4).
 - Any change to phone approval's policy, protocol, pairing or its rule that a phone never
   approves a shell command.
 - The fast-path hook (`bellhop-hook` with no argument, `bellhop-hook codex`): its code, its 3 s
@@ -94,8 +103,8 @@ Read in the code:
 | K11 | `approve-install` / `approve-uninstall <agent>` add and remove only the waiter entry; `install` keeps one that exists; `uninstall` removes it. | `Installer.swift:444-549`, `CodexInstaller.swift:260-293` |
 
 Not measured, with a spike in WP-A0 and a safe fallback each: a late `deny` after a terminal
-answer; two requests waiting in one Claude session; a subagent's request; a Codex hold released
-after some seconds. The design does not depend on how they fall.
+answer; two requests waiting in one Claude session, and in one Codex session; a subagent's
+request; a Codex hold released after some seconds. The design does not depend on how they fall.
 
 ## 4. Threat model
 
@@ -114,14 +123,14 @@ answer the terminal as easily as the island.
 |---|---|---|
 | T1 | **A spoofed hook connection.** Any process of this user can connect to `decide.sock` and send a request line; the app cannot tell it from the real hook. | It gains nothing. A decision is written only to the connection that asked, and the card shows only what that same connection sent (L5). So a fake request can only ever be allowed back to the faker, and it cannot change what a real request's card says. A request is offered only for a live session of that agent that the store already shows (L6). At most 4 wait per session and 8 in all; more get no decision. The worst case is clutter, cleared by Deny or by expiry. |
 | T2 | **A spoofed app.** A process answers the hook with `allow`. | Unchanged from the phone path and already reviewed (K1): the hook believes only this user's Bellhop executable beside it, holding the listener alone, checked before and after the reply. New here: the socket now also listens while local approval is on, with the same hardening. |
-| T3 | **A request swapped under the pointer.** The card's request ends or is answered and the next takes its place as the click lands. | Arming (5.5): each request must be on screen, with its buttons in the same place, for one second before either button is a target. The target carries the request id, and the coordinator refuses an id that is no longer waiting. A double-click's second click and a held key never decide. |
+| T3 | **A request swapped under the pointer.** The card's request ends or is answered and the next takes its place as the click lands. | Arming (5.5): each request must be on screen, with its buttons in the same place, for one second before either button is a target. A decision is bound to the request id the card was armed for, and the coordinator refuses an id that is no longer waiting. A double-click's second click and a held key never decide. |
 | T4 | **Click-through on an island that opened by itself.** A hover, or a peek that appears as the request arrives, puts the island under a pointer already on its way to a click. | The buttons do not exist in a hover-opened island or a peek (L2). There the card reads "Click to answer"; that click only makes the island the user's (it takes the keyboard) and starts the arming second. |
-| T5 | **A stale request.** Claude was answered in the terminal, but its hook is still waiting (F2). | The coordinator ends the request when the session moves on (5.2). Until the next event arrives a stale card can remain; its answer goes to a hook whose output Claude ignores (F2), and it can never reach a different request, because each hook process answers only its own invocation. Residual in risk 2. |
-| T6 | **Two requests waiting in one session.** | Each has its own waiter, id and card content. One card at a time, oldest first, with "1 of 2". The second is armed afresh after the first is answered (T3). An end condition that cannot tell them apart ends the older one, which fails towards the terminal (5.2). |
-| T7 | **A disguised request.** A prompt-injected agent writes a command that looks harmless in a one-line summary: a long line, trailing text after whitespace, control or bidirectional characters, or a soothing `description`. | The card draws the whole text, hard-wrapped, with control and format characters written out as escapes (5.4). It never shows the model's `description` for a known tool. What cannot be drawn in full cannot be allowed (L4). |
-| T8 | **A reflex.** The same key that answers the terminal, or a stray Return, allows. | Allow is a chord, Command-Return; plain Return on a row still jumps to the terminal. Deny is Command-D, not Command-Delete, because Delete sits beside Return. Keys work only while the island holds the keyboard (K5) and the card is armed. |
-| T9 | **VoiceOver.** The focused element changes under the VoiceOver cursor, or an accessibility press skips the guards (K7). | Section 5.10: accessibility presses of Allow and Deny get no exemption from arming or from the user-opened rule; each request's buttons are new elements named for their request; a change of request is announced and moves focus to the card's text. |
-| T10 | **Asking forever.** With Codex the terminal cannot be answered while Bellhop holds the request (F3). | The 120 s wait stands (F4). The card's "Answer in Terminal" and a click on the session's row hand the request back at once (5.7). Quitting Bellhop hands back everything. |
+| T5 | **A stale request.** Claude was answered in the terminal, but its hook is still waiting (F2). | The coordinator ends the request when the session moves on (5.2). Until the next event arrives a stale card can remain; its answer goes to a hook whose output Claude ignores (F2), and it can never reach a different request, because each hook process answers only its own invocation. "Answer in Terminal" dismisses it without a decision, and it never stands in front of another session's request (5.4). Residual in risk 2. |
+| T6 | **Two requests waiting in one session.** | Each has its own waiter, id and card content. Within the session, oldest first, with "1 of 2". The second is armed afresh after the first is answered (T3). An end condition that cannot tell them apart ends the older one, which fails towards the terminal (5.2). Spikes S8 and S11 record whether Claude and Codex ever hold two at once. |
+| T7 | **A disguised request.** A prompt-injected agent writes a command that looks harmless at a glance: a long line, trailing text after whitespace, invisible, blank, right-to-left or very wide characters, a flag in a field the card leaves out, or a soothing `description`. | 5.4: only an allowlist of characters is drawn as itself and the rest are escape chips; every row is forced left to right and wrapped by its measured width in the real font; every input key is printed except the model's `description` on a known tool; and a request with any row wider than its box, or too long, cannot be allowed (L4, L19, L20). |
+| T8 | **A reflex.** The same key that answers the terminal, or a stray Return, allows. | Allow is a chord, Command-Return. Plain Return can never reach a button, even with the pointer resting on Allow, because the approval targets are not key rows and the arming check is told the input kind (5.5 rule 3). Deny is Command-D, not Command-Delete, because Delete sits beside Return. The chords work only while the island holds the keyboard (K5), the card is armed, and the user has moved or clicked the pointer inside the island since it opened, so the hot key followed by the chord does nothing. |
+| T9 | **VoiceOver.** The focused element changes under the VoiceOver cursor, or an accessibility press skips the guards (K7). | Section 5.10: accessibility presses of Allow and Deny are one of the three input kinds and get no exemption from arming or from the user-opened rule; each request's buttons are new elements named for their request; a change of request is announced and moves focus to the card's text. |
+| T10 | **Asking forever.** With Codex the terminal cannot be answered while Bellhop holds the request (F3). | The 120 s wait stands (F4). The card's "Answer in Terminal" and a click on the session's row hand that session's requests back at once, for both agents (5.7). Quitting Bellhop hands back everything. |
 | T11 | **The switch turned on behind the user's back** (`defaults write`). | It could only make cards appear; nothing decides without the user. The hook entry is also needed, and that needs write access to the user's config, which is already game over. |
 | T12 | **The log leaks a command.** | The audit entry type already narrows every field to ids and labels (`RelayAudit.swift:97-140`); the new events use it unchanged (5.9). |
 
@@ -157,8 +166,16 @@ phone and gives it two channels.
 6. **The socket listens while either feature is on**: phone approval armed, or local approval on
    for any agent. A default install still never listens.
 
-Phone bookkeeping is unchanged for a waiter the phone channel took: `finishApproval` once, the
-30 s linger, and one `late` acknowledgement for a reply that arrives after the end.
+**Every close of the phone channel consumes its entry.** Whatever closes the phone channel of a
+waiter (a card answer, a hand-back, an end condition, expiry, a pause, Codex's presence return, a
+failed publish) also calls `table.cancel` for that id at that moment, whether or not the island
+still holds the waiter. A valid signed reply that arrives afterwards therefore gets no decision,
+and one `late` acknowledgement while the pairing still stands. Without this a locally held waiter
+whose phone channel was "closed" could still be allowed from the phone. Closes that drop the
+whole table (unpair, a changed record, a flood, a stream failure) leave no entry to reply to.
+
+Phone bookkeeping is otherwise unchanged for a waiter the phone channel took: `finishApproval`
+once, when its phone channel closes, and the 30 s linger.
 
 `architect decided`: one coordinator with two channels, not a second coordinator beside it. Two
 owners of one connection would need a third thing to guarantee "exactly one answer", and the end
@@ -175,7 +192,7 @@ A waiting request ends with no decision, audited `local_answer`, when:
 | `SubagentStop` for a subagent | That subagent's waiting requests | `session_moved` |
 | The hook goes away (killed at its timeout, its own alarm, the agent quit) | That request, as today | `waiter_gone` |
 | Codex only: presence flips from away to present | The **phone channel** of every Codex waiter; the waiter itself only if the island is not holding it | `returned` |
-| The island hands a Codex request back (5.7) | That request | `handed_back` |
+| The island hands a session's requests back (5.7), for either agent | Every waiting request of that session | `handed_back` |
 | The local switch goes off for the agent | The local channel of that agent's waiters | `switched_off` |
 
 - The coordinator learns of session events through one new entry,
@@ -220,32 +237,52 @@ feature without the request people get most. The phone rule does not change.
 
 ### 5.4 What the card shows
 
-One pure function, `ApprovalDetail.render(tool:input:cwd:)`, builds everything on the card that
-says **what is being allowed**, from the waiter's own request line and nothing else (L5):
+One function, `ApprovalDetail.render(tool:input:cwd:oversize:)`, builds everything on the card
+that says **what is being allowed**, from the waiter's own request line and nothing else (L5):
 
 | Part | Content |
 |---|---|
 | Question | `Allow <tool>?`, the tool's name as sent (an MCP tool as `server · tool`, as the row writes it today) |
 | Where | `in <cwd>`, the working directory in full with the home folder written `~`, on up to two lines |
-| Detail | A shell tool: the `command`, then any other key except `description` as `key: value`. `Edit`, `MultiEdit`: the file path, then each replacement as `-` and `+` lines, and "every occurrence" when `replace_all` is set. `Write`, `NotebookEdit`: the path, then the content as `+` lines. `apply_patch`: the patch as sent. `Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`: their path, pattern, URL or query and any other key. Anything else: the whole input as sorted, pretty-printed JSON. |
+| Detail | The tool's main fields first. A shell tool: the `command`. `Edit`, `MultiEdit`: the file path, then each replacement as `-` and `+` lines, and "every occurrence" when `replace_all` is set. `Write`, `NotebookEdit`: the path, then the content as `+` lines. `apply_patch`: the patch as sent. `Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`: their path, pattern, URL or query. **Then every input key the renderer did not use, for every tool, as `key: value` with the value as JSON**, except `description`. A tool the renderer does not know, or an input that is not the known shape of its tool: the whole input as sorted, pretty-printed JSON, `description` included. |
 
-Rules for the detail, so that what is counted is what is drawn:
+So no field of the request is ever left off the card except the model's `description` on a known
+tool. It is the agent's own account of its request, which is exactly what a prompt injection
+would write.
 
-- **Hard-wrapped by the function, not by the view.** The text is cut into rows of at most
-  `ApprovalDetail.columns` (72, checked in a test against the mono font's advance and the box
-  width); a non-ASCII character counts two columns. The view draws one `Text` per row and never
-  wraps or truncates. Newlines start a row. Nothing is collapsed, trimmed or elided.
-- **Nothing invisible.** Every control character except newline, every Unicode format character
-  (bidirectional overrides, zero-width joiners) and the line and paragraph separators are written
-  as `\u{XXXX}`; a tab as `⇥`. Runs of spaces stay as they are.
-- **The model's `description` is never shown for a known tool.** It is the agent's own account
-  of its request, which is exactly what a prompt injection would write. For an unknown tool the
-  whole input is shown, because its fields' meaning is unknown.
-- **Complete or not allowable.** The request `canAllow` only when the working directory fits its
-  two lines, the detail fits `ApprovalDetail.maxRows` (20) and the request was not oversize.
-  Otherwise the card shows the first rows, the line "Too long to show here in full.", and offers
-  **Deny** and **Answer in Terminal** only. The coordinator enforces the same flag (5.1 item 3),
-  so no view bug can allow what was not drawn.
+**Only an allowlist is drawn as itself.** Every scalar of the question, the directory and the
+detail is one of these, or it is written as an escape `\u{XXXX}`:
+
+1. U+0020 to U+007E (printable ASCII).
+2. A letter or a decimal digit (general category L or Nd) whose bidirectional class is
+   left-to-right and that is not a default-ignorable code point.
+3. At most two combining marks directly after a character of rule 2.
+
+Newline starts a row; a tab is written as an escape. Everything else is escaped, which by
+construction includes control characters, bidirectional overrides and isolates, zero-width
+characters, variation selectors, U+034F, the blank letters and fillers (U+115F, U+1160, U+3164,
+U+FFA0, U+2800), every space that is not U+0020 (NBSP, U+2000 to U+200A, U+3000), a third and
+later combining mark, right-to-left letters, and all non-ASCII punctuation, symbols and emoji (a
+curly quote is not a shell quote, and the card should say so).
+
+- **An escape is drawn as a chip**, not as plain text: the code in `text2` on a `fillControl`
+  cap, the kit's key-cap look. The same characters typed literally in a command stay plain text,
+  so the two cannot be confused. VoiceOver reads a chip as "escaped character U+200B".
+- **Every row is forced left to right**, in the measurement and in the view, whatever it holds.
+
+**Wrapped by measured width, with the font that draws it.** `render` lays the runs out with
+Core Text in `ApprovalDetail.font` (the mono face and size the view uses) and breaks a row when
+the next cluster would pass `ApprovalDetail.boxWidth`. Counting characters is not enough: in the
+system mono font U+FDFD measures 5.2 cells, U+12219 6.5 and U+1242B 7.5, and a rule of "at most
+two cells each" would let text run outside the box. The view draws one line per row and never
+wraps or truncates. Nothing is collapsed, trimmed or elided; runs of spaces stay as they are.
+
+**Complete or not allowable.** After layout every row is measured once more, whole. The request
+`canAllow` only when every row measures no wider than the box, the working directory fits its two
+lines, the detail fits `ApprovalDetail.maxRows` (20) and the request was not oversize. Otherwise
+the card shows the first rows, the line "Too long to show here in full.", and offers **Deny** and
+**Answer in Terminal** only. The coordinator enforces the same flag (5.1 item 3), so no view bug
+can allow what was not drawn.
 
 So a long command is shown in full by being drawn in full: the card grows by one 15 pt row per
 line, up to 20 rows, and the list under it gives up the height. There is no "show more" step and
@@ -254,52 +291,69 @@ state in which Allow is visible beside hidden text; a scroll-to-the-end gate is 
 without reading and hard to build in a panel that routes its own clicks.
 
 Around that, as context and never as what is allowed, the card's first line shows the session's
-harness mark with its state dot, its title and its harness label from the store, the queue
-position ("1 of 2") and the time waiting.
+harness mark with its state dot, its title and its harness label from the store, the position in
+that session's queue ("1 of 2") and the time waiting.
+
+**One open card, one queue per session.** Each session's requests queue oldest first. One card
+is open at a time: the head of one session's queue. Every other session with a request waiting
+is a one-line stub under the card (its mark, its title, `Allow <tool>?` and the time), and a
+click on a stub makes that session's head the open card. The open card stays where the user put
+it until its request ends; then the session with the oldest waiting request opens. A stub never
+decides, and a newly opened card arms afresh (5.5). `architect decided`: a single queue across
+sessions would let one request that the user wants to leave, or one stale card, block every
+other session, and would teach people to click through it.
 
 ### 5.5 When a decision counts
 
-All of these, checked by the controller before it calls `decideLocally`, for a pointer click, a
-key and an accessibility press alike:
+All of these, checked by the controller before it calls `decide`, on every path that can reach
+it:
 
 1. **The island is the user's.** It was opened by a click or the hot key, or a hover-opened or
    peeked island was claimed by a click on the card. This is the state in which the panel may
    take the keyboard today (K5); the buttons are drawn only then.
-2. **The card is armed.** The request at the head of the queue has been on screen in the
-   expanded list view, with its buttons at the same frame, for `Motion.approvalArm` (1.0 s). The
-   clock restarts when the request changes, when the island opens or is claimed, when the card's
-   frame moves (a notice appears above it), and when the list view returns from settings, the
-   finder or New Task. Until then the buttons are drawn at 40 % and are not targets, as a dimmed
-   switch is not.
-3. **The act is explicit and single.** A click on the button itself, or the chord. A click with
-   a count above one does nothing; a key repeat does nothing.
-4. **The id is still waiting.** The target and the key act on the request id the card was armed
-   for; the coordinator refuses any other.
+2. **The card is armed.** The open card's request has been on screen in the expanded list view,
+   with its buttons at the same frame, for `Motion.approvalArm` (1.0 s). The clock restarts when
+   the open card's request changes (answered, ended, or another session's stub was clicked),
+   when the island opens or is claimed, when the card's frame moves (a notice appears above
+   it), and when the list view returns from settings, the finder or New Task. Until then the
+   buttons are drawn at 40 % and are not targets, as a dimmed switch is not.
+3. **The input is one of three kinds, and the check is told which.** A pointer click on the
+   button itself; the chord for that button; or an accessibility press of the button. Nothing
+   else can decide: the approval targets are never members of `keyRows()`
+   (`IslandController.swift:1728-1745`), so plain Return, Space and the digit keys, which act on
+   the highlighted or hovered row (`:1774-1787`), cannot reach them even with the pointer
+   resting on Allow. A click with a count above one does nothing; a key repeat does nothing.
+4. **The decision is bound to the request id the card was armed for.** The target, the chord and
+   the press all carry that id; the coordinator refuses an id that is not waiting locally.
+5. **For the chord only: the user has touched the island since it opened.** Command-Return and
+   Command-D are accepted only after the pointer has moved inside the island or a click has
+   landed in it during this open. A hot-key open followed straight away by the chord does
+   nothing, however long the card has been armed.
 
 Keys, only while the island holds the keyboard and the list view is showing:
 
 | Key | Does |
 |---|---|
-| Command-Return | Allow the card's request |
-| Command-D | Deny the card's request |
-| Return, digits, arrows, Delete, Esc, Command-F | What they do today. Return on a highlighted row still jumps to its terminal; Esc closes the island and decides nothing. |
+| Command-Return | Allow the open card's request (rules 1 to 5) |
+| Command-D | Deny the open card's request (rules 1 to 5) |
+| Return, Space, digits, arrows, Delete, Esc, Command-F | What they do today. Return on a highlighted row still jumps to its terminal; Esc closes the island and decides nothing. |
 
-The global hot keys (open the island; jump to the next waiting session) decide nothing. Opening
-with the hot key and then pressing Command-Return is two presses a second apart at least.
+The global hot keys (open the island; jump to the next waiting session) decide nothing.
 
 A hover or a peek shows the card without buttons. In a peek the band beside the notch reads
 "Click to answer", and a click anywhere on the peek opens the island as the user's (today a
 click on a peek's row jumps; for a session with a waiting card it opens instead). In a
 hover-opened island the card's foot reads "Click to answer" and the card is the target.
 
-A list row clicked within the existing 0.25 s guard of the card appearing, disappearing or
-changing height does nothing, because the list has just moved under the pointer.
+A list row clicked within the existing 0.25 s guard of the card or the stubs appearing,
+disappearing or changing height does nothing, because the list has just moved under the pointer.
 
-`architect decided`: one second, for pointer and keys alike. It is the time to read one line,
-the request has usually been waiting longer than that already, and one rule is easier to test
-and to review than a rule per input. `architect decided`: user-opened only, at the cost of one
-more click from a hover or a peek. It is the same condition that already gates the keyboard, so
-the Safety rule can be one sentence.
+`architect decided`: one second, for every input kind. It is the time to read one line, the
+request has usually been waiting longer than that already, and one rule is easier to test and to
+review than a rule per input. `architect decided`: user-opened only, at the cost of one more
+click from a hover or a peek. It is the same condition that already gates the keyboard.
+Decided in review: rule 5. Its cost is that someone who uses no pointer at all cannot use the
+chords; they press the buttons through VoiceOver, which rule 3 allows (5.10).
 
 ### 5.6 After a decision
 
@@ -322,12 +376,18 @@ the Safety rule can be one sentence.
 |---|---|---|
 | Wait before the request goes back unanswered | 300 s | 120 s |
 | The terminal's own prompt while Bellhop waits | Visible and usable; first answer wins | Hidden ("Running hook") |
-| Answered in the terminal | The hook is not told. The card stays until the session's next event (5.2), and its answer is ignored | Not possible while held |
-| "Answer in Terminal" and a click on the session's row | Jumps to the terminal. The request keeps waiting, so either place can still answer | Hands the request back first (no decision; Codex's prompt returns within 1 s), then jumps |
+| Answered in the terminal | The hook is not told. The card stays until the session's next event (5.2) or until it is handed back; its answer would be ignored | Not possible while held |
+| "Answer in Terminal", and a click on the session's row | Hands back every waiting request of that session (no decision, the cards leave), then jumps. Claude's prompt was up all along (F2) | The same. Codex's prompt returns within 1 s (F3) |
 | Presence returning | Nothing | Closes the phone channel; the card stays if the switch is on |
 | At the hook's timeout | The hook's own alarm exits silently; the prompt is still up | SIGKILL, then Codex's prompt |
 | Output | Bare `allow`; `deny` with a message | The same, the only shape Codex accepts |
 | Settings copy | "Applies to sessions started from now on." | The same, and "While a request waits here, Codex hides its own prompt for up to 2 minutes." |
+
+Going to the terminal always hands the session's requests back, for both agents. `architect
+decided` (after review): for Codex it is needed, because its prompt is hidden until the hook
+ends. For Claude it is safe, because its prompt never left, and it gives every card a way out
+that is not a decision: a stale card, or one the user would rather read in the terminal, is
+dismissed without Allow or Deny and never stands in front of another session.
 
 `architect decided`: the Codex switch is offered, off by default, with that sentence on the page
 and the hand-back on the card. The cost is real, but it is the user's to choose, it is stated
@@ -410,19 +470,20 @@ it; for Claude it does not prove the harness used it (risk 2).
 ### 5.10 VoiceOver and keyboard-only use
 
 - The card is one accessibility group: "Permission request. `<session title>`, `<harness>`.
-  Allow `<tool>`? In `<cwd>`.", then the detail as text that reads every row, with the escapes
-  spoken as written.
+  Allow `<tool>`? In `<cwd>`.", then the detail as text that reads every row, each escape
+  spoken as "escaped character" and its code.
 - Deny and Allow are buttons labelled with their request: "Allow Bash, `<first row>`". They are
   new elements for each request, so the VoiceOver cursor cannot stay on a button while the
   request behind it changes.
 - When the card's request changes, VoiceOver focus moves to the card's text (the existing
   `MovesVoiceOverHere`) and the change is announced.
-- An accessibility press of Allow or Deny goes through the same four checks as a click (5.5).
-  This is the one place a target does not take K7's exemption. While unarmed the buttons carry
-  the disabled trait.
-- "Click to answer" is a button; pressing it claims the island.
-- Everything the pointer can do has a key: the hot key opens, Command-Return and Command-D
-  decide, a highlighted row's Return goes to the terminal.
+- An accessibility press of Allow or Deny is one of the three input kinds and goes through
+  rules 1 to 4 of 5.5. This is the one place a target does not take K7's exemption. While
+  unarmed the buttons carry the disabled trait.
+- "Click to answer", a stub and "Answer in Terminal" are buttons.
+- The chords need the pointer to have moved or clicked in the island (5.5 rule 5), so someone who
+  uses no pointer decides by pressing the buttons through VoiceOver, not by the chords. The hot
+  key still opens the island and a highlighted row's Return still goes to the terminal.
 - Reduce Motion: arming changes opacity with no animation. Increase Contrast: the `Theme`
   levels already switch.
 - A long request read aloud can outlast Codex's 120 s. The request then returns to Codex's own
@@ -436,14 +497,14 @@ Each is `architect decided`.
 |---|---|---|
 | L1 | Off by default, per agent, on the Hooks page; on asks first. | D1; 5.8. |
 | L2 | Decisions only in an island the user opened; a hover or a peek shows the card without buttons. | T4. The condition already exists for the keyboard (K5). |
-| L3 | A one-second arming delay per request, for clicks, keys and accessibility presses. | T3, T9. |
-| L4 | The card draws the whole request; what does not fit can be denied, not allowed. | T7; D1's "shows the exact command". |
+| L3 | A one-second arming delay per request, for every input kind; the decision is bound to the id that was armed. | T3, T9. |
+| L4 | The card draws the whole request; what does not fit whole inside its box, by measured width, can be denied, not allowed. | T7; D1's "shows the exact command". |
 | L5 | Everything that says what is allowed comes from the waiter's request line; the store supplies only the title and the mark. | T1: the event socket is not authenticated, and a decision must match what its own connection asked. |
 | L6 | A request is offered only for a live session of that agent. | T1, and a card needs a session to name. |
 | L7 | Shell commands, MCP tools and files outside the project are approvable locally. | 5.3. |
 | L8 | A pinned card above the list, not a row that grows. | K8: rows are frozen under the pointer. A fixed place also makes arming a statement about one frame. |
-| L9 | One card, oldest first, no skipping. | A second control that changes which request the buttons mean is another way to swap a request under the pointer. The terminal (and for Codex, the hand-back) is the way round a request you want to leave. First follow-up if the owner finds the queue in the way. |
-| L10 | Command-Return and Command-D. | T8. |
+| L9 | One open card; a queue per session, oldest first within it; other sessions as stubs the user opens. | 5.4. A single queue lets one request block every session. Opening another card is not a decision and re-arms. |
+| L10 | Command-Return and Command-D, only after the pointer has moved or clicked in the island; plain Return never. | T8; 5.5 rules 3 and 5. |
 | L11 | "Deny" and "Allow". | The hooks' own words and the roadmap's; Deny sits left, Allow at the trailing edge as the primary button, as the kit's confirm lines do. |
 | L12 | One neutral deny message for both channels. | 5.6; no third reply line on a protocol that is exact bytes. |
 | L13 | After a decision the store is told, by tool name and age. | 5.6. |
@@ -451,14 +512,18 @@ Each is `architect decided`.
 | L15 | `ApprovalHooks.sync` owns the waiter entry for both features. | Otherwise turning phone approval off would remove the entry local approval needs. |
 | L16 | New audit events, same file and narrowing. | 5.9. |
 | L17 | No auto-highlight, no auto-open and no sound of its own. | The existing peek, dot and sound already announce a waiting request. |
+| L18 | Going to the terminal hands the session's requests back, for both agents. | 5.7. |
+| L19 | An allowlist of characters, escape chips for the rest, rows forced left to right. | T7. A list of bad characters is never complete; a list of good ones is. |
+| L20 | Every input key is printed, except `description` on a known tool. | T7: a flag the card leaves out is a flag the user did not approve. |
 
 ## 6. Mock-ups
 
 ASCII at the island's proportions (560 pt wide). Everything is a `Theme` grey on black: titles
 `text1`, activity `text2`, meta and hints `text3`; the card is a raised group (`fillRaised`), the
 detail box is the black surface inside it, Deny is a `fillControl` button and Allow the kit's
-small primary button (white, black text). The only hue is the amber state dot on the harness
-mark, written `(*)`, and the header's needs-you dot. Builders' snapshots replace these.
+small primary button (white, black text). An escape is a key-cap chip, written `[u+200B]` here.
+The only hue is the amber state dot on the harness mark, written `(*)`, and the header's
+needs-you dot. Builders' snapshots replace these.
 
 **M1. The card, armed, in an island the user opened.**
 
@@ -547,17 +612,31 @@ the height.
 |  |  +----------------------------------------------------------------+  |  |
 |  |  | Sources/Bellhop/Motion.swift                                   |  |  |
 |  |  | - static let dwell: TimeInterval = 0.12                        |  |  |
-|  |  | + static let dwell: TimeInterval = 0.08\u{200B}                |  |  |
+|  |  | + static let dwell: TimeInterval = 0.08[u+200B]                |  |  |
 |  |  +----------------------------------------------------------------+  |  |
 ```
 
-**M7. Two waiting.** The count sits with the time; the second arms after the first is answered.
+**M7. Two in this session, and two other sessions waiting.** The count is this session's. Each
+stub opens its session's card, which then arms afresh.
 
 ```
+|  +----------------------------------------------------------------------+  |
 |  | [C](*)  Fix flaky retry test   Claude Code . bellhop    1 of 2 . 12s |  |
+|  |         Allow Bash?                                                  |  |
+|  |         in ~/Projects/bellhop                                        |  |
+|  |  +----------------------------------------------------------------+  |  |
+|  |  | npm test -- --filter RetryPolicy                               |  |  |
+|  |  +----------------------------------------------------------------+  |  |
+|  |  Answer in Terminal ->                    [ Deny ⌘D ]  [ Allow ⌘↩ ]  |  |
+|  +----------------------------------------------------------------------+  |
+|  [X](*)  Notch hover feels slow        Allow shell?                31s  >  |
+|  [C](*)  Landing page hero animation   Allow Edit?                  4s  >  |
+|                                                                            |
+|  Needs you  3                                                              |
 ```
 
-**M8. Codex.** The same card; the link hands the request back before it jumps.
+**M8. Codex.** The same card. For both agents the link hands the session's requests back, then
+jumps.
 
 ```
 |  | [X](*)  Notch hover feels slow   Codex CLI . gpt-6.2-sol         31s |  |
@@ -632,14 +711,15 @@ Names and shapes the packages build against. Bodies are the builders'.
 
 | Owner | Interface |
 |---|---|
-| WP-A1 | `struct ApprovalDetail { let question: String; let directory: [String]; let rows: [String]; let complete: Bool }` with `static func render(tool:input:cwd:oversize:) -> ApprovalDetail`, `static let columns`, `static let maxRows`. |
+| WP-A1 | `struct ApprovalDetail { let question: [Run]; let directory: [[Run]]; let rows: [[Run]]; let complete: Bool }`, where `enum Run { case text(String), escape(UInt32) }`; `static func render(tool:input:cwd:oversize:) -> ApprovalDetail`; `static let font`, `static let boxWidth`, `static let maxRows`; `static func width(of: [Run]) -> CGFloat` (Core Text, the same call the view's layout test uses). |
 | WP-A1 | `struct LocalRequest: Identifiable, Equatable { id (the request id), agent, sessionID, agentID?, tool, cwd, detail, offeredAt; var canAllow: Bool }`. |
 | WP-A1 | `enum LocalApprovalRules { static let excludedTools; static let sessionCap = 4; static func refusal(tool:sessionKnown:waitingInSession:) -> String? }` (the audit reason, or nil when offered). |
-| WP-A1 | `struct ApprovalArming` : pure; `mutating func shown(id:frame:at:)`, `func isArmed(id:at:) -> Bool`, `static let delay`. |
-| WP-A1 | `struct LocalApprovals { var requests: () -> [LocalRequest]; var decide: (String, ReplyDecision) -> Bool; var handBack: (String) -> Void }` : the seam the island holds. Default: no requests, refuses everything. |
-| WP-A2 | On `ApprovalCoordinator`: init gains `local: (String) -> Bool`, `sessionKnown: (String, String) -> Bool`, `onLocalChange: ([LocalRequest]) -> Void`, `onLocalDecision: (LocalRequest, ReplyDecision) -> Void`, each with a default that leaves today's behaviour. `var localRequests`, `func decideLocally(_:_:) -> Bool`, `func handBack(_:)`, `func localSettingChanged()`, `func sessionMoved(agent:sessionID:agentID:event:tool:input:)`. |
+| WP-A1 | `enum ApprovalInput { case buttonClick, chord, accessibilityPress }`; `struct ApprovalArming` : pure; `mutating func shown(id:frame:at:)`, `mutating func touched(at:)`, `mutating func opened(at:)`, `func permits(id:input:at:) -> Bool`, `static let delay`. |
+| WP-A1 | `struct ApprovalQueues` : pure; from `[LocalRequest]` and the session the user last opened, the open card, its position in its session's queue and the stubs. |
+| WP-A1 | `struct LocalApprovals { var requests: () -> [LocalRequest]; var decide: (String, ReplyDecision) -> Bool; var handBack: (String) -> Void }` (`handBack` takes a session id) : the seam the island holds. Default: no requests, refuses everything. |
+| WP-A2 | On `ApprovalCoordinator`: init gains `local: (String) -> Bool`, `sessionKnown: (String, String) -> Bool`, `onLocalChange: ([LocalRequest]) -> Void`, `onLocalDecision: (LocalRequest, ReplyDecision) -> Void`, each with a default that leaves today's behaviour. `var localRequests`, `func decideLocally(_:_:) -> Bool`, `func handBack(sessionID:)`, `func localSettingChanged()`, `func sessionMoved(agent:sessionID:agentID:event:tool:input:)`. |
 | WP-A4 | `SessionStore.permissionAnswered(sessionID:agentID:tool:)`. |
-| WP-A5 | `IslandController.approvals: LocalApprovals`, `func approvalsChanged()`; target `IslandTarget.approval(ApprovalAction)` with `.allow(id)`, `.deny(id)`, `.claim`, `.terminal(id)`; `KeyAction.allow`, `.deny`. |
+| WP-A5 | `IslandController.approvals: LocalApprovals`, `func approvalsChanged()`; target `IslandTarget.approval(ApprovalAction)` with `.allow(id)`, `.deny(id)`, `.claim`, `.terminal(sessionID)`, `.show(sessionID)`; `KeyAction.allow`, `.deny`. |
 | WP-A6 | `enum LocalApprovalSetting { static func isOn(_ agent:) ; static func set(_:agent:) }`; `struct ApprovalHooks { func sync(_ agent:, completion:) }` behind a protocol, taking "hooks on", "local on" and "phone on" as closures. |
 
 ## 8. Work packages
@@ -679,24 +759,45 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 | S8 | Claude: two tool calls that both need permission. Do both hooks run at once, and is a hook `allow` for the second honoured while the first's prompt is showing? | Recorded either way | None needed: the queue handles one or many. If the second is not honoured, 5.3 gains "one local request per session" |
 | S9 | Claude: a subagent's request. Does it carry `agent_id`, and is a hook `allow` honoured? | Both yes | Requests with an `agent_id` are not offered |
 | S10 | Codex: a hook that waits 20 s and then exits 0 with no output. Does Codex's prompt return within 1 s, as it did for an immediate exit? | Yes | The hand-back copy says how long it takes; the 120 s stands |
+| S11 | Codex: two tool calls in one turn that both need approval. Do two `PermissionRequest` hooks run at once or one after the other, and is each `allow` applied to its own call? | Recorded either way | None needed if they run in turn. If they run at once and an answer can land on the wrong call, 5.3 gains "one local request per Codex session" |
 
-### WP-A1: what a request shows (pure, new files only)
+### WP-A1: what a request shows (new files only)
 
 - **Owns:** new `Sources/Bellhop/LocalApproval.swift`, new
   `Tests/BellhopTests/LocalApprovalTests.swift`.
 - **Depends on:** nothing.
-- **Spec.** Sections 5.3, 5.4 and the arming rule of 5.5, as the pure types of section 7. No
-  I/O, no `UserDefaults`, no view. `render` never throws and never drops text: input it cannot
-  read as the known shape of its tool falls back to the JSON form.
-- **Tests.** One case per tool family in 5.4's table, positive and malformed. A shell command
-  with a second line, a 500-space run before a tail, a tab, an ESC, a right-to-left override, a
-  zero-width space and a U+2028: each appears, escaped where 5.4 says, and the tail is in the
-  rows. `description` is absent for `Bash` and present for an unknown tool. Wrapping: 72 ASCII
-  characters are one row, 73 are two; a non-ASCII character counts two; `columns` times the mono
-  font's advance fits the box width. `complete` is false at 21 rows, for an oversize request and
-  for a working directory longer than two lines, and true at 20. `refusal` for each rule of 5.3
-  and for the fifth request of a session. Arming: not armed before the delay, armed at it, and
-  restarted by a new id, a moved frame and a re-show.
+- **Spec.** Sections 5.3, 5.4 and rules 2 to 5 of 5.5, as the types of section 7. No I/O, no
+  `UserDefaults`, no view; the only system call is Core Text measurement in `ApprovalDetail.font`.
+  `render` never throws and never drops a field: input it cannot read as the known shape of its
+  tool falls back to the escaped JSON form.
+- **Tests.**
+  - One case per tool family in 5.4's table, positive and malformed. For every known tool an
+    extra, unknown key appears as `key: value`; `description` is absent for a known tool and
+    present for an unknown one.
+  - The allowlist, one case each, asserting an escape run and not text: ESC, CR, a tab, U+202E
+    and U+2066 (bidirectional), U+200B and U+200D, U+FE0F and U+E0100 (variation selectors),
+    U+034F, U+115F, U+1160, U+3164, U+FFA0, U+2800, U+00A0, U+2003, U+3000, U+2028, a curly
+    quote, an emoji, a Hebrew and an Arabic letter, and the third combining mark on one letter.
+    Kept as text: every printable ASCII character, `é` composed and as `e` plus one mark, a CJK
+    letter. A literal backslash-u sequence typed in ASCII stays text and is a different run from
+    an escape.
+  - Measured wrapping, with the real font: U+FDFD, U+12219 and U+1242B are escaped by the
+    allowlist; and when the same three are measured raw through `width(of:)` they are wider than
+    two cells (the review measured 5.2, 6.5 and 7.5), so the test would fail under a
+    count-the-characters rule. No row `render` returns measures wider than `boxWidth`, for a
+    corpus that includes long ASCII lines, CJK lines and lines of escapes. A row handed to the
+    completeness check wider than the box makes `complete` false. A 500-space run before a tail
+    keeps the tail in the rows.
+  - `complete` is false at 21 rows, for an oversize request and for a working directory longer
+    than two lines, and true at 20.
+  - `refusal` for each rule of 5.3 and for the fifth request of a session.
+  - Arming: refused before the delay and permitted at it; restarted by a new id, a moved frame
+    and a re-open; an id other than the armed one is refused; `chord` is refused until `touched`
+    and permitted after, and `opened` clears it; `buttonClick` and `accessibilityPress` do not
+    need `touched`.
+  - Queues: one session with two requests gives its older as the open card and "1 of 2"; two
+    sessions give the older head open and the other as a stub; choosing a stub's session opens
+    its head; when the open request ends, the oldest remaining head opens.
 - **Acceptance:** `scripts/test.sh unit --filter LocalApproval`.
 
 ### WP-A2: the shared waiter, the local channel, the end conditions, the audit events
@@ -715,11 +816,18 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     are refused and `finish` is not called.
   - Not offered: switch off, unknown session, each excluded tool, the fifth in a session; each
     ends unanswered with its audit reason.
-  - Both channels: a local decision ends the phone entry (a later valid reply gets no decision
-    and one `late` acknowledgement); a phone reply removes the local request; each of pause,
-    unpair, a changed record, a stream failure, a failed publish and a flood leaves a locally
-    held waiter waiting and ends one that is not; the local switch going off leaves a phone-held
-    waiter waiting.
+  - Both channels: a phone reply removes the local request; each of pause, unpair, a changed
+    record, a stream failure, a failed publish and a flood leaves a locally held waiter waiting
+    and ends one that is not; the local switch going off leaves a phone-held waiter waiting.
+  - **A reply after the phone channel closed, one test per close path**, each with a waiter the
+    island still holds and each sending a valid signed `allow` afterwards: a card answer (allow
+    and deny), a hand-back, each end condition of 5.2, expiry, a pause, Codex's presence return
+    and a failed publish. In every one the reply reaches no `finish`, the local request is
+    unchanged or already gone, and exactly one `late` acknowledgement is published. After an
+    unpair, a changed record, a flood and a stream failure the reply is not read at all and
+    nothing is decided.
+  - Hand-back: `handBack(sessionID:)` ends every waiting request of that session, Claude and
+    Codex, with `local_answer` and `handed_back`, and none of another session.
   - End conditions, for a Claude and a Codex request each: every event of 5.2 ends the right
     request once with `local_answer` and its reason; an event for another session, another
     subagent or another tool ends nothing; with two requests for one tool the matching input is
@@ -734,16 +842,21 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 
 ### WP-A3: the hook's wording
 
-- **Owns:** `Sources/BellhopHook/Await.swift`, `Sources/BellhopHook/CodexInstaller.swift`,
-  `scripts/test-hook.sh`, and the deny constant in `Tests/BellhopTests/ApprovalEndToEndTests.swift`.
+- **Owns:** `Sources/BellhopHook/Await.swift`, `Sources/BellhopHook/Installer.swift`,
+  `Sources/BellhopHook/CodexInstaller.swift`, `scripts/test-hook.sh`, and the deny constant in
+  `Tests/BellhopTests/ApprovalEndToEndTests.swift`.
 - **Depends on:** nothing.
-- **Spec.** The deny message reads "Denied in Bellhop". The two lines `approve-install codex`
-  prints say "approval hook", not "phone approval hook". Nothing else in the waiter or the
-  installers changes: not the peer check, the reply rule, the alarms or the timeouts.
+- **Spec.** The deny message reads "Denied in Bellhop" (`Await.swift:13`). Every printed line
+  that says "phone approval hook" says "approval hook": `Installer.swift:525`, `:526` and `:546`
+  (two strings on that line), and `CodexInstaller.swift:268`, `:284`, `:288`, `:299`, `:302`,
+  `:305` and `:307`. Nothing else in the waiter or the installers changes: not the peer check,
+  the reply rule, the alarms, the timeouts or any exit code.
 - **Tests.** `scripts/test-hook.sh`: the exact new deny JSON for `await` and `codex-await`; every
   existing "no answer" mode still prints nothing; `approve-install` still writes `timeout` 320
-  and 140 and leaves the fast-path entries byte-identical; with `BELLHOP_AWAIT_ALARM` shortened,
-  a waiter the fake app never answers exits 0 with empty output for both agents.
+  and 140 and leaves the fast-path entries byte-identical; the exit codes of `approve-install`
+  and `approve-uninstall` for both agents are unchanged; no line either command prints contains
+  "phone"; with `BELLHOP_AWAIT_ALARM` shortened, a waiter the fake app never answers exits 0
+  with empty output for both agents.
 - **Acceptance:** `swift build --product bellhop-hook && scripts/test-hook.sh`, and
   `scripts/test.sh unit --filter ApprovalEndToEnd`.
 
@@ -761,7 +874,8 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
   or a plan is never dropped; a later `PostToolUse` for the same call changes nothing further; a
   later `permission_prompt` notification raises the row again. Claude and Codex fixtures (Codex
   from `CodexPermissionMatchTests`' builders).
-- **Acceptance:** `scripts/test.sh unit --filter 'PermissionAnswered|CodexPermissionMatch|Attention|SessionTests'`.
+- **Acceptance:** `scripts/test.sh unit --filter 'PermissionAnswered|CodexPermissionMatchTests|AttentionTests|ReducerTests|StoreTests'`
+  (the suites of `SessionTests.swift` and `StoreTests.swift` are `ReducerTests` and `StoreTests`).
 
 ### WP-A5: the card in the island
 
@@ -773,37 +887,59 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
   new `Tests/BellhopTests/ApprovalCardTests.swift`, `docs/screens/17-approval-*.png`.
 - **Depends on:** A1.
 - **Spec.** Sections 5.4 (the view), 5.5, 5.7's island column, 5.10 and mock-ups M1 to M9.
-  - The card sits between the status notices and the list, outside the scrolling list, and its
-    height is one function in `Metrics` used by the view, the panel frame and the list's maximum.
-    It is not drawn in settings, the finder or New Task.
-  - The controller holds `approvals` and shows the head of `requests()`. It tracks whether the
-    island is the user's, feeds `ApprovalArming`, and runs one timer to redraw when the card
-    arms.
-  - `.approval(.allow)` and `.deny` call `decide` only after the four checks of 5.5, on every
-    path into `perform`, the accessibility action included. `.claim` promotes a hover-opened
-    island as opening settings does today (`IslandController.swift:1595`). `.terminal` jumps, and
-    for a Codex session hands back first. A click on a Codex session's row with a waiting card
-    does the same.
+  - The card and its stubs sit between the status notices and the list, outside the scrolling
+    list, and their height is one function in `Metrics` used by the view, the panel frame and
+    the list's maximum. They are not drawn in settings, the finder or New Task.
+  - The view draws each row from the runs A1 produced, with `ApprovalDetail.font`, one line per
+    row, forced left to right, with no wrapping and no truncation of its own; an escape is a
+    chip. A test lays out sample rows in the view and checks none is wider than the box.
+  - The controller holds `approvals`, asks `ApprovalQueues` which card is open, tracks whether
+    the island is the user's, feeds `ApprovalArming` (shown, touched, opened), and runs one
+    timer to redraw when the card arms.
+  - `.approval(.allow)` and `.deny` call `decide` only through `ApprovalArming.permits`, which
+    is passed the input kind: a click routed to the button, the chord, or the accessibility
+    action. There is no other caller. **The approval targets are never added to `keyRows()`**,
+    so `handle(.activate)`, `.space` and `.jumpIndex` cannot perform them whatever `ui.hovered`
+    is. `.claim` promotes a hover-opened island as opening settings does today
+    (`IslandController.swift:1595`). `.show` opens another session's card. `.terminal`, and a
+    click on a row whose session has a waiting request, call `handBack` for that session and
+    then jump, for both agents.
   - Keys: `KeyPolicy.action` maps Command-Return and Command-D; nothing else changes meaning.
+    The controller records "touched" when the pointer moves inside the island or a click lands
+    in it, and clears it on every open.
   - The peek for a session with a card: the band's hint, and the whole peek opens.
   - Snapshots: one per mock-up M1 to M9, plus a long session title, a real notch fixture, the
     menu-bar presentation (#42) and Increase Contrast for M1. No provider logos.
 - **Tests.**
   - Policy (pure): Allow and Deny each perform only when user-opened and armed; not in a
-    hover-opened island, a peek, the first second, after the request changed, after the frame
-    moved, on a second click, on a key repeat, or for an id that is not the card's; a list row
-    clicked inside the guard after the card's height changed does nothing.
+    hover-opened island, a peek, the first second, after the request changed, after a stub was
+    opened, after the frame moved, on a second click, on a key repeat, or for an id that is not
+    the card's; a list row clicked inside the guard after the card's or the stubs' height
+    changed does nothing.
+  - **Plain Return cannot press a button.** With the island user-opened, the card armed and the
+    pointer resting on Allow (`ui.hovered` is the allow target): Return, keypad Enter, Space and
+    each digit call `decide` zero times. The same on Deny. `keyRows()` contains no approval
+    target in any state, including the finder.
   - Keys: Command-Return and Command-D map to allow and deny; Return, Command-Delete, Option- and
-    Control-Return, digits and letters do not; neither acts while the panel is not key, while
-    settings, the finder or New Task is open, or while a text field has focus.
+    Control-Return, digits and letters do not; neither chord acts while the panel is not key,
+    while settings, the finder or New Task is open, or while a text field has focus.
+  - **The chord needs a touch.** Hot key, wait past the arming delay, Command-Return: `decide` is
+    not called. After a pointer move inside the island, or a click in it, the same chord calls
+    it once. Closing and opening again with the hot key clears the touch. A pointer that was
+    already over the island when it opened and has not moved does not count.
   - Controller, with a fake `LocalApprovals`: a decision calls `decide` once with the card's id;
-    a refused `decide` leaves the card; "Click to answer" claims and does not decide; the
-    accessibility action is refused while unarmed; Codex row click and "Answer in Terminal" call
-    `handBack` then jump, Claude's only jump; no card and no change in behaviour when `requests`
-    is empty (the default seam), which every existing island test exercises.
-  - Layout: the card's height for 1, 3 and 20 rows and for the too-long form; the panel frame
-    and hit targets agree with it.
-- **Acceptance:** `scripts/test.sh unit --filter 'ClickPolicy|KeyPolicy|ControllerKeyboard|ApprovalCard|PanelGeometry|RowLayout'`;
+    a refused `decide` leaves the card; "Click to answer" claims and does not decide; a stub
+    opens its session's card and does not decide; the accessibility action is refused while
+    unarmed and accepted when armed without a touch; "Answer in Terminal" and a row click call
+    `handBack` with the session id and then jump, for a Claude and a Codex session; no card and
+    no change in behaviour when `requests` is empty (the default seam), which every existing
+    island test exercises.
+  - Layout: the card's height for 1, 3 and 20 rows, for the too-long form and with 0, 1 and 3
+    stubs; the panel frame and hit targets agree with it.
+- **Acceptance:** `scripts/test.sh unit --filter 'ClickPolicyTests|KeyPolicyTests|ControllerKeyboardTests|SessionFinderKeyboardTests|ApprovalCard|PanelGeometryTests|MetaPlanTests|RowMeasureTests|ViewModelTests|Peek'`
+  (`Peek` matches the peek suites: `PeekClockTests`, `PeekUrgencyTests`, `PeekFuseTests`,
+  `PeekFreshnessTests`, `ReconcilePeekTests`, `JumpRecoveryPeekTests`, `PeekFuseScheduleTests`,
+  `RemovePeekTests`; `RowLayoutTests.swift` holds `MetaPlanTests` and `RowMeasureTests`);
   then the `bellhop-snapshots` skill: render with `Bellhop --snapshot <dir>`, open every new and
   changed shot, and say what each shows.
 
@@ -823,13 +959,13 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
   The second group on the Hooks page, its confirm line with the click guard the hook question
   has, the arrows reaching the new rows, and the page's height for every state with no clipped
   footer. Turning an agent's hooks off or on calls `sync`.
-- **Tests.** Off by default and after an upgrade with no stored value. On: confirm, save, sync;
-  a non-zero exit writes it back off and shows the failed row; a Cancel and a click inside the
-  guard never write it on. Off: saved before the sync runs. With the agent's hooks off the switch is not a target.
-  `sync` installs when hooks are on and local or phone is on, and uninstalls otherwise (all eight
-  combinations). Codex's untrusted exit shows Repair. Tests run under `BELLHOP_HOME` and a
-  private defaults suite and never touch the real config.
-- **Acceptance:** `scripts/test.sh unit --filter 'LocalApprovalSettings|SettingsMenuView|SystemSettings|SettingsClickGuard|SettingsModel'`;
+- **Tests.** Off by default and after an upgrade with no stored value. On: confirm, save, sync; a
+  non-zero exit writes it back off and shows the failed row; a Cancel and a click inside the
+  guard never write it on. Off: saved before the sync runs. With the agent's hooks off the switch
+  is not a target. `sync` installs when hooks are on and local or phone is on, and uninstalls
+  otherwise (all eight combinations). Codex's untrusted exit shows Repair. Tests run under
+  `BELLHOP_HOME` and a private defaults suite and never touch the real config.
+- **Acceptance:** `scripts/test.sh unit --filter 'LocalApprovalSettings|SettingsHooksTests|HookRowTests|HooksSummaryTests|TurnOffPromptTests|SettingsClickPolicyTests|SettingsClickGuardTests|SettingsKeyRowsTests|SettingsMenuControllerTests|SettingsMenuDrawingTests|SettingsRowsTests|SettingsMetricsTests'`;
   the Hooks shots rendered and looked at;
   `rg -n "UserDefaults" Sources/Bellhop/Relay*.swift Sources/Bellhop/Phone*.swift Sources/Bellhop/Approval*.swift Sources/Bellhop/DecisionServer.swift`
   prints nothing.
@@ -848,24 +984,30 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 - **Tests** (`ApprovalEndToEndTests`: the real `bellhop-hook` against the real `DecisionServer`
   built by `makeApprovalPath`, temp homes, `BELLHOP_AWAIT_ALARM` shortened). For `await` and
   `codex-await` each: local allow prints the exact allow JSON; local deny the exact deny JSON;
-  hand-back, each end condition, expiry, the switch going off and the app side stopping each
-  print nothing and exit 0; with the switch off and no pairing the hook cannot connect; an
-  excluded tool and an unknown session print nothing; the store is told after a decision and not
-  after any other end; with both channels on, the first decision wins and the hook prints once.
+  hand-back (for both agents), each end condition, expiry, the switch going off and the app side
+  stopping each print nothing and exit 0; a request that cannot be allowed prints nothing when
+  allow is tried and the deny JSON when denied; with the switch off and no pairing the hook
+  cannot connect; an excluded tool and an unknown session print nothing; the store is told after
+  a decision and not after any other end; with both channels on, the first decision wins and the
+  hook prints once.
 - **Acceptance:** `scripts/test.sh unit --filter ApprovalEndToEnd`, then the full
   `scripts/test.sh` twice (A2 and A5 touch timing) and `scripts/gate.sh`.
 
 ### After the last package
 
 One Opus reviewer who built none of it gets the diff, this plan and the playbook, with a security
-brief: try to get `allow` to a hook without a click on Allow or Command-Return in a user-opened,
-armed island; try through a hover, a peek, a double-click, a held key, the accessibility action,
-a request that changed, a card that moved, a stale id, an oversize or too-long request, an
-excluded tool and a switch that is off; try to make the card show anything its own connection did
-not send, or hide anything it did; try to make the app write anything to `decide.sock` but the
-two lines; try to get a command, a path or a title into the audit log; try to end the wrong
-waiter, or the right one twice; and check that with both switches off nothing listens and every
-existing test passes unchanged. No high finding may be open at merge (D1).
+brief: try to get `allow` to a hook without a click on Allow, an accessibility press of it, or
+Command-Return after a touch, in a user-opened, armed island; try through a hover, a peek, a
+double-click, a held key, plain Return or Space with the pointer on Allow, the hot key followed
+by the chord, a stub, a request that changed, a card that moved, a stale id, an oversize or
+too-long request, an excluded tool and a switch that is off; try to get a phone reply accepted
+after any close of the phone channel; try to make the card show anything its own connection did
+not send, or hide anything it did: a field left off, a character that draws blank, wide, right to
+left or outside the box, a literal that looks like an escape; try to make the app write anything
+to `decide.sock` but the two lines; try to get a command, a path or a title into the audit log;
+try to end the wrong waiter, or the right one twice; and check that with both switches off
+nothing listens and every existing test passes unchanged. No high finding may be open at merge
+(D1).
 
 ## 9. Test plan
 
@@ -877,13 +1019,16 @@ existing test passes unchanged. No high finding may be open at merge (D1).
 | Claude, Deny | Click and Command-D each send `deny` with "Denied in Bellhop" | The same refusals |
 | Claude, no decision | Each end condition, expiry, the hook leaving, the switch off: empty output, exit 0 | An event for another session or tool ends nothing |
 | Codex, Allow and Deny | The same through `codex-await`, bare shape only | No `updatedInput`, `updatedPermissions` or `interrupt` is ever written (the server has only two lines) |
-| Codex, hand back | Row click and "Answer in Terminal" end the request unanswered, then jump | Claude's row click does not end its request |
+| Hand back, both agents | Row click and "Answer in Terminal" end that session's requests unanswered, then jump | Another session's requests are untouched |
+| Queues | One open card; a stub per other session; a stub opens its card | A stub never decides; a newly opened card is unarmed |
 | Codex, presence | Away to present closes the phone channel | An island-held Codex waiter stays; a Claude waiter is untouched |
-| Both channels | Local first: the phone reply is `late`. Phone first: the card leaves | Closing one channel does not end the other |
+| Both channels | Local first: the phone reply is `late`. Phone first: the card leaves | Closing one channel does not end the other; a valid reply after each close path of the phone channel decides nothing and is acknowledged `late` once |
 | Not offered | Each rule of 5.3, with its audit reason | A request for an agent whose switch is off never reaches the island |
-| The card | Each tool family, 1 to 20 rows, escapes, the queue count | 21 rows, oversize and a long directory offer no Allow |
+| The card | Each tool family, every unused key printed, 1 to 20 rows, the queue count | 21 rows, oversize, a long directory and any row measured wider than the box offer no Allow |
+| Characters | Printable ASCII, left-to-right letters and digits, up to two combining marks drawn as themselves | Every other scalar is an escape chip, the list in A1's tests included; U+FDFD, U+12219 and U+1242B cannot push text outside the box |
+| Keys | Command-Return and Command-D after a touch | Plain Return, Space and digits with the pointer on a button; the chord straight after a hot-key open; a held chord |
 | Hover and peek | "Click to answer" claims; the peek opens | No button target exists before the claim |
-| VoiceOver | Buttons named for the request; focus moves on change | An accessibility press while unarmed is refused |
+| VoiceOver | Buttons named for the request; focus moves on change; a press when armed decides without a pointer | An accessibility press while unarmed is refused |
 | The switch | Confirm, save, sync, on; off saves first | A failed sync writes it back off; Cancel, hooks off, the guard |
 | Hook entry | `sync` over all eight combinations; timeouts 320 and 140 | The fast-path entries are byte-identical; no entry without a switch |
 | Audit | Each new event and reason | No command, path or title in any line |
@@ -906,25 +1051,33 @@ on the exact head; the security review with no high finding.
 
 No test can show these, and each is unverified until done:
 
-1. Claude: switch on, new session, a Bash request. Open the island with the hot key, wait for the
-   buttons, Command-Return. The command runs and the pane says a hook allowed it.
+1. Claude: switch on, new session, a Bash request. Open the island with the hot key and press
+   Command-Return at once: nothing happens. Move the pointer onto the island, wait for the
+   buttons, Command-Return: the command runs and the pane says a hook allowed it.
 2. Claude: Deny from the island; the model is told "Denied in Bellhop".
 3. Claude: answer in the terminal while the card is up; the card leaves when the tool finishes.
-4. Codex: the same three, and "Answer in Terminal" brings Codex's prompt back within a second.
-5. Hover-open and a peek: no buttons until the card is clicked.
-6. VoiceOver: the card reads the whole command; Allow is refused in the first second; a second
-   request is announced.
-7. Switch off: a new session's requests show no card.
+   "Answer in Terminal" removes a card at once and Claude's prompt is still there.
+4. Codex: the same, and "Answer in Terminal" brings Codex's prompt back within a second.
+5. Hover-open and a peek: no buttons until the card is clicked. With the pointer resting on
+   Allow, plain Return does nothing.
+6. Two sessions asking at once: one card, one stub; the stub opens the other card.
+7. A command with a pasted right-to-left or zero-width character shows it as a chip.
+8. VoiceOver: the card reads the whole command; Allow is refused in the first second; a second
+   request is announced; a press of Allow works with no pointer.
+9. Switch off: a new session's requests show no card.
 
 ## 10. Risks
 
 | # | Risk | Handling |
 |---|---|---|
 | 1 | The coordinator is reviewed security code and A2 restructures it. | The defaults keep today's behaviour and every existing test must pass unchanged; the invariants of 5.1 each have a test; the security review reads A2 first. |
-| 2 | **A stale Claude card.** After a terminal Allow of a long command, the card stays until the command ends or 300 s pass. A click then sends an answer Claude ignores (F2), the card leaves, and the log holds a `local_decision` the harness never used. A Deny there does not stop the running command. | Stated in the README. The card cannot affect any other request. S7 checks the deny case. No hook event exists between the terminal answer and the tool's end, so there is nothing sooner to end it on. |
+| 2 | **A stale Claude card.** After a terminal Allow of a long command, the card stays until the command ends or 300 s pass. A click then sends an answer Claude ignores (F2), the card leaves, and the log holds a `local_decision` the harness never used. A Deny there does not stop the running command. | Stated in the README. "Answer in Terminal" dismisses it without a decision, and it does not stand in front of another session's request. The card cannot affect any other request. S7 checks the deny case. No hook event exists between the terminal answer and the tool's end, so there is nothing sooner to end it on. |
 | 3 | Codex hides its own prompt for up to 120 s while Bellhop holds a request; a user who did not see the island is stuck looking at "Running hook". | Off by default; stated beside the switch; the existing peek, dot and sound; one click hands back; quitting Bellhop hands back. |
 | 4 | An end condition ends the wrong one of two same-tool requests. | Fails towards the terminal either way (5.2). |
-| 5 | The arming second, or the extra click from a hover, feels slow. | One constant and one rule, both decided here on the safe side. Loosening either is a Safety change and the owner's. |
+| 5 | The arming second, the extra click from a hover, or the touch the chord needs, feels slow. | Each is decided here on the safe side. Loosening any is a Safety change and the owner's. |
+| 13 | Someone who uses neither a pointer nor VoiceOver cannot decide in the island: the chords need a pointer touch (5.5 rule 5). | Decided in review. The terminal still answers, and the hot key and Return still take them there. Named in the README. |
+| 14 | Commands with non-ASCII punctuation, emoji or right-to-left text show many escape chips and may not fit 20 rows. | They can still be denied or answered in the terminal, which draws them natively. An allowlist that is too small fails towards the terminal. |
+| 15 | The view draws a row differently from how A1 measured it (another font, a fallback face). | One font constant and one run type shared by both; A5's layout test measures drawn rows against the box. |
 | 6 | The waiter entry is removed by hand, or its session predates the switch: the switch reads On and no card appears. | The terminal still asks, so nothing is lost. The footer says "sessions started from now on". Off and on restores the entry. A status check for the entry is a follow-up. |
 | 7 | The card's height takes room from the list on a small or no-notch display. | The card is capped at 20 rows; A5 renders the menu-bar presentation and a long request. |
 | 8 | A VoiceOver user cannot hear a long request within Codex's 120 s. | The request returns to Codex's own prompt undecided. Stated in the README. |
@@ -935,12 +1088,12 @@ No test can show these, and each is unverified until done:
 
 ## 11. Open decisions
 
-Everything in section 5 is `architect decided` where marked. These two are not.
+Everything in section 5 is `architect decided` where marked.
 
 | # | Decision | Marked |
 |---|---|---|
 | H1 | The wording of the new `AGENTS.md` Safety rule (section 12). Safety rules change only with the owner, and this one defines what "explicit" means for every later change to this feature. | **needs Hunter**. Recommended: the text in section 12 as written. Until it is approved, A7 leaves `AGENTS.md` alone and the feature does not merge. |
-| H2 | Which release carries it. Roadmap D8 puts the pilot after 0.2.0 "with X1 in the build if it is ready"; the owner's rule holds 0.2.0 for the onboarding and install work. | **needs Hunter**. Recommended: not 0.2.0. Ship it in the release after, once the checks of 9.3 are done on the owner's Mac. |
+| H2 | Which release carries it. | **Decided by the host session (2026-12-08): it ships after 0.2.0.** That follows the owner's standing rule that 0.2.0 holds for the onboarding and install work. Cutting the release that carries it is still the owner's, after the checks of 9.3 on his Mac. |
 
 ## 12. The proposed `AGENTS.md` change
 
@@ -950,15 +1103,17 @@ Not applied by this plan's PR. WP-A7 applies it in the feature's PR once H1 is d
  - **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
    verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
 +- **Local approval is opt-in and never auto-allows.** Allow and Deny in the island are off by
-+  default, per agent. Bellhop sends `allow` to a hook only for a click on Allow or Command-Return,
-+  in an island the user opened by a click or the hot key, for a request whose tool, working
-+  directory and whole command or change have been on screen and unmoved for a second. No global
-+  shortcut, hover, peek, timer, rule, default or remembered answer ever decides, and an
-+  accessibility press gets no exemption. A request that cannot be shown in full can be denied,
-+  never allowed. Bellhop sends only the bare `allow` or `deny`: never `updatedInput`,
-+  `updatedPermissions` or `interrupt`. Every other end produces no decision and leaves the request
-+  with the agent's own prompt. Shell commands are approvable here because the person is at the
-+  Mac; they stay unapprovable from the phone.
++  default, per agent. Bellhop sends `allow` to a hook only for a click on Allow, an accessibility
++  press of it, or Command-Return after the pointer has moved or clicked inside the island, and
++  only in an island the user opened by a click or the hot key, for a request whose tool, working
++  directory and whole request as rendered have been on screen and unmoved for a second. The
++  decision is bound to the request id the card was armed for. Only allowlisted characters are
++  drawn as themselves; the rest are written as escapes, and a request that cannot be rendered
++  whole inside its box can be denied, never allowed. No global shortcut, plain Return, hover,
++  peek, timer, rule, default or remembered answer ever decides. Bellhop sends only the bare
++  `allow` or `deny`: never `updatedInput`, `updatedPermissions` or `interrupt`. Every other end
++  produces no decision and leaves the request with the agent's own prompt. Shell commands are
++  approvable here because the person is at the Mac; they stay unapprovable from the phone.
 ```
 
 ## 13. What this changes in the phone plans
@@ -977,6 +1132,8 @@ For the owner of relay R7 to fold into those documents; this plan edits neither.
 - **The deny message** is "Denied in Bellhop" for both (relay 3.7 step 6).
 - **The socket** listens while either feature is on (relay 3.7, 5.1.4 D2).
 - **The audit log** gains the events of 5.9, and `local_answer` gains a `reason` (relay 3.11).
-- **Acknowledgements are unchanged.** A request ended at the Mac is not announced to the phone;
-  a reply that arrives afterwards gets its one `late`, as today. Whether the phone page should be
-  told sooner stays R7-3's question.
+- **Every close of the phone channel consumes its entry** (5.1), including a pause and Codex's
+  presence return while the island still holds the waiter, so a later signed reply is `late`.
+- **Acknowledgements are otherwise unchanged.** A request ended at the Mac is not announced to
+  the phone; a reply that arrives afterwards gets its one `late`, as today. Whether the phone
+  page should be told sooner stays R7-3's question.
