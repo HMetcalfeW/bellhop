@@ -575,6 +575,13 @@ struct Shot: Sendable, CustomStringConvertible {
         return best
     }
 
+    /// The brightest channel of every pixel in `rect`, row by row.
+    nonisolated func brightness(in rect: CGRect) -> [Int] {
+        var all: [Int] = []
+        forEach(in: rect) { _, _, r, g, b in all.append(max(r, g, b)) }
+        return all
+    }
+
     nonisolated func darkest(in rect: CGRect) -> Int {
         var worst = 255
         forEach(in: rect) { _, _, r, g, b in worst = min(worst, r, g, b) }

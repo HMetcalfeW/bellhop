@@ -11,6 +11,7 @@ enum IslandTarget: Hashable {
     case agentTree(String)
     case agentNode(session: String, agent: String)
     case resume(String)    // history session id
+    case setup(SetupAction)  // a control of the first-run guide: Connect, Try Again, Repair, Details, Troubleshooting
     case showMore          // expands the history list
     case historyToggle     // shows or hides the history list
     case find
@@ -22,6 +23,7 @@ enum IslandTarget: Hashable {
     case resumeClosedSession  // reopens a live Codex row whose terminal is gone, in Terminal
     case automationSettings
     case dismissJumpRecovery
+    case notice(NoticeAction)  // the button on a status notice
 
     var isJumpRecoveryAction: Bool {
         self == .retryJump || self == .resumeClosedSession || self == .automationSettings || self == .dismissJumpRecovery
@@ -46,8 +48,8 @@ enum IslandTarget: Hashable {
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
-        case .jump, .resume, .showMore, .historyToggle, .dismiss, .agentTree, .agentNode: true
-        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask: false
+        case .jump, .resume, .setup, .showMore, .historyToggle, .dismiss, .agentTree, .agentNode: true
+        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice: false
         case .settings(let action): action.inList
         }
     }

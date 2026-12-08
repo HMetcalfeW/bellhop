@@ -24,6 +24,37 @@ import Testing
         #expect(store.sessions[agent.rawValue]?.phase == .idle)
     }
 
+    @Test(arguments: [false, true], ["SessionStart", "UserPromptSubmit"])
+    func deferredCodexRootAppliesItsTransitionAndAddsTheSessionBeforeItsFirstReceipt(replay: Bool, event: String) throws {
+        var work: [() -> Void] = []
+        let store = SessionStore(metadataWork: { work.append($0) }, metadataDelivery: { $0() },
+                                 scheduleRolloutFallback: { _ in })
+        store.codexHome = TestEnv.support
+        let root = "11111111-2222-3333-4444-555555555555"
+        let transcript = store.codexHome.appendingPathComponent("sessions/rollout-\(root).jsonl")
+        var callbacks: [String] = []
+        store.onTransition = { session, _ in
+            #expect(store.sessions[root]?.phase == session.phase)
+            callbacks.append("transition")
+        }
+        store.onAdd = { session in callbacks.append(session.id) }
+        store.onReceipt = { callbacks.append("receipt") }
+
+        let hook = agentEnvelope(event, session: root, agent: "codex", extra: ["transcript_path": transcript.path])
+        store.ingest(hook, replay: replay)
+        #expect(store.sessions.isEmpty)
+        #expect(store.liveHookAgents.isEmpty)
+        #expect(callbacks.isEmpty)
+        try #require(work.count == 1)
+
+        work.removeFirst()()
+        let expected: Phase = event == "SessionStart" ? .idle : .working
+        #expect(store.sessions[root]?.phase == expected)
+        let liveCallbacks = (expected == .working ? ["transition"] : []) + [root, "receipt"]
+        #expect(callbacks == (replay ? [] : liveCallbacks))
+        #expect(store.liveHookAgents == (replay ? [] : [.codex]))
+    }
+
     @Test func replayDemoAndRejectedEventsDoNotConfirmEitherHarness() {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(event("SessionStart", agent: .codex, ts: 2), replay: true)

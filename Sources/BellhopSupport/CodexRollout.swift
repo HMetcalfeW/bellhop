@@ -81,6 +81,21 @@ public enum CodexRollout {
         return subagentMeta(path: path, id: id, home: home)
     }
 
+    public static func blocksUnclassifiedRootEvent(_ event: [String: Any], sessionID: String,
+                                                   lookupPending: Bool = false) -> Bool {
+        let name = event["hook_event_name"] as? String
+        // A legacy worker can report the host session ID. A different rollout thread is insufficient
+        // evidence to mutate that host while waiting for classification, or to end its worker runs.
+        guard lookupPending || name == "SessionEnd" || name == "Interrupt",
+              let id = rolloutThreadID(transcriptPath(in: event)) else { return false }
+        return id.caseInsensitiveCompare(sessionID) != .orderedSame
+    }
+
+    public static func transcriptPath(in event: [String: Any]) -> String? {
+        let field = event["hook_event_name"] as? String == "SubagentStop" ? "agent_transcript_path" : "transcript_path"
+        return event[field] as? String
+    }
+
     public static func rolloutThreadID(_ path: String?) -> String? {
         guard let path, path.hasPrefix("/") else { return nil }
         let file = URL(fileURLWithPath: path, isDirectory: false)

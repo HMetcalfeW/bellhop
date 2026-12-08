@@ -24,9 +24,11 @@ enum Snapshot {
         var newTask = false
         var settings: SettingsDemoState? = nil
         fileprivate var usage: UsageDemo? = nil
+        var setup: SetupDemo? = nil
         fileprivate var newTaskUsage: UsageDemo = .fresh
         var tree: AgentTreeDisclosure? = nil
         var referenceDate: Date? = nil
+        var notices: [StatusNotice] = []
 
         @MainActor func island(ui: IslandUI) -> IslandView {
             let clock = newTask || usage != nil ? Snapshot.fixtureDate : referenceDate
@@ -39,6 +41,7 @@ enum Snapshot {
         try MainActor.assumeIsolated {
             let referenceDate = fixtureDate
             let agentTree = try agentTreeFixture(referenceDate)
+            let waitingTree = try demoAgentTreeStore(now: referenceDate, awaitingApproval: true)
             let out = URL(fileURLWithPath: dir, isDirectory: true)
             try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
             for old in ["4-empty-no-hooks.png"] { try? FileManager.default.removeItem(at: out.appendingPathComponent(old)) }
@@ -85,9 +88,29 @@ enum Snapshot {
                      recovery: .codexTerminalClosed, settings: .clip),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
+            ] + SetupDemo.allCases.map {
+                Shot(name: $0.fileName, store: empty, history: $0.hasHistory ? history : noHistory, mode: .expanded,
+                     hover: $0.hover, setup: $0)
+            } + [
+                // A session that has started and not been prompted is quiet, so the first one peeks once.
+                Shot(name: "5-setup-first-session-peek", store: demoStore(only: ["d5"]), history: history, mode: .peek, peek: "d5"),
+                Shot(name: "16-collapsed-notice", store: empty, history: noHistory, mode: .collapsed,
+                     notices: [.restartAfterUpdate]),
+                Shot(name: "16-collapsed-notice-sessions", store: full, history: history, mode: .collapsed,
+                     notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-update", store: full, history: recent, mode: .expanded, notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-update-hover", store: full, history: recent, mode: .expanded,
+                     hover: .notice(.restart), notices: [.restartAfterUpdate]),
+                Shot(name: "16-notice-socket", store: empty, history: noHistory, mode: .expanded,
+                     notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket.")]),
+                Shot(name: "16-notice-different-version", store: working, history: noHistory, mode: .expanded,
+                     notices: [.restartAfterDifferentVersion]),
+                Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
+                     notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
             ]
             shots += newTaskShots(store: full, history: history)
-            shots += agentTreeShots(store: agentTree, history: noHistory, referenceDate: referenceDate)
+            shots += agentTreeShots(store: agentTree, waitingStore: waitingTree,
+                                    history: noHistory, referenceDate: referenceDate)
             shots += UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -98,7 +121,9 @@ enum Snapshot {
                 ui.peekID = shot.peek
                 ui.peekGeneration = 1
                 ui.hovered = shot.hover
+                for notice in shot.notices { ui.notices.raise(notice) }
                 ui.historyOpen = shot.historyOpen
+                ui.setup = shot.setup.map { SetupGuide($0.inputs) }
                 if let tree = shot.tree { ui.agentTree = tree }
                 if let query = shot.finderQuery {
                     ui.finderOpen = true
@@ -149,6 +174,7 @@ enum Snapshot {
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
             writeSettingsShots(out)
+            writeStatusItemShots(out, full: full, recent: recent)
             print("Wrote snapshots to \(out.path)")
         }
     }
@@ -271,7 +297,8 @@ enum Snapshot {
         ]
     }
 
-    static func agentTreeShots(store: SessionStore, history: HistoryStore, referenceDate: Date) -> [Shot] {
+    static func agentTreeShots(store: SessionStore, waitingStore: SessionStore,
+                               history: HistoryStore, referenceDate: Date) -> [Shot] {
         var disclosure = AgentTreeDisclosure()
         disclosure.toggleSession("tree")
         disclosure.toggleDetail("review", in: "tree")
@@ -281,10 +308,13 @@ enum Snapshot {
                  referenceDate: referenceDate),
             Shot(name: "15-codex-agents-expanded", store: store, history: history, mode: .expanded,
                  hover: .agentNode(session: "tree", agent: "tests"), tree: disclosure, referenceDate: referenceDate),
+            Shot(name: "15-codex-agents-waiting", store: waitingStore, history: history, mode: .expanded,
+                 tree: disclosure, referenceDate: referenceDate),
         ]
     }
 
-    static func demoAgentTreeStore(now: Date = Date(), additionalLevels: Int = 0) throws -> SessionStore {
+    static func demoAgentTreeStore(now: Date = Date(), additionalLevels: Int = 0,
+                                   awaitingApproval: Bool = false) throws -> SessionStore {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-agents-\(UUID().uuidString)")
         let rollouts = home.appendingPathComponent("sessions")
         try FileManager.default.createDirectory(at: rollouts, withIntermediateDirectories: true)
@@ -329,6 +359,12 @@ enum Snapshot {
         send("PostToolUse", ago: 20, [
             "agent_id": "tests", "tool_name": "Read", "tool_input": ["file_path": "/project/Tests/ParserTests.swift"]
         ])
+        if awaitingApproval {
+            send("PermissionRequest", ago: 15, [
+                "agent_id": "tests", "tool_name": "Bash",
+                "tool_input": ["command": "swift test", "description": "Run the parser tests"]
+            ])
+        }
         return store
     }
 

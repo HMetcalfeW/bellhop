@@ -786,7 +786,7 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
     @Test func installHooksReturnsBeforeTheRunEnds() {
         let rig = Rig()
-        rig.controller.installHooks()
+        rig.controller.runHook(.claude, .installing)
         #expect(rig.hookRuns.value == ["install"])
         #expect(rig.pendingHookCompletions.value.count == 1, "completion is the caller's later turn, not a wait")
         rig.pendingHookCompletions.value.forEach { $0() }

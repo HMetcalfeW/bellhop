@@ -34,11 +34,13 @@ struct AgentTreeLayout {
         let parent: Subagent?
         let harness: String
         let isOpen: Bool
+        let isWaiting: Bool
 
         var id: String { node.id }
         var parentID: String? { parent?.id }
         var name: String { AgentTreeLayout.label(node.agent, harness: harness) }
-        var state: String { "Working" }
+        var state: String { isWaiting ? "Waiting" : "Working" }
+        var phase: Phase { isWaiting ? .attention : .working }
         var startedAt: Date? { node.agent.startedAt == .distantPast ? nil : node.agent.startedAt }
         var target: IslandTarget { .agentNode(session: sessionID, agent: id) }
 
@@ -105,10 +107,12 @@ struct AgentTreeLayout {
 
     private static func visibleRows(_ nodes: [SubagentNode], session: AgentSession, details: Set<String>) -> [Row] {
         var rows: [Row] = []
+        let waiting = session.waitingSubagentIDs
         func append(_ nodes: [SubagentNode], depth: Int, parent: Subagent?) {
             for node in nodes {
                 rows.append(Row(node: node, sessionID: session.id, depth: depth, parent: parent,
-                                harness: session.agent, isOpen: details.contains(node.id)))
+                                harness: session.agent, isOpen: details.contains(node.id),
+                                isWaiting: waiting.contains(node.id)))
                 append(node.children, depth: depth + 1, parent: node.agent)
             }
         }
@@ -233,7 +237,7 @@ struct AgentTreeView: View {
         HStack(spacing: 7) {
             disclosure(row.isOpen)
             Circle()
-                .fill(Phase.working.tint)
+                .fill(row.phase.tint)
                 .frame(width: 5, height: 5)
                 .accessibilityHidden(true)
             Text(row.name)

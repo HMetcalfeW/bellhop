@@ -3,6 +3,7 @@ import Foundation
 
 public enum CodexRootSpool {
     private static let cutoffKey = "codex_request_cutoff"
+    private static let interruptKey = "codex_worker_interrupt"
 
     public static func requestCutoff(in envelope: [String: Any]) -> Date? {
         guard envelope["agent"] as? String == "codex",
@@ -10,23 +11,36 @@ public enum CodexRootSpool {
               let time = CodexSpool.timestamp(envelope) else { return nil }
         let name = event["hook_event_name"] as? String
         let startsSession = name == "SessionStart" && event["source"] as? String != "compact"
-        let current = startsSession || name == "UserPromptSubmit" ? time : nil
-        let persisted = (envelope[cutoffKey] as? NSNumber)?.doubleValue
-        let cutoff = [current?.timeIntervalSince1970, persisted].compactMap { $0 }
-            .filter { $0.isFinite && $0 <= time.timeIntervalSince1970 }.max()
-        return cutoff.map(Date.init(timeIntervalSince1970:))
+        if startsSession || name == "UserPromptSubmit" { return time }
+        return persistedCutoff(in: envelope, key: cutoffKey, at: time)
+    }
+
+    public static func interruptCutoff(in envelope: [String: Any]) -> Date? {
+        guard envelope["agent"] as? String == "codex",
+              let event = envelope["event"] as? [String: Any],
+              let time = CodexSpool.timestamp(envelope) else { return nil }
+        if event["hook_event_name"] as? String == "Interrupt" { return time }
+        return persistedCutoff(in: envelope, key: interruptKey, at: time)
+    }
+
+    private static func persistedCutoff(in envelope: [String: Any], key: String, at time: Date) -> Date? {
+        guard let timestamp = (envelope[key] as? NSNumber)?.doubleValue,
+              timestamp.isFinite, timestamp <= time.timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: timestamp)
     }
 
     /// Serializes root spool replacements across independent hook processes. An older prompt
     /// can still dismiss a worker request after a newer tool envelope has reached disk.
     public static func save(_ envelope: [String: Any], at file: URL, wait: Duration = .milliseconds(25)) throws {
+        guard let time = CodexSpool.timestamp(envelope), let event = envelope["event"] as? [String: Any],
+              let session = event["session_id"] as? String,
+              !CodexRollout.blocksUnclassifiedRootEvent(event, sessionID: session) else { return }
         try CodexSpool.withLock(for: file, wait: wait) {
-            guard let time = CodexSpool.timestamp(envelope), let event = envelope["event"] as? [String: Any] else { return }
             let id = file.deletingPathExtension().lastPathComponent
             let ends = CodexSpoolEnds(in: file.deletingLastPathComponent(), id: id, worker: false)
             let previous = CodexSpool.read(file).flatMap { previous -> [String: Any]? in
                 let oldEvent = previous["event"] as? [String: Any]
-                return oldEvent?["session_id"] as? String == event["session_id"] as? String ? previous : nil
+                return oldEvent?["session_id"] as? String == session ? previous : nil
             }
             let previousIsNewer = previous.flatMap(CodexSpool.timestamp).map { $0 > time } ?? false
             if event["hook_event_name"] as? String == "SessionEnd" {
@@ -41,6 +55,9 @@ public enum CodexRootSpool {
             var next = previousIsNewer ? previous ?? envelope : envelope
             let cutoff = [requestCutoff(in: envelope), previous.flatMap(requestCutoff(in:))].compactMap { $0 }.max()
             next[cutoffKey] = cutoff?.timeIntervalSince1970
+            let interruption = [interruptCutoff(in: envelope), previous.flatMap(interruptCutoff(in:))]
+                .compactMap { $0 }.max()
+            next[interruptKey] = interruption?.timeIntervalSince1970
             try CodexSpool.write(next, to: file)
         }
     }

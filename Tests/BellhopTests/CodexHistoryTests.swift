@@ -60,6 +60,18 @@ final class CodexFixture {
     }
 }
 
+extension CodexFixture {
+    /// A thread as discovery reads it: its creation time (`created`, ms) and `source`.
+    func codexThread(_ id: String, title: String? = nil, first: String? = nil, cwd: String = "/work/app",
+                     created: Int, source: String = "cli", archived: Bool = false) {
+        exec("""
+            INSERT INTO threads (id, title, first_user_message, cwd, created_at_ms, updated_at_ms, archived, source)
+            VALUES ('\(id)', \(title.map { "'\($0)'" } ?? "NULL"), \(first.map { "'\($0)'" } ?? "NULL"), '\(cwd)',
+                    \(created), \(created), \(archived ? 1 : 0), '\(source.replacingOccurrences(of: "'", with: "''"))')
+            """)
+    }
+}
+
 @Suite struct CodexHistoryTests {
     @Test func rowsAreNewestFirstWithMillisecondTimestamps() {
         let f = CodexFixture()

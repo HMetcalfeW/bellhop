@@ -19,6 +19,7 @@ enum JumpLog {
         case .agentTree?: "agentTree"
         case .agentNode?: "agentNode"
         case .resume(let id)?: "resume(\(id))"
+        case .setup?: "setup"
         case .showMore?: "showMore"
         case .historyToggle?: "historyToggle"
         case .find?: "find"
@@ -29,6 +30,7 @@ enum JumpLog {
         case .resumeClosedSession?: "resumeClosedSession"
         case .automationSettings?: "automationSettings"
         case .dismissJumpRecovery?: "dismissJumpRecovery"
+        case .notice?: "notice"
         }
     }
 

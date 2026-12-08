@@ -45,7 +45,18 @@ generate() { python3 scripts/update-homebrew-cask.py "$@"; }
 fixture valid
 generate "$archive" "$tap"
 digest="$(shasum -a 256 "$archive" | awk '{print $1}')"
-python3 - "$tmp/expected" "$digest" <<'PY'
+# The script the cask's uninstall stanza runs, read from the generator (its behaviour is tested below).
+script="$(python3 -I - <<'PY'
+import importlib.util
+import sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("update_homebrew_cask", "scripts/update-homebrew-cask.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+print(module.UNINSTALL_SCRIPT)
+PY
+)"
+python3 - "$tmp/expected" "$digest" "$script" <<'PY'
 import sys
 from pathlib import Path
 Path(sys.argv[1]).write_text('''cask "bellhop" do
@@ -61,19 +72,72 @@ Path(sys.argv[1]).write_text('''cask "bellhop" do
 
   app "Bellhop.app"
 
-  uninstall quit: "dev.bellhop.app"
+  uninstall quit:   "dev.bellhop.app",
+            script: {{
+              executable:   "/bin/sh",
+              args:         ["-c", '{}', "bellhop-uninstall",
+                             "#{{appdir}}/Bellhop.app/Contents/MacOS/bellhop-hook"],
+              must_succeed: false,
+            }}
+
+  zap trash: [
+    "~/Library/Application Support/Bellhop",
+    "~/Library/Preferences/dev.bellhop.app.plist",
+  ]
 
   caveats <<~EOS
-    Before uninstalling, turn off Bellhop's Claude and Codex hooks in Bellhop's
-    settings (Hooks), so they don't point at a removed helper.
+    Open Bellhop (open -a Bellhop), then click Connect in the island at the
+    top of your screen.
   EOS
 end
-'''.format(sys.argv[2]))
+'''.format(sys.argv[2], sys.argv[3]))
 PY
 diff -u "$tmp/expected" "$tap/Casks/bellhop.rb"
 [ "$(stat -f %Lp "$tap/Casks/bellhop.rb")" = 644 ]
 generate "$archive" "$tap"
 cmp "$tmp/expected" "$tap/Casks/bellhop.rb"
+cask="$tap/Casks/bellhop.rb"
+# The stanzas the owner asked for, each on its own: quit, then the guarded uninstall-all script, zap, caveat.
+grep -q '^  uninstall quit:   "dev.bellhop.app",$' "$cask"
+grep -qF '"#{appdir}/Bellhop.app/Contents/MacOS/bellhop-hook"],' "$cask"
+grep -qF 'uninstall-all' "$cask"
+grep -q 'must_succeed: false' "$cask"
+grep -qx '    "~/Library/Application Support/Bellhop",' "$cask"
+grep -qx '    "~/Library/Preferences/dev.bellhop.app.plist",' "$cask"  # CFBundleIdentifier, where UserDefaults live
+[ "$(plutil -extract CFBundleIdentifier raw Resources/Info.plist)" = dev.bellhop.app ]
+grep -qF 'Open Bellhop (open -a Bellhop), then click Connect in the island at the' "$cask"
+! grep -qi 'before uninstalling' "$cask"
+# Valid Ruby (the system ruby only parses it; the cask DSL is Homebrew's).
+if command -v ruby >/dev/null 2>&1; then ruby -c "$cask" >/dev/null; fi
+
+# The uninstall script. A fake hook records its calls; a stand-in parent process is named like
+# Homebrew's `brew.rb <command>` so the script's walk up the process tree sees it.
+calls="$tmp/hook-calls"
+fakehook="$tmp/Fake App/bellhop-hook"
+mkdir -p "$(dirname "$fakehook")"
+printf '#!/bin/sh\necho "$*" >> "%s"\n' "$calls" > "$fakehook"
+chmod +x "$fakehook"
+cat > "$tmp/parent.sh" <<'SH'
+#!/bin/bash
+sh -c "$SCRIPT" bellhop-uninstall "$HOOK"
+SH
+under() {  # under "brew.rb args": runs the script as a child of a process with those arguments
+  SCRIPT="$script" HOOK="$2" bash -c 'exec -a "$1" /bin/bash "$0"' "$tmp/parent.sh" "$1"
+}
+: > "$calls"
+out="$(under "/opt/homebrew/Library/Homebrew/brew.rb uninstall --cask bellhop" "$fakehook" 2>&1)"
+[ -z "$out" ] && [ "$(cat "$calls")" = "uninstall-all" ] || { echo "uninstall must run uninstall-all" >&2; exit 1; }
+for command in "upgrade --cask bellhop" "reinstall --cask bellhop" "install --cask bellhop" "uninstalled" "uninstall-all"; do
+  : > "$calls"
+  out="$(under "/opt/homebrew/Library/Homebrew/brew.rb $command" "$fakehook" 2>&1)"
+  [ -z "$out" ] && [ ! -s "$calls" ] || { echo "brew $command must leave the hooks alone" >&2; exit 1; }
+done
+: > "$calls"
+out="$(under "/usr/local/Homebrew/Library/Homebrew/brew.rb uninstall bellhop" "$tmp/no such hook" 2>&1)" ||
+  { echo "a missing program must not fail the uninstall" >&2; exit 1; }
+[ -z "$out" ] && [ ! -s "$calls" ] || { echo "a missing program must run nothing" >&2; exit 1; }
+out="$(sh -c "$script" bellhop-uninstall "$fakehook" 2>&1)" || { echo "no brew parent must still exit 0" >&2; exit 1; }
+[ -z "$out" ] && [ ! -s "$calls" ] || { echo "no brew parent must run nothing" >&2; exit 1; }
 
 assert_failure() {
   if generate "$@" > "$tmp/stdout" 2> "$tmp/stderr"; then

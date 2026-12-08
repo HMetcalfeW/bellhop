@@ -9,9 +9,10 @@ import Testing
         private var pending: [() -> Void] = []
         var count: Int { pending.count }
         func add(_ task: @escaping () -> Void) { pending.append(task) }
+        func runFirst() { pending.removeFirst()() }
         func runLast() { pending.removeLast()() }
         func drain() {
-            while !pending.isEmpty { pending.removeFirst()() }
+            while !pending.isEmpty { runFirst() }
         }
     }
 
@@ -134,8 +135,9 @@ import Testing
     }
 
     @Test func untaggedClassificationDefersOnlyItsOwnEventsAndPreservesTheirOrder() throws {
-        let work = Jobs(), deliveries = Jobs()
-        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add))
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
         defer { h.clean() }
         let id = "10101010-1010-1010-1010-101010101010"
         let childID = "20202020-2020-2020-2020-202020202020"
@@ -182,9 +184,298 @@ import Testing
         #expect(h.store.sessions[id]?.subagents.isEmpty == true)
     }
 
+    @Test(arguments: [true, false])
+    func rolloutDeadlineReleasesReplayAndLiveEventsWithoutApplyingLateMetadata(removeBeforeDelivery: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let id = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(id, parent: "root", nickname: "Ada")
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+        var phases: [Phase] = []
+        h.store.onTransition = { session, _ in phases.append(session.phase) }
+
+        h.event("PreToolUse", id, 1, extra: ["transcript_path": h.file(id).path, "tool_name": "Read"], replay: true)
+        h.event("PermissionRequest", id, 2, extra: ["tool_name": "Read"])
+        h.event("SessionEnd", id, 3)
+        h.event("SessionStart", id, 4)
+        try #require(deadlines.count == 1)
+        #expect(h.store.sessions[id] == nil)
+        #expect(phases.isEmpty)
+        #expect(h.store.hookReceiptRevision(for: .codex) == 1)
+        work.drain()
+        try #require(deliveries.count == 1)
+
+        deadlines.runFirst()
+        #expect(h.store.sessions[id]?.phase == .idle)
+        #expect(h.store.sessions[id]?.updatedAt == at(h.time + 4))
+        #expect(h.tree.isEmpty)
+        #expect(phases == [.attention])
+        #expect(h.store.hookReceiptRevision(for: .codex) == 4)
+
+        if removeBeforeDelivery {
+            h.store.remove(id)
+            h.event("SessionStart", id, 5, extra: ["session_title": "Replacement"])
+        }
+        deliveries.drain()
+        #expect(Set(h.store.sessions.keys) == ["root", id])
+        #expect(h.store.sessions[id]?.title == (removeBeforeDelivery ? "Replacement" : nil))
+        #expect(h.tree.isEmpty)
+        #expect(phases == [.attention])
+        #expect(h.store.hookReceiptRevision(for: .codex) == (removeBeforeDelivery ? 5 : 4))
+    }
+
+    @Test(arguments: [true, false])
+    func lateRolloutVerificationMovesAnOwnIDWorkerWithoutRepeatingAlerts(isWorker: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: isWorker ? "root" : nil, nickname: "Ada")
+        h.event("SessionStart", "root", 0)
+        h.event("UserPromptSubmit", "root", 1, extra: ["prompt": "host prompt"])
+        work.drain()
+        deliveries.drain()
+        var alerts: [String] = []
+        h.store.onTransition = { session, _ in
+            if session.phase == .attention { alerts.append(session.id) }
+        }
+
+        h.event("PreToolUse", worker, 2, turn: "turn", extra: ["transcript_path": h.file(worker).path,
+                                                              "tool_name": "Read", "tool_use_id": "read"], replay: true)
+        h.event("PermissionRequest", worker, 3, turn: "turn", extra: ["tool_name": "Read", "tool_use_id": "read"])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        #expect(h.store.sessions[worker]?.attention?.title == "Allow Read?")
+        h.event("PermissionRequest", worker, 4, turn: "turn", extra: ["tool_name": "Write", "tool_use_id": "write"])
+        h.event("PostToolUse", worker, 5, turn: "turn", extra: ["tool_name": "Write", "tool_use_id": "write"])
+        work.drain()
+        deliveries.drain()
+
+        #expect(h.store.sessions["root"]?.lastPrompt == "host prompt")
+        #expect(alerts == [worker])
+        #expect(h.store.hookReceiptRevision(for: .codex) == 5)
+        if isWorker {
+            #expect(h.store.sessions[worker] == nil)
+            #expect(h.tree.first?.id == worker)
+            #expect(h.tree.first?.agent.displayLabel == "Ada")
+            #expect(h.tree.first?.agent.startedAt == at(h.time + 2))
+            #expect(h.store.sessions["root"]?.attentionFrom == worker)
+            #expect(h.store.sessions["root"]?.attention?.title == "Allow Read?")
+            h.event("PostToolUse", worker, 6, turn: "turn", extra: ["tool_name": "Read", "tool_use_id": "read"])
+            #expect(h.store.sessions[worker] == nil)
+            #expect(h.store.sessions["root"]?.attention == nil)
+        } else {
+            #expect(h.store.sessions[worker]?.attention?.title == "Allow Read?")
+            #expect(h.tree.isEmpty)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func lateOwnIDVerificationRespectsTheRealRootsInterrupt(newRun: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: "root", root: "root")
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+        h.event("PermissionRequest", worker, 1, turn: "old", extra: ["transcript_path": h.file(worker).path,
+                                                                     "tool_name": "Read"])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        h.event("Interrupt", "root", 2)
+        h.event("SubagentStart", "root", 3, child: "sibling")
+        if newRun {
+            h.event("PermissionRequest", worker, 4, turn: "new", extra: ["tool_name": "Write"])
+        }
+        work.drain()
+        deliveries.drain()
+
+        #expect(h.store.sessions[worker] == nil)
+        #expect(h.tree.map(\.id) == (newRun ? [worker, "sibling"] : ["sibling"]))
+        #expect(h.store.sessions["root"]?.attention?.title == (newRun ? "Allow Write?" : nil))
+        if !newRun {
+            h.event("PreToolUse", worker, 4, turn: "new", extra: ["tool_name": "Write"])
+            #expect(h.store.sessions[worker] == nil)
+            #expect(h.tree.map(\.id) == [worker, "sibling"])
+        }
+        #expect(h.tree.first?.agent.startedAt == at(h.time + 4))
+    }
+
+    @Test(arguments: [true, false])
+    func taggedStartAdoptsTheOwnIDWorkerBeforeItsRolloutArrives(interrupted: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: "root", nickname: "Ada")
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+        var alerts: [String] = []
+        h.store.onTransition = { session, _ in
+            if session.phase == .attention { alerts.append(session.id) }
+        }
+        h.event("PermissionRequest", worker, 2, turn: "turn", extra: ["transcript_path": h.file(worker).path,
+                                                                      "tool_name": "Read", "tool_use_id": "read"])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        #expect(h.store.sessions[worker]?.attention?.title == "Allow Read?")
+
+        if interrupted { h.event("Interrupt", "root", 3) }
+        h.event("SubagentStart", "root", interrupted ? 4 : 1, child: worker, turn: "turn")
+        #expect(h.store.sessions[worker] == nil)
+        #expect(h.tree.map(\.id) == [worker])
+        #expect(h.tree.first?.agent.startedAt == at(h.time + (interrupted ? 4 : 1)))
+        #expect(h.store.sessions["root"]?.attention?.title == (interrupted ? nil : "Allow Read?"))
+        #expect(alerts == [worker])
+        let receipts = h.store.hookReceiptRevision(for: .codex)
+
+        work.drain()
+        deliveries.drain()
+        #expect(h.tree.first?.agent.displayLabel == "Ada")
+        #expect(h.store.sessions["root"]?.attention?.title == (interrupted ? nil : "Allow Read?"))
+        #expect(alerts == [worker])
+        #expect(h.store.hookReceiptRevision(for: .codex) == receipts)
+        h.event("PostToolUse", worker, 5, turn: "turn", extra: ["tool_name": "Read", "tool_use_id": "read"])
+        #expect(h.store.sessions["root"]?.attention == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func cappedOwnIDHistoryPreservesTheCurrentRunAndItsApprovals(newTurn: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: "root", root: "root")
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+        h.event("PermissionRequest", worker, 1, turn: "first", extra: ["transcript_path": h.file(worker).path,
+                                                                       "tool_name": "Read", "tool_use_id": "read"])
+        for time in 2...66 {
+            h.event("PreToolUse", worker, Double(time), turn: newTurn ? "later" : "first", extra: ["tool_name": "Write"])
+        }
+        #expect(h.store.sessions[worker]?.attention?.title == "Allow Read?")
+        work.drain()
+        deliveries.drain()
+
+        #expect(h.store.sessions[worker] == nil)
+        #expect(h.tree.first?.agent.startedAt == at(h.time + (newTurn ? 2 : 1)))
+        #expect(h.store.sessions["root"]?.attentionFrom == (newTurn ? nil : worker))
+        #expect(h.store.sessions["root"]?.attention?.title == (newTurn ? nil : "Allow Read?"))
+        h.event("PostToolUse", worker, 67, turn: newTurn ? "later" : "first",
+                extra: ["tool_name": "Read", "tool_use_id": "read"])
+        #expect(h.store.sessions["root"]?.attention == nil)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func stalledWorkerEndKeepsItsRootAndSiblings(queuedEnd: Bool, rootHasRollout: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let root = "a1010101-1010-1010-1010-101010101010"
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: root, root: root)
+        try h.rollout("sibling", parent: root)
+        h.event("SessionStart", root, 0)
+        h.event("SubagentStart", root, 1, child: "sibling")
+        work.drain()
+        deliveries.drain()
+
+        let path = h.file(worker).path
+        h.event("PermissionRequest", root, 2, extra: ["transcript_path": path, "tool_name": "Read"])
+        if queuedEnd { h.event("SessionEnd", root, 3, extra: ["transcript_path": path]) }
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        if !queuedEnd { h.event("SessionEnd", root, 3, extra: ["transcript_path": path]) }
+
+        #expect(h.store.sessions[root]?.subagents.map(\.id) == ["sibling"])
+        #expect(h.store.sessions[root]?.attention == nil)
+        #expect(h.store.hookReceiptRevision(for: .codex) == 2)
+
+        let rootFields = rootHasRollout ? ["transcript_path": h.file(root.uppercased()).path] : [:]
+        h.event("SessionEnd", root, 4, extra: rootFields)
+        #expect(h.store.sessions.isEmpty)
+        #expect(h.store.hookReceiptRevision(for: .codex) == 3)
+        work.drain()
+        deliveries.drain()
+        #expect(h.store.sessions.isEmpty)
+        #expect(h.store.hookReceiptRevision(for: .codex) == 3)
+    }
+
+    @Test(arguments: ["SessionEnd", "Interrupt"])
+    func missingWorkerRolloutCannotEndItsRootOrSiblings(_ boundary: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        h.event("SessionStart", "root", 0)
+        h.event("SubagentStart", "root", 1, child: "sibling")
+        h.event(boundary, "root", 2, extra: ["transcript_path": h.file(worker).path])
+        #expect(h.tree.map(\.id) == ["sibling"])
+        #expect(h.store.sessions["root"]?.basePhase == .idle)
+        #expect(h.store.hookReceiptRevision(for: .codex) == 2)
+
+        h.event(boundary, "root", 3, extra: ["transcript_path": h.file("custom-root").path])
+        #expect(h.tree.isEmpty)
+        #expect(h.store.sessions["root"]?.phase == (boundary == "SessionEnd" ? nil : .yourTurn))
+        #expect(h.store.hookReceiptRevision(for: .codex) == 3)
+    }
+
+    @Test func rolloutEventLimitReleasesAFloodWithoutRequeuingTheStalledRead() throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let id = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(id, parent: "root", root: "root")
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+
+        func rootPrompt(_ index: Int) {
+            h.event("UserPromptSubmit", "root", Double(index), extra: ["prompt": "prompt \(index)"])
+        }
+
+        h.event("PreToolUse", "root", 1, extra: ["transcript_path": h.file(id).path, "tool_name": "Read"])
+        for index in 2..<64 { rootPrompt(index) }
+        #expect(h.store.sessions["root"]?.lastPrompt == nil)
+        try #require(work.count == 1)
+        try #require(deadlines.count == 1)
+        rootPrompt(64)
+        #expect(h.store.sessions["root"]?.lastPrompt == "prompt 64")
+        rootPrompt(65)
+        #expect(h.store.sessions["root"]?.lastPrompt == "prompt 65")
+        #expect(work.count == 1)
+        #expect(deadlines.count == 1)
+
+        deadlines.drain()
+        work.drain()
+        deliveries.drain()
+        #expect(h.store.hookReceiptRevision(for: .codex) == 65)
+        #expect(h.tree.isEmpty)
+
+        h.event("UserPromptSubmit", "root", 66, extra: ["transcript_path": h.file(id).path, "prompt": "child prompt"])
+        work.drain()
+        deliveries.drain()
+        #expect(h.store.sessions["root"]?.lastPrompt == "prompt 65")
+        #expect(h.tree.map(\.id) == [id])
+    }
+
     @Test func replayOfOlderUntaggedSpoolIsIdempotentAfterDeferredClassification() throws {
-        let work = Jobs(), deliveries = Jobs()
-        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add))
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
         defer { h.clean() }
         let childID = "20202020-2020-2020-2020-202020202020"
         try h.rollout(childID, parent: "root", root: "root", nickname: "Ada")
@@ -199,16 +490,47 @@ import Testing
             h.store.loadSpool(at: spool)
             work.drain()
             deliveries.drain()
+            deadlines.drain()
             #expect(Set(h.store.sessions.keys) == ["root"])
             #expect(h.tree.map(\.id) == [childID])
             #expect(h.store.sessions["root"]?.attentionFrom == childID)
         }
     }
 
+    @Test func socketReplaySkipsTheLiveRootEventButRecoversItsWorkerRequests() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        h.event("PreToolUse", "root", 3, extra: ["tool_name": "Read"])
+        let spool = h.home.appendingPathComponent("spool")
+        let root = spool.appendingPathComponent("root.json")
+        for (name, offset) in [("Interrupt", 0.25), ("UserPromptSubmit", 1), ("Stop", 3)] {
+            let time = h.time + offset
+            try CodexRootSpool.save(agentEnvelope(name, session: "root", agent: "codex", ts: time), at: root)
+        }
+        for (worker, offset) in [("interrupted", 0.125), ("stale", 0.5), ("current", 2)] {
+            let request = agentEnvelope("PermissionRequest", session: "root", agent: "codex", ts: h.time + offset,
+                                        extra: ["agent_id": worker, "tool_name": "Bash",
+                                                "tool_input": ["command": "swift build", "description": "Build the app"]])
+            try CodexSpool.save(request, in: spool, home: h.home)
+        }
+
+        h.store.loadSpool(at: spool)
+        #expect(h.store.sessions["root"]?.attentionFrom == "current")
+        #expect(!h.tree.map(\.id).contains("interrupted"))
+        h.event("PostToolUse", "root", 4, child: "current",
+                extra: ["tool_name": "Bash", "tool_input": ["command": "swift build"], "tool_use_id": "build"])
+        #expect(h.store.sessions["root"]?.attention == nil, "The spooled cutoff suppressed the older request")
+        h.event("SubagentStop", "root", 5, child: "stale")
+        h.event("SubagentStop", "root", 5, child: "current")
+        #expect(h.store.sessions["root"]?.phase == .working, "The equal-timestamp Stop never replaced the live event")
+        #expect(h.store.sessions["root"]?.updatedAt == at(h.time + 3))
+    }
+
     @Test(arguments: [true, false])
     func dismissedSessionsRejectPendingBatchesAfterSameIDRevives(newerFinishesFirst: Bool) throws {
-        let work = Jobs(), deliveries = Jobs()
-        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add))
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
         defer { h.clean() }
         let oldChild = "20202020-2020-2020-2020-202020202020"
         let newChild = "30303030-3030-3030-3030-303030303030"
@@ -226,6 +548,9 @@ import Testing
         h.event("SessionStart", "root", 3)
         h.event("PreToolUse", "root", 4, extra: ["transcript_path": h.file(newChild).path, "tool_name": "Read"])
         h.event("Stop", "root", 5)
+        try #require(deadlines.count == 2)
+        deadlines.runFirst()
+        #expect(h.store.sessions["root"]?.basePhase == .idle)
         work.drain()
         if newerFinishesFirst {
             deliveries.runLast()
@@ -238,8 +563,9 @@ import Testing
     }
 
     @Test func cancelledReplayStillPrunesExpiredSessions() throws {
-        let work = Jobs(), deliveries = Jobs()
-        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add))
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
         defer { h.clean() }
         let childID = "20202020-2020-2020-2020-202020202020"
         try h.rollout(childID, parent: "root", root: "root")
@@ -257,8 +583,11 @@ import Testing
         try JSONSerialization.data(withJSONObject: expired).write(to: spool.appendingPathComponent("expired.json"))
         h.store.loadSpool(at: spool)
         #expect(h.store.sessions["expired-replay"] != nil)
-        work.drain()
         h.store.remove("root")
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        #expect(h.store.sessions.isEmpty)
+        work.drain()
         deliveries.drain()
         #expect(h.store.sessions.isEmpty)
         h.event("SessionStart", "root", 2)
@@ -345,6 +674,44 @@ import Testing
         h.store.prune(now: at(h.time + 2 + AgentSession.subagentExpiry), alive: { _ in true })
         #expect(h.tree.map(\.id) == ["leaf"])
         #expect(h.store.runningSubagentTotal == 1)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func pruningAnExpiredWorkerPreservesOnlyNewerReceipts(workerWriteIsNewer: Bool, lockIsHeld: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let worker = UUID().uuidString
+        let file = Paths.spool.appendingPathComponent("\(worker).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let start = h.time - AgentSession.subagentExpiry
+        h.event("SessionStart", "root", 0)
+        h.store.ingest(agentEnvelope("SubagentStart", session: "root", agent: "codex", ts: start,
+                                    extra: ["agent_id": worker]))
+        #expect(h.tree.map(\.id) == [worker])
+        let saved = agentEnvelope("PreToolUse", session: "root", agent: "codex",
+                                  ts: workerWriteIsNewer ? h.time : start,
+                                  extra: ["agent_id": worker, "tool_name": "Read"])
+        try CodexSpool.save(saved, in: Paths.spool, home: h.home)
+        let lock = try FileHandle(forUpdating: Paths.spool.appendingPathComponent(".codex-root-spool.lock"))
+        defer { try? lock.close() }
+        if lockIsHeld { try #require(flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) == 0) }
+
+        h.store.prune(now: at(h.time + 1), alive: { _ in true })
+        #expect(h.tree.isEmpty)
+        if lockIsHeld {
+            #expect(CodexSpool.hasPending(in: Paths.spool))
+            #expect(FileManager.default.fileExists(atPath: file.path))
+            try #require(flock(lock.fileDescriptor, LOCK_UN) == 0)
+            try CodexSpool.recover(in: Paths.spool, home: h.home)
+        }
+        if workerWriteIsNewer {
+            let record = try #require(CodexSpool.read(file))
+            #expect(CodexSpool.timestamp(record) == at(h.time))
+            h.store.ingest(record, replay: true)
+            #expect(h.tree.map(\.id) == [worker])
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+        }
     }
 
     @Test func unresolvedHooksWaitForAWitnessedRootEvenWhenThereIsOnlyOneSession() throws {
@@ -612,13 +979,19 @@ import Testing
         try CodexSpool.save(codex, in: spool, home: h.home)
         try #require(flock(lock.fileDescriptor, LOCK_UN) == 0)
 
+        let ended = spool.appendingPathComponent("ended.json")
         let start = agentEnvelope("SessionStart", session: "ended", agent: provider, ts: h.time)
-        try JSONSerialization.data(withJSONObject: start).write(to: spool.appendingPathComponent("ended.json"))
+        try JSONSerialization.data(withJSONObject: start).write(to: ended)
         h.store.loadSpool(at: spool)
         #expect(delivery.count == 1)
-        h.store.ingest(agentEnvelope("SessionEnd", session: "ended", agent: provider, ts: h.time + 1))
+        try FileManager.default.removeItem(at: ended)
+        h.store.ingest(agentEnvelope("SessionEnd", session: "ended", agent: provider, ts: h.time))
+        let missed = agentEnvelope("UserPromptSubmit", session: "during-bind", agent: "claude", ts: h.time + 2)
+        try JSONSerialization.data(withJSONObject: missed).write(to: spool.appendingPathComponent("during-bind.json"))
+        h.store.loadSpool(at: spool)
+        #expect(delivery.count == 1)
         delivery.drain()
-        #expect(Set(h.store.sessions.keys) == ["other"])
+        #expect(Set(h.store.sessions.keys) == ["other", "during-bind"])
     }
 
     @Test func deferredPromptRetainsItsCutoffWithoutReplacingANewerTool() throws {
@@ -859,14 +1232,117 @@ import Testing
         #expect(h.store.sessions["root"]?.attention?.title == "Allow Read?")
     }
 
-    @Test func lateWorkerMetadataCannotAttachAPreviousLifetimeToTheResumedRoot() throws {
+    @Test(arguments: [false, true])
+    func rootInterruptRejectsLateWorkerActivityAndKeepsLaterWorkers(interruptArrivesLast: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        h.event("SessionStart", "root", 0)
+        h.event("SubagentStart", "root", 1, child: "old")
+        h.event("PermissionRequest", "root", 2, child: "old", extra: ["tool_name": "Write"])
+        if !interruptArrivesLast { h.event("Interrupt", "root", 4) }
+        h.event("PostToolUse", "root", 5)
+        h.event("SubagentStart", "root", 6, child: "new")
+        if interruptArrivesLast { h.event("Interrupt", "root", 4) }
+
+        h.event("SubagentStart", "root", 3, child: "late-start")
+        h.event("PreToolUse", "root", 4, child: "old", extra: ["tool_name": "Read"])
+        #expect(h.tree.map(\.id) == ["new"])
+        #expect(h.store.sessions["root"]?.attention == nil)
+
+        h.event("SubagentStart", "root", 7, child: "old")
+        #expect(h.tree.map(\.id) == ["old", "new"])
+        #expect(h.tree.first?.agent.startedAt == at(h.time + 7))
+        #expect(h.store.sessions["root"]?.attention == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func spoolRecoveryKeepsAnInterruptOvertakenByLaterRootActivity(deferred: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let spool = h.home.appendingPathComponent("spool")
+        func save(_ name: String, _ offset: Double, child: String? = nil) throws {
+            let event = agentEnvelope(name, session: "root", agent: "codex", ts: h.time + offset,
+                                      extra: child.map { ["agent_id": $0] } ?? [:])
+            try CodexSpool.save(event, in: spool, home: h.home)
+        }
+        try save("SessionStart", 0)
+        try save("SubagentStart", 1, child: "old")
+        if deferred {
+            let lock = try FileHandle(forUpdating: spool.appendingPathComponent(".codex-root-spool.lock"))
+            defer { try? lock.close() }
+            try #require(flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+            try save("Interrupt", 4)
+            #expect(CodexSpool.hasPending(in: spool))
+            try #require(flock(lock.fileDescriptor, LOCK_UN) == 0)
+        } else {
+            try save("Interrupt", 4)
+        }
+        try save("PostToolUse", 5)
+        try save("SubagentStart", 6, child: "new")
+        try save("PreToolUse", 3, child: "old")
+        try save("SubagentStart", 2, child: "late-start")
+
+        h.store.loadSpool(at: spool)
+        #expect(!CodexSpool.hasPending(in: spool))
+        #expect(h.tree.map(\.id) == ["new"])
+        let root = try #require(CodexSpool.read(spool.appendingPathComponent("root.json")))
+        #expect(CodexSpool.timestamp(root) == at(h.time + 5))
+    }
+
+    @Test(arguments: ["SessionEnd", "Interrupt"], [true, false])
+    func unclassifiedWorkerTerminalKeepsTheRootAndSiblingAfterReplay(_ boundary: String, journaled: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let root = "a1010101-1010-1010-1010-101010101010"
+        let worker = "20202020-2020-2020-2020-202020202020"
+        let spool = h.home.appendingPathComponent("spool")
+        func save(_ envelope: [String: Any]) throws { try CodexSpool.save(envelope, in: spool, home: h.home) }
+        try save(agentEnvelope("SessionStart", session: root, agent: "codex", ts: h.time))
+        try save(agentEnvelope("PermissionRequest", session: root, agent: "codex", ts: h.time + 1,
+                               extra: ["agent_id": "sibling", "tool_name": "Read"]))
+        let uncertain = agentEnvelope(boundary, session: root, agent: "codex", ts: h.time + 2,
+                                      extra: ["transcript_path": h.file(worker).path])
+        if journaled {
+            let journal = spool.appendingPathComponent(".codex-pending")
+            try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
+            let receipt = try JSONSerialization.data(withJSONObject: ["id": root, "envelope": uncertain])
+            try receipt.write(to: journal.appendingPathComponent("\(UUID().uuidString).json"))
+            #expect(CodexSpool.hasPending(in: spool))
+        } else {
+            try save(uncertain)
+        }
+
+        h.store.loadSpool(at: spool)
+        #expect(!CodexSpool.hasPending(in: spool))
+        #expect(CodexSpool.rootEnds(in: spool).isEmpty)
+        let snapshot = try #require(CodexSpool.read(spool.appendingPathComponent("\(root).json")))
+        #expect(CodexRootSpool.interruptCutoff(in: snapshot) == nil)
+        #expect(h.store.sessions[root]?.subagents.map(\.id) == ["sibling"])
+        #expect(h.store.sessions[root]?.attentionFrom == "sibling")
+
+        try save(agentEnvelope(boundary, session: root, agent: "codex", ts: h.time + 3,
+                               extra: ["transcript_path": h.file(root).path]))
+        let restored = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        restored.codexHome = h.home
+        restored.loadSpool(at: spool)
+        if boundary == "SessionEnd" {
+            #expect(restored.sessions[root] == nil)
+            #expect(CodexSpool.rootEnds(in: spool)[root] == at(h.time + 3))
+        } else {
+            #expect(restored.sessions[root]?.subagents.isEmpty == true)
+            #expect(restored.sessions[root]?.attention == nil)
+        }
+    }
+
+    @Test(arguments: ["SessionEnd", "Interrupt"])
+    func lateWorkerMetadataCannotAttachOldWorkToTheResumedRoot(_ boundary: String) throws {
         let retries = Jobs()
         let h = try Harness(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() },
                                                 metadataRetry: retries.add))
         defer { h.clean() }
         let stale = "44444444-4444-4444-4444-444444444444"
         h.event("SessionStart", "root", 1)
-        h.event("SessionEnd", "root", 4)
+        h.event(boundary, "root", 4)
         h.event("SubagentStart", "unknown-parent", 2, child: stale)
         h.event("PermissionRequest", "unknown-parent", 3, child: stale, extra: ["tool_name": "Write"])
         h.event("SessionStart", "root", 5)

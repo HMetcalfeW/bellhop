@@ -77,9 +77,13 @@ final class IslandUI {
     var newTaskOpen = false
     var newTaskModel: NewTaskModel?
     var jumpRecovery: JumpRecovery?
+    /// What Bellhop itself needs to say (an update to finish, a socket that failed). Never sessions.
+    var notices = StatusNotices()
     var editorOpen: Bool { finderOpen || newTaskOpen || settingsOpen }
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
+    /// The first-run guide the empty list shows, or nil for the ordinary empty line. The controller is its only writer.
+    var setup: SetupGuide?
     /// The window is hidden: every animation stops.
     var occluded = false
     /// Row order frozen while the pointer is inside an open island (nil: sorted live).
@@ -147,6 +151,9 @@ enum Metrics {
     static let footer: CGFloat = 18
     static let maxList: CGFloat = 640
     static let jumpRecoveryHeight: CGFloat = 56
+    /// One status notice row: a title, a detail line and its button.
+    static let statusNoticeHeight: CGFloat = 48
+    static func noticesHeight(_ ui: IslandUI) -> CGFloat { CGFloat(ui.notices.count) * statusNoticeHeight }
     static let finderHeight: CGFloat = 366
 
     static let rowBase: CGFloat = 58
@@ -255,14 +262,18 @@ enum Metrics {
     /// its toggle row counts (the empty state carries its own button).
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                               historyOpen: Bool = false, historyExpanded: Bool = false,
-                              frozen: FrozenOrder? = nil, agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
+                              frozen: FrozenOrder? = nil, setup: SetupGuide? = nil,
+                              agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
         let labels = RowLabels(ss)
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
             sectionHeader + g.sessions.map {
                 rowHeight($0, labels: labels, frozen: frozen) + AgentTreeLayout(session: $0, disclosure: agentTree).height
             }.reduce(0, +)
         }
-        if ss.isEmpty { blocks.append(noticeRow + hooksRow) }
+        if ss.isEmpty {
+            // The guide carries the hooks prompt itself; history keeps its toggle row under it.
+            blocks.append(setup.map { $0.height + (hist.isEmpty ? 0 : noticeRow) } ?? noticeRow + hooksRow)
+        }
         let recent = historyRows(hist, expanded: historyExpanded)
         if !hist.isEmpty, historyOpen {
             // The toggle row heads the list; with no live sessions the section header does, and the toggle is the empty line's.
@@ -275,9 +286,10 @@ enum Metrics {
 
     static func listHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                            historyOpen: Bool = false, historyExpanded: Bool = false,
-                           frozen: FrozenOrder? = nil, agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
+                           frozen: FrozenOrder? = nil, setup: SetupGuide? = nil,
+                           agentTree: AgentTreeDisclosure = .init()) -> CGFloat {
         min(contentHeight(ss, hist, historyOpen: historyOpen,
-                          historyExpanded: historyExpanded, frozen: frozen, agentTree: agentTree), maxList)
+                          historyExpanded: historyExpanded, frozen: frozen, setup: setup, agentTree: agentTree), maxList)
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
@@ -285,7 +297,8 @@ enum Metrics {
         let n = ui.notch
         switch m {
         case .collapsed:
-            if ss.isEmpty || RowText.isQuiet(ss, now: now) { return CGSize(width: n.width, height: n.height) }
+            // A notice lights the island the way a session does, so the wings open for it too.
+            if ui.notices.isEmpty, ss.isEmpty || RowText.isQuiet(ss, now: now) { return CGSize(width: n.width, height: n.height) }
             return CGSize(width: n.width + 2 * wing, height: n.height)
         case .peek:
             let labels = RowLabels(ss)
@@ -300,9 +313,10 @@ enum Metrics {
             }
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + recovery + footer) }
             let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
-                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen, agentTree: ui.agentTree)
+                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen,
+                                  setup: ui.setup, agentTree: ui.agentTree)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
-            return CGSize(width: expandedWidth, height: n.height + min(list + recovery, maxList) + usage + footer)
+            return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui), maxList) + usage + footer)
         }
     }
 
@@ -439,7 +453,7 @@ struct IslandView: View {
     private func content(_ mode: IslandMode, _ sessions: [AgentSession], _ hist: [HistoryEntry], quiet: Bool, now: Date) -> some View {
         switch mode {
         case .collapsed:
-            CollapsedView(sessions: sessions, ui: ui, quiet: quiet)
+            CollapsedView(sessions: sessions, ui: ui, quiet: quiet, notice: !ui.notices.isEmpty)
                 .opacity(ui.hovering ? Motion.hoverAckOpacityTo : Motion.hoverAckOpacityFrom)
                 .islandTarget(.open)
                 .transition(.opacity.animation(Motion.contentIn))
@@ -498,25 +512,51 @@ struct CollapsedView: View {
     let sessions: [AgentSession]
     let ui: IslandUI
     var quiet = false
+    /// A status notice is showing: a grey ring apart from the session dots, and nothing in the count.
+    var notice = false
+    static let placement = NoticePlacement.rightEdge
 
     var body: some View {
         let lit = !sessions.isEmpty && !quiet
         HStack(spacing: 0) {
-            if lit {
+            if lit || notice {
                 HStack(spacing: 4) {
-                    ForEach(Array(RowText.wingDots(sessions).enumerated()), id: \.offset) { _, phase in
-                        StateDot(phase: phase, diameter: 5)
+                    if lit {
+                        ForEach(Array(RowText.wingDots(sessions).enumerated()), id: \.offset) { _, phase in
+                            StateDot(phase: phase, diameter: 5)
+                        }
+                    }
+                    if notice, Self.placement == .leftEnd {
+                        if lit { Color.clear.frame(width: 6, height: 1) }
+                        NoticeMark()
                     }
                 }
                 .padding(.leading, 14)
                 Spacer(minLength: 0)
-                RightWing(sessions: sessions)
-                    .padding(.trailing, 14)
+                if lit {
+                    RightWing(sessions: sessions)
+                        .padding(.trailing, notice && Self.placement == .rightEdge ? 10 : 14)
+                }
+                if notice, Self.placement == .rightEdge {
+                    NoticeMark().padding(.trailing, 14)
+                }
             } else {
                 Color.clear
             }
         }
         .frame(height: ui.notch.height)
+    }
+}
+
+enum NoticePlacement { case leftEnd, rightEdge }
+
+/// A notice, not a session: a hollow grey ring, so it is not read as a state dot or a waiting row.
+struct NoticeMark: View {
+    var body: some View {
+        Circle()
+            .strokeBorder(Theme.text2, lineWidth: 1.25)
+            .frame(width: 6, height: 6)
+            .accessibilityLabel("Bellhop needs attention")
     }
 }
 
@@ -545,7 +585,7 @@ struct HeaderBar: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text(RowText.headerLeft(sessionCount: sessions.count, agents: agents))
+            Text((sessions.isEmpty ? ui.setup?.header : nil) ?? RowText.headerLeft(sessionCount: sessions.count, agents: agents))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
@@ -732,14 +772,16 @@ struct ExpandedView: View {
 
     var body: some View {
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
-                                            historyExpanded: ui.historyExpanded, frozen: ui.frozen, agentTree: ui.agentTree)
-        let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight)
+                                            historyExpanded: ui.historyExpanded, frozen: ui.frozen,
+                                            setup: ui.setup, agentTree: ui.agentTree)
+        let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
         let height = min(content, maxHeight)
         VStack(spacing: 0) {
             HeaderBar(ui: ui, sessions: sessions, agents: agents)
             if ui.finderOpen {
                 SessionFinderView(ui: ui, results: matches)
             } else {
+                ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
                 IslandList(ui: ui, height: height) { list }
             }
             if let recovery = ui.jumpRecovery {
@@ -932,6 +974,44 @@ private struct JumpRecoveryNotice: View {
     }
 }
 
+/// A notice about Bellhop itself, above the sessions. Greys only: the one hue is the collapsed island's dot.
+private struct StatusNoticeRow: View {
+    let notice: StatusNotice
+    let ui: IslandUI
+
+    var body: some View {
+        let button = notice.button
+        let target = IslandTarget.notice(button.action)
+        let hot = ui.hovered == target
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(notice.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                    .lineLimit(1)
+                if let detail = notice.detail {
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.text3)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(button.label)
+                .font(.system(size: 12))
+                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+                .padding(.horizontal, 9)
+                .frame(height: 25)
+                .background(HoverFill(hot: hot, radius: 8))
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
+                .islandTarget(target)
+                .accessibilityLabel(notice.buttonAccessibilityLabel)
+        }
+        .padding(.horizontal, 20)
+        .frame(height: Metrics.statusNoticeHeight)
+    }
+}
+
 struct SectionHeader: View {
     let title: String
     let count: Int
@@ -952,28 +1032,50 @@ struct SectionHeader: View {
     }
 }
 
-/// The empty list keeps Hooks setup available for either harness.
+/// The empty list: the first-run guide while an agent is not connected, otherwise the line that keeps
+/// Hooks setup available for either harness.
 struct EmptyLine: View {
     let ui: IslandUI
     var historyAvailable = false
     static let hooksTarget = IslandTarget.settings(.openHooks)
 
     var body: some View {
+        if let guide = ui.setup {
+            VStack(spacing: 0) {
+                SetupGuideView(guide: guide, ui: ui)
+                if historyAvailable {
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        historyToggle
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: Metrics.noticeRow)
+                }
+            }
+            .modifier(Stagger(index: 0))
+        } else {
+            ordinary
+        }
+    }
+
+    private var historyToggle: some View {
+        let hot = ui.hovered == .historyToggle
+        return Text(ui.historyOpen ? "Hide history" : "Show history")
+            .font(.system(size: 11))
+            .foregroundStyle(hot ? Theme.text2 : Theme.text3)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(HoverFill(hot: hot, radius: 8))
+            .islandTarget(.historyToggle)
+            .id(IslandTarget.historyToggle)
+    }
+
+    private var ordinary: some View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text("Start a session after enabling its hooks.").font(.system(size: 12))
                 Spacer(minLength: 0)
-                if historyAvailable {
-                    let hot = ui.hovered == .historyToggle
-                    Text(ui.historyOpen ? "Hide history" : "Show history")
-                        .font(.system(size: 11))
-                        .foregroundStyle(hot ? Theme.text2 : Theme.text3)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(HoverFill(hot: hot, radius: 8))
-                        .islandTarget(.historyToggle)
-                        .id(IslandTarget.historyToggle)
-                }
+                if historyAvailable { historyToggle }
             }
             .foregroundStyle(Theme.text2)
             .padding(.horizontal, 10)

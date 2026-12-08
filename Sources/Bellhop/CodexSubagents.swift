@@ -15,12 +15,43 @@ struct CodexSubagents {
         var run = CodexWorkerRun()
         var attention: AgentSession
         var hasPersistedRole = false
+
+        init(id: String, at time: Date) {
+            child = Subagent(id: id, type: "", startedAt: time, lastSeenAt: time, holds: false, background: true)
+            attention = AgentSession(id: id, at: time)
+        }
     }
 
     private var entries: [String: Entry] = [:]
 
     func knows(_ id: String) -> Bool { entries[id] != nil }
     func needsMetadata(_ id: String) -> Bool { entries[id]?.child.parentID == nil }
+
+    mutating func remember(_ meta: CodexRollout.SubagentMeta, at time: Date) {
+        guard entries[meta.id] == nil else { return }
+        entries[meta.id] = Entry(id: meta.id, at: time)
+        enrich(meta.id, with: meta)
+    }
+
+    mutating func restoreProvisionalState(from source: CodexSubagents, id: String, sessionHint: String?,
+                                          inferred: CodexRollout.SubagentMeta?, after cutoff: Date, wholeHistory: Bool) {
+        guard var observed = source.entries[id] else { return }
+        if wholeHistory {
+            observed.sessionHint = sessionHint
+            entries[id] = observed
+            if let inferred { enrich(id, with: inferred) }
+            return
+        }
+        guard var entry = entries[id], entry.child.holds, observed.child.holds else { return }
+        if let start = observed.run.startedAt, start > cutoff {
+            entry.run = observed.run
+            entry.child.startedAt = start
+        }
+        if let suspended = observed.attention.suspendAttention(after: cutoff) {
+            _ = entry.attention.restoreAttention(suspended, after: cutoff)
+        }
+        entries[id] = entry
+    }
 
     mutating func enrich(_ id: String, with meta: CodexRollout.SubagentMeta) {
         guard var entry = entries[id] else { return }
@@ -35,13 +66,17 @@ struct CodexSubagents {
 
     mutating func record(_ name: String, id: String, sessionID: String, event: [String: Any],
                          meta: CodexRollout.SubagentMeta?, at time: Date,
-                         snapshot: CodexWorkerRun.Snapshot?) -> Bool {
-        var entry = entries[id] ?? Entry(child: Subagent(id: id, type: "", startedAt: time, lastSeenAt: time,
-                                                         holds: false, background: true),
-                                         attention: AgentSession(id: id, at: time))
+                         snapshot: CodexWorkerRun.Snapshot?, after cutoff: Date) -> Bool {
+        var entry = entries[id] ?? Entry(id: id, at: time)
+        if entry.child.lastSeenAt <= cutoff {
+            entry.run = CodexWorkerRun()
+            entry.child.tool = nil
+            entry.attention = AgentSession(id: id, at: time)
+        }
+        let runSnapshot = snapshot.flatMap { $0.startedAt > cutoff ? $0 : nil }
         let turn = event["turn_id"] as? String
-        let applyEarlier = entry.run.acceptsEarlierActivity(turn: turn, at: time, snapshot: snapshot)
-        let change = entry.run.record(name, turn: turn, at: time, snapshot: snapshot)
+        let applyEarlier = entry.run.acceptsEarlierActivity(turn: turn, at: time, snapshot: runSnapshot)
+        let change = entry.run.record(name, turn: turn, at: time, snapshot: runSnapshot)
         let current = change != .ignored && change != .timing
         if !entry.hasPersistedRole, current || (applyEarlier && Subagent.meaningful(entry.child.type) == nil) {
             updateRole(&entry.child, with: event["agent_type"] as? String)
@@ -84,13 +119,12 @@ struct CodexSubagents {
         if child.type.isEmpty || Subagent.meaningful(role) != nil { child.type = role }
     }
 
-    func latestRequest(for children: [Subagent], since time: Date, after end: Date) -> Request? {
-        children.lazy.filter(\.holds).compactMap { child in
-            entries[child.id]?.attention.latestWorkerAttention.map {
-                Request(id: child.id, time: $0.time, attention: $0.attention)
-            }
+    func requests(for children: [Subagent], since time: Date, after end: Date) -> [Request] {
+        children.compactMap { child in
+            guard child.holds, let pending = entries[child.id]?.attention.latestWorkerAttention,
+                  pending.time >= time, pending.time > end else { return nil }
+            return Request(id: child.id, time: pending.time, attention: pending.attention)
         }
-            .filter { $0.time >= time && $0.time > end }.max { ($0.time, $0.id) < ($1.time, $1.id) }
     }
 
     func root(for id: String, among roots: Set<String>) -> String? {
@@ -161,13 +195,12 @@ struct CodexSubagents {
         return String(id.suffix(length))
     }
 
-    mutating func remove(rootID: String, among roots: Set<String>) -> [String] {
+    mutating func remove(rootID: String, among roots: Set<String>) -> [Subagent] {
         let ids = entries.keys.filter { root(for: $0, among: roots) == rootID }
-        for id in ids { entries[id] = nil }
-        return ids
+        return ids.compactMap { entries.removeValue(forKey: $0)?.child }
     }
 
-    mutating func expire(at now: Date) -> [String] {
+    mutating func expire(at now: Date) -> [Subagent] {
         for entry in entries.values where entry.child.holds {
             let end = entry.child.lastSeenAt.addingTimeInterval(AgentSession.subagentExpiry)
             guard now > end else { continue }
@@ -185,7 +218,6 @@ struct CodexSubagents {
             if let hint = entry.sessionHint { pending.append(hint) }
         }
         let removed = entries.keys.filter { !keep.contains($0) }
-        for id in removed { entries[id] = nil }
-        return removed
+        return removed.compactMap { entries.removeValue(forKey: $0)?.child }
     }
 }

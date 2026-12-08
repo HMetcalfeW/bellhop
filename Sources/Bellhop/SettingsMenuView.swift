@@ -172,7 +172,7 @@ private struct HookRowView: View {
             }
             .padding(.leading, 12)
             Spacer(minLength: 12)
-            if state.offersRepair { repair }
+            if state.offersRepair || state.offersUpdate { repair(update: state.offersUpdate) }
             hookSwitch(state)
         }
     }
@@ -196,9 +196,10 @@ private struct HookRowView: View {
         }
     }
 
-    private var repair: some View {
-        SettingsGroupButton(label: "Repair", hot: ui.isHot(.repairHook(agent)))
-            .accessibilityLabel("Repair \(agent.name) hooks")
+    /// "Repair", or "Update" for hooks that work but are in 0.1.0's form. One action behind both.
+    private func repair(update: Bool) -> some View {
+        SettingsGroupButton(label: update ? "Update" : "Repair", hot: ui.isHot(.repairHook(agent)))
+            .accessibilityLabel("\(update ? "Update" : "Repair") \(agent.name) hooks")
             .settingsTarget(.repairHook(agent))
             .padding(.trailing, 6)
     }
@@ -273,11 +274,12 @@ struct SettingsGeneralPage: View {
         let state = model.systemState
         MenuPage {
             VStack(spacing: 0) {
-                switchRow("Open at login", on: state.openAtLogin, action: .toggleLogin, place: .first)
+                switchRow("Open at Login", on: state.openAtLogin, action: .toggleLogin, place: .first)
                 switchRow("Open on hover", on: state.openOnHover, action: .toggleHoverOpen, place: .middle)
                 switchRow("Keep history open", on: state.keepHistoryOpen, action: .toggleKeepHistory, place: .middle)
                 switchRow("Show pull requests (uses GitHub CLI)", on: state.pullRequestsOn,
                           action: .togglePullRequests, place: .last, enabled: state.githubCLIFound)
+                if let error = state.loginError { errorLine(error) }
             }
             usageGroup(state).padding(.top, groupGap)
             VStack(spacing: 0) {
@@ -285,7 +287,7 @@ struct SettingsGeneralPage: View {
                 waitingShortcutRow(state.shortcuts.waiting)
                 SettingsGroupFooter(text: state.shortcuts.openIslandAvailable
                                     ? "Keyboard shortcuts work from any app."
-                                    : "The Open island shortcut is unavailable.")
+                                    : SystemRows.openIslandUnavailableLine())
             }
             .padding(.top, groupGap)
         }
@@ -299,23 +301,28 @@ struct SettingsGeneralPage: View {
                       enabled: state.claudeUsage != nil && !state.claudeUsageBusy)
             switchRow("Show Codex usage", on: state.showCodexUsage, action: .toggleCodexUsage, place: .last)
             if let error = state.claudeUsageError {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    SettingsDot(color: SettingsTint.dot(.red))
-                    Text(error)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.text2)
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, SettingsGrid.pad)
-                .padding(.top, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.updatesFrequently)
+                errorLine(error)
             } else {
                 SettingsGroupFooter(text: SystemRows.usageFootnote)
             }
         }
+    }
+
+    /// A refusal under a group: a red dot and the reason, in the footnote's place.
+    private func errorLine(_ error: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            SettingsDot(color: SettingsTint.dot(.red))
+            Text(error)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.text2)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, SettingsGrid.pad)
+        .padding(.top, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 
     /// A row that is not `enabled` is dimmed and is not a target.

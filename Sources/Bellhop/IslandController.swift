@@ -6,7 +6,11 @@ import SwiftUI
 
 /// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
 enum Opener: String {
-    case click, hover, hotKey, peek, jumpRecovery
+    case click, hover, hotKey, peek, jumpRecovery, notice
+    /// The island opened itself at launch because nothing is connected yet. Never takes the keyboard.
+    case launch
+    /// Bellhop was opened again while it was running (Finder, Spotlight, `open -a Bellhop`). Never takes the keyboard.
+    case reopen
 }
 
 final class IslandPanel: NSPanel {
@@ -57,7 +61,17 @@ final class IslandPanel: NSPanel {
     private(set) var keyRequests = 0
     /// Tests turn this off so a headless run never puts the panel on screen.
     var ordersFront = true
-    override func orderFrontRegardless() { if ordersFront { super.orderFrontRegardless() } }
+    /// The last ordering asked of the panel, so tests can tell "stays up" from "taken down".
+    private(set) var lastOrdering: Ordering?
+    enum Ordering { case front, out }
+    override func orderFrontRegardless() {
+        lastOrdering = .front
+        if ordersFront { super.orderFrontRegardless() }
+    }
+    override func orderOut(_ sender: Any?) {
+        lastOrdering = .out
+        super.orderOut(sender)
+    }
     override func makeKey() {
         keyRequests += 1
         super.makeKey()
@@ -144,6 +158,11 @@ final class IslandHostingView: NSHostingView<AnyView> {
     }
 }
 
+/// A weak reference that may cross into a @Sendable closure; it is only read on the main queue.
+private struct WeakController: @unchecked Sendable {
+    weak var value: IslandController?
+}
+
 final class IslandController: NSObject {
     let store: SessionStore
     let history: HistoryStore
@@ -175,6 +194,16 @@ final class IslandController: NSObject {
     }
     /// Runs a `bellhop-hook` subcommand; the completion gets its exit code and output.
     var runHooks: (_ command: String, _ completion: @escaping (Int32, String) -> Void) -> Void = Hooks.run
+    /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
+    var hookPresence: () -> HookPresence = HookPresence.live
+    /// Which agents look installed on this Mac. A hint for the guide only.
+    var detectAgents: () -> Set<HookAgent> = { AgentDetection.found() }
+    /// The stored `setupDone` flag.
+    var setupStore = SetupStore.live
+    /// The Codex hooks path the guide shows, with the home directory written as `~`.
+    var codexHooksPath: () -> String = {
+        SetupInputs.displayPath(CodexHooks.defaultHooksURL(), home: FileManager.default.homeDirectoryForCurrentUser)
+    }
     /// The preferences the General page switches. Tests replace them so no login item or default is touched.
     var general = GeneralControls.live
     /// Opens a URL in the user's browser: only ever `AboutInfo.repositoryURL`, never a URL from data.
@@ -188,6 +217,12 @@ final class IslandController: NSObject {
     }
     /// Looks up open pull requests with gh. Nil in tests and snapshots; `App` builds the live one.
     var pullRequests: PullRequestWatcher?
+    /// Starts the updated copy and quits this one. Nil until `App` wires the live one, so no test relaunches anything.
+    var restartApp: (() -> Void)?
+    /// Tries to bind the event socket again. Nil until `App` wires it.
+    var retryEventSocket: (() -> Void)?
+    /// Compares this process with the bundle on disk. Nil when the app is not running from a bundle.
+    var updateWatch: UpdateWatch?
     /// Ends the app. Tests replace it.
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
@@ -208,7 +243,26 @@ final class IslandController: NSObject {
     static var systemPointer: () -> NSPoint = { NSEvent.mouseLocation }
     /// Where the pointer is, in screen coordinates. Tests replace it.
     var pointerLocation: () -> NSPoint = IslandController.systemPointer
-    var layoutScreens: () -> (screens: [NSScreen], main: NSScreen?) = { (NSScreen.screens, NSScreen.main) }
+    /// The displays macOS reports. The test target swaps this so a run never depends on the machine's screens.
+    static var systemDisplays: () -> [DisplayInfo] = { NSScreen.screens.map(DisplayInfo.init) }
+    /// The displays the island lays itself out against. Tests replace it.
+    var layoutScreens: () -> [DisplayInfo] = IslandController.systemDisplays
+    /// Makes the menu bar item for a display without a notch; the argument is its click handler.
+    /// Tests replace it so no run adds an item to the real menu bar.
+    var makeStatusItem: (@escaping (Bool) -> Void) -> StatusItemPresenting = { StatusBarItem(onClick: $0) }
+    /// How the island is presented on the display it lives on.
+    private(set) var presentation = Presentation.notch
+    /// The menu bar item; present only while the presentation is `.statusItem`.
+    private(set) var statusItem: StatusItemPresenting?
+    /// Set by `show()`: only the live app adds a menu bar item. Tests turn it on with a fake item.
+    var showsStatusItem = false
+    private var statusEpoch = 0
+    private var statusTimer: Timer?
+    private var hideWork: DispatchWorkItem?
+    /// Runs the delayed hide of the panel under the menu bar item. Tests replace it to fire the hide without waiting.
+    var scheduleHide: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     /// The panel, once `buildWindow()` has run.
     var islandPanel: IslandPanel? { panel }
 
@@ -264,7 +318,17 @@ final class IslandController: NSObject {
     private(set) var leaveHeld = false
     /// Bumped by each Claude `status` request, so only the latest answer is applied.
     private var claudeEpoch = 0
-    private var claudeHookStatus: ClaudeHookStatus = .unknown
+    /// The one copy of the hook state. Settings → Hooks, the right-click menu and the first-run guide
+    /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
+    private(set) var sharedHooks = SharedHooks()
+    /// Whether the user has seen a session, or had hooks when Bellhop first launched. Decided by `startSetup()`.
+    private(set) var setupDone = false
+    /// The Open at Login switch as the guide shows it. `setLogin` is its one writer, so the guide, the
+    /// General page and the login item itself agree.
+    private(set) var login = SetupLogin()
+    /// False until `startSetup()`: a controller that never showed does no first-run work.
+    private var setupStarted = false
+    private var foundAgents: Set<HookAgent> = []
 
     init(store: SessionStore, history: HistoryStore, codexHooks: CodexHooks = CodexHooks(),
          taskUsage: TaskUsage = TaskUsage(), phoneNotifications: PhoneNotifications? = nil) {
@@ -274,6 +338,8 @@ final class IslandController: NSObject {
         self.taskUsage = taskUsage
         self.phoneNotifications = phoneNotifications
         super.init()
+        sharedHooks.codex = codexHooks.state
+        followCodexHooks()
         followClaudeStatus()
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
@@ -292,7 +358,9 @@ final class IslandController: NSObject {
         warmUsage()
         codexHooks.refresh()
         buildWindow()
-        panel.orderFrontRegardless()
+        showsStatusItem = true
+        layout()
+        if presentation == .notch { panel.orderFrontRegardless() }
         installMonitors()
 
         NotificationCenter.default.addObserver(
@@ -301,6 +369,7 @@ final class IslandController: NSObject {
         )
         connectStore()
         warmUp()
+        startSetup()
     }
 
     /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
@@ -349,20 +418,14 @@ final class IslandController: NSObject {
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
         settingsAction = { [weak self] action in self?.performSettings(action) }
-        codexHooks.onChange = { [weak self] in
-            guard let self else { return }
-            let state = self.codexHooks.state
-            self.settingsModel?.updateSystem { $0.codex = state }
-        }
-        codexHooks.onFinish = { [weak self] in
-            self?.settingsModel?.updateSystem { $0.running[.codex] = nil }
-        }
-        let codex = codexHooks.state
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         model.updateSystem {
-            $0.claude = claudeHookStatus
-            $0.codex = codex
+            $0.claude = sharedHooks.claude
+            $0.codex = sharedHooks.codex
+            $0.claudeOutdated = sharedHooks.claudeOutdated
+            $0.codexOutdated = sharedHooks.codexOutdated
+            $0.running = sharedHooks.running
             if let version { $0.version = version }
             if let build { $0.build = build }
         }
@@ -378,6 +441,8 @@ final class IslandController: NSObject {
             }
             self.transition(session, from: old)
         }
+        store.onAdd = { [weak self] session in self?.sessionAdded(session) }
+        store.onReceipt = { [weak self] in self?.rebuildSetup() }
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
@@ -395,6 +460,7 @@ final class IslandController: NSObject {
                 warm.notch = self.ui.notch
                 warm.hasNotch = self.ui.hasNotch
                 warm.mode = .expanded
+                warm.setup = self.ui.setup
                 let view = IslandView(store: self.store, history: self.history, ui: warm)
                     .frame(width: Metrics.panelSize(notch: warm.notch).width, height: Metrics.panelSize(notch: warm.notch).height)
                     .environment(\.colorScheme, .dark)
@@ -406,33 +472,113 @@ final class IslandController: NSObject {
 
     // MARK: Geometry
 
-    @objc private func screensChanged() { layout() }
+    @objc func screensChanged() { layout() }
 
     /// The panel is created at one size and never resized; only a screen change moves it.
     private func layout() {
-        let (screens, main) = layoutScreens()
-        guard let screen = screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? main ?? screens.first else { return }
-        let f = screen.frame
-        if screen.safeAreaInsets.top > 0,
-           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-            let width = f.width - left.width - right.width
-            ui.notch = CGSize(width: width, height: screen.safeAreaInsets.top)
-            ui.hasNotch = true
-            centerX = f.minX + left.width + width / 2
-        } else {
-            // No notch (external display): draw a slim pill of menu-bar height.
-            ui.notch = CGSize(width: 180, height: max(24, f.maxY - screen.visibleFrame.maxY))
-            ui.hasNotch = false
-            centerX = f.midX
-        }
-        screenTop = f.maxY
-        let size = Metrics.panelSize(notch: ui.notch)
-        panel.setFrame(
-            NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height),
-            display: true
-        )
+        let displays = layoutScreens()
+        // No display at all (every one asleep or unplugged): keep where the island is.
+        guard let index = DisplayGeometry.chooseScreen(screens: displays) else { return }
+        let placement = DisplayGeometry.placement(on: displays[index])
+        ui.notch = placement.notch
+        ui.hasNotch = placement.hasNotch
+        centerX = placement.centerX
+        screenTop = placement.top
+        applyPresentation(placement.presentation)
+        positionPanel()
         syncFrame(for: ui.mode)
+        updatePanelVisibility(for: ui.mode)
         refreshPointer()
+    }
+
+    /// Where the panel goes: under the menu bar item when there is one, else on the placement.
+    private func positionPanel() {
+        let size = Metrics.panelSize(notch: ui.notch)
+        var frame = NSRect(x: centerX - size.width / 2, y: screenTop - size.height, width: size.width, height: size.height)
+        if presentation == .statusItem, let anchor = statusItem?.anchorFrame,
+           let under = DisplayGeometry.anchoredFrame(anchor: anchor, panel: size,
+                                                     bodyWidth: frameSize.width > 0 ? frameSize.width : Metrics.expandedWidth + 2 * Metrics.ear(.expanded),
+                                                     displays: layoutScreens()) {
+            frame = under
+        }
+        panel.setFrame(frame, display: true)
+    }
+
+    /// Switches between the notch island and the menu bar item as displays come and go.
+    private func applyPresentation(_ new: Presentation) {
+        let old = presentation
+        presentation = new
+        guard showsStatusItem else { return }
+        switch new {
+        case .statusItem:
+            guard statusItem == nil else { return }
+            statusItem = makeStatusItem { [weak self] secondary in self?.statusItemClicked(secondary: secondary) }
+            statusItem?.setHighlighted(ui.mode != .collapsed)
+            trackStatusItem()
+            statusTimer = Timer.scheduledTimer(withTimeInterval: Motion.quietCheck, repeats: true) { [weak self] _ in
+                self?.refreshStatusItem()
+            }
+        case .notch:
+            statusEpoch += 1
+            statusTimer?.invalidate()
+            statusTimer = nil
+            statusItem?.remove()
+            statusItem = nil
+            if old == .statusItem {
+                hideWork?.cancel()
+                hideWork = nil
+                panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    /// Redraws the menu bar item whenever the sessions change.
+    private func trackStatusItem() {
+        statusEpoch += 1
+        let epoch = statusEpoch
+        // The change handler is @Sendable; it only hops to the main queue, where the controller lives.
+        let weakSelf = WeakController(value: self)
+        let sessions = withObservationTracking { store.ordered } onChange: {
+            DispatchQueue.main.async {
+                guard let self = weakSelf.value, self.statusEpoch == epoch else { return }
+                self.trackStatusItem()
+            }
+        }
+        statusItem?.update(StatusItemContent.make(sessions, now: Date()))
+    }
+
+    private func refreshStatusItem() {
+        statusItem?.update(StatusItemContent.make(store.ordered, now: Date()))
+    }
+
+    /// With the menu bar item the panel exists on screen only while the island is open or peeking.
+    /// Closing lets the close animation finish before the panel goes.
+    private func updatePanelVisibility(for mode: IslandMode) {
+        guard presentation == .statusItem, let panel else { return }
+        hideWork?.cancel()
+        hideWork = nil
+        if mode != .collapsed {
+            positionPanel()
+            panel.orderFrontRegardless()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.presentation == .statusItem, self.ui.mode == .collapsed else { return }
+            self.panel.orderOut(nil)
+        }
+        hideWork = work
+        scheduleHide(Motion.statusItemHideDelay, work)
+    }
+
+    /// A click on the menu bar item opens or closes the island under it; a right click shows the menu.
+    func statusItemClicked(secondary: Bool) {
+        if secondary {
+            present(makeMenu(), using: presentSettingsMenu ?? { [weak self] in self?.statusItem?.popUp($0) })
+            return
+        }
+        triggerTime = now
+        let target: IslandMode = ui.mode == .expanded && recoveryPresentation != .passive ? .collapsed : .expanded
+        set(target, opener: .click)
     }
 
     /// Records the frame and effective mode for `mode` from `Metrics`, without waiting for the view.
@@ -559,6 +705,8 @@ final class IslandController: NSObject {
             ui.agentTree.toggleDetail(agent, in: id)
         case .resume(let id):
             resumeRecent(id: id)
+        case .setup(let action):
+            performSetup(action)
         case .showMore:
             let selected = ui.keyHighlighted && ui.hovered == .showMore
             let next = selected ? Metrics.historyShown(history, store.ordered).dropFirst(Metrics.historyLimit).first : nil
@@ -602,6 +750,8 @@ final class IslandController: NSObject {
             }
             if ui.editorOpen { leaveHeld = true }
             if ui.editorOpen { clearJumpRecovery() } else { set(.collapsed) }
+        case .notice(let action):
+            performNotice(action)
         case .dismissJumpRecovery:
             clearJumpRecovery()
             if recoveryPresentation == .passive { set(.collapsed) }
@@ -617,7 +767,9 @@ final class IslandController: NSObject {
 
     private func pointer(_ p: CGPoint?) {
         let t = now
-        let inside = p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false
+        // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
+        let hidden = presentation == .statusItem && shown == .collapsed
+        let inside = !hidden && (p.map { InteractionPolicy.inHitRegion($0, body: bodyRect, wasInside: ui.hovering) } ?? false)
         let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
@@ -658,7 +810,7 @@ final class IslandController: NSObject {
         let timer = hover.sample(
             at: t, point: point,
             inside: collapsed && ui.hovering,
-            eligible: collapsed && Prefs.hoverOpen,
+            eligible: collapsed && Prefs.hoverOpen && presentation == .notch,
             pinnedTop: (point?.y ?? .infinity) <= Motion.topPin
         )
         switch timer {
@@ -679,7 +831,7 @@ final class IslandController: NSObject {
             guard let self else { return }
             self.openWork = nil
             let fired = self.now
-            guard self.ui.mode == .collapsed, Prefs.hoverOpen, self.hover.shouldOpen(at: max(fired, deadline)) else { return }
+            guard self.ui.mode == .collapsed, self.presentation == .notch, Prefs.hoverOpen, self.hover.shouldOpen(at: max(fired, deadline)) else { return }
             self.triggerTime = fired
             self.set(.expanded, opener: .hover)
         }
@@ -697,7 +849,7 @@ final class IslandController: NSObject {
         let previous = ui.mode
         let wasPassive = recoveryPresentation == .passive
         if mode != .peek || wasPassive {
-            recoveryPresentation = opener == .jumpRecovery ? .passive : nil
+            recoveryPresentation = opener == .jumpRecovery || opener == .notice ? .passive : nil
         }
         // A peek that replaces the passive notice ends it: it must not come back when the peek opens.
         if mode == .peek, wasPassive { ui.jumpRecovery = nil }
@@ -715,6 +867,9 @@ final class IslandController: NSObject {
         }
         if mode == .expanded && previous != .expanded {
             history.refresh()
+            checkForUpdate(announce: false)  // before the frame is measured: a notice adds a row
+            // The launch open follows `show()`'s own status reads; any other open asks again.
+            refreshSetupOnOpen(readStatus: opener != .launch)
             if ui.taskUsage != nil { taskUsage.refresh() }
             ui.historyOpen = general.keepHistoryOpen()
         }
@@ -731,6 +886,8 @@ final class IslandController: NSObject {
         } else if mode != previous || opener == .peek {
             openedAt = now
         }
+        updatePanelVisibility(for: mode)
+        statusItem?.setHighlighted(mode != .collapsed)
         updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
         // Starts the re-arm clock at once for a pointer that is already outside.
@@ -748,7 +905,8 @@ final class IslandController: NSObject {
         if mode == .collapsed {
             guard panel.keyAllowed || panel.isKeyWindow else { return }
             panel.keyAllowed = false
-            // Ordering out and back in gives key to the active app's window again.
+            // Ordering out and back in gives key to the active app's window again. With the menu bar
+            // item the panel stays up for the close animation; `hideWork` takes it down after.
             panel.orderOut(nil)
             panel.orderFrontRegardless()
         } else if mode != previous || wasPassive {
@@ -805,6 +963,57 @@ final class IslandController: NSObject {
         }
         collapseWork = work
         scheduleClose(delay, work)
+    }
+
+    // MARK: Status notices
+
+    /// Shows a notice. The first time it appears while the island is closed, the island opens
+    /// itself for the passive dwell, once; the dot stays until the notice is cleared.
+    func raiseNotice(_ notice: StatusNotice, announce: Bool = true) {
+        let isNew = ui.notices.raise(notice)
+        syncFrame(for: ui.mode)
+        guard isNew, announce, ui.mode == .collapsed else { return }
+        set(.expanded, opener: .notice)
+    }
+
+    func clearNotice(_ kind: StatusNotice.Kind) {
+        guard ui.notices.contains(kind) else { return }
+        ui.notices.clear(kind)
+        syncFrame(for: ui.mode)
+    }
+
+    /// Re-reads the bundle on disk. Called as the island opens and by the app's timer.
+    func checkForUpdate(announce: Bool = true) {
+        guard let updateWatch else { return }
+        if let notice = updateWatch.notice() {
+            raiseNotice(notice, announce: announce)
+        } else {
+            clearNotice(.restartAfterUpdate)
+        }
+    }
+
+    /// Runs one attempt to bind the event socket (replaying the spool when it works) and keeps its notice in step.
+    func attemptEventSocket(_ start: () throws -> Void) {
+        eventSocketResult(EventSocket.bind(start, replaying: store))
+    }
+
+    /// The outcome of a bind: nil clears the notice, a failure raises it.
+    func eventSocketResult(_ failure: Error?) {
+        guard let failure else { return clearNotice(.eventSocketFailed) }
+        NSLog("Bellhop: could not listen on \(Paths.socket): \(failure)")
+        raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
+    }
+
+    private func performNotice(_ action: NoticeAction) {
+        guard !ui.settingsOpen else { return }
+        switch action {
+        case .restart:
+            guard ui.notices.contains(.restartAfterUpdate) else { return }
+            restartApp?()
+        case .retrySocket:
+            guard ui.notices.contains(.eventSocketFailed) else { return }
+            retryEventSocket?()
+        }
     }
 
     // MARK: Session transitions
@@ -991,10 +1200,6 @@ final class IslandController: NSObject {
         if ui.mode == .expanded { frameChanged(from: height) }
     }
 
-    func installHooks() {
-        runClaudeHook("install")
-    }
-
     // MARK: Settings
 
     /// A settings control was clicked or pressed. A route change drops the field's keyboard focus,
@@ -1010,6 +1215,11 @@ final class IslandController: NSObject {
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
+        // Another app may have let go of the shortcut since launch.
+        if model.route == .general, before != .general, let retry = general.retryShortcuts {
+            let shortcuts = retry()
+            model.updateSystem { $0.shortcuts = shortcuts }
+        }
         if model.route != before || model.pageHeight != oldPageHeight {
             settingsRouteChangedAt = now
             panel?.makeFirstResponder(nil)
@@ -1040,13 +1250,13 @@ final class IslandController: NSObject {
         case .setShowPullRequests(let on):
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
-        case .setWaitingShortcut(let shortcut):
-            let shortcuts = general.setWaitingShortcut(shortcut)
-            settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .setClaudeUsage(let on): setClaudeUsage(on)
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
             taskUsage.showCodex = on
+        case .setWaitingShortcut(let shortcut):
+            let shortcuts = general.setWaitingShortcut(shortcut)
+            settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .openRepository: openExternal(AboutInfo.repositoryURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .quit: quitApp()
@@ -1080,6 +1290,7 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
+            $0.loginError = self.login.error
             $0.openOnHover = hover
             $0.keepHistoryOpen = history
             $0.showPullRequests = pullRequests
@@ -1114,14 +1325,25 @@ final class IslandController: NSObject {
         }
     }
 
+    /// Changes the login item and says what happened: a failure is in `login.error` for the guide's row,
+    /// not only in the log. The General page's switch moves to what the system holds afterwards.
     private func setLogin(_ on: Bool) {
+        var failure: String?
         do {
             try general.setLogin(on)
         } catch {
             NSLog("Bellhop: login item: \(error)")
+            failure = on ? "Couldn’t add Bellhop to Login Items" : "Couldn’t remove Bellhop from Login Items"
         }
         let actual = general.loginEnabled()
-        settingsModel?.updateSystem { $0.openAtLogin = actual }
+        // Registered, but the system wants approval first: the switch stays off, with the way forward.
+        if failure == nil, on, !actual { failure = "Allow Bellhop in System Settings → Login Items" }
+        login = SetupLogin(on: actual, error: failure)
+        settingsModel?.updateSystem {
+            $0.openAtLogin = actual
+            $0.loginError = failure
+        }
+        rebuildSetup()
     }
 
     /// Settings became visible: both agents' hook status is read again, so the root's Hooks value
@@ -1140,34 +1362,40 @@ final class IslandController: NSObject {
             guard let self, self.claudeEpoch == epoch else { return }
             let ends = self.claudeStatusEndsRunning
             self.claudeStatusEndsRunning = false
-            self.claudeHookStatus = ClaudeHookStatus(output: output, exitCode: code, previous: self.claudeHookStatus)
-            self.settingsModel?.updateSystem {
-                $0.claude = self.claudeHookStatus
+            self.changeHooks {
+                let status = ClaudeHookStatus(output: output, exitCode: code, previous: $0.claude)
+                $0.claude = status
+                // A read that failed keeps the installer's words (`Could not parse ...`) for the guide's footer.
+                if case .failed = status { $0.claudeFailure = ConnectFailure(output: output) } else { $0.claudeFailure = nil }
+                $0.claudeOutdated = ClaudeHookStatus.isOutdated(output: output)
                 if ends { $0.running[.claude] = nil }
             }
         }
     }
 
-    /// An install or an uninstall from the Hooks page, through the same runner as the right-click menu.
-    private func runHook(_ agent: HookAgent, _ command: HookCommand) {
+    /// An install or an uninstall: the Hooks page's switches, the right-click menu and the guide's
+    /// Connect all come here. A second command for an agent that is still running starts nothing.
+    func runHook(_ agent: HookAgent, _ command: HookCommand) {
+        guard sharedHooks.running[agent] == nil else { return }
+        changeHooks { $0.running[agent] = command }
         switch (agent, command) {
-        case (.claude, .installing): runClaudeHook("install")
-        case (.claude, .removing): runClaudeHook("uninstall")
+        case (.claude, .installing): runClaudeHook("install", command)
+        case (.claude, .removing): runClaudeHook("uninstall", command)
         case (.codex, _): runCodexHook(command)
         }
     }
 
-    private func runClaudeHook(_ name: String) {
+    private func runClaudeHook(_ name: String, _ command: HookCommand) {
         let revision = store.hookReceiptRevision(for: .claude)
-        runHooks(name) { [weak self] code, _ in
+        runHooks(name) { [weak self] code, output in
             guard let self else { return }
             if code == 0 {
                 self.store.resetHookReceipt(for: .claude, ifUnchangedSince: revision)
                 self.readClaudeStatus(thenEnd: true)
             } else {
-                self.claudeHookStatus = self.claudeHookStatus.afterUpdateFailure()
-                self.settingsModel?.updateSystem {
-                    $0.claude = self.claudeHookStatus
+                self.changeHooks {
+                    $0.claude = $0.claude.afterUpdateFailure()
+                    $0.claudeFailure = ConnectFailure(output: output)
                     $0.running[.claude] = nil
                 }
             }
@@ -1180,6 +1408,150 @@ final class IslandController: NSObject {
         switch command {
         case .installing: codexHooks.install(onConfigured: configured)
         case .removing: codexHooks.uninstall(onConfigured: configured)
+        }
+    }
+
+    /// The one writer of the shared hook state. What changed is copied to the settings model when there
+    /// is one, and the guide is rebuilt. Fields that did not change are left alone in the model.
+    private func changeHooks(_ change: (inout SharedHooks) -> Void) {
+        let before = sharedHooks
+        change(&sharedHooks)
+        guard sharedHooks != before else { return }
+        let now = sharedHooks
+        settingsModel?.updateSystem {
+            if now.claude != before.claude { $0.claude = now.claude }
+            if now.codex != before.codex { $0.codex = now.codex }
+            if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
+            if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
+            if now.running != before.running { $0.running = now.running }
+        }
+        rebuildSetup()
+    }
+
+    /// Codex reports through `CodexHooks`; its state and the end of its commands join the shared state.
+    private func followCodexHooks() {
+        codexHooks.onChange = { [weak self] in
+            guard let self else { return }
+            self.changeHooks {
+                $0.codex = self.codexHooks.state
+                $0.codexOutdated = self.codexHooks.outdated
+            }
+        }
+        codexHooks.onFinish = { [weak self] in
+            self?.changeHooks { $0.running[.codex] = nil }
+        }
+    }
+
+    // MARK: First run
+
+    /// Decides `setupDone`, finds the agents, and opens the island by itself when nothing is set up.
+    /// `show()` calls it last; a controller that never shows does no first-run work.
+    func startSetup() {
+        let presence = hookPresence()
+        let hasSessions = !store.sessions.isEmpty
+        let stored = setupStore.load()
+        setupDone = SetupPolicy.doneAtFirstLaunch(stored: stored, hookPresent: presence.any, hasSessions: hasSessions)
+        if stored == nil { setupStore.save(setupDone) }
+        foundAgents = detectAgents()
+        login = SetupLogin(on: general.loginEnabled())
+        setupStarted = true
+        // `show()` has already asked for both statuses: they decide, over the text check, whether a hook
+        // entry is Bellhop's current command. Nothing is read again here.
+        rebuildSetup()
+        if SetupPolicy.opensAtLaunch(done: setupDone, hookPresent: presence.any, hasSessions: hasSessions) {
+            set(.expanded, opener: .launch)
+        }
+    }
+
+    /// Rebuilds `ui.setup` from the shared state: the guide while an empty list needs it, else nil.
+    private func rebuildSetup() {
+        guard setupStarted else { return }
+        // A detached worker can confirm hooks before the first session arrives and gets its peek.
+        if !setupDone, !store.liveSessionHookAgents.isEmpty { finishSetup() }
+        let presence = hookPresence()
+        guard SetupPolicy.showsGuide(done: setupDone, hookPresent: exactPresence(presence).any) else {
+            if ui.setup != nil { ui.setup = nil }
+            return
+        }
+        let guide = SetupGuide(setupInputs(presence))
+        // Open at Login is on by default, once: the first time the guide shows an agent connected.
+        if guide.login != nil, !setupStore.loginOffered() {
+            setupStore.markLoginOffered()
+            if !login.on {
+                setLogin(true)
+                return
+            }
+        }
+        if ui.setup != guide { ui.setup = guide }
+    }
+
+    /// The free text check, corrected by the exact status once an answer is in. A hook entry that is
+    /// not Bellhop's current command (a moved app, an old uninstall) reads as present in the text and
+    /// absent in the status; the status wins.
+    private func exactPresence(_ text: HookPresence) -> HookPresence {
+        var present = text
+        if case .installed(let count, _) = sharedHooks.claude { present.claude = count > 0 }
+        switch sharedHooks.codex {
+        case .notInstalled: present.codex = false
+        case .active, .needsReload, .untrusted, .trustUnknown: present.codex = true
+        case .unknown, .error: break
+        }
+        return present
+    }
+
+    private func setupInputs(_ presence: HookPresence) -> SetupInputs {
+        var claude = sharedHooks.claude
+        var codex = sharedHooks.codex
+        // Before the first answer, a file with no mention of the hook is plainly "nothing installed".
+        if claude == .unknown, !presence.claude { claude = .installed(count: 0, total: SetupInputs.eventTotal) }
+        if codex == .unknown, !presence.codex { codex = .notInstalled }
+        return SetupInputs(claude: claude, codex: codex, running: sharedHooks.running,
+                           claudeFailure: sharedHooks.claudeFailure, found: foundAgents,
+                           setupDone: setupDone, codexPath: codexHooksPath(),
+                           received: store.liveHookAgents, login: login)
+    }
+
+    /// While the guide is live, each open reads the agents again (an install done in a terminal shows up).
+    /// When it is not live nothing runs.
+    private func refreshSetupOnOpen(readStatus: Bool = true) {
+        guard setupStarted else { return }
+        rebuildSetup()
+        guard ui.setup != nil else { return }
+        foundAgents = detectAgents()
+        login = SetupLogin(on: general.loginEnabled())
+        if readStatus {
+            if sharedHooks.running[.claude] == nil { readClaudeStatus(thenEnd: false) }
+            codexHooks.refresh()
+        }
+        rebuildSetup()
+    }
+
+    private func finishSetup() {
+        guard !setupDone else { return }
+        setupDone = true
+        setupStore.save(true)
+    }
+
+    /// The first session ever seen ends the guide, and a collapsed island peeks it once: a session that has
+    /// started but not been prompted is quiet, so without the peek the notch would stay bare.
+    private func sessionAdded(_ session: AgentSession) {
+        guard setupStarted, !setupDone else { return }
+        let peeks = SetupPolicy.peeksFirstSession(done: setupDone, collapsed: ui.mode == .collapsed)
+        finishSetup()
+        rebuildSetup()
+        if peeks { presentPeek(session, at: now) }
+    }
+
+    private func performSetup(_ action: SetupAction) {
+        switch action {
+        case .connect(let agent):
+            guard ui.setup != nil else { return }
+            runHook(agent, .installing)
+        case .toggleLogin:
+            guard ui.setup?.login != nil else { return }
+            setLogin(!login.on)
+        case .openDetails: openExternal(SetupLinks.details)
+        case .openTroubleshooting: openExternal(SetupLinks.troubleshooting)
         }
     }
 
@@ -1327,6 +1699,12 @@ final class IslandController: NSObject {
     // MARK: Keyboard and hot key
 
     /// Promote passive recovery to keyboard interaction before normal hot-key toggling.
+    /// Bellhop was opened while it was running: a healthy idle Bellhop draws nothing, so the open says it is there.
+    func reopened() {
+        guard ui.mode != .expanded else { return }
+        set(.expanded, opener: .reopen)
+    }
+
     func hotKeyPressed() {
         triggerTime = now
         let target: IslandMode = recoveryPresentation == .passive ? .expanded : KeyPolicy.hotKeyTarget(from: ui.mode)
@@ -1364,13 +1742,16 @@ final class IslandController: NSObject {
             return SessionMatch.find(ui.finderQuery, live: sessions, history: history.entries).map(\.target) + recoveryKeys
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
-        var rows = Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
+        var rows = ui.notices.targets  // above the list, so first
+        rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
             group.sessions.flatMap {
                 [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree).targets
             }
         }
+        // The guide's live buttons come before the history toggle; without a guide the Set Up Hooks row does.
+        if sessions.isEmpty { rows += ui.setup?.liveTargets ?? [] }
         if !hist.isEmpty { rows.append(.historyToggle) }
-        if sessions.isEmpty { rows.append(EmptyLine.hooksTarget) }
+        if sessions.isEmpty, ui.setup == nil { rows.append(EmptyLine.hooksTarget) }
         if ui.historyOpen {
             let recent = Metrics.historyRows(hist, expanded: ui.historyExpanded)
             rows += recent.rows.map { .resume($0.id) }
@@ -1645,7 +2026,7 @@ final class IslandController: NSObject {
             menu.addItem(i)
         }
 
-        let claudeInstalled = (claudeHookStatus.lastCount ?? 0) > 0
+        let claudeInstalled = (sharedHooks.claude.lastCount ?? 0) > 0
         item(claudeInstalled ? "Reinstall Claude Code Hooks" : "Install Claude Code Hooks", #selector(menuInstall))
         item("Remove Claude Code Hooks", #selector(menuUninstall), enabled: claudeInstalled)
         menu.addItem(.separator())
@@ -1694,13 +2075,13 @@ final class IslandController: NSObject {
         dismissSession(id)
     }
 
-    @objc private func menuInstall() { installHooks() }
+    @objc private func menuInstall() { runHook(.claude, .installing) }
 
-    @objc private func menuUninstall() { runClaudeHook("uninstall") }
+    @objc private func menuUninstall() { runHook(.claude, .removing) }
 
-    @objc private func menuCodexInstall() { runCodexHook(.installing) }
+    @objc private func menuCodexInstall() { runHook(.codex, .installing) }
 
-    @objc private func menuCodexUninstall() { runCodexHook(.removing) }
+    @objc private func menuCodexUninstall() { runHook(.codex, .removing) }
 
     @objc private func menuSound() { soundStore.update { $0.enabled.toggle() } }
 
@@ -1765,10 +2146,13 @@ struct GeneralControls {
     var showPullRequests: () -> Bool
     var setShowPullRequests: (Bool) -> Void
     var githubCLIFound: () -> Bool
-    var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
-    var setWaitingShortcut: (WaitingShortcut) -> ShortcutSettings = { ShortcutSettings(waiting: $0) }
     var showCodexUsage: () -> Bool = { true }
     var setShowCodexUsage: (Bool) -> Void = { _ in }
+    var shortcuts: () -> ShortcutSettings = { ShortcutSettings() }
+    var setWaitingShortcut: (WaitingShortcut) -> ShortcutSettings = { ShortcutSettings(waiting: $0) }
+    /// Registers the shortcuts again and returns how that went. General calls it as it opens, since
+    /// another app may have let go of a shortcut since launch. Nil in tests and snapshots.
+    var retryShortcuts: (() -> ShortcutSettings)?
 
     static let live = GeneralControls(
         loginEnabled: { SMAppService.mainApp.status == .enabled },
@@ -1786,7 +2170,28 @@ struct GeneralControls {
         setShowCodexUsage: { Prefs.showCodexUsage = $0 })
 }
 
+extension HookPresence {
+    /// Reads both agents' files for a mention of `bellhop-hook`. Nothing is started and nothing is written.
+    static let live = {
+        let claude = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
+        return HookPresence(claude: Hooks.mentionsHook(at: claude),
+                            codex: CodexHooks.mentionsHook(at: CodexHooks.defaultHooksURL()))
+    }
+}
+
+extension SetupStore {
+    static let live = SetupStore(load: { UserDefaults.standard.object(forKey: "setupDone") as? Bool },
+                                 save: { UserDefaults.standard.set($0, forKey: "setupDone") },
+                                 loginOffered: { UserDefaults.standard.bool(forKey: "loginOffered") },
+                                 markLoginOffered: { UserDefaults.standard.set(true, forKey: "loginOffered") })
+}
+
 enum Hooks {
+    static func mentionsHook(at url: URL) -> Bool {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return text.contains("bellhop-hook")
+    }
+
     /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
     /// when it ends (whatever its exit status) with the exit code and the output.
     static func run(_ command: String, completion: @escaping (Int32, String) -> Void = { _, _ in }) {

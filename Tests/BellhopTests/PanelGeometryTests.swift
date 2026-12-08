@@ -23,7 +23,7 @@ import Testing
         (CGSize(width: 200, height: 37), true),
         (CGSize(width: 180, height: 32), true),
         (CGSize(width: 232, height: 38), true),
-        (CGSize(width: 180, height: 24), false),  // the no-notch pill
+        (CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight), false),  // the no-notch pill
     ]
 
     nonisolated static let cases: [Case] = notches.flatMap { notch, has in
@@ -159,7 +159,7 @@ import Testing
 
     @Test func buildingWithoutADisplayPreservesTheInitialGeometry() throws {
         let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks())
-        controller.layoutScreens = { ([], nil) }
+        controller.layoutScreens = { [] }
         let notch = CGSize(width: 232, height: 38)
         controller.ui.notch = notch
         controller.ui.hasNotch = true

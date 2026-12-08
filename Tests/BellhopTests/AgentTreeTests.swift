@@ -125,13 +125,95 @@ import Testing
         }
     }
 
+    @Test(arguments: ["codex", "claude"])
+    func eachWorkerRowReportsItsOwnWaitingStateUntilItsRequestIsResolved(harness: String) throws {
+        let rig = try Rig()
+        let store = rig.store
+        let rootID = "waiting-workers"
+        let now = Self.referenceDate
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(rootID)
+        func send(_ name: String, _ offset: TimeInterval, agent: String? = nil, tool: String? = nil) {
+            var fields = ["session_id": rootID, "hook_event_name": name]
+            fields["agent_id"] = agent
+            fields["tool_name"] = tool
+            fields["tool_use_id"] = tool
+            store.ingest(["agent": harness, "ts": now.timeIntervalSince1970 + offset, "event": fields])
+        }
+        func expectRows(waiting: Set<String>) throws {
+            let session = try #require(store.sessions[rootID])
+            let rows = AgentTreeLayout(session: session, disclosure: disclosure).rows
+            #expect(Set(rows.map(\.id)) == ["first", "second", "working"])
+            for row in rows {
+                let state = waiting.contains(row.id) ? "Waiting" : "Working"
+                #expect(row.state == state)
+                #expect(row.accessibilityValue(at: now).hasPrefix("\(state), "))
+            }
+            #expect(session.runningSubagentCount == 3)
+        }
+
+        send("SessionStart", 0)
+        send("SubagentStart", 1, agent: "first")
+        send("SubagentStart", 2, agent: "second")
+        send("SubagentStart", 3, agent: "working")
+        send("PermissionRequest", 4, agent: "first", tool: "Read")
+        send("PermissionRequest", 5, agent: "second", tool: "Write")
+        send("PermissionRequest", 6, tool: "Bash")
+        #expect(store.sessions[rootID]?.attention?.title == "Allow Bash?")
+        try expectRows(waiting: ["first", "second"])
+
+        send("PostToolUse", 7, agent: "second", tool: "Write")
+        try expectRows(waiting: ["first"])
+        send("PostToolUseFailure", 8, agent: "first", tool: "Read")
+        try expectRows(waiting: [])
+    }
+
+    @Test func expiryRemovesTheWaitingRowWithoutChangingItsActiveSibling() throws {
+        let rig = try Rig()
+        let store = rig.store
+        let rootID = "waiting-worker-expiry"
+        let now = Self.referenceDate
+        var disclosure = AgentTreeDisclosure()
+        disclosure.toggleSession(rootID)
+        func send(_ name: String, _ offset: TimeInterval, agent: String? = nil) {
+            var fields = ["session_id": rootID, "hook_event_name": name, "tool_name": "Read"]
+            fields["agent_id"] = agent
+            store.ingest(["agent": "codex", "ts": now.timeIntervalSince1970 + offset, "event": fields])
+        }
+        let worker = UUID().uuidString
+        send("SessionStart", 0)
+        send("PermissionRequest", 1, agent: worker)
+        send("SubagentStart", 3, agent: "active")
+        let start = try #require(store.sessions[rootID])
+        let before = AgentTreeLayout(session: start, disclosure: disclosure)
+        #expect(before.rows.first { $0.id == worker }?.state == "Waiting")
+        #expect(start.runningSubagentCount == 2)
+
+        store.prune(now: now.addingTimeInterval(AgentSession.subagentExpiry + 2), alive: { _ in true })
+        let session = try #require(store.sessions[rootID])
+        let rows = AgentTreeLayout(session: session, disclosure: disclosure).rows
+        #expect(rows.map(\.id) == ["active"])
+        #expect(rows.first?.state == "Working")
+        #expect(rows.first?.accessibilityValue(at: now).hasPrefix("Working, ") == true)
+        #expect(session.attention == nil)
+        #expect(session.runningSubagentCount == 1)
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func mouseTargetsOpenTheNestedRowsWithoutTriggeringTheSessionJump() async throws {
         let rig = try Rig(hosted: true)
         let c = rig.controller
-        try await rig.waitForUpdate { rig.frame(root) != nil }
+        let notice = IslandTarget.notice(.restart)
+        c.raiseNotice(.restartAfterUpdate)
+        try await rig.waitForUpdate {
+            guard let noticeFrame = rig.frame(notice), let jumpFrame = rig.frame(.jump("tree")) else { return false }
+            return rig.frame(root) != nil && noticeFrame.maxY <= jumpFrame.minY
+        }
+        let noticeFrame = try #require(rig.frame(notice))
         let summaryFrame = try #require(rig.frame(root))
         let jumpFrame = try #require(rig.frame(.jump("tree")))
+        #expect(noticeFrame.maxY <= jumpFrame.minY)
+        #expect(c.hit(CGPoint(x: noticeFrame.midX, y: noticeFrame.midY)) == notice)
         #expect(summaryFrame.minY >= jumpFrame.maxY)
         #expect(summaryFrame.height == AgentTreeLayout.summaryHeight)
         #expect(c.hit(CGPoint(x: jumpFrame.midX, y: jumpFrame.midY)) == .jump("tree"))
@@ -156,6 +238,7 @@ import Testing
         let region = try #require(c.ui.listRegion)
         c.ui.listRegion = CGRect(x: region.minX, y: region.minY, width: region.width, height: 1)
         #expect(c.hit(CGPoint(x: childFrame.midX, y: childFrame.midY)) == nil)
+        #expect(c.hit(CGPoint(x: noticeFrame.midX, y: noticeFrame.midY)) == notice)
     }
 
     @Test func keyboardBacktracksAndReopeningStartsAtTheSessionList() throws {
@@ -574,6 +657,12 @@ import Testing
         #expect(layout.indent(for: deepRow) < initial.width / 2)
         try rig.selectWithKeyboard(last)
         #expect(c.ui.scrollRequest?.target == last)
+
+        c.raiseNotice(.restartAfterUpdate)
+        let withNotice = Metrics.maxList - Metrics.statusNoticeHeight
+        try await rig.waitForUpdate { c.ui.listRegion?.height == withNotice }
+        let body = Metrics.bodySize(.expanded, c.ui, rig.store.ordered, [])
+        #expect(body.height == c.ui.notch.height + Metrics.maxList + Metrics.footer)
     }
 
     @Test(.timeLimit(.minutes(1)))

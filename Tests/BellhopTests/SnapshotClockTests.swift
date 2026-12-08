@@ -3,13 +3,15 @@ import Testing
 @testable import Bellhop
 
 @Suite @MainActor struct SnapshotClockTests {
-    @Test func bothAgentTreeShotsUseTheFixtureClockForElapsedTime() throws {
+    @Test func agentTreeShotsUseTheFixtureClockForElapsedTime() throws {
         let clock = Date(timeIntervalSince1970: 1_800_000_000)
         let store = try Snapshot.demoAgentTreeStore(now: clock)
+        let waitingStore = try Snapshot.demoAgentTreeStore(now: clock, awaitingApproval: true)
         let history = HistoryStore(preview: [])
-        let shots = Snapshot.agentTreeShots(store: store, history: history, referenceDate: clock)
-        #expect(shots.map(\.name) == ["15-codex-agents", "15-codex-agents-expanded"])
-        #expect(shots.map { $0.tree?.openSessions["tree"] != nil } == [false, true])
+        let shots = Snapshot.agentTreeShots(store: store, waitingStore: waitingStore,
+                                           history: history, referenceDate: clock)
+        #expect(shots.map(\.name) == ["15-codex-agents", "15-codex-agents-expanded", "15-codex-agents-waiting"])
+        #expect(shots.map { $0.tree?.openSessions["tree"] != nil } == [false, true, true])
 
         var parentTimes: [String] = []
         for shot in shots {
@@ -19,7 +21,13 @@ import Testing
             let session = try #require(view.store.sessions["tree"])
             parentTimes.append(Elapsed.format(now.timeIntervalSince(session.phaseSince)))
         }
-        #expect(parentTimes == ["4m", "4m"])
+        #expect(parentTimes == ["4m", "4m", "15s"])
+
+        let waiting = try #require(shots.last)
+        let session = try #require(waiting.store.sessions["tree"])
+        let tree = AgentTreeLayout(session: session, disclosure: try #require(waiting.tree))
+        #expect(tree.rows.filter { $0.state == "Waiting" }.map(\.id) == ["tests"])
+        #expect(RowText.activity(session).text == "test-coverage asks: Allow Bash?")
     }
 
     @Test func everyNewTaskShotUsesTheUsageFixtureClock() {

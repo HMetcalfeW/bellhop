@@ -162,6 +162,20 @@ import Testing
         #expect(RowText.activity(s).text.hasPrefix("Explore asks: "))
     }
 
+    @Test func aCodexWorkerPermissionNamesTheDisambiguatedWorker() throws {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(agentEnvelope("SessionStart", session: "root", agent: "codex", ts: 1))
+        store.ingest(agentEnvelope("SubagentStart", session: "root", agent: "codex", ts: 2,
+                                   extra: ["agent_id": "first-a123456", "agent_type": "default"]))
+        store.ingest(agentEnvelope("SubagentStart", session: "root", agent: "codex", ts: 3,
+                                   extra: ["agent_id": "second-b123456", "agent_type": "default"]))
+        store.ingest(agentEnvelope("PermissionRequest", session: "root", agent: "codex", ts: 4,
+                                   extra: ["agent_id": "second-b123456", "tool_name": "Bash"]))
+
+        let root = try #require(store.sessions["root"])
+        #expect(RowText.activity(root).text == "Subagent b123456 asks: Allow Bash?")
+    }
+
     @Test func errorShowsTheMessageInTheErrorStyle() {
         var s = session()
         run(&s, [("StopFailure", ["error": "rate_limit"])])

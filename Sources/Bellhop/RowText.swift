@@ -20,8 +20,9 @@ enum RowText {
         case .attention:
             let a = s.attention ?? Attention(kind: .input, title: "Waiting for you")
             var text = a.kind == .question ? (a.detail ?? a.title) : a.title
-            if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }), !sub.type.isEmpty {
-                text = "\(sub.type) asks: \(text)"
+            if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }) {
+                let label = s.agent == CodexHistory.agent ? sub.displayLabel : sub.type
+                if !label.isEmpty { text = "\(label) asks: \(text)" }
             }
             return Activity(text: text, style: .strong)
         case .working:

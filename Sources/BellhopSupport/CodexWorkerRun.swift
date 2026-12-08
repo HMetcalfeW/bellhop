@@ -7,7 +7,7 @@ public struct CodexWorkerRun {
 
     public struct Snapshot {
         public let sessionHint: String?
-        fileprivate let startedAt: Date
+        public let startedAt: Date
         fileprivate let turn: String?
         fileprivate let previousTurn: String?
         fileprivate let previousRunAt: Date?

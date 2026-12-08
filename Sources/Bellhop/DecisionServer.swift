@@ -246,6 +246,8 @@ final class DecisionServer {
     /// Test seams. `afterBind` runs between `bind` and the check of what is at the path;
     /// `beforeStart` runs between a connection's admission and its sources starting.
     var afterBind: (() -> Void)?
+    /// `listen`, replaceable so a test can fail it, and change what is at the path, at that point.
+    var listenCall: (Int32, Int32) -> Int32 = { listen($0, $1) }
     var beforeStart: ((Connection) -> Void)?
 
     init(path: String, limits: Limits = Limits(), peerAllowed: @escaping (uid_t) -> Bool = { $0 == getuid() },
@@ -279,9 +281,11 @@ final class DecisionServer {
             raw.copyBytes(from: bytes)
             raw[bytes.count] = 0
         }
-        let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
-        try? FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            try SocketSecurity.secureDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
+        } catch let failure as SocketSecurity.Failure {
+            throw Failure(call: failure.call, code: failure.code)
+        }
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Failure(call: "socket", code: errno) }
@@ -290,33 +294,27 @@ final class DecisionServer {
 
         unlink(path)
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        // The socket is created owner-only, so there is no moment (and no `chmod` on a path that
-        // could have been swapped for a symlink) in which it is wider.
-        let previousMask = umask(0o177)
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
         }
-        let bindErrno = errno
-        umask(previousMask)
-        guard rc == 0 else {
-            errno = bindErrno
-            throw Self.fail("bind", closing: fd)
-        }
+        guard rc == 0 else { throw Self.fail("bind", closing: fd) }
         afterBind?()
-        // What is at the path must be the socket just bound: a socket, ours, owner-only. Anything
-        // else was swapped in, is not unlinked here, and nothing listens through it.
-        var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == getuid(),
-              info.st_mode & 0o077 == 0
-        else {
+        // `bind` makes the file with the process umask, which this code never changes (it is shared
+        // with every other thread). Nothing can connect before `listen`, so the brief wider mode is
+        // harmless; anything that is not the socket just bound (swapped in, not ours, still wide)
+        // fails closed, is not unlinked here, and nothing listens through it.
+        let identity: SocketSecurity.Identity
+        do {
+            identity = try SocketSecurity.narrowAndVerify(path)
+        } catch let failure as SocketSecurity.Failure {
             close(fd)
-            throw Failure(call: "path", code: EEXIST)
+            throw Failure(call: failure.call, code: failure.code)
         }
-        guard listen(fd, 16) == 0 else { throw Self.fail("listen", closing: fd, unlinking: path) }
+        guard listenCall(fd, 16) == 0 else { throw Self.fail("listen", closing: fd, unlinking: identity, at: path) }
         guard fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0 else {
-            throw Self.fail("fcntl", closing: fd, unlinking: path)
+            throw Self.fail("fcntl", closing: fd, unlinking: identity, at: path)
         }
-        bound = (info.st_dev, info.st_ino)
+        bound = identity
 
         generation += 1
         let current = generation
@@ -350,10 +348,7 @@ final class DecisionServer {
 
         guard let source else { return }
         // Only the file this server bound: a restarted or other instance may own the name now.
-        var info = stat()
-        if let identity, lstat(path, &info) == 0, info.st_dev == identity.dev, info.st_ino == identity.ino {
-            unlink(path)
-        }
+        if let identity { SocketSecurity.unlinkIfSame(path, as: identity) }
         source.cancel()
         // The descriptor closes in the cancel handler; wait so a connect right after `stop()` fails.
         // On the queue itself (a `deinit` there) waiting would never end.
@@ -361,10 +356,11 @@ final class DecisionServer {
         for connection in open { connection.shutDown() }
     }
 
-    private static func fail(_ call: String, closing fd: Int32, unlinking path: String? = nil) -> Failure {
+    private static func fail(_ call: String, closing fd: Int32,
+                             unlinking identity: SocketSecurity.Identity? = nil, at path: String = "") -> Failure {
         let code = errno
         close(fd)
-        if let path { unlink(path) }
+        if let identity { SocketSecurity.unlinkIfSame(path, as: identity) }
         return Failure(call: call, code: code)
     }
 
