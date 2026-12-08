@@ -811,6 +811,7 @@ final class IslandController: NSObject {
         let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
+        let previous = lastPointer
         if let p, let last = lastPointer {
             pointerReaimed = hypot(p.x - last.x, p.y - last.y) >= Motion.reaimDistance
         } else {
@@ -827,7 +828,15 @@ final class IslandController: NSObject {
         // × appearing on the hovered row is the same row.
         // Not when a scroll moved them: the highlight follows the scroll and the owner is watching it.
         let scrolling = lastScrollAt.map { t - $0 < Motion.scrollWindow } ?? false
-        if !pointerReaimed, !scrolling, !Self.sameRow(target, targetUnderPointer) {
+        // A small nudge that crosses a row's edge changed the target by moving the pointer, not the rows:
+        // the rows are what moved only if the old spot now holds another target.
+        let rowsMoved: Bool
+        if moved, let previous, shown != .collapsed {
+            rowsMoved = !Self.sameRow(hit(previous), targetUnderPointer)
+        } else {
+            rowsMoved = !Self.sameRow(target, targetUnderPointer)
+        }
+        if !pointerReaimed, !scrolling, rowsMoved {
             targetChangedAt = t
             changeAnchor = p
         }

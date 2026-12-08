@@ -258,6 +258,13 @@ enum CodexTerminals {
         var creators: [String: Identity] = [:]
         var earliestOutside: [String: Date] = [:]
         var loneTUI: [String: Identity] = [:]
+        // The threads each TUI is known to hold, by a pin that is still listed or by its one exact claim.
+        var holders: [Identity: Set<String>] = [:]
+        for probe in probes {
+            if let pin = probe.pinned, present.contains(pin) { holders[pin, default: []].insert(probe.id) }
+            let claims = exactClaimants(probe.id.lowercased(), in: tuis)
+            if claims.count == 1 { holders[claims[0].identity, default: []].insert(probe.id) }
+        }
         for probe in probes {
             let claims = exactClaimants(probe.id.lowercased(), in: tuis)
             let (verdict, tied) = judge(probe, present: present, tuis: tuis, claims: claims)
@@ -266,7 +273,7 @@ enum CodexTerminals {
             let only = onlyTUI(inDirectories: directories, of: tuis)
             earliestOutside[probe.id] = tuis.filter { outside(directories, $0) }.map(\.started).min()
             if probe.pinned == nil, probe.origin == .cli, claims.isEmpty,
-               let lone = loneCandidate(of: probe, in: tuis) { loneTUI[probe.id] = lone }
+               let lone = loneCandidate(of: probe, in: tuis, holders: holders) { loneTUI[probe.id] = lone }
             // As the older thread, `only` is the whole question; as the newer one it must also be
             // the sole candidate on the machine (`hasTUI(outside:)`).
             var evidence: Identity?
@@ -291,11 +298,16 @@ enum CodexTerminals {
     }
 
     /// The TUI `jumpMatch` would take by the lone-TUI guess: the only one possibly in the thread's
-    /// directories, with a readable directory, naming no other thread.
-    private static func loneCandidate(of probe: Probe, in tuis: [Proc]) -> Identity? {
-        let nearby = possiblyIn([probe.cwd] + probe.alsoIn, among: tuis)
+    /// directories, with a readable directory, naming no other thread. A TUI that names another
+    /// thread and is held by another probe's thread is that thread's own and does not count as a
+    /// rival (the same rule as `JumpHints.occupied`).
+    private static func loneCandidate(of probe: Probe, in tuis: [Proc], holders: [Identity: Set<String>]) -> Identity? {
         let id = probe.id.lowercased()
-        guard nearby.count == 1, let tui = nearby.first, !tui.cwd.isEmpty, !namesAnotherThread(than: id, in: tui)
+        let rivals = possiblyIn([probe.cwd] + probe.alsoIn, among: tuis).filter { tui in
+            let heldByAnother = holders[tui.identity]?.contains { $0 != probe.id } == true
+            return !(namesAnotherThread(than: id, in: tui) && heldByAnother)
+        }
+        guard rivals.count == 1, let tui = rivals.first, !tui.cwd.isEmpty, !namesAnotherThread(than: id, in: tui)
         else { return nil }
         return tui.identity
     }

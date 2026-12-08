@@ -275,6 +275,34 @@ private func codexEvent(_ name: String, _ id: String, ts: Double) -> [String: An
         #expect(st.jumpHints(for: try #require(st.sessions[loneID])).loneTUI == mine.identity)
     }
 
+    @Test func aPlainThreadBesideAResumedTUIIsStillFoundAfterTheSweepJudgedIt() throws {
+        // `codex resume <older>` is older's own TUI; thread B runs in a plain `codex` in the same folder.
+        let held = tui(500, start: at(-3600), argv: ["codex", "resume", older])
+        let mine = tui(600, start: at(-100))
+        let table = Table()
+        table.procs = [held, mine]
+        let st = codexStore(table)
+        st.ingest(codexEvent("UserPromptSubmit", older, ts: 0.5))
+        st.ingest(codexEvent("UserPromptSubmit", loneID, ts: 1))
+        st.sweepCodexTerminals(now: at(2))
+        let row = try #require(st.sessions[loneID])
+        let hints = st.jumpHints(for: row)
+        #expect(hints.restrictLone && hints.loneTUI == mine.identity, "the held TUI is not a rival, so mine was recorded")
+        var cli = row
+        cli.originator = "codex_cli_rs"
+        guard case .found(let found, .lone) = CodexTerminals.jumpMatch(for: cli, hints: hints,
+                                                                     sources: codexProcessFixture([held, mine])) else {
+            Issue.record("the plain TUI is not found after the sweep")
+            return
+        }
+        #expect(found.pid == 600)
+        // A resumed TUI nobody holds could be this thread's moved-on TUI: no lone TUI is recorded.
+        let free = codexStore(table)
+        free.ingest(codexEvent("UserPromptSubmit", loneID, ts: 1))
+        free.sweepCodexTerminals(now: at(2))
+        #expect(free.jumpHints(for: try #require(free.sessions[loneID])).loneTUI == nil)
+    }
+
     @Test func aTUIThatStartedAfterTheThreadWentQuietIsNeverItsLoneTUI() throws {
         // The app restarted after the thread's own TUI closed: the first TUI a sweep sees is a stranger.
         let stranger = tui(601, start: at(5000))

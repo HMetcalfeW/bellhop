@@ -364,6 +364,38 @@ import Testing
         #expect(rig.jumps.value == ["b"])
     }
 
+    @Test func aNudgeAcrossARowEdgeIsThePointerMovingNotTheRows() async {
+        let rig = Rig()
+        await rig.settleStable()
+        rig.ui.targets = [rig.row("a", y: 200), rig.row("b", y: 256)]
+        rig.ui.listRegion = nil
+        rig.clock.value = 600
+        rig.point(rig.centre, 255.6)
+        #expect(rig.ui.hovered == .jump("a"))
+        rig.clock.value = 601
+        rig.point(rig.centre, 256.4)  // under two points, over the edge
+        #expect(rig.ui.hovered == .jump("b"))
+        rig.click(rig.centre, 256.4, at: 601.1)
+        await rig.turn()
+        #expect(rig.jumps.value == ["b"], "nothing moved but the pointer, so the click is not held back")
+    }
+
+    @Test func aNudgeWhileTheRowsReallyMovedIsStillHeldBack() async {
+        let rig = Rig()
+        await rig.settleStable()
+        rig.ui.targets = [rig.row("a", y: 200), rig.row("b", y: 256)]
+        rig.ui.listRegion = nil
+        rig.clock.value = 700
+        rig.point(rig.centre, 255.6)
+        #expect(rig.ui.hovered == .jump("a"))
+        rig.clock.value = 701
+        rig.ui.targets = [rig.row("b", y: 200), rig.row("a", y: 256)]  // the rows swapped
+        rig.point(rig.centre, 256.4)
+        rig.click(rig.centre, 256.4, at: 701.1)
+        await rig.turn()
+        #expect(rig.jumps.value.isEmpty)
+    }
+
     @Test func aPointerJitterBelowTwoPointsDoesNotClearTheHoldBack() async {
         let rig = Rig()
         let a = Self.middle(rig, "a")
