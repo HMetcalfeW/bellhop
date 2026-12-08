@@ -197,7 +197,10 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> Jum
         #expect(session.origin == .cli && session.launchCwd == nil)
 
         let rec = JumpRecorder()
-        let controller = IslandController(store: store, history: HistoryStore(preview: []))
+        let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.runJump = { current, done in
             Jumper.jump(to: current, io: realIO(rec, [tui(70, start: 0)]), completion: done)
         }

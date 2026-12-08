@@ -15,7 +15,10 @@ private struct Rig {
 
     init(mode: IslandMode = .collapsed, enabled: Bool = true) {
         _ = TestEnv.support
-        controller = IslandController(store: store, history: HistoryStore(preview: []))
+        controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                      taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         // No wall-clock timer closes the island here (a peek fuse is 3-6 s): a slow machine would fire it mid-test.
         controller.scheduleClose = { _, _ in }
         let dir = soundToneRoot(["Glass.aiff", "Tink.aiff", "Basso.aiff", "Ping.aiff", "Pop.aiff",
@@ -283,7 +286,10 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
     /// The header gear sits above the list; the list region starts below it.
     private func expanded(_ menus: Menus) -> IslandController {
         _ = TestEnv.support
-        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }), history: HistoryStore(preview: []))
+        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        c.runHooks = { _, _ in }
+        c.general = fakeGeneralControls()
         c.presentSettingsMenu = { menus.shown.append($0) }
         c.set(.expanded, opener: .click)
         c.ui.listRegion = CGRect(x: 0, y: 37, width: 340, height: 300)

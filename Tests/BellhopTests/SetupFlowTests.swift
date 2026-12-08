@@ -57,7 +57,8 @@ private final class Rig {
                 codexPending.value.append((args.joined(separator: " "), completion))
             })
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        c = IslandController(store: store, history: HistoryStore(preview: history), codexHooks: codex)
+        c = IslandController(store: store, history: HistoryStore(preview: history), codexHooks: codex,
+                             taskUsage: tempTaskUsage())
         self.presence = Box(presence)
         self.stored = Box(stored)
         let (runs, pending) = (runs, pending)

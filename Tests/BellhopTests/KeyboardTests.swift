@@ -172,7 +172,8 @@ private struct Rig {
             completion(codexExit, "")
         })
         let history = HistoryStore(preview: history)
-        let controller = IslandController(store: store, history: history, codexHooks: codex)
+        let controller = IslandController(store: store, history: history, codexHooks: codex, taskUsage: tempTaskUsage())
+        controller.general = fakeGeneralControls()
         self.controller = controller
         self.codexRuns = codexRuns
         let (jumps, resumes, hookRuns, pending, menus) = (Box<[String]>([]), Box<[String]>([]), Box<[String]>([]),
