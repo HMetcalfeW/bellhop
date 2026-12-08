@@ -40,11 +40,12 @@ From the git log, #1 to #47.
 - **Jump to the session.** A click brings the right terminal tab forward, for Claude Code and for
   Codex, with a recovery notice when the tab is gone or Automation is denied (#4, #8, #13, #21, #38).
 - **Every waiting request is kept.** Overlapping permission requests from subagents each stay
-  listed, and Ctrl-Opt-J cycles through waiting sessions in a stable order (#38).
+  listed, an answered Codex permission clears once its tool runs, and Ctrl-Opt-J cycles through
+  waiting sessions in a stable order (#38, #47).
 - **Where each session is working.** Worktree, branch and open pull request on the row; folders
   with the same name stay distinct (#22, #29, #34).
 - **Find and resume.** Recent sessions, a session finder, resume for closed Codex terminals, and
-  Codex sessions found from the process before their first event (#5, #16, #27, #46, #47).
+  Codex sessions found from the process before their first event (#5, #16, #27, #46).
 - **Start a task.** New Task picks Claude or Codex, a folder and a prompt, and opens an ordinary
   interactive session in Terminal. A failed start keeps the draft (#16, #38).
 - **Usage at a glance.** Each harness's limit windows and reset times, read only from files the
@@ -127,9 +128,14 @@ In order.
 - **Evidence:** owner request (2026-12-07). `C`: the first-party agent view dispatches with
   `--model` and `--effort`; Claude Squad sets a program per session. `T1`: with limits the loudest
   complaint, choosing a cheaper model per task is the user's main lever.
+- **Scope note:** the Codex list in this version is the catalog built into the installed Codex,
+  read offline, plus a custom ID. The account's own list is D10.
 - **Size:** L. Four packages; see `docs/plans/bellhop-model-picker.md`.
-- **Depends on:** nothing merged. It shares `IslandController.swift` with #49, so the two land in
-  sequence, not at once.
+- **Depends on:** nothing merged. It does not wait for #49: whichever of the two lands second
+  merges `main`. Both edit `Sources/Bellhop/IslandController.swift`, `Sources/Bellhop/Snapshot.swift`,
+  `Sources/Bellhop/App.swift`, `Sources/BellhopHook/main.swift`, `scripts/test-hook.sh` and
+  `README.md`; #49 also changes `scripts/test.sh` and `Tests/BellhopTests/PanelGeometryTests.swift`,
+  which the picker's acceptance runs rely on.
 - **Signal:** a session launched with Opus and high effort shows "Claude Code · Opus …" on its row
   at its first event; no permission flag appears in any command Bellhop builds; a CLI that exits at
   once leaves the draft in the panel.
@@ -272,7 +278,7 @@ Each is `needs Hunter`. None blocks N1 to N5 except D5.
 | D7 | **In-app updates** (X5) | Needs a public appcast URL and an update-signing key that only the owner can create and keep. | **Yes, after 0.2.0.** It removes the upgrade friction the audit found. |
 | D8 | **The pilot** (X7) | The owner's time and contacts. | **Run it after 0.2.0**, with X1 in the build if it is ready. |
 | D9 | **Spotify sounds** (L6) | Needs the owner's developer registration. | **Drop it** unless the owner wants it for themselves. |
-| D10 | **`model/list` wording in `AGENTS.md`** (N4) | The model picker asks Codex's app-server for the account's model list. Codex holds the sign-in; Bellhop reads no credential. The safety rules do not name this call either way. | **Add one sentence** to Safety saying `model/list` is allowed and the two account usage calls are not, so later sessions do not have to guess. |
+| D10 | **The account's Codex model list, through `model/list` on Codex's app-server** (N4) | It would show exactly the models the signed-in account can use. When Bellhop runs it, the app-server may refresh its model list online with the user's sign-in, and it writes thousands of files into the Codex home. Bellhop reads no credential, but `AGENTS.md` does not name the call either way. | **Not in the first version.** The picker ships with the catalog built into the installed Codex, read offline, plus a custom ID. Approve this only if that catalog proves wrong in daily use. If approved, add one sentence to `AGENTS.md` Safety in the same PR: `model/list` is allowed; the two account usage calls are not. |
 
 ## 6. Out of scope, and why
 

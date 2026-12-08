@@ -2,7 +2,7 @@
 
 A buildable plan: four work packages that own disjoint files, three in parallel and then one.
 `AGENTS.md` binds every builder (safety rules, tests for the positive and the negative case, render
-and look, one worktree per builder, at most two test runs at once on the Mac). Read
+and look, one worktree per builder, and the run limits in section 6). Read
 `docs/plans/bellhop-apple-settings.md` for the design rules this follows.
 
 Line numbers are for `main` at `86c53e4`.
@@ -11,29 +11,32 @@ Line numbers are for `main` at `86c53e4`.
 
 Owner: "I like being able to start sessions but it would be nice to select the model."
 
-`needs Hunter`. None blocks the build; each has a default the builders follow until it is answered.
+`needs Hunter`. It does not block the build: v1 ships without it.
 
-| # | Question | Recommendation and the default built |
+| # | Question | Recommendation |
 |---|---|---|
-| H1 | **How the list opens.** The settings plan's S14 says a choice from a short set is "a switch, a segmented control or a page of ticked rows", never an `NSMenu`. The request for this feature asked for pop-up menus like System Settings. | **A pop-up button that opens a ticked list in place** (M2 below): the button looks like System Settings', and the list is S14's ticked rows, drawn in the panel where the folder rows are. A floating menu was designed first and dropped (section 5.7). The renders in the build PR are where this is confirmed. |
-| H2 | **Project-level Claude settings.** A project's `.claude/settings.json` or `.claude/settings.local.json` can set `model` and override the user's file, so "Default · Fable" can be wrong inside such a project. Reading them was not part of what was cleared for this feature (the user's own `~/.claude/settings.json` was). | **Yes, read them, same three keys only.** Until approved, v1 reads the user's file only. Approval is a two-line change: the reader already takes a list of files (5.2). |
-| H3 | **`AGENTS.md` wording.** The Codex list comes from `model/list` on Codex's own app-server. Codex holds the sign-in and Bellhop reads no credential, but the safety rules do not name the call. | **Add one sentence to Safety**: `model/list` is allowed; `account/rateLimits/read` and `account/usage/read` stay forbidden. Not part of these packages unless approved. |
+| H3 | **The account's own Codex model list, through `model/list` on `codex app-server`.** It would show exactly the models the signed-in account can use. What Codex does when Bellhop runs it, as the review of this plan found: the app-server may refresh its model list online using the user's sign-in, and it writes thousands of files into the Codex home. Bellhop itself would read no credential, but `AGENTS.md` does not name the call either way. | **Not in v1.** v1 reads only the catalog built into the installed Codex, offline (M5). Approve this later only if that catalog proves wrong in daily use (models missing, or listed but refused). If approved it is a follow-up package (section 11), with one sentence added to `AGENTS.md` Safety in the same PR: `model/list` is allowed; `account/rateLimits/read` and `account/usage/read` stay forbidden. |
 
-`architect decided`:
+Decided. `host decided` rows were settled by the lead session after the plan's review; the rest are
+`architect decided`.
 
 | # | Decision | Why |
 |---|---|---|
+| H1 | `host decided`: **the list opens in place.** A pop-up button in System Settings' style opens a ticked list where the folder rows are (M2). | The settings plan's S14 allows "a switch, a segmented control or a page of ticked rows" and never an `NSMenu`. The floating menu first asked for was designed and dropped (5.7). |
+| H2 | `host decided`: **project-level Claude settings are read**, read-only, the same three keys: the chosen folder's `.claude/settings.local.json` and `.claude/settings.json`, ahead of the user's file. | A project can set `model` and override the user's file, so "Default · Fable" would be wrong inside it. |
 | M1 | **The Model row sits directly under the harness tiles**, above Folder. | The model list belongs to the harness and changes with it. Reading order becomes who, which model, where, what, go. The panel keeps its 363 pt height: with five recent folders the content is 353 pt (5.7). |
 | M2 | **The list opens in place of the folder rows**, as ticked rows in up to three columns. Prompt and Launch stay visible. | The island routes clicks through its own target frames, and the prompt is a real AppKit text field. A floating menu would overlap live targets and that field, and a long Codex list would need a scrolling region inside it. Replacing the folder rows has nothing beneath it to mis-click, needs no scrolling, and reuses the panel's existing "ticked row" look for recent folders. |
 | M3 | **Remember the last choice per harness, not per folder.** Saved when a launch is confirmed. | The choice follows the task more than the folder. Per-folder memory would change the Model button when you pick a folder, after you had already set it. If the owner wants it later it is a key change in one file. |
 | M4 | **"Default" passes no flag.** For Claude it reads "Default · Fable" when the settings name a model. For Codex it reads "Default". | Passing nothing lets each CLI apply its own precedence (environment, project, profile). Codex's default depends on `config.toml` layers and profiles that Bellhop does not parse; a guessed name would be wrong some of the time. |
-| M5 | **The Codex fallback list is the catalog built into the user's own Codex**, read with `codex debug models --bundled`, not a list compiled into Bellhop. If that fails too, the list is Default and Custom…. | A list compiled into Bellhop is stale the week after a model ships. The bundled catalog is offline, needs no sign-in, and always matches the installed CLI. Verified on codex-cli 0.174.0 (section 3). |
+| M5 | **The Codex list is the catalog built into the user's own Codex**, read with `codex debug models --bundled`, plus Custom…. It is not a list compiled into Bellhop, and in v1 it is not the app-server's (H3). If the command fails, the list is Default and Custom…. | A list compiled into Bellhop is stale the week after a model ships. The bundled catalog is offline, needs no sign-in, and always matches the installed CLI. Verified on codex-cli 0.174.0 (section 3). It can name a model the account cannot use; the CLI then says so in the session (R3), and Custom… covers a model it lacks. |
 | M6 | **Claude's policy filter is a courtesy, not a control.** Bellhop hides what `availableModels` and `deniedModels` rule out; the CLI still enforces its own policy, including managed settings Bellhop does not read. | Bellhop cannot see every settings layer. Hiding what will fail is good manners; claiming to enforce policy would be false. |
 | M7 | **A launch that dies at once is detected by the app on its own clock**, through a second write-once file beside the receipt. The panel waits up to one second after "started" before it closes. | See 5.6. The alternative, a timer inside the helper, puts a wall-clock wait in the path the hook tests run, which `AGENTS.md` forbids. The cost is that the panel stays up to a second longer on every launch; Terminal is already in front by then. |
 | M8 | **No effort on the row, and no placeholder row before the first event.** | The row's model comes from the session's own first event, about a second after launch (5.5). Hook payloads carry no effort. A placeholder row would be state Bellhop invented. The live effort is a roadmap item (X6). |
 | M9 | **Claude effort values offered are `low`, `medium`, `high`, `xhigh`, `max`.** | That is the set the installed CLI (2.1.337) lists for `--effort`. A value its help does not list would fail the launch. |
 | M10 | **No CLI version probing.** | An older CLI that lacks `--effort` or an alias exits with its own message in Terminal, and M7 keeps the draft. |
 | M11 | **One PR** for all four packages, on `feat/model-picker`. | Owner rule: fold related work into one PR. |
+| M12 | `host decided`: **the picker does not wait for #49.** Whichever of #49 and `feat/model-picker` lands second merges `main`. | The two share eight files (R1) but no behaviour; holding either one costs more than one merge. |
+| M13 | **Codex's Default has no effort list.** With the model on Default, the Effort button is disabled and reads "Default". | The bundled catalog does not say which model the user's configuration selects, so Bellhop cannot know which efforts apply. Default stays whatever the CLI resolves. |
 
 ## 1. Goal
 
@@ -47,6 +50,7 @@ the whole draft if the CLI dies on the way up.
   one `-c model_reasoning_effort=…`, and no other option, ever.
 - Reading `~/.codex/auth.json`, the Keychain or any token; calling `account/rateLimits/read`,
   `account/usage/read` or any OAuth endpoint.
+- Starting `codex app-server` for this feature, or calling `model/list` (H3; section 11).
 - Editing `~/.claude/settings.json`, `~/.codex/config.toml` or any project file. This feature only reads.
 - Changing the model of a running session, or showing effort on a row (roadmap X6).
 - Codex profiles (`-p`), service tiers, `opusplan` or 1M-context variants as menu entries (they can be typed as a custom ID).
@@ -68,15 +72,15 @@ offline tooling only. No session was started and no account call was made.
 | Settings keys `model`, `availableModels`, `deniedModels` exist | same docs; value shapes not re-checked (V2) |
 | There is no list-models command for Claude accounts | same docs |
 | `codex -m <model>`; `codex -c key=value`, value parsed as TOML | `codex --help` |
-| `model/list` takes `{cursor, limit, includeHidden, modelProvider}` and returns `{data: [Model], nextCursor}`; a `Model` has `id`, `model`, `displayName`, `hidden`, `isDefault`, `defaultReasoningEffort`, `supportedReasoningEfforts: [{reasoningEffort, description}]` | `codex app-server generate-json-schema` |
-| `codex debug models --bundled` prints `{models: [{slug, display_name, visibility, priority, default_reasoning_level, supported_reasoning_levels: [{effort, description}]}]}` with no network | run locally |
+| `codex debug models --bundled` prints `{models: [{slug, display_name, visibility, priority, default_reasoning_level, supported_reasoning_levels: [{effort, description}]}]}`; its help says it skips the refresh and dumps only the catalog shipped in the binary. The output is about 920 KB, because each entry carries its full instructions | run locally |
+| For the gated follow-up only (section 11): `model/list` takes `{cursor, limit, includeHidden, modelProvider}` and returns `{data: [Model], nextCursor}`; a `Model` has `model`, `displayName`, `hidden`, `isDefault`, `supportedReasoningEfforts` | `codex app-server generate-json-schema` |
 | Codex effort values vary by model (the bundled catalog includes `ultra` on some) | same output |
 
 To verify before coding (each is a few minutes; record the result in the PR):
 
 - **V1.** From the Claude Code model configuration page: which effort values each current alias accepts, Haiku in particular. Adjust the one table in 5.2.
 - **V2.** From the same page: the value shape of `availableModels` and `deniedModels` (arrays of aliases, full IDs or both). Adjust the matching rule in 5.2 if it differs.
-- **V3.** `bellhop-hook codex-models` against the real Codex on the dev Mac returns in under six seconds, and what it returns with a temp `CODEX_HOME` that has no sign-in (expected: the built-in list).
+- **V3.** `bellhop-hook codex-models` against the real Codex on the dev Mac prints the bundled list in well under five seconds, and leaves the Codex home untouched: compare a recursive file listing of it before and after. Repeat with a temp `CODEX_HOME` that has no sign-in; the output is the same.
 - **V4.** After install, the owner launches once with Opus and once with a Codex model: the row shows the model at the first event (5.5).
 
 ## 4. What exists today
@@ -88,8 +92,8 @@ To verify before coding (each is a few minutes; record the result in the PR):
 | The app side | `Sources/Bellhop/TaskLauncher.swift` | publishes the request, asks Terminal to run `bellhop-hook launch <uuid>`, polls for the receipt on an injected clock (`:72`) |
 | The form | `Sources/Bellhop/NewTaskModel.swift`, `NewTaskView.swift` | 363 pt panel; the prompt is cleared only when the launch reports success (`NewTaskModel.swift:100`) |
 | Routing and keys | `Sources/Bellhop/IslandController.swift:1565` (`performNewTask`), `:1806` (`handleNewTaskKey`), `:1672` (`keyGoesToField`) | |
-| App-server client | `Sources/BellhopHook/CodexRPC.swift` | lives in the hook binary; the app runs hook subcommands through an injectable runner (`Sources/Bellhop/CodexHooks.swift:58`) |
-| Tests | `Tests/BellhopTests/TaskLaunchTests.swift`, `scripts/test-task-hook.py`, the fake app-server in `scripts/test-hook.sh:444` | |
+| Running hook subcommands from the app | `Sources/Bellhop/CodexHooks.swift:58` | an injectable runner; `CodexModelCatalog` copies its shape. The app-server client (`Sources/BellhopHook/CodexRPC.swift`) is not used by this plan |
+| Tests | `Tests/BellhopTests/TaskLaunchTests.swift`, `scripts/test-task-hook.py`, the fake `codex` in `scripts/test-hook.sh:444` | |
 
 **Where a row's model comes from.** `AgentSession.model` (`Sources/Bellhop/Session.swift:154`)
 is set from the `model` field of any hook event (`Session.swift:395`); both harnesses send it on
@@ -124,8 +128,13 @@ Validation, in `TaskLaunch.validate()`, so the helper re-checks a request file i
   whitespace, a quote or a control character.
 - `TaskLaunch.isEffort(_:for:)`: for Claude, exactly one of `low`, `medium`, `high`, `xhigh`,
   `max`. For Codex, 1 to 16 lowercase ASCII letters, because the values come from Codex's own list.
-- A bad model or effort throws a new `Failure.choice`. The form shows it before publishing; the
-  helper answers it with the existing `request` receipt and never runs the CLI.
+- A bad model or effort throws a new `Failure.choice`, and each side handles it by name:
+  - The helper (WP1) adds `.choice` to the catch at `TaskCommand.swift:22` that writes the
+    `request` receipt. Without that it would fall to the catch-all below it, which writes no
+    receipt, and the form would wait out the whole timeout. The CLI is never run.
+  - The form (WP4) gives `.choice` its own branch in the catch at `NewTaskModel.swift:85-89`,
+    with the message "That model or effort can't be used. Choose another." Without it the
+    catch-all there would tell the user their prompt is too long.
 
 `TaskLaunch.arguments` stays the only place a command is built:
 
@@ -158,17 +167,36 @@ struct ClaudeModelSettings: Equatable {
     var denied: [String] = []
     static func read(_ files: [URL]) -> ClaudeModelSettings   // highest precedence first
 }
+
+enum ClaudeModelCatalog {
+    struct Options: Equatable {
+        let models: [TaskModelOption]   // Default first, then what policy allows, then the kept custom ID
+        let offersCustom: Bool          // false under an allow-list
+    }
+    static func options(_ settings: ClaudeModelSettings, custom: String?) -> Options
+    static func efforts(for id: String?, settings: ClaudeModelSettings) -> [String]
+    static func allowsCustom(_ id: String, settings: ClaudeModelSettings) -> Bool
+    static func settingsFiles(folder: String?, environment: [String: String], home: URL) -> [URL]
+}
 ```
 
 **Reading.** `read` decodes each file through a private `Decodable` type that has only `model`,
 `availableModels` and `deniedModels`. Nothing else in the file (an `env` block can hold keys) is
 ever held, logged or stored. A missing file, invalid JSON, a file over 1 MB, or a key of the wrong
 type counts as absent. `model` and `available` come from the first file that has them; `denied`
-is the union. v1 passes one file: `.claude/settings.json` under `BELLHOP_HOME` when set, else
-under the user's home, the same rule the hook installer uses (H2 would add two project files).
+is the union.
 
-**Options.** `ClaudeModelCatalog.options(_:custom:)` returns, in order: Default, Opus, Sonnet,
-Haiku, Fable, the kept custom ID if any, then whether Custom… is offered.
+**Which files.** `settingsFiles(folder:environment:home:)` returns, highest precedence first: the
+chosen folder's `.claude/settings.local.json`, its `.claude/settings.json`, then the user's
+`.claude/settings.json` (H2). With no folder it returns the user's file alone. The user's file is
+under `environment["BELLHOP_HOME"]` when that is set and not empty, else under `home`. That is the
+hook installer's rule, written again here: the installer's copy lives in the hook target, which
+the app cannot import. `BELLHOP_HOME` is the only key read from the environment. The form reads
+the files again when the panel opens and when the folder changes.
+
+**Options.** `options(_:custom:)` returns `Options`: `models` holds, in order, Default, Opus,
+Sonnet, Haiku, Fable and the kept custom ID if any, each with its efforts; `offersCustom` says
+whether the list ends with Custom….
 
 - Default is always offered. Its name is "Default · " plus `ModelNames.display(settings.model)`
   when `model` is set, else "Default".
@@ -181,50 +209,80 @@ Haiku, Fable, the kept custom ID if any, then whether Custom… is offered.
   entry is offered as its own row, named by `ModelNames.display`. Custom… is not offered.
 - Deny wins over allow.
 
-**Effort.** `ClaudeModelCatalog.efforts(for:)` is the one table. Aliases and unknown IDs get
-`low`, `medium`, `high`, `xhigh`, `max`. An Opus or Sonnet ID at version 4.6 gets the list
-without `xhigh`. Default uses the list for `settings.model`, or the full list when there is none.
+**Effort.** `efforts(for:settings:)` is the one table. Aliases and unknown IDs get `low`,
+`medium`, `high`, `xhigh`, `max`. An Opus or Sonnet ID at version 4.6 gets the list without
+`xhigh`. Default (`nil`) uses the list for `settings.model`, or the full list when there is none.
 V1 may shorten a row; the doc URL goes in a comment beside the table.
 
 ### 5.3 Codex: the list
 
+v1 has one source, the catalog built into the installed Codex. No app-server is started (H3).
+
 **In the hook binary.** New subcommand `bellhop-hook codex-models`, in a new
-`Sources/BellhopHook/CodexModels.swift`, with one new method `CodexRPC.listModels()`.
+`Sources/BellhopHook/CodexModels.swift`.
 
 1. Find Codex with `CodexInstaller.locateCodex` and the same home rule `codex-status` uses.
-2. Ask the app-server: handshake, then `model/list` with `{"limit": 100, "includeHidden": false}`,
-   following `nextCursor` for at most five pages, on a six-second overall deadline
-   (`CodexRPC(overall: 6)`). Drop entries with `hidden: true`.
-3. If any of that fails, run `codex debug models --bundled` with the same allow-listed
-   environment (`ChildEnvironment.codexAppServer`) and a five-second limit; keep entries whose
-   `visibility` is `list`, ordered by `priority`.
-4. Print one JSON object on stdout and exit 0. If both sources fail, or there is no Codex, print
-   nothing and exit 4.
+2. Run `codex debug models --bundled` with the allow-listed environment
+   (`ChildEnvironment.codexAppServer`) and a five-second limit, after which the child is killed.
+3. **Read the child's stdout while it runs**, on its own queue, and stop at a 2 MB cap. The output
+   is about 920 KB, far more than a pipe holds, so a reader that waits for the exit first would
+   deadlock against a child blocked on a full pipe. Output past the cap, or the limit passing,
+   is a failure. Stderr goes to the null device.
+4. Keep entries whose `visibility` is `list`, ordered by `priority`. Print one JSON object on
+   stdout and exit 0. If the command fails, its output does not parse, or there is no Codex,
+   print nothing and exit 4.
 
 ```json
-{"v": 1, "source": "account",
- "models": [{"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "isDefault": true,
-             "defaultEffort": "medium", "efforts": ["low", "medium", "high"]}]}
+{"v": 1, "source": "bundled",
+ "models": [{"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "efforts": ["low", "medium", "high"]}]}
 ```
 
-`id` is the value for `-m` (`Model.model`, or `slug`). `source` is `account` or `bundled`. The
-subcommand opens no file in the Codex home. It writes nothing anywhere.
+`id` is the value for `-m` (the catalog's `slug`), `name` its `display_name`, `efforts` the
+`effort` of each supported level. `source` is always `bundled` in v1; the field is there so the
+follow-up in section 11 needs no new version. The catalog marks no model as the user's default,
+and the contract carries none (M13). The subcommand opens no file in the Codex home and writes
+nothing anywhere.
 
-**In the app.** `CodexModelCatalog` in `TaskModelCatalog.swift`, shaped like `CodexHooks`: an
-injectable runner and clock, a generation counter so a slow old reply cannot replace a newer one,
-and results on the main queue.
+**In the app.** In `TaskModelCatalog.swift`, shaped like `CodexHooks`: an injectable runner and
+clock, a generation counter so a slow old reply cannot replace a newer one, results on the main queue.
 
-- State: `idle`, `loading`, `loaded(models, builtIn)`, `failed`. The last good list is kept while
-  a refresh runs.
-- Cache, in memory: an account list is reused for 10 minutes; a built-in list or a failure is
-  retried after 1 minute; "Try Again" forces a refresh.
-- Refreshed when the panel opens with Codex selected, and when Codex is selected.
-- A reply that is not version 1, or does not parse, counts as a failure.
+```swift
+struct CodexModel: Equatable { let id: String; let name: String; let efforts: [String] }
+
+final class CodexModelCatalog {
+    typealias Runner = (_ executable: String, _ args: [String],
+                        _ completion: @escaping (Int32, String) -> Void) -> Void   // as CodexHooks.Runner
+    enum State: Equatable { case idle, loading, loaded, failed }
+
+    private(set) var state: State = .idle
+    private(set) var models: [CodexModel] = []   // the last good list; kept through a refresh or a failure
+    var onChange: (() -> Void)?                  // after `state` or `models` changes
+
+    init(binary: String, runner: @escaping Runner, now: @escaping () -> Date = Date.init)
+    func refresh(force: Bool = false)            // runs `<binary> codex-models` unless the cache is fresh
+    static func decode(_ output: String) -> [CodexModel]?   // nil: not version 1, or does not parse
+}
+```
+
+- Cache, in memory: a loaded list is reused for 10 minutes (it changes only when the CLI is
+  updated); a failure is retried after 1 minute; "Try Again" calls `refresh(force: true)`.
+- The form refreshes when the panel opens with Codex selected, and when Codex is selected.
+- Exit 4, any other non-zero exit, or output `decode` refuses, sets `failed`.
 
 ### 5.4 What is remembered
 
 New file `Sources/Bellhop/TaskChoiceMemory.swift`: a small store over one JSON file,
 `new-task.json` in Bellhop's support folder, mode 0600, written atomically.
+
+```swift
+struct TaskChoice: Codable, Equatable { var model: String?; var effort: String? }
+
+struct TaskChoiceMemory {
+    init(file: URL)
+    func load() -> [TaskHarness: TaskChoice]                 // empty when the file is missing or unreadable
+    func save(_ choice: TaskChoice, for harness: TaskHarness)  // keeps the other harness's entry
+}
+```
 
 ```json
 {"v": 1, "choices": {"claude": {"model": "opus", "effort": "high"}, "codex": {"model": "gpt-6.2-sol"}}}
@@ -239,10 +297,10 @@ Rules the form applies:
 - **R1.** Picking a model keeps the effort if the new model lists it; otherwise effort returns to Default.
 - **R2.** A remembered Claude model that policy now hides falls back to Default.
 - **R3.** A remembered Codex model missing from the loaded list is kept and shown by its ID, as a
-  custom entry. The list may be the built-in one; the CLI is the judge.
+  custom entry, with its remembered effort. The catalog is not the account's list; the CLI is the judge.
 - **R4.** With the model on Default: Claude's efforts are those of the settings model, or the full
-  list. Codex's are those of the list's `isDefault` model; with no list, the Effort button is
-  disabled and reads "Default".
+  list. For Codex the Effort button is disabled and reads "Default", and no `-c` is passed (M13).
+  A Codex custom ID that the catalog does not list offers Default only, plus its remembered effort if any.
 - **R5.** Each harness keeps its own current choice while the app runs; switching tiles switches choices.
 
 ### 5.5 The row
@@ -298,7 +356,7 @@ drops to `text3` and is not a target. No hue anywhere: the tick, the glyphs and 
 **The list** replaces the folder section while it is open, in the same style as the recent-folder
 rows: 24 pt rows, a tick in the leading column on the current choice, the hover fill on the row
 under the pointer. Rows fill column by column, six to a column, up to three columns (18 entries).
-When a status line is needed (loading, failed, built-in) it takes the sixth line and columns hold
+When a status line is needed (loading or failed) it takes the sixth line and columns hold
 five. A list longer than the space ends with a status line "Showing 15 of 22. Use Custom… for the
 rest." Order: Default first, Custom… last, the kept custom ID just before it.
 
@@ -328,11 +386,12 @@ their name and the selected trait; the status line updates politely.
 | Custom entry | Custom… |
 | Field placeholder | Model ID |
 | Loading | Loading models… |
-| Built-in list | Built-in list. Your account's models didn't load. |
-| Failed | Couldn't load models. |
+| Failed | Couldn't load Codex's model list. |
 | Retry | Try Again |
+| Too many to show | Showing 15 of 22. Use Custom… for the rest. |
 | Invalid custom ID | Enter a model ID: no spaces, no leading dash. |
 | Denied custom ID | That model is turned off in your Claude settings. |
+| A choice refused at launch | That model or effort can't be used. Choose another. |
 | Exited at once | <Harness> exited right away. Check Terminal. |
 
 **Mock-ups.** Not to scale; `[ … ⌃⌄ ]` is a pop-up button. A is the whole panel, the rest show
@@ -458,7 +517,8 @@ H. Custom ID refused. The field stays open with what was typed.
 │ [ Launch in Claude ]   Enter a model ID: no spaces, no leading dash.       │
 └────────────────────────────────────────────────────────────────────────────┘
 
-I. Codex list loaded from model/list. Twelve entries make two columns; up to eighteen fit in three.
+I. Codex list, from the catalog built into the installed Codex. Twelve entries make two columns;
+   up to eighteen fit in three.
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ ⋮  header and tiles as in A, Codex ticked                                  │
 │ Model  [ GPT-6.2-Sol ⌃⌄ ]     Effort  [ Default ⌃⌄ ]                       │
@@ -472,7 +532,8 @@ I. Codex list loaded from model/list. Twelve entries make two columns; up to eig
 │ [ Launch in Codex ]                                                        │
 └────────────────────────────────────────────────────────────────────────────┘
 
-J. Codex list loading (first open, nothing cached). Launch is never blocked.
+J. Codex list loading (first open, nothing cached). Launch is never blocked. Effort stays on
+   Default while the model is Default.
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ ⋮  header and tiles as in A, Codex ticked                                  │
 │ Model  [ Default ⌃⌄ ]     Effort  [ Default ⌃⌄ ]                           │
@@ -486,21 +547,7 @@ J. Codex list loading (first open, nothing cached). Launch is never blocked.
 │ [ Launch in Codex ]                                                        │
 └────────────────────────────────────────────────────────────────────────────┘
 
-K. model/list failed. The list built into the installed Codex is shown, and says so.
-┌────────────────────────────────────────────────────────────────────────────┐
-│ ⋮  header and tiles as in A, Codex ticked                                  │
-│ Model  [ Default ⌃⌄ ]     Effort  [ Default ⌃⌄ ]                           │
-│   ✓ Default                GPT-6-Astra            GPT-5.6-Luna             │
-│     GPT-6.2-Sol            GPT-6-Sol              Custom…                  │
-│     GPT-6.2-Astra          GPT-6-Luna                                      │
-│     GPT-6.1 Terra          GPT-5.6-Sol                                     │
-│     GPT-6.1-Sol            GPT-5.6-Terra                                   │
-│   Built-in list. Your account’s models didn’t load.   [ Try Again ]        │
-│ Prompt  [ Fix the mobile pricing table.                                  ] │
-│ [ Launch in Codex ]                                                        │
-└────────────────────────────────────────────────────────────────────────────┘
-
-L. Both sources failed (no Codex CLI, or it would not answer).
+K. The catalog could not be read (no Codex CLI, or the command failed).
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ ⋮  header and tiles as in A, Codex ticked                                  │
 │ Model  [ Default ⌃⌄ ]     Effort  [ Default ⌃⌄ ]                           │
@@ -509,12 +556,12 @@ L. Both sources failed (no Codex CLI, or it would not answer).
 │                                                                            │
 │                                                                            │
 │                                                                            │
-│   Couldn’t load models.   [ Try Again ]                                    │
+│   Couldn’t load Codex’s model list.   [ Try Again ]                        │
 │ Prompt  [ Fix the mobile pricing table.                                  ] │
 │ [ Launch in Codex ]                                                        │
 └────────────────────────────────────────────────────────────────────────────┘
 
-M. The CLI started and exited at once. The prompt, the model and the effort are all kept.
+L. The CLI started and exited at once. The prompt, the model and the effort are all kept.
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ ⋮  header and tiles as in A, Claude ticked                                 │
 │ Model  [ Fable ⌃⌄ ]     Effort  [ Max ⌃⌄ ]                                 │
@@ -536,8 +583,14 @@ AppKit prompt field, and needs a scrolling region for Codex). A separate page wi
 
 ## 6. Work packages
 
-WP1, WP2 and WP3 run in parallel. WP4 follows all three. Each builder works in its own worktree
-and runs only its focused commands; the lead runs the full gate once on the integrated branch.
+WP1, WP2 and WP3 run in parallel. WP4 follows all three. Each builder works in its own worktree.
+
+**Run limits.** The Mac's per-user process limit is shared by every session. A focused run
+(`scripts/test.sh unit --filter …`, `scripts/test.sh hook`) may run at most two at once across
+all builders. A full run (`scripts/test.sh` with no filter, `scripts/gate.sh`) goes only through
+the lead's shared full-run lock script, which holds one of two machine-wide slots; its path is in
+the queue item, not here. Builders run their focused commands; the lead runs the full gate once
+on the integrated branch.
 
 ### WP1. The launch request, the command and the exit channel (M)
 
@@ -545,7 +598,8 @@ and runs only its focused commands; the lead runs the full gate once on the inte
   `Sources/Bellhop/TaskLauncher.swift`, `Tests/BellhopTests/TaskLaunchTests.swift`,
   `Tests/BellhopTests/TaskLaunchChoiceTests.swift` (new), `scripts/test-task-hook.py`.
 - **Spec:** 5.1 and 5.6. `TaskLaunch.init` keeps its current call sites compiling (new parameters
-  default to `nil`). `TaskLauncher.start` gains `settle:` beside `timeout:`. The existing launcher
+  default to `nil`). `Failure.choice` joins the catch at `TaskCommand.swift:22` that writes the
+  `request` receipt. `TaskLauncher.start` gains `settle:` beside `timeout:`. The existing launcher
   tests move their clock past the settle window where they expect success.
 - **Depends on:** nothing.
 - **Acceptance:** `scripts/test.sh unit --filter TaskLaunch` and
@@ -553,11 +607,12 @@ and runs only its focused commands; the lead runs the full gate once on the inte
 
 ### WP2. `bellhop-hook codex-models` (S)
 
-- **Files:** `Sources/BellhopHook/CodexModels.swift` (new), `Sources/BellhopHook/CodexRPC.swift`,
-  `Sources/BellhopHook/main.swift`, `scripts/test-hook.sh`.
-- **Spec:** 5.3, "In the hook binary". Add the subcommand to the help text. Extend the existing
-  fake app-server to answer `model/list` and the fake `codex` to answer `debug models --bundled`;
-  do not build a second fake.
+- **Files:** `Sources/BellhopHook/CodexModels.swift` (new), `Sources/BellhopHook/main.swift`,
+  `scripts/test-hook.sh`.
+- **Spec:** 5.3, "In the hook binary": the bundled catalog only, read concurrently under the 2 MB
+  cap and the five-second limit. No app-server, and `CodexRPC.swift` is not touched. Add the
+  subcommand to the help text. Extend the existing fake `codex` in `scripts/test-hook.sh` to
+  answer `debug models --bundled`, using the real command syntax; do not build a second fake.
 - **Depends on:** nothing.
 - **Acceptance:** `scripts/test.sh hook`.
 
@@ -566,8 +621,13 @@ and runs only its focused commands; the lead runs the full gate once on the inte
 - **Files:** `Sources/Bellhop/TaskModelCatalog.swift` (new), `Sources/Bellhop/TaskChoiceMemory.swift`
   (new), `Tests/BellhopTests/TaskModelCatalogTests.swift` (new),
   `Tests/BellhopTests/TaskChoiceMemoryTests.swift` (new).
-- **Spec:** 5.2, 5.3 "In the app", 5.4's store. Nothing here calls into WP1 or WP2: the JSON
-  contract in 5.3 is the interface, and the form (WP4) applies WP1's validators. Start with V1 and V2.
+- **Spec:** 5.2, 5.3 "In the app", 5.4's store, with the signatures pinned in those sections:
+  `ClaudeModelSettings.read`, `ClaudeModelCatalog.options`, `efforts`, `allowsCustom` and
+  `settingsFiles`, `CodexModelCatalog` and `TaskChoiceMemory`. WP4 is written against them, so a
+  change to one is a deviation to report. The `BELLHOP_HOME` rule is reimplemented in
+  `settingsFiles` (5.2); nothing here imports the hook target. Nothing here calls into WP1 or
+  WP2: the JSON contract in 5.3 is the interface, and the form (WP4) applies WP1's validators.
+  Start with V1 and V2.
 - **Depends on:** nothing.
 - **Acceptance:** `scripts/test.sh unit --filter 'TaskModelCatalog|TaskChoiceMemory'`.
 
@@ -587,12 +647,18 @@ and runs only its focused commands; the lead runs the full gate once on the inte
     stays away from the real home. `App.swift` installs the live sources (the settings reader, the
     `codex-models` runner, the memory file) once at launch.
   - Codex options whose ID or efforts fail WP1's validators are dropped before they are shown.
+  - `Failure.choice` gets its own branch in the catch at `NewTaskModel.swift:85-89`, with its
+    own message (5.1).
+  - The Claude settings are read again when the panel opens and when the folder changes (5.2).
   - `NewTaskModel.launch` builds the request with the choice, saves memory on success only, and
     on failure keeps prompt, model and effort.
 - **Depends on:** WP1, WP2, WP3.
-- **Acceptance:** `scripts/test.sh unit --filter 'NewTaskPicker|TaskLaunch|PanelGeometry|ForwardFeature'`;
-  the snapshots in section 8 rendered and opened (the `bellhop-snapshots` skill); then
-  `scripts/gate.sh --runs 2` on the integrated branch (the launcher's timing changed).
+- **Acceptance:**
+  `scripts/test.sh unit --filter 'NewTaskPicker|TaskLaunch|PanelGeometry|ForwardFeature|MergedKeysAndHeader|WaitingShortcut|UsageSettings|StatusItem'`
+  (the last four build a controller or route keys through it, so they catch a regression in
+  `IslandController.swift` and `App.swift`); the snapshots in section 8 rendered and opened (the
+  `bellhop-snapshots` skill); then the lead runs the full gate twice on the integrated branch
+  through the full-run lock (the launcher's timing changed).
 
 ## 7. Test plan
 
@@ -606,26 +672,26 @@ tests move the injected clock, hook tests wait on a file or an exit status.
 | 3 | **No forbidden flag, ever.** Over a generated matrix of harness × model (none, each alias, full IDs, hostile strings) × effort × prompt: every request that validates yields arguments that contain none of `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a`, `--ask-for-approval`, `-s`, `--sandbox`, `-p`, `--profile`, `--full-auto`; every option present is one of `--model`, `--effort` (Claude) or `-m`, `-c` (Codex); `-c` appears at most once and its value starts with `model_reasoning_effort="`. | negative | WP1 |
 | 4 | Hostile model IDs are refused by `validate`: a leading dash, an embedded space or newline, a quote, a semicolon, `$(…)`, non-ASCII, empty, 129 characters. | negative | WP1 |
 | 5 | Hostile efforts are refused: an unknown word for Claude, upper case, a value with a quote or a newline that would add a TOML key, empty, 17 letters. | negative | WP1 |
-| 6 | A request file with a bad model reaches the helper: receipt `request`, the CLI is never run. | negative | WP1 (script) |
+| 6 | A request file with a bad model, and one with a bad effort, reaches the helper: the receipt is `request` (not empty, which would mean the catch-all took it), and the CLI is never run. | negative | WP1 (script) |
 | 7 | An old-shape request (no model, no effort) still decodes and launches. | positive | WP1 |
 | 8 | Exit channel: reserved at publish; written once; not created if missing; symlinks and loose modes refused; removed by `discard` and `removeExpired`. | both | WP1 |
 | 9 | Launcher: `started`, then the clock passes the settle window: success. `started`, then an exit status inside the window: failure naming the harness. Clock frozen after `started`: still pending. | both | WP1 |
 | 10 | Helper: a fake CLI that exits 3 leaves `3` in the exit file and returns 3; one that exits 0 leaves it empty; with the file already discarded nothing is created. | both | WP1 (script) |
-| 11 | `codex-models` from `model/list`: two pages, one hidden model dropped, exact JSON, `source` `account`, exit 0. | positive | WP2 |
-| 12 | **App-server failure fallback:** `model/list` answers with an error, closes the connection, or sends malformed JSON: the built-in catalog is printed with `source` `bundled`. | negative, fallback path | WP2 |
-| 13 | Both sources fail, or no Codex is found: exit 4, empty stdout. | negative | WP2 |
-| 14 | Both children get the allow-listed environment (a secret-looking variable is absent). No file under `Sources/` names `auth.json`. | negative | WP2 |
-| 15 | Settings reader: alias and full-ID `model`; missing file; invalid JSON; wrong types; a file with an `env` block holding a fake secret yields a value whose description does not contain it. | both | WP3 |
+| 11 | `codex-models` against the fake `codex`: hidden entries dropped, order by `priority`, exact JSON, `source` `bundled`, exit 0. | positive | WP2 |
+| 12 | A catalog of realistic size (about 1 MB, larger than a pipe buffer) is read whole. One past the 2 MB cap fails with exit 4. | both | WP2 |
+| 13 | **The source fails:** the command exits non-zero, prints junk, or no Codex is found: exit 4, empty stdout. A fake that never exits is killed at the limit; the test waits on the helper's exit status, not on a clock of its own. | negative, failure path | WP2 |
+| 14 | The child gets the allow-listed environment (a secret-looking variable is absent). The subcommand starts no `app-server` (the fake records its arguments). No file under `Sources/` names `auth.json`. | negative | WP2 |
+| 15 | Settings reader: alias and full-ID `model`; missing file; invalid JSON; wrong types; a file with an `env` block holding a fake secret yields a value whose description does not contain it. Precedence over three files: the project's local file beats the project's, which beats the user's; `denied` is their union. `settingsFiles`: `BELLHOP_HOME` set, empty and absent; with and without a folder. | both | WP3 |
 | 16 | **Denied models hidden:** a denied alias; a denied full ID hides its family; an allow-list shows only its entries and no Custom…; deny wins over allow; a denied custom ID is refused. No policy: all five entries and Custom…. | both | WP3 |
 | 17 | Default's name: "Default · Fable", "Default · Opus 5.5", "Default". | positive | WP3 |
 | 18 | Effort table: aliases; a 4.6 ID without `xhigh`; Default following the settings model. | both | WP3 |
-| 19 | Codex catalog: decode of both sources; a wrong version or junk is a failure; cache reuse inside 10 minutes and refresh after, on a manual clock; a failure keeps the last list and retries after a minute; a stale reply is ignored; forced refresh. | both | WP3 |
+| 19 | Codex catalog: `decode` of the contract; a wrong version or junk is `nil`; exit 4 sets `failed`; cache reuse inside 10 minutes and refresh after, on a manual clock; a failure keeps the last list and retries after a minute; a stale reply is ignored; forced refresh. | both | WP3 |
 | 20 | Memory: round trip; mode 0600; a corrupt file is empty. | both | WP3 |
-| 21 | Form rules R1 to R5, each with its positive and negative case; hostile remembered values dropped on load. | both | WP4 |
+| 21 | Form rules R1 to R5, each with its positive and negative case; hostile remembered values dropped on load. Codex on Default disables Effort and passes no `-c`. Changing the folder re-reads the settings and can change Default's name. | both | WP4 |
 | 22 | Lists: one open at a time; closed by a choice, a tile, the other button, Esc; Esc closes a list before the panel (through the controller). Arrow keys and Return choose. | both | WP4 |
 | 23 | Custom ID: valid kept and listed; invalid and denied refused with their messages; Esc restores the previous choice; focus moving between the two fields keeps the hold. | both | WP4 |
-| 24 | Codex states: loading, loaded, built-in and failed each give the right entries and status line; a launch while loading passes no `-m`; an option with an invalid ID is not shown. | both, every list path | WP4 |
-| 25 | **Draft kept on failure:** a failed launch (any error, including "exited right away") keeps the prompt, the model and the effort and saves no memory; a success clears the prompt and saves. | both | WP4 |
+| 24 | Codex states: loading, loaded and failed each give the right entries and status line; a launch while loading passes no `-m`; an option with an invalid ID is not shown. | both, every list path | WP4 |
+| 25 | **Draft kept on failure:** a failed launch (any error, including "exited right away") keeps the prompt, the model and the effort and saves no memory; a success clears the prompt and saves. A request that fails with `Failure.choice` shows the choice message, not the prompt-length one. | both | WP4 |
 | 26 | End to end through the controller: Opus and High with a prompt yields `["claude", "--model", "opus", "--effort", "high", "<prompt>"]`; every entry of every list fixture passes row 3's check. | both | WP4 |
 | 27 | Geometry: five recent folders plus the Model row fit 363 pt; 18 entries fit the list; a nineteenth produces the "Showing…" line. | both | WP4 |
 | 28 | Existing New Task tests pass unchanged (inert sources). | regression | WP4 |
@@ -650,10 +716,9 @@ the Model row) and are re-rendered.
 | `13-new-task-model-invalid` | refused ID with its message (H) |
 | `13-new-task-codex-list` | twelve entries, two columns (I) |
 | `13-new-task-codex-list-full` | eighteen entries with long names, three columns |
-| `13-new-task-codex-loading` | (J) |
-| `13-new-task-codex-builtin` | built-in list with its status line (K) |
-| `13-new-task-codex-failed` | (L) |
-| `13-new-task-exited` | "exited right away" with the draft kept (M) |
+| `13-new-task-codex-loading` | Effort disabled on Default (J) |
+| `13-new-task-codex-failed` | (K) |
+| `13-new-task-exited` | "exited right away" with the draft kept (L) |
 
 Fixtures use model names already in the repository's tests. No vendor logo is rendered.
 
@@ -661,12 +726,12 @@ Fixtures use model names already in the repository's tests. No vendor logo is re
 
 | # | Risk | Handling |
 |---|---|---|
-| R1 | `IslandController.swift` and `Snapshot.swift` are also changed by the open subagent-tree PR (#49). | Land in sequence. Whichever is second merges `main` and re-renders. |
+| R1 | **Files shared with the open subagent-tree PR (#49).** Edited by both: `Sources/Bellhop/IslandController.swift`, `Sources/Bellhop/Snapshot.swift`, `Sources/Bellhop/App.swift`, `Sources/BellhopHook/main.swift`, `scripts/test-hook.sh`, `README.md`. Changed by #49 and relied on by this plan's acceptance runs, though not edited here: `scripts/test.sh`, `Tests/BellhopTests/PanelGeometryTests.swift`. | The picker does not wait for #49 (M12). Whichever lands second merges `main` (never a rebase), resolves these files, re-renders every shot, and re-runs the acceptance filters and the full gate before it is marked ready. |
 | R2 | The one-second settle makes every launch feel slower. | Terminal is in front for that second. If the renders or daily use say otherwise, the constant is one line; zero restores today's behaviour without removing the protocol. |
-| R3 | A CLI that rejects a model inside the session, not at startup, is not caught. | Nothing is lost: the session is open with the prompt in it, and the user switches model there. |
-| R4 | `codex debug models` is a debug command and may change. | The fallback then yields Default and Custom…, which still launches. Test 13 covers it. |
-| R5 | `model/list` is slow or needs the network. | The list never blocks launching; the button works from memory; six-second limit, then the built-in list. |
-| R6 | The "Default · <name>" label is wrong when a project, an environment variable or managed settings override the user's file. | H2 covers projects. The row shows the real model at the first event. |
+| R3 | A CLI that rejects a model inside the session, not at startup, is not caught. The bundled Codex catalog makes this likelier: it can list a model the account cannot use. | Nothing is lost: the session is open with the prompt in it, and the user switches model there. If it happens often, that is the evidence H3 asks for. |
+| R4 | `codex debug models` is a debug command; its output or its name may change. | The list then reads Default and Custom…, which still launches. Test 13 covers it. |
+| R5 | The catalog is about 920 KB and grows with each release. | Read concurrently under a 2 MB cap and a five-second limit (5.3, test 12). Past the cap the list is Default and Custom…; raise the cap then. |
+| R6 | The "Default · <name>" label is wrong when an environment variable or managed settings override the files Bellhop reads. | Project files are read (H2). The row shows the real model at the first event. |
 | R7 | The policy filter hides more than the CLI would (a denied old Opus hides the alias). | Deliberate: Bellhop cannot resolve an alias. The user can still pick Default. |
 | R8 | An older Claude Code without `--effort` or `fable`. | It exits with its own message; the draft is kept (5.6). |
 | R9 | The request file gains fields a stale helper would ignore. | App and helper ship in one bundle; the update notice (#45) already asks for a restart after an update. |
@@ -679,4 +744,21 @@ Fixtures use model names already in the repository's tests. No vendor logo is re
 - Every shot in section 8 is rendered, opened and committed.
 - An independent review finds no high finding; the reviewer checks test 3 by trying to add a
   forbidden flag and watching it fail.
-- The owner has seen the renders (H1) and run V4.
+- The owner has seen the renders and run V4.
+
+## 11. Gated follow-up: the account's Codex list (H3)
+
+Not built until the owner approves H3. Recorded so the decision has a shape.
+
+- **What it adds:** `codex-models` first asks `codex app-server` for `model/list` (`limit` 100,
+  `includeHidden` false, following `nextCursor`), on a short deadline, and falls back to the
+  bundled catalog. The contract's `source` becomes `account`, and the panel says when it is
+  showing the bundled list instead.
+- **What Codex does when it runs:** the app-server may refresh its model list online with the
+  user's sign-in, and it writes thousands of files into the Codex home. Bellhop reads no
+  credential in either case.
+- **Before building:** measure both on the dev Mac with a scratch `CODEX_HOME` (files written,
+  connections opened), and put the numbers in front of the owner.
+- **Files:** `Sources/BellhopHook/CodexRPC.swift`, `Sources/BellhopHook/CodexModels.swift`, the
+  fake app-server in `scripts/test-hook.sh`, the status line in `NewTaskModel.swift`, and one
+  sentence in `AGENTS.md` Safety.
