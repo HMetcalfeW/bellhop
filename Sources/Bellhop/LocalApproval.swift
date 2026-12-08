@@ -189,11 +189,13 @@ struct ApprovalDetail: Equatable {
         self.complete = complete
     }
 
-    /// A tool that runs a command: by name, or by an input with a top-level `command`, `cmd`,
-    /// `argv` or `script` (an MCP shell too). Everything shown for it that is not ASCII is a chip.
+    private static let commandKeys = ["command", "cmd", "argv", "script", "code", "cmdline", "sql", "query", "shell", "exec"]
+
+    /// A tool that runs a command or code: by name, or by an input with one of `commandKeys` at
+    /// the top level (an MCP shell too). Everything shown for it that is not ASCII is a chip.
     static func isCommandLike(tool: String, input: [String: Any]?) -> Bool {
         if ApprovalPolicy.isShellTool(tool) { return true }
-        return ["command", "cmd", "argv", "script"].contains { input?[$0] != nil }
+        return commandKeys.contains { input?[$0] != nil }
     }
 
     private static func abbreviated(_ cwd: String, home: String) -> String {
@@ -229,27 +231,48 @@ struct ApprovalDetail: Equatable {
     static func isDrawnAsItself(_ s: Unicode.Scalar) -> Bool {
         if (0x20...0x7E).contains(s.value) { return true }
         guard s.value > 0x7F, s.value <= 0xFFFF, !s.properties.isDefaultIgnorableCodePoint,
-              !excludedBlocks.contains(where: { $0.contains(s.value) }) else { return false }
+              allowedScripts.contains(where: { $0.contains(s.value) }), !excludedLetters.contains(s.value),
+              !(0x1C0...0x1C3).contains(s.value) else { return false }
         return isLetterOrDigit(s) && Bidi.isLeftToRight(s.value) && !decomposesToAnOddMark(s)
     }
 
-    /// Latin Extended-D (saltillo, modifier and bar-like letters that ICU's skeleton leaves
-    /// alone but that read as quotes and bars). Rare letters: a request using them can be denied
-    /// or answered in the terminal.
-    private static let excludedBlocks: [ClosedRange<UInt32>] = [0xA720...0xA7FF]
+    /// The scripts a non-ASCII letter or digit may be drawn from: Latin, Greek, Cyrillic, kana, Han
+    /// and Hangul. Every other block fails closed, because glyphs in blocks such as Canadian
+    /// Syllabics read as quotes, slashes and bars and no skeleton table lists them all. A request
+    /// using other scripts can be denied or answered in the terminal.
+    private static let allowedScripts: [ClosedRange<UInt32>] = [
+        0x00C0...0x00FF,  // Latin-1 Supplement letters
+        0x0100...0x017F,  // Latin Extended-A
+        0x0180...0x024F,  // Latin Extended-B (minus the clicks, below)
+        0x1E00...0x1EFF,  // Latin Extended Additional
+        0x0370...0x03FF,  // Greek and Coptic
+        0x0400...0x04FF,  // Cyrillic
+        0x3040...0x309F,  // Hiragana
+        0x30A0...0x30FF,  // Katakana
+        0x3400...0x4DBF,  // CJK Unified Ideographs Extension A
+        0x4E00...0x9FFF,  // CJK Unified Ideographs
+        0xAC00...0xD7AF,  // Hangul Syllables
+    ]
+    /// The two signs in Latin-1 that are not letters, and the clicks `|` `||` `!` in Latin Extended-B.
+    private static let excludedLetters: Set<UInt32> = [0xD7, 0xF7]
 
     /// A letter whose compatibility decomposition holds a mark that is not directly below or above
-    /// (Thai and Lao SARA AM, which contain a nikhahit).
+    /// and that its canonical decomposition does not (Thai and Lao SARA AM, which hide a nikhahit).
+    /// Voiced kana, which decompose to a base and U+3099 canonically, are not caught.
     private static func decomposesToAnOddMark(_ s: Unicode.Scalar) -> Bool {
-        String(s).decomposedStringWithCompatibilityMapping.unicodeScalars.contains { part in
-            switch part.properties.generalCategory {
-            case .nonspacingMark, .spacingMark, .enclosingMark:
-                let cls = ICU.combiningClass?(Int32(part.value))
-                return cls != 220 && cls != 230
-            default:
-                return false
-            }
+        func odd(_ text: String) -> Int {
+            text.unicodeScalars.filter { part in
+                switch part.properties.generalCategory {
+                case .nonspacingMark, .spacingMark, .enclosingMark:
+                    let cls = ICU.combiningClass?(Int32(part.value))
+                    return cls != 220 && cls != 230
+                default:
+                    return false
+                }
+            }.count
         }
+        let text = String(s)
+        return odd(text.decomposedStringWithCompatibilityMapping) > odd(text.decomposedStringWithCanonicalMapping)
     }
 
     private static func isLetterOrDigit(_ s: Unicode.Scalar) -> Bool {
@@ -265,7 +288,7 @@ struct ApprovalDetail: Equatable {
     /// or 230). Enclosing and overlay marks, and marks that rearrange a syllable (U+0E33, U+0EB3),
     /// are escapes.
     private static func isDrawableMark(_ s: Unicode.Scalar) -> Bool {
-        guard s.value > 0x7F, s.value <= 0xFFFF, !s.properties.isDefaultIgnorableCodePoint,
+        guard (0x300...0x36F).contains(s.value), !s.properties.isDefaultIgnorableCodePoint,
               s.properties.generalCategory == .nonspacingMark,
               let cls = ICU.combiningClass?(Int32(s.value)), cls == 220 || cls == 230 else { return false }
         return Bidi.isLeftToRightOrMark(s.value)

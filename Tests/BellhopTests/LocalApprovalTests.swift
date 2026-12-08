@@ -339,8 +339,8 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
     }
 
     @Test func inkLeftOfTheRowIsNotComplete() {
-        // A Tibetan mark with nothing before it is drawn well left of the row's start.
-        let row: [Run] = [.text("\u{F89}")]
+        // Greek upsilon with acute and hook is drawn well left of the row's start.
+        let row: [Run] = [.text("\u{3D3}")]
         #expect(ApprovalDetail.extent(of: row).lowerBound < -1, "precondition: this font draws it left of 0")
         #expect(!ApprovalDetail.fits(row))
         #expect(!ApprovalDetail.isComplete(question: [], directory: [], rows: [row], overflow: false))
@@ -349,24 +349,28 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
     }
 
     @Test func inkRightOfTheBoxIsNotCompleteAndLayoutKeepsItInside() {
-        let cell = ApprovalDetail.width(of: [.text("M")])
-        let wide = "\u{1009}"
+        let wide = "\u{1E9D}"
         let advance = ApprovalDetail.width(of: [.text(wide)])
         let ink = ApprovalDetail.extent(of: [.text(wide)]).upperBound
-        #expect(ink > advance + 2, "precondition: this glyph's ink passes its advance")
-        // Some row of x's followed by it has an advance inside the box and ink outside it.
-        let n = (0..<80).first { n in
-            let row: [Run] = [.text(String(repeating: "x", count: n) + wide)]
-            return ApprovalDetail.width(of: row) <= box && !ApprovalDetail.fits(row)
+        #expect(ink > advance + 0.8, "precondition: this glyph's ink passes its advance")
+        // Some row of x's and then this glyph has an advance inside the box and ink outside it.
+        var found: String?
+        search: for a in 0..<70 {
+            for b in 1..<60 {
+                let text = String(repeating: "x", count: a) + String(repeating: wide, count: b)
+                let row: [Run] = [.text(text)]
+                if ApprovalDetail.width(of: row) <= box, !ApprovalDetail.fits(row) {
+                    found = text
+                    break search
+                }
+            }
         }
-        #expect(n != nil)
-        guard let n else { return }
-        let row: [Run] = [.text(String(repeating: "x", count: n) + wide)]
-        #expect(!ApprovalDetail.isComplete(question: [], directory: [], rows: [row], overflow: false))
-        let d = read(String(repeating: "x", count: n) + wide)
+        #expect(found != nil)
+        guard let found else { return }
+        #expect(!ApprovalDetail.isComplete(question: [], directory: [], rows: [[.text(found)]], overflow: false))
+        let d = read(found)
         for r in d.rows { #expect(ApprovalDetail.fits(r)) }
         #expect(d.complete)
-        _ = cell
     }
 
     @Test func aBackslashUSequenceTypedInASCIIIsTextAndNotAnEscape() {
@@ -1182,5 +1186,80 @@ private enum Probe {
     @Test func aDeletionKeepsItsMarkerWithoutAChip() {
         let d = render("Edit", ["file_path": "/a", "old_string": "x", "new_string": ""])
         #expect(flat(d.rows) == ["/a", "- x", "+ "])
+    }
+}
+
+// MARK: - Only some scripts are drawn (R1)
+
+@Suite struct LocalApprovalScriptTests {
+    /// Canadian Syllabics and the Ogham and Lisu signs that read as quotes, slashes, bars and plus.
+    static let syllabics: [Int] = Array(0x141E...0x142A) + [0x18DF, 0x1426, 0x1427, 0x1428]
+
+    @Test("a Canadian Syllabics look-alike is a chip", arguments: syllabics)
+    func syllabicsAreChips(_ v: Int) {
+        let code = UInt32(v)
+        #expect(read("a" + scalar(code) + "b").rows.flatMap { $0 }.contains(.escape(code)))
+        #expect(ApprovalDetail.lineRuns(scalar(code)) == [.escape(code)])
+        let write = render("Write", ["file_path": "/home/u/.zshrc", "content": "export A=" + scalar(code) + "x"])
+        for case .text(let t) in write.rows.flatMap({ $0 }) { #expect(!t.unicodeScalars.contains { $0.value == code }) }
+    }
+
+    @Test("a letter from a block that is not allowed is a chip", arguments: [
+        ("Armenian", 0x0561), ("Armenian capital", 0x0531), ("Cherokee", 0x13A0), ("Cherokee small", 0xAB70),
+        ("Devanagari", 0x0915), ("Devanagari digit", 0x0967), ("Thai", 0x0E01), ("Thai digit", 0x0E51),
+        ("Ethiopic", 0x1200), ("Tifinagh", 0x2D4F), ("Tifinagh letter", 0x2D30), ("Yi", 0xA000), ("Lisu", 0xA4D0),
+        ("Canadian Syllabics", 0x1403), ("Georgian", 0x10D0), ("Myanmar", 0x1009), ("Lao", 0x0E81),
+        ("Tamil", 0x0B95), ("Khmer", 0x1780), ("Runic", 0x16C1), ("Bopomofo", 0x3105), ("Latin Extended-D", 0xA7A0),
+        ("IPA Extensions", 0x0250), ("Latin Extended-C", 0x2C60), ("Letterlike", 0x2102), ("Hangul Jamo", 0x1100),
+        ("CJK Compatibility", 0xF900), ("Halfwidth Katakana", 0xFF71), ("Click letter", 0x01C2),
+        ("Latin-1 multiplication", 0xD7), ("Latin-1 feminine ordinal", 0xAA),
+    ].map { Pair(name: $0.0, value: UInt32($0.1)) })
+    func otherBlocksAreChips(_ p: Pair) {
+        #expect(ApprovalDetail.lineRuns(scalar(p.value)) == [.escape(p.value)], "\(p.name) must be a chip")
+        #expect(read("a " + scalar(p.value)).rows == [[.text("a "), .escape(p.value)]], "\(p.name) in a path")
+    }
+
+    struct Pair: Sendable, CustomTestStringConvertible {
+        let name: String
+        let value: UInt32
+        var testDescription: String { name }
+    }
+
+    @Test("a letter from an allowed script is drawn as itself", arguments: [
+        "é", "ß", "ø", "ÿ", "Ā", "ž", "ǆ", "ƀ", "ẞ", "ỳ", "ξ", "Ω", "ж", "Щ", "日", "本", "あ", "ん", "ア", "ヴ", "한", "글", "㐀", "中",
+    ])
+    func allowedScriptsAreText(_ text: String) {
+        #expect(ApprovalDetail.lineRuns(text) == [.text(text)], "\(text)")
+    }
+
+    @Test func theLatinBlocksKeepTheirOwnSigns() {
+        #expect(ApprovalDetail.lineRuns("\u{D7}") == [.escape(0xD7)])
+        #expect(ApprovalDetail.lineRuns("\u{F7}") == [.escape(0xF7)])
+        for v in 0x1C0...0x1C3 { #expect(ApprovalDetail.lineRuns(scalar(UInt32(v))) == [.escape(UInt32(v))]) }
+    }
+
+    @Test func aMarkOnAnAllowedBaseIsText() {
+        #expect(ApprovalDetail.lineRuns("ж\u{301}") == [.text("ж\u{301}")])
+        #expect(ApprovalDetail.lineRuns("\u{1F}\u{301}").allSatisfy { if case .escape = $0 { true } else { false } })
+    }
+
+    @Test func aMarkOnABaseThatIsAChipIsAChip() {
+        // The base is Canadian Syllabics, so it is a chip and the mark with it.
+        #expect(ApprovalDetail.lineRuns("\u{1426}\u{301}") == [.escape(0x1426), .escape(0x301)])
+    }
+
+    @Test("these top-level keys make a request command-like", arguments: [
+        "command", "cmd", "argv", "script", "code", "cmdline", "sql", "query", "shell", "exec",
+    ])
+    func commandKeys(_ key: String) {
+        #expect(ApprovalDetail.isCommandLike(tool: "mcp__x__y", input: [key: "é"]))
+        let d = render("mcp__x__y", [key: "é"])
+        #expect(d.rows.flatMap { $0 }.contains(.escape(0xE9)))
+        for case .text(let t) in d.rows.flatMap({ $0 }) { #expect(t.unicodeScalars.allSatisfy { $0.value < 0x80 }) }
+    }
+
+    @Test func aKeyThatIsNotCommandLikeDoesNotTurnItOn() {
+        #expect(!ApprovalDetail.isCommandLike(tool: "mcp__x__y", input: ["file_path": "/a", "path": "/b"]))
+        #expect(!ApprovalDetail.isCommandLike(tool: "mcp__x__y", input: nil))
     }
 }
