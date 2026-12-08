@@ -379,11 +379,13 @@ struct NtfyTransportTests {
 
     @Test func publishStopsReadingAnOversizeEndlessBody() async throws {
         let probe = StubProbe()
+        // Three times the cap arrives in one piece and the body then never ends. Nothing here depends
+        // on how fast the runner delivers chunks: only a reader that stops at the cap can return, and
+        // one that reads on waits for an end that never comes and throws .timedOut at the deadline.
+        let oversize = 3 * NtfyTransport.maxPublishResponseBytes
         let (t, _) = try transport(host: "publish-oversize.test") { _, _ in
-            .endless(status: 200, chunk: Data(repeating: 0x61, count: 1_024), interval: 0.002, probe: probe)
+            .held(status: 200, bytes: oversize, probe: probe)
         }
-        // The body would run for 40 s and the deadline is 30 s: returning at all means the
-        // transport cut it off rather than reading to the end.
         try await t.publish(topic: "t1", json: [:])
         let cancelled = try await eventually { probe.stopped }
         #expect(cancelled, "the transport cancelled the load, so the stub was told to stop")
