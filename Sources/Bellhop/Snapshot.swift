@@ -401,10 +401,12 @@ enum Snapshot {
                     "background_tasks": [["id": "bx2", "type": "shell", "command": "npm run dev"]]], ago: 20 * 60)
         // The dev server still runs but outlasted its hold; the tick that sees that is the housekeeping one.
         let commands = [41001: "go test -race ./hack/...", 41002: "gh run watch 4821 --exit-status", 41003: "npm run dev"]
-        store.prune(now: Date(), alive: { _ in true }, descendants: { pid in
+        // Checked the second after its hold ran out, so its row dates "your turn" from then.
+        let ran = Date(timeIntervalSince1970: now - 20 * 60).addingTimeInterval(AgentSession.mainShellHold + 1)
+        store.prune(now: ran, alive: { _ in true }, descendants: { pid in
             commands[Int(pid)].map {
                 [ProcessTree.Descendant(pid: pid + 100, command: demoShellWrapper($0),
-                                        started: Date().addingTimeInterval(-40 * 60))]
+                                        started: ran.addingTimeInterval(-40 * 60))]
             } ?? []
         })
         return store

@@ -320,6 +320,13 @@ struct AgentSession: Identifiable, Equatable {
         return Set(shells.compactMap { $0.holds && $0.endedAt != nil ? $0.agentID : nil }).subtracting(running).count
     }
 
+    /// The main thread's held shells that just ended, within `resumeGrace`: Claude Code is waking the
+    /// model with the news, so the row stays working until that turn's Stop (or the grace runs out).
+    var resumingMainShellCount: Int {
+        guard canCheckShells else { return 0 }
+        return shells.filter { $0.holds && $0.endedAt != nil && $0.agentID == nil }.count
+    }
+
     /// The held shells the main thread itself started, a part of `runningShellCount`.
     var runningMainShellCount: Int {
         guard canCheckShells else { return 0 }
@@ -397,7 +404,8 @@ extension AgentSession {
         let shown: Phase = if !pendingAttention.isEmpty {
             .attention
         } else {
-            yielded && runningSubagentCount + runningShellCount + resumingSubagentCount > 0 ? .working : basePhase
+            yielded && runningSubagentCount + runningShellCount + resumingSubagentCount + resumingMainShellCount > 0
+                ? .working : basePhase
         }
         if shown != phase {
             phase = shown
@@ -1112,9 +1120,25 @@ extension AgentSession {
     /// has passed. Each Stop restarts the time of those still held.
     private mutating func holdMainShells(at ts: Date) {
         for i in shells.indices where shells[i].mainThreadOwned && shells[i].endedAt == nil {
+            // A hold that ran out stays out: a wake-up Stop does not start another.
+            if let until = shells[i].heldUntil, until <= ts { continue }
             shells[i].holds = true
             shells[i].heldUntil = ts.addingTimeInterval(Self.mainShellHold)
         }
+    }
+
+    /// A restart replays only the last event, so a Stop that ended its turn less than `mainShellHold`
+    /// ago still holds the main-thread shells it lists, as it did live, until `mainShellHold` after it.
+    mutating func holdRestoredMainShells(stoppedAt stop: Date, now: Date) {
+        let until = stop.addingTimeInterval(Self.mainShellHold)
+        guard now <= until else { return }
+        for i in shells.indices where shells[i].agentID == nil && !shells[i].discovered && shells[i].endedAt == nil
+            && !shells[i].command.isEmpty {
+            shells[i].retired = false
+            shells[i].holds = true
+            shells[i].heldUntil = until
+        }
+        settle(at: stop)
     }
 
     /// A new prompt: a shell still running from an earlier turn is background work the owner has
@@ -1164,8 +1188,11 @@ extension AgentSession {
                 let match = ShellLiveness.trimmed(script.isEmpty ? text : script)
                 // Snapshot ids cannot be correlated with tool_use_id, so fall back to the same
                 // command from an earlier entry that no other task has claimed.
+                // The same command can be in the list twice, an earlier turn's and this turn's: the
+                // one that has not been retired is the turn that just ended.
+                let candidates = shells.filter { $0.matchText == match && !claimed.contains($0.id) && !taskIDs.contains($0.id) }
                 let earlier = shells.first { $0.id == id }
-                    ?? shells.first { $0.matchText == match && !claimed.contains($0.id) && !taskIDs.contains($0.id) }
+                    ?? candidates.first { !$0.retired } ?? candidates.first
                 if let earlier { claimed.insert(earlier.id) }
                 // A shell no hook announced has an unknown launcher (see `likelyShellOwner`).
                 let agentID = earlier.map(\.agentID) ?? owner
