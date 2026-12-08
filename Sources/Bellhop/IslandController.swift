@@ -173,17 +173,14 @@ final class IslandController: NSObject {
     let newTaskModel = NewTaskModel()
     var startTask: (TaskLaunch, @escaping (String?) -> Void) -> Void = TaskLauncher.start
 
-    /// External actions, replaceable in tests. The defaults are the real, non-blocking ones.
-    var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
-        Jumper.jump(to: session, completion: completion)
-    }
-    var runResume: (HistoryEntry, @escaping (JumpIssue?) -> Void) -> Void = { entry, completion in
-        Jumper.resume(entry, completion: completion)
-    }
+    /// External actions, replaceable in tests. The defaults (set in `init`) are the real, non-blocking
+    /// ones, and each passes what the store knows about the thread (`SessionStore.jumpHints`).
+    var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
+    var runResume: (HistoryEntry, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
     /// Resumes a live Codex row whose terminal closed, after looking for its TUI once more.
-    var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
-        Jumper.resumeClosed(session, completion: completion)
-    }
+    var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
+    /// What those defaults act through; tests replace it to record instead of acting.
+    var jumpIO: JumpIO = .live
     /// Whether there is a codex command to resume with.
     var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
     /// Opens the Automation pane of System Settings and says whether it was handed over.
@@ -348,6 +345,19 @@ final class IslandController: NSObject {
         sharedHooks.codex = codexHooks.state
         followCodexHooks()
         followClaudeStatus()
+        runJump = { [weak self] session, completion in
+            guard let self else { return completion(nil) }
+            Jumper.jump(to: session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+        }
+        runResume = { [weak self] entry, completion in
+            guard let self else { return completion(nil) }
+            let hints = self.store.jumpHints(forThread: entry.id, activeAt: entry.lastActive)
+            Jumper.resume(entry, hints: hints, io: self.jumpIO, completion: completion)
+        }
+        runResumeClosed = { [weak self] session, completion in
+            guard let self else { return completion(nil) }
+            Jumper.resumeClosed(session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+        }
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
             self.holdsChanged()
