@@ -9,10 +9,18 @@ WF="$ROOT/.github/workflows"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# Needs only tools every Mac and the hosted runner have (bash, awk, sed, grep, tee, seq). jq is on
+# macOS 15 and later and on the runner image; shellcheck is optional. A tool that is missing turns
+# the checks that need it into counted SKIP lines, never into a silent pass. It reads no HOME and
+# uses no network.
 PASS=0
 FAIL=0
+SKIPPED=0
 ok()  { PASS=$((PASS + 1)); echo "ok   - $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL - $1"; }
+skip() { SKIPPED=$((SKIPPED + 1)); echo "SKIP - $1"; }
+HAVE_JQ=0
+command -v jq >/dev/null 2>&1 && HAVE_JQ=1
 check() { # description, then a command that must succeed
   local desc="$1"
   shift
@@ -95,13 +103,20 @@ cat > "$FIX/jobs-600.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":6001,"run_id":600,"status":"completed","conclusion":"skipped","name":"Swift and hook tests","steps":[]}]}
 JSON
 cp "$FIX/ann-4001.json" "$FIX/ann-6001.json"
-# Two pages, as `gh api --paginate` prints them back to back: a job that ran, then the lost one.
+# The mixed case, over two pages as `gh api --paginate` prints them: a job that ran and failed, then a lost one.
 {
   echo '{"total_count":2,"jobs":[{"id":7001,"run_id":700,"status":"completed","conclusion":"failure","name":"other","steps":[{"name":"Set up job","number":1}]}]}'
   echo '{"total_count":2,"jobs":[{"id":7002,"run_id":700,"status":"completed","conclusion":"cancelled","name":"Swift and hook tests","steps":[]}]}'
 } > "$FIX/jobs-700.json"
 echo '[]' > "$FIX/ann-7001.json"
 cp "$FIX/ann-4001.json" "$FIX/ann-7002.json"
+# Same shape, but the job on the first page succeeded: only the lost job is a problem.
+{
+  echo '{"total_count":2,"jobs":[{"id":7011,"run_id":701,"status":"completed","conclusion":"success","name":"other","steps":[{"name":"Set up job","number":1}]}]}'
+  echo '{"total_count":2,"jobs":[{"id":7012,"run_id":701,"status":"completed","conclusion":"cancelled","name":"Swift and hook tests","steps":[]}]}'
+} > "$FIX/jobs-701.json"
+echo '[]' > "$FIX/ann-7011.json"
+cp "$FIX/ann-4001.json" "$FIX/ann-7012.json"
 # Paginated annotations: the phrase is only on the second page.
 cat > "$FIX/jobs-800.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":8001,"run_id":800,"status":"completed","conclusion":"cancelled","name":"Swift and hook tests","steps":[]}]}
@@ -166,6 +181,7 @@ extract_run "$RERUN" "$RERUN_STEP" > "$TMP/rerun.sh"
 check "re-run script was extracted" test -s "$TMP/rerun.sh"
 check "re-run script has valid bash syntax" bash -n "$TMP/rerun.sh"
 
+if [ "$HAVE_JQ" = 1 ]; then
 CANARY="$TMP/canary"
 # The triggering run's commit and its PR numbers (a JSON array, as toJSON prints it).
 SHA="$HEAD_A"
@@ -216,7 +232,9 @@ expect_no_rerun "a real test failure (real fixture) is not re-run" 48094183612 1
 expect_no_rerun "zero steps without the runner-loss note is not re-run" 300 1 failure
 expect_no_rerun "a job that ran steps is not re-run even if a note has the phrase" 400 1 failure
 expect_no_rerun "a skipped job with the phrase is not re-run" 600 1 failure
-expect_rerun    "runner loss on the second page of jobs is found" 700 1
+expect_no_rerun "a run with a job that ran and failed is not re-run as a whole (mixed case)" 700 1 failure
+if grep -q '::notice::' "$TMP/rerun.out"; then ok "the mixed case is reported with a notice"; else bad "no notice for the mixed case: $(cat "$TMP/rerun.out")"; fi
+expect_rerun    "runner loss on the second page of jobs is found" 701 1
 expect_rerun    "the phrase on the second page of annotations is found" 800 1
 expect_rerun    "a job object without a steps key counts as zero steps" 900 1
 expect_no_calls "a successful run is ignored" 48102795418 1 success
@@ -231,9 +249,14 @@ if grep -q '^api repos/HMetcalfeW/bellhop/pulls/54$' <<<"$CALLS" || grep -q 'pul
 PRS='[54, 53]'; SHA="$HEAD_A"
 expect_rerun    "with two PRs, one still at the run's commit is enough to re-run" 48102795418 1
 PRS='[55]'
-expect_rerun    "a failed PR lookup (error body on stdout, exit 1) falls back to re-running" 48102795418 1
+expect_no_rerun "a failed PR lookup (error body on stdout, exit 1) fails closed: no re-run" 48102795418 1 failure
+if grep -q 'pulls/55' <<<"$CALLS" && grep -q '::notice::' "$TMP/rerun.out"; then ok "a failed lookup is looked up once and reported with a notice"; else bad "failed lookup: calls=$CALLS out=$(cat "$TMP/rerun.out")"; fi
 PRS='[56]'
-expect_rerun    "a failed PR lookup (nothing on stdout, exit 1) falls back to re-running" 48102795418 1
+expect_no_rerun "a failed PR lookup (nothing on stdout, exit 1) fails closed: no re-run" 48102795418 1 failure
+PRS='[55, 53]'
+expect_rerun    "one failed lookup does not block a PR that is still at the run's commit" 48102795418 1
+PRS='[55, 54]'
+expect_no_rerun "a failed lookup plus a superseded PR: nothing is known to be current, no re-run" 48102795418 1 failure
 # Only PRs that target this repository count.
 PRS='[54]'; SHA="$HEAD_A"; BASES="[$FOREIGN_ID]"
 expect_rerun    "a PR from another repository is ignored: the run is re-run" 48102795418 1
@@ -309,6 +332,10 @@ if [ "$RC" -ne 0 ] && ! grep -q '^run rerun' <<<"$CALLS"; then
   ok "an API error fails the step and re-runs nothing"
 else
   bad "an API error was swallowed (exit $RC, calls: $CALLS)"
+fi
+
+else
+  skip "jq is not installed: the re-run script's behaviour tests (about 80 checks) did not run"
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -442,16 +469,25 @@ check "lint downloads are verified with sha256sum -c" bash -c "[ \"\$(grep -c 's
 check "lint runs actionlint, check-banned and the new tests" bash -c "grep -qx '        run: actionlint' '$LINT' && grep -q 'scripts/check-banned.sh' '$LINT' && grep -q 'scripts/test-check-banned.sh' '$LINT' && grep -q 'scripts/test-ci-workflows.sh' '$LINT'"
 check "dependabot watches github-actions weekly" bash -c "grep -q 'package-ecosystem: github-actions' '$ROOT/.github/dependabot.yml' && grep -q 'interval: weekly' '$ROOT/.github/dependabot.yml'"
 
-# The lint job's own shellcheck step, run for real when shellcheck is installed.
+# The lint job shellchecks every script, with no exemptions, and that step is run for real when the
+# installed shellcheck is the version the job pins (another version may report different warnings).
 extract_run "$LINT" "shellcheck" > "$TMP/lint-shellcheck.sh"
-check "lint shellcheck step was extracted and excludes only test-hook.sh" bash -c "test -s '$TMP/lint-shellcheck.sh' && [ \"\$(grep -c 'continue' '$TMP/lint-shellcheck.sh')\" -eq 1 ] && grep -q 'scripts/test-hook.sh) continue' '$TMP/lint-shellcheck.sh'"
-if command -v shellcheck >/dev/null 2>&1; then
-  rc=0
-  (cd "$ROOT" && bash -e "$TMP/lint-shellcheck.sh") >"$TMP/shellcheck.out" 2>&1 || rc=$?
-  if [ "$rc" -eq 0 ]; then ok "the lint job's shellcheck step passes on this tree"; else bad "the lint job's shellcheck step fails"; sed 's/^/       /' "$TMP/shellcheck.out"; fi
+check "lint shellcheck step checks every scripts/*.sh at severity warning" grep -qx 'shellcheck --severity=warning scripts/\*\.sh' "$TMP/lint-shellcheck.sh"
+check_not "lint shellcheck step exempts no script" grep -Eq 'continue|test-hook|exclude|--exclude|disable' "$TMP/lint-shellcheck.sh"
+pinned="$(sed -n 's/^ *SHELLCHECK_VERSION: //p' "$LINT")"
+have=""
+if command -v shellcheck >/dev/null 2>&1; then have="v$(shellcheck --version | sed -n 's/^version: //p')"; fi
+if [ -z "$have" ]; then
+  skip "shellcheck is not installed: the lint step's own run is the check"
+elif [ "$have" != "$pinned" ]; then
+  skip "shellcheck is $have but the lint job pins $pinned: the lint step's own run is the check"
 else
-  echo "skip - shellcheck is not installed; the lint step's own run covers it"
+  rc=0
+  mkdir -p "$TMP/home"
+  # A throwaway HOME so a personal ~/.shellcheckrc or SHELLCHECK_OPTS cannot change the result.
+  (cd "$ROOT" && env -u SHELLCHECK_OPTS HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/home" bash -e "$TMP/lint-shellcheck.sh") >"$TMP/shellcheck.out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then ok "the lint job's shellcheck step passes on this tree"; else bad "the lint job's shellcheck step fails"; sed 's/^/       /' "$TMP/shellcheck.out"; fi
 fi
 
-echo "ci workflow tests: $PASS passed, $FAIL failed"
+echo "ci workflow tests: $PASS passed, $FAIL failed, $SKIPPED skipped"
 [ "$FAIL" -eq 0 ]

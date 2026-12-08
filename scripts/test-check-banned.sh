@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
-# Tests scripts/check-banned.sh against throwaway git repos. No network, no real repo state.
+# Tests scripts/check-banned.sh against throwaway git repos. No network, no real repo state, and
+# no HOME: git's global and system config are switched off. Needs git and perl, which every Mac
+# has; without them it prints a SKIP line and counts it instead of passing quietly.
 set -euo pipefail
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+for tool in git perl; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP - $tool is not installed: check-banned tests did not run"
+    echo "check-banned tests: 0 passed, 0 failed, 1 skipped"
+    exit 0
+  fi
+done
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-banned.sh"
@@ -9,6 +20,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 PASS=0
 FAIL=0
+SKIPPED=0
 n=0
 
 # fresh_repo <name>: an empty git work tree with a clean baseline file set.
@@ -118,7 +130,37 @@ if [ "$(id -u)" -ne 0 ]; then
   else
     FAIL=$((FAIL + 1)); echo "FAIL - permission-denied file passed or was reported as a hit (exit $rc)"; sed 's/^/       /' "$TMP/out.$n"
   fi
+else
+  SKIPPED=$((SKIPPED + 1)); echo "SKIP - running as root: a file with mode 000 is still readable"
 fi
+
+# The config spelling of the same policy, and Python scripts.
+POLICY="approval_"policy
+expect fail "config spelling as an array element" "$(fresh_repo p1)" Sources/App/Launch.swift "let argv = [\"codex\", \"-c\", \"$POLICY=never\"]"
+expect fail "config spelling with a quoted value in a script" "$(fresh_repo p2)" scripts/launch.sh "codex -c $POLICY=\"never\" exec"
+expect fail "config spelling with spaces around =" "$(fresh_repo p3)" Sources/App/Launch.swift "let s = \"$POLICY = never\""
+expect fail "config spelling with escaped quotes" "$(fresh_repo p4)" Sources/App/Launch.swift "let s = \"-c $POLICY=\\\"never\\\"\""
+expect fail "config spelling with single quotes" "$(fresh_repo p5)" scripts/launch.sh "codex -c '$POLICY=\"never\"'"
+expect pass "config spelling with another policy" "$(fresh_repo p6)" Sources/App/Launch.swift "let s = \"$POLICY=on-request\""
+expect pass "config spelling with a quoted other policy" "$(fresh_repo p7)" scripts/launch.sh "codex -c $POLICY=\"untrusted\""
+expect pass "config key followed by a longer word" "$(fresh_repo p8)" Sources/App/Launch.swift "let s = \"$POLICY=never-ending\""
+expect pass "the key name on its own, no value" "$(fresh_repo p9)" Sources/App/Launch.swift "// the $POLICY key is never set here"
+expect fail "banned flag in a Python script" "$(fresh_repo y1)" scripts/x.py "args = ['$SKIP']"
+expect fail "'-a never' array in a Python script" "$(fresh_repo y2)" scripts/x.py "args = ['codex', '-a', 'never']"
+expect fail "config spelling in a Python script" "$(fresh_repo y3)" scripts/x.py "args = ['codex', '-c', '$POLICY=never']"
+expect pass "banned flag in a Python test (it asserts rejection)" "$(fresh_repo y4)" scripts/test-x.py "assert rejected('$SKIP')"
+expect pass "an ordinary Python script passes" "$(fresh_repo y5)" scripts/x.py "print('-a', 'never mind')"
+
+# Vendor icons (AGENTS.md: no third-party logos). The rules are path based; see check-banned.sh.
+expect pass "Bellhop's own app icon is allowed" "$(fresh_repo v1)" Resources/AppIcon.icns "icon"
+expect fail "any other .icns is flagged" "$(fresh_repo v2)" Resources/Vendor.icns "icon"
+expect fail "an upper-case .ICNS is flagged" "$(fresh_repo v3)" docs/Thing.ICNS "icon"
+expect fail "a copied Claude Code extension folder is flagged" "$(fresh_repo v4)" "docs/anthropic.claude-code-2.0.1/icon.png" "x"
+expect fail "a copied ChatGPT extension folder is flagged" "$(fresh_repo v5)" "assets/openai.chatgpt-0.4.1/resources/icon.png" "x"
+expect fail "a copied Claude desktop app icon is flagged" "$(fresh_repo v6)" "assets/com.anthropic.claudefordesktop.png" "x"
+expect fail "a copied Codex app icon is flagged" "$(fresh_repo v7)" "assets/com.openai.codex/icon.png" "x"
+expect pass "a screenshot named after an agent is not a vendor icon" "$(fresh_repo v8)" docs/screens/13-new-task-claude-off.png "x"
+expect pass "a doc that mentions the extension ids in its text only" "$(fresh_repo v9)" docs/notes.md "reads anthropic.claude-code- and openai.chatgpt- icons at run time"
 
 expect pass "ordinary '-a' flags do not trip it" "$(fresh_repo n1)" Sources/App/Git.swift 'let argv = ["git", "branch", "-a"]'
 expect pass "'-a' followed by another flag does not trip it" "$(fresh_repo n2)" scripts/ls.sh 'ls -a --color'
@@ -170,5 +212,5 @@ else
   FAIL=$((FAIL + 1)); echo "FAIL - the current tree does not pass"; sed 's/^/       /' "$TMP/out.$n"
 fi
 
-echo "check-banned tests: $PASS passed, $FAIL failed"
+echo "check-banned tests: $PASS passed, $FAIL failed, $SKIPPED skipped"
 [ "$FAIL" -eq 0 ]

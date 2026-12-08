@@ -56,17 +56,7 @@ jobs:
         shell: bash
         run: |
           shellcheck --version
-          files=()
-          for f in scripts/*.sh; do
-            case "$f" in
-              # TEMPORARY exemption: scripts/test-hook.sh has in-flight edits on another branch, and
-              # linting it here would fail this job on warnings that branch fixes. Remove this case
-              # once that branch has merged, so the file is checked again.
-              scripts/test-hook.sh) continue ;;
-            esac
-            files+=("$f")
-          done
-          shellcheck --severity=warning "${files[@]}"
+          shellcheck --severity=warning scripts/*.sh
       - name: actionlint
         shell: bash
         run: actionlint

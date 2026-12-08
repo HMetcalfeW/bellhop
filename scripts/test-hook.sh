@@ -5,7 +5,7 @@
 # ~/.codex and ~/Library/Application Support/Bellhop are never touched.
 #   scripts/test-hook.sh [path/to/bellhop-hook]
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit
 HOOK="${1:-${BELLHOP_HOOK_BIN:-.build/debug/bellhop-hook}}"
 [ -x "$HOOK" ] || { echo "build it first: swift build --product bellhop-hook ($HOOK missing)"; exit 2; }
 HOOK="$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")"
@@ -827,6 +827,7 @@ for inherit in 0 1; do
   check "exec after listen (listener inherited by the exec: $inherit): stdout empty, exit 0" test $rc -eq 0 -a -z "$out"
   check "exec after listen (inherited $inherit): the answerer never saw the request" bash -c "! grep -q s-await '$T/exec.out'"
   check "exec after listen (inherited $inherit): the parent really is the expected executable now" test "$(ps -o comm= -p $EXECPEER | sed 's|.*/||')" = "expected-app"
+  # shellcheck disable=SC2046 # exec.pids holds one pid per line; each must be its own argument
   kill $EXECPEER $(cat "$T/exec.pids") 2>/dev/null; wait $EXECPEER 2>/dev/null; rm -f "$DSOCK"
 done
 
@@ -1854,7 +1855,7 @@ done
 own_files() { for f in "$CLAUDE"/settings.json.bellhop-backup-*; do [ -f "$f" ] && [ ! -L "$f" ] && basename "$f"; done | grep -E '^settings\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[2-9]|-[1-9][0-9]+)?$'; }
 check "backups: five runs leave three of Bellhop's own backups of settings.json" test "$(own_files | wc -l | tr -d ' ')" = 3
 check "backups: they are the newest three (runs 3, 4 and 5), the older ones are gone" test "$(backup_markers)" = '"marker": 3 "marker": 4 "marker": 5 '
-newest="$(ls "$CLAUDE"/settings.json.bellhop-backup-20[2-9][0-9]-* 2>/dev/null | grep -E 'Z(-[0-9]+)?$' | while read -r f; do [ -f "$f" ] && [ ! -L "$f" ] && grep -l '"marker": 5' "$f"; done | head -1)"
+newest="$(printf '%s\n' "$CLAUDE"/settings.json.bellhop-backup-20[2-9][0-9]-* | grep -E 'Z(-[0-9]+)?$' | while read -r f; do [ -f "$f" ] && [ ! -L "$f" ] && grep -l '"marker": 5' "$f"; done | head -1)"
 check "backups: the newest backup is the file as it was before the last run (what a failed write restores)" test -n "$newest"
 check "backups: the old backups of Bellhop's own name are removed" test ! -e "$CLAUDE/settings.json.bellhop-backup-2020-01-04T000000Z" -a ! -e "$CLAUDE/settings.json.bellhop-backup-2020-01-04T000000Z-2"
 check "backups: files with similar names survive (no stamp, 'old', extra suffix, '-1', another file's, a different prefix)" bash -c "cd '$CLAUDE' && for f in settings.json.bellhop-backup- settings.json.bellhop-backup-old settings.json.bellhop-backup-2020-01-01T000000Z.keep settings.json.bellhop-backup-2020-01-01T000000Z-1 my-settings.json.bellhop-backup-2020-01-01T000000Z other.json.bellhop-backup-2020-01-01T000000Z settings.json.backup-2020-01-01T000000Z; do [ \"\$(cat \$f)\" = keep ] || exit 1; done"
@@ -1866,7 +1867,7 @@ for i in 1 2 3 4 5; do
   "$AH" codex-uninstall >/dev/null 2>&1
 done
 check "backups: hooks.json keeps the newest three after ten changing runs" test "$(cxbackups "$HJ")" = 3
-check "backups: ... and it is Bellhop's own names only" test "$(ls "$CX" | grep -Ec '^hooks\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[0-9]+)?$')" = 3
+check "backups: ... and it is Bellhop's own names only" test "$(cd "$CX" && printf '%s\n' hooks.json.bellhop-backup-* | grep -Ec '^hooks\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[0-9]+)?$')" = 3
 rm -rf "${CX:?}" "${CLAUDE:?}"
 
 echo "== symlinked config files keep their link"

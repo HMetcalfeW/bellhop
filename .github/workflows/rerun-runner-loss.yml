@@ -56,6 +56,8 @@ jobs:
           MAX_ATTEMPTS=3
           # Jobs that ended badly without running a single step.
           ZERO_STEP_JOBS='.jobs[] | select((.steps // []) | length == 0) | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .id'
+          # Jobs that ran steps and then really failed. Re-running the whole run would retry them too.
+          REAL_FAILURE_JOBS='.jobs[] | select((.steps // []) | length > 0) | select(.conclusion == "failure" or .conclusion == "timed_out") | .id'
           # True when any annotation says the runner was never acquired.
           RUNNER_LOSS_NOTE='[.[][]] | any((.message // "") | contains("was not acquired by Runner"))'
 
@@ -86,6 +88,11 @@ jobs:
           fi
 
           jobs_json="$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")"
+          real_failures="$(jq -r "$REAL_FAILURE_JOBS" <<<"$jobs_json")"
+          if [ -n "$real_failures" ]; then
+            echo "::notice::Run $RUN_ID has a job that ran and failed; not re-running, because that would retry it too."
+            exit 0
+          fi
           candidates="$(jq -r "$ZERO_STEP_JOBS" <<<"$jobs_json")"
           if [ -z "$candidates" ]; then
             echo "Every job in run $RUN_ID ran at least one step; this is not runner loss."
@@ -107,7 +114,8 @@ jobs:
 
           # A pull request run whose commit is no longer the head of any of its PRs is superseded:
           # a newer push already has its own run. A run with no PR (push, schedule, fork PR) is
-          # re-run, and so is one whose PR lookup fails, because a spare re-run costs only minutes.
+          # re-run. If a PR's head cannot be read (API error, odd response), fail closed: say so
+          # and do not re-run, rather than guess.
           # Only PRs that target this repository count, paired with their numbers by index. If the
           # two arrays differ in length, nothing can be trusted, so treat it as "no PR listed".
           prs=""
@@ -117,13 +125,20 @@ jobs:
           fi
           if [ -n "$prs" ]; then
             current=0
+            unknown=0
             while IFS= read -r pr; do
               is_number "$pr" || { echo "::error::PR number is not a number"; exit 1; }
               head="$(gh api "repos/$GH_REPO/pulls/$pr" 2>/dev/null | jq -r '.head.sha // empty' 2>/dev/null || true)"
-              if [ "$head" = "$HEAD_SHA" ] || ! is_sha "$head"; then
+              if ! is_sha "$head"; then
+                unknown=$((unknown + 1))
+              elif [ "$head" = "$HEAD_SHA" ]; then
                 current=$((current + 1))
               fi
             done <<<"$prs"
+            if [ "$current" -eq 0 ] && [ "$unknown" -gt 0 ]; then
+              echo "::notice::Could not read the head of a PR for run $RUN_ID; not re-running."
+              exit 0
+            fi
             if [ "$current" -eq 0 ]; then
               echo "Run $RUN_ID tested a commit that is no longer its PR's head; not re-running."
               exit 0

@@ -24,7 +24,10 @@ fi
 FLAG_RE='dangerously-skip-permissions|dangerously-bypass-approvals-and-sandbox|--permission-mode'
 APPROVAL_RE='(^|[^[:alnum:]_-])-a([[:space:]]+|=)?never([^[:alnum:]_-]|$)'
 ASK_RE='--ask-for-approval([[:space:]]+|=)never([^[:alnum:]_-]|$)'
-SINGLE_LINE_RE="$FLAG_RE|$APPROVAL_RE|$ASK_RE"
+# The config spelling of the same policy: `-c approval_policy=never`, `approval_policy = "never"`, or
+# the single array element "approval_policy=never" (quotes may be escaped).
+POLICY_RE='approval_policy[[:space:]]*=[[:space:]]*[\\"'"'"']*never([^[:alnum:]_-]|$)'
+SINGLE_LINE_RE="$FLAG_RE|$APPROVAL_RE|$ASK_RE|$POLICY_RE"
 
 # Argv built as separate array elements, in any quote style, with any whitespace (newlines too)
 # between them: "-a", "never" and "--ask-for-approval", "never". Perl reads each file whole, so the
@@ -50,7 +53,7 @@ scan() { # label, then git grep arguments
 }
 
 # The scope of the flag checks: the app's sources and the scripts, minus tests and this script.
-FLAG_SCOPE=(Sources 'scripts/*.sh' ':(exclude)scripts/test-*' ':(exclude)scripts/check-banned.sh')
+FLAG_SCOPE=(Sources 'scripts/*.sh' 'scripts/*.py' ':(exclude)scripts/test-*' ':(exclude)scripts/check-banned.sh')
 
 scan "permission-skipping flag in Sources/ or a command-building script (AGENTS.md: Safety)" \
   -E -e "$SINGLE_LINE_RE" -- "${FLAG_SCOPE[@]}"
@@ -87,6 +90,26 @@ if [ "${#scope_files[@]}" -gt 0 ]; then
     echo "check-banned: perl failed (exit $rc) during the multi-line argv check" >&2
     exit 2
   fi
+fi
+
+# (c) Vendor icons. AGENTS.md: "No third-party logos ... Never commit a `--local-icons` render or a
+# vendor icon file." A local-icons render is a PNG named like any other shot, so it cannot be found
+# from tracked files. What can be found: the app reads vendor icons only from the extension folders
+# and app bundles below (Sources/Bellhop/Marks.swift, AgentIcon.order), so a tracked path carrying
+# one of those ids is a copied vendor icon, and Bellhop's own icon is the only .icns that belongs.
+vendor_hits=""
+while IFS= read -r -d '' file; do
+  case "$file" in
+    Resources/AppIcon.icns) ;;
+    *.[Ii][Cc][Nn][Ss]) vendor_hits="$vendor_hits$file (an .icns other than Resources/AppIcon.icns)"$'\n' ;;
+    *anthropic.claude-code-* | *openai.chatgpt-* | *com.anthropic.claudefordesktop* | *com.openai.codex* | *com.openai.chat*)
+      vendor_hits="$vendor_hits$file (path of a vendor app or extension)"$'\n' ;;
+  esac
+done < <(git -C "$ROOT" ls-files -z)
+if [ -n "$vendor_hits" ]; then
+  echo "check-banned: tracked vendor icon file (AGENTS.md: Safety, no third-party logos)" >&2
+  printf '%s' "$vendor_hits" >&2
+  failed=1
 fi
 
 EXEMPT=(':(exclude)AGENTS.md' ':(exclude)scripts/check-banned.sh' ':(exclude)scripts/test-check-banned.sh')
