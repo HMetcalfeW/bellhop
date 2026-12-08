@@ -314,6 +314,10 @@ final class IslandController: NSObject {
     /// until the pointer actually moves.
     private var keyHighlighted = false
     private var lastPointer: CGPoint?
+    /// The target under the pointer at the last sample, and when rows last moved under a pointer
+    /// that stood still. A click on a session's row soon after is aimed at the row that was there.
+    private var targetUnderPointer: IslandTarget?
+    private var targetChangedAt: TimeInterval?
 
     /// A page change made the island shorter and the pointer is now outside it: leaving does not
     /// close the island until the pointer has been inside again. A click outside, Esc and the hot
@@ -382,6 +386,11 @@ final class IslandController: NSObject {
         ui.onFrame = { [weak self] size, mode in
             // Not inside the SwiftUI update that produced it (finding 3).
             DispatchQueue.main.async { self?.frameReported(size, mode) }
+        }
+        // Rows moving under a resting pointer must move the highlight with them. Hopped out of the
+        // SwiftUI update that reported the frames, like the frame report above.
+        ui.onTargetsChanged = { [weak self] in
+            DispatchQueue.main.async { self?.refreshPointer() }
         }
         panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
@@ -649,12 +658,21 @@ final class IslandController: NSObject {
         if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
         triggerTime = timestamp
         defer { triggerTime = nil }
+        // What the owner saw highlighted, before the pointer is re-read: a layout pass may have
+        // moved rows under it without the highlight following yet. Re-reading refreshes the
+        // highlight and times any such move, so a click that fails the aim rule still fixes it.
+        let highlighted = ui.hovered
+        let followsKeyboard = keyHighlighted
+        refreshPointer()
         let input = ClickInput(
             shown: shown,
             target: shown == .collapsed ? nil : hit(p),
             clickCount: clickCount,
             sinceOpen: openedAt.map { timestamp - $0 },
-            sinceSettingsChange: settingsChangeSince(timestamp, for: shown == .collapsed ? nil : hit(p))
+            sinceSettingsChange: settingsChangeSince(timestamp, for: shown == .collapsed ? nil : hit(p)),
+            sinceTargetChange: targetChangedAt.map { timestamp - $0 },
+            highlighted: highlighted,
+            highlightFollowsKeyboard: followsKeyboard
         )
         let action = InteractionPolicy.click(input)
         JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
@@ -759,6 +777,11 @@ final class IslandController: NSObject {
         pointer(host.bounds.contains(p) ? p : nil)
     }
 
+    private static func sameRow(_ a: IslandTarget?, _ b: IslandTarget?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        return a.isSameRow(as: b)
+    }
+
     private func pointer(_ p: CGPoint?) {
         let t = now
         // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
@@ -774,6 +797,10 @@ final class IslandController: NSObject {
         }
         if inside { leaveHeld = false }
         if !keyHighlighted, ui.hovered != target { ui.hovered = target }
+        // A different row under a pointer that did not move: the rows moved, not the pointer. The
+        // × appearing on the hovered row is the same row.
+        if !moved, !Self.sameRow(target, targetUnderPointer) { targetChangedAt = t }
+        targetUnderPointer = target
         // Outside the body the panel is click-through: clicks go to the app underneath.
         let ignores = SettingsServices.panelIgnoresMouse(pointerInside: inside, holds: SettingsHolds(settingsModel))
         if panel.ignoresMouseEvents != ignores { panel.ignoresMouseEvents = ignores }
@@ -781,7 +808,25 @@ final class IslandController: NSObject {
             ui.hovering = inside
             hoverChanged(inside, at: t)
         }
+        syncFreeze()
         updateHoverOpen(at: t, point: p)
+    }
+
+    /// The row order holds while the pointer is in an open island, and through the short wait
+    /// before a leave closes it: a pointer that brushes out and back must find the rows where it
+    /// left them. It ends when the island collapses (`clearInteractionState`), or at once when a
+    /// leave closes nothing.
+    private func syncFreeze() {
+        guard ui.mode == .expanded else {
+            if ui.frozen != nil { ui.frozen = nil }
+            return
+        }
+        if ui.hovering, ui.frozen == nil { ui.frozen = FrozenOrder(Metrics.groups(store.ordered)) }
+    }
+
+    private func releaseFreeze() {
+        guard ui.frozen != nil else { return }
+        withAnimation(Motion.reorder) { ui.frozen = nil }
     }
 
     private func hoverChanged(_ inside: Bool, at t: TimeInterval) {
@@ -792,7 +837,11 @@ final class IslandController: NSObject {
                 peekClock.pause(at: t)
             }
         } else if ui.mode == .expanded {
-            if leaveCloseMayStart { scheduleCollapse(after: Motion.collapseExpanded, byLeave: true) }
+            if leaveCloseMayStart {
+                scheduleCollapse(after: Motion.collapseExpanded, byLeave: true)
+            } else {
+                releaseFreeze()  // nothing is about to close, so nothing holds the order
+            }
         } else if ui.mode == .peek {
             scheduleCollapse(after: peekClock.resume(at: t), byLeave: true)
         }
@@ -912,6 +961,9 @@ final class IslandController: NSObject {
     private func clearInteractionState() {
         keyHighlighted = false
         leaveHeld = false
+        ui.frozen = nil
+        targetUnderPointer = nil
+        targetChangedAt = nil
         ui.targets = []
         ui.listRegion = nil
         ui.nativeRegions = []
@@ -946,7 +998,11 @@ final class IslandController: NSObject {
     private func scheduleCollapse(after delay: TimeInterval, byLeave: Bool) {
         collapseWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.ui.hovering, self.ui.mode != .collapsed, self.leaveCloseMayStart else { return }
+            guard let self, !self.ui.hovering, self.ui.mode != .collapsed else { return }
+            guard self.leaveCloseMayStart else {
+                self.releaseFreeze()
+                return
+            }
             if self.ui.mode == .peek {
                 self.finishPeek(byLeave: byLeave)
             } else {
@@ -1073,6 +1129,8 @@ final class IslandController: NSObject {
 
     private func presentPeek(_ s: AgentSession, at t: TimeInterval) {
         let duration = PeekClock.duration(for: s.phase)
+        // Another session's row now sits under a pointer that may be resting on the peek.
+        if ui.mode == .peek, let shownID = ui.peekID, shownID != s.id { targetChangedAt = t }
         ui.peekID = s.id
         // The series start only ever stays or is set; a stale alert must not pull it earlier.
         ui.peekSince = ui.peekSince ?? s.phaseSince

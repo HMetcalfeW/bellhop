@@ -24,6 +24,9 @@ enum Snapshot {
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
+            let sameFolder = demoSameFolderStore()
+            RowLabels.clockTimeZone = TimeZone(identifier: "UTC")!
+            RowLabels.clockLocale = Locale(identifier: "en_US")
             let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
             struct Shot {
                 var name: String
@@ -51,6 +54,7 @@ enum Snapshot {
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
                 Shot(name: "3-expanded-distinct-folder-paths", store: demoMatchingFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-long-folder-paths", store: demoLongFolders(), history: noHistory, mode: .expanded),
+                Shot(name: "3-expanded-same-folder", store: sameFolder, history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
@@ -63,6 +67,7 @@ enum Snapshot {
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
+                Shot(name: "11-peek-same-folder-long-title", store: sameFolder, history: noHistory, mode: .peek, peek: "f3"),
                 Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
                      recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
@@ -346,6 +351,30 @@ enum Snapshot {
                           "event": ["session_id": project, "hook_event_name": "SessionStart", "cwd": cwd,
                                     "session_title": "Fix the parser", "model": "claude-sonnet-5-5"]], replay: true)
         }
+        return store
+    }
+
+    /// Four sessions in one folder with no branch to tell them apart: two that started minutes apart
+    /// (their start times show) and two long-titled ones that started in the same minute (a short id
+    /// shows). The times are fixed, so the render does not change from day to day.
+    static func demoSameFolderStore() -> SessionStore {
+        let store = inlineStore()
+        let cwd = demoRoot.appendingPathComponent("api").path
+        let base = 1_800_000_000.0  // 08:00 UTC
+        func send(_ id: String, _ event: [String: Any], at ts: Double, tty: String) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = cwd
+            store.ingest(["ts": base + ts, "tty": tty, "event": ev, "env": demoEnv], replay: true)
+        }
+        send("f1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix the parser",
+                    "model": "claude-sonnet-5-5"], at: 120, tty: "ttys001")
+        send("f2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Add retries to the sync job",
+                    "model": "claude-sonnet-5-5"], at: 2400, tty: "ttys002")
+        send("f3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": longTitle,
+                    "model": "claude-opus-5-5"], at: 3600, tty: "ttys003")
+        send("f4", ["hook_event_name": "SessionStart", "source": "startup", "session_title": longTitle + " in the web app",
+                    "model": "claude-opus-5-5"], at: 3630, tty: "ttys004")
         return store
     }
 
