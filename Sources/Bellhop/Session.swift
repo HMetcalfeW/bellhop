@@ -83,15 +83,25 @@ struct BackgroundShell: Identifiable, Equatable {
     /// list (a missed event, a restart). It may be a subagent's foreground command, so it never starts
     /// the resume grace, and that subagent's stop drops it if it was its last foreground Bash call.
     var discovered = false
-    /// Holds a yielded session at working: only a subagent's shell does (`AgentSession.likelyShellOwner`).
-    /// A main-thread shell (a dev server, a watcher) is the main agent handing the turn back with it
-    /// running, so it is only listed. Cleared `shellHoldLimit` after `startedAt`, so a hung command
-    /// cannot keep a row busy for good; the line itself stays while it runs.
+    /// Holds a yielded session at working. A subagent's shell does from the start, until
+    /// `shellHoldLimit` after `startedAt`. A main-thread shell does only once its turn has ended
+    /// (`AgentSession.holdMainShells`), until `heldUntil`: Claude Code wakes the model when it exits.
+    /// Past either limit a hung command or a dev server is only listed, so it cannot keep a row
+    /// busy for good; the line itself stays while it runs.
     var holds = true
     /// When the process check found a held shell gone while its subagent was stopped. The subagent is
     /// told and usually resumes within seconds, so the row stays working for `resumeGrace`, until
     /// that subagent's next hook, rather than going green and back. Not listed any more.
     var endedAt: Date?
+    /// When a main-thread shell stops holding: `AgentSession.mainShellHold` after the Stop that ended
+    /// the turn it was started in. Nil for a subagent's shell and for one not yet held.
+    var heldUntil: Date?
+    /// A main-thread shell that never holds: found in the process table, listed by a Stop that no hook
+    /// announced, or carried into a later turn. Its turn was not the one that just ended.
+    var retired = false
+
+    /// Started by the main thread's own hook and not yet retired: the kind a Stop turns into a hold.
+    var mainThreadOwned: Bool { agentID == nil && !discovered && !retired && !command.isEmpty }
 
     /// Kept when a main-thread `Stop` does not list it: launched by a subagent, or found running.
     /// The process check (`ShellLiveness`) still drops it once it ends.
@@ -304,6 +314,12 @@ struct AgentSession: Identifiable, Equatable {
         return Set(shells.compactMap { $0.holds && $0.endedAt != nil ? $0.agentID : nil }).subtracting(running).count
     }
 
+    /// The held shells the main thread itself started, a part of `runningShellCount`.
+    var runningMainShellCount: Int {
+        guard canCheckShells else { return 0 }
+        return shells.filter { $0.holds && $0.endedAt == nil && $0.agentID == nil }.count
+    }
+
     var canCheckShells: Bool { agent == "claude" && pid > 0 }
 
     /// The subagents a shell with no known launcher could belong to: running, listed by the last
@@ -332,6 +348,8 @@ struct AgentSession: Identifiable, Equatable {
         let agents = n == 1 ? "1 agent" : "\(n) agents"
         if n > 0, !awaitedAgentCalls.isEmpty { return "Waiting on \(agents)" }
         guard basePhase != .working, tool == nil else { return nil }
+        // The main thread's own shells: the model is woken when the last one exits.
+        if n == 0, m == runningMainShellCount { return m == 1 ? "A shell is running" : "\(m) shells running" }
         let commands = m == 1 ? "1 command" : "\(m) commands"
         switch (n > 0, m > 0) {
         case (true, false): return "\(agents) working"
@@ -499,7 +517,10 @@ extension AgentSession {
                 if firstPrompt == nil, let p = lastPrompt, !p.isEmpty { firstPrompt = p }
             }
             // A new turn: a Stop without a message must not summarise the last one.
-            if agentID == nil { lastMessageTail = nil }
+            if agentID == nil {
+                lastMessageTail = nil
+                retireMainShells()
+            }
             clearRequests(from: agentID, at: ts)
             tool = nil
             awaitedAgentCalls = []
@@ -595,6 +616,7 @@ extension AgentSession {
                 shells = shells.filter(\.outlivesStop)
                 dropForegroundSubagents(at: ts)
             }
+            holdMainShells(at: ts)
             setPhase(.yourTurn, at: ts)
 
         case "StopFailure":
@@ -928,6 +950,10 @@ extension AgentSession {
     /// enough for a full test suite; a dev server or a hung command stops holding after it.
     static let shellHoldLimit: TimeInterval = 60 * 60
 
+    /// How long after a turn ended its main-thread background shells keep the row working. Long
+    /// enough for a CI watch or a build; a dev server outlasts it and is then only listed.
+    static let mainShellHold: TimeInterval = 15 * 60
+
     /// How long a stopped subagent whose last background command ended keeps the row working while
     /// it picks up the result (`BackgroundShell.endedAt`).
     static let resumeGrace: TimeInterval = 90
@@ -937,7 +963,9 @@ extension AgentSession {
     @discardableResult
     mutating func expireShellHolds(now: Date) -> Bool {
         var changed = false
-        for i in shells.indices where shells[i].holds && now.timeIntervalSince(shells[i].startedAt) > Self.shellHoldLimit {
+        for i in shells.indices where shells[i].holds {
+            let over = shells[i].heldUntil.map { now > $0 } ?? (now.timeIntervalSince(shells[i].startedAt) > Self.shellHoldLimit)
+            guard over else { continue }
             shells[i].holds = false
             changed = true
         }
@@ -947,6 +975,24 @@ extension AgentSession {
         guard changed else { return false }
         settle(at: now)
         return true
+    }
+
+    /// The turn ended: the shells the main thread started in it hold the row until `mainShellHold`
+    /// has passed. Each Stop restarts the time of those still held.
+    private mutating func holdMainShells(at ts: Date) {
+        for i in shells.indices where shells[i].mainThreadOwned && shells[i].endedAt == nil {
+            shells[i].holds = true
+            shells[i].heldUntil = ts.addingTimeInterval(Self.mainShellHold)
+        }
+    }
+
+    /// A new prompt: a shell still running from an earlier turn is background work the owner has
+    /// seen, so it is only listed from now on.
+    private mutating func retireMainShells() {
+        for i in shells.indices where shells[i].agentID == nil && !shells[i].discovered {
+            shells[i].retired = true
+            shells[i].holds = false
+        }
     }
 
     /// A subagent stopped. A shell found for it that is its last foreground Bash call ended with that
@@ -995,7 +1041,9 @@ extension AgentSession {
                 newShells.append(BackgroundShell(id: id, command: text, script: script.isEmpty ? earlier?.script ?? "" : script,
                                                  startedAt: earlier.map { min($0.startedAt, ts) } ?? ts,
                                                  agentID: agentID, holds: earlier?.holds ?? (agentID != nil),
-                                                 endedAt: earlier?.endedAt))
+                                                 endedAt: earlier?.endedAt, heldUntil: earlier?.heldUntil,
+                                                 // Not announced by a hook: not known to be this turn's.
+                                                 retired: earlier?.retired ?? (agentID == nil)))
             case .subagent:
                 // Only subagents already known by their agent_id stay holding; the rest are shown.
                 var sub = Subagent(id: id, type: t["agent_type"] as? String ?? "subagent", description: desc,
