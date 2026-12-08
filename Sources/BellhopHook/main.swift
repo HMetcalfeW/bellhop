@@ -98,7 +98,7 @@ for key in ["last_assistant_message", "prompt", "message", "error"] {
 
 // MARK: Which process and terminal is this?
 
-struct Proc { let pid: pid_t; let ppid: pid_t; let tdev: dev_t; let comm: String }
+struct Proc { let pid: pid_t; let ppid: pid_t; let tdev: dev_t; let comm: String; let started: Double }
 
 func procInfo(_ pid: pid_t) -> Proc? {
     var info = kinfo_proc()
@@ -109,7 +109,9 @@ func procInfo(_ pid: pid_t) -> Proc? {
     let name = withUnsafeBytes(of: &comm) { raw in
         String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
     }
-    return Proc(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name)
+    let start = info.kp_proc.p_starttime
+    let started = Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000
+    return Proc(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name, started: started)
 }
 
 // Claude may run the hook through a shell; the agent is the first ancestor that isn't one.
@@ -121,6 +123,10 @@ var agentPid = agent?.pid ?? 0
 if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = Int32(override) {
     agentPid = p  // used by scripts/demo.sh
 }
+
+// When that process started: a pid alone is reused, so Bellhop compares this before it trusts the
+// pid is still the same session. Read for the pid actually reported, override included.
+let agentStarted = agentPid > 0 ? procInfo(agentPid)?.started : nil
 
 var tty = ""
 if let p = agent, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {
@@ -146,6 +152,7 @@ var envelope: [String: Any] = [
     "env": env,
     "event": payload,
 ]
+if let agentStarted { envelope["pid_started"] = agentStarted }
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
 guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
 

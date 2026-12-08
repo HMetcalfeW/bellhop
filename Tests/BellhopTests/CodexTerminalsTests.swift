@@ -103,8 +103,13 @@ private func uuid7(at date: Date) -> String {
     @Test func aTUINamingAnotherThreadIsExcluded() {
         let other = tui(20, start: -1, argv: ["codex", "resume", threadA])
         let plain = tui(21, tty: "ttys004", start: -100)
-        #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: [other, plain])?.pid == 21)
+        // The plain TUI beside it is not B's: B's own TUI may be the one that names A (moved on by /new).
+        #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: [other, plain]) == nil)
+        #expect(CodexTerminals.jumpMatch(for: jumpFixtureSession(), sources: codexProcessFixture([other, plain])) == .ambiguous(2))
         #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: [other]) == nil)
+        // A TUI named for another thread in another directory is no such doubt.
+        let elsewhere = tui(22, tty: "ttys005", start: -1, cwd: "/elsewhere", argv: ["codex", "resume", threadA])
+        #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: [elsewhere, plain])?.pid == 21)
     }
 
     @Test func theDaemonAndOtherNonTUIsAreExcluded() {
@@ -179,6 +184,56 @@ private func uuid7(at date: Date) -> String {
         let procs = [tui(1, start: 600), tui(2, tty: "ttys004", start: 900)]
         #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: procs) == nil)
         #expect(liveTerminal(threadID: "019a-b", cwd: "/work/app", from: procs) == nil)
+    }
+
+    // MARK: A TUI that has moved on
+
+    @Test func aTUIPinnedToANewerThreadNoLongerClaimsTheOldOne() {
+        // `codex resume A`, then /new made B in the same TUI: A's argv still names A.
+        let x = tui(1, start: -3600, argv: ["codex", "resume", threadA])
+        let sources = codexProcessFixture([x])
+        let sessionA = jumpFixtureSession(threadID: threadA)
+        #expect(terminalFrom(CodexTerminals.jumpMatch(for: sessionA, sources: sources))?.pid == 1)
+        let hints = CodexTerminals.JumpHints(movedOn: [x.identity])
+        #expect(CodexTerminals.jumpMatch(for: sessionA, hints: hints, sources: sources) == .ambiguous(1))
+        #expect(CodexTerminals.proofMatch(threadID: threadA, hints: hints, sources: sources) == .ambiguous(1))
+        // Another TUI pinned to a newer thread changes nothing here.
+        let unrelated = CodexTerminals.JumpHints(movedOn: [CodexTerminals.Identity(pid: 99, started: created)])
+        #expect(terminalFrom(CodexTerminals.jumpMatch(for: sessionA, hints: unrelated, sources: sources))?.pid == 1)
+        #expect(terminalFrom(CodexTerminals.proofMatch(threadID: threadA, hints: unrelated, sources: sources))?.pid == 1)
+    }
+
+    // MARK: The lone-TUI guess
+
+    @Test func theLoneTUIIsOnlyTakenWhenItIsTheOneTheThreadWasSeenWith() {
+        let mine = tui(1, start: 600)
+        let stranger = tui(2, tty: "ttys004", start: 900)
+        let session = jumpFixtureSession()
+        func match(_ hints: CodexTerminals.JumpHints, _ procs: [CodexTerminals.Proc]) -> CodexTerminals.JumpMatch {
+            CodexTerminals.jumpMatch(for: session, hints: hints, sources: codexProcessFixture(procs))
+        }
+        let seenMine = CodexTerminals.JumpHints(restrictLone: true, loneTUI: mine.identity)
+        #expect(terminalFrom(match(seenMine, [mine]))?.pid == 1)
+        // Its own TUI closed and a stranger is now alone in the folder: no tab, not the stranger's.
+        #expect(match(seenMine, [stranger]) == .ambiguous(1))
+        // A thread no sweep has recorded a TUI for takes none by this guess.
+        #expect(match(CodexTerminals.JumpHints(restrictLone: true), [mine]) == .ambiguous(1))
+        // No store hints at all: the guess is as it was.
+        #expect(terminalFrom(match(CodexTerminals.JumpHints(), [stranger]))?.pid == 2)
+    }
+
+    @Test func aSweepNamesTheLoneTUIOfAnUnpinnedThreadOnly() {
+        let lone = tui(1, start: 600)
+        let probe = CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli)
+        func sweep(_ probe: CodexTerminals.Probe, _ procs: [CodexTerminals.Proc]) -> CodexTerminals.Sweep {
+            CodexTerminals.sweep([probe], processes: procs)
+        }
+        #expect(sweep(probe, [lone]).loneTUI == [threadB: lone.identity])
+        #expect(sweep(probe, [lone, tui(2, tty: "ttys004", start: 900)]).loneTUI.isEmpty, "two TUIs: no lone one")
+        #expect(sweep(probe, [tui(3, start: 0, argv: ["codex", "resume", threadA])]).loneTUI.isEmpty, "it names another thread")
+        #expect(sweep(probe, [tui(4, start: 0, cwd: "")]).loneTUI.isEmpty, "directory unreadable")
+        #expect(sweep(CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .cli, pinned: lone.identity), [lone]).loneTUI.isEmpty)
+        #expect(sweep(CodexTerminals.Probe(id: threadB, cwd: "/work/app", origin: .vscode), [lone]).loneTUI.isEmpty)
     }
 }
 
@@ -627,6 +682,53 @@ private func uuid7(at date: Date) -> String {
         #expect(!rec.runs[0].args[1].contains("/dev/ttys009"))
     }
 
+    private func hinted(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]) -> JumpIO {
+        var io = rec.io
+        let sources = codexProcessFixture(procs)
+        io.findLiveCodexHinted = { session, hints, done in
+            done(CodexTerminals.jumpMatch(for: session, hints: hints, sources: sources))
+        }
+        io.findCodexByProofHinted = { id, hints, done in
+            done(CodexTerminals.proofMatch(threadID: id, hints: hints, sources: sources))
+        }
+        return io
+    }
+
+    @Test func aClaimTheTUIHasMovedOnFromGivesTheNoticeAndFocusesNothing() throws {
+        let x = tui(70, tty: "ttys009", start: -3600, argv: ["codex", "resume", threadB])
+        let moved = CodexTerminals.JumpHints(movedOn: [x.identity])
+        let rec = JumpRecorder()
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: liveCodex(origin: "codex-tui"), hints: moved, io: hinted(rec, [x])) { outcomes.append($0) }
+        #expect(outcomes == [.codexTabNotFound])
+        #expect(rec.untouched)
+        // The same TUI with no word that it moved on is B's tab.
+        let plain = JumpRecorder()
+        Jumper.jump(to: liveCodex(origin: "codex-tui"), io: hinted(plain, [x]))
+        try #require(plain.runs.count == 1)
+        #expect(plain.runs[0].args[1].contains("/dev/ttys009"))
+    }
+
+    @Test func aMovedOnTUIIsNeverResumedOrFocusedFromHistoryEither() {
+        let x = tui(70, tty: "ttys009", start: -3600, argv: ["codex", "resume", threadB])
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        var issues: [JumpIssue?] = []
+        Jumper.resume(past(.cli), hints: .init(movedOn: [x.identity]), io: hinted(rec, [x])) { issues.append($0) }
+        #expect(issues == [.codexTabNotFound])
+        #expect(rec.untouched, "neither the stale tab nor a second TUI on the thread")
+    }
+
+    @Test func hintsReachTheLiveLookupOnResumeClosedToo() {
+        let x = tui(70, tty: "ttys009", start: -3600, argv: ["codex", "resume", threadB])
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        var issues: [JumpIssue?] = []
+        Jumper.resumeClosed(liveCodex(origin: "codex-tui"), hints: .init(movedOn: [x.identity]), io: hinted(rec, [x])) { issues.append($0) }
+        #expect(issues == [.codexTabNotFound])
+        #expect(rec.untouched)
+    }
+
     @Test func aVSCodeSessionNeverLooksForATUI() {
         let rec = JumpRecorder()
         let lookup = Lookup()
@@ -640,9 +742,11 @@ private func uuid7(at date: Date) -> String {
         let lookup = Lookup()
         var s = liveCodex()
         s.agent = "claude"
+        s.tty = "ttys003"
         Jumper.jump(to: s, io: io(rec, lookup))
         #expect(lookup.calls.isEmpty)
-        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("/dev/ttys003"))
     }
 
     @Test(arguments: [CodexOrigin.cli, .unknown])
