@@ -479,4 +479,36 @@ private func bash(_ command: String, id: String? = nil, agent: String? = nil) ->
         s.apply("PermissionRequest", mode("auto", bash("make")), at: at(1))
         #expect(s.phase == .attention)
     }
+
+    private func promptNotification() -> [String: Any] {
+        ["notification_type": "permission_prompt", "message": "Claude needs your permission", "permission_mode": "auto"]
+    }
+
+    @Test(arguments: ["PostToolUse", "PostToolUseFailure", "PreToolUse"])
+    func aSubagentToolEventAfterAPermissionNotificationClearsIt(_ event: String) {
+        var s = session()
+        s.apply("PreToolUse", mode("auto", bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("Notification", promptNotification(), at: at(2))
+        #expect(s.phase == .attention)
+        s.apply(event, mode("auto", bash("make", id: "b", agent: "builder")), at: at(3))
+        #expect(s.attention == nil)
+        #expect(s.phase == .working)
+    }
+
+    @Test func aToolEventBeforeThePermissionNotificationDoesNotClearIt() {
+        var s = session()
+        s.apply("PostToolUse", mode("auto", bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("Notification", promptNotification(), at: at(2))
+        #expect(s.phase == .attention)
+        s.apply("Stop", [:], at: at(3))
+        #expect(s.attention == nil)
+    }
+
+    @Test func aSubagentToolEventDoesNotClearAnotherAgentsQuestion() {
+        var s = session()
+        s.apply("PreToolUse", askQuestion, at: at(1))
+        s.apply("PostToolUse", bash("make", id: "b", agent: "builder"), at: at(2))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.kind == .question)
+    }
 }

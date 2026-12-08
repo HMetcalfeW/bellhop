@@ -61,10 +61,26 @@ private func working() -> AgentSession {
         #expect(s.runningSubagentCount == 0)
     }
 
-    @Test func aWorkerStopAloneLeavesAYieldedMainThreadYielded() {
+    @Test func aWorkerThatAlreadyStoppedDoesNotHoldTheNextMainStop() {
         var s = working()
-        s.apply("Stop", stop(main), at: at(2))
+        s.apply("PreToolUse", codexTool("ls", id: "w1", thread: worker), at: at(2))
         s.apply("Stop", stop(worker), at: at(3))
+        s.apply("Stop", stop(main), at: at(4))
+        #expect(s.phase == .yourTurn)
+    }
+
+    @Test func aMainRolloutNamedForAnotherThreadStillEndsTheTurn() {
+        let resumed = "/h/.codex/sessions/2026/12/08/rollout-2026-12-08T09-00-00-01a24dd4-cccc-7e70-9908-b12799ef1a07.jsonl"
+        var s = codexSession()
+        s.apply("UserPromptSubmit", ["transcript_path": resumed, "prompt": "go"], at: at(1))
+        s.apply("Stop", ["transcript_path": resumed, "last_assistant_message": "done."], at: at(2))
+        #expect(s.phase == .yourTurn)
+        #expect(s.lastMessage == "done.")
+    }
+
+    @Test func aStopFromAWorkerThatNeverRanAToolIsTakenForTheMainThread() {
+        var s = working()
+        s.apply("Stop", stop(worker), at: at(2))
         #expect(s.phase == .yourTurn)
     }
 

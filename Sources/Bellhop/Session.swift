@@ -177,6 +177,8 @@ struct AgentSession: Identifiable, Equatable {
     /// Foreground `Agent`/`Task` calls the main thread has started and not yet seen finish.
     var awaitedAgentCalls: Set<String> = []
     private var pendingAttention: [PendingAttention] = []
+    /// Codex worker threads that have sent a tool event or SessionStart in this session.
+    private var seenWorkerThreads: Set<String> = []
     /// PreToolUse supplies IDs that Claude's PermissionRequest payload omits.
     private var activeAttentionTools: [AttentionToolEvent] = []
     private var finishedAttentionTools: [AttentionToolEvent] = []
@@ -313,7 +315,7 @@ extension AgentSession {
     /// Apply their request changes without moving the session's metadata or phase clock backward.
     mutating func applyOvertakenAttention(_ name: String, _ ev: [String: Any], at ts: Date) -> OvertakenEvent {
         let before = (pendingAttention, subagents, basePhase, lastSessionStartAt)
-        let agentID = Self.agentID(ev) ?? codexWorkerThread(ev)
+        let agentID = effectiveAgentID(name, ev)
         switch name {
         case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
             guard applyToolAttention(name, ev, from: agentID, at: ts) else { return .ignored }
@@ -402,7 +404,7 @@ extension AgentSession {
         if let m = ev["model"] as? String, !m.isEmpty { model = m }
         let toolName = ev["tool_name"] as? String ?? ""
         let input = ev["tool_input"] as? [String: Any] ?? [:]
-        let agentID = Self.agentID(ev) ?? codexWorkerThread(ev)
+        let agentID = effectiveAgentID(name, ev)
 
         switch name {
         case "SessionStart":
@@ -427,7 +429,7 @@ extension AgentSession {
             // A worker's task prompt is not the user's: it neither sets the session's prompt nor its phase.
             if let agentID, isCodexWorker(agentID, ev) {
                 clearRequests(from: agentID, at: ts)
-                subagentTool(agentID, ev, "", [:], at: ts)
+                if subagents.contains(where: { $0.id == agentID }) { subagentTool(agentID, ev, "", [:], at: ts) }
                 break
             }
             if let p = ev["prompt"] as? String {
@@ -616,6 +618,7 @@ extension AgentSession {
                                        at ts: Date) {
         if !subagents.contains(where: { $0.id == id }) {
             let isThread = codexWorkerThread(ev) == id
+            if isThread { seenWorkerThreads.insert(id) }
             subagents.insert(Subagent(id: id, type: ev["agent_type"] as? String ?? (isThread ? "worker" : ""),
                                       startedAt: ts, lastSeenAt: ts, background: isThread || awaitedAgentCalls.isEmpty,
                                       isCodexThread: isThread), at: 0)
@@ -636,6 +639,7 @@ extension AgentSession {
         let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
         let thread = codexThread(event)
         if name == "PreToolUse" { clearAnsweredRequests(movedOnBy: tool, from: agentID, thread: thread, at: ts) }
+        if name != "PermissionRequest" { clearMainPermissionNotification(at: ts) }
         if name == "PostToolUse" || name == "PostToolUseFailure" {
             finishRequest(tool, from: agentID, at: ts)
             return true
@@ -652,8 +656,9 @@ extension AgentSession {
         } else {
             // In auto mode Claude fires PermissionRequest and its classifier answers, so the hook alone is
             // no proof a dialog is up (a long build then looked like a prompt for minutes). A Notification
-            // `permission_prompt`, which Claude sends when it does ask, still raises it. A question or a
-            // plan always waits on the human.
+            // `permission_prompt`, which Claude sends when it does ask, still raises it, so a real dialog
+            // shows after the notification's own delay (about 6 s): accepted, to stop the long false prompts.
+            // A question or a plan always waits on the human.
             if blocking == nil, !isCodexSession, Self.unattendedModes.contains(event["permission_mode"] as? String ?? "") {
                 return false
             }
@@ -809,6 +814,16 @@ extension AgentSession {
         }
     }
 
+    /// A `permission_prompt` Notification carries no `agent_id`, even when a subagent's prompt raised it
+    /// (live events from builder subagents show this), so it is filed under the main thread, whose own
+    /// events are the only ones that clear it. Any later tool event from any agent shows the session
+    /// moved past the prompt, so it clears too; Stop already ends it.
+    private mutating func clearMainPermissionNotification(at ts: Date) {
+        pendingAttention.removeAll {
+            $0.agentID == nil && $0.tool == nil && $0.attention.kind == .permission && $0.at < ts
+        }
+    }
+
     private mutating func clearNotificationAttention(from agentID: String?, at ts: Date) {
         pendingAttention.removeAll { $0.agentID == agentID && $0.at <= ts && $0.tool == nil }
     }
@@ -850,6 +865,16 @@ extension AgentSession {
 
     /// Claude permission modes whose permission checks run without the user.
     private static let unattendedModes: Set<String> = ["auto", "bypassPermissions", "dontAsk"]
+
+    /// The thread an event belongs to: Claude's `agent_id`, else a Codex worker's path. A Stop, StopFailure
+    /// or Interrupt from a path that never sent a tool event or SessionStart here is not a worker's: a main
+    /// rollout named for another UUID (a resumed or forked thread) must still be able to end the turn.
+    private func effectiveAgentID(_ name: String, _ ev: [String: Any]) -> String? {
+        if let id = Self.agentID(ev) { return id }
+        guard let thread = codexWorkerThread(ev) else { return nil }
+        let endsTurn = name == "Stop" || name == "StopFailure" || name == "Interrupt"
+        return endsTurn && !seenWorkerThreads.contains(thread) ? nil : thread
+    }
 
     private func isCodexWorker(_ agentID: String?, _ event: [String: Any]) -> Bool {
         agentID != nil && codexWorkerThread(event) == agentID
