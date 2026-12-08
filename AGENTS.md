@@ -14,6 +14,8 @@ Each rule gives its reason, which usually comes from a real incident.
   end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
 - `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
+- `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
+  dependency, framework, system tool or external service updates it in the same PR.
 - CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`.
 
 ## Commands

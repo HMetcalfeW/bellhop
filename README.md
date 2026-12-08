@@ -576,6 +576,10 @@ for every release, including a new build of the same version.
 - Claude Code and Codex report today. Other agents can join by sending the same
   envelope to the socket (see `Sources/BellhopHook/main.swift`).
 
+## Architecture
+
+The tech stack, every dependency and how the pieces fit: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
