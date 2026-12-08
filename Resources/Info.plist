@@ -38,5 +38,15 @@
 	<string>Bellhop reads the Git branch and open pull request of projects on external drives to label sessions.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>Bellhop reads the Git branch and open pull request of projects on network volumes to label sessions.</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUSignedFeedFailureExpirationInterval</key>
+	<integer>0</integer>
 </dict>
 </plist>

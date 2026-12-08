@@ -9,7 +9,13 @@ template="$test_dir/template"
 mkdir -p "$tools" "$template/scripts" "$template/Resources" "$test_dir/home"
 cp scripts/release.sh scripts/assemble-app.sh "$template/scripts/"
 cp Resources/Info.plist Resources/AppIcon.icns Resources/Release.entitlements "$template/Resources/"
+mkdir "$template/Resources/ThirdPartyLicenses"
+cp Resources/ThirdPartyLicenses/Sparkle.txt "$template/Resources/ThirdPartyLicenses/"
 cp .gitignore "$template/"
+# The committed plist has no SUPublicEDKey until the owner hands it over; the fixture gets 32 zero bytes.
+fixture_update_key="$(head -c 32 /dev/zero | base64)"
+[ "${#fixture_update_key}" -eq 44 ]
+plutil -insert SUPublicEDKey -string "$fixture_update_key" "$template/Resources/Info.plist"
 
 # Release builds only from a committed tree, so the template is a throwaway git repository.
 # Ignore the user's and the system's git config so signing or hooks never apply.
@@ -41,11 +47,32 @@ for arch in arm64 x86_64; do
   done
 done
 
+# A Sparkle.framework with the real layout: Versions/B, Versions/Current and the top-level symlinks,
+# and the five executables the release checks. With a working toolchain they are universal, as in
+# Sparkle's own binary, so the script's lipo calls run for real in the real-lipo case.
+sparkle_fixture="$test_dir/sparkle/Sparkle.framework"
+sparkle_rel=(Sparkle Autoupdate Updater.app/Contents/MacOS/Updater
+  XPCServices/Installer.xpc/Contents/MacOS/Installer XPCServices/Downloader.xpc/Contents/MacOS/Downloader)
+for rel in "${sparkle_rel[@]}"; do
+  mkdir -p "$(dirname "$sparkle_fixture/Versions/B/$rel")"
+  if [ "$real_lipo" = 1 ]; then
+    xcrun lipo -create "$thin/arm64/Bellhop" "$thin/x86_64/Bellhop" -output "$sparkle_fixture/Versions/B/$rel"
+  else
+    printf '#!/bin/bash\nexit 0\n' > "$sparkle_fixture/Versions/B/$rel"
+  fi
+  chmod +x "$sparkle_fixture/Versions/B/$rel"
+done
+mkdir "$sparkle_fixture/Versions/B/Resources" "$sparkle_fixture/Versions/B/Headers"
+ln -s B "$sparkle_fixture/Versions/Current"
+for link in Sparkle Autoupdate Updater.app XPCServices Resources Headers; do
+  ln -s "Versions/Current/$link" "$sparkle_fixture/$link"
+done
+
 # The release subprocess can only find these tools. Archive and plist operations are real.
 for tool in bash cat chmod cp ln mkdir rm; do
   ln -s "/bin/$tool" "$tools/$tool"
 done
-for tool in cmp dirname ditto mktemp plutil shasum; do
+for tool in cmp dirname ditto mktemp plutil readlink shasum; do
   ln -s "/usr/bin/$tool" "$tools/$tool"
 done
 ln -s "$(command -v git)" "$tools/git"
@@ -79,6 +106,12 @@ case "$tool" in
       printf '%s\n' "$products"
     else
       mkdir -p "$products"
+      if [ "$RELEASE_TEST_MODE" != no-framework ]; then
+        ditto "$RELEASE_TEST_SPARKLE" "$products/Sparkle.framework"
+      fi
+      if [ "$RELEASE_TEST_MODE" = incomplete-framework ]; then
+        rm "$products/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer"
+      fi
       for executable in Bellhop bellhop-hook; do
         if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
           cp "$RELEASE_TEST_THIN/${products#products/}/$executable" "$products/$executable"
@@ -93,9 +126,18 @@ case "$tool" in
       echo 'Fixture signing failed.' >&2
       exit 1
     fi
+    if [ "$1" = --force ]; then
+      case "$RELEASE_TEST_MODE:$*" in
+        nested-signing-fails:*Downloader.xpc*)
+          echo 'Fixture nested signing failed.' >&2
+          exit 1
+          ;;
+      esac
+    fi
     if [ "$1" = --verify ]; then
       case "$RELEASE_TEST_MODE:$*" in
-        verify-fails:*|verify-extracted-fails:*/extracted/*)
+        verify-fails:*|verify-extracted-fails:*/extracted/*|verify-nested-fails:*Installer.xpc*|\
+        verify-nested-extracted-fails:*/extracted/*Updater.app*)
           echo 'Fixture signature verification failed.' >&2
           exit 1
           ;;
@@ -212,7 +254,7 @@ run_release() {
     BELLHOP_NOTARY_PROFILE="${profile-$fixture_profile}" \
     RELEASE_TEST_TRACE="$case_dir/trace" RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" \
     RELEASE_TEST_MODE="$case_name" RELEASE_TEST_SUBMISSION_ID="$fixture_submission_id" \
-    RELEASE_TEST_THIN="$thin" \
+    RELEASE_TEST_THIN="$thin" RELEASE_TEST_SPARKLE="$sparkle_fixture" \
     "$fixture/scripts/release.sh" "$@" > "$case_dir/output.log" 2>&1
 }
 
@@ -261,6 +303,8 @@ brew install --cask hmetcalfew/bellhop/bellhop
 ```
 
 Open Bellhop, then click Connect in the island at the top of your screen.
+
+Bellhop 0.3.0 and later update themselves (Settings, About). From an earlier version: `brew upgrade --cask hmetcalfew/bellhop/bellhop`, or download the ZIP below and replace the app. A plain `brew upgrade` skips apps that update themselves.
 NOTES
 grep -Fq "Release notes: build/releases/Bellhop-1.2.3-45-notes.md" "$case_dir/output.log" || fail 'release did not say where the notes are'
 ditto -x -k "$archive" "$fixture/unpacked"
@@ -275,7 +319,7 @@ app="$fixture/unpacked/Bellhop.app"
   fail 'archived executables are missing or not executable'
 [ -f "$app/Contents/fixture-ticket" ] || fail 'final archive lacks the staple mark'
 cmp -s Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns" || fail 'archived icon differs'
-cmp -s Resources/Info.plist "$fixture/Resources/Info.plist" || fail 'source plist changed'
+cmp -s "$template/Resources/Info.plist" "$fixture/Resources/Info.plist" || fail 'source plist changed'
 
 check_plist() {
   local key="$1" expected="$2" path="${3:-$app/Contents/Info.plist}"
@@ -284,6 +328,35 @@ check_plist() {
 }
 check_plist CFBundleShortVersionString 1.2.3
 check_plist CFBundleVersion 45
+# The feed URL exists in the release only, never in the source plist, the repository's own or the fixture's.
+feed_url=https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml
+check_plist SUFeedURL "$feed_url"
+check_plist SUPublicEDKey "$fixture_update_key"
+for source_plist in Resources/Info.plist "$fixture/Resources/Info.plist"; do
+  if plutil -extract SUFeedURL raw "$source_plist" > /dev/null 2>&1; then
+    fail "SUFeedURL is in a source plist: $source_plist"
+  fi
+done
+# The repository's plist carries the policy keys with the plan's values (the public key arrives from the owner).
+for key in SUEnableAutomaticChecks SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
+  [ "$(plutil -extract "$key" raw -expect bool Resources/Info.plist)" = true ] || fail "$key is not true in the source plist"
+  [ "$(plutil -extract "$key" raw -expect bool "$app/Contents/Info.plist")" = true ] || fail "$key is not true in the built plist"
+done
+[ "$(plutil -extract SUAllowsAutomaticUpdates raw -expect bool Resources/Info.plist)" = false ] ||
+  fail 'SUAllowsAutomaticUpdates is not false in the source plist'
+[ "$(plutil -extract SUSignedFeedFailureExpirationInterval raw -expect integer Resources/Info.plist)" = 0 ] ||
+  fail 'SUSignedFeedFailureExpirationInterval is not the number 0 in the source plist'
+# Sparkle ships whole: the symlinks survive the ZIP, the licence is in the bundle, both slices are present.
+framework="$app/Contents/Frameworks/Sparkle.framework"
+[ "$(readlink "$framework/Versions/Current")" = B ] || fail 'Versions/Current is not a symlink to B in the archive'
+for link in Sparkle Autoupdate Updater.app XPCServices Resources Headers; do
+  [ "$(readlink "$framework/$link")" = "Versions/Current/$link" ] || fail "top-level $link is not a symlink in the archive"
+done
+for rel in "${sparkle_rel[@]}"; do
+  [ -x "$framework/Versions/B/$rel" ] || fail "archived Sparkle part is missing or not executable: $rel"
+done
+cmp -s Resources/ThirdPartyLicenses/Sparkle.txt "$app/Contents/Resources/Sparkle-LICENSE.txt" ||
+  fail "archive lacks Sparkle's licence"
 check_plist CFBundleIdentifier dev.bellhop.app
 check_plist CFBundleExecutable Bellhop
 check_plist LSMinimumSystemVersion 14.0
@@ -309,6 +382,10 @@ done
   fail 'Apple Events entitlement missing'
 
 developer_id='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TESTTEAM01"'
+sf=STAGE/Bellhop.app/Contents/Frameworks/Sparkle.framework
+ef=STAGE/extracted/Bellhop.app/Contents/Frameworks/Sparkle.framework
+uf=STAGE/universal/Sparkle.framework
+sign="<codesign><--force><--sign><$fixture_identity><--options><runtime><--timestamp>"
 diff -u - "$case_dir/trace" <<TRACE || fail 'release command sequence or arguments changed'
 <swift><build><-c><release><--triple><arm64-apple-macosx14.0>
 <swift><build><-c><release><--triple><arm64-apple-macosx14.0><--show-bin-path>
@@ -318,18 +395,52 @@ diff -u - "$case_dir/trace" <<TRACE || fail 'release command sequence or argumen
 <xcrun><lipo><STAGE/universal/Bellhop><-verify_arch><arm64><x86_64>
 <xcrun><lipo><-create><products/arm64/bellhop-hook><products/x86_64/bellhop-hook><-output><STAGE/universal/bellhop-hook>
 <xcrun><lipo><STAGE/universal/bellhop-hook><-verify_arch><arm64><x86_64>
+<xcrun><lipo><$uf/Versions/B/Sparkle><-verify_arch><arm64><x86_64>
+<xcrun><lipo><$uf/Versions/B/Autoupdate><-verify_arch><arm64><x86_64>
+<xcrun><lipo><$uf/Versions/B/Updater.app/Contents/MacOS/Updater><-verify_arch><arm64><x86_64>
+<xcrun><lipo><$uf/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer><-verify_arch><arm64><x86_64>
+<xcrun><lipo><$uf/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader><-verify_arch><arm64><x86_64>
+${sign}<$sf/Versions/B/XPCServices/Installer.xpc>
+${sign}<--preserve-metadata=entitlements><$sf/Versions/B/XPCServices/Downloader.xpc>
+${sign}<$sf/Versions/B/Autoupdate>
+${sign}<$sf/Versions/B/Updater.app>
+${sign}<$sf>
 <codesign><--force><--sign><$fixture_identity><--identifier><dev.bellhop.hook><--options><runtime><--timestamp><STAGE/Bellhop.app/Contents/MacOS/bellhop-hook>
 <codesign><--force><--sign><$fixture_identity><--identifier><dev.bellhop.app><--options><runtime><--timestamp><--entitlements><Resources/Release.entitlements><STAGE/Bellhop.app>
 <codesign><--verify><--strict><-R><=identifier "dev.bellhop.hook" and $developer_id><STAGE/Bellhop.app/Contents/MacOS/bellhop-hook>
+<codesign><--verify><--strict><-R><=$developer_id><$sf/Versions/B/XPCServices/Installer.xpc>
+<codesign><--verify><--strict><-R><=$developer_id><$sf/Versions/B/XPCServices/Downloader.xpc>
+<codesign><--verify><--strict><-R><=$developer_id><$sf/Versions/B/Autoupdate>
+<codesign><--verify><--strict><-R><=$developer_id><$sf/Versions/B/Updater.app>
+<codesign><--verify><--strict><-R><=$developer_id><$sf>
 <codesign><--verify><--deep><--strict><-R><=identifier "dev.bellhop.app" and $developer_id><STAGE/Bellhop.app>
 <xcrun><notarytool><submit><STAGE/submission.zip><--keychain-profile><$fixture_profile><--wait><--output-format><json>
 <xcrun><stapler><staple><STAGE/Bellhop.app>
 <xcrun><stapler><validate><STAGE/Bellhop.app>
 <codesign><--verify><--strict><-R><=identifier "dev.bellhop.hook" and $developer_id><STAGE/extracted/Bellhop.app/Contents/MacOS/bellhop-hook>
+<codesign><--verify><--strict><-R><=$developer_id><$ef/Versions/B/XPCServices/Installer.xpc>
+<codesign><--verify><--strict><-R><=$developer_id><$ef/Versions/B/XPCServices/Downloader.xpc>
+<codesign><--verify><--strict><-R><=$developer_id><$ef/Versions/B/Autoupdate>
+<codesign><--verify><--strict><-R><=$developer_id><$ef/Versions/B/Updater.app>
+<codesign><--verify><--strict><-R><=$developer_id><$ef>
 <codesign><--verify><--deep><--strict><-R><=identifier "dev.bellhop.app" and $developer_id><STAGE/extracted/Bellhop.app>
 <xcrun><stapler><validate><STAGE/extracted/Bellhop.app>
 <spctl><--assess><--type><execute><--verbose><STAGE/extracted/Bellhop.app>
 TRACE
+
+# The seven signatures, by their flags: the entitlements file only on the app, the preserved
+# entitlements only on Downloader.xpc, and no --deep beside --sign.
+[ "$(grep -c '<--force>' "$case_dir/trace")" -eq 7 ] || fail 'expected exactly seven signatures'
+[ "$(grep -Fc '<--entitlements>' "$case_dir/trace")" -eq 1 ] &&
+  grep -F '<--entitlements>' "$case_dir/trace" | grep -Fq '<STAGE/Bellhop.app>' ||
+  fail 'the entitlements file is not on the app alone'
+[ "$(grep -Fc '<--preserve-metadata=entitlements>' "$case_dir/trace")" -eq 1 ] &&
+  grep -F '<--preserve-metadata=entitlements>' "$case_dir/trace" | grep -Fq 'Downloader.xpc' ||
+  fail 'preserved entitlements are not on Downloader.xpc alone'
+if grep -F '<--sign>' "$case_dir/trace" | grep -Fq '<--deep>'; then fail 'a signature used --deep'; fi
+# Five Sparkle parts, verified against the team's Developer ID in the stage and again in the extracted archive.
+[ "$(grep -Fc '<--strict><-R><=anchor apple generic' "$case_dir/trace")" -eq 10 ] ||
+  fail 'expected ten Sparkle part verifications'
 
 # The fake lipo must reject every argument order the real one rejects.
 new_case lipo-fixture
@@ -360,6 +471,10 @@ if [ "$real_lipo" = 1 ]; then
     [[ " $archs " == *' arm64 '* && " $archs " == *' x86_64 '* ]] ||
       fail "$executable is not universal: $archs"
     xcrun lipo "$universal" -verify_arch arm64 x86_64 || fail "$executable failed real lipo -verify_arch"
+  done
+  for rel in "${sparkle_rel[@]}"; do
+    xcrun lipo "$fixture/unpacked/Bellhop.app/Contents/Frameworks/Sparkle.framework/Versions/B/$rel" \
+      -verify_arch arm64 x86_64 || fail "Sparkle part $rel failed real lipo -verify_arch"
   done
   # The pre-fix order really is invalid, so the check above is not vacuous.
   if xcrun lipo -verify_arch arm64 x86_64 "$universal" > /dev/null 2>&1; then
@@ -420,6 +535,42 @@ expect_failure 'The release requires Resources/AppIcon.icns.' 1.2.3 45
 [ ! -s "$case_dir/trace" ] || fail 'invalid inputs reached build or signing tools'
 assert_release_entries 0
 
+# The update key and the feed URL are checked before anything is built.
+new_case no-update-key
+plutil -remove SUPublicEDKey "$fixture/Resources/Info.plist"
+git_in "$fixture" commit -q -am 'Drop the update key'
+expect_failure 'SUPublicEDKey' 1.2.3 45
+[ ! -s "$case_dir/trace" ] || fail 'a missing update key reached build or signing tools'
+assert_release_entries 0
+
+new_case malformed-update-key
+for bad_key in not-a-key "$(printf 'A%.0s' {1..44})" "$(printf 'A%.0s' {1..42})!=" "${fixture_update_key}A"; do
+  plutil -replace SUPublicEDKey -string "$bad_key" "$fixture/Resources/Info.plist"
+  git_in "$fixture" commit -q -am "Malformed update key $bad_key"
+  expect_failure 'SUPublicEDKey' 1.2.3 45
+  [ ! -s "$case_dir/trace" ] || fail 'a malformed update key reached build or signing tools'
+  assert_release_entries 0
+done
+
+new_case feed-url-in-source
+plutil -insert SUFeedURL -string https://example.invalid/appcast.xml "$fixture/Resources/Info.plist"
+git_in "$fixture" commit -q -am 'Commit a feed URL'
+expect_failure 'SUFeedURL' 1.2.3 45
+[ ! -s "$case_dir/trace" ] || fail 'a source feed URL reached build or signing tools'
+assert_release_entries 0
+
+# assemble-app.sh refuses a bin directory without the framework, and leaves no half-built app.
+new_case assemble-no-framework
+mkdir "$case_dir/bin"
+: > "$case_dir/bin/Bellhop"
+: > "$case_dir/bin/bellhop-hook"
+if env -i PATH="$tools" "$fixture/scripts/assemble-app.sh" "$case_dir/bin" "$case_dir/Bellhop.app" \
+    > "$case_dir/output.log" 2>&1; then
+  fail 'assemble-app.sh built an app without Sparkle.framework'
+fi
+grep -Fq 'Sparkle.framework' "$case_dir/output.log" || fail 'assemble-app.sh did not name the missing framework'
+[ ! -e "$case_dir/Bellhop.app" ] || fail 'assemble-app.sh left a half-built app'
+
 new_case early-collision
 mkdir -p "$(dirname "$archive")"
 printf 'existing archive\n' > "$archive"
@@ -436,12 +587,17 @@ expect_failure "Release path already exists: build/releases/$archive_name.sha256
 cmp -s "$checksum" <(printf 'existing checksum\n') || fail 'existing checksum changed'
 assert_release_entries 1
 
-for failure in signing-fails verify-fails verify-extracted-fails notarization-fails rejected missing-status \
+for failure in signing-fails nested-signing-fails verify-fails verify-nested-fails verify-extracted-fails \
+  verify-nested-extracted-fails no-framework incomplete-framework notarization-fails rejected missing-status \
   malformed-status stapling-fails gatekeeper-fails; do
   new_case "$failure"
   case "$failure" in
     signing-fails) diagnostic='Fixture signing failed.' ;;
-    verify-fails|verify-extracted-fails) diagnostic='Fixture signature verification failed.' ;;
+    nested-signing-fails) diagnostic='Fixture nested signing failed.' ;;
+    no-framework) diagnostic='Sparkle.framework is missing from the build products' ;;
+    incomplete-framework) diagnostic='Sparkle.framework is incomplete: missing Sparkle.framework/Versions/B/XPCServices/Installer.xpc' ;;
+    verify-fails|verify-nested-fails|verify-extracted-fails|verify-nested-extracted-fails)
+      diagnostic='Fixture signature verification failed.' ;;
     notarization-fails) diagnostic='Notarytool submission failed (exit 42).' ;;
     rejected|missing-status|malformed-status) diagnostic='Notarization did not return an Accepted status.' ;;
     stapling-fails) diagnostic='Fixture stapling failed.' ;;
@@ -450,11 +606,20 @@ for failure in signing-fails verify-fails verify-extracted-fails notarization-fa
   expect_failure "$diagnostic" 1.2.3 45
   assert_release_entries 0
   case "$failure" in
-    verify-fails)
+    verify-fails|verify-nested-fails)
       grep -Fq '<notarytool>' "$case_dir/trace" && fail 'submitted to notarization after failed verification'
       ;;
-    verify-extracted-fails)
+    verify-extracted-fails|verify-nested-extracted-fails)
       grep -Fq '<spctl>' "$case_dir/trace" && fail 'assessed with Gatekeeper after failed final verification'
+      ;;
+    nested-signing-fails)
+      grep -Fq 'Installer.xpc>' "$case_dir/trace" || fail 'the first nested part was not signed before the failure'
+      if grep -Eq '^<codesign>.*(<--identifier>|Autoupdate>)' "$case_dir/trace"; then
+        fail 'signing went on after a nested part failed'
+      fi
+      ;;
+    no-framework|incomplete-framework)
+      grep -Fq '<codesign>' "$case_dir/trace" && fail 'signed a bundle with no complete framework'
       ;;
   esac
   case "$failure" in

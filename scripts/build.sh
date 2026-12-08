@@ -20,6 +20,8 @@ if security find-identity -v -p codesigning | grep -Fq "\"$SIGN_NAME\""; then
 else
   SIGN="-"; echo "Signing ad-hoc (run scripts/make-signing-identity.sh for a stable identity)"
 fi
+# Only the hook and the app are signed here. SwiftPM put Sparkle.framework in the bin directory with
+# its own valid ad-hoc signature, and without the hardened runtime nothing requires a matching team.
 codesign --force --sign "$SIGN" --identifier dev.bellhop.hook "$APP/Contents/MacOS/bellhop-hook"
 codesign --force --sign "$SIGN" --identifier dev.bellhop.app "$APP"
 echo "Built $APP"
