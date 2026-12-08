@@ -74,7 +74,7 @@ the item, and AGENTS.md. Never the author's summary. Add these Bellhop checks to
 
 Post it: `gh pr comment "$n" --body-file <review.md>`. First line: `Review (<session>) of <short
 head>: MERGE | MERGE AFTER FIXES | DO NOT MERGE`. Comments show under the account owner's name, so
-also put the comment URL in the item's Next step.
+also put the comment URL in the item's Next step: `ws next <id> "<verdict>: <comment URL>"`.
 
 ## 6. Fixes
 
@@ -101,8 +101,12 @@ Never `--admin` (GitHub has no bypass here anyway). Never merge a draft or a hea
 ## 8. After the merge
 
 - If `Sources/`, `Resources/` or `Package.swift` changed, run `scripts/install-main.sh` (host only).
-- Update the item (`merged` or `installed`, with the squash SHA) and its board row. Then close it
-  out with the `bellhop-workstream` skill.
+- Record the merge with `ws state <id> merged -m "<squash sha>"`, and after installing run
+  `ws state <id> installed -m "<sha>"`. `ws` regenerates the board, so never edit it. Both fail
+  with exit 3 unless you hold the claim: the author should have run `ws handover <id> --to <you>`
+  when it passed you the PR, and if it did not, use `ws takeover <id>` (stale claim) or
+  `ws takeover <id> --force --reason "merged and installed <sha>"` (live claim, owner confirms).
+  Then close the item out with the `bellhop-workstream` skill.
 
 ## In a sandboxed Codex session (`CODEX_SANDBOX` is set)
 
