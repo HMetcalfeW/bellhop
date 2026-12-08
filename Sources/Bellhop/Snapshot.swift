@@ -25,6 +25,7 @@ enum Snapshot {
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
             let sameFolder = demoSameFolderStore()
+            let smart = demoSmartStore()
             RowLabels.clockTimeZone = TimeZone(identifier: "UTC")!
             RowLabels.clockLocale = Locale(identifier: "en_US")
             let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
@@ -108,6 +109,9 @@ enum Snapshot {
                      notices: [.restartAfterDifferentVersion]),
                 Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
                      notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
+                Shot(name: "17-expanded-smart-titles", store: smart, history: noHistory, mode: .expanded),
+                Shot(name: "17-peek-smart-summary", store: smart, history: noHistory, mode: .peek, peek: "m2"),
+                Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -491,6 +495,50 @@ enum Snapshot {
         send("l3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix the flaky history parser test",
                     "model": "claude-sonnet-5-5"], ago: 7 * 60, cwd: site)
         send("l3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed."], ago: 60, cwd: site)
+        return store
+    }
+
+    /// Smart titles and a summary, as the classifier would have set them. `m1` and `m3` have no
+    /// title from the agent; `m2` has a two-question ask with a summary over the agent's own words;
+    /// `m4` has a smart title that fills the column.
+    static func demoSmartStore() -> SessionStore {
+        let store = inlineStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = projects
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv], replay: true)
+        }
+        send("m1", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 14 * 60)
+        send("m1", ["hook_event_name": "UserPromptSubmit",
+                    "prompt": "the island takes a moment to open when I hover, make it feel native"], ago: 12 * 60)
+        send("m1", ["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                    "tool_input": ["file_path": "\(projects)/bellhop/Sources/Bellhop/IslandController.swift"]], ago: 20)
+        send("m2", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-sonnet-5-5"], ago: 11 * 60)
+        send("m2", ["hook_event_name": "UserPromptSubmit", "prompt": "set up the Codex hooks for the installer"], ago: 10 * 60)
+        send("m2", ["hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+                    "tool_input": ["questions": [
+                        ["question": "Before I touch the installer: should the Codex hooks be installed globally in the home folder or only for this project, and should I back up the existing hooks file first?",
+                         "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]],
+                        ["question": "Keep the existing user hooks when the file already has some?"],
+                    ]]], ago: 75)
+        send("m3", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 13 * 60)
+        send("m3", ["hook_event_name": "UserPromptSubmit", "prompt": "the history parser test fails every few runs"], ago: 12 * 60)
+        send("m3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed: the parser now skips the line cut at a chunk edge. All 42 tests pass."],
+             ago: 240)
+        send("m4", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-sonnet-5-5"], ago: 9 * 60)
+        send("m4", ["hook_event_name": "UserPromptSubmit", "prompt": "make the Codex hook installer keep my hooks"], ago: 8 * 60)
+        send("m4", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": ["command": "swift test"]], ago: 15)
+        store.setSmartTitle("Speed up the island opening on hover", for: "m1")
+        store.setSmartTitle("Codex hook installer setup", for: "m2")
+        if let attention = store.sessions["m2"]?.attention {
+            store.setAttentionSummary("Install Codex hooks globally or per project, back up first, and keep existing hooks?",
+                                      for: "m2", matching: attention)
+        }
+        store.setSmartTitle("Fix flaky history parser test", for: "m3")
+        store.setSmartTitle(longTitle, for: "m4")
         return store
     }
 
