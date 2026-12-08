@@ -29,10 +29,10 @@ this in our next release and going forward."
 | U1 | **Sparkle 2, pinned to exactly 2.10.1** through SwiftPM, with `Package.resolved` committed. | It is the standard macOS updater, and it builds under the Command Line Tools with no Xcode project (V1). The package is a binary target whose checksum sits in Sparkle's manifest at the pinned revision, so the framework and the signing tools are the same bytes on every machine. |
 | U2 | **The appcast is a release asset at one stable URL**, `https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml`. | GitHub's `latest` never resolves to a prerelease or a draft, so the stable feed cannot offer one. The feed is published in the same `gh release create` call as the ZIP, behind the same `release` environment approval, with no extra branch, token or Pages build. The redirect is served `cache-control: no-cache` (V9). Deleting a bad release makes `latest` fall back to the release before it, feed included. GitHub Pages adds a deploy and a ten-minute cache; the tap repo would put the update feed behind the tap token. |
 | U3 | **The feed lists the latest release only**, written from scratch each release. | Sparkle picks the newest item it can install; skip state lives in user defaults; delta updates (the one feature that reads history) are a non-goal. A cumulative feed would have to be downloaded, validated and carried forward on every release, and a failed download would silently drop history. One item has no state to lose. |
-| U4 | **Both the archive and the feed are EdDSA-signed, and the app requires both**: `SUVerifyUpdateBeforeExtraction` and `SURequireSignedFeed` are on from the first updater build. | A release asset can be replaced by anyone with write access to the repo. With a signed feed that person can neither install anything nor change what a user is told. Turning it on later would leave every earlier build accepting unsigned feeds. Verified end to end (V7, V8). The cost is that the key must never be lost (R2). |
+| U4 | **Both the archive and the feed are EdDSA-signed, and the app requires both**: `SUVerifyUpdateBeforeExtraction` and `SURequireSignedFeed` are on from the first updater build. | A release asset can be replaced by anyone with write access to the repo. With a signed feed that person can neither install anything nor change what a user is told. Turning it on later would leave every earlier build accepting unsigned feeds. Verified end to end (V7, V8). `SUSignedFeedFailureExpirationInterval` is 0, so the requirement never lapses: by default Sparkle reads an unsigned feed after 20 days of failed checks. The cost is that the key must never be lost (R2). |
 | U5 | **Bellhop draws the update itself, in the island, with a custom `SPUUserDriver`.** Sparkle's own windows are never shown. | `AGENTS.md` Design: settings live inside the island, no separate windows. Bellhop has no Dock icon, and Sparkle's documentation says its scheduled alert for such apps opens behind other windows. The custom driver is 17 callbacks feeding one small state machine that unit tests can drive with no window and no network. The whole flow was run against real Sparkle with a driver of this shape (V7). |
 | U6 | **While an update is on offer, Sparkle's reply is held** until the user clicks. Bellhop does not dismiss and re-check. | It is what Sparkle's own alert does. Dismissing and checking again works (V7) but has a race: a check made before the first session has fully ended only refocuses. Holding has one state fewer. |
-| U7 | **Two clicks, both the user's: Update (download, verify, unpack), then Restart (install, relaunch).** `SUAllowsAutomaticUpdates` is false, so nothing is ever downloaded or installed silently. | The acceptance check: prompt before install and restart in v1. It also matches the notice Homebrew upgrades already raise ("Restart to finish"). |
+| U7 | **Two clicks, both the user's: Update (download, verify, unpack), then Restart (install, relaunch).** `SUAllowsAutomaticUpdates` is false, so nothing is downloaded before the first click. Once an update is ready, Restart installs it now, and any quit installs it then without reopening Bellhop: that is Sparkle's behaviour (`SPUUserDriver.h`, `showReadyToInstallAndRelaunch:`), and the About footnote says so. | The acceptance check: prompt before install and restart in v1. The first click is the consent to install; the second chooses when. It also matches the notice Homebrew upgrades already raise ("Restart to finish"). |
 | U8 | **Automatic checks are on by default, once a day (Sparkle's default), with a switch in About.** No first-run question, no system profile. | A question on second launch would be a Sparkle window (U5), and an updater that is off by default updates nobody. The request is one GET to github.com. The README says so. |
 | U9 | **The source build has no feed.** The committed `Resources/Info.plist` never contains `SUFeedURL`; `scripts/release.sh` stamps it into the staged copy, as it stamps the version. The app builds its updater only when its own Info.plist has `SUFeedURL` and `SUPublicEDKey` and it runs from an `.app`. | The dev Mac's everyday app must never be replaced by a release build. One missing key is the whole switch: no flag, no environment variable, nothing to forget. The gate reads the Info.plist only, never user defaults, so a leftover test setting cannot switch it on. |
 | U10 | **The framework is embedded whole and unmodified**, XPC services included, and signed inside out exactly as Sparkle's documentation lists. `--deep` is never used to sign. | Removing the unused XPC services saves 0.4 MB and adds a step that can break the bundle's symlinks or seal. |
@@ -93,7 +93,8 @@ Not verified, with the spike or rehearsal step that settles each:
 | Notarization accepts the bundle with the framework inside | Needs the owner's notary profile | Rehearsal R1 |
 | `scripts/build.sh` with the "Bellhop Local Signing" identity and the ad-hoc framework | Only the ad-hoc case was run | S1, then the first `scripts/install-main.sh` |
 | Automation permission, Open at Login and both hooks after a real update | Needs a real install | Rehearsal R4 |
-| What Sparkle does with an update that is ready if the user quits instead of clicking Restart | Not exercised | Rehearsal R3 (either answer is acceptable) |
+| An update that is ready is installed when Bellhop quits without Restart, and Bellhop does not reopen | Read in `SPUUserDriver.h`, not exercised | Rehearsal R3 |
+| `security find-generic-password … -w` prints the same line `generate_keys -x` writes | Stated in `generate_keys`' help; agents do not read the Keychain | Section 9: a wrong secret fails the workflow's signature check (U13) before anything is published |
 | A Homebrew-installed copy can be replaced by Sparkle | Needs a real cask install | Section 11, step 7 |
 
 ## 4. Design
@@ -109,9 +110,14 @@ Two unrelated keys protect a release:
   Keychain and password manager and in the `release` environment secret `SPARKLE_ED_PRIVATE_KEY`.
   It is never in the repo, a log, an argument list or a file on the runner.
 
-An installed Bellhop accepts an update only when the feed is signed by that key, the archive is
-signed by that key (checked before it is unpacked), and Sparkle's own check of the new bundle's
-code signature passes.
+An installed Bellhop accepts an update only when the feed is signed by that key and, before
+anything is unpacked, the download is either signed by that key or is a disk image signed with
+Bellhop's own Developer ID team (Sparkle's key-rotation fallback, `SUUpdateValidator.m`; Bellhop
+ships ZIPs, so the fallback is never used in a normal release).
+
+The EdDSA key is the whole gate. Once its check passes, Sparkle asks only that the new bundle has
+some intact code signature, ad hoc included, with no team check, and it removes the quarantine
+flag, so Gatekeeper does not look again. The Developer ID is not a second lock on updates (R3).
 
 ### 4.2 Info.plist
 
@@ -124,6 +130,7 @@ Committed in `Resources/Info.plist`, inert without a feed:
 | `SUAllowsAutomaticUpdates` | false |
 | `SUVerifyUpdateBeforeExtraction` | true |
 | `SURequireSignedFeed` | true |
+| `SUSignedFeedFailureExpirationInterval` | 0 (a number): a feed that fails its signature check is never read, however long the failures last |
 
 Stamped by `scripts/release.sh` into the staged bundle only: `SUFeedURL`, the URL in U2.
 `SUScheduledCheckInterval` is left at Sparkle's default (86 400 s).
@@ -308,10 +315,13 @@ archive, which is intended.
     run: |
       set -euo pipefail
       printf '%s' "$SPARKLE_ED_PRIVATE_KEY" |
-        scripts/sign-update.sh "build/releases/Bellhop-$VERSION-$BUILD.zip" "$RUNNER_TEMP/appcast.xml"
+        env -u SPARKLE_ED_PRIVATE_KEY \
+          scripts/sign-update.sh "build/releases/Bellhop-$VERSION-$BUILD.zip" "$RUNNER_TEMP/appcast.xml"
   ```
 
-  `printf` is a shell builtin, so the key is never in a process's arguments.
+  `printf` is a shell builtin, so the key is never in a process's arguments. `env -u` starts the
+  script without the variable, so the script's children (`sign_update`, `swift`, `unzip`) do not
+  inherit the key in their environment. The only copy is the one the script reads from the pipe.
 - **Publish** adds `"$RUNNER_TEMP/appcast.xml"` to the assets and `--latest` to
   `gh release create`. `gh` uploads assets to a draft and publishes last, so the feed and the ZIP
   appear together.
@@ -323,18 +333,24 @@ archive, which is intended.
 
 `scripts/sign-update.sh ARCHIVE OUTPUT` (key on standard input):
 
-1. Refuse a terminal on standard input, an existing `OUTPUT`, an `ARCHIVE` not named
+1. Read the key once, into one shell variable (`IFS= read -r key`). Every later use is
+   `printf '%s' "$key" | sign_update --ed-key-file - …`: a builtin writing to a pipe. The script
+   contains no here-document and no here-string anywhere (the feed is written with `printf`),
+   because bash before 5.1 writes those to a temporary file, and macOS ships bash 3.2. The key is
+   never exported, never an argument and never in a file.
+   Refuse a terminal on standard input, an existing `OUTPUT`, an `ARCHIVE` not named
    `Bellhop-VERSION-BUILD.zip`, and a key that is not one line of base64. No message ever contains
    the key, and the script never turns on tracing.
 2. Find `sign_update` at `.build/artifacts/sparkle/Sparkle/bin/sign_update`, or at
    `BELLHOP_SIGN_UPDATE` when set (the test seam, like `BELLHOP_GATE_SWIFT`).
 3. Read from the archive's own Info.plist: version and build (must match the name),
    `LSMinimumSystemVersion`, `SUPublicEDKey`, and `SUFeedURL` (must be the stable URL).
-4. `sign_update --ed-key-file - -p ARCHIVE` gives the signature.
+4. `printf '%s' "$key" | sign_update --ed-key-file - -p ARCHIVE` gives the signature.
 5. `swift scripts/verify-update-signature.swift PUBLIC_KEY ARCHIVE SIGNATURE` must pass (U13).
-6. Write the feed (4.3) to a temporary file beside `OUTPUT`, sign it with
-   `sign_update --ed-key-file - FILE`, check it with `--verify`, then move it to `OUTPUT` without
-   overwriting. On any failure nothing is left at `OUTPUT`.
+6. Write the feed (4.3) with `printf` to a temporary file beside `OUTPUT`, sign it with
+   `sign_update --ed-key-file - FILE` and check it with `--verify` (the key piped the same way
+   each time), then move it to `OUTPUT` without overwriting. On any failure nothing is left at
+   `OUTPUT`.
 
 `scripts/verify-update-signature.swift PUBLIC_KEY FILE SIGNATURE`: CryptoKit's
 `Curve25519.Signing.PublicKey`. Exit 0 valid, 1 not valid, 2 bad arguments.
@@ -429,7 +445,7 @@ otherwise it is drawn at 40 % like a busy hook switch.
 | `available("0.3.1")` | Update to 0.3.1 | Update | yes | as above |
 | `downloading("0.3.1", 0.42)` | Downloading 0.3.1… | 42% | no | as above |
 | `preparing("0.3.1")` | Preparing 0.3.1… | | no | as above |
-| `ready("0.3.1")` | Restart to Update | 0.3.1 | yes | Bellhop closes for a moment. Your sessions keep running. |
+| `ready("0.3.1")` | Restart to Update | 0.3.1 | yes | Bellhop closes for a moment and your sessions keep running. If you quit instead, the update installs then. |
 | `installing("0.3.1")` | Installing 0.3.1… | | no | as above |
 | `failed(…)` | Check for Updates | | yes | the failure's sentence, in secondary grey |
 
@@ -495,7 +511,7 @@ file.
 
 **WP-U1. Packaging.** Section 4.2 and 4.4, and S1 first.
 - `Package.resolved` is committed (`.gitignore` does not exclude it).
-- `Resources/Info.plist` gets the four policy keys now. `SUPublicEDKey` is added to this PR when
+- `Resources/Info.plist` gets the five policy keys now. `SUPublicEDKey` is added to this PR when
   the owner hands it over (H1); until then `release.sh` refuses, which is the intended state.
 - `Resources/ThirdPartyLicenses/Sparkle.txt` is the `LICENSE` file from
   `.build/artifacts/sparkle/Sparkle/` at the pinned version, unchanged.
@@ -537,13 +553,15 @@ file.
 - `scripts/test.sh` runs the two new script tests in its full run.
 - `scripts/test-release-workflow.sh`: add `SPARKLE_ED_PRIVATE_KEY` to the expected secrets and to
   the echoed-secret pattern. New checks, each with a mutation that must fail: the secret appears
-  only in the signing step's `env` and in one `printf '%s' "$SPARKLE_ED_PRIVATE_KEY" |` line; the
-  build step's `env` does not have it; the guard job calls `check-newer-release.sh` and still has
+  only in the signing step's `env` and in one `printf '%s' "$SPARKLE_ED_PRIVATE_KEY" |` line; that
+  pipe runs the script through `env -u SPARKLE_ED_PRIVATE_KEY`; the build step's `env` does not
+  have it; the guard job calls `check-newer-release.sh` and still has
   no secret; `gh release create` uploads `appcast.xml` with `--latest` and with neither
   `--prerelease` nor `--draft`; the feed check comes after publishing; the cleanup still runs
   always.
 - `docs/releasing.md`: the key setup (section 9), the new secret in the table, the feed in "Each
-  release", and in "If a run fails" the feed cases from section 11.
+  release", in "If a run fails" the feed cases from section 11, and the two repository settings
+  R3 depends on (immutable releases; a tag ruleset that covers every tag).
 - Acceptance: `bash scripts/test-sign-update.sh && bash scripts/test-check-newer-release.sh && bash scripts/test-release-workflow.sh`.
 
 **WP-U5. Cask and README.** Section 4.7.
@@ -566,7 +584,7 @@ Swift (`scripts/test.sh unit`):
 
 | Suite | Positive | Negative |
 |---|---|---|
-| `UpdateConfigTests` | A plist with an https feed and a key, in an `.app`, gives a config. | No feed; no key; an empty key; an `http` feed; a bundle that is not an `.app`; nil info: each gives nil. The repo's own `Resources/Info.plist` (read through `#filePath`) has no `SUFeedURL` and does have the four policy keys. `Updates.live` for the test bundle is nil. |
+| `UpdateConfigTests` | A plist with an https feed and a key, in an `.app`, gives a config. | No feed; no key; an empty key; an `http` feed; a bundle that is not an `.app`; nil info: each gives nil. The repo's own `Resources/Info.plist` (read through `#filePath`) has no `SUFeedURL` and does have the five policy keys with the values in 4.2, `SUSignedFeedFailureExpirationInterval` being the number 0. `Updates.live` for the test bundle is nil. |
 | `UpdateModelTests` | Every row of the event table. The full path: check, found, `primary`, download with a fraction, preparing, ready, `primary`, installing; the held reply is answered with install exactly once each time. A scheduled find (no check first) gives `available`. An already-downloaded find gives `ready`. | `primary` while checking, downloading, preparing or installing does nothing. A second `primary` in `available` does not answer the reply again. A failure in a session the user did not ask for gives `idle`; in one they did, `failed`. `sessionEnded` keeps `upToDate` and `failed` and clears the rest. A reply is never answered after `sessionEnded`. Not found gives `upToDate` and acknowledges. |
 | `UpdateFailureTests` | Each mapping in 4.5, including the two seen in V8 (1000 with underlying 3002, and 4005) as `other`. | No sentence contains the error's own text, a URL or a path. |
 | `SparkleDriverTests` | Each callback sends its one event. The version is the item's display version. Install maps to `.install`, later to `.dismiss`. The permission request is answered with checks on and no profile. | No path answers `.skip`. The ignored callbacks change nothing. |
@@ -578,7 +596,7 @@ Scripts (the full `scripts/test.sh`):
 | Test | Positive | Negative |
 |---|---|---|
 | `test-release.sh` | The WP-U1 assertions. | The six WP-U1 failing cases. |
-| `test-sign-update.sh` | With the real pinned `sign_update` and a seed made in the test: a fixture archive whose plist carries the matching public key gives a feed with the right version, build, length, URL and minimum system version, a signature the Swift verifier accepts, and a feed `sign_update --verify` accepts. The key appears in no output and no file. | **Bad signature:** an archive whose `SUPublicEDKey` is another key's fails and writes nothing; `verify-update-signature.swift` rejects a changed byte, another key and a malformed signature. A failing `sign_update` (a fake); a key of two lines or with other characters; a terminal on standard input; an existing output; a name that is not `Bellhop-X.Y.Z-B.zip`, including a prerelease suffix; a plist whose version or build differs from the name; a plist without `SUFeedURL` (a source build's archive): each fails and writes nothing. |
+| `test-sign-update.sh` | With the real pinned `sign_update` and a seed made in the test: a fixture archive whose plist carries the matching public key gives a feed with the right version, build, length, URL and minimum system version, a signature the Swift verifier accepts, and a feed `sign_update --verify` accepts. The key appears in no output and no file, and is not in the environment of the `sign_update` the script runs (a recording fake checks). The script's own text has no `<<`: a copy with a here-document or a here-string added fails the check. | **Bad signature:** an archive whose `SUPublicEDKey` is another key's fails and writes nothing; `verify-update-signature.swift` rejects a changed byte, another key and a malformed signature. A failing `sign_update` (a fake); a key of two lines or with other characters; a terminal on standard input; an existing output; a name that is not `Bellhop-X.Y.Z-B.zip`, including a prerelease suffix; a plist whose version or build differs from the name; a plist without `SUFeedURL` (a source build's archive): each fails and writes nothing. |
 | `test-check-newer-release.sh` | Empty previous; 0.2.0/2 to 0.3.0/3; 0.9.0/9 to 0.10.0/10. | **Downgrade and no bump:** same build; lower build; same version with a higher build; lower version with a higher build; a previous name that does not parse; a non-numeric build. |
 | `test-release-workflow.sh` | The real workflow passes every check. | Each new mutation in WP-U4 is rejected. |
 | `test-homebrew-cask.sh` | The cask has `auto_updates true` and the two new `zap` paths. | An archive without the framework binary is refused; one that lists it twice is refused. |
@@ -615,16 +633,27 @@ T=.build/artifacts/sparkle/Sparkle/bin
 
 1. Hand over the public key (the 44-character line). It is not a secret. It goes into
    `Resources/Info.plist` as `SUPublicEDKey`, in the PR.
-2. Store the private key as the environment secret, and in your password manager:
+2. Store the private key as the environment secret, straight from the Keychain, so it is never in
+   a file. `generate_keys` keeps it as the password of a generic Keychain item (service
+   `https://sparkle-project.org`, account `ed25519`); macOS asks before `security` may read it:
 
    ```sh
-   "$T/generate_keys" -x "$TMPDIR/sparkle-private-key"
-   gh secret set SPARKLE_ED_PRIVATE_KEY --env release --repo HMetcalfeW/bellhop < "$TMPDIR/sparkle-private-key"
-   # save the file's one line in your password manager, then:
-   rm -P "$TMPDIR/sparkle-private-key"
+   security find-generic-password -s https://sparkle-project.org -a ed25519 -w |
+     gh secret set SPARKLE_ED_PRIVATE_KEY --env release --repo HMetcalfeW/bellhop
    ```
 
+   For the password manager, copy the same line and clear the clipboard after pasting:
+
+   ```sh
+   security find-generic-password -s https://sparkle-project.org -a ed25519 -w | pbcopy
+   pbcopy < /dev/null
+   ```
+
+   `generate_keys -x FILE` also exports the key, but it leaves a file to remove, and deleting a
+   file on an SSD does not erase it (`rm -P` does nothing on current macOS). Do not use it here.
 3. Never paste the private key into a chat, an issue, a commit or a terminal command line.
+4. Turn on the two repository settings R3 depends on: immutable releases, and a tag ruleset that
+   covers every tag (not only `v*`), with only you on the bypass list.
 
 The key in the Keychain is what `sign_update` uses for the rehearsal. The secret is what the
 workflow uses. The password manager copy is the backup: R2 says what losing all three costs.
@@ -634,8 +663,8 @@ workflow uses. The password manager copy is the backup: R2 says what losing all 
 | # | Risk | Mitigation |
 |---|---|---|
 | R1 | The Developer ID build fails to load Sparkle, or notarization rejects it. It cannot be tried with ad-hoc signatures. | Sparkle's documented signing order; the same-team check in `verify_signatures`; rehearsal R1 runs the real thing before any tag. |
-| R2 | **The EdDSA key is lost.** With `SUVerifyUpdateBeforeExtraction` on, a ZIP signed by a new key is refused, so installed copies cannot be updated in place: users reinstall with Homebrew or the ZIP. Sparkle's 20-day failsafe covers the feed only. | Three copies (section 9). A planned rotation is possible while the old key exists: ship one release, signed with the old key, whose Info.plist carries the new public key. |
-| R3 | The key leaks. The holder could sign a feed and an archive, but still needs write access to the repo's releases to serve them, and the archive would not carry the Developer ID. | The secret is in the `release` environment, behind the approval, in one step, on standard input. Rotate as in R2. |
+| R2 | **The EdDSA key is lost.** No feed can be signed, and with `SUSignedFeedFailureExpirationInterval` at 0 an unsigned feed is never read, so installed copies cannot be updated in place: users reinstall with Homebrew or the ZIP. Sparkle does have a recovery path, and this plan closes it on purpose: with the default 20-day expiry, a copy that has failed feed checks for 20 days reads the unsigned feed, and Sparkle then accepts a disk image signed with the same Developer ID team in place of the EdDSA signature (`SUUpdateValidator.m`, `AppInstaller.m`). Keeping that path means anyone who can replace the feed asset and wait 20 days gets an unsigned feed read. | Three copies (section 9). A planned rotation needs no fallback while the old key exists: ship one release, signed with the old key, whose Info.plist carries the new public key. If the owner would rather keep the lost-key path, drop the expiry key from 4.2 before 0.3.0 and release the recovery build as a Developer-ID-signed, notarized DMG; it cannot be changed for copies already installed. |
+| R3 | **The EdDSA key leaks.** The holder can sign a feed and an archive that every installed copy accepts and runs. The Developer ID does not stop it: after the EdDSA check Sparkle requires only some intact code signature, ad hoc included, and removes quarantine (4.1). What is left is that the holder must also get the files served from the feed URL, which follows whichever release is marked latest. | Keeping the key in: the `release` environment behind the approval, one step, standard input, absent from child environments. Keeping a forged release out: GitHub's immutable releases, so a published release's assets and tag cannot be replaced; a tag ruleset on every tag, so no one else can publish a release (on any tag) and mark it latest; the `release` environment as the only path that publishes. After a leak: rotate at once with the old key (R2), knowing that copies which have not yet taken that release still trust the old key. |
 | R4 | A release is published by hand without `appcast.xml`. The stable URL is 404 until the next release: manual checks fail and scheduled ones fail silently. | The workflow always uploads it and checks the public URL. `docs/releasing.md` gives the by-hand steps. |
 | R5 | A build number is not bumped, so the release is never offered. | The guard job refuses the tag before anything is signed (U14). |
 | R6 | 0.3.0's updater has a fault found only in the field. Those users are no worse off than on 0.2.0, but plain `brew upgrade` now skips them. | The rehearsal. The named `brew upgrade --cask` and the ZIP keep working; the next release's notes say to use them. |
@@ -680,7 +709,7 @@ folder, open it, click Connect.
 |---|---|---|
 | R1 | Open A. | It launches with no Gatekeeper warning and the island appears. (This also means `release.sh` got both builds through notarization.) |
 | R2 | Settings, About, Check for Updates. | "Update to 0.3.1", and the notice in the island. |
-| R3 | Update, then Restart. Once more from A: Update, then quit instead of Restart, and reopen. | Downloading, Preparing, "Restart to Update"; Bellhop reopens as 0.3.1 (4). Note which version reopens after a quit. |
+| R3 | Update, then Restart. Once more from A: Update, then quit instead of Restart, and reopen. | Downloading, Preparing, "Restart to Update"; Bellhop reopens as 0.3.1 (4). After the quit, Bellhop does not reopen by itself, and opening it shows 0.3.1 (4). |
 | R4 | In the updated copy: check the sounds, shortcuts and Open at Login you set in A; Hooks page; start a Claude and a Codex session; click a session. | Settings as left; both agents Connected; sessions appear; the terminal tab comes forward with no new Automation prompt. |
 | R5 | Reinstall A. Append a byte to the served ZIP. Update. | "The update couldn't be installed (error …)". A still runs and is still 0.3.0. |
 | R6 | Restore the ZIP. Put a signature from a throwaway key in the feed's enclosure (`head -c 32 /dev/urandom \| base64 > "$W/k"; "$T/sign_update" --ed-key-file "$W/k" -p …`), and re-sign the feed with the real key. Update. | Refused, as R5. |
@@ -718,11 +747,13 @@ delete the two rehearsal ZIPs from `build/releases`, the test install and `$W`.
 If something goes wrong:
 
 - **The feed check fails after publishing.** The release is public but not offered. Rebuild the feed
-  by hand: download the release's ZIP, then `"$T/generate_keys" -x "$TMPDIR/k" &&
-  scripts/sign-update.sh Bellhop-X.Y.Z-B.zip appcast.xml < "$TMPDIR/k"; rm -P "$TMPDIR/k"`, and
-  `gh release upload vX.Y.Z appcast.xml --clobber`.
+  by hand: download the release's ZIP, then `security find-generic-password -s
+  https://sparkle-project.org -a ed25519 -w | scripts/sign-update.sh Bellhop-X.Y.Z-B.zip
+  appcast.xml`, and `gh release upload vX.Y.Z appcast.xml`. With immutable releases on, a published
+  release cannot take or replace an asset: cut the next patch release instead.
 - **A release is bad.** Delete it (`gh release delete vX.Y.Z`). `latest` falls back to the release
   before it, whose feed offers that version, so nobody else is offered the bad build. Copies that
-  already took it stay on it until the next release: Sparkle never downgrades.
+  already took it stay on it until the next release: Sparkle never downgrades. If immutable releases
+  refuse the deletion, cut the next patch release at once instead.
 - **The updater itself is broken in a shipped build.** Homebrew by name and the ZIP still work; say
   so in the next release's notes and fix forward.
