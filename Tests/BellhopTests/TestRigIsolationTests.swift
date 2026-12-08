@@ -2,10 +2,12 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Every `IslandController` a test builds is checked on the test sources for the four seams that
-// would otherwise reach this machine: `taskUsage` (a temp root, else `warmUsage` lists the real
-// ~/.codex/sessions), `codexHooks` (a fake with its own `hooksURL`, else opening settings reads the
-// real ~/.codex/hooks.json), and fakes for `runHooks` and `general` (else settings spawns the hook and
+// What a test builds must read nothing from the machine running it. Two rules hold over every test
+// source, and two over every `IslandController` a test builds. Whole file: each `TaskUsage(` names its
+// own `codexRoot:` (else it lists the real ~/.codex/sessions) and each `CodexHooks(` names its own
+// `hooksURL:` (else it reads the real ~/.codex/hooks.json); `.init(` spellings count, and so does a
+// value passed to a controller through a variable. Per controller: it is given `taskUsage:` and
+// `codexHooks:`, and the rig assigns `.runHooks =` and `.general =` (else settings spawns the hook and
 // reads the login item and preferences). The right-click menu still reads `Prefs` and the login-item
 // status directly in Sources, so that path is not covered here.
 
@@ -56,42 +58,66 @@ enum RigIsolation {
         return String(rest[..<min(i, rest.count)]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// What each `IslandController(` or `IslandController.init(` call in `text` lacks, as "line N: missing X".
-    /// The closing paren is found with string literals skipped; the start of a call is found by text,
-    /// so a string that merely contains the call is still read as one. The `runHooks =` and `general =`
-    /// checks are text-based over the region up to the next construction (or the end of the file).
-    /// The rule is deliberately blanket: every rig is held to it, including ones that never open settings.
-    static func problems(in text: String) -> [String] {
-        let chars = Array(text)
-        var starts: [(offset: Int, open: Int, line: Int)] = []
+    private static func isIdentifier(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
+
+    /// Every `Type(` or `Type.init(` call in `chars` that is not on a comment line and not the tail of a longer
+    /// name (so `fakeCodexHooks(` is not a `CodexHooks(`). The start is found by text, so a string that
+    /// merely contains the call is still read as one.
+    private static func calls(of type: String, in chars: [Character]) -> [(offset: Int, open: Int, line: Int)] {
+        let needles = [Array(type + "("), Array(type + ".init(")]
+        var found: [(offset: Int, open: Int, line: Int)] = []
         var line = 1, lineStart = 0
-        let needles = [Array("IslandController("), Array("IslandController.init(")]
         for i in chars.indices {
             if chars[i] == "\n" { line += 1; lineStart = i + 1 }
-            guard chars[i] == "I", let needle = needles.first(where: { i + $0.count <= chars.count && Array(chars[i..<i + $0.count]) == $0 })
+            guard chars[i] == needles[0][0], i == 0 || !isIdentifier(chars[i - 1]),
+                  let needle = needles.first(where: { i + $0.count <= chars.count && Array(chars[i..<i + $0.count]) == $0 })
             else { continue }
             let prefix = String(chars[lineStart..<i]).trimmingCharacters(in: .whitespaces)
-            if !prefix.hasPrefix("//") { starts.append((i, i + needle.count - 1, line)) }
+            if !prefix.hasPrefix("//") { found.append((i, i + needle.count - 1, line)) }
         }
+        return found
+    }
+
+    /// What `text` breaks, as "line N: ..." entries.
+    ///
+    /// Whole file: every `TaskUsage(` / `TaskUsage.init(` includes `codexRoot:`, and every `CodexHooks(` /
+    /// `CodexHooks.init(` includes `hooksURL:`. This is what catches a value built in a variable and passed
+    /// on. A value built with the type inferred, such as `let usage: TaskUsage = .init()`, is not seen;
+    /// only the shorthand written straight into the argument (`taskUsage: .init(`) is.
+    ///
+    /// Per `IslandController(` / `.init(` call: `taskUsage:` and `codexHooks:` are present, and the text
+    /// from the call to the next construction (or the end of the file) assigns `.runHooks =` and
+    /// `.general =` as members, so a local named `general` does not count. That region check is
+    /// text-based. The rule is deliberately blanket: every rig is held to it, including ones that never
+    /// open settings. Parens inside string literals are skipped when finding the end of a call.
+    static func problems(in text: String) -> [String] {
+        let chars = Array(text)
         var found: [String] = []
+        for call in calls(of: "TaskUsage", in: chars)
+        where !String(chars[call.offset...closingParen(chars, from: call.open)]).contains("codexRoot:") {
+            found.append("line \(call.line): TaskUsage without codexRoot:")
+        }
+        for call in calls(of: "CodexHooks", in: chars)
+        where !String(chars[call.offset...closingParen(chars, from: call.open)]).contains("hooksURL:") {
+            found.append("line \(call.line): CodexHooks without hooksURL:")
+        }
+        let starts = calls(of: "IslandController", in: chars)
         for (n, start) in starts.enumerated() {
             let call = Array(chars[start.offset...closingParen(chars, from: start.open)])
             let rest = String(chars[start.offset..<(n + 1 < starts.count ? starts[n + 1].offset : chars.count)])
             let at = "line \(start.line): "
             if let usage = argument("taskUsage", in: call) {
-                if usage.range(of: #"(?<![A-Za-z])TaskUsage\("#, options: .regularExpression) != nil
-                    && !usage.contains("codexRoot:") { found.append(at + "taskUsage: has the default Codex root") }
+                if usage.hasPrefix(".init(") && !usage.contains("codexRoot:") { found.append(at + "taskUsage: .init( without codexRoot:") }
             } else {
                 found.append(at + "missing taskUsage:")
             }
             if let hooks = argument("codexHooks", in: call) {
-                if hooks.range(of: #"(?<![A-Za-z])CodexHooks\("#, options: .regularExpression) != nil
-                    && !hooks.contains("hooksURL:") { found.append(at + "codexHooks: has the default hooks URL") }
+                if hooks.hasPrefix(".init(") && !hooks.contains("hooksURL:") { found.append(at + "codexHooks: .init( without hooksURL:") }
             } else {
                 found.append(at + "missing codexHooks:")
             }
-            if !rest.contains("runHooks =") { found.append(at + "missing runHooks fake") }
-            if !rest.contains("general =") { found.append(at + "missing general fake") }
+            if rest.range(of: #"\.runHooks\s*=(?!=)"#, options: .regularExpression) == nil { found.append(at + "missing runHooks fake") }
+            if rest.range(of: #"\.general\s*=(?!=)"#, options: .regularExpression) == nil { found.append(at + "missing general fake") }
         }
         return found
     }
@@ -144,7 +170,7 @@ enum RigIsolation {
     @Test func aDefaultRootTaskUsageFails() {
         let bad = rig(taskUsage: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
                                                               with: "history: HistoryStore(preview: []),\n    taskUsage: TaskUsage()")
-        #expect(RigIsolation.problems(in: bad) == ["line 1: taskUsage: has the default Codex root"])
+        #expect(RigIsolation.problems(in: bad) == ["line 3: TaskUsage without codexRoot:"])
         let named = rig(taskUsage: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
                                                                 with: "history: HistoryStore(preview: []),\n    taskUsage: TaskUsage(codexRoot: dir, support: dir)")
         #expect(RigIsolation.problems(in: named).isEmpty, "a root of the test's own is fine")
@@ -153,10 +179,41 @@ enum RigIsolation {
     @Test func aLiveCodexHooksFails() {
         let live = rig(codexHooks: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
                                                                 with: "history: HistoryStore(preview: []),\n    codexHooks: CodexHooks()")
-        #expect(RigIsolation.problems(in: live) == ["line 1: codexHooks: has the default hooks URL"])
+        #expect(RigIsolation.problems(in: live) == ["line 3: CodexHooks without hooksURL:"])
         let own = rig(codexHooks: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
                                                                with: "history: HistoryStore(preview: []),\n    codexHooks: CodexHooks(binary: \"/x\", hooksURL: { file }, runner: { _, _, done in done(0, \"\") })")
         #expect(RigIsolation.problems(in: own).isEmpty, "a checker with its own hooksURL is fine")
+    }
+
+    @Test func aDefaultRootTaskUsageHeldInAVariableFails() {
+        let viaVariable = rig().replacingOccurrences(of: "tempTaskUsage()", with: "usage")
+        #expect(RigIsolation.problems(in: "let usage = TaskUsage()\n" + viaVariable) == ["line 1: TaskUsage without codexRoot:"])
+        #expect(RigIsolation.problems(in: "let usage = TaskUsage.init()\n" + viaVariable) == ["line 1: TaskUsage without codexRoot:"])
+        #expect(RigIsolation.problems(in: "let usage = TaskUsage(codexRoot: dir, support: dir)\n" + viaVariable).isEmpty)
+    }
+
+    @Test func aLiveCodexHooksHeldInAVariableFails() {
+        let viaVariable = rig().replacingOccurrences(of: "fakeCodexHooks()", with: "codex")
+        #expect(RigIsolation.problems(in: "let codex = CodexHooks()\n" + viaVariable) == ["line 1: CodexHooks without hooksURL:"])
+        #expect(RigIsolation.problems(in: "let codex = CodexHooks.init(binary: \"/x\")\n" + viaVariable) == ["line 1: CodexHooks without hooksURL:"])
+        #expect(RigIsolation.problems(in: "let codex = CodexHooks(binary: \"/x\", hooksURL: { file })\n" + viaVariable).isEmpty)
+    }
+
+    @Test func aShorthandInitWithoutTheOwnRootOrURLFails() {
+        let usage = rig().replacingOccurrences(of: "tempTaskUsage()", with: ".init()")
+        #expect(RigIsolation.problems(in: usage) == ["line 1: taskUsage: .init( without codexRoot:"])
+        #expect(RigIsolation.problems(in: rig().replacingOccurrences(of: "tempTaskUsage()", with: ".init(codexRoot: dir, support: dir)")).isEmpty)
+        let hooks = rig().replacingOccurrences(of: "fakeCodexHooks()", with: ".init()")
+        #expect(RigIsolation.problems(in: hooks) == ["line 1: codexHooks: .init( without hooksURL:"])
+        #expect(RigIsolation.problems(in: rig().replacingOccurrences(of: "fakeCodexHooks()", with: ".init(binary: \"/x\", hooksURL: { file })")).isEmpty)
+    }
+
+    @Test func aLocalNamedGeneralDoesNotStubTheControllersProperty() {
+        let local = rig(general: false) + "\nvar general = fakeGeneralControls()\nlet same = c.general == general"
+        #expect(RigIsolation.problems(in: local) == ["line 1: missing general fake"])
+        #expect(RigIsolation.problems(in: rig(general: false) + "\nvar general = fakeGeneralControls()\nc.general = general").isEmpty)
+        let hooks = rig(runHooks: false) + "\nlet runHooks = 1"
+        #expect(RigIsolation.problems(in: hooks) == ["line 1: missing runHooks fake"])
     }
 
     @Test func theExplicitInitSpellingIsScannedToo() {
@@ -175,7 +232,7 @@ enum RigIsolation {
 
     @Test func aCommentedOutCallIsIgnoredAndASecondBadCallIsFoundByLine() {
         let first = rig()
-        let text = "// IslandController(store: x)\n" + first + "\nlet d = IslandController(store: SessionStore())\n"
+        let text = "// IslandController(store: x) TaskUsage() CodexHooks()\n" + first + "\nlet d = IslandController(store: SessionStore())\n"
         let lines = first.split(separator: "\n", omittingEmptySubsequences: false).count
         let found = RigIsolation.problems(in: text)
         #expect(found.contains("line \(lines + 2): missing taskUsage:"))
