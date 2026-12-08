@@ -260,6 +260,12 @@ final class SessionStore {
         sessions[id] = s
     }
 
+    /// Applies only while the session is finished and its last message still equals `matching`.
+    func setTurnSummary(_ text: String, for id: String, matching: LastMessageTail) {
+        guard var s = sessions[id], s.setTurnSummary(text, matching: matching) else { return }
+        sessions[id] = s
+    }
+
     /// Every session goes back to the agent's own text.
     func clearSmartText() {
         for (id, var s) in sessions {

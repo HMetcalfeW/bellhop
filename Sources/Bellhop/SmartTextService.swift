@@ -1,0 +1,692 @@
+import AppKit
+import Foundation
+
+// The smart text service (docs/plans/bellhop-smart-titles.md sections 6 and 10): it watches live
+// session events, decides when a title, a question summary or a finished-turn summary is worth a
+// request, runs the request through the chosen provider under the limits, and writes the result
+// back to the store. It owns the cache, the daily counter, the breaker and the hard stops.
+//
+// Nothing here reads the clock, the Keychain or the network directly: the clock, the secret store,
+// the transport, the classifier factory, the clipboard and the delayed call are all injected, so a
+// test drives every rule without waiting. Nothing here logs or stores a prompt, a reply or a key.
+
+/// What the live classifier is built from, read from the preferences at the moment a request starts.
+struct SmartClassifierConfig {
+    let provider: SmartProvider
+    let model: String
+    let commandPath: String?
+    let commandModel: String
+    let key: () -> String?
+    let http: SmartHTTP
+}
+
+/// The clipboard, as far as "Paste Key" needs it: read once on the click, then cleared if it still
+/// holds the same text.
+struct SmartClipboard {
+    var read: () -> String?
+    var clearIfHolding: (String) -> Void
+
+    static let live = SmartClipboard(
+        read: { NSPasteboard.general.string(forType: .string) },
+        clearIfHolding: { text in
+            guard NSPasteboard.general.string(forType: .string) == text else { return }
+            NSPasteboard.general.clearContents()
+        })
+}
+
+/// The newest `capacity` results, keyed by a request's cache key. Held in memory only.
+struct SmartTextCache {
+    let capacity: Int
+    private var values: [String: String] = [:]
+    private var order: [String] = []
+
+    init(capacity: Int) { self.capacity = capacity }
+
+    var count: Int { values.count }
+
+    func value(for key: String) -> String? { values[key] }
+
+    mutating func store(_ text: String, for key: String) {
+        if values[key] != nil { order.removeAll { $0 == key } }
+        values[key] = text
+        order.append(key)
+        while order.count > capacity { values.removeValue(forKey: order.removeFirst()) }
+    }
+
+    mutating func removeAll() {
+        values = [:]
+        order = []
+    }
+}
+
+/// `smart-titles.json`: titles and counters, never prompts. Written atomically with mode 0600.
+struct SmartTitleFile: Codable, Equatable {
+    struct Entry: Codable, Equatable {
+        var title: String
+        /// Seconds since 1970 when the title was written or last re-checked.
+        var at: Double
+        /// Prompts that have arrived since `at`.
+        var prompts: Int
+    }
+
+    struct Usage: Codable, Equatable {
+        var day: String
+        var count: Int
+    }
+
+    static let version = 1
+
+    var version = SmartTitleFile.version
+    var titles: [String: Entry] = [:]
+    var usage = Usage(day: "", count: 0)
+}
+
+@MainActor
+final class SmartTextService {
+    // MARK: Limits (plan section 6.4 and 6.2)
+
+    static let maxConcurrent = 2
+    static let maxWaiting = 8
+    static let dailyCap = SmartSettingsState.dailyCap
+    static let breakerFailures = 3
+    static let breakerPause: TimeInterval = 300
+    static let maxTitleAttempts = 3
+    static let retitlePrompts = 5
+    static let retitleInterval: TimeInterval = 600
+    /// A question or last message is summarised only when it is longer than this, or has several questions.
+    static let summaryMinimum = 64
+    static let cacheCapacity = 200
+    static let storedTitles = 300
+    static let titleLifetime: TimeInterval = 14 * 86_400
+    static let modelListInterval: TimeInterval = 600
+    /// How long "No key on the clipboard" stays on the page.
+    static let noticeSeconds: TimeInterval = 4
+
+    // MARK: Seams
+
+    private let store: SessionStore
+    private let prefs: SmartPrefs
+    private let secrets: SecretStore
+    private let http: SmartHTTP
+    private let cacheURL: URL
+    private let clock: () -> Date
+    private let calendar: Calendar
+    private let clipboard: SmartClipboard
+    private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
+    private let makeClassifier: (SmartClassifierConfig) -> SmartClassifier?
+
+    /// Called after anything the settings pages draw changed.
+    var onChange: (() -> Void)?
+    /// Called after the smart text was cleared (the provider went Off), so Recents can drop smart titles.
+    var onCleared: (() -> Void)?
+
+    // MARK: State
+
+    private var titles: [String: SmartTitleFile.Entry] = [:]
+    private var cache = SmartTextCache(capacity: SmartTextService.cacheCapacity)
+    private var usageDay = ""
+    private var usageCount = 0
+
+    private var titleAttempts: [String: Int] = [:]
+    private var summaryAsked: [String: Attention] = [:]
+    private var turnAsked: [String: LastMessageTail] = [:]
+
+    private struct Job {
+        let id = UUID()
+        let key: String
+        let request: SmartRequest
+        let epoch: Int
+        let complete: (String) -> Void
+    }
+
+    private var waiting: [Job] = []
+    private(set) var runningCount = 0
+    private var inFlight: [UUID: Task<Void, Never>] = [:]
+    /// Bumped by every settings change: a reply to a request from an older setting is dropped.
+    private var epoch = 0
+
+    private var hardStop: SmartFailure?
+    private var consecutiveFailures = 0
+    private var pausedUntil: Date?
+
+    private(set) var test: SmartTestState = .idle
+    private(set) var modelList: SmartModelListState = .notLoaded
+    private var modelListAskedAt: Date?
+    private var clipboardHadNoKey = false
+    private var commandStatus: SmartCommandStatus = .none
+
+    init(store: SessionStore, prefs: SmartPrefs, secrets: SecretStore, http: SmartHTTP, cacheURL: URL,
+         clock: @escaping () -> Date, calendar: Calendar = .current, clipboard: SmartClipboard = .live,
+         schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { _, _ in },
+         makeClassifier: @escaping (SmartClassifierConfig) -> SmartClassifier? = SmartTextService.liveClassifier) {
+        self.store = store
+        self.prefs = prefs
+        self.secrets = secrets
+        self.http = http
+        self.cacheURL = cacheURL
+        self.clock = clock
+        self.calendar = calendar
+        self.clipboard = clipboard
+        self.schedule = schedule
+        self.makeClassifier = makeClassifier
+        refreshCommandStatus()
+        usageDay = dayString()
+        if prefs.provider != .off { loadFile() }
+    }
+
+    /// The live providers. Off builds nothing, so nothing can be sent.
+    nonisolated static func liveClassifier(_ config: SmartClassifierConfig) -> SmartClassifier? {
+        switch config.provider {
+        case .off:
+            return nil
+        case .claudeAPI:
+            return ClaudeClassifier(model: config.model, key: config.key, http: config.http)
+        case .command:
+            guard let path = config.commandPath else { return nil }
+            return CommandClassifier(executable: URL(fileURLWithPath: path),
+                                     model: config.commandModel.isEmpty ? nil : config.commandModel)
+        }
+    }
+
+    // MARK: What the settings pages read
+
+    var settingsState: SmartSettingsState {
+        var state = SmartSettingsState(prefs: prefs, commandStatus: { [commandStatus] _ in commandStatus })
+        state.problem = problem
+        state.test = test
+        state.requestsToday = requestsToday
+        state.modelList = modelList
+        state.clipboardHadNoKey = clipboardHadNoKey
+        return state
+    }
+
+    /// The Settings root row's value.
+    var status: SmartLine { SmartCopy.rootValue(settingsState) }
+
+    /// Requests sent today, tests included.
+    var requestsToday: Int { dayString() == usageDay ? usageCount : 0 }
+
+    /// Requests waiting for a free slot.
+    var waitingCount: Int { waiting.count }
+
+    var cachedResults: Int { cache.count }
+
+    /// The title written for a session, for Recents. Nil while the provider is Off.
+    func cachedTitle(for id: String) -> String? {
+        guard prefs.provider != .off else { return nil }
+        return titles[id]?.title
+    }
+
+    private var problem: SmartProblem? {
+        if let hardStop { return Self.problem(for: hardStop) }
+        if let pausedUntil, clock() < pausedUntil { return .notResponding }
+        return nil
+    }
+
+    private static func problem(for failure: SmartFailure) -> SmartProblem {
+        switch failure {
+        case .keyRejected: .keyRejected
+        case .modelNotFound: .modelNotFound
+        case .modelRejected: .modelRejected
+        default: .notResponding
+        }
+    }
+
+    /// The time a request to the chosen provider may take, for the Test row's message.
+    private var timeoutSeconds: Int {
+        prefs.provider == .command ? Int(CommandClassifier.timeout) : Int(ClaudeAPI.requestTimeout)
+    }
+
+    /// Resolves once every request, test and list call started so far has finished.
+    func settled() async {
+        while true {
+            let tasks = Array(inFlight.values)
+            if tasks.isEmpty { return }
+            for task in tasks { await task.value }
+        }
+    }
+
+    // MARK: Settings changes
+
+    func select(_ provider: SmartProvider) {
+        guard provider != prefs.provider else { return }
+        prefs.provider = provider
+        settingsChanged()
+    }
+
+    func setModel(_ id: String) {
+        guard SmartModels.isValidID(id), id != prefs.model else { return }
+        prefs.model = id
+        settingsChanged()
+    }
+
+    func setCommandModel(_ text: String) {
+        let before = prefs.commandModel
+        prefs.commandModel = text
+        guard prefs.commandModel != before else { return }
+        settingsChanged()
+    }
+
+    /// The file the user chose. Choosing one also picks Custom Command.
+    func setCommand(_ url: URL) {
+        prefs.commandPath = url.path
+        prefs.provider = .command
+        settingsChanged()
+    }
+
+    /// Re-reads the preferences after any of them changed: a new key, model, command or provider
+    /// clears every stop and every in-flight request. Off also clears the smart text.
+    func settingsChanged() {
+        epoch += 1
+        hardStop = nil
+        consecutiveFailures = 0
+        pausedUntil = nil
+        waiting.removeAll()
+        test = .idle
+        refreshCommandStatus()
+        if prefs.provider == .off { clearEverything() }
+        onChange?()
+    }
+
+    /// The Settings page opened: the command file may have changed on disk.
+    func settingsOpened() {
+        refreshCommandStatus()
+        onChange?()
+    }
+
+    private func refreshCommandStatus() {
+        commandStatus = prefs.commandPath.map(SmartSettingsState.checkCommand) ?? .none
+    }
+
+    private func clearEverything() {
+        store.clearSmartText()
+        titles = [:]
+        cache.removeAll()
+        titleAttempts = [:]
+        summaryAsked = [:]
+        turnAsked = [:]
+        modelList = .notLoaded
+        modelListAskedAt = nil
+        try? FileManager.default.removeItem(at: cacheURL)
+        onCleared?()
+    }
+
+    // MARK: The key
+
+    /// "Paste Key": reads the clipboard once, stores a key-shaped text in the Keychain item, keeps
+    /// only its last four characters in the preferences and clears the clipboard if it still holds it.
+    @discardableResult
+    func pasteKey() -> Bool {
+        let raw = clipboard.read() ?? ""
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SmartKey.isPlausible(key), ClaudeAPI.isHeaderSafe(key) else {
+            noKeyOnClipboard()
+            return false
+        }
+        do {
+            try secrets.save(Data(key.utf8))
+        } catch {
+            noKeyOnClipboard()
+            return false
+        }
+        prefs.keyHint = key
+        clipboard.clearIfHolding(raw)
+        clipboardHadNoKey = false
+        modelList = .notLoaded
+        modelListAskedAt = nil
+        prefs.provider = .claudeAPI
+        settingsChanged()
+        track { [self] in await loadModels(force: true) }
+        return true
+    }
+
+    private func noKeyOnClipboard() {
+        clipboardHadNoKey = true
+        onChange?()
+        schedule(Self.noticeSeconds) { [weak self] in
+            guard let self, self.clipboardHadNoKey else { return }
+            self.clipboardHadNoKey = false
+            self.onChange?()
+        }
+    }
+
+    func removeKey() {
+        try? secrets.delete()
+        prefs.keyHint = nil
+        modelList = .notLoaded
+        modelListAskedAt = nil
+        settingsChanged()
+    }
+
+    private func storedKey() -> String? {
+        guard let data = (try? secrets.load()) ?? nil else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    // MARK: Live events
+
+    /// A live hook event reached the store. Replay at launch never comes here.
+    func sessionEvent(_ session: AgentSession, _ event: String) {
+        guard prefs.provider != .off else { return }
+        restoreTitle(for: session)
+        if event == "UserPromptSubmit" { promptArrived(session) }
+        if event == "Stop" { turnEnded(session) }
+        questionAsked(session)
+    }
+
+    /// A session left the store: what was kept for its triggers goes; its cached title stays for Recents.
+    func sessionEnded(_ id: String) {
+        titleAttempts[id] = nil
+        summaryAsked[id] = nil
+        turnAsked[id] = nil
+    }
+
+    /// After a restart the store replays only each session's last event: titles come back from the file.
+    func restoreTitles() {
+        guard prefs.provider != .off else { return }
+        for session in store.sessions.values { restoreTitle(for: session) }
+    }
+
+    private func restoreTitle(for session: AgentSession) {
+        guard session.smartTitle == nil, Self.isUntitled(session), let entry = titles[session.id] else { return }
+        store.setSmartTitle(entry.title, for: session.id)
+    }
+
+    /// No title of the user's own: the harness's `session_title` always wins (decision D3).
+    private static func isUntitled(_ session: AgentSession) -> Bool {
+        (session.title ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    // MARK: Titles
+
+    private func promptArrived(_ session: AgentSession) {
+        guard Self.isUntitled(session) else { return }
+        let id = session.id
+        guard var entry = titles[id] else {
+            firstTitle(session)
+            return
+        }
+        entry.prompts += 1
+        let due = entry.prompts >= Self.retitlePrompts && clock().timeIntervalSince1970 - entry.at >= Self.retitleInterval
+        // Not ready or paused: the counters keep their place and the next prompt checks again.
+        guard due, canSend else {
+            titles[id] = entry
+            persist()
+            return
+        }
+        // Whatever the answer, the next check waits for five more prompts and ten more minutes.
+        entry.prompts = 0
+        entry.at = clock().timeIntervalSince1970
+        titles[id] = entry
+        persist()
+        if let request = titleRequest(session, current: entry.title) { askTitle(request, for: id) }
+    }
+
+    private func firstTitle(_ session: AgentSession) {
+        // A provider that is not ready sends nothing, so it does not use up an attempt; nor does a skip.
+        guard canSend, titleAttempts[session.id, default: 0] < Self.maxTitleAttempts,
+              let request = titleRequest(session, current: nil) else { return }
+        titleAttempts[session.id, default: 0] += 1
+        askTitle(request, for: session.id)
+    }
+
+    private func titleRequest(_ session: AgentSession, current: String?) -> SmartRequest? {
+        SmartText.titleRequest(agent: session.agent, firstPrompt: session.firstPrompt,
+                               latestPrompt: session.lastPrompt, currentTitle: current)
+    }
+
+    private func askTitle(_ request: SmartRequest, for id: String) {
+        ask(request, key: "\(id)|title") { [weak self] text in self?.applyTitle(text, to: id) }
+    }
+
+    private func applyTitle(_ text: String, to id: String) {
+        guard let session = store.sessions[id], Self.isUntitled(session) else { return }
+        store.setSmartTitle(text, for: id)
+        titles[id] = SmartTitleFile.Entry(title: text, at: clock().timeIntervalSince1970, prompts: 0)
+        persist()
+        onChange?()
+    }
+
+    // MARK: Questions and finished turns
+
+    private func questionAsked(_ session: AgentSession) {
+        let id = session.id
+        guard let attention = session.attention, attention.kind == .question || attention.kind == .input else {
+            summaryAsked[id] = nil
+            return
+        }
+        let text = attention.fullText ?? attention.detail ?? attention.title
+        guard text.count > Self.summaryMinimum || attention.questionCount > 1, summaryAsked[id] != attention else { return }
+        summaryAsked[id] = attention
+        guard let request = SmartText.summaryRequest(
+            agent: session.agent, kind: attention.kind == .question ? "question" : "input", text: text,
+            options: attention.options, questionCount: attention.questionCount) else { return }
+        ask(request, key: "\(id)|summary") { [weak self] summary in
+            self?.store.setAttentionSummary(summary, for: id, matching: attention)
+        }
+    }
+
+    private func turnEnded(_ session: AgentSession) {
+        let id = session.id
+        guard let tail = session.lastMessageTail, tail.text.count > Self.summaryMinimum, turnAsked[id] != tail else { return }
+        turnAsked[id] = tail
+        guard let request = SmartText.turnSummaryRequest(
+            agent: session.agent, lastMessageTail: tail.text, tailStartsMidMessage: tail.startsMidMessage,
+            fullMessageHadSecret: tail.fullMessageHadSecret) else { return }
+        ask(request, key: "\(id)|turn") { [weak self] summary in
+            self?.store.setTurnSummary(summary, for: id, matching: tail)
+        }
+    }
+
+    // MARK: Asking
+
+    /// A cached result is applied at once; anything else waits for a free slot.
+    private func ask(_ request: SmartRequest, key: String, complete: @escaping (String) -> Void) {
+        if let cached = cache.value(for: request.cacheKey) {
+            complete(cached)
+            return
+        }
+        guard canSend else { return }
+        waiting.removeAll { $0.key == key }
+        if waiting.count >= Self.maxWaiting { waiting.removeFirst() }
+        waiting.append(Job(key: key, request: request, epoch: epoch, complete: complete))
+        pump()
+    }
+
+    /// The provider is chosen and ready, nothing is stopped for good and the breaker is closed.
+    private var canSend: Bool {
+        guard hardStop == nil, settingsState.isReady else { return false }
+        if let pausedUntil {
+            guard clock() >= pausedUntil else { return false }
+            self.pausedUntil = nil
+        }
+        return true
+    }
+
+    private func pump() {
+        while runningCount < Self.maxConcurrent, !waiting.isEmpty {
+            let job = waiting.removeFirst()
+            guard job.epoch == epoch, canSend, let classifier = makeClassifier(classifierConfig()), countRequest() else { continue }
+            runningCount += 1
+            track { [self] in
+                let result = await classifier.classify(job.request)
+                runningCount -= 1
+                finish(job, result)
+                pump()
+            }
+        }
+    }
+
+    /// Takes one request from today's allowance; false at the cap, where the request is skipped.
+    private func countRequest() -> Bool {
+        rollDay()
+        guard usageCount < Self.dailyCap else { return false }
+        usageCount += 1
+        persist()
+        onChange?()
+        return true
+    }
+
+    private func finish(_ job: Job, _ result: Result<String, SmartFailure>) {
+        guard job.epoch == epoch else { return }
+        switch result {
+        case .failure(let failure):
+            record(failure)
+        case .success(let raw):
+            consecutiveFailures = 0
+            // An empty or invalid reply is "no result", not a failure.
+            guard let text = SmartText.accept(raw, for: job.request.task) else { return }
+            cache.store(text, for: job.request.cacheKey)
+            job.complete(text)
+        }
+        onChange?()
+    }
+
+    /// A hard stop holds until the key, model or command changes or a test passes. Anything else
+    /// counts toward the breaker, which pauses requests for five minutes after three in a row.
+    private func record(_ failure: SmartFailure) {
+        if failure.isHardStop {
+            hardStop = failure
+            waiting.removeAll()
+            if failure == .commandMissing { refreshCommandStatus() }
+            return
+        }
+        consecutiveFailures += 1
+        guard consecutiveFailures >= Self.breakerFailures else { return }
+        pausedUntil = clock().addingTimeInterval(Self.breakerPause)
+        consecutiveFailures = 0
+        waiting.removeAll()
+    }
+
+    private func classifierConfig() -> SmartClassifierConfig {
+        SmartClassifierConfig(provider: prefs.provider, model: prefs.model, commandPath: prefs.commandPath,
+                              commandModel: prefs.commandModel, key: { [weak self] in self?.storedKey() }, http: http)
+    }
+
+    private func track(_ body: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        inFlight[id] = Task { @MainActor [weak self] in
+            await body()
+            self?.inFlight[id] = nil
+        }
+    }
+
+    // MARK: Send Test Request
+
+    /// Runs the canned title request through the chosen provider. It counts toward today, and a
+    /// pass clears a hard stop and the breaker.
+    @discardableResult
+    func sendTest() async -> SmartTestState {
+        let state = settingsState
+        guard test != .running, state.isReady, let classifier = makeClassifier(classifierConfig()) else { return test }
+        guard countRequest() else {
+            test = .failed(reason: SmartCopy.problemText(.dailyLimit))
+            onChange?()
+            return test
+        }
+        test = .running
+        onChange?()
+        let started = clock()
+        let before = epoch
+        let result = await classifier.classify(SmartText.testRequest)
+        guard before == epoch else { return test }
+        switch result {
+        case .failure(let failure):
+            record(failure)
+            test = .failed(reason: SmartCopy.reason(for: failure, timeout: timeoutSeconds))
+        case .success(let raw):
+            if let title = SmartText.accept(raw, for: .title) {
+                hardStop = nil
+                consecutiveFailures = 0
+                pausedUntil = nil
+                test = .passed(title: title, seconds: max(0, clock().timeIntervalSince(started)))
+            } else {
+                test = .failed(reason: "Reply was empty")
+            }
+        }
+        onChange?()
+        return test
+    }
+
+    /// Starts the test and returns at once; the page watches `test`.
+    func startTest() {
+        track { [self] in await sendTest() }
+    }
+
+    // MARK: The model list
+
+    /// `GET /v1/models` with the user's key, only while Claude API is the source and not more than
+    /// once in ten minutes unless `force`. It sends no session data and does not count toward today.
+    func loadModels(force: Bool = false) async {
+        guard prefs.provider == .claudeAPI, prefs.keyHint != nil, let key = storedKey() else { return }
+        if !force, let asked = modelListAskedAt, clock().timeIntervalSince(asked) < Self.modelListInterval { return }
+        modelListAskedAt = clock()
+        let before = epoch
+        let result = await ClaudeModels.list(key: key, http: http)
+        guard before == epoch else { return }
+        switch result {
+        case .success(let models):
+            modelList = .loaded(models)
+        case .failure(let failure):
+            modelList = .failed
+            if failure == .keyRejected { hardStop = .keyRejected }
+        }
+        onChange?()
+    }
+
+    func startLoadingModels() {
+        track { [self] in await loadModels() }
+    }
+
+    // MARK: The day
+
+    private func dayString() -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: clock())
+        return "\(parts.year ?? 0)-\(parts.month ?? 0)-\(parts.day ?? 0)"
+    }
+
+    private func rollDay() {
+        let today = dayString()
+        guard today != usageDay else { return }
+        usageDay = today
+        usageCount = 0
+    }
+
+    // MARK: The file
+
+    private func loadFile() {
+        guard let data = try? Data(contentsOf: cacheURL),
+              let file = try? JSONDecoder().decode(SmartTitleFile.self, from: data),
+              file.version == SmartTitleFile.version else { return }
+        let cutoff = clock().timeIntervalSince1970 - Self.titleLifetime
+        // A title in the file is checked like a reply: the file is the user's to edit.
+        let live = file.titles.filter { $0.value.at >= cutoff && SmartText.accept($0.value.title, for: .title) == $0.value.title }
+        titles = Self.newest(live)
+        if file.usage.day == dayString() {
+            usageDay = file.usage.day
+            usageCount = max(0, file.usage.count)
+        }
+    }
+
+    private static func newest(_ entries: [String: SmartTitleFile.Entry]) -> [String: SmartTitleFile.Entry] {
+        guard entries.count > storedTitles else { return entries }
+        let keep = entries.sorted { $0.value.at > $1.value.at }.prefix(storedTitles)
+        return Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+    }
+
+    /// Titles and today's counter only. Nothing is written while the provider is Off.
+    private func persist() {
+        guard prefs.provider != .off else { return }
+        titles = Self.newest(titles)
+        let file = SmartTitleFile(titles: titles, usage: .init(day: usageDay, count: usageCount))
+        guard let data = try? JSONEncoder().encode(file) else { return }
+        let directory = cacheURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporary = directory.appendingPathComponent(".smart-titles-\(UUID().uuidString).tmp")
+        // Created private from the first byte, then renamed over the old file in one step.
+        guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            return
+        }
+        if rename(temporary.path, cacheURL.path) != 0 { try? FileManager.default.removeItem(at: temporary) }
+    }
+}

@@ -245,3 +245,56 @@ import Testing
         #expect(store.entries == preview)
     }
 }
+
+// MARK: - Smart titles in Recents
+
+@Suite @MainActor struct HistorySmartTitleTests {
+    private func entry(_ id: String, _ title: String) -> HistoryEntry {
+        HistoryEntry(id: id, cwd: "/work/app", title: title, lastActive: at(0))
+    }
+
+    @Test func aFinishedSessionShowsItsSmartTitleAndOneWithoutKeepsItsOwn() {
+        let entries = [entry("a", "Why does the island get stuck open after the menu closes"), entry("b", "Rename the hook installer flags")]
+        let shown = HistoryStore.applying(titleOverride: { $0 == "a" ? "Fix island stuck open" : nil }, to: entries)
+        #expect(shown.map(\.title) == ["Fix island stuck open", "Rename the hook installer flags"])
+        #expect(shown.map(\.id) == ["a", "b"])
+    }
+
+    @Test func noOverrideLeavesTheEntriesAlone() {
+        let entries = [entry("a", "Title one"), entry("b", "Title two")]
+        #expect(HistoryStore.applying(titleOverride: nil, to: entries) == entries)
+        #expect(HistoryStore.applying(titleOverride: { _ in nil }, to: entries) == entries)
+    }
+
+    @Test func onlyTheTitleChanges() {
+        var original = entry("a", "Old")
+        original.agent = "codex"
+        original.model = "gpt-6.2-sol"
+        original.branch = "main"
+        let shown = HistoryStore.applying(titleOverride: { _ in "New title here" }, to: [original])
+        var expected = original
+        expected.title = "New title here"
+        #expect(shown == [expected])
+    }
+
+    @Test func theServiceAnswersWithItsCachedTitleAndNothingWhileOff() {
+        _ = TestEnv.support
+        let defaults = UserDefaults(suiteName: "bellhop-history-smart-" + UUID().uuidString)!
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("smart-history-" + UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = SmartTitleFile(titles: ["a": .init(title: "Fix island stuck open", at: at(0).timeIntervalSince1970, prompts: 0)])
+        try? JSONEncoder().encode(file).write(to: url)
+        let prefs = SmartPrefs(defaults: defaults)
+        prefs.provider = .command
+        let service = SmartTextService(store: SessionStore(), prefs: prefs, secrets: MemorySecretStore(),
+                                       http: NeverHTTP(), cacheURL: url, clock: { at(0) })
+        #expect(service.cachedTitle(for: "a") == "Fix island stuck open")
+        #expect(service.cachedTitle(for: "b") == nil)
+        service.select(.off)
+        #expect(service.cachedTitle(for: "a") == nil)
+    }
+}
+
+private struct NeverHTTP: SmartHTTP {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { throw URLError(.notConnectedToInternet) }
+}

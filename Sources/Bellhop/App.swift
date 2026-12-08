@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var island: IslandController?
     private var hotKey: HotKey?
     private var pullRequests: PullRequestWatcher?
+    private var smartText: SmartTextService?
     private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -104,8 +105,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Bound before anything else, as it always was; a failure is said in the island once it exists.
         let socketFailure = EventSocket.bind(server.start, replaying: store)
 
+        let smartText = makeSmartText()
+        self.smartText = smartText
         history.start()
         store.onRemove = { [weak self] id in
+            self?.smartText?.sessionEnded(id)
             self?.history.refresh(touched: id)
             self?.island?.sessionRemoved(id)
         }
@@ -155,6 +159,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island.checkForUpdate()
 
         store.startHousekeeping()
+    }
+
+    /// Smart titles and summaries: Off until the user picks a provider in Settings. Its key is Bellhop's own
+    /// Keychain item, pasted by the user; the only calls are `POST /v1/messages` and `GET /v1/models`, and
+    /// only while the Claude API source is on.
+    @MainActor private func makeSmartText() -> SmartTextService {
+        let service = SmartTextService(
+            store: store, prefs: SmartPrefs(defaults: .standard),
+            secrets: KeychainSecretStore(service: "dev.bellhop.app.smart", account: "anthropic-api-key"),
+            http: LiveSmartHTTP(), cacheURL: Paths.support.appendingPathComponent("smart-titles.json"),
+            clock: Date.init,
+            schedule: { seconds, work in
+                DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { MainActor.assumeIsolated { work() } }
+            })
+        service.restoreTitles()
+        store.onLiveEvent = { [weak service] session, event in
+            MainActor.assumeIsolated { service?.sessionEvent(session, event) }
+        }
+        history.titleOverride = { [weak service] id in
+            MainActor.assumeIsolated { service?.cachedTitle(for: id) }
+        }
+        service.onCleared = { [weak history] in history?.refresh() }
+        return service
     }
 
     /// Finder, Spotlight or `open -a Bellhop` while Bellhop is running: show the island.
