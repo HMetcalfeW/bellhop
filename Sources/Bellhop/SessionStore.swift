@@ -773,7 +773,9 @@ final class SessionStore {
     func jumpHints(forThread id: String, activeAt: Date) -> CodexTerminals.JumpHints {
         let key = id.lowercased()
         var hints = CodexTerminals.JumpHints()
-        for (otherID, other) in sessions where otherID.lowercased() != key && other.updatedAt > activeAt {
+        for (otherID, other) in sessions where otherID.lowercased() != key {
+            if let pin = tuiPins[otherID] { hints.occupied.insert(pin) }
+            guard other.updatedAt > activeAt else { continue }
             if let pin = tuiPins[otherID] { hints.movedOn.insert(pin) }
             // A thread made in a TUI after that TUI started: its evidence names the TUI it was made in.
             if let named = tuiEvidence[otherID], let made = CodexTerminals.creationTime(ofThread: otherID),
@@ -781,7 +783,8 @@ final class SessionStore {
                 hints.movedOn.insert(named)
             }
         }
-        if let row = sessions[id], Liveness.tracksTUI(row), tuiPins[id] == nil {
+        // Only once a sweep has judged the thread: before that nothing says which TUI is its own.
+        if let row = sessions[id], Liveness.tracksTUI(row), tuiPins[id] == nil, tuiSwept.contains(id) {
             hints.restrictLone = true
             hints.loneTUI = tuiLone[id]
         }

@@ -26,12 +26,20 @@ struct ClickInput {
     var highlighted: IslandTarget?
     /// The highlight follows the keyboard, not the pointer, so it says nothing about the aim.
     var highlightFollowsKeyboard = false
+    /// The pointer moved since the highlight was last drawn (a click that arrived with no mouse-move
+    /// before it): the highlight is stale because the pointer just got there, not because it is wrong.
+    var pointerMoved = false
 }
 
 extension Motion {
     /// After rows move under a resting pointer, a click on a session's row is dropped for this long:
     /// the owner aimed at the row that was there.
     static let targetSettle: TimeInterval = 0.4
+    /// How far the pointer must travel after rows moved for that to count as the owner aiming again.
+    static let reaimDistance: CGFloat = 2
+    /// Rows that change within this long of a scroll event moved because of the scroll: the highlight
+    /// follows them, and nothing is held back.
+    static let scrollWindow: TimeInterval = 0.3
 }
 
 enum InteractionPolicy {
@@ -61,7 +69,7 @@ enum InteractionPolicy {
     /// A click that fails this only refreshes the highlight.
     private static func aimedAtRow(_ target: IslandTarget, _ i: ClickInput) -> Bool {
         if let s = i.sinceTargetChange, s < Motion.targetSettle { return false }
-        guard !i.highlightFollowsKeyboard, let seen = i.highlighted else { return true }
+        guard !i.pointerMoved, !i.highlightFollowsKeyboard, let seen = i.highlighted else { return true }
         return seen.isSameRow(as: target)
     }
 

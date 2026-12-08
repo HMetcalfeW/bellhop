@@ -110,6 +110,7 @@ final class IslandPanel: NSPanel {
                                 modifiers: event.modifierFlags, isRepeat: event.isARepeat)
             }
         case .scrollWheel:
+            controller?.noteScroll()
             super.sendEvent(event)
             DispatchQueue.main.asyncAfter(deadline: .now() + Motion.scrollSettle) { [weak self] in self?.controller?.refreshPointer() }
         default:
@@ -315,6 +316,12 @@ final class IslandController: NSObject {
     /// that stood still. A click on a session's row soon after is aimed at the row that was there.
     private var targetUnderPointer: IslandTarget?
     private var targetChangedAt: TimeInterval?
+    /// Where the pointer stood when the rows last moved under it; moving away from it is a new aim.
+    private var changeAnchor: CGPoint?
+    /// The last scroll event, so rows that moved with a scroll are not mistaken for a reflow.
+    private var lastScrollAt: TimeInterval?
+    /// Whether the latest read of the pointer found it moved by more than `Motion.reaimDistance`.
+    private var pointerReaimed = false
 
     /// A page change made the island shorter and the pointer is now outside it: leaving does not
     /// close the island until the pointer has been inside again. A click outside, Esc and the hot
@@ -657,6 +664,9 @@ final class IslandController: NSObject {
         return best?.target
     }
 
+    /// A scroll event reached the panel: rows that change under the pointer now are following it.
+    func noteScroll() { lastScrollAt = now }
+
     /// A mouse-down on the panel. Only the island body ever reaches it; everything else is click-through.
     func click(inWindow loc: NSPoint, timestamp: TimeInterval, clickCount: Int) {
         let p = host.islandPoint(fromWindow: loc)
@@ -682,7 +692,8 @@ final class IslandController: NSObject {
             sinceSettingsChange: settingsChangeSince(timestamp, for: shown == .collapsed ? nil : hit(p)),
             sinceTargetChange: targetChangedAt.map { timestamp - $0 },
             highlighted: highlighted,
-            highlightFollowsKeyboard: followsKeyboard
+            highlightFollowsKeyboard: followsKeyboard,
+            pointerMoved: pointerReaimed
         )
         let action = InteractionPolicy.click(input)
         JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
@@ -800,6 +811,11 @@ final class IslandController: NSObject {
         let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
+        if let p, let last = lastPointer {
+            pointerReaimed = hypot(p.x - last.x, p.y - last.y) >= Motion.reaimDistance
+        } else {
+            pointerReaimed = moved  // arriving or leaving
+        }
         lastPointer = p
         if moved {
             keyHighlighted = false
@@ -809,7 +825,17 @@ final class IslandController: NSObject {
         if !keyHighlighted, ui.hovered != target { ui.hovered = target }
         // A different row under a pointer that did not move: the rows moved, not the pointer. The
         // × appearing on the hovered row is the same row.
-        if !moved, !Self.sameRow(target, targetUnderPointer) { targetChangedAt = t }
+        // Not when a scroll moved them: the highlight follows the scroll and the owner is watching it.
+        let scrolling = lastScrollAt.map { t - $0 < Motion.scrollWindow } ?? false
+        if !pointerReaimed, !scrolling, !Self.sameRow(target, targetUnderPointer) {
+            targetChangedAt = t
+            changeAnchor = p
+        }
+        // The owner moved the pointer after the rows did: that is a new aim, so nothing is held back.
+        if let anchor = changeAnchor, let p, hypot(p.x - anchor.x, p.y - anchor.y) >= Motion.reaimDistance {
+            targetChangedAt = nil
+            changeAnchor = nil
+        }
         targetUnderPointer = target
         // Outside the body the panel is click-through: clicks go to the app underneath.
         let ignores = SettingsServices.panelIgnoresMouse(pointerInside: inside, holds: SettingsHolds(settingsModel))
@@ -832,6 +858,14 @@ final class IslandController: NSObject {
             return
         }
         if ui.hovering, ui.frozen == nil { ui.frozen = FrozenOrder(Metrics.groups(store.ordered)) }
+    }
+
+    /// Drops a waiting leave-close. With the pointer outside, nothing is about to close, so the
+    /// frozen order has nothing left to hold it.
+    private func cancelCollapse() {
+        collapseWork?.cancel()
+        collapseWork = nil
+        if !ui.hovering { releaseFreeze() }
     }
 
     private func releaseFreeze() {
@@ -906,8 +940,12 @@ final class IslandController: NSObject {
         }
         // A peek that replaces the passive notice ends it: it must not come back when the peek opens.
         if mode == .peek, wasPassive { ui.jumpRecovery = nil }
-        collapseWork?.cancel()
-        collapseWork = nil
+        if mode == .expanded {
+            cancelCollapse()
+        } else {
+            collapseWork?.cancel()
+            collapseWork = nil
+        }
         if mode != .peek {
             peekWork?.cancel()
             peekWork = nil
@@ -974,6 +1012,8 @@ final class IslandController: NSObject {
         ui.frozen = nil
         targetUnderPointer = nil
         targetChangedAt = nil
+        changeAnchor = nil
+        lastScrollAt = nil
         ui.targets = []
         ui.listRegion = nil
         ui.nativeRegions = []
@@ -1140,7 +1180,10 @@ final class IslandController: NSObject {
     private func presentPeek(_ s: AgentSession, at t: TimeInterval) {
         let duration = PeekClock.duration(for: s.phase)
         // Another session's row now sits under a pointer that may be resting on the peek.
-        if ui.mode == .peek, let shownID = ui.peekID, shownID != s.id { targetChangedAt = t }
+        if ui.mode == .peek, let shownID = ui.peekID, shownID != s.id {
+            targetChangedAt = t
+            changeAnchor = lastPointer
+        }
         ui.peekID = s.id
         // The series start only ever stays or is set; a stale alert must not pull it earlier.
         ui.peekSince = ui.peekSince ?? s.phaseSince
@@ -1203,7 +1246,7 @@ final class IslandController: NSObject {
         clearJumpRecovery()
         preserveFinderOnResign = preserveEditor && ui.finderOpen
         if preserveEditor {
-            collapseWork?.cancel()
+            cancelCollapse()
             leaveHeld = true
         } else {
             set(.collapsed)
@@ -1779,7 +1822,7 @@ final class IslandController: NSObject {
         preserveFinderOnResign = false
         if open {
             ensureKeyForTyping()
-            collapseWork?.cancel()
+            cancelCollapse()
         } else {
             panel?.makeFirstResponder(nil)
         }

@@ -92,6 +92,9 @@ enum CodexTerminals {
         /// TUIs that are pinned to a newer thread than this one. The old id can still sit in such a
         /// TUI's argv (`/new` or `/resume` inside it keeps it), but the TUI no longer shows this thread.
         var movedOn: Set<Identity> = []
+        /// TUIs pinned to some other live thread. One that names another thread in its argv and is
+        /// pinned there is that thread's own, so it casts no doubt on a plain TUI beside it.
+        var occupied: Set<Identity> = []
         /// Whether the lone-TUI guess may name `loneTUI`. False once the store holds a record of the
         /// one TUI that was alone in the thread's directory when the thread was last seen there, and
         /// the TUI now alone is another: that one is a stranger that arrived after the thread's own closed.
@@ -119,9 +122,12 @@ enum CodexTerminals {
             return match.cwd.isEmpty ? .ambiguous(1) : .found(terminal(of: match, sources: sources), evidence: .window)
         }
         guard session.originator != nil else { return .unjudged }
-        // Alone means no other TUI here: one that names another thread may be this thread's own,
-        // moved on by /new or the picker, so the plain TUI beside it is not evidence of anything.
-        if nearby.count == 1, let match = candidates.first, !match.cwd.isEmpty, hints.allowsLone(match.identity) {
+        // Alone means no other TUI here that could be this thread's: one that names another thread may
+        // be this thread's own, moved on by /new or the picker, so the plain TUI beside it is not
+        // evidence of anything. Unless that TUI is known to hold the other thread.
+        let rivals = nearby.filter { !(namesAnotherThread(than: id, in: $0) && hints.occupied.contains($0.identity)) }
+        if rivals.count == 1, let match = rivals.first, !namesAnotherThread(than: id, in: match), !match.cwd.isEmpty,
+           hints.allowsLone(match.identity) {
             return .found(terminal(of: match, sources: sources), evidence: .lone)
         }
         // A TUI started on another thread could have moved on through /new or the resume picker.

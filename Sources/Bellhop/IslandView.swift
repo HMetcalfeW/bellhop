@@ -768,12 +768,19 @@ struct RowLabels {
         return result
     }
 
-    /// First four characters of the id, longer only until the folder's other sessions differ.
-    private static func idSuffix(_ s: AgentSession, in group: [AgentSession]) -> String {
+    /// The longest an id tag gets, so a row's label stays short.
+    static let idTagLimit = 6
+
+    /// Four characters of the id, longer (to `idTagLimit`) only until the folder's other sessions differ.
+    /// A UUIDv7 (a Codex thread) starts with its creation time, which siblings made together share, so
+    /// its tag is the end of the id; any other id is told by its start.
+    static func idSuffix(_ s: AgentSession, in group: [AgentSession]) -> String {
+        let fromEnd = CodexTerminals.creationTime(ofThread: s.id.lowercased()) != nil
+        func tag(_ id: String, _ n: Int) -> Substring { fromEnd ? id.suffix(n) : id.prefix(n) }
         var n = 4
         let others = group.filter { $0.id != s.id }
-        while n < s.id.count, others.contains(where: { $0.id.prefix(n) == s.id.prefix(n) }) { n += 1 }
-        return String(s.id.prefix(n))
+        while n < min(s.id.count, idTagLimit), others.contains(where: { tag($0.id, n) == tag(s.id, n) }) { n += 1 }
+        return String(tag(s.id, n))
     }
 }
 

@@ -108,6 +108,15 @@ import Testing
                 "a row that just moved is still held back")
     }
 
+    @Test func aClickThatArrivedWithTheMovedPointerIgnoresAStaleHighlight() {
+        var i = input(row, highlighted: .jump("b"))
+        #expect(InteractionPolicy.click(i) == .none)
+        i.pointerMoved = true
+        #expect(InteractionPolicy.click(i) == .perform(row), "the pointer only just got here: the highlight is old, not wrong")
+        i.sinceTargetChange = 0.1
+        #expect(InteractionPolicy.click(i) == .none, "rows that moved under a resting pointer still hold the click back")
+    }
+
     @Test func theOpenGuardStillAppliesFirst() {
         #expect(InteractionPolicy.click(input(row, sinceOpen: 0.1)) == .none)
     }
@@ -312,6 +321,63 @@ import Testing
         #expect(abs(Self.middle(rig, "b").y - b.y) < 2)
     }
 
+    @Test func aClickWithNoMouseMovedBeforeItLandsOnTheRowUnderThePointer() async {
+        let rig = Rig()
+        let a = Self.middle(rig, "a")
+        let b = Self.middle(rig, "b")
+        rig.point(a.x, a.y)
+        rig.clock.value = 200
+        // The pointer jumps to b and clicks with no mouse-moved event between: the highlight is still on a.
+        rig.pointer.value = NSPoint(x: rig.panel.frame.minX + b.x, y: rig.panel.frame.maxY - b.y)
+        #expect(rig.ui.hovered == .jump("a"))
+        rig.click(b.x, b.y, at: 200)
+        await rig.turn()
+        #expect(rig.jumps.value == ["b"])
+    }
+
+    @Test func rowsThatMovedWithAScrollAreNotHeldBack() async {
+        let rig = Rig()
+        let a = Self.middle(rig, "a")
+        rig.point(a.x, a.y)
+        rig.clock.value = 300
+        rig.controller.noteScroll()
+        rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))  // stands in for the list moving
+        await rig.settleHops { rig.ui.hovered == .jump("b") }
+        rig.clock.value = 300.05
+        rig.click(a.x, a.y, at: 300.05)
+        await rig.turn()
+        #expect(rig.jumps.value == ["b"], "the highlight followed the scroll, so the click lands on what is highlighted")
+    }
+
+    @Test func movingThePointerAfterRowsMovedClearsTheHoldBack() async {
+        let rig = Rig()
+        let a = Self.middle(rig, "a")
+        rig.point(a.x, a.y)
+        rig.clock.value = 400
+        rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))
+        await rig.settleHops { rig.ui.hovered == .jump("b") }
+        rig.clock.value = 400.05
+        rig.point(a.x + 6, a.y)  // the owner re-aims, still on the row that is now there
+        rig.clock.value = 400.1
+        rig.click(a.x + 6, a.y, at: 400.1)
+        await rig.turn()
+        #expect(rig.jumps.value == ["b"])
+    }
+
+    @Test func aPointerJitterBelowTwoPointsDoesNotClearTheHoldBack() async {
+        let rig = Rig()
+        let a = Self.middle(rig, "a")
+        rig.point(a.x, a.y)
+        rig.clock.value = 500
+        rig.store.ingest(envelope("SessionEnd", session: "a", ts: 30))
+        await rig.settleHops { rig.ui.hovered == .jump("b") }
+        rig.point(a.x + 1, a.y)
+        rig.clock.value = 500.1
+        rig.click(a.x + 1, a.y, at: 500.1)
+        await rig.turn()
+        #expect(rig.jumps.value.isEmpty)
+    }
+
     @Test func movingThePointerOntoARowDoesNotDelayTheClick() async {
         let rig = Rig()
         let a = Self.middle(rig, "a")
@@ -379,6 +445,32 @@ import Testing
         #expect(rig.ui.frozen == nil)
     }
 
+    @Test func openingTheFinderWithThePointerOutsideReleasesTheFreeze() {
+        let rig = Rig()
+        rig.point(rig.centre, 100)
+        #expect(rig.ui.frozen != nil)
+        rig.point(nil)
+        #expect(rig.ui.frozen != nil, "held through the leave delay")
+        rig.panel.keyAllowed = true
+        rig.controller.key(keyCode: 3, characters: "f", modifiers: [.command])  // find
+        #expect(rig.ui.finderOpen)
+        #expect(rig.ui.frozen == nil, "the leave close was cancelled, so nothing holds the order")
+    }
+
+    @Test func reopeningExpandedWithThePointerOutsideReleasesTheFreeze() {
+        let rig = Rig()
+        rig.point(rig.centre, 100)
+        rig.point(nil)
+        #expect(rig.ui.frozen != nil)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.ui.frozen == nil)
+        // With the pointer inside, a re-open keeps the order.
+        rig.point(rig.centre, 100)
+        #expect(rig.ui.frozen != nil)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.ui.frozen != nil)
+    }
+
     @Test func aFreshOpenFreezesTheOrderAfresh() {
         let rig = Rig()
         rig.point(rig.centre, 100)
@@ -427,6 +519,24 @@ import Testing
         #expect(l.tags == ["a1b2c3": "id a1b2c", "a1b2d4": "id a1b2d"])
         let plain = labels(rows([("f00dbeef", "/w/app", nil, 0), ("c0ffee11", "/w/app", nil, 10)]))
         #expect(plain.tags == ["f00dbeef": "id f00d", "c0ffee11": "id c0ff"])
+    }
+
+    @Test func aCodexThreadsTagIsTheEndOfItsIdBecauseTheStartIsATimestamp() {
+        // Two threads made a second apart share their first characters; the tag is read from the end.
+        let a = "019a4f00-2c1d-7000-8000-0000000007a1", b = "019a4f00-2c1e-7000-8000-0000000007b2"
+        let l = labels(rows([(a, "/w/app", nil, 0), (b, "/w/app", nil, 10)]))
+        #expect(l.tags == [a: "id 07a1", b: "id 07b2"])
+        // From the start they would both read "id 019a" and tell nothing.
+        #expect(String(a.prefix(4)) == String(b.prefix(4)))
+    }
+
+    @Test func everyIdTagStopsAtSixCharacters() {
+        let ids = ["abcdef01", "abcdef02"]  // share six characters: cannot be told apart within the cap
+        let l = labels(rows([(ids[0], "/w/app", nil, 0), (ids[1], "/w/app", nil, 10)]))
+        #expect(l.tags == [ids[0]: "id abcdef", ids[1]: "id abcdef"])
+        let uuids = ["019a4f00-2c1d-7000-8000-000012345678", "019a4f00-2c1e-7000-8000-ff0012345678"]
+        let u = labels(rows([(uuids[0], "/w/app", nil, 0), (uuids[1], "/w/app", nil, 10)]))
+        #expect(u.tags.values.allSatisfy { $0.count <= "id ".count + RowLabels.idTagLimit })
     }
 
     @Test func aRowWithNoKnownStartShowsAShortId() {

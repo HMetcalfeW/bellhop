@@ -298,6 +298,35 @@ private func codexEvent(_ name: String, _ id: String, ts: Double) -> [String: An
         #expect(st2.jumpHints(for: try #require(st2.sessions[loneID])).loneTUI == table2.procs?.first?.identity)
     }
 
+    @Test func aRowNoSweepHasJudgedYetKeepsTheOldLoneBehaviour() throws {
+        let table = Table()
+        table.procs = [tui(600, start: at(-100))]
+        let st = codexStore(table)
+        st.ingest(codexEvent("UserPromptSubmit", loneID, ts: 1))
+        let before = st.jumpHints(for: try #require(st.sessions[loneID]))
+        #expect(!before.restrictLone, "a click before the first sweep has nothing to judge by")
+        st.sweepCodexTerminals(now: at(2))
+        let after = st.jumpHints(for: try #require(st.sessions[loneID]))
+        #expect(after.restrictLone && after.loneTUI != nil)
+    }
+
+    @Test func aSweptRowWithNoLoneTUIRecordedIsExplicitlyRestricted() throws {
+        let table = Table()
+        table.procs = []
+        let st = codexStore(table)
+        st.ingest(codexEvent("UserPromptSubmit", loneID, ts: 1))
+        st.sweepCodexTerminals(now: at(2))
+        let hints = st.jumpHints(for: try #require(st.sessions[loneID]))
+        #expect(hints.restrictLone && hints.loneTUI == nil)
+    }
+
+    @Test func theTUIsPinnedToOtherThreadsAreOccupied() throws {
+        let (st, x) = moved()
+        #expect(try st.jumpHints(for: #require(st.sessions[newer])).occupied.contains(x.identity),
+                "the older thread is pinned to it by its argv")
+        #expect(st.jumpHints(forThread: "no-such-thread", activeAt: .distantFuture).occupied.contains(x.identity))
+    }
+
     @Test func aPinnedRowIsNotRestrictedAndAnUnknownThreadHasNoHints() throws {
         let id = thread(at: t0, 4)
         let mine = tui(500, start: at(-3))  // inside the creation window: pinned
@@ -307,6 +336,7 @@ private func codexEvent(_ name: String, _ id: String, ts: Double) -> [String: An
         st.ingest(codexEvent("UserPromptSubmit", id, ts: 0.5))
         st.sweepCodexTerminals(now: at(2))
         #expect(try st.jumpHints(for: #require(st.sessions[id])) == CodexTerminals.JumpHints())
-        #expect(st.jumpHints(forThread: "not-a-row", activeAt: .distantFuture) == CodexTerminals.JumpHints())
+        let unknown = st.jumpHints(forThread: "not-a-row", activeAt: .distantFuture)
+        #expect(unknown.movedOn.isEmpty && !unknown.restrictLone && unknown.loneTUI == nil)
     }
 }

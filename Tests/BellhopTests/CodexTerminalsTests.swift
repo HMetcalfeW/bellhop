@@ -25,6 +25,13 @@ private func jumpFixtureSession(threadID: String = threadB, cwd: String = "/work
     return session
 }
 
+private extension CodexTerminals.JumpMatch {
+    var foundPID: Int32? {
+        guard case .found(let terminal, _) = self else { return nil }
+        return terminal.pid
+    }
+}
+
 private func terminalFrom(_ match: CodexTerminals.JumpMatch) -> CodexTerminals.Terminal? {
     guard case .found(let terminal, _) = match else { return nil }
     return terminal
@@ -107,6 +114,14 @@ private func uuid7(at date: Date) -> String {
         #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: [other, plain]) == nil)
         #expect(CodexTerminals.jumpMatch(for: jumpFixtureSession(), sources: codexProcessFixture([other, plain])) == .ambiguous(2))
         #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: [other]) == nil)
+        // Unless that TUI is known to hold the other thread: it is A's, not B's moved-on TUI.
+        let held = CodexTerminals.JumpHints(occupied: [other.identity])
+        #expect(CodexTerminals.jumpMatch(for: jumpFixtureSession(), hints: held,
+                                         sources: codexProcessFixture([other, plain])).foundPID == 21)
+        // Occupied but a TUI that does not name another thread is no help: it may be B's own.
+        let both = CodexTerminals.JumpHints(occupied: [plain.identity])
+        #expect(CodexTerminals.jumpMatch(for: jumpFixtureSession(), hints: both,
+                                         sources: codexProcessFixture([other, plain])) == .ambiguous(2))
         // A TUI named for another thread in another directory is no such doubt.
         let elsewhere = tui(22, tty: "ttys005", start: -1, cwd: "/elsewhere", argv: ["codex", "resume", threadA])
         #expect(liveTerminal(threadID: threadB, cwd: "/work/app", from: [elsewhere, plain])?.pid == 21)
