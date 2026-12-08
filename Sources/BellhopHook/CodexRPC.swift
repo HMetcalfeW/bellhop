@@ -175,7 +175,34 @@ final class CodexRPC {
         }
     }
 
+    /// Every model `model/list` returns for the signed-in account, following `nextCursor`. Hidden
+    /// models are not asked for. A server that keeps paging past `maxModelPages` is malformed.
+    static let maxModelPages = 10
+
+    func listModels() throws -> [[String: Any]] {
+        var models: [[String: Any]] = []
+        var cursor: String?
+        for _ in 0..<Self.maxModelPages {
+            var params: [String: Any] = ["limit": 100, "includeHidden": false]
+            if let cursor { params["cursor"] = cursor }
+            let result = try call("model/list", params)
+            guard let page = result["data"] as? [[String: Any]] else { throw CodexRPCError.malformed("model/list") }
+            models += page
+            guard let next = result["nextCursor"] as? String, !next.isEmpty else { return models }
+            cursor = next
+        }
+        throw CodexRPCError.malformed("model/list paged past \(Self.maxModelPages) pages")
+    }
+
     // MARK: Whole operations
+
+    /// The account's models, within `overall` seconds for the whole exchange.
+    static func modelList(codex: URL, home: URL, overall: TimeInterval) throws -> [[String: Any]] {
+        let rpc = try CodexRPC(codex: codex, home: home, overall: overall)
+        defer { rpc.close() }
+        try rpc.handshake()
+        return try rpc.listModels()
+    }
 
     /// Bellhop's hooks as Codex sees them, with their trust status (`bare`: the 0.1.0 form instead).
     static func ourHooks(codex: URL, home: URL, bare: Bool = false) throws -> [CodexHook] {
