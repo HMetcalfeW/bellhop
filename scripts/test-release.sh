@@ -39,7 +39,13 @@ real_lipo=1
 for arch in arm64 x86_64; do
   mkdir -p "$thin/$arch"
   for executable in Bellhop bellhop-hook; do
-    if ! clang -arch "$arch" -o "$thin/$arch/$executable" "$test_dir/tiny.c" > /dev/null 2>&1; then
+    # The rpaths SwiftPM leaves: the OS runtime, the binary's own directory, two absolute toolchain
+    # directories (not the OS runtime) and the app's Frameworks directory.
+    if ! clang -arch "$arch" -o "$thin/$arch/$executable" "$test_dir/tiny.c" \
+        -Wl,-rpath,/usr/lib/swift -Wl,-rpath,@loader_path \
+        -Wl,-rpath,/Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx \
+        -Wl,-rpath,/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx \
+        -Wl,-rpath,@executable_path/../Frameworks > /dev/null 2>&1; then
       echo "SKIP real-lipo: $arch compile unavailable"
       real_lipo=0
       break 2
@@ -69,12 +75,33 @@ for link in Sparkle Autoupdate Updater.app XPCServices Resources Headers; do
 done
 
 # The release subprocess can only find these tools. Archive and plist operations are real.
-for tool in bash cat chmod cp ln mkdir rm; do
+for tool in bash cat chmod cp ln mkdir mv rm; do
   ln -s "/bin/$tool" "$tools/$tool"
 done
-for tool in cmp dirname ditto mktemp plutil readlink shasum; do
+for tool in awk cmp dirname mktemp plutil readlink shasum; do
   ln -s "/usr/bin/$tool" "$tools/$tool"
 done
+# The real ditto, except that it can fail, and that an archive extracted for the final checks can
+# lose what a broken ZIP round trip would lose.
+cat > "$tools/ditto" <<'DITTO'
+#!/bin/bash
+set -euo pipefail
+[ "${RELEASE_TEST_MODE:-}" != ditto-fails ] || { echo 'Fixture ditto failed.' >&2; exit 1; }
+/usr/bin/ditto "$@"
+if [ "${1:-}" = -x ] && [ "${2:-}" = -k ] && [ "${4:-}" != "${4%/extracted}" ]; then
+  extracted_app="$4/Bellhop.app"
+  case "$RELEASE_TEST_MODE" in
+    extract-loses-feed) plutil -remove SUFeedURL "$extracted_app/Contents/Info.plist" ;;
+    extract-loses-symlink)
+      rm "$extracted_app/Contents/Frameworks/Sparkle.framework/Versions/Current"
+      cp -R "$extracted_app/Contents/Frameworks/Sparkle.framework/Versions/B" \
+        "$extracted_app/Contents/Frameworks/Sparkle.framework/Versions/Current"
+      ;;
+    extract-loses-license) rm "$extracted_app/Contents/Resources/Sparkle-LICENSE.txt" ;;
+  esac
+fi
+DITTO
+chmod +x "$tools/ditto"
 ln -s "$(command -v git)" "$tools/git"
 
 cat > "$tools/fixture-tool" <<'STUB'
@@ -165,6 +192,36 @@ case "$tool" in
         fi
         if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
           exec /usr/bin/xcrun "$@"
+        fi
+        ;;
+      'otool -l')
+        [ "$#" -eq 3 ] && [ -f "$3" ] || { echo 'Fixture expected otool -l FILE.' >&2; exit 1; }
+        if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
+          exec /usr/bin/xcrun "$@"
+        fi
+        # Real otool -l layout, with the rpaths SwiftPM leaves behind and a dylib entry that is not one.
+        printf '%s\n' 'Load command 14' '          cmd LC_LOAD_DYLIB' '      cmdsize 56' \
+          '         name /usr/lib/libSystem.B.dylib (offset 24)' \
+          'Load command 15' '          cmd LC_RPATH' '      cmdsize 32' '         path /usr/lib/swift (offset 12)' \
+          'Load command 16' '          cmd LC_RPATH' '      cmdsize 32' '         path @loader_path (offset 12)' \
+          'Load command 17' '          cmd LC_RPATH' '      cmdsize 80' \
+          '         path /Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx (offset 12)' \
+          'Load command 18' '          cmd LC_RPATH' '      cmdsize 80' \
+          '         path /Applications/Xcode.app/usr/lib/swift/macosx (offset 12)' \
+          'Load command 19' '          cmd LC_RPATH' '      cmdsize 56' \
+          '         path @executable_path/../Frameworks (offset 12)'
+        ;;
+      'install_name_tool -delete_rpath')
+        if [ "$#" -ne 4 ] || [ ! -f "$4" ]; then
+          echo 'Fixture expected install_name_tool -delete_rpath RPATH FILE.' >&2
+          exit 1
+        fi
+        if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
+          exec /usr/bin/xcrun "$@"
+        fi
+        if [ "$RELEASE_TEST_MODE" = rpath-delete-fails ]; then
+          echo 'Fixture rpath deletion failed.' >&2
+          exit 1
         fi
         ;;
       'notarytool submit')
@@ -400,6 +457,9 @@ diff -u - "$case_dir/trace" <<TRACE || fail 'release command sequence or argumen
 <xcrun><lipo><$uf/Versions/B/Updater.app/Contents/MacOS/Updater><-verify_arch><arm64><x86_64>
 <xcrun><lipo><$uf/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer><-verify_arch><arm64><x86_64>
 <xcrun><lipo><$uf/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader><-verify_arch><arm64><x86_64>
+<xcrun><otool><-l><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
+<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
+<xcrun><install_name_tool><-delete_rpath></Applications/Xcode.app/usr/lib/swift/macosx><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
 ${sign}<$sf/Versions/B/XPCServices/Installer.xpc>
 ${sign}<--preserve-metadata=entitlements><$sf/Versions/B/XPCServices/Downloader.xpc>
 ${sign}<$sf/Versions/B/Autoupdate>
@@ -471,6 +531,24 @@ if [ "$real_lipo" = 1 ]; then
     [[ " $archs " == *' arm64 '* && " $archs " == *' x86_64 '* ]] ||
       fail "$executable is not universal: $archs"
     xcrun lipo "$universal" -verify_arch arm64 x86_64 || fail "$executable failed real lipo -verify_arch"
+  done
+  # SwiftPM's absolute toolchain rpaths are gone from every slice, and the app's Frameworks directory stays.
+  for arch in arm64 x86_64; do
+    rpaths="$(xcrun otool -arch "$arch" -l "$fixture/unpacked/Bellhop.app/Contents/MacOS/Bellhop" |
+      awk '$1 == "cmd" { r = ($2 == "LC_RPATH") } r && $1 == "path" { print $2 }')"
+    case "
+$rpaths
+" in *'
+@executable_path/../Frameworks
+'*) ;; *) fail "$arch: the Frameworks rpath is missing: $rpaths" ;; esac
+    case "
+$rpaths
+" in *'
+/usr/lib/swift
+'*) ;; *) fail "$arch: the OS Swift runtime rpath was removed: $rpaths" ;; esac
+    while IFS= read -r rpath; do
+      case "$rpath" in /usr/lib/swift) ;; /*) fail "$arch: an absolute toolchain rpath survived: $rpath" ;; esac
+    done <<< "$rpaths"
   done
   for rel in "${sparkle_rel[@]}"; do
     xcrun lipo "$fixture/unpacked/Bellhop.app/Contents/Frameworks/Sparkle.framework/Versions/B/$rel" \
@@ -571,6 +649,32 @@ fi
 grep -Fq 'Sparkle.framework' "$case_dir/output.log" || fail 'assemble-app.sh did not name the missing framework'
 [ ! -e "$case_dir/Bellhop.app" ] || fail 'assemble-app.sh left a half-built app'
 
+# A step that fails midway leaves neither the app nor its work directory.
+new_case assemble-ditto-fails
+mkdir "$case_dir/bin"
+: > "$case_dir/bin/Bellhop"
+: > "$case_dir/bin/bellhop-hook"
+cp -R "$sparkle_fixture" "$case_dir/bin/Sparkle.framework"
+if env -i PATH="$tools" RELEASE_TEST_MODE=ditto-fails RELEASE_TEST_TRACE="$case_dir/trace" \
+    RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+    "$case_dir/bin" "$case_dir/out/Bellhop.app" > "$case_dir/output.log" 2>&1; then
+  fail 'assemble-app.sh succeeded although ditto failed'
+fi
+grep -Fq 'Fixture ditto failed.' "$case_dir/output.log" || fail 'assemble-app.sh hid the ditto failure'
+[ -z "$(ls -A "$case_dir/out")" ] || fail 'a failed assembly left files beside the app path'
+
+# An app that already exists is refused and left alone.
+new_case app-exists
+mkdir -p "$case_dir/bin" "$case_dir/Bellhop.app"
+: > "$case_dir/Bellhop.app/keep"
+cp -R "$sparkle_fixture" "$case_dir/bin/Sparkle.framework"
+if env -i PATH="$tools" RELEASE_TEST_MODE=app-exists RELEASE_TEST_TRACE="$case_dir/trace" \
+    RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+    "$case_dir/bin" "$case_dir/Bellhop.app" > "$case_dir/output.log" 2>&1; then
+  fail 'assemble-app.sh replaced an existing app'
+fi
+[ -e "$case_dir/Bellhop.app/keep" ] && [ ! -e "$case_dir/Bellhop.app.partial" ] || fail 'a refused assembly changed the disk'
+
 new_case early-collision
 mkdir -p "$(dirname "$archive")"
 printf 'existing archive\n' > "$archive"
@@ -588,12 +692,18 @@ cmp -s "$checksum" <(printf 'existing checksum\n') || fail 'existing checksum ch
 assert_release_entries 1
 
 for failure in signing-fails nested-signing-fails verify-fails verify-nested-fails verify-extracted-fails \
-  verify-nested-extracted-fails no-framework incomplete-framework notarization-fails rejected missing-status \
+  verify-nested-extracted-fails no-framework incomplete-framework rpath-delete-fails ditto-fails \
+  extract-loses-feed extract-loses-symlink extract-loses-license notarization-fails rejected missing-status \
   malformed-status stapling-fails gatekeeper-fails; do
   new_case "$failure"
   case "$failure" in
     signing-fails) diagnostic='Fixture signing failed.' ;;
     nested-signing-fails) diagnostic='Fixture nested signing failed.' ;;
+    rpath-delete-fails) diagnostic='Fixture rpath deletion failed.' ;;
+    ditto-fails) diagnostic='Fixture ditto failed.' ;;
+    extract-loses-feed) diagnostic='The archived app lacks the update feed URL.' ;;
+    extract-loses-symlink) diagnostic='The archive lost the Sparkle.framework/Versions/Current symlink.' ;;
+    extract-loses-license) diagnostic="The archived app lacks Sparkle's licence." ;;
     no-framework) diagnostic='Sparkle.framework is missing from the build products' ;;
     incomplete-framework) diagnostic='Sparkle.framework is incomplete: missing Sparkle.framework/Versions/B/XPCServices/Installer.xpc' ;;
     verify-fails|verify-nested-fails|verify-extracted-fails|verify-nested-extracted-fails)
@@ -620,6 +730,13 @@ for failure in signing-fails nested-signing-fails verify-fails verify-nested-fai
       ;;
     no-framework|incomplete-framework)
       grep -Fq '<codesign>' "$case_dir/trace" && fail 'signed a bundle with no complete framework'
+      ;;
+    rpath-delete-fails|ditto-fails)
+      grep -Fq '<codesign>' "$case_dir/trace" && fail 'signed an app that failed to assemble'
+      ;;
+    extract-loses-*)
+      grep -Fq '<spctl>' "$case_dir/trace" && fail 'assessed with Gatekeeper after the final archive check failed'
+      grep -Fq '<stapler><validate><STAGE/extracted' "$case_dir/trace" && fail 'validated a staple on an archive that failed its check'
       ;;
   esac
   case "$failure" in
