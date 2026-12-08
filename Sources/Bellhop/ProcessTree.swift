@@ -196,49 +196,68 @@ enum ShellLiveness {
         return prefix.trimmingCharacters(in: .whitespaces).count < minProbe ? nil : prefix
     }
 
-    /// The first line of the command Claude Code runs a Bash command as: the text between `eval '`
-    /// and `' < /dev/null` in its wrapper shell, unquoted. Nil for any other process. The wrapper
-    /// sources a file from Claude's `shell-snapshots` folder, which is what tells it apart from a
-    /// shell the command itself started. One line, like `AgentSession.summarize`, so it compares
-    /// equal to the command a hook announced.
-    static func claudeCommand(_ commandLine: String) -> String? {
+    /// A subagent that may have launched a shell nobody announced. `startedAt` only when known for certain.
+    struct Owner: Equatable {
+        var id: String
+        var startedAt: Date?
+    }
+
+    /// The one owner that could have launched a process started at `startedAt` (nil: unknown), else
+    /// nil. An agent that started after the process cannot have launched it, and a guess between two
+    /// candidates would be a coin toss.
+    static func owner(among owners: [Owner], startedAt: Date?) -> String? {
+        let eligible = owners.filter { owner in
+            guard let started = startedAt, let agentStart = owner.startedAt else { return true }
+            return agentStart <= started
+        }
+        return eligible.count == 1 ? eligible.first?.id : nil
+    }
+
+    static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// The whole command Claude Code runs a Bash command as: the text between `eval '` and
+    /// `' < /dev/null` in its wrapper shell, unquoted. Nil for any other process. The wrapper sources
+    /// a file from Claude's `shell-snapshots` folder, which is what tells it apart from a shell the
+    /// command itself started.
+    static func claudeScript(_ commandLine: String) -> String? {
         guard commandLine.contains("/shell-snapshots/snapshot-"),
               let open = commandLine.range(of: "eval '"),
               let close = commandLine.range(of: "' < /dev/null", options: .backwards),
               open.upperBound <= close.lowerBound else { return nil }
         let quoted = commandLine[open.upperBound..<close.lowerBound]
-        let text = quoted.replacingOccurrences(of: "'\"'\"'", with: "'").replacingOccurrences(of: "'\\''", with: "'")
-        return text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init)
+        let text = trimmed(quoted.replacingOccurrences(of: "'\"'\"'", with: "'").replacingOccurrences(of: "'\\''", with: "'"))
+        return text.isEmpty ? nil : text
     }
 
-    /// Whether `commandLine` (a process's argv) runs `shell`: its Claude command is the shell's
-    /// command exactly, which works for any text, or failing that, the shell's probe appears in it.
+    /// The first line of `claudeScript`, as `AgentSession.summarize` shows a command.
+    static func claudeCommand(_ commandLine: String) -> String? {
+        claudeScript(commandLine)?.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init)
+    }
+
+    /// Whether `commandLine` (a process's argv) runs `shell`. A Claude command shell runs it only when
+    /// its whole script is the shell's (`matchText`), whatever the text; any other process, when the
+    /// shell's probe appears in it.
     static func runs(_ shell: BackgroundShell, _ commandLine: String) -> Bool {
-        if !shell.command.isEmpty, claudeCommand(commandLine) == shell.command { return true }
+        if let script = claudeScript(commandLine) { return script == shell.matchText }
         return probe(shell.command).map { commandLine.contains($0) } == true
     }
 
-    /// Two entries for one command: the same text, or the same probe.
-    static func same(_ a: BackgroundShell, _ b: BackgroundShell) -> Bool {
-        if a.command == b.command { return true }
-        guard let p = probe(a.command) else { return false }
-        return p == probe(b.command)
-    }
-
     /// Background shells found running that no hook announced: a turn ended, so a Claude command
-    /// shell still under the session is background work. Only one started within `within` of
-    /// `now` and that no `known` shell already covers. Each is put down to `owner` (a subagent id,
-    /// nil for the main thread) and holds only with one.
-    static func discover(_ processes: [ProcessTree.Descendant], known: [BackgroundShell], owner: String?,
-                         now: Date, within: TimeInterval) -> [BackgroundShell] {
+    /// shell still under the session is background work, unless it is a subagent's current
+    /// `foreground` command. Only one started within `within` of `now` and that no `known` shell
+    /// already covers. Each is put down to its `owner(among:startedAt:)`, and holds only with one.
+    static func discover(_ processes: [ProcessTree.Descendant], known: [BackgroundShell], owners: [Owner],
+                         foreground: Set<String> = [], now: Date, within: TimeInterval) -> [BackgroundShell] {
         var found: [BackgroundShell] = []
         for process in processes.sorted(by: { $0.started < $1.started }) {
             guard now.timeIntervalSince(process.started) <= within,
-                  let command = claudeCommand(process.command) else { continue }
+                  let script = claudeScript(process.command), let command = claudeCommand(process.command),
+                  !foreground.contains(command) else { continue }
             // A subshell the command forks carries the same argv, so one command is one shell.
             guard !(known + found).contains(where: { runs($0, process.command) }) else { continue }
-            found.append(BackgroundShell(id: "pid:\(process.pid)", command: command, startedAt: process.started,
-                                         agentID: owner, discovered: true, holds: owner != nil))
+            let owner = owner(among: owners, startedAt: process.started)
+            found.append(BackgroundShell(id: "pid:\(process.pid)", command: command, script: script,
+                                         startedAt: process.started, agentID: owner, discovered: true, holds: owner != nil))
         }
         return found
     }

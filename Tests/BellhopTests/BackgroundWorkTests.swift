@@ -49,6 +49,8 @@ private func process(_ command: String, started: Double, pid: Int32 = 7000) -> P
 
 private let suite = "go test -race -count=1 ./hack/..."
 
+private let a1 = ShellLiveness.Owner(id: "a1", startedAt: nil)
+
 private final class Rig {
     let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
     var moves: [(Phase, Phase)] = []
@@ -321,6 +323,78 @@ private final class Rig {
         #expect(rig.session == nil)
     }
 
+    // MARK: An agent's foreground command is not background work
+
+    /// The review's repro: a background agent runs `go build` in the foreground after the main turn ended.
+    @Test func anAgentsForegroundCommandIsNotAdoptedAndItsStopIsPrompt() {
+        let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
+        rig.send("PreToolUse", at: 2, agentCall("toolu_a", "WP1"))
+        rig.send("SubagentStart", at: 3, agent("a1"))
+        rig.send("Stop", at: 4, stop([agentTask("a1")]))
+        let build = ["agent_id": "a1", "agent_type": "builder", "tool_name": "Bash", "tool_use_id": "toolu_b",
+                     "tool_input": ["command": "go build ./...", "description": "Build"]] as [String: Any]
+        rig.send("PreToolUse", at: 7, build)
+        rig.running = [process("go build ./...", started: 7, pid: 7100)]
+        rig.prune(at: 8)
+        #expect(rig.session?.shells.isEmpty == true, "its current foreground command")
+        rig.running = []
+        rig.send("PostToolUse", at: 9, build)
+        rig.send("SubagentStop", at: 10, agent("a1"))
+        #expect(rig.phase == .yourTurn)
+        rig.prune(at: 12, times: 2)
+        rig.prune(at: 200)
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.finished == 1)
+    }
+
+    @Test func aFoundCommandItsAgentsStopDoesNotListEndsWithTheStop() {
+        let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
+        rig.send("SubagentStart", at: 3, agent("a1"))
+        rig.send("Stop", at: 4, stop([agentTask("a1")]))
+        // A foreground command whose PreToolUse was missed: it looks like background work.
+        rig.running = [process("go build ./...", started: 7, pid: 7100)]
+        rig.prune(at: 8)
+        #expect(rig.session?.shells.first?.agentID == "a1")
+        rig.running = []
+        rig.send("SubagentStop", at: 10, ["agent_id": "a1", "agent_type": "builder", "background_tasks": [agentTask("a1")]])
+        #expect(rig.session?.shells.isEmpty == true)
+        #expect(rig.phase == .yourTurn)
+        rig.prune(at: 12, times: 2)
+        rig.prune(at: 200)
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.finished == 1)
+    }
+
+    @Test func aFoundCommandItsAgentsStopListsIsBackgroundWork() {
+        let rig = Rig()
+        rig.send("SubagentStart", at: 3, agent("a1"))
+        rig.send("Stop", at: 4, stop([agentTask("a1")]))
+        rig.running = [process(suite, started: 7, pid: 7100)]
+        rig.prune(at: 8)
+        rig.send("SubagentStop", at: 10, ["agent_id": "a1", "agent_type": "builder",
+                                          "background_tasks": [shellTask("bq", suite), agentTask("a1")]])
+        #expect(rig.session?.shells.first?.discovered == false)
+        #expect(rig.phase == .working)
+        rig.running = []
+        rig.prune(at: 20, times: 2)
+        #expect(rig.phase == .working, "announced now: its agent may resume")
+        rig.prune(at: 20 + 91)
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.finished == 1)
+    }
+
+    @Test func aFoundCommandOlderThanTheOnlyAgentIsNotItsWork() {
+        let rig = Rig()
+        rig.send("SubagentStart", at: 30, agent("a1"))
+        rig.send("Stop", at: 31, stop([agentTask("a1")]))
+        rig.running = [process(suite, started: 10, pid: 7100)]  // started before a1 existed
+        rig.prune(at: 32)
+        #expect(rig.session?.shells.first?.agentID == nil)
+        #expect(rig.session?.runningShellCount == 0)
+    }
+
     // MARK: Restarts and missed hooks
 
     @Test func aRestartWithARunningAgentPutsTheFoundCommandDownToIt() {
@@ -334,7 +408,9 @@ private final class Rig {
         #expect(rig.session?.shells.first?.agentID == "a1")
         #expect(rig.session?.shells.first?.command == suite)
         #expect(rig.session?.shells.first?.startedAt == at(40))
-        rig.send("SubagentStop", at: 210, agent("a1"))  // waiting on its own background work
+        // Waiting on its own background work: its stop lists the command, so the found shell is background work.
+        rig.send("SubagentStop", at: 210, ["agent_id": "a1", "agent_type": "builder",
+                                           "background_tasks": [shellTask("bq", suite), agentTask("a1")]])
         #expect(rig.phase == .working)
         #expect(rig.session?.subagentActivity == "1 command running")
         rig.running = []
@@ -397,7 +473,8 @@ private final class Rig {
         rig.prune(at: 8)
         #expect(rig.session?.shells.first?.agentID == "a1")
         #expect(rig.moves.count == moved, "finding a command is silent")
-        rig.send("SubagentStop", at: 10, agent("a1"))
+        rig.send("SubagentStop", at: 10, ["agent_id": "a1", "agent_type": "builder",
+                                          "background_tasks": [shellTask("bq", suite), agentTask("a1")]])
         #expect(rig.phase == .working)
         // A later Stop lists it under its task id: the same command, not a second one.
         rig.send("Stop", at: 20, stop([shellTask("b9", suite)]))
@@ -462,7 +539,7 @@ private final class Rig {
 
     @Test func aForkedSubshellIsOneCommand() {
         let forks = [process(suite, started: 5, pid: 1), process(suite, started: 5, pid: 2)]
-        let found = ShellLiveness.discover(forks, known: [], owner: "a1", now: at(10), within: 3600)
+        let found = ShellLiveness.discover(forks, known: [], owners: [a1], now: at(10), within: 3600)
         #expect(found.map(\.id) == ["pid:1"])
         #expect(found.first?.discovered == true)
         #expect(found.first?.holds == true)
@@ -470,28 +547,53 @@ private final class Rig {
 
     @Test func aKnownShellIsNotFoundAgain() {
         let known = [BackgroundShell(id: "toolu_s", command: suite)]
-        #expect(ShellLiveness.discover([process(suite, started: 5)], known: known, owner: nil, now: at(10), within: 3600).isEmpty)
+        #expect(ShellLiveness.discover([process(suite, started: 5)], known: known, owners: [], now: at(10), within: 3600).isEmpty)
     }
 
     @Test func aShortCommandIsFoundAndTrackedByItsText() {
-        let found = ShellLiveness.discover([process("ls", started: 5)], known: [], owner: "a1", now: at(10), within: 3600)
+        let found = ShellLiveness.discover([process("ls", started: 5)], known: [], owners: [a1], now: at(10), within: 3600)
         #expect(found.map(\.command) == ["ls"])
     }
 
-    @Test func aMultiLineCommandKeepsItsFirstLine() {
+    @Test func aMultiLineCommandShowsItsFirstLineAndMatchesWhole() {
         let script = "set -e\ngo test ./...\nmake lint"
         #expect(ShellLiveness.claudeCommand(wrapper(script)) == "set -e")
-        let found = ShellLiveness.discover([process(script, started: 5)], known: [], owner: nil, now: at(10), within: 3600)
+        #expect(ShellLiveness.claudeScript(wrapper(script)) == script)
+        let found = ShellLiveness.discover([process(script, started: 5)], known: [], owners: [], now: at(10), within: 3600)
         #expect(found.map(\.command) == ["set -e"])
-        // The hook announces the same first line, so the two are one shell.
+        #expect(found.first?.script == script)
         var s = AgentSession(id: "m", at: t0)
         s.apply("PreToolUse", backgroundBash(script, id: "toolu_m"), at: at(1))
         #expect(s.shells.map(\.command) == ["set -e"])
         #expect(ShellLiveness.runs(s.shells[0], wrapper(script)))
     }
 
+    @Test func twoScriptsThatShareAFirstLineAreTwoCommands() {
+        let lint = "set -e\nmake lint", tests = "set -e\ngo test ./..."
+        var s = AgentSession(id: "m", at: t0)
+        s.apply("PreToolUse", backgroundBash(lint, id: "toolu_l", agent: "a1"), at: at(1))
+        let shell = s.shells[0]
+        #expect(!ShellLiveness.runs(shell, wrapper(tests)), "the other script running says nothing about this one")
+        let step = ShellLiveness.step(shells: [shell], misses: ["toolu_l": 1], commands: [wrapper(tests)])
+        #expect(step.shells.isEmpty)
+        // Found running, the other script is its own shell, not covered by this one.
+        let found = ShellLiveness.discover([process(tests, started: 2)], known: [shell], owners: [a1], now: at(10), within: 3600)
+        #expect(found.map(\.script) == [tests])
+        // A snapshot listing the other script does not claim this one.
+        s.apply("Stop", stop([shellTask("b2", tests)]), at: at(5))
+        #expect(Set(s.shells.map(\.script)) == [lint, tests])
+    }
+
+    @Test func anAgentThatStartedAfterTheProcessIsNotItsOwner() {
+        let late = ShellLiveness.Owner(id: "a2", startedAt: at(20))
+        #expect(ShellLiveness.owner(among: [late], startedAt: at(10)) == nil)
+        #expect(ShellLiveness.owner(among: [late], startedAt: at(30)) == "a2")
+        #expect(ShellLiveness.owner(among: [late, a1], startedAt: at(10)) == "a1", "the later agent is not a candidate")
+        #expect(ShellLiveness.owner(among: [late, a1], startedAt: at(30)) == nil)
+    }
+
     @Test func aMainThreadCommandIsListedButDoesNotHold() {
-        let found = ShellLiveness.discover([process("npm run dev", started: 5)], known: [], owner: nil, now: at(10), within: 3600)
+        let found = ShellLiveness.discover([process("npm run dev", started: 5)], known: [], owners: [], now: at(10), within: 3600)
         #expect(found.count == 1)
         #expect(found.first?.holds == false)
     }

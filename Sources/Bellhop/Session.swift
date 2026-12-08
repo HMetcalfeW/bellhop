@@ -51,6 +51,9 @@ struct Subagent: Identifiable, Equatable {
     /// Launched in the background, or listed by a `Stop` snapshot (which lists only those).
     /// A foreground subagent ends with the main thread's call, so an interrupt drops it.
     var background = false
+    /// `startedAt` is its `SubagentStart`. Otherwise it is only when Bellhop first heard of it (a tool
+    /// event, a snapshot, a restart), which can be later than the agent really started.
+    var startSeen = false
 
     /// `startedAt` and `lastSeenAt` are timing, not identity: they stay out of equality.
     static func == (a: Subagent, b: Subagent) -> Bool {
@@ -61,12 +64,17 @@ struct Subagent: Identifiable, Equatable {
 /// A background shell, listed while it runs. Finished shells are only observable as absence.
 struct BackgroundShell: Identifiable, Equatable {
     let id: String            // tool_use_id, the task id from a snapshot, or `pid:<n>` when found running
-    var command: String       // first line
+    var command: String       // first line, for the screen
+    /// The whole command as the hook, the snapshot or the process gave it; empty when unknown. Two
+    /// scripts can share a first line (`set -e`, `cd /repo`), so shells are told apart by this.
+    var script = ""
     var startedAt: Date = .distantPast  // event time; a snapshot keeps an earlier time when ids match
     /// The subagent that launched it, nil for the main thread or when unknown. A subagent can end its
     /// turn while its own shell runs ("waiting on its own background work").
     var agentID: String?
-    /// Found in the session's process tree rather than announced by a hook (a missed event, a restart).
+    /// Found in the session's process tree rather than announced as background by a hook or a task
+    /// list (a missed event, a restart). It may be a subagent's foreground command, so its subagent
+    /// stopping ends it (`SubagentStop`) unless that stop lists it as background work.
     var discovered = false
     /// Holds a yielded session at working: only a subagent's shell does (`AgentSession.likelyShellOwner`).
     /// A main-thread shell (a dev server, a watcher) is the main agent handing the turn back with it
@@ -81,6 +89,9 @@ struct BackgroundShell: Identifiable, Equatable {
     /// Kept when a main-thread `Stop` does not list it: launched by a subagent, or found running.
     /// The process check (`ShellLiveness`) still drops it once it ends.
     var outlivesStop: Bool { (agentID != nil || discovered) && !command.isEmpty }
+
+    /// What identifies the command: the whole script when known, else the first line.
+    var matchText: String { ShellLiveness.trimmed(script.isEmpty ? command : script) }
 
     /// `startedAt` is display timing, not identity: it stays out of equality.
     static func == (a: BackgroundShell, b: BackgroundShell) -> Bool {
@@ -283,14 +294,22 @@ struct AgentSession: Identifiable, Equatable {
 
     var canCheckShells: Bool { agent == "claude" && pid > 0 }
 
-    /// The subagent a shell with no known launcher is put down to: the one subagent that could own it,
-    /// running, listed by the last `Stop` (a restart rebuilds subagents from it) or waiting on its own
-    /// background work (it left a shell behind). Nil means the main thread, whose shells never hold, and
-    /// also two or more candidates: a guess between them would be a coin toss.
-    var likelyShellOwner: String? {
-        let candidates = Set(subagents.filter { $0.holds || $0.background }.map(\.id))
-            .union(shells.compactMap(\.agentID))
-        return candidates.count == 1 ? candidates.first : nil
+    /// The subagents a shell with no known launcher could belong to: running, listed by the last
+    /// `Stop` (a restart rebuilds subagents from it) or waiting on its own background work (it left
+    /// a shell behind). The start time only where `SubagentStart` gave it.
+    var shellOwners: [ShellLiveness.Owner] {
+        var owners = subagents.filter { $0.holds || $0.background }
+            .map { ShellLiveness.Owner(id: $0.id, startedAt: $0.startSeen ? $0.startedAt : nil) }
+        for id in shells.compactMap(\.agentID) where !owners.contains(where: { $0.id == id }) {
+            owners.append(ShellLiveness.Owner(id: id, startedAt: nil))
+        }
+        return owners
+    }
+
+    /// Commands subagents are running in the foreground right now (their current Bash call). Under the
+    /// session they look like any other command shell, so they are never taken for background work.
+    var foregroundCommands: Set<String> {
+        Set(subagents.compactMap { $0.holds && $0.tool?.name == "Bash" ? $0.tool?.summary : nil })
     }
 
     /// "2 agents working" or "1 command running" when background work is the only reason the session
@@ -522,6 +541,7 @@ extension AgentSession {
         case "SubagentStop":
             guard let agentID else { break }
             shells.removeAll { $0.agentID == agentID && $0.endedAt != nil }  // it resumed and is done
+            settleDiscoveredShells(of: agentID, listedIn: ev["background_tasks"] as? [[String: Any]] ?? [])
             _ = endSubagent(agentID, at: ts)
 
         case "Notification":
@@ -610,7 +630,8 @@ extension AgentSession {
         let command = Self.summarize("Bash", input)
         let id = (ev["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "cmd:\(command)"
         guard !shells.contains(where: { $0.id == id }) else { return }
-        shells.append(BackgroundShell(id: id, command: command, startedAt: ts, agentID: agentID, holds: agentID != nil))
+        shells.append(BackgroundShell(id: id, command: command, script: input["command"] as? String ?? "", startedAt: ts,
+                                      agentID: agentID, holds: agentID != nil))
     }
 
     /// A foreground call blocks the main thread until its agents finish; a background one returns at once.
@@ -634,10 +655,12 @@ extension AgentSession {
             if subagents[i].description == nil { subagents[i].description = pending?.description }
             subagents[i].lastSeenAt = ts
             subagents[i].holds = true  // its own hook confirms the id
+            subagents[i].startedAt = min(subagents[i].startedAt, ts)
+            subagents[i].startSeen = true
             return
         }
         subagents.insert(Subagent(id: id, type: type, description: pending?.description, startedAt: ts, lastSeenAt: ts,
-                                  background: background), at: 0)
+                                  background: background, startSeen: true), at: 0)
     }
 
     /// Records the tool a subagent ran, creating the subagent when its start was missed.
@@ -905,6 +928,21 @@ extension AgentSession {
         return true
     }
 
+    /// A subagent stopped. Its found shells that its own task list (`SubagentStop.background_tasks`,
+    /// which covers the whole session) names are background work and stay, now announced; the rest
+    /// were its foreground commands, which end with its turn, and go without any grace.
+    private mutating func settleDiscoveredShells(of agentID: String, listedIn tasks: [[String: Any]]) {
+        let listed = Set(tasks.filter { Self.taskKind($0) == .shell }
+            .compactMap { ($0["command"] as? String).map(ShellLiveness.trimmed) })
+        shells = shells.compactMap { shell in
+            guard shell.agentID == agentID, shell.discovered else { return shell }
+            guard listed.contains(shell.matchText) else { return nil }
+            var announced = shell
+            announced.discovered = false
+            return announced
+        }
+    }
+
     /// Replaces the shell list from a process-table check, then shows the result.
     mutating func setShells(_ next: [BackgroundShell], at ts: Date) {
         shells = next
@@ -923,7 +961,7 @@ extension AgentSession {
         var newAgents: [Subagent] = []
         var claimed: Set<String> = []
         let taskIDs = Set(tasks.compactMap { $0["id"] as? String })
-        let owner = likelyShellOwner
+        let owner = ShellLiveness.owner(among: shellOwners, startedAt: nil)
         for t in tasks {
             guard let id = t["id"] as? String, !id.isEmpty else { continue }
             let desc = (t["description"] as? String).map(Self.clean).flatMap { $0.isEmpty ? nil : $0 }
@@ -931,14 +969,17 @@ extension AgentSession {
             case .shell:
                 let command = Self.summarize("Bash", t["command"].map { ["command": $0] } ?? [:])
                 let text = command.isEmpty ? (desc ?? "") : command
+                let script = t["command"] as? String ?? ""
+                let match = ShellLiveness.trimmed(script.isEmpty ? text : script)
                 // Snapshot ids cannot be correlated with tool_use_id, so fall back to the same
                 // command from an earlier entry that no other task has claimed.
                 let earlier = shells.first { $0.id == id }
-                    ?? shells.first { $0.command == text && !claimed.contains($0.id) && !taskIDs.contains($0.id) }
+                    ?? shells.first { $0.matchText == match && !claimed.contains($0.id) && !taskIDs.contains($0.id) }
                 if let earlier { claimed.insert(earlier.id) }
                 // A shell no hook announced has an unknown launcher (see `likelyShellOwner`).
                 let agentID = earlier.map(\.agentID) ?? owner
-                newShells.append(BackgroundShell(id: id, command: text, startedAt: earlier.map { min($0.startedAt, ts) } ?? ts,
+                newShells.append(BackgroundShell(id: id, command: text, script: script.isEmpty ? earlier?.script ?? "" : script,
+                                                 startedAt: earlier.map { min($0.startedAt, ts) } ?? ts,
                                                  agentID: agentID, holds: earlier?.holds ?? (agentID != nil),
                                                  endedAt: earlier?.endedAt))
             case .subagent:
@@ -949,6 +990,7 @@ extension AgentSession {
                     sub.tool = known.tool
                     sub.startedAt = min(known.startedAt, ts)
                     sub.holds = known.holds
+                    sub.startSeen = known.startSeen
                     sub.description = desc ?? known.description
                 }
                 newAgents.append(sub)
@@ -958,7 +1000,7 @@ extension AgentSession {
         }
         // A shell the snapshot does not list ended, unless the main thread's list may not cover it.
         shells = newShells + shells.filter { shell in
-            !claimed.contains(shell.id) && shell.outlivesStop && !newShells.contains { ShellLiveness.same(shell, $0) }
+            !claimed.contains(shell.id) && shell.outlivesStop && !newShells.contains { $0.matchText == shell.matchText }
         }
         if newAgents.isEmpty { resetAttention(at: ts) }
         retainPendingBackgroundAgents(in: &newAgents, at: ts)

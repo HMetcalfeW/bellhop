@@ -702,16 +702,18 @@ final class SessionStore {
         shellMisses[id] = result.misses.isEmpty ? nil : result.misses
         let kept = Set(result.shells.map(\.id))
         let running = Set(s.subagents.filter(\.holds).map(\.id))
+        // Only announced background work makes its subagent resume; a found shell may have been foreground.
         let ended = live.filter { shell in
-            guard !kept.contains(shell.id), shell.holds, let agent = shell.agentID else { return false }
+            guard !kept.contains(shell.id), shell.holds, !shell.discovered, let agent = shell.agentID else { return false }
             return !running.contains(agent)
         }.map { shell -> BackgroundShell in
             var shell = shell
             shell.endedAt = now
             return shell
         }
-        let found = discovering ? ShellLiveness.discover(processes, known: result.shells, owner: s.likelyShellOwner,
-                                                         now: now, within: AgentSession.shellHoldLimit) : []
+        let found = discovering ? ShellLiveness.discover(processes, known: result.shells, owners: s.shellOwners,
+                                                         foreground: s.foregroundCommands, now: now,
+                                                         within: AgentSession.shellHoldLimit) : []
         guard result.shells.count != live.count || !found.isEmpty, var next = sessions[id] else { return }
         next.setShells(s.shells.filter { $0.endedAt != nil } + ended + result.shells + found, at: now)
         sessions[id] = next
