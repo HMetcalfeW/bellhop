@@ -269,6 +269,12 @@ curly quote is not a shell quote, and the card should say so).
 - **An escape is drawn as a chip**, not as plain text: the code in `text2` on a `fillControl`
   cap, the kit's key-cap look. The same characters typed literally in a command stay plain text,
   so the two cannot be confused. VoiceOver reads a chip as "escaped character U+200B".
+  A chip is wider than its text, and the difference is part of the measurement: its width is
+  the width of its code in `ApprovalDetail.font` plus `ApprovalDetail.chipInset` (3 pt) inside
+  the cap and `ApprovalDetail.chipGap` (1 pt) outside it, on each side. `width(of:)` adds them
+  and the view draws with the same two constants, so a row of chips cannot measure as fitting
+  and draw wider. `architect decided`: constants in A1, because the measurement decides
+  `canAllow` and the drawing must not be able to disagree with it.
 - **Every row is forced left to right**, in the measurement and in the view, whatever it holds.
 
 **Wrapped by measured width, with the font that draws it.** `render` lays the runs out with
@@ -330,12 +336,19 @@ it:
    the press all carry that id; the coordinator refuses an id that is not waiting locally.
 5. **For the chord only: the user has acted inside the island since it opened, and the card
    has focus.** Both are checked when the chord arrives.
-   - *An interaction in this open.* One of: the pointer moved inside the island, or a click
-     landed in it; the keyboard moved the highlight (Up, Down, Tab or Shift-Tab); or the user
+   - *An interaction in this open.* One of: the pointer is inside the island at a position
+     **on screen** different from where it was when the island opened, or a click landed in
+     the island; the keyboard moved the highlight (Up, Down, Tab or Shift-Tab); or the user
      moved the VoiceOver cursor onto the card or within it. Opening the island is not one, so
      a hot-key open followed straight away by the chord does nothing, however long the card
-     has been armed. A pointer that was resting where the island opened and has not moved is
-     not one. VoiceOver focus that Bellhop itself placed on the card (5.10) is not one.
+     has been armed. A pointer that has not moved on screen is not one, whatever the island
+     does under it: the island opening, growing, shrinking or moving changes the pointer's
+     position in the island's own coordinates, and that is why the comparison is made in
+     screen coordinates and not with the controller's existing `moved` flag
+     (`IslandController.swift:762-773`), which compares island coordinates and reads "no
+     earlier sample" as a move. VoiceOver focus that Bellhop itself placed on the card (5.10)
+     is not one, and if a move Bellhop asks for can be reported more than once (spike S12),
+     VoiceOver focus is not an interaction at all.
    - *Focus on the card now.* The island's one highlight (`ui.hovered`, which the pointer and
      the keyboard both drive) is on the card or on a control inside it, or the VoiceOver
      cursor is inside the card. A highlight on a session row, a notice or a stub is focus
@@ -472,7 +485,9 @@ shows Repair). Off: save first, so the island stops offering at once, then sync.
 are the ones built for the phone path (K11, F4): a second `PermissionRequest` entry beside the
 fast-path one, `bellhop-hook await` with `timeout` 320 for Claude and `codex-await` with
 `timeout` 140 for Codex, placed last, with Codex's trust step. The fast-path entry keeps its 5 s.
-WP-A3 only renames "phone approval" in the two messages those commands print.
+WP-A3 changes wording only: the deny message, and "phone approval hook" to "approval hook" in
+the lines the two installers print (three lines of `Installer.swift`, seven of
+`CodexInstaller.swift`; listed in WP-A3).
 
 **Existing users.** Nothing happens on upgrade: no entry is added, no socket listens, no Update
 prompt appears. They opt in with the switch. Sessions already open keep the hooks they started
@@ -524,9 +539,11 @@ it; for Claude it does not prove the harness used it (risk 2).
   well once the user has moved the VoiceOver cursor onto the card or within it. The card's
   elements report the cursor through `AccessibilityFocusState`; the first report after
   Bellhop's own request, naming the element it asked for, is dropped, and every other arrival
-  on a card element is the user's. Spike S12 checks that the island's panel reports the
-  cursor at all. If it does not, VoiceOver focus does not count, and a VoiceOver user decides
-  by the button press or by the arrow keys, as above.
+  on a card element is the user's. That rule is sound only if a move Bellhop asks for is
+  reported exactly once. Spike S12 checks that the island's panel reports the cursor at all,
+  and that each of Bellhop's own moves produces exactly one report. If either fails, VoiceOver
+  focus does not count toward rule 5, and a VoiceOver user decides by the button press or by
+  the arrow keys, as above.
 - Reduce Motion: arming changes opacity with no animation. Increase Contrast: the `Theme`
   levels already switch.
 - A long request read aloud can outlast Codex's 120 s. The request then returns to Codex's own
@@ -771,10 +788,10 @@ Names and shapes the packages build against. Bodies are the builders'.
 
 | Owner | Interface |
 |---|---|
-| WP-A1 | `struct ApprovalDetail { let question: [Run]; let directory: [[Run]]; let rows: [[Run]]; let complete: Bool }`, where `enum Run { case text(String), escape(UInt32) }`; `static func render(tool:input:cwd:oversize:) -> ApprovalDetail`; `static let font`, `static let boxWidth`, `static let maxRows`; `static func width(of: [Run]) -> CGFloat` (Core Text, the same call the view's layout test uses). |
+| WP-A1 | `struct ApprovalDetail { let question: [Run]; let directory: [[Run]]; let rows: [[Run]]; let complete: Bool }`, where `enum Run { case text(String), escape(UInt32) }`; `static func render(tool:input:cwd:oversize:) -> ApprovalDetail`; `static let font`, `static let boxWidth`, `static let maxRows`; `static let chipInset`, `static let chipGap` (the escape chip's padding, used by the measurement and by the view); `static func width(of: [Run]) -> CGFloat` (Core Text plus the chip padding, the same call the view's layout test uses). |
 | WP-A1 | `struct LocalRequest: Identifiable, Equatable { id (the request id), agent, sessionID, agentID?, tool, cwd, detail, offeredAt; var canAllow: Bool }`. |
 | WP-A1 | `enum LocalApprovalRules { static let excludedTools; static let sessionCap = 4; static func refusal(tool:sessionKnown:waitingInSession:) -> String? }` (the audit reason, or nil when offered). |
-| WP-A1 | `enum ApprovalInput { case buttonClick, chord, accessibilityPress }`; `struct ApprovalArming` : pure; `mutating func shown(id:frame:at:)`, `mutating func touched(at:)` (any of rule 5's interactions), `mutating func focus(onCard: Bool)`, `mutating func opened(at:)` (clears both), `func permits(id:input:at:) -> Bool`, `static let delay`. |
+| WP-A1 | `enum ApprovalInput { case buttonClick, chord, accessibilityPress }`; `struct ApprovalArming` : pure; `mutating func shown(id:frame:at:)`, `mutating func opened(at:pointerOnScreen:)` (clears touch and focus, and keeps the pointer's screen position), `mutating func pointer(onScreen:insideIsland:)` (a touch only when inside and at a screen position other than the one kept at the open), `mutating func touched(at:)` (a click in the island, a key that moved the highlight, a VoiceOver move by the user), `mutating func focus(onCard: Bool)`, `func permits(id:input:at:) -> Bool`, `static let delay`. It never sees island coordinates. |
 | WP-A1 | `struct ApprovalQueues` : pure; from `[LocalRequest]` and the session the user last opened, the open card, its position in its session's queue and the stubs. |
 | WP-A1 | `struct LocalApprovals { var requests: () -> [LocalRequest]; var decide: (String, ReplyDecision) -> Bool; var handBack: (String) -> Void }` (`handBack` takes a session id) : the seam the island holds. Default: no requests, refuses everything. |
 | WP-A2 | On `ApprovalCoordinator`: init gains `local: (String) -> Bool`, `sessionKnown: (String, String) -> Bool`, `onLocalChange: ([LocalRequest]) -> Void`, `onLocalDecision: (LocalRequest, ReplyDecision) -> Void`, each with a default that leaves today's behaviour. `var localRequests`, `func decideLocally(_:_:) -> Bool`, `func handBack(sessionID:)`, `func localSettingChanged()`, `func sessionMoved(agent:sessionID:agentID:event:tool:input:)`. |
@@ -820,7 +837,7 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 | S9 | Claude: a subagent's request. Does it carry `agent_id`, and is a hook `allow` honoured? | Both yes | Requests with an `agent_id` are not offered |
 | S10 | Codex: a hook that waits 20 s and then exits 0 with no output. Does Codex's prompt return within 1 s, as it did for an immediate exit? | Yes | The hand-back copy says how long it takes; the 120 s stands |
 | S11 | Codex: two tool calls in one turn that both need approval. Do two `PermissionRequest` hooks run at once or one after the other, and is each `allow` applied to its own call? | Recorded either way | None needed if they run in turn. If they run at once and an answer can land on the wrong call, 5.3 gains "one local request per Codex session" |
-| S12 | VoiceOver on, a scratch SwiftUI view in a non-activating panel like the island's: does `AccessibilityFocusState` on the card's elements report the VoiceOver cursor arriving and leaving, and does the report for a move the view asked for arrive first, so it can be told from the user's? | Both yes | VoiceOver focus does not count for the chord (5.5 rule 5, 5.10). VoiceOver users keep the button press and the arrow keys |
+| S12 | VoiceOver on, a scratch SwiftUI view in a non-activating panel like the island's. (a) Does `AccessibilityFocusState` on the card's elements report the VoiceOver cursor arriving and leaving? (b) Over at least 20 moves the view asks for itself (on appear, and on a change of content): does each produce **exactly one** report, naming the element asked for, before any report of a user move? | (a) yes, and (b) exactly one every time | If (a) fails, or any one of Bellhop's own moves reports twice or not at all: VoiceOver focus does not count toward arming the chord (5.5 rule 5, 5.10), and A5 leaves the VoiceOver reports out. VoiceOver users keep the button press and the arrow keys |
 
 ### WP-A1: what a request shows (new files only)
 
@@ -857,7 +874,14 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     and focus on the card: refused with a touch and no focus, refused with focus and no touch
     (the case of VoiceOver focus that Bellhop placed), permitted with both, refused again when
     focus leaves the card, and `opened` clears both; `buttonClick` and `accessibilityPress`
-    need neither.
+    need neither. The pointer: a sample inside the island at the screen position kept at the
+    open is no touch, however many times it is repeated; a sample at another screen position
+    but outside the island is no touch; one inside at another screen position is; `opened`
+    with no pointer position (nil) followed by a first sample is no touch until a second
+    sample differs from the first.
+  - Chips: `width(of:)` for a row of one escape is its code's text width plus twice
+    `chipInset + chipGap`; a row of escapes that fits by text width alone and not with the
+    padding is wrapped, and is never returned wider than `boxWidth`.
   - Queues: one session with two requests gives its older as the open card and "1 of 2"; two
     sessions give the older head open and the other as a stub; choosing a stub's session opens
     its head; when the open request ends, the oldest remaining head opens.
@@ -955,7 +979,10 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     the list's maximum. They are not drawn in settings, the finder or New Task.
   - The view draws each row from the runs A1 produced, with `ApprovalDetail.font`, one line per
     row, forced left to right, with no wrapping and no truncation of its own; an escape is a
-    chip. A test lays out sample rows in the view and checks none is wider than the box.
+    chip drawn with `ApprovalDetail.chipInset` and `chipGap`, no other padding. A test lays out
+    sample rows in the view and checks, row by row, that the drawn width equals
+    `ApprovalDetail.width(of:)` for that row to within half a point, and so that none is wider
+    than the box.
   - The controller holds `approvals`, asks `ApprovalQueues` which card is open, tracks whether
     the island is the user's, feeds `ApprovalArming` (shown, touched, focus, opened), and runs one
     timer to redraw when the card arms.
@@ -974,10 +1001,16 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
   - Keys: `KeyPolicy.action` maps Command-Return and Command-D, and Tab and Shift-Tab to
     `.tab(1)` and `.tab(-1)`, which `handle` treats as `.move` in the list view with the finder
     closed and ignores everywhere else. Nothing else changes meaning.
-  - Interaction and focus (5.5 rule 5). The controller calls `touched` when the pointer moves
-    inside the island (the existing `moved` test, `IslandController.swift:769`, with `inside`),
-    when a click lands in it, when a `.move` or `.tab` key moves the highlight, and when the
-    card view reports a VoiceOver move that was the user's (5.10). It calls `focus(onCard:)`
+  - Interaction and focus (5.5 rule 5). On every open the controller hands
+    `opened(at:pointerOnScreen:)` the value of its `pointerLocation` seam
+    (`IslandController.swift:245`), which is a screen position, and on every pointer sample it
+    hands `pointer(onScreen:insideIsland:)` the same seam's value before any conversion to
+    island coordinates. **It does not use the `moved` flag of `pointer(_:)` (`:762-773`) for
+    this**: that flag compares island coordinates and treats a nil `lastPointer` as a move, so
+    an island that opens or resizes under a resting pointer would count as touched. The
+    controller calls `touched` when a click lands in the island, when a `.move` or `.tab` key
+    moves the highlight, and, if S12 passed, when the card view reports a VoiceOver move that
+    was the user's (5.10). It calls `focus(onCard:)`
     whenever `ui.hovered` or the reported VoiceOver cursor changes: true while `ui.hovered` is
     `.approvalCard` or an `.approval` target of the open card, or the cursor is in the card.
     Every open clears both.
@@ -1003,6 +1036,13 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     - Hot key, then Command-Return at once: `decide` is not called. The same with the pointer
       resting, unmoved, where the card appeared, and with a VoiceOver report for the focus
       Bellhop itself asked for.
+    - **A still pointer under a moving island.** The `pointerLocation` seam returns one screen
+      point throughout, over where the card will be. Hot key; then the panel changes size and
+      origin under it (a notice appears, a second request adds a stub, the card goes from 1
+      row to 20), with `refreshPointer()` after each change so the island coordinates and
+      `ui.hovered` change; then Command-Return: `decide` is not called, though the card has
+      focus. The same starting from a controller whose `lastPointer` is nil. Then the seam
+      returns a point one unit away, inside the island: the chord calls `decide` once.
     - **Keyboard only.** Hot key, Down (and, as a second case, Tab) until the highlight is on
       the card, Command-Return: `decide` is called once with `allow` and the card's id;
       Command-D gives `deny`. The test sends no pointer event. With a notice showing, the
@@ -1092,7 +1132,8 @@ brief: try to get `allow` to a hook without a click on Allow, an accessibility p
 Command-Return with the card focused after an interaction, in a user-opened, armed island; try
 through a hover, a peek, a double-click, a held key, plain Return or Space with the pointer on
 Allow or the highlight on the card, the hot key followed by the chord with VoiceOver on and
-off, the chord with the highlight on a session row, a stub, a request that changed, a card
+off, the chord with the highlight on a session row, the chord after the island opened, grew or
+moved under a pointer that never moved, a stub, a request that changed, a card
 that moved, a stale id, an oversize or too-long request, an excluded tool and a switch that is
 off; try to get a phone reply accepted
 after any close of the phone channel; try to make the card show anything its own connection did
@@ -1120,7 +1161,7 @@ nothing listens and every existing test passes unchanged. No high finding may be
 | Not offered | Each rule of 5.3, with its audit reason | A request for an agent whose switch is off never reaches the island |
 | The card | Each tool family, every unused key printed, 1 to 20 rows, the queue count | 21 rows, oversize, a long directory and any row measured wider than the box offer no Allow |
 | Characters | Printable ASCII, left-to-right letters and digits, up to two combining marks drawn as themselves | Every other scalar is an escape chip, the list in A1's tests included; U+FDFD, U+12219 and U+1242B cannot push text outside the box |
-| Keys | Command-Return and Command-D with the card focused, reached by the pointer, by Down or Tab with no pointer event, and by a VoiceOver move | Plain Return, Space and digits with the pointer on a button; Return, Space and Delete on the highlighted card; the chord straight after a hot-key open; the chord with focus on a session row; the chord on VoiceOver focus Bellhop placed; a held chord |
+| Keys | Command-Return and Command-D with the card focused, reached by the pointer, by Down or Tab with no pointer event, and by a VoiceOver move | Plain Return, Space and digits with the pointer on a button; Return, Space and Delete on the highlighted card; the chord straight after a hot-key open; the chord after the island resized under a still pointer; the chord with focus on a session row; the chord on VoiceOver focus Bellhop placed; a held chord |
 | Hover and peek | "Click to answer" claims; the peek opens | No button target exists before the claim |
 | VoiceOver | Buttons named for the request; focus moves on change; a press when armed decides without a pointer; the chord decides after the user moves the cursor in the card | An accessibility press while unarmed is refused; the chord is refused while the only focus is the one Bellhop placed |
 | The switch | Confirm, save, sync, on; off saves first | A failed sync writes it back off; Cancel, hooks off, the guard |
@@ -1173,7 +1214,7 @@ No test can show these, and each is unverified until done:
 | 3 | Codex hides its own prompt for up to 120 s while Bellhop holds a request; a user who did not see the island is stuck looking at "Running hook". | Off by default; stated beside the switch; the existing peek, dot and sound; one click hands back; quitting Bellhop hands back. |
 | 4 | An end condition ends the wrong one of two same-tool requests. | Fails towards the terminal either way (5.2). |
 | 5 | The arming second, the extra click from a hover, or the interaction and focus the chord needs, feels slow. | Each is decided here on the safe side. Loosening any is a Safety change and the owner's. |
-| 13 | Closed in review as first written (no pointer and no VoiceOver meant no decision in the island): the keyboard highlight and the VoiceOver cursor now count, and the chord needs focus on the card (5.5 rule 5). What is left: VoiceOver focus counts only if the panel reports the cursor (S12), and no test can drive real VoiceOver; the stubs and "Answer in Terminal" are not keyboard stops. | The keyboard-only path is unit-tested with no pointer event (A5) and checked on the owner's Mac (9.3, 1 and 8). If S12 fails, VoiceOver users keep the button press and the arrow keys. A keyboard user hands back with Return on the session's row, which also brings up the next request. The keys are named in the README. |
+| 13 | Closed in review as first written (no pointer and no VoiceOver meant no decision in the island): the keyboard highlight and the VoiceOver cursor now count, and the chord needs focus on the card (5.5 rule 5). What is left: VoiceOver focus counts only if the panel reports the cursor, and reports each of Bellhop's own moves exactly once (S12), and no test can drive real VoiceOver; the stubs and "Answer in Terminal" are not keyboard stops. | The keyboard-only path is unit-tested with no pointer event (A5) and checked on the owner's Mac (9.3, 1 and 8). If S12 fails, VoiceOver users keep the button press and the arrow keys. A keyboard user hands back with Return on the session's row, which also brings up the next request. The keys are named in the README. |
 | 14 | Commands with non-ASCII punctuation, emoji or right-to-left text show many escape chips and may not fit 20 rows. | They can still be denied or answered in the terminal, which draws them natively. An allowlist that is too small fails towards the terminal. |
 | 15 | The view draws a row differently from how A1 measured it (another font, a fallback face). | One font constant and one run type shared by both; A5's layout test measures drawn rows against the box. |
 | 6 | The waiter entry is removed by hand, or its session predates the switch: the switch reads On and no card appears. | The terminal still asks, so nothing is lost. The footer says "sessions started from now on". Off and on restores the entry. A status check for the entry is a follow-up. |
@@ -1205,11 +1246,13 @@ Not applied by this plan's PR. WP-A7 applies it in the feature's PR once H1 is d
 +  press of it, or Command-Return after the pointer, keyboard focus or VoiceOver focus has moved
 +  to the card inside the island, and only in an island the user opened by a click or the hot
 +  key, for a request whose tool, working directory and whole request as rendered have been on
-+  screen and unmoved for a second. The decision is bound to the request id the card was armed
-+  for. Only allowlisted characters are drawn as themselves; the rest are written as escapes,
-+  and a request that cannot be rendered whole inside its box can be denied, never allowed. No
-+  global shortcut, plain Return, hover, peek, timer, rule, default or remembered answer ever
-+  decides. Bellhop sends only the bare `allow` or `deny`: never `updatedInput`,
++  screen and unmoved for a second. That move must be the user's own and made since the island
++  was last opened: opening the island, the island moving under a still pointer, and VoiceOver
++  focus that Bellhop placed are not moves. The decision is bound to the request id the card
++  was armed for. Only allowlisted characters are drawn as themselves; the rest are written as
++  escapes, and a request that cannot be rendered whole inside its box can be denied, never
++  allowed. No global shortcut, plain Return, hover, peek, timer, rule, default or remembered
++  answer ever decides. Bellhop sends only the bare `allow` or `deny`: never `updatedInput`,
 +  `updatedPermissions` or `interrupt`. Every other end produces no decision and leaves the
 +  request with the agent's own prompt. Shell commands are approvable here because the person is
 +  at the Mac; they stay unapprovable from the phone.
