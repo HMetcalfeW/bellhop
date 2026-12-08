@@ -1,0 +1,19 @@
+# Maintainers
+
+| Name | GitHub | Role |
+|---|---|---|
+| Hunter Metcalfe | [@HMetcalfeW](https://github.com/HMetcalfeW) | Lead maintainer and code owner |
+
+## What maintainers own
+
+- **Merges.** Every change to `main` goes through a pull request that needs a code owner's
+  approval and a passing "Swift and hook tests" check. Maintainers squash-merge.
+- **Releases.** Cutting a version, the release workflow and its approval, the Homebrew tap. See
+  [Releasing](CONTRIBUTING.md#releasing-maintainers).
+- **Signing.** The Developer ID certificate, the notary key and the release secrets. They are
+  held by the maintainer and never written into the repository.
+- **Security reports.** Triage and fixes for reports made through
+  [SECURITY.md](SECURITY.md).
+- **Conduct.** Enforcement of the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+Contributors do not need to be maintainers to help: see [CONTRIBUTING.md](CONTRIBUTING.md).
