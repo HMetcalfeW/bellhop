@@ -48,6 +48,27 @@ private func send(_ text: String, to path: String, afterConnect: () -> Void = {}
     return write(fd, data, data.count) == data.count
 }
 
+/// A client that has connected and not yet written. The caller closes the descriptor. Nil when nothing listens.
+private func connect(to path: String) -> Int32? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        raw.copyBytes(from: bytes)
+        raw[bytes.count] = 0
+    }
+    let ok = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard ok == 0 else { close(fd); return nil }
+    return fd
+}
+
 /// What a filesystem without mode changes does to the call: refuse it, or accept it and change nothing.
 enum ModeChange: CaseIterable {
     case notSupported, operationNotSupported, doesNotStick
@@ -393,6 +414,160 @@ fileprivate func serverWithWideSocket(
         #expect(throws: SocketSecurity.Failure.self) {
             try SocketSecurity.narrowAndVerify(directory + "/d.sock", chmod: { _, _ in errno = ENOTSUP; return -1 })
         }
+    }
+
+    // MARK: A strict check refuses a socket that is still wider than owner-only
+
+    @Test func theStrictCheckFailsWhenTheModeChangeReportsSuccessButTheSocketStaysWide() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let listener = try bindSocket(at: path, mode: 0o666)
+        defer { close(listener) }
+        let asked = Box()
+        do {
+            _ = try SocketSecurity.narrowAndVerify(path, chmod: { _, mode in
+                asked.set(mode)
+                return 0
+            })
+            Issue.record("a socket left at 0666 passed the check")
+        } catch let failure as SocketSecurity.Failure {
+            #expect(failure.call == "path")
+        }
+        #expect(asked.value == 0o600, "the narrowing was asked for")
+        #expect(fileMode(path).map { $0 & 0o777 } == 0o666, "the stub changed nothing")
+    }
+
+    @Test(arguments: [mode_t(0o640), 0o604, 0o660, 0o666])
+    func theStrictCheckFailsForAnyGroupOrOtherBit(_ wide: mode_t) throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let listener = try bindSocket(at: path, mode: wide)
+        defer { close(listener) }
+        #expect(throws: SocketSecurity.Failure.self) {
+            try SocketSecurity.narrowAndVerify(path, chmod: { _, _ in 0 })
+        }
+    }
+
+    @Test func theStrictCheckNarrowsAWideSocketAndReturnsItsIdentity() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/d.sock"
+        let listener = try bindSocket(at: path, mode: 0o666)
+        defer { close(listener) }
+        let identity = try SocketSecurity.narrowAndVerify(path)
+        #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
+        var info = stat()
+        #expect(lstat(path, &info) == 0)
+        #expect(identity.dev == info.st_dev && identity.ino == info.st_ino)
+        // Already owner-only, with a stub that changes nothing: still accepted.
+        _ = try SocketSecurity.narrowAndVerify(path, chmod: { _, _ in 0 })
+    }
+
+    // MARK: A silent or oversized client cannot hold up or flood the read queue
+
+    @Test func theReadLimitsKeepTheirDocumentedDefaults() {
+        let server = EventServer(path: "/tmp/unused.sock") { _ in }
+        #expect(server.readTimeout == 2)
+        #expect(server.maxPayload == 8_000_000)
+    }
+
+    @Test func aClientThatConnectsAndSendsNothingDoesNotBlockTheNextEvent() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let server = EventServer(path: path) { received.add($0) }
+        // Short enough to keep the test brief, long enough that a client which writes right after it connects
+        // is never cut off, however loaded the runner is. Every connection gets this timeout, not only the silent one.
+        server.readTimeout = 3
+        try server.start()
+        let silent = try #require(connect(to: path), "the silent client connected")
+        defer { close(silent) }
+        // Reads are serial, so without a receive timeout this event waits behind the silent client for good.
+        #expect(send("{\"n\":2}", to: path) == true)
+        #expect(received.wait(count: 1), "the event behind the silent client was delivered while it was still connected")
+        #expect(received.numbers == [2])
+        // The server hung up on the silent client rather than waiting on it: end of file, not a pending read.
+        var pending = pollfd(fd: silent, events: Int16(POLLIN), revents: 0)
+        let hungUp = poll(&pending, 1, 0) == 1
+        #expect(hungUp, "the silent client was closed by the server")
+        var byte: UInt8 = 0
+        // Only a readable descriptor is read: a still-open one would block here for good.
+        if hungUp { #expect(read(silent, &byte, 1) == 0) }
+    }
+
+    @Test func aPayloadOverTheCapIsDroppedAndTheEventsAroundItAreDelivered() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let server = EventServer(path: path) { received.add($0) }
+        server.maxPayload = 1024
+        try server.start()
+        func event(_ n: Int, padding: Int) -> String {
+            "{\"n\":\(n),\"pad\":\"" + String(repeating: "a", count: padding) + "\"}"
+        }
+        #expect(send(event(1, padding: 500), to: path) == true)
+        // Far past the cap plus one read buffer, so what the server keeps is cut off mid-object. The server
+        // closes on the client part-way through, so the client's write may report that.
+        _ = send(event(2, padding: 300_000), to: path)
+        #expect(send(event(3, padding: 500), to: path) == true)
+        // Connections are read in order, so once the third is delivered the second has been dealt with.
+        #expect(received.wait(count: 2))
+        #expect(received.numbers == [1, 3])
+    }
+}
+
+/// Binds a socket at `path` and leaves the file at `mode`, as `bind` does before anything narrows it.
+/// The caller closes the descriptor.
+private func bindSocket(at path: String, mode: mode_t) throws -> Int32 {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw EventServer.Failure(call: "socket", code: errno) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+        close(fd)
+        throw EventServer.Failure(call: "path", code: ENAMETOOLONG)
+    }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        raw.copyBytes(from: bytes)
+        raw[bytes.count] = 0
+    }
+    let ok = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    guard ok == 0, chmod(path, mode) == 0 else {
+        let code = errno
+        close(fd)
+        throw EventServer.Failure(call: "bind", code: code)
+    }
+    return fd
+}
+
+/// The events the server handed over, readable from the test thread.
+private final class Received: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var events: [[String: Any]] = []
+
+    func add(_ event: [String: Any]) {
+        cond.lock()
+        events.append(event)
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    var numbers: [Int?] { cond.withLock { events.map { $0["n"] as? Int } } }
+
+    /// Waits until `count` events are in. The guard is only reached when the test fails.
+    func wait(count: Int) -> Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        let deadline = Date(timeIntervalSinceNow: hangGuard)
+        while events.count < count { if !cond.wait(until: deadline) { return events.count >= count } }
+        return true
     }
 }
 
