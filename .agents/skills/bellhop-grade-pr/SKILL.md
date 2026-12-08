@@ -94,6 +94,7 @@ git diff --stat "$head" origin/main     # empty when the branch held main's tip;
 
 Red CI: `gh run view <run id> --log-failed | rg 'recorded an issue|Expectation failed|error:|FAIL'`.
 Fix the cause on the branch; if main fails the same way, say so and queue it.
+A job with zero steps and the annotation "The job was not acquired by Runner" is an infrastructure failure, not a code failure: the `Re-run on runner loss` workflow re-runs it automatically up to three attempts, so wait for the re-run instead of investigating.
 
 Never `--admin` (GitHub has no bypass here anyway). Never merge a draft or a head you did not grade. Before deleting the branch run
 `gh pr list --base <branch>`, because deleting it closes stacked PRs.

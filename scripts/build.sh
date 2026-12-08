@@ -15,7 +15,7 @@ scripts/assemble-app.sh "$BIN" "$APP"
 SIGN_NAME="Bellhop Local Signing"
 SIGN_KC="${BELLHOP_SIGN_KEYCHAIN:-$HOME/Library/Keychains/bellhop-signing.keychain-db}"
 [ -f "$SIGN_KC" ] && security unlock-keychain -p "${BELLHOP_SIGN_PW:-bellhop}" "$SIGN_KC" 2>/dev/null || true
-if security find-identity -v -p codesigning | grep -Fq "\"$SIGN_NAME\""; then
+if grep -Fq "\"$SIGN_NAME\"" <<<"$(security find-identity -v -p codesigning)"; then
   SIGN="$SIGN_NAME"; echo "Signing with '$SIGN_NAME'"
 else
   SIGN="-"; echo "Signing ad-hoc (run scripts/make-signing-identity.sh for a stable identity)"

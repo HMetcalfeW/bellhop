@@ -5,12 +5,18 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # A nightly repeat on the default branch surfaces flaky tests away from PRs. 05:17 UTC is off the
+  # hour, when scheduled runs queue longest.
+  schedule:
+    - cron: "17 5 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # The nightly run gets its own group, so it never cancels (or is cancelled by) the push run for the
+  # same commit: on a schedule event github.sha is the tip of the default branch.
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -21,13 +27,20 @@ jobs:
     # single step ran. The step limits below catch a real hang.
     timeout-minutes: 45
     steps:
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          swift --version
+          xcodebuild -version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run tests
-        # A hang fails this step and the log is kept.
+        # A hang fails this step and the log is kept. bash runs with pipefail, so the step still
+        # fails when scripts/test.sh does, even though its output goes through tee.
         timeout-minutes: 15
-        run: scripts/test.sh
+        shell: bash
+        run: scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build has no warnings
         timeout-minutes: 10
         shell: bash
@@ -37,3 +50,27 @@ jobs:
             echo "::error::swift build -c release printed warnings; fix them"
             exit 1
           fi
+      - name: Failure summary
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### Failure lines from the test log"
+            echo '```'
+            if [ -f "$RUNNER_TEMP/test.log" ]; then
+              # Swift Testing issues and totals, plus the FAIL and "not ok" lines the script stages print.
+              grep -hE 'recorded an issue|Test run with|^FAIL|not ok' "$RUNNER_TEMP/test.log" | head -n 100 || true
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # The attempt number keeps the name unique when a failed run is re-run.
+          name: ci-logs-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/release-build.log
+          if-no-files-found: ignore
+          retention-days: 14

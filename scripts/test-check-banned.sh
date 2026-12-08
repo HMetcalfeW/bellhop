@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Tests scripts/check-banned.sh against throwaway git repos. No network, no real repo state.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK="$HERE/check-banned.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+n=0
+
+# fresh_repo <name>: an empty git work tree with a clean baseline file set.
+fresh_repo() {
+  local dir="$TMP/$1"
+  mkdir -p "$dir/Sources/App" "$dir/scripts" "$dir/docs"
+  git -C "$dir" init -q
+  echo 'let x = 1' > "$dir/Sources/App/main.swift"
+  printf '#!/usr/bin/env bash\necho hi\n' > "$dir/scripts/build.sh"
+  echo 'plain docs' > "$dir/docs/readme.md"
+  git -C "$dir" add -A
+  echo "$dir"
+}
+
+# expect <pass|fail> <description> <repo> [file content...]: write the file, track it, run the check.
+expect() {
+  local want="$1" desc="$2" dir="$3" file="${4:-}" content="${5:-}" rc=0
+  n=$((n + 1))
+  if [ -n "$file" ]; then
+    mkdir -p "$(dirname "$dir/$file")"
+    printf '%s\n' "$content" > "$dir/$file"
+    git -C "$dir" add -- "$file"
+  fi
+  bash "$CHECK" "$dir" >"$TMP/out.$n" 2>&1 || rc=$?
+  if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -eq 1 ]; }; then
+    PASS=$((PASS + 1))
+    echo "ok   - $desc"
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL - $desc (wanted $want, exit $rc)"
+    sed 's/^/       /' "$TMP/out.$n"
+  fi
+}
+
+# The banned strings are built from pieces so this file does not contain them contiguously.
+SKIP="--dangerously-skip-"permissions
+MODE="--permission-"mode
+BYPASS="--dangerously-bypass-approvals-and-"sandbox
+ANEVER="-a "never
+TRAILER="Co-Authored-"By
+GEN="Generated "with
+
+# --- (a) permission-skipping flags -----------------------------------------------------------
+expect pass "clean tree passes" "$(fresh_repo clean)"
+expect fail "skip-permissions flag in Sources" "$(fresh_repo a1)" Sources/App/Launch.swift "let args = [\"$SKIP\"]"
+expect fail "permission-mode flag in Sources" "$(fresh_repo a2)" Sources/App/Launch.swift "let a = \"$MODE\""
+expect fail "bypass flag in Sources" "$(fresh_repo a3)" Sources/App/Launch.swift "let a = \"$BYPASS\""
+expect fail "'-a never' as its own words in Sources" "$(fresh_repo a4)" Sources/App/Launch.swift "let a = [\"codex\", \"$ANEVER\"]"
+expect fail "'-a never' in a command-building script" "$(fresh_repo a5)" scripts/launch.sh "codex $ANEVER exec"
+expect fail "flag in a script at the start of a line" "$(fresh_repo a6)" scripts/launch.sh "$SKIP"
+expect pass "'-a never' as a prefix of a longer word is not a hit" "$(fresh_repo a7)" Sources/App/Words.swift 'let s = "-a nevertheless"'
+expect pass "'-ra never' is not a hit" "$(fresh_repo a8)" Sources/App/Words.swift 'let s = "-ra never"'
+# How Sources builds argv: Swift string arrays, split across elements and lines.
+ASKAPP="--ask-for-"approval
+TAB=$'\t'
+expect fail "argv array elements \"-a\", \"never\"" "$(fresh_repo c1)" Sources/App/Launch.swift 'let argv = ["codex", "-a", "never"]'
+expect fail "argv array \"--ask-for-approval\", \"never\"" "$(fresh_repo c2)" Sources/App/Launch.swift "let argv = [\"codex\", \"$ASKAPP\", \"never\"]"
+expect fail "argv array elements with no space after the comma" "$(fresh_repo c3)" Sources/App/Launch.swift 'let argv = ["codex","-a","never"]'
+expect fail "argv array elements, single-quoted, in a script" "$(fresh_repo c4)" scripts/launch.sh "args=('-a', 'never')"
+expect fail "argv array elements on separate lines" "$(fresh_repo c5)" Sources/App/Launch.swift 'let argv = ["codex", "-a",
+                "never"]'
+expect fail "argv array --ask-for-approval on separate lines" "$(fresh_repo c6)" Sources/App/Launch.swift "let argv = [\"codex\", \"$ASKAPP\",
+    \"never\"]"
+expect fail "'-a' then a tab then 'never'" "$(fresh_repo c7)" Sources/App/Launch.swift "let s = \"codex -a${TAB}never exec\""
+expect fail "'-a' then two spaces then 'never'" "$(fresh_repo c8)" Sources/App/Launch.swift 'let s = "codex -a  never exec"'
+expect fail "'-a' joined to 'never' with '='" "$(fresh_repo c9)" scripts/launch.sh 'codex -a=never exec'
+expect fail "'-a' joined to 'never' with nothing" "$(fresh_repo c10)" scripts/launch.sh 'codex -anever exec'
+expect fail "--ask-for-approval then a space then never, as a string" "$(fresh_repo c11)" Sources/App/Launch.swift "let s = \"codex $ASKAPP never\""
+expect fail "--ask-for-approval=never" "$(fresh_repo c12)" Sources/App/Launch.swift "let s = \"$ASKAPP=never\""
+expect fail "--ask-for-approval then two spaces then never" "$(fresh_repo c13)" scripts/launch.sh "codex $ASKAPP  never"
+expect fail "a flag that merely contains dangerously-skip-permissions" "$(fresh_repo c14)" Sources/App/Launch.swift 'let a = "--allow-dangerously-skip-permissions"'
+expect fail "a flag that merely contains dangerously-bypass-approvals-and-sandbox" "$(fresh_repo c15)" scripts/launch.sh 'codex --x-dangerously-bypass-approvals-and-sandbox'
+# File names with a space or a newline. The argv pair is split over two lines, so only the whole-file
+# pass (not git grep) can find it.
+SPLIT_ARGV='let argv = ["codex", "-a",
+    "never"]'
+expect fail "multi-line argv pair in a file name with a space" "$(fresh_repo f1)" "Sources/App/My Launch.swift" "$SPLIT_ARGV"
+expect fail "multi-line argv pair in a file name with a newline" "$(fresh_repo f2)" $'Sources/App/odd\nname.swift' "$SPLIT_ARGV"
+expect fail "single-line flag in a file name with a space" "$(fresh_repo f3)" "Sources/App/My Launch.swift" "let a = \"$SKIP\""
+expect fail "single-line flag in a file name with a newline" "$(fresh_repo f4)" $'scripts/odd\nname.sh' "codex $ANEVER exec"
+expect pass "a clean file name with a space and a newline passes" "$(fresh_repo f5)" $'Sources/App/odd name\nhere.swift' 'let ok = 1'
+
+# The whole-file pass must fail loudly when it cannot read a file, never skip it.
+repo_u="$(fresh_repo u1)"
+echo 'let x = 2' > "$repo_u/Sources/App/Gone.swift"
+git -C "$repo_u" add -A
+rm -f "$repo_u/Sources/App/Gone.swift"
+n=$((n + 1))
+rc=0
+bash "$CHECK" "$repo_u" >"$TMP/out.$n" 2>&1 || rc=$?
+if [ "$rc" -eq 2 ] && grep -q 'cannot open' "$TMP/out.$n"; then
+  PASS=$((PASS + 1)); echo "ok   - a tracked file that cannot be opened exits 2 with a message"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL - unreadable tracked file (wanted exit 2 and 'cannot open', got $rc)"; sed 's/^/       /' "$TMP/out.$n"
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  repo_p="$(fresh_repo u2)"
+  echo 'let x = 3' > "$repo_p/Sources/App/Locked.swift"
+  git -C "$repo_p" add -A
+  chmod 000 "$repo_p/Sources/App/Locked.swift"
+  n=$((n + 1))
+  rc=0
+  bash "$CHECK" "$repo_p" >"$TMP/out.$n" 2>&1 || rc=$?
+  chmod 600 "$repo_p/Sources/App/Locked.swift"
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    PASS=$((PASS + 1)); echo "ok   - a permission-denied file is an error, not a pass"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL - permission-denied file passed or was reported as a hit (exit $rc)"; sed 's/^/       /' "$TMP/out.$n"
+  fi
+fi
+
+expect pass "ordinary '-a' flags do not trip it" "$(fresh_repo n1)" Sources/App/Git.swift 'let argv = ["git", "branch", "-a"]'
+expect pass "'-a' followed by another flag does not trip it" "$(fresh_repo n2)" scripts/ls.sh 'ls -a --color'
+expect pass "array '-a' then an unrelated element" "$(fresh_repo n3)" Sources/App/Git.swift 'let argv = ["ls", "-a", "nevermind"]'
+expect pass "array '-a', then 'x', then 'never' are not adjacent" "$(fresh_repo n4)" Sources/App/Git.swift 'let argv = ["-a", "x", "never"]'
+expect pass "the word never on its own" "$(fresh_repo n5)" Sources/App/Words.swift 'let never = 1 // it never fails'
+expect pass "'-a neverthe...' is a longer word" "$(fresh_repo n6)" Sources/App/Words.swift 'let s = "git -a neverthe"'
+expect pass "'-a never-ending' is a longer word" "$(fresh_repo n7)" Sources/App/Words.swift 'let s = "-a never-ending"'
+expect pass "'-a never_dir' is a longer word" "$(fresh_repo n8)" scripts/ls.sh 'ls -a never_dir'
+expect pass "--ask-for-approval with another policy" "$(fresh_repo n9)" Sources/App/Launch.swift "let argv = [\"codex\", \"$ASKAPP\", \"on-request\"]"
+expect pass "'never' then '-a' in the other order" "$(fresh_repo n10)" Sources/App/Words.swift 'let argv = ["never", "-a"]'
+expect pass "'--a never' is another option" "$(fresh_repo n11)" scripts/x.sh 'tool --a never'
+expect pass "array pair under Tests/ is out of scope" "$(fresh_repo n12)" Tests/AppTests/Argv.swift 'let bad = ["codex", "-a", "never"]'
+expect pass "flag inside a test script (it asserts the flag is rejected)" "$(fresh_repo a9)" scripts/test-launch.sh "assert_rejected $SKIP"
+expect pass "flag under Tests/ is out of scope" "$(fresh_repo a10)" Tests/AppTests/Flags.swift "let bad = \"$SKIP\""
+expect pass "flag in a plan doc is out of scope" "$(fresh_repo a11)" docs/plan.md "never pass $SKIP"
+repo_a12="$(fresh_repo a12)"
+printf '%s\n' "$SKIP" > "$repo_a12/Sources/App/Untracked.swift"
+expect pass "an untracked file with the flag is ignored" "$repo_a12"
+
+# --- (b) AI attribution ----------------------------------------------------------------------
+expect fail "attribution trailer in a doc" "$(fresh_repo b1)" docs/notes.md "$TRAILER: Someone <a@b.c>"
+expect fail "attribution trailer, lower case" "$(fresh_repo b2)" docs/notes.md "co-authored-by: Someone"
+expect fail "attribution trailer in Sources" "$(fresh_repo b3)" Sources/App/Note.swift "// $TRAILER: x"
+expect fail "'Generated with' line in a doc" "$(fresh_repo b4)" docs/notes.md "$GEN a tool"
+expect fail "'Generated with' line in a script" "$(fresh_repo b5)" scripts/x.sh "# $GEN a tool"
+expect pass "lower-case 'generated with' prose is fine" "$(fresh_repo b6)" docs/notes.md "snapshots are generated with scripts/snapshot.sh"
+expect pass "AGENTS.md may state the rule" "$(fresh_repo b7)" AGENTS.md "Never add $TRAILER or \"$GEN\"."
+expect pass "check script itself is exempt" "$(fresh_repo b8)" scripts/check-banned.sh "# $TRAILER"
+expect pass "check's own test is exempt" "$(fresh_repo b9)" scripts/test-check-banned.sh "# $TRAILER"
+
+# --- error handling --------------------------------------------------------------------------
+n=$((n + 1))
+rc=0
+bash "$CHECK" "$TMP/not-a-repo-$$" >"$TMP/out.$n" 2>&1 || rc=$?
+if [ "$rc" -eq 2 ]; then
+  PASS=$((PASS + 1)); echo "ok   - a directory that is not a git work tree exits 2"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL - non-repo directory (wanted exit 2, got $rc)"
+fi
+
+# --- the real tree ---------------------------------------------------------------------------
+n=$((n + 1))
+rc=0
+bash "$CHECK" >"$TMP/out.$n" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ]; then
+  PASS=$((PASS + 1)); echo "ok   - the current tree passes"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL - the current tree does not pass"; sed 's/^/       /' "$TMP/out.$n"
+fi
+
+echo "check-banned tests: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

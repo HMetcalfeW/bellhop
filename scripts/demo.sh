@@ -9,6 +9,7 @@ PIDS="${TMPDIR:-/tmp}/bellhop-demo.pids"
 P="$HOME/Projects"
 
 if [ "${1:-}" = "clear" ]; then
+  # shellcheck disable=SC2046 # the pid file holds one pid per line; each must be its own argument
   [ -f "$PIDS" ] && kill $(cat "$PIDS") 2>/dev/null || true
   rm -f "$PIDS"
   for i in 1 2 3 4; do
