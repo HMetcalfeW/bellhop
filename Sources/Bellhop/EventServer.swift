@@ -36,7 +36,7 @@ final class EventServer {
     /// The volume flags of the socket's directory, replaceable so a test can report an ignore-ownership volume.
     var filesystemFlags: SocketSecurity.FilesystemFlags = SocketSecurity.filesystemFlagsOf
     /// How long, in seconds, a connected client may go without sending before its read gives up. Tests shorten it.
-    /// At least one microsecond: zero means no timeout to the kernel.
+    /// Kept between a microsecond and a day when applied (see `receiveTimeout`), so no value can switch the timeout off.
     var readTimeout: TimeInterval = 2
     /// The most bytes read from one connection; what comes after is dropped with the connection. Tests lower it.
     /// Checked between reads of up to 64 KB, so slightly more than this can be read.
@@ -99,6 +99,23 @@ final class EventServer {
         source = src
     }
 
+    /// `readTimeout` as the kernel's receive timeout. A zero `timeval` means no timeout at all and an invalid one is
+    /// ignored, so the value is clamped to between a microsecond and a day (NaN counts as the shortest): a bad
+    /// value can only make the timeout short, never remove it. `tv_usec` is always in 0..<1_000_000.
+    static func receiveTimeout(_ seconds: TimeInterval) -> timeval {
+        let shortest: TimeInterval = 0.000_001
+        let longest: TimeInterval = 86_400
+        let bounded = seconds.isNaN ? shortest : min(max(seconds, shortest), longest)
+        let whole = bounded.rounded(.down)
+        var micros = Int32(((bounded - whole) * 1_000_000).rounded())
+        var secs = Int(whole)
+        if micros >= 1_000_000 {
+            secs += 1
+            micros = 0
+        }
+        return timeval(tv_sec: secs, tv_usec: micros)
+    }
+
     private func closeListener(_ call: String, _ code: Int32) -> Failure {
         close(fd)
         fd = -1
@@ -116,8 +133,7 @@ final class EventServer {
                 continue
             }
             _ = fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK)
-            let whole = readTimeout.rounded(.down)
-            var tv = timeval(tv_sec: Int(whole), tv_usec: Int32((readTimeout - whole) * 1_000_000))
+            var tv = Self.receiveTimeout(readTimeout)
             setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             var one: Int32 = 1
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))

@@ -473,6 +473,35 @@ fileprivate func serverWithWideSocket(
         #expect(server.maxPayload == 8_000_000)
     }
 
+    @Test(arguments: [
+        (2.0, 2, 0), (0.25, 0, 250_000), (2.5, 2, 500_000), (0.000_001, 0, 1), (1.999_999_9, 2, 0),
+    ] as [(TimeInterval, Int, Int32)])
+    func theReceiveTimeoutIsTheValueAsSecondsAndMicroseconds(seconds: TimeInterval, secs: Int, micros: Int32) {
+        let value = EventServer.receiveTimeout(seconds)
+        #expect(value.tv_sec == secs)
+        #expect(value.tv_usec == micros)
+    }
+
+    @Test(arguments: [0, -1, -0.5, 1e-9, -TimeInterval.infinity, TimeInterval.nan, 1e300, TimeInterval.infinity,
+                      TimeInterval.greatestFiniteMagnitude, 86_400, 86_401])
+    func noValueCanTurnTheReceiveTimeoutOffOrBreakTheTimeval(seconds: TimeInterval) {
+        let value = EventServer.receiveTimeout(seconds)
+        #expect(value.tv_usec >= 0 && value.tv_usec < 1_000_000)
+        #expect(value.tv_sec >= 0 && value.tv_sec <= 86_400, "no overflow, and no more than a day")
+        #expect(value.tv_sec > 0 || value.tv_usec > 0, "never {0, 0}, which the kernel reads as no timeout")
+    }
+
+    @Test func tooSmallAndTooLargeValuesClampToTheEnds() {
+        for tooSmall in [0, -1, 1e-9, TimeInterval.nan, -TimeInterval.infinity] {
+            let value = EventServer.receiveTimeout(tooSmall)
+            #expect(value.tv_sec == 0 && value.tv_usec == 1)
+        }
+        for tooLarge in [86_401, 1e300, TimeInterval.infinity] {
+            let value = EventServer.receiveTimeout(tooLarge)
+            #expect(value.tv_sec == 86_400 && value.tv_usec == 0)
+        }
+    }
+
     @Test func aClientThatConnectsAndSendsNothingDoesNotBlockTheNextEvent() throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }

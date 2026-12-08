@@ -136,9 +136,10 @@ private func drainMain() {
         try? FileManager.default.removeItem(atPath: rig.directory)
     }
 
-    /// Only the cap-64 case pins `newline <= lineCap` in `takeLine`: its line arrives in one read. At the default
-    /// cap the same line is accepted too, but the kernel may split the read, so that case checks the app's cap,
-    /// not the comparison.
+    /// Both caps pin `newline <= lineCap` in `takeLine`. The line is `cap` bytes plus a newline, so however the
+    /// kernel splits the reads the buffer never holds more than `cap` bytes without a newline, the earlier
+    /// no-newline check never fires, and the comparison is reached on every run. Read splitting matters only
+    /// for a line that is over the cap (below).
     @Test(arguments: [64, DecisionServer.Limits().lineCap])
     func aLineOfExactlyTheCapIsHandled(cap: Int) throws {
         let r = try rig(lineCap: cap)
