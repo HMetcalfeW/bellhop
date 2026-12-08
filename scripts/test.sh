@@ -44,6 +44,7 @@ fi
 
 if [ "$what" = all ]; then
   scripts/test-release.sh
+  bash scripts/test-release-workflow.sh
   bash scripts/test-homebrew-cask.sh
   bash scripts/test-relaunch.sh
   bash scripts/test-gate.sh

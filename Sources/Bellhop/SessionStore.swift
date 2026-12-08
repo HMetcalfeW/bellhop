@@ -45,6 +45,9 @@ final class SessionStore {
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
+    /// Called at the end of a live event (never during replay) with the session as it now stands and the
+    /// hook event's name. Smart text is the only user.
+    @ObservationIgnored var onLiveEvent: ((AgentSession, _ hookEvent: String) -> Void)?
     /// Called when a live (not replayed) event stores a session the store did not have. The first-run
     /// guide uses it to know a first session arrived.
     @ObservationIgnored var onAdd: ((AgentSession) -> Void)?
@@ -237,6 +240,32 @@ final class SessionStore {
                         transcriptPath: ev["transcript_path"] as? String)
         if !replay, isNew { onAdd?(s) }
         if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
+        if !replay { onLiveEvent?(s, name) }
+    }
+
+    // MARK: Smart text
+
+    /// An empty title means none. Ignored for a session that is gone.
+    func setSmartTitle(_ title: String?, for id: String) {
+        guard var s = sessions[id] else { return }
+        let new = title.flatMap { $0.isEmpty ? nil : $0 }
+        guard s.smartTitle != new else { return }
+        s.smartTitle = new
+        sessions[id] = s
+    }
+
+    /// Applies only while the session's attention still equals `matching`.
+    func setAttentionSummary(_ text: String, for id: String, matching: Attention) {
+        guard var s = sessions[id], s.setAttentionSummary(text, matching: matching) else { return }
+        sessions[id] = s
+    }
+
+    /// Every session goes back to the agent's own text.
+    func clearSmartText() {
+        for (id, var s) in sessions {
+            s.clearSmartText()
+            sessions[id] = s
+        }
     }
 
     /// Keep following live hooks while a newer lifetime's SessionStart is still in flight.
@@ -664,9 +693,10 @@ final class SessionStore {
     }
 
     /// Forget sessions whose process has gone away without a SessionEnd, drop background
-    /// shells whose process is gone, then expire silent subagents. `descendants` lists the command lines under a pid.
+    /// shells whose process is gone, find ones no hook announced, then expire silent subagents
+    /// and stale shell holds. `descendants` lists the processes under a pid.
     func prune(now: Date = Date(), alive: (Int32) -> Bool = Liveness.processExists,
-               descendants: (Int32) -> [String] = ProcessTree.descendantCommands) {
+               descendants: (Int32) -> [ProcessTree.Descendant] = ProcessTree.descendantProcesses) {
         endedSessions = endedSessions.filter { now.timeIntervalSince($0.value.at) <= Liveness.idleExpiry }
         for id in endedSessions.keys where endedSessions[id]?.suspended != nil {
             if let expires = endedSessions[id]?.suspendedUntil, now >= expires { endedSessions[id]?.suspended = nil }
@@ -674,22 +704,68 @@ final class SessionStore {
         for (id, s) in sessions where Liveness.isGone(s, restored: restored.contains(id), now: now, alive: alive) {
             remove(id)
         }
-        for (id, s) in sessions {
-            guard s.agent == "claude", s.pid > 0, !s.shells.isEmpty else {
-                shellMisses[id] = nil
-                continue
-            }
-            // A command queued behind a permission prompt has no process yet: hold every shell
-            // while the session waits on the human.
-            if s.phase == .attention {
-                shellMisses[id] = nil
-                continue
-            }
-            let result = ShellLiveness.step(shells: s.shells, misses: shellMisses[id] ?? [:], commands: descendants(s.pid))
-            shellMisses[id] = result.misses.isEmpty ? nil : result.misses
-            if result.shells != s.shells { sessions[id]?.shells = result.shells }
-        }
+        for (id, s) in sessions { checkShells(id, s, now: now, descendants: descendants) }
         expireSubagents(now: now)
+        expireShellHolds(now: now)
+    }
+
+    /// Drops shells whose process is gone and, once the main thread's turn has ended, adds Claude
+    /// command shells still running under the session that no hook announced (Bellhop restarted,
+    /// or missed the launch). Such a shell is the subagent's when exactly one could own it, else the
+    /// main thread's (it is listed, never holds). A stopped subagent's held shell that ends is kept
+    /// as ended for `AgentSession.resumeGrace`: the subagent usually resumes on the news. The last
+    /// hold ending is a finished moment, like `SubagentStop`; finding a shell is silent.
+    private func checkShells(_ id: String, _ s: AgentSession, now: Date,
+                             descendants: (Int32) -> [ProcessTree.Descendant]) {
+        // The main turn ended, or a restart left only a subagent's events to go on.
+        let discovering = s.basePhase == .yourTurn || (s.basePhase == .idle && s.runningSubagentCount > 0)
+        let live = s.shells.filter { $0.endedAt == nil }
+        // A command queued behind a permission prompt has no process yet: hold every shell
+        // while the session waits on the human.
+        guard s.agent == "claude", s.pid > 0, !live.isEmpty || discovering, s.phase != .attention else {
+            shellMisses[id] = nil
+            return
+        }
+        let processes = descendants(s.pid)
+        let result = ShellLiveness.step(shells: live, misses: shellMisses[id] ?? [:], commands: processes.map(\.command))
+        shellMisses[id] = result.misses.isEmpty ? nil : result.misses
+        let kept = Set(result.shells.map(\.id))
+        let running = Set(s.subagents.filter(\.holds).map(\.id))
+        // Only announced background work makes its subagent resume; a found shell may have been foreground.
+        let ended = live.filter { shell in
+            guard !kept.contains(shell.id), shell.holds, !shell.discovered, let agent = shell.agentID else { return false }
+            return !running.contains(agent)
+        }.map { shell -> BackgroundShell in
+            var shell = shell
+            shell.endedAt = now
+            return shell
+        }
+        let found = discovering ? ShellLiveness.discover(processes, known: result.shells, owners: s.shellOwners,
+                                                         foreground: s.foregroundCommands, now: now,
+                                                         within: AgentSession.shellHoldLimit) : []
+        guard result.shells.count != live.count || !found.isEmpty, var next = sessions[id] else { return }
+        next.setShells(s.shells.filter { $0.endedAt != nil } + ended + result.shells + found, at: now)
+        sessions[id] = next
+        if found.isEmpty { finished(id, from: s.phase, to: next) }
+    }
+
+    /// A live phase change that the housekeeping tick made: the last hold ended, so it is a your-turn
+    /// moment like `SubagentStop`. A restored session never sounds.
+    private func finished(_ id: String, from old: Phase, to session: AgentSession) {
+        guard old == .working, session.phase != .working, !restored.contains(id) else { return }
+        onTransition?(session, old)
+    }
+
+    /// A shell that has held a session for `shellHoldLimit` stops holding it, and an ended shell whose
+    /// subagent did not resume within `resumeGrace` is forgotten. When that ends the last hold it is
+    /// the turn's finished moment, once.
+    private func expireShellHolds(now: Date) {
+        for (id, s) in sessions where s.shells.contains(where: \.holds) {
+            var next = s
+            guard next.expireShellHolds(now: now) else { continue }
+            sessions[id] = next
+            finished(id, from: s.phase, to: next)
+        }
     }
 
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.

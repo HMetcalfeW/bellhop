@@ -24,6 +24,7 @@ enum Snapshot {
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
+            let smart = demoSmartStore()
             let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
             struct Shot {
                 var name: String
@@ -61,6 +62,7 @@ enum Snapshot {
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
                 Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
+                Shot(name: "7-expanded-background-work", store: demoBackgroundWork(), history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
                 Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
@@ -103,6 +105,9 @@ enum Snapshot {
                      notices: [.restartAfterDifferentVersion]),
                 Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
                      notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
+                Shot(name: "17-expanded-smart-titles", store: smart, history: noHistory, mode: .expanded),
+                Shot(name: "17-peek-smart-summary", store: smart, history: noHistory, mode: .peek, peek: "m2"),
+                Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
@@ -349,6 +354,42 @@ enum Snapshot {
         return store
     }
 
+    /// Background work after the turn ended: a subagent's own test run holds its session at working
+    /// ("waiting on its own background work"), a main-thread dev server only lists its command.
+    static func demoBackgroundWork() -> SessionStore {
+        let store = inlineStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = "\(projects)/\(id == "b1" ? "drydock" : "site")"
+            // A pid: the process check can see these shells end, so a subagent's may hold the row.
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "pid": id == "b1" ? 41001 : 41002], replay: true)
+        }
+        send("b1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Strip the PR scripts",
+                    "model": "claude-opus-5-5"], ago: 50 * 60)
+        send("b1", ["hook_event_name": "UserPromptSubmit", "prompt": "build WP1 in the background"], ago: 45 * 60)
+        send("b1", ["hook_event_name": "PreToolUse", "tool_name": "Agent",
+                    "tool_input": ["subagent_type": "builder", "description": "WP1: strip scripts", "run_in_background": true]],
+             ago: 44 * 60 + 1)
+        send("b1", ["hook_event_name": "SubagentStart", "agent_id": "w1", "agent_type": "builder"], ago: 44 * 60)
+        send("b1", ["hook_event_name": "Stop", "last_assistant_message": "WP1 is running in the background.",
+                    "background_tasks": [["id": "w1", "type": "subagent", "agent_type": "builder", "description": "WP1: strip scripts"]]],
+             ago: 44 * 60 - 5)
+        send("b1", ["hook_event_name": "PreToolUse", "agent_id": "w1", "agent_type": "builder", "tool_name": "Bash",
+                    "tool_use_id": "g1", "tool_input": ["command": "go test -race ./hack/...", "run_in_background": true]], ago: 6 * 60)
+        send("b1", ["hook_event_name": "SubagentStop", "agent_id": "w1", "agent_type": "builder"], ago: 6 * 60 - 3)
+
+        send("b2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Landing page hero animation",
+                    "model": "claude-sonnet-5-5"], ago: 15 * 60)
+        send("b2", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "dev1",
+                    "tool_input": ["command": "npm run dev", "run_in_background": true]], ago: 14 * 60)
+        send("b2", ["hook_event_name": "Stop", "last_assistant_message": "The dev server is running on :5173.",
+                    "background_tasks": [["id": "bx1", "type": "shell", "command": "npm run dev"]]], ago: 60)
+        return store
+    }
+
     /// Three sessions in long, similar folders: the label keeps each one's first component and the basename.
     static func demoLongFolders() -> SessionStore {
         let store = inlineStore()
@@ -462,6 +503,50 @@ enum Snapshot {
         send("l3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix the flaky history parser test",
                     "model": "claude-sonnet-5-5"], ago: 7 * 60, cwd: site)
         send("l3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed."], ago: 60, cwd: site)
+        return store
+    }
+
+    /// Smart titles and a summary, as the classifier would have set them. `m1` and `m3` have no
+    /// title from the agent; `m2` has a two-question ask with a summary over the agent's own words;
+    /// `m4` has a smart title that fills the column.
+    static func demoSmartStore() -> SessionStore {
+        let store = inlineStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = projects
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv], replay: true)
+        }
+        send("m1", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 14 * 60)
+        send("m1", ["hook_event_name": "UserPromptSubmit",
+                    "prompt": "the island takes a moment to open when I hover, make it feel native"], ago: 12 * 60)
+        send("m1", ["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                    "tool_input": ["file_path": "\(projects)/bellhop/Sources/Bellhop/IslandController.swift"]], ago: 20)
+        send("m2", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-sonnet-5-5"], ago: 11 * 60)
+        send("m2", ["hook_event_name": "UserPromptSubmit", "prompt": "set up the Codex hooks for the installer"], ago: 10 * 60)
+        send("m2", ["hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+                    "tool_input": ["questions": [
+                        ["question": "Before I touch the installer: should the Codex hooks be installed globally in the home folder or only for this project, and should I back up the existing hooks file first?",
+                         "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]],
+                        ["question": "Keep the existing user hooks when the file already has some?"],
+                    ]]], ago: 75)
+        send("m3", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 13 * 60)
+        send("m3", ["hook_event_name": "UserPromptSubmit", "prompt": "the history parser test fails every few runs"], ago: 12 * 60)
+        send("m3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed: the parser now skips the line cut at a chunk edge. All 42 tests pass."],
+             ago: 240)
+        send("m4", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-sonnet-5-5"], ago: 9 * 60)
+        send("m4", ["hook_event_name": "UserPromptSubmit", "prompt": "make the Codex hook installer keep my hooks"], ago: 8 * 60)
+        send("m4", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": ["command": "swift test"]], ago: 15)
+        store.setSmartTitle("Speed up the island opening on hover", for: "m1")
+        store.setSmartTitle("Codex hook installer setup", for: "m2")
+        if let attention = store.sessions["m2"]?.attention {
+            store.setAttentionSummary("Install Codex hooks globally or per project, back up first, and keep existing hooks?",
+                                      for: "m2", matching: attention)
+        }
+        store.setSmartTitle("Fix flaky history parser test", for: "m3")
+        store.setSmartTitle(longTitle, for: "m4")
         return store
     }
 
