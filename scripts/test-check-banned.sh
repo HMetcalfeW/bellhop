@@ -159,6 +159,7 @@ expect fail "a copied Claude Code extension folder is flagged" "$(fresh_repo v4)
 expect fail "a copied ChatGPT extension folder is flagged" "$(fresh_repo v5)" "assets/openai.chatgpt-0.4.1/resources/icon.png" "x"
 expect fail "a copied Claude desktop app icon is flagged" "$(fresh_repo v6)" "assets/com.anthropic.claudefordesktop.png" "x"
 expect fail "a copied Codex app icon is flagged" "$(fresh_repo v7)" "assets/com.openai.codex/icon.png" "x"
+expect fail "a copied ChatGPT desktop app icon (com.openai.chat only) is flagged" "$(fresh_repo v11)" "assets/com.openai.chat.png" "x"
 expect pass "a screenshot named after an agent is not a vendor icon" "$(fresh_repo v8)" docs/screens/13-new-task-claude-off.png "x"
 expect pass "a doc that mentions the extension ids in its text only" "$(fresh_repo v9)" docs/notes.md "reads anthropic.claude-code- and openai.chatgpt- icons at run time"
 

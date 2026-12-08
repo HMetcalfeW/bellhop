@@ -117,6 +117,17 @@ cp "$FIX/ann-4001.json" "$FIX/ann-7002.json"
 } > "$FIX/jobs-701.json"
 echo '[]' > "$FIX/ann-7011.json"
 cp "$FIX/ann-4001.json" "$FIX/ann-7012.json"
+# A job that timed out without a step is lost too (710). A job that ran steps and then timed out
+# is a real failure, so a lost job beside it must not trigger a whole-run re-run (720).
+cat > "$FIX/jobs-710.json" <<'JSON'
+{"total_count":1,"jobs":[{"id":7101,"run_id":710,"status":"completed","conclusion":"timed_out","name":"Swift and hook tests","steps":[]}]}
+JSON
+cp "$FIX/ann-4001.json" "$FIX/ann-7101.json"
+cat > "$FIX/jobs-720.json" <<'JSON'
+{"total_count":2,"jobs":[{"id":7201,"run_id":720,"status":"completed","conclusion":"timed_out","name":"other","steps":[{"name":"Set up job","status":"completed","conclusion":"success","number":1},{"name":"Run tests","status":"completed","conclusion":"cancelled","number":2}]},{"id":7202,"run_id":720,"status":"completed","conclusion":"cancelled","name":"Swift and hook tests","steps":[]}]}
+JSON
+echo '[]' > "$FIX/ann-7201.json"
+cp "$FIX/ann-4001.json" "$FIX/ann-7202.json"
 # Paginated annotations: the phrase is only on the second page.
 cat > "$FIX/jobs-800.json" <<'JSON'
 {"total_count":1,"jobs":[{"id":8001,"run_id":800,"status":"completed","conclusion":"cancelled","name":"Swift and hook tests","steps":[]}]}
@@ -234,6 +245,9 @@ expect_no_rerun "a job that ran steps is not re-run even if a note has the phras
 expect_no_rerun "a skipped job with the phrase is not re-run" 600 1 failure
 expect_no_rerun "a run with a job that ran and failed is not re-run as a whole (mixed case)" 700 1 failure
 if grep -q '::notice::' "$TMP/rerun.out"; then ok "the mixed case is reported with a notice"; else bad "no notice for the mixed case: $(cat "$TMP/rerun.out")"; fi
+expect_rerun    "a zero-step job that timed out, with the runner-loss note, is re-run" 710 1
+expect_no_rerun "a job that ran steps and timed out blocks the whole-run re-run, even beside a lost job" 720 1 failure
+if grep -q '::notice::' "$TMP/rerun.out"; then ok "the timed-out mixed case is reported with a notice"; else bad "no notice for the timed-out mixed case: $(cat "$TMP/rerun.out")"; fi
 expect_rerun    "runner loss on the second page of jobs is found" 701 1
 expect_rerun    "the phrase on the second page of annotations is found" 800 1
 expect_rerun    "a job object without a steps key counts as zero steps" 900 1
