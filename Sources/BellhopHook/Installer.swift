@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 /// Adds or removes Bellhop's entries in ~/.claude/settings.json, leaving every
@@ -293,19 +294,16 @@ enum Installer {
     }
 
     /// Copies `url` (the file a symlink points at, not the link) to `<name>.bellhop-backup-<stamp>`
-    /// beside it, never overwriting an earlier backup.
+    /// beside it, never overwriting an earlier backup. The name comes from `BackupNames.next`.
     @discardableResult
     static func backUp(_ url: URL) -> Bool {
         let fm = FileManager.default
         let url = resolvedTarget(url)
+        let directory = url.deletingLastPathComponent()
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
-        let base = url.lastPathComponent + ".bellhop-backup-" + stamp
-        var backup = url.deletingLastPathComponent().appendingPathComponent(base)
-        var n = 1
-        while fm.fileExists(atPath: backup.path) {
-            n += 1
-            backup = url.deletingLastPathComponent().appendingPathComponent("\(base)-\(n)")
-        }
+        let existing = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
+        let backup = directory.appendingPathComponent(
+            BackupNames.next(existing: existing, name: url.lastPathComponent, stamp: stamp))
         guard (try? fm.copyItem(at: url, to: backup)) != nil else { return false }
         pruneBackups(of: url, keeping: backup)
         return true
@@ -321,25 +319,15 @@ enum Installer {
     private static func pruneBackups(of url: URL, keeping: URL) {
         let fm = FileManager.default
         let directory = url.deletingLastPathComponent()
-        let prefix = url.lastPathComponent + ".bellhop-backup-"
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path),
-              let pattern = try? NSRegularExpression(pattern: "^(\\d{4}-\\d{2}-\\d{2}T\\d{6}Z)(?:-([2-9]|[1-9]\\d+))?\\z") else { return }
-        var backups: [(name: String, stamp: String, n: Int)] = []
-        for name in names where name.hasPrefix(prefix) {
-            let rest = String(name.dropFirst(prefix.count))
-            let whole = NSRange(rest.startIndex..., in: rest)
-            guard let match = pattern.firstMatch(in: rest, range: whole),
-                  let stamp = Range(match.range(at: 1), in: rest).map({ String(rest[$0]) }),
-                  (try? fm.attributesOfItem(atPath: directory.appendingPathComponent(name).path))?[.type] as? FileAttributeType == .typeRegular
-            else { continue }
-            let n = Range(match.range(at: 2), in: rest).flatMap { Int(rest[$0]) } ?? 1
-            backups.append((name, stamp, n))
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
+        let regular = names.filter {
+            (try? fm.attributesOfItem(atPath: directory.appendingPathComponent($0).path))?[.type] as? FileAttributeType == .typeRegular
         }
-        let newestFirst = backups.sorted { ($0.stamp, $0.n) > ($1.stamp, $1.n) }
+        let newestFirst = BackupNames.newestFirst(regular, name: url.lastPathComponent)
         var kept = Set([keeping.lastPathComponent])
-        for backup in newestFirst where kept.count < backupsKept { kept.insert(backup.name) }
-        for backup in newestFirst where !kept.contains(backup.name) {
-            try? fm.removeItem(at: directory.appendingPathComponent(backup.name))
+        for backup in newestFirst where kept.count < backupsKept { kept.insert(backup) }
+        for backup in newestFirst where !kept.contains(backup) {
+            try? fm.removeItem(at: directory.appendingPathComponent(backup))
         }
     }
 
