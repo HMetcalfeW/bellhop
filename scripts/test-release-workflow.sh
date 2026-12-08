@@ -21,10 +21,16 @@ check_workflow() {
   [ "$(grep -Ec '^  [a-z_]+:' <<<"$trigger")" = 1 ] || problem "more than one trigger"
   ! grep -Eq 'branches|pull_request|workflow_dispatch|schedule' <<<"$trigger" || problem "trigger allows more than tags"
 
-  grep -Eq '^    environment: release$' "$file" || problem "job is not in the release environment"
+  local guard_job release_job
+  guard_job="$(awk '/^  guard:/ {on=1; next} /^  [a-z_-]+:/ {on=0} on' "$file")"
+  release_job="$(awk '/^  release:/ {on=1; next} /^  [a-z_-]+:/ {on=0} on' "$file")"
+  grep -Eq '^    environment: release$' <<<"$release_job" || problem "the release job is not in the release environment"
+  grep -Eq '^    needs: guard$' <<<"$release_job" || problem "the release job does not need the guard job"
+  ! grep -Eq 'environment:|secrets\.' <<<"$guard_job" || problem "the guard job has an environment or a secret"
   grep -Eq '^concurrency:' "$file" || problem "no concurrency group"
   grep -Eq '^    permissions:$' "$file" || problem "job has no permissions block"
-  [ "$(grep -c 'contents: write' "$file")" = 1 ] || problem "contents: write must appear exactly once, on the job"
+  [ "$(grep -c 'contents: write' <<<"$release_job")" = 1 ] && ! grep -q 'contents: write' <<<"$guard_job" ||
+    problem "contents: write must be on the release job only"
   ! grep -Eq '^permissions:.*(write|read-all)' "$file" || problem "workflow-level permissions are not minimal"
 
   while IFS= read -r line; do
@@ -32,8 +38,35 @@ check_workflow() {
   done < <(grep -E '^[[:space:]-]*uses:' "$file")
 
   ! grep -Eq 'set[[:space:]]+(-[a-z]*x|.*xtrace)|bash[[:space:]]+-[a-z]*x' "$file" || problem "shell tracing (set -x) is on"
-  ! grep -Eq '^[[:space:]]*run:.*\$\{\{' "$file" || problem "an expression is expanded inside a run command"
-  ! grep -Eq 'echo[^#]*\$\{?(DEVELOPER_ID_P12|NOTARY_API|HOMEBREW_TAP_TOKEN|keychain_password)' <<<"$(grep -v 'add-mask' "$file")" || problem "a secret is echoed"
+  # Every line of every run command, including block scalars, must be free of expressions.
+  local commands
+  commands="$(awk '
+    /^[[:space:]]*run:/ {
+      match($0, /^[[:space:]]*/); indent = RLENGTH
+      sub(/^[[:space:]]*run:[[:space:]]*/, ""); if ($0 !~ /^[|>][-+]?$/) print
+      block = 1; next
+    }
+    block { match($0, /^[[:space:]]*/); if ($0 ~ /[^[:space:]]/ && RLENGTH <= indent) block = 0; else { print; next } }
+  ' "$file")"
+  [ -n "$commands" ] || problem "found no run commands to check"
+  ! grep -Fq '${{' <<<"$commands" || problem "an expression is expanded inside a run command"
+  [ "$(grep -c 'persist-credentials: false' "$file")" = "$(grep -Ec '^[[:space:]-]*uses: actions/checkout@' "$file")" ] ||
+    problem "a checkout keeps its credentials"
+  ! grep -Eq 'echo[^#]*\$\{?(DEVELOPER_ID_P12|NOTARY_API|HOMEBREW_TAP_TOKEN|keychain_password|header)' <<<"$(grep -v 'add-mask' "$file")" || problem "a secret is echoed"
+
+  # GitHub rejects the whole file (a failed run with no jobs) if job-level env uses the runner context.
+  ! grep -Eq '^      [A-Z_]+: .*\$\{\{ *runner\.' "$file" || problem "job-level env uses the runner context, which GitHub rejects"
+
+  # The tap auth header is masked and reaches git through its environment, not its arguments.
+  grep -Fq 'echo "::add-mask::$header"' "$file" || problem "the tap auth header is not masked"
+  grep -Fq 'GIT_CONFIG_VALUE_0="Authorization: Basic $header"' "$file" || problem "the tap auth header is not passed through GIT_CONFIG_VALUE_0"
+  ! grep -Fq 'http.extraheader=' "$file" || problem "the tap auth header is in a git argument"
+
+  # Tag and version guards.
+  grep -Fq '[[ "$TAG" =~ ^v((0|' "$file" || problem "the tag pattern is not anchored"
+  grep -Fq '))$ ]]' "$file" || problem "the tag pattern has no end anchor"
+  grep -Fq '[ "$plist_version" = "$version" ]' "$file" || problem "the tag is not compared with the Info.plist version"
+  [ "$(grep -Fc '[ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]' "$file")" -ge 2 ] || problem "the checkout commit is not checked in both jobs"
 
   # Secrets: only the documented names, each passed as `NAME: ${{ secrets.NAME }}` in a step env.
   local used
@@ -84,11 +117,11 @@ expect_failure() {
     echo "FAIL: mutation '$name' did not change the workflow"
     exit 1
   fi
-  if check_workflow "$work/$name.yml" > /dev/null; then
+  if reasons="$(check_workflow "$work/$name.yml")"; then
     echo "FAIL: the checks accept a workflow with: $name"
     exit 1
   fi
-  echo "rejects: $name"
+  echo "rejects: $name ->$(head -1 <<<"$reasons")"
 }
 expect_failure branch-trigger "s/^    tags: .*/    branches: [main]/"
 expect_failure extra-trigger "s/^on:/on:\n  workflow_dispatch:/"
@@ -104,5 +137,17 @@ expect_failure echoed-secret 's/^          rm -f "\$p12"/          echo "\$DEVEL
 expect_failure broad-permissions "s/^permissions: \{\}/permissions: write-all/"
 expect_failure no-concurrency "s/^concurrency:/xconcurrency:/"
 expect_failure no-merge-guard "s/git merge-base --is-ancestor/git log/"
+expect_failure expression-in-block "s/^          version=\"\\\$\{BASH_REMATCH\[1\]\}\"/          version=\"\\\${{ github.ref_name }}\"/"
+expect_failure kept-credentials "s/persist-credentials: false/persist-credentials: true/"
+expect_failure unmasked-header "s/add-mask::\\\$header/add-mask::x/"
+expect_failure echoed-header 's/^          tap="\$RUNNER_TEMP\/homebrew-bellhop"/          echo "\$header"/'
+expect_failure header-in-argv 's/^( *)GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader \\/\1git -c http.extraheader=x \\/'
+expect_failure unanchored-tag "s/=~ \\^v\\(/=~ v(/"
+expect_failure no-version-compare 's/\[ "\$plist_version" = "\$version" \]/true/'
+expect_failure no-sha-check "s/= \"\\\$GITHUB_SHA\"/= \"\\\$GITHUB_REF\"/"
+expect_failure guard-environment "s/^  guard:/  guard:\n    environment: release/"
+expect_failure guard-secret "s/^(          GH_TOKEN: .*)/\1\n          HOMEBREW_TAP_TOKEN: \\\${{ secrets.HOMEBREW_TAP_TOKEN }}/"
+expect_failure runner-context-in-env "s/^      NOTARY_PROFILE: .*/      NOTARY_PROFILE: \\\${{ runner.temp }}/"
+expect_failure release-without-guard "s/^    needs: guard/    needs: []/"
 
 echo "PASS: release workflow checks"

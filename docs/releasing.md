@@ -11,9 +11,13 @@ tap. The run waits for the owner's approval before it can use any signing secret
    the Developer role. Download the `.p8` once, and note the key ID and the issuer ID.
 3. **Tap token.** Create a fine-grained personal access token limited to `HMetcalfeW/homebrew-bellhop`
    with Contents: read and write.
-4. **Environment.** In the repo's Settings, Environments, create `release`. Add yourself as a
+4. **Tag ruleset.** In Settings, Rules, create a tag ruleset targeting `v*` that restricts
+   creations, updates and deletions, and blocks force pushes, with only you (or the admin role) on
+   the bypass list. A tag push runs the workflow file from the tagged commit, so this ruleset is
+   what keeps a release tag off an unreviewed commit.
+5. **Environment.** In the repo's Settings, Environments, create `release`. Add yourself as a
    required reviewer and restrict deployment to tags matching `v*`.
-5. **Secrets.** Add each one to the `release` environment, reading the value from a file or the
+6. **Secrets.** Add each one to the `release` environment, reading the value from a file or the
    clipboard so it never appears in a terminal history or a chat:
 
    | Secret | Value |
@@ -42,10 +46,13 @@ tap. The run waits for the owner's approval before it can use any signing secret
    git fetch origin && git tag vX.Y.Z <main sha> && git push origin vX.Y.Z
    ```
 
-3. Open the run under Actions, Release, and approve the deployment to `release`.
+3. Open the run under Actions, Release. Check that the run's commit is on `main` and is the commit
+   you meant to release, then approve the deployment to `release`.
 
-The run stops before it touches a secret if the tag is not on `main`, if it does not match the
-Info.plist version, or if a release for the tag already exists. It publishes the zip and its checksum
+The workflow on `main` runs a guard job first, before the approval prompt and with no secrets. It
+fails if the tag is not on `main`, does not match the Info.plist version, or already has a release.
+A tag pushed on a branch that edits the workflow could skip that guard, so the tag ruleset (setup
+step 4) and your check before approving are what stop that. The release publishes the zip and its checksum
 with the install notes and the commits since the previous tag, then pushes `Casks/bellhop.rb` to the tap.
 
 ## If a run fails
@@ -54,4 +61,10 @@ with the install notes and the commits since the previous tag, then pushes `Cask
   tag again.
 - After the release is published but before the tap is updated: download the zip from the release
   and run `python3 scripts/update-homebrew-cask.py <zip> <tap checkout>`, then commit and push the tap by hand.
+- If the run fails while uploading assets, `gh release create` can leave a draft release behind.
+  Delete it (`gh release delete vX.Y.Z --repo HMetcalfeW/bellhop`) before you retry, because the
+  guard refuses a tag that already has a release.
+- If "Import the Developer ID certificate" fails the identity check, the runner may lack Apple's
+  Developer ID G2 intermediate certificate. Export the `.p12` with the chain, or import the
+  intermediate from Apple's PKI page (apple.com/certificateauthority) in that step.
 - To release by hand instead, use `scripts/release.sh VERSION BUILD` as before.
