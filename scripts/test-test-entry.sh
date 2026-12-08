@@ -8,7 +8,7 @@ SCRIPT="$PWD/scripts/test.sh"
 # BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
-      FAKE_BUILD_FAILS FAKE_FAIL_STAGE
+      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
@@ -17,13 +17,13 @@ fakes="$dir/fakes"
 mkdir -p "$fakes/stages" "$dir/tmp" "$dir/caller-home"
 
 # Fake swift: logs its args and homes. `test` prints FAKE_SWIFT_OUTPUT (printf %b, so it can hold
-# colour codes) and exits FAKE_SWIFT_EXIT, after sending its parent (test.sh) the signal named in
+# glyph bytes), with no trailing newline when FAKE_SWIFT_NO_NEWLINE is set, and exits FAKE_SWIFT_EXIT, after sending its parent (test.sh) the signal named in
 # FAKE_SWIFT_KILL; `build` fails when FAKE_BUILD_FAILS is set.
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
 case "$1" in
-  test) printf '%b\n' "$FAKE_SWIFT_OUTPUT"
+  test) printf '%b' "$FAKE_SWIFT_OUTPUT"; [ -n "${FAKE_SWIFT_NO_NEWLINE:-}" ] || echo
         [ -z "${FAKE_SWIFT_KILL:-}" ] || kill "-$FAKE_SWIFT_KILL" "$PPID"
         exit "${FAKE_SWIFT_EXIT:-0}" ;;
   build) [ -z "${FAKE_BUILD_FAILS:-}" ] ;;
@@ -95,12 +95,14 @@ check "all green exits 0" test "$code" -eq 0
 check "all green says so" has "all stages passed"
 check "the count is shown" has "swift test ran 2870 tests (floor 2000)"
 check "all 11 scripted stages ran" test "$(stage_count)" -eq 11
-check "a stage prints name, result and seconds" has "== release: PASS ("
-check "the summary table lists the swift stage" has "swift tests"
+check "a stage prints one line with name, result and seconds" grep -Eqx '== release: PASS \([0-9]+s\)' <<<"$out"
+check "the summary table has its own row for the release stage" grep -Eqx 'PASS +[0-9]+s  release' <<<"$out"
+check "the summary table has its own row for the swift stage" grep -Eqx 'PASS +[0-9]+s  swift tests' <<<"$out"
+check "the summary table follows the per-stage lines" grep -qx '== summary' <<<"$out"
 check "the hook binary is built before the hook stages" grep -q "^build|build --product bellhop-hook|" "$dir/swift.log"
-FAKE_SWIFT_OUTPUT='\033[32m\xf4\x80\x81\x9b\033[0m Test run with 2,870 tests in 100 suites passed after 3.2 seconds.' run
-check "a glyph, colour codes and a thousands comma still parse" has "swift test ran 2870 tests"
-check "a coloured count passes" test "$code" -eq 0
+FAKE_SWIFT_OUTPUT='\xe2\x9c\x94 Test run with 2,870 tests in 100 suites passed after 3.2 seconds.' run
+check "a glyph and a thousands comma still parse" has "swift test ran 2870 tests"
+check "a glyph and comma count passes" test "$code" -eq 0
 FAKE_SWIFT_OUTPUT="Test run with 1 test in 1 suite passed after 0.1 seconds.
 $GOOD" run
 check "the last count line wins" has "swift test ran 2870 tests"
@@ -141,6 +143,10 @@ RUN_ENV=()
 FAKE_SWIFT_EXIT=1 run
 check "a failing swift test exits non-zero" test "$code" -ne 0
 check "a failing swift test reports its exit code" has "swift test exited 1"
+FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="E5RT encountered an exception" FAKE_SWIFT_EXIT=1 run
+check "the exit message starts on its own line after unterminated output" grep -qx "swift test exited 1" <<<"$out"
+FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="$GOOD" run
+check "the count message starts on its own line after unterminated output" grep -qx "swift test ran 2870 tests (floor 2000)" <<<"$out"
 
 # A count line that says failed does not pass, even when swift exits 0.
 FAKE_SWIFT_OUTPUT="Test run with 2870 tests in 100 suites failed after 3.2 seconds with 1 issue." run
@@ -184,6 +190,8 @@ check "two failures are both named" has "FAILED: swift tests, release"
 FAKE_BUILD_FAILS=1 run
 check "a failed hook build exits non-zero" test "$code" -ne 0
 check "a failed hook build is reported" has "== hook build: FAIL ("
+check "the failed build and both skipped stages are named in FAILED" has "FAILED: hook build, task-hook, hook"
+check "a NOT RUN stage has its own summary row" grep -Eqx 'NOT RUN +- +task-hook' <<<"$out"
 check "the hook stages are NOT RUN after a failed build" has "== hook: NOT RUN (hook build failed)"
 check "the task-hook stage is NOT RUN after a failed build" has "== task-hook: NOT RUN (hook build failed)"
 check "the hook test never ran against a stale binary" never_ran test-hook.sh

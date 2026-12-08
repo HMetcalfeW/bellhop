@@ -99,6 +99,9 @@ skip_stage() { # NAME REASON
   failed+=("$1")
 }
 
+# A message on its own line even when swift's last output had no trailing newline.
+note() { printf '\n%s\n' "$*"; }
+
 # Swift tests, streamed to the terminal and kept in a temp file to read the count from.
 unit_stage() {
   local code count last
@@ -112,28 +115,28 @@ unit_stage() {
   swift_log="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || return 1
   "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} 2>&1 | tee "$swift_log"
   code="${PIPESTATUS[0]}"
-  # Strip colour codes, take the last count line (Swift Testing prints "Test run with 2870 tests in ..."),
-  # and drop thousands separators.
-  last="$(LC_ALL=C sed $'s/\033\\[[0-9;]*m//g' "$swift_log" | grep -Eo 'Test run with [0-9,]+ tests?[^.]*' | tail -n 1 || true)"
+  # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
+  # it carries no colour codes) and drop thousands separators.
+  last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "$swift_log" | tail -n 1 || true)"
   rm -f "$swift_log"; swift_log=""
   count="$(grep -Eo 'with [0-9,]+' <<<"$last" | tr -dc '0-9' || true)"
   if [ "$code" -ne 0 ]; then
-    echo "swift test exited $code"
+    note "swift test exited $code"
     return 1
   fi
   if [ -z "$count" ]; then
-    echo "FAIL: swift test printed no \"Test run with N tests\" line, so it may have run nothing (see the Command Line Tools note in AGENTS.md)"
+    note "FAIL: swift test printed no \"Test run with N tests\" line, so it may have run nothing (see the Command Line Tools note in AGENTS.md)"
     return 1
   fi
   case "$last" in *" passed"*) ;; *)
-    echo "FAIL: swift test exited 0 but its last count line does not say passed: $last"
+    note "FAIL: swift test exited 0 but its last count line does not say passed: $last"
     return 1 ;;
   esac
   if [ "$count" -lt "$min_tests" ]; then
-    echo "FAIL: swift test ran $count tests, below the floor of $min_tests (BELLHOP_TEST_MIN_TESTS)"
+    note "FAIL: swift test ran $count tests, below the floor of $min_tests (BELLHOP_TEST_MIN_TESTS)"
     return 1
   fi
-  echo "swift test ran $count tests (floor $min_tests)"
+  note "swift test ran $count tests (floor $min_tests)"
 }
 
 hook_build_stage() { "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook; }
