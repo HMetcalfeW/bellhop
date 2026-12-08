@@ -51,8 +51,11 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it.
-- **Credentials:** never read `~/.codex/auth.json`, Keychain items or OAuth tokens. Never call usage
-  or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+- **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
+  Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
+  With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
+  source is on. Never use Claude Code's login, an `ant` profile or any other credential, and never
+  call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,

@@ -172,11 +172,11 @@ enum HookStatusLevel: Equatable {
 
 /// The colour of a root row's tile (8.1). The values live in the theme; this names which.
 enum SettingsTileKind: Equatable {
-    case sounds, phone, hooks, neutral
+    case sounds, phone, hooks, smart, neutral
 }
 
 enum RootRowKind: Equatable, CaseIterable {
-    case sounds, phone, hooks, general, about
+    case sounds, phone, hooks, smart, general, about
 }
 
 struct RootRow: Equatable {
@@ -236,7 +236,8 @@ enum SystemRows {
 
     // MARK: Root
 
-    static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up") -> [RootRow] {
+    static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up",
+                         smart: SmartLine = SmartLine("Off")) -> [RootRow] {
         let hooks = hooksSummary(state)
         return [
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
@@ -244,11 +245,22 @@ enum SystemRows {
             RootRow(kind: .phone, title: "Phone", symbol: "iphone", tile: .phone, value: phoneValue, dot: nil),
             RootRow(kind: .hooks, title: "Hooks", symbol: "link", tile: .hooks,
                     value: hooks.text, dot: hooks.dot),
+            RootRow(kind: .smart, title: "Smart Titles", symbol: "textformat", tile: .smart,
+                    value: smart.text, dot: smartDot(smart.tone)),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
                     value: nil, dot: nil),
             RootRow(kind: .about, title: "About", symbol: "info", tile: .neutral,
                     value: state.version, dot: nil),
         ]
+    }
+
+    /// Smart Titles' value: an amber dot for what needs the user, a red one for what stopped.
+    static func smartDot(_ tone: SmartTone) -> StatusDot? {
+        switch tone {
+        case .neutral: nil
+        case .warning: .amber
+        case .error: .red
+        }
     }
 
     /// 8.1's table, first match wins. `trustUnknown` counts as installed and fine here.

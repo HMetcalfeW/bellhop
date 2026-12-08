@@ -227,6 +227,8 @@ final class IslandController: NSObject {
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
+    /// The smart text service the Smart Titles pages talk to. Set by the app before the first gear press.
+    var smartText: SmartTextService?
     /// Receives every `.settings` target. Nil until the window is built or `wireSettings()` runs; settings controls do nothing before.
     var settingsAction: ((SettingsAction) -> Void)?
     /// The settings state the island's settings view reads. Nil until the first gear press (or `wireSettings()`).
@@ -418,6 +420,7 @@ final class IslandController: NSObject {
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
+        wireSmart(model)
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
         settingsAction = { [weak self] action in self?.performSettings(action) }
@@ -433,6 +436,37 @@ final class IslandController: NSObject {
             if let build { $0.build = build }
         }
         readGeneral()
+    }
+
+    /// Hands the Smart Titles pages the service's state and the closures that reach it. Without a
+    /// service the pages show Off and do nothing.
+    private func wireSmart(_ model: SettingsModel) {
+        guard let service = smartText else { return }
+        let smart = model.smart
+        // The pages and the app run on the main thread; the closures are plain, so each one says so.
+        let onMain: (@MainActor () -> Void) -> Void = { MainActor.assumeIsolated($0) }
+        onMain {
+            smart.state = service.settingsState
+            service.onChange = { [weak smart, weak service] in
+                guard let smart, let service else { return }
+                smart.state = service.settingsState
+            }
+        }
+        smart.onPageOpened = { onMain { service.settingsOpened() } }
+        smart.controls = SmartControls(
+            select: { provider in onMain { service.select(provider) } },
+            pasteKey: { onMain { _ = service.pasteKey() } },
+            removeKey: { onMain { service.removeKey() } },
+            chooseCommand: { [weak self, weak model] in
+                SettingsServices.chooseCommand(above: self?.panel) { url in
+                    if let url { onMain { service.setCommand(url) } }
+                    model?.commandChosen()
+                }
+            },
+            setModel: { id in onMain { service.setModel(id) } },
+            setCommandModel: { text in onMain { service.setCommandModel(text) } },
+            sendTest: { onMain { service.startTest() } },
+            loadModels: { onMain { service.startLoadingModels() } })
     }
 
     /// Live phase changes reach sounds, phone notifications and the island peek.

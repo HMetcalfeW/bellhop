@@ -612,6 +612,9 @@ extension Snapshot {
         for shot in PhoneSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
+        for shot in SmartSettingsDemoState.allCases {
+            writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
+        }
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
     }
 
@@ -633,6 +636,77 @@ extension Snapshot {
         .environment(\.colorScheme, .dark)
         .environment(\.bellhopSnapshot, true)
         write(view, url)
+    }
+}
+
+/// The Smart Titles pages and the root row, with fixed state: nothing is read from this Mac and nothing is sent.
+enum SmartSettingsDemoState: String, CaseIterable {
+    case off, needsKey = "needs-key", ready, tested, rejected, command, commandMissing = "command-missing"
+    case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
+    case rootReady = "root-ready", rootRejected = "root-rejected"
+
+    var fileName: String {
+        switch self {
+        case .rootReady, .rootRejected: "settings-\(rawValue.replacingOccurrences(of: "root-", with: "root-smart-"))"
+        default: "settings-smart-\(rawValue)"
+        }
+    }
+
+    var route: SettingsRoute {
+        switch self {
+        case .model, .modelList, .modelListFailed, .modelBadID: .smartModel
+        case .sent: .smartSent
+        case .rootReady, .rootRejected: .root
+        default: .smart
+        }
+    }
+
+    var hover: SettingsAction? {
+        switch self {
+        case .ready: .smart(.select(.claudeAPI))
+        case .modelList: .smart(.chooseModel("claude-opus-4-1-20250805"))
+        case .rootReady: .openPage(.smart)
+        default: nil
+        }
+    }
+
+    var state: SmartSettingsState {
+        var s = SmartSettingsState()
+        let key = SmartKeyStatus.stored(hint: "4Fq9")
+        switch self {
+        case .off: break
+        case .needsKey: s.provider = .claudeAPI
+        case .ready, .rootReady, .model, .modelList, .modelListFailed, .modelBadID:
+            s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 37
+        case .tested:
+            s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 38
+            s.test = .passed(title: "Speed up island hover", seconds: 0.8)
+        case .rejected, .rootRejected:
+            s.provider = .claudeAPI; s.keyStatus = key; s.problem = .keyRejected; s.requestsToday = 12
+        case .command:
+            s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer"); s.commandModel = "haiku"
+            s.requestsToday = 9
+        case .commandMissing:
+            s.provider = .command; s.commandStatus = .notFound(fileName: "title-writer")
+        case .sent: break
+        }
+        switch self {
+        case .modelList:
+            s.modelList = .loaded([
+                ClaudeModel(id: "claude-opus-4-1-20250805", name: "Claude Opus 4.1", created: Date(timeIntervalSince1970: 1_754_000_000)),
+                ClaudeModel(id: "claude-3-7-sonnet-20250219", name: "Claude Sonnet 3.7", created: Date(timeIntervalSince1970: 1_740_000_000)),
+            ] + SmartModels.builtIn.map { ClaudeModel(id: $0.id, name: $0.name, created: Date(timeIntervalSince1970: 1_760_000_000)) })
+        case .modelListFailed: s.modelList = .failed
+        default: break
+        }
+        return s
+    }
+
+    @MainActor
+    func makeModel() -> SettingsModel {
+        let smart = SmartSettingsModel(state: state)
+        if self == .modelBadID { smart.setModelIDText("opus 4"); smart.commitDrafts() }
+        return SettingsModel.demo(route: route, smart: smart)
     }
 }
 
