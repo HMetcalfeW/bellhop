@@ -117,6 +117,8 @@ struct SystemSettingsState: Equatable {
     var running: [HookAgent: HookCommand] = [:]
     var soundsOn = true
     var openAtLogin = false
+    /// Why the last Open at Login change did not take, shown under the first group on General.
+    var loginError: String?
     var openOnHover = true
     var keepHistoryOpen = false
     /// The preference. The row reads on only while it is on and gh was found.

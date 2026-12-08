@@ -78,6 +78,8 @@ final class IslandUI {
     var editorOpen: Bool { finderOpen || newTaskOpen || settingsOpen }
     var notch = CGSize(width: 200, height: 32)
     var hasNotch = true
+    /// The first-run guide the empty list shows, or nil for the ordinary empty line. The controller is its only writer.
+    var setup: SetupGuide?
     /// The window is hidden: every animation stops.
     var occluded = false
     /// Row order frozen while the pointer is inside an open island (nil: sorted live).
@@ -254,12 +256,15 @@ enum Metrics {
     /// its toggle row counts (the empty state carries its own button).
     static func contentHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                               historyOpen: Bool = false, historyExpanded: Bool = false,
-                              frozen: FrozenOrder? = nil) -> CGFloat {
+                              frozen: FrozenOrder? = nil, setup: SetupGuide? = nil) -> CGFloat {
         let labels = RowLabels(ss)
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
             sectionHeader + g.sessions.map { rowHeight($0, labels: labels, frozen: frozen) }.reduce(0, +)
         }
-        if ss.isEmpty { blocks.append(noticeRow + hooksRow) }
+        if ss.isEmpty {
+            // The guide carries the hooks prompt itself; history keeps its toggle row under it.
+            blocks.append(setup.map { $0.height + (hist.isEmpty ? 0 : noticeRow) } ?? noticeRow + hooksRow)
+        }
         let recent = historyRows(hist, expanded: historyExpanded)
         if !hist.isEmpty, historyOpen {
             // The toggle row heads the list; with no live sessions the section header does, and the toggle is the empty line's.
@@ -272,9 +277,9 @@ enum Metrics {
 
     static func listHeight(_ ss: [AgentSession], _ hist: [HistoryEntry],
                            historyOpen: Bool = false, historyExpanded: Bool = false,
-                           frozen: FrozenOrder? = nil) -> CGFloat {
+                           frozen: FrozenOrder? = nil, setup: SetupGuide? = nil) -> CGFloat {
         min(contentHeight(ss, hist, historyOpen: historyOpen,
-                          historyExpanded: historyExpanded, frozen: frozen), maxList)
+                          historyExpanded: historyExpanded, frozen: frozen, setup: setup), maxList)
     }
 
     static func bodySize(_ m: IslandMode, _ ui: IslandUI, _ ss: [AgentSession], _ hist: [HistoryEntry],
@@ -298,7 +303,7 @@ enum Metrics {
             }
             if ui.finderOpen { return CGSize(width: expandedWidth, height: n.height + finderHeight + recovery + footer) }
             let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
-                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen)
+                                  historyExpanded: ui.historyExpanded, frozen: ui.frozen, setup: ui.setup)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
             return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui), maxList) + usage + footer)
         }
@@ -566,7 +571,7 @@ struct HeaderBar: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text(RowText.headerLeft(sessionCount: sessions.count, agents: agents))
+            Text((sessions.isEmpty ? ui.setup?.header : nil) ?? RowText.headerLeft(sessionCount: sessions.count, agents: agents))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
@@ -752,7 +757,7 @@ struct ExpandedView: View {
 
     var body: some View {
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
-                                            historyExpanded: ui.historyExpanded, frozen: ui.frozen)
+                                            historyExpanded: ui.historyExpanded, frozen: ui.frozen, setup: ui.setup)
         let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
         let height = min(content, maxHeight)
         VStack(spacing: 0) {
@@ -946,28 +951,50 @@ struct SectionHeader: View {
     }
 }
 
-/// The empty list keeps Hooks setup available for either harness.
+/// The empty list: the first-run guide while an agent is not connected, otherwise the line that keeps
+/// Hooks setup available for either harness.
 struct EmptyLine: View {
     let ui: IslandUI
     var historyAvailable = false
     static let hooksTarget = IslandTarget.settings(.openHooks)
 
     var body: some View {
+        if let guide = ui.setup {
+            VStack(spacing: 0) {
+                SetupGuideView(guide: guide, ui: ui)
+                if historyAvailable {
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        historyToggle
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: Metrics.noticeRow)
+                }
+            }
+            .modifier(Stagger(index: 0))
+        } else {
+            ordinary
+        }
+    }
+
+    private var historyToggle: some View {
+        let hot = ui.hovered == .historyToggle
+        return Text(ui.historyOpen ? "Hide history" : "Show history")
+            .font(.system(size: 11))
+            .foregroundStyle(hot ? Theme.text2 : Theme.text3)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(HoverFill(hot: hot, radius: 8))
+            .islandTarget(.historyToggle)
+            .id(IslandTarget.historyToggle)
+    }
+
+    private var ordinary: some View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text("Start a session after enabling its hooks.").font(.system(size: 12))
                 Spacer(minLength: 0)
-                if historyAvailable {
-                    let hot = ui.hovered == .historyToggle
-                    Text(ui.historyOpen ? "Hide history" : "Show history")
-                        .font(.system(size: 11))
-                        .foregroundStyle(hot ? Theme.text2 : Theme.text3)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(HoverFill(hot: hot, radius: 8))
-                        .islandTarget(.historyToggle)
-                        .id(IslandTarget.historyToggle)
-                }
+                if historyAvailable { historyToggle }
             }
             .foregroundStyle(Theme.text2)
             .padding(.horizontal, 10)

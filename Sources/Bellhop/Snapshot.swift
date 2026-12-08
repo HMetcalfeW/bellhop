@@ -41,6 +41,7 @@ enum Snapshot {
                 var newTask = false
                 var settings: SettingsDemoState? = nil
                 var usage: UsageDemo? = nil
+                var setup: SetupDemo? = nil
                 var newTaskUsage: UsageDemo = .fresh
                 var notices: [StatusNotice] = []
             }
@@ -78,8 +79,18 @@ enum Snapshot {
                      recovery: .codexTerminalClosed, settings: .clip),
                 Shot(name: "13-new-task-claude-off", store: full, history: history, mode: .expanded, newTask: true,
                      newTaskUsage: .codexOnly),
+                Shot(name: "13-new-task-recovery", store: full, history: history, mode: .expanded,
+                     recovery: .tabUnavailable, newTask: true),
+                Shot(name: "settings-clip-recovery", store: full, history: history, mode: .expanded,
+                     recovery: .codexTerminalClosed, settings: .clip),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
+            ] + SetupDemo.allCases.map {
+                Shot(name: $0.fileName, store: empty, history: $0.hasHistory ? history : noHistory, mode: .expanded,
+                     hover: $0.hover, setup: $0)
+            } + [
+                // A session that has started and not been prompted is quiet, so the first one peeks once.
+                Shot(name: "5-setup-first-session-peek", store: demoStore(only: ["d5"]), history: history, mode: .peek, peek: "d5"),
                 Shot(name: "16-collapsed-notice", store: empty, history: noHistory, mode: .collapsed,
                      notices: [.restartAfterUpdate]),
                 Shot(name: "16-collapsed-notice-sessions", store: full, history: history, mode: .collapsed,
@@ -108,6 +119,7 @@ enum Snapshot {
                 ui.hovered = shot.hover
                 for notice in shot.notices { ui.notices.raise(notice) }
                 ui.historyOpen = shot.historyOpen
+                ui.setup = shot.setup.map { SetupGuide($0.inputs) }
                 if let query = shot.finderQuery {
                     ui.finderOpen = true
                     ui.finderQuery = query

@@ -2,11 +2,142 @@
 
 A Dynamic-Island-style home for your coding agents, living in the MacBook notch.
 Agents ring; Bellhop shows you who's working, whose turn it is, and what they're
-asking. Click a session to jump straight to its terminal tab.
+asking. Click a session to jump straight to its terminal tab. It follows Claude Code and Codex.
 
 ![expanded](docs/screens/3-expanded.png)
 
-## States
+## Quick start
+
+Requires macOS 14 or later.
+
+1. Install with Homebrew:
+
+   ```sh
+   brew install --cask hmetcalfew/bellhop/bellhop
+   ```
+
+   Use the full name as shown: Homebrew 6 and later refuses casks from a tap you have not trusted,
+   and the install command trusts this one. To look first, run
+   `brew trust --cask hmetcalfew/bellhop/bellhop` before `brew info --cask hmetcalfew/bellhop/bellhop`.
+
+   Homebrew installs the app and does not start it. The next step is below.
+
+2. Open Bellhop:
+
+   ```sh
+   open -a Bellhop
+   ```
+
+   Bellhop has no Dock icon and no window. It lives in the notch at the top of the screen (a small
+   pill at the top of the main display on a Mac without one). The first time it runs, the island
+   opens by itself and lists the agents it found on your Mac.
+
+3. Click **Connect** beside each agent you use.
+
+4. Start a new `claude` session in a terminal. It appears in the island. For Codex, restart Codex
+   (reload the VS Code window, or quit and reopen the terminal session).
+
+Each connected agent shows **Waiting for the first event…** until Bellhop receives a live event from
+it. **Settings → Hooks** shows the same receipt: **Awaiting first event**, then **Receiving events**.
+Bellhop calls an agent connected only when its hooks are in the file and, for Codex, Codex has trusted
+them. If Bellhop cannot confirm that, the row says so and offers **Try Again**.
+
+Bellhop switches **Open at Login** on the first time you connect an agent, so it is there after a
+restart. The guide shows the switch under the agents; turn it off there or in **Settings → General**,
+and it stays off.
+
+![setup](docs/screens/5-setup-not-connected.png)
+
+Sessions that were already open when you connected do not show until you restart them: Claude Code
+and Codex read their hooks when a session starts.
+
+To open the island later, click the notch, hover it, or press Control-Option-B. Opening Bellhop again
+(`open -a Bellhop`, Spotlight or Finder) while it is running opens the island too, so you can always
+tell it is there.
+
+Bellhop works on Macs without a notch: a small pill at the top of the main display takes the notch's place.
+
+Version 0.1.0 has no Connect button: its empty island shows `hooks: not installed · Install`
+instead. Click **Install**, then start a new session.
+
+### What Connect changes
+
+Connect adds Bellhop's hooks to the agent's own settings file, after saving a backup, and changes
+nothing else.
+
+- **Claude Code**: one entry for each of 13 hook events in `~/.claude/settings.json`. The backup
+  is `settings.json.bellhop-backup-<time>`, beside the file. Every other setting and hook is left
+  alone.
+- **Codex**: the same kind of entries in `~/.codex/hooks.json` (`CODEX_HOME` overrides `~/.codex`).
+  Bellhop then asks Codex to trust them, because Codex never runs a hook it has not reviewed. Codex
+  records that trust in its `config.toml`, which is backed up first. Bellhop never edits
+  `config.toml` by hand.
+
+Each entry runs `bellhop-hook`, a small program inside the app, which passes the event to Bellhop
+on this Mac ([How it works](#how-it-works)). To undo it, switch the agent off in
+**Settings → Hooks**. "Connect" in the island and the switches on the Hooks page do the same
+thing.
+
+## Nothing showing?
+
+- **Start a new session.** A `claude` session that was open before you connected stays invisible.
+  Quit it and start it again.
+- **Restart Codex.** Reload the VS Code window (*Developer: Reload Window*), or quit and reopen the
+  terminal session. Bellhop says "Restart Codex" for as long as an old Codex process is running.
+- **Check the connection.** Click the gear, then **Hooks**. Each agent has a switch and a line
+  under its name that says whether the hooks are whole, need repair or failed, with a **Repair**
+  button when they do.
+- **Connect failed.** The island says why. "Couldn't update `~/.claude/settings.json`" most often
+  means the file is not valid JSON, in which case Bellhop leaves it untouched, or that it is not
+  writable. Fix the file and click **Try Again**. To see the full error, run the command yourself
+  (see [Command line](#command-line) for the path):
+
+  ```sh
+  /Applications/Bellhop.app/Contents/MacOS/bellhop-hook install        # Claude Code
+  /Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-install  # Codex
+  ```
+
+- **The agent runs somewhere else.** Bellhop shows sessions that run on this Mac, because the hooks
+  run where the agent runs. Sessions over SSH, in a dev container or in a cloud environment never
+  appear. For the Claude Code or Codex extension in VS Code or Cursor, reload the window
+  (*Developer: Reload Window*) after you connect.
+- **Codex says it could not be asked to trust the hooks.** Bellhop looks for `codex` in
+  `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.npm-global/bin`, `~/.bun/bin` and the
+  VS Code and Cursor extension folders. A Codex installed under nvm, fnm, volta, mise or asdf is in
+  none of them, so the hooks are written but untrusted and Codex never runs them. Link it into one
+  of those folders, then click **Try Again** and restart Codex:
+
+  ```sh
+  mkdir -p ~/.local/bin && ln -s "$(command -v codex)" ~/.local/bin/codex
+  ```
+
+- **You moved the app.** The hooks hold the app's full path. Switch the agent off and on again in
+  **Settings → Hooks** (or click **Repair**) after moving `Bellhop.app`.
+- **Subagents do not show after an update.** Reinstall the hooks (**Repair**, the right-click menu,
+  or `bellhop-hook install`) and restart running sessions.
+
+### Permissions macOS may ask for
+
+Bellhop needs no permission to show your sessions. Each prompt below appears the first time you
+use the feature that needs it.
+
+- **Automation**, the first time you click a session that runs in Terminal or iTerm2. Bellhop asks
+  the terminal to bring the right tab forward. If you decline, clicking a session shows "Allow
+  Bellhop to control your terminal in Automation settings." with a button that opens that pane.
+- **Media & Apple Music**, the first time you open the Apple Music tab when choosing a sound. If
+  you decline, the tab explains and links to *Privacy & Security > Media & Apple Music*.
+- **Files in your Documents, Desktop or Downloads folder, or on a network or external volume.**
+  Bellhop reads each live session's `.git/HEAD` (and `commondir` for a worktree) to show its branch.
+  macOS may ask whether Bellhop can access that folder the first time a session in it appears. If you
+  decline, the row shows no branch, worktree or pull request.
+- **Open at Login** is switched on when you connect your first agent, and you can turn it off in the
+  guide or in **Settings → General**; macOS lists Bellhop under Login Items. If macOS holds the
+  request for approval, the guide's row says where to allow it.
+- The hot key needs no Accessibility permission.
+
+## Features
+
+### Sessions and states
 
 The island is flat black with white text in four levels, in the spirit of the macOS system UI.
 Colour appears in one place only, a small dot that says what state a session is in, so it reads
@@ -46,110 +177,6 @@ a plain glyph shows (an asterisk for Claude, `</>` for Codex, a terminal for the
 *Increase Contrast* on, text and the peek countdown get brighter; with *Reduce Motion* on, the
 collapsed island's pulsing dot holds still (the peek countdown still runs).
 
-## Install
-
-Requires macOS 14 or later.
-
-After installing, open the island and choose **Set Up Hooks**. In **Settings → Hooks**,
-turn on Claude Code, Codex, or both. Start or restart each harness you enabled. Its row
-shows **Awaiting first event** until Bellhop gets a live event from that harness, then
-shows **Receiving events**.
-
-### With Homebrew
-
-For a new installation, Homebrew places Bellhop in `/Applications`:
-
-```sh
-brew install --cask hmetcalfew/bellhop/bellhop
-```
-
-To move from a source or ZIP installation, quit Bellhop and move the previous app bundle
-aside for rollback. Install at the same path to preserve the absolute paths used by hooks.
-For an existing `~/Applications/Bellhop.app`, use:
-
-```sh
-brew install --cask --appdir="$HOME/Applications" hmetcalfew/bellhop/bellhop
-```
-
-If the path must change, turn off the old hooks before moving the old app. Use the Hooks
-page in Bellhop Settings, or the island's right-click menu in the first release. Open the
-new app and enable the desired Claude Code and Codex hooks. Check both hook statuses and
-follow any restart or reload instructions shown by the app.
-
-To upgrade, quit Bellhop first:
-
-```sh
-brew update
-brew upgrade --cask hmetcalfew/bellhop/bellhop
-```
-
-Before uninstalling, turn off enabled hooks in Bellhop Settings (or the island's
-right-click menu in the first release) and quit the app:
-
-```sh
-brew uninstall --cask hmetcalfew/bellhop/bellhop
-```
-
-Your Bellhop preferences and other settings remain in place.
-
-### From a release
-
-When a versioned ZIP is available on GitHub Releases, download it and unzip it. Quit
-Bellhop, then move `Bellhop.app` to your existing install location (usually
-`~/Applications/Bellhop.app`) and replace the old copy. For a new install, place it in
-`~/Applications`.
-
-Replacing the app in place keeps your settings. Open Bellhop and check the Claude Code
-and Codex hook status in **Settings → Hooks**. If your previous copy used a
-local signature, macOS may ask for Automation permission again on the first terminal jump.
-Install the first release with an updater manually using these same steps.
-
-### From source
-
-Building from source requires the Xcode Command Line Tools.
-
-```sh
-scripts/build.sh install                                   # builds, copies to ~/Applications, launches
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook install   # adds hooks to ~/.claude/settings.json
-```
-
-The hook installer backs up `settings.json` first and only touches its own entries.
-`bellhop-hook uninstall` removes them and `bellhop-hook status` checks them.
-Claude Code sessions that were already running need a restart to pick up the hooks.
-
-### Stable code signing (recommended)
-
-Bellhop drives Terminal.app via AppleScript, so macOS asks for Automation permission.
-Ad-hoc signed builds get a new identity on every rebuild, so that permission can be
-re-asked or silently lost. Create a local signing identity once:
-
-    scripts/make-signing-identity.sh
-
-This makes a self-signed "Bellhop Local Signing" certificate in a dedicated keychain
-(`~/Library/Keychains/bellhop-signing.keychain-db`), adds it to your keychain search list,
-and trusts it for code signing only (user domain; nothing in the System keychain).
-`scripts/build.sh` then signs with it automatically and falls back to ad-hoc if it's missing.
-`codesign -d -r- build/Bellhop.app` should show `certificate leaf = H"..."` instead of `cdhash`.
-Undo everything with `scripts/make-signing-identity.sh --remove`.
-
-### Codex
-
-Bellhop also follows Codex (the VS Code extension and the bundled CLI):
-
-```sh
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-install    # adds hooks to ~/.codex/hooks.json and has Codex trust them
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-status     # 0 trusted, 1 not installed, 2 untrusted, 3 reload VS Code, 4 trust unknown, 5 unreadable
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-uninstall
-```
-
-`CODEX_HOME` overrides `~/.codex`. After installing, start a new Codex CLI session or
-reload the VS Code window (*Developer: Reload Window*) so Codex picks up the hooks.
-`codex-status` exits 3 when the extension needs a reload. The right-click menu shows the
-same status and can install or remove the hooks.
-
-Right-click (or control-click) the island for: Claude Code and Codex hooks, Play Sounds, open on
-hover, Open at Login, Quit. The gear in the open header opens the settings menu instead.
-
 ### Settings
 
 Click the gear in the open header and the island turns into the settings menu: five rows, each a
@@ -159,13 +186,18 @@ page of its own.
 - **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
 - **Hooks** shows Claude Code and Codex, each with a switch. Turning one on installs its hooks;
   turning one off asks first, in the page, and says what stops working. A line under the name says
-  whether the hooks are whole, need repair or failed, with a Repair button when they do.
+  whether the hooks are whole, need repair or failed, with a Repair button when they do. A
+  connected agent shows **Awaiting first event** until Bellhop gets a live event from it, then
+  **Receiving events**.
 - **General** has Open at Login, Open on hover, Keep history open (the history list starts open
   each time the island opens) and Show pull requests (uses GitHub CLI), which is on when `gh` is
   installed and stops every `gh` call when you turn it off.
 - **About** shows the version, links to the GitHub page and the license, and quits Bellhop.
 
 A back arrow, Esc or Left goes up one level; from the menu itself it returns to the sessions.
+
+Right-click (or control-click) the island for: Claude Code and Codex hooks, Play Sounds, open on
+hover, Open at Login, Quit. The gear in the open header opens the settings menu instead.
 
 ### Phone alerts
 
@@ -302,16 +334,134 @@ folder or choose another checkout, then enter a prompt and click **Launch in Cla
 An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
 and must start with something other than a dash. The usual harness permissions apply.
 
-Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
-the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm
-startup, check Terminal before trying again.
-
 The usage readings show remaining capacity, reset time when reported, and the age of the
 reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
 **Settings → General → Show Claude usage** and start a new interactive Claude session. Bellhop
 leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
 hides or shows Codex's line. The usage strip appears only for the agents switched on that have a
 reading. A stale or missing reading leaves either harness available to launch.
+
+Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
+the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm
+startup, check Terminal before trying again.
+
+## Updating
+
+Quit Bellhop first:
+
+```sh
+brew update
+brew upgrade --cask hmetcalfew/bellhop/bellhop
+```
+
+Then open Bellhop again. Your settings and connections stay in place. If an update adds hook
+events, **Settings → Hooks** shows **Repair**; click it and restart running sessions.
+
+## Uninstalling
+
+Before uninstalling, turn off Open at Login (**Settings → General**) and the enabled hooks in
+**Settings → Hooks** (or the island's right-click menu in the first release). Running
+`bellhop-hook uninstall-all` removes the hooks too. Then quit the app:
+
+```sh
+brew uninstall --cask hmetcalfew/bellhop/bellhop
+```
+
+Your Bellhop preferences and other settings remain in place.
+
+## Other ways to install
+
+### Homebrew, in another folder
+
+For a new installation, Homebrew places Bellhop in `/Applications`.
+
+To move from a source or ZIP installation, quit Bellhop and move the previous app bundle
+aside for rollback. Install at the same path to preserve the absolute paths used by hooks.
+For an existing `~/Applications/Bellhop.app`, use:
+
+```sh
+brew install --cask --appdir="$HOME/Applications" hmetcalfew/bellhop/bellhop
+```
+
+If the path must change, turn off the old hooks before moving the old app. Use the Hooks
+page in Bellhop Settings, or the island's right-click menu in the first release. Open the
+new app and enable the desired Claude Code and Codex hooks. Check both hook statuses and
+follow any restart or reload instructions shown by the app.
+
+### From a release
+
+When a versioned ZIP is available on GitHub Releases, download it and unzip it. Quit
+Bellhop, then move `Bellhop.app` to your existing install location (usually
+`~/Applications/Bellhop.app`) and replace the old copy. For a new install, place it in
+`~/Applications`.
+
+Replacing the app in place keeps your settings. Open Bellhop and check the Claude Code
+and Codex hook status in **Settings → Hooks**. If your previous
+copy used a local signature, macOS may ask for Automation permission again on the first terminal jump.
+Install the first release with an updater manually using these same steps.
+
+### From source
+
+Building from source requires the Xcode Command Line Tools.
+
+```sh
+scripts/build.sh install                                   # builds, copies to ~/Applications, launches
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook install   # adds hooks to ~/.claude/settings.json
+```
+
+The hook installer backs up `settings.json` first and only touches its own entries.
+`bellhop-hook uninstall` removes them and `bellhop-hook status` checks them. You can also
+connect from the island itself (**Connect** in the empty island or the switches in
+**Settings → Hooks**).
+Claude Code sessions that were already running need a restart to pick up the hooks.
+
+### Stable code signing (recommended for source builds)
+
+Bellhop drives Terminal.app via AppleScript, so macOS asks for Automation permission.
+Ad-hoc signed builds get a new identity on every rebuild, so that permission can be
+re-asked or silently lost. Create a local signing identity once:
+
+    scripts/make-signing-identity.sh
+
+This makes a self-signed "Bellhop Local Signing" certificate in a dedicated keychain
+(`~/Library/Keychains/bellhop-signing.keychain-db`), adds it to your keychain search list,
+and trusts it for code signing only (user domain; nothing in the System keychain).
+`scripts/build.sh` then signs with it automatically and falls back to ad-hoc if it's missing.
+`codesign -d -r- build/Bellhop.app` should show `certificate leaf = H"..."` instead of `cdhash`.
+Undo everything with `scripts/make-signing-identity.sh --remove`.
+
+## Command line
+
+Everything the island's Connect button and the Hooks switches do is a `bellhop-hook` command.
+The program is inside the app: `/Applications/Bellhop.app/Contents/MacOS/bellhop-hook` for a
+Homebrew install, `~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook` for a source or ZIP
+install. The examples below use the source path.
+
+### Claude Code
+
+```sh
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook install     # adds hooks to ~/.claude/settings.json
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook status      # prints "Bellhop hooks: n/13 events installed"; exits 0 when all 13 are, else 1
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook uninstall
+```
+
+### Codex
+
+Bellhop also follows Codex (the VS Code extension and the bundled CLI):
+
+```sh
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-install    # adds hooks to ~/.codex/hooks.json and has Codex trust them
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-status     # 0 trusted, 1 not installed, 2 untrusted, 3 restart Codex, 4 trust unknown, 5 unreadable
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-uninstall
+```
+
+`CODEX_HOME` overrides `~/.codex`. After installing, restart Codex so it picks the hooks up:
+reload the VS Code window (*Developer: Reload Window*) for the extension's Codex, or quit and
+reopen a terminal session. `codex-status` exits 3 until you do. Exit 1 also covers a partial
+install, and exit 4 means Codex could not be asked (no `codex` found, or it did not answer);
+`BELLHOP_CODEX=/path/to/codex` in the command's environment points the command at a binary
+(the app does not read it; see *Nothing showing?* for the link that works for both). The right-click menu shows the same
+status and can install or remove the hooks.
 
 ## How it works
 
@@ -338,7 +488,7 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
 
 ```sh
 swift build                                 # debug build
-scripts/test.sh                             # unit tests, then the hook end-to-end script
+scripts/test.sh                             # Swift tests, then the hook, release, cask and helper-script checks
 scripts/test.sh unit                        # Swift tests only
 scripts/demo.sh                             # fake four sessions in every state
 scripts/demo.sh clear

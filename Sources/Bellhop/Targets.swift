@@ -9,6 +9,7 @@ enum IslandTarget: Hashable {
     case open              // the collapsed island, or the peek outside its row
     case jump(String)      // live session id
     case resume(String)    // history session id
+    case setup(SetupAction)  // a control of the first-run guide: Connect, Try Again, Repair, Details, Troubleshooting
     case showMore          // expands the history list
     case historyToggle     // shows or hides the history list
     case find
@@ -38,7 +39,7 @@ enum IslandTarget: Hashable {
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
-        case .jump, .resume, .showMore, .historyToggle, .dismiss: true
+        case .jump, .resume, .setup, .showMore, .historyToggle, .dismiss: true
         case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice: false
         case .settings(let action): action.inList
         }

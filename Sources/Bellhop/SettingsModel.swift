@@ -245,7 +245,10 @@ final class SettingsModel {
 
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
     var settings: SoundSettings { store.settings }
-    var pageHeight: CGFloat { SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil) }
+    var pageHeight: CGFloat {
+        SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
+            + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
+    }
 
     // MARK: Reading
 
@@ -1620,7 +1623,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
-         generalUsageChecking = "general-usage-checking",
+         generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
     case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
@@ -1631,7 +1634,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
              .hooksReceiving: .hooks
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalHotKeyInUse: .general
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
+             .generalHotKeyInUse: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
         case .about: .about
         }
@@ -1656,6 +1660,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
               s.shortcuts.openIslandAvailable = false; return s }()
         case .waitingShortcutUnavailable:
             { var s = SystemSettingsState.healthy; s.shortcuts.unavailable = .controlOptionShiftJ; return s }()
+        case .generalLoginError:
+            { var s = SystemSettingsState.healthy; s.openAtLogin = false
+              s.loginError = "Couldn’t add Bellhop to Login Items"; return s }()
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
@@ -1670,7 +1677,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     var hover: SettingsAction? {
         switch self {
         case .rootHover: .openPage(.hooks)
-        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalHotKeyInUse: .toggleHoverOpen
+        case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
+             .generalHotKeyInUse: .toggleHoverOpen
         case .about: .openRepository
         default: nil
         }
