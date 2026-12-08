@@ -60,6 +60,26 @@ private let verify = "/usr/bin/python3 /private/tmp/x/verify.py full-final"
         #expect(s.tool?.name == "collaborationwait_agent")
     }
 
+    /// The owner's case: an approved command keeps running in the background while the thread goes on.
+    @Test func anApprovedLongCommandDoesNotKeepTheRequestWhileOtherCommandsRun() {
+        var s = codexSession()
+        s.apply("PreToolUse", tool(verify, id: "x"), at: at(1))
+        s.apply("PermissionRequest", request(verify), at: at(2))
+        #expect(s.phase == .attention)
+
+        for (i, command) in ["ls", "git status", "swift build"].enumerated() {
+            s.apply("PreToolUse", tool(command, id: "y\(i)"), at: at(10 + Double(i) * 10))
+            #expect(s.attention == nil)
+            #expect(s.phase == .working)
+            #expect(s.tool?.summary == command)
+            s.apply("PostToolUse", tool(command, id: "y\(i)"), at: at(15 + Double(i) * 10))
+            #expect(s.attention == nil)
+        }
+        s.apply("PostToolUse", tool(verify, id: "x"), at: at(300))
+        #expect(s.attention == nil)
+        #expect(s.phase == .working)
+    }
+
     @Test func aParallelCallsCompletionDoesNotAnswerTheRequestButTheNextStartDoes() {
         var s = codexSession()
         s.apply("PreToolUse", tool("make a", id: "a"), at: at(1))
