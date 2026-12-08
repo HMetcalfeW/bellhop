@@ -196,9 +196,11 @@ enum ShellLiveness {
         return prefix.trimmingCharacters(in: .whitespaces).count < minProbe ? nil : prefix
     }
 
-    /// The text between `eval '` and `' < /dev/null` in the shell Claude Code runs a Bash command
-    /// in, unquoted. Nil for any other process. The wrapper sources a file from Claude's
-    /// `shell-snapshots` folder, which is what tells it apart from a shell the command itself started.
+    /// The first line of the command Claude Code runs a Bash command as: the text between `eval '`
+    /// and `' < /dev/null` in its wrapper shell, unquoted. Nil for any other process. The wrapper
+    /// sources a file from Claude's `shell-snapshots` folder, which is what tells it apart from a
+    /// shell the command itself started. One line, like `AgentSession.summarize`, so it compares
+    /// equal to the command a hook announced.
     static func claudeCommand(_ commandLine: String) -> String? {
         guard commandLine.contains("/shell-snapshots/snapshot-"),
               let open = commandLine.range(of: "eval '"),
@@ -206,42 +208,49 @@ enum ShellLiveness {
               open.upperBound <= close.lowerBound else { return nil }
         let quoted = commandLine[open.upperBound..<close.lowerBound]
         let text = quoted.replacingOccurrences(of: "'\"'\"'", with: "'").replacingOccurrences(of: "'\\''", with: "'")
-        return text.isEmpty ? nil : text
+        return text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init)
+    }
+
+    /// Whether `commandLine` (a process's argv) runs `shell`: its Claude command is the shell's
+    /// command exactly, which works for any text, or failing that, the shell's probe appears in it.
+    static func runs(_ shell: BackgroundShell, _ commandLine: String) -> Bool {
+        if !shell.command.isEmpty, claudeCommand(commandLine) == shell.command { return true }
+        return probe(shell.command).map { commandLine.contains($0) } == true
+    }
+
+    /// Two entries for one command: the same text, or the same probe.
+    static func same(_ a: BackgroundShell, _ b: BackgroundShell) -> Bool {
+        if a.command == b.command { return true }
+        guard let p = probe(a.command) else { return false }
+        return p == probe(b.command)
     }
 
     /// Background shells found running that no hook announced: a turn ended, so a Claude command
     /// shell still under the session is background work. Only one started within `within` of
-    /// `now`, whose probe can later tell that it ended, and that no `known` shell already covers.
-    /// Each is put down to `owner` (a subagent id, nil for the main thread) and holds only with one.
+    /// `now` and that no `known` shell already covers. Each is put down to `owner` (a subagent id,
+    /// nil for the main thread) and holds only with one.
     static func discover(_ processes: [ProcessTree.Descendant], known: [BackgroundShell], owner: String?,
                          now: Date, within: TimeInterval) -> [BackgroundShell] {
         var found: [BackgroundShell] = []
         for process in processes.sorted(by: { $0.started < $1.started }) {
             guard now.timeIntervalSince(process.started) <= within,
-                  let command = claudeCommand(process.command), probe(command) != nil else { continue }
+                  let command = claudeCommand(process.command) else { continue }
             // A subshell the command forks carries the same argv, so one command is one shell.
-            let covered = (known + found).contains { shell in
-                shell.command == command || probe(shell.command).map { process.command.contains($0) } == true
-            }
-            guard !covered else { continue }
+            guard !(known + found).contains(where: { runs($0, process.command) }) else { continue }
             found.append(BackgroundShell(id: "pid:\(process.pid)", command: command, startedAt: process.started,
                                          agentID: owner, discovered: true, holds: owner != nil))
         }
         return found
     }
 
-    /// One tick: shells whose probe is in `commands` reset their miss count; absent ones count up
-    /// and go at `missLimit`; shells without a probe are never dropped.
+    /// One tick: shells some process runs (`runs`) reset their miss count; absent ones count up
+    /// and go at `missLimit`.
     static func step(shells: [BackgroundShell], misses: [String: Int],
                      commands: [String]) -> (shells: [BackgroundShell], misses: [String: Int]) {
         var kept: [BackgroundShell] = []
         var next: [String: Int] = [:]
         for shell in shells {
-            guard let probe = probe(shell.command) else {
-                kept.append(shell)
-                continue
-            }
-            if commands.contains(where: { $0.contains(probe) }) {
+            if commands.contains(where: { runs(shell, $0) }) {
                 kept.append(shell)
                 continue
             }

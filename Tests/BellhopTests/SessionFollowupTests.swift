@@ -568,15 +568,21 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(again.shells == [dev])
     }
 
-    @Test func aShellWithoutAProbeNeverGoes() {
-        let r = ShellLiveness.step(shells: [short], misses: ["b": 5], commands: [])
-        #expect(r.shells == [short])
-        #expect(r.misses.isEmpty)
+    @Test func aShellWithoutAProbeIsTrackedByItsExactText() {
+        let quoted = BackgroundShell(id: "q", command: #"cd "/w/repo" && go test ./..."#, startedAt: t0)
+        #expect(ShellLiveness.probe(quoted.command) == nil)
+        let claude = ["/bin/zsh -c source /u/.claude/shell-snapshots/snapshot-zsh-1.sh && eval "
+                      + #"'cd "/w/repo" && go test ./...' < /dev/null && pwd -P >| /tmp/claude-1-cwd"#]
+        #expect(ShellLiveness.step(shells: [quoted], misses: ["q": 1], commands: claude).shells == [quoted])
+        let one = ShellLiveness.step(shells: [short, quoted], misses: [:], commands: [])
+        let two = ShellLiveness.step(shells: one.shells, misses: one.misses, commands: [])
+        #expect(one.shells.count == 2)
+        #expect(two.shells.isEmpty, "absence now ends every shell, probe or not")
     }
 
     @Test func shellsAreJudgedIndependently() {
-        let r = ShellLiveness.step(shells: [dev, short], misses: ["a": 1], commands: [])
-        #expect(r.shells == [short])
+        let r = ShellLiveness.step(shells: [dev, short], misses: ["a": 1, "b": 1], commands: wrapped)
+        #expect(r.shells == [dev])
     }
 }
 
@@ -698,12 +704,14 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(st.sessions["a"]?.shells.isEmpty == true)
     }
 
-    @Test func aShellWithAShortProbeIsNeverDropped() {
+    @Test func aShellWithAShortCommandIsTrackedByItsExactText() {
         let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, pid: 700))
         st.ingest(agentEnvelope("PreToolUse", session: "a", ts: 2, pid: 700, extra: bash("ls")))
-        prune(st, [], times: 4)
+        prune(st, ["/bin/zsh -c source /u/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'ls' < /dev/null"], times: 4)
         #expect(st.sessions["a"]?.shells.count == 1)
+        prune(st, [], times: 2)
+        #expect(st.sessions["a"]?.shells.isEmpty == true)
     }
 
     @Test func aDeadSessionIsStillRemovedByTheSamePass() {

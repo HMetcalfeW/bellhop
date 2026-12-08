@@ -127,6 +127,8 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         let gone: (Int32) -> [ProcessTree.Descendant] = { _ in [] }
         rig.store.prune(now: t0.addingTimeInterval(10), alive: { _ in true }, descendants: gone)
         rig.store.prune(now: t0.addingTimeInterval(14), alive: { _ in true }, descendants: gone)
+        #expect(rig.played.isEmpty, "the agent may resume on the news")
+        rig.store.prune(now: t0.addingTimeInterval(14 + AgentSession.resumeGrace + 1), alive: { _ in true }, descendants: gone)
         #expect(rig.store.sessions["s"]?.phase == .yourTurn)
         #expect(rig.played == ["Tink"])
     }

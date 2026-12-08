@@ -682,37 +682,58 @@ final class SessionStore {
 
     /// Drops shells whose process is gone and, once the main thread's turn has ended, adds Claude
     /// command shells still running under the session that no hook announced (Bellhop restarted,
-    /// or missed the launch). Such a shell is the subagent's when one is known to be running or
-    /// waiting on its own work, else the main thread's (it is listed, never holds). The last held
-    /// shell ending is a finished moment, like `SubagentStop`; finding one is silent.
+    /// or missed the launch). Such a shell is the subagent's when exactly one could own it, else the
+    /// main thread's (it is listed, never holds). A stopped subagent's held shell that ends is kept
+    /// as ended for `AgentSession.resumeGrace`: the subagent usually resumes on the news. The last
+    /// hold ending is a finished moment, like `SubagentStop`; finding a shell is silent.
     private func checkShells(_ id: String, _ s: AgentSession, now: Date,
                              descendants: (Int32) -> [ProcessTree.Descendant]) {
         // The main turn ended, or a restart left only a subagent's events to go on.
         let discovering = s.basePhase == .yourTurn || (s.basePhase == .idle && s.runningSubagentCount > 0)
+        let live = s.shells.filter { $0.endedAt == nil }
         // A command queued behind a permission prompt has no process yet: hold every shell
         // while the session waits on the human.
-        guard s.agent == "claude", s.pid > 0, !s.shells.isEmpty || discovering, s.phase != .attention else {
+        guard s.agent == "claude", s.pid > 0, !live.isEmpty || discovering, s.phase != .attention else {
             shellMisses[id] = nil
             return
         }
         let processes = descendants(s.pid)
-        let result = ShellLiveness.step(shells: s.shells, misses: shellMisses[id] ?? [:], commands: processes.map(\.command))
+        let result = ShellLiveness.step(shells: live, misses: shellMisses[id] ?? [:], commands: processes.map(\.command))
         shellMisses[id] = result.misses.isEmpty ? nil : result.misses
+        let kept = Set(result.shells.map(\.id))
+        let running = Set(s.subagents.filter(\.holds).map(\.id))
+        let ended = live.filter { shell in
+            guard !kept.contains(shell.id), shell.holds, let agent = shell.agentID else { return false }
+            return !running.contains(agent)
+        }.map { shell -> BackgroundShell in
+            var shell = shell
+            shell.endedAt = now
+            return shell
+        }
         let found = discovering ? ShellLiveness.discover(processes, known: result.shells, owner: s.likelyShellOwner,
                                                          now: now, within: AgentSession.shellHoldLimit) : []
-        guard result.shells != s.shells || !found.isEmpty, var next = sessions[id] else { return }
-        next.setShells(result.shells + found, at: now)
+        guard result.shells.count != live.count || !found.isEmpty, var next = sessions[id] else { return }
+        next.setShells(s.shells.filter { $0.endedAt != nil } + ended + result.shells + found, at: now)
         sessions[id] = next
-        if found.isEmpty, s.phase == .working, next.phase != .working, !restored.contains(id) { onTransition?(next, s.phase) }
+        if found.isEmpty { finished(id, from: s.phase, to: next) }
     }
 
-    /// A shell that has held a session for `shellHoldLimit` stops holding it. Housekeeping, like
-    /// `expireSubagents`: it neither sounds nor peeks.
+    /// A live phase change that the housekeeping tick made: the last hold ended, so it is a your-turn
+    /// moment like `SubagentStop`. A restored session never sounds.
+    private func finished(_ id: String, from old: Phase, to session: AgentSession) {
+        guard old == .working, session.phase != .working, !restored.contains(id) else { return }
+        onTransition?(session, old)
+    }
+
+    /// A shell that has held a session for `shellHoldLimit` stops holding it, and an ended shell whose
+    /// subagent did not resume within `resumeGrace` is forgotten. When that ends the last hold it is
+    /// the turn's finished moment, once.
     private func expireShellHolds(now: Date) {
         for (id, s) in sessions where s.shells.contains(where: \.holds) {
             var next = s
             guard next.expireShellHolds(now: now) else { continue }
             sessions[id] = next
+            finished(id, from: s.phase, to: next)
         }
     }
 

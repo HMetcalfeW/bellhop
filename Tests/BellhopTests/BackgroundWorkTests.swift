@@ -182,13 +182,60 @@ private final class Rig {
         rig.running = [process(suite, started: 5)]
         rig.prune(at: 8, times: 5)
         #expect(rig.phase == .working)
-        // All background work completed: two ticks without the process end it, with one finished moment.
+        // All background work completed: two ticks without the process end it. The agent is told and
+        // usually resumes, so the row waits `resumeGrace` for its next hook. None comes: one finished moment.
         rig.running = []
         rig.prune(at: 30)
-        #expect(rig.phase == .working)
         rig.prune(at: 34)
+        #expect(rig.phase == .working)
+        #expect(rig.session?.subagentActivity == "1 agent working")
+        #expect(RowText.children(rig.session!).items.isEmpty, "the ended command is not listed")
+        #expect(AgentSession.resumeGrace == 90)
+        rig.prune(at: 34 + 90)
+        #expect(rig.phase == .working)  // exactly the grace: not yet
+        rig.prune(at: 34 + 91)
         #expect(rig.phase == .yourTurn)
-        #expect(rig.session?.phaseSince == at(34))
+        #expect(rig.session?.phaseSince == at(34 + 91))
+        #expect(rig.session?.shells.isEmpty == true)
+        #expect(rig.finished == 1)
+        rig.prune(at: 34 + 200, times: 2)
+        #expect(rig.finished == 1)
+    }
+
+    @Test func anAgentThatResumesWithinTheGraceIsFollowedWithOneMoment() {
+        let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
+        rig.send("SubagentStart", at: 3, agent("a1"))
+        rig.send("Stop", at: 4, stop([agentTask("a1")]))
+        rig.send("PreToolUse", at: 5, backgroundBash(suite, id: "toolu_s", agent: "a1"))
+        rig.send("SubagentStop", at: 6, agent("a1"))
+        rig.prune(at: 30, times: 2)  // the command ended
+        #expect(rig.phase == .working)
+        // The agent reads its output, reports and stops: the row follows it, never green in between.
+        rig.send("PreToolUse", at: 33, ["agent_id": "a1", "agent_type": "builder", "tool_name": "Read",
+                                        "tool_input": ["file_path": "/tmp/s.output"]])
+        #expect(rig.phase == .working)
+        #expect(rig.session?.shells.isEmpty == true)
+        rig.send("SubagentStop", at: 40, agent("a1"))
+        #expect(rig.phase == .yourTurn)
+        rig.send("Stop", at: 45, stop())  // the main thread's wake-up turn
+        rig.prune(at: 200, times: 2)
+        #expect(rig.finished == 1, "one your-turn moment")
+        #expect(!rig.moves.contains { $0.0 == .yourTurn && $0.1 == .working }, "no flap back to working")
+    }
+
+    @Test func anAgentThatResumesBeforeTheCheckNoticesNeedsNoGrace() {
+        let rig = Rig()
+        rig.send("SubagentStart", at: 3, agent("a1"))
+        rig.send("Stop", at: 4, stop([agentTask("a1")]))
+        rig.send("PreToolUse", at: 5, backgroundBash(suite, id: "toolu_s", agent: "a1"))
+        rig.send("SubagentStop", at: 6, agent("a1"))
+        rig.send("PreToolUse", at: 20, ["agent_id": "a1", "agent_type": "builder", "tool_name": "Read",
+                                        "tool_input": ["file_path": "/tmp/s.output"]])
+        rig.prune(at: 22, times: 2)  // the agent already holds the row: the shell just goes
+        #expect(rig.session?.shells.isEmpty == true)
+        rig.send("SubagentStop", at: 30, agent("a1"))
+        #expect(rig.phase == .yourTurn)
         #expect(rig.finished == 1)
     }
 
@@ -220,6 +267,8 @@ private final class Rig {
         #expect(rig.phase == .working)
         #expect(rig.finished == 0)
         rig.send("Stop", at: 40, stop())
+        #expect(rig.phase == .working, "the agent may still pick up its result")
+        rig.prune(at: 36 + 91)
         #expect(rig.phase == .yourTurn)
         #expect(rig.finished == 1)
     }
@@ -240,22 +289,28 @@ private final class Rig {
         #expect(rig.phase == .yourTurn)
         #expect(rig.session?.phaseSince == at(late))
         #expect(rig.session?.shells.count == 1, "still running, so still listed")
-        #expect(rig.finished == 0, "expiry is housekeeping: no sound, no peek")
+        #expect(rig.finished == 1, "the last hold ending is the turn's finished moment")
         // A later Stop that still lists it does not make it hold again.
         rig.send("Stop", at: late + 10, stop([shellTask("b1", "npm run watch")]))
         #expect(rig.phase == .yourTurn)
     }
 
-    @Test func anAgentsCommandWhoseProcessCannotBeCheckedIsBoundedToo() {
+    @Test func anAgentsCommandWithoutAProbeIsTrackedByItsExactText() {
         let rig = Rig()
-        // "ls" is too short to look for in the process table: only the limit ends its hold.
-        rig.send("PreToolUse", at: 2, backgroundBash("ls", id: "toolu_l", agent: "a1"))
+        // The probe stops at the quote, so only the exact text can tell this command ended.
+        let quoted = #"cd "/w/repo" && go test ./..."#
+        #expect(ShellLiveness.probe(quoted) == nil)
+        rig.send("PreToolUse", at: 2, backgroundBash(quoted, id: "toolu_q", agent: "a1"))
         rig.send("SubagentStop", at: 3, agent("a1"))
-        rig.send("Stop", at: 4, stop([shellTask("b1", "ls")]))
+        rig.send("Stop", at: 4, stop([shellTask("b1", quoted)]))
+        rig.running = [process(quoted, started: 2)]
         rig.prune(at: 100, times: 3)
         #expect(rig.phase == .working)
-        rig.prune(at: 3 + AgentSession.shellHoldLimit)
-        #expect(rig.phase == .yourTurn)
+        rig.running = []
+        rig.prune(at: 104, times: 2)
+        rig.prune(at: 104 + 91)
+        #expect(rig.phase == .yourTurn, "within minutes of its end, not after an hour")
+        #expect(rig.finished == 1)
     }
 
     @Test func aSessionWhoseProcessIsGoneIsRemovedWithItsWork() {
@@ -284,9 +339,37 @@ private final class Rig {
         #expect(rig.session?.subagentActivity == "1 command running")
         rig.running = []
         rig.prune(at: 214, times: 2)
+        rig.prune(at: 214 + 91)
         // No main-thread event survived the restart, so the row returns to its base phase.
         #expect(rig.phase == .idle)
         #expect(rig.moves.last.map { $0.0 == .working && $0.1 == .idle } == true)
+    }
+
+    @Test func aRestartWithTheAgentOnlyInTheLastStopListPutsTheCommandDownToIt() {
+        let rig = Rig()
+        // The surviving event is the main Stop listing the agent; the agent is rebuilt as not holding.
+        rig.send("Stop", at: 100, stop([agentTask("a1")]), replay: true)
+        #expect(rig.phase == .yourTurn)
+        rig.running = [process(suite, started: 40, pid: 7100)]
+        rig.prune(at: 200)
+        #expect(rig.session?.shells.first?.agentID == "a1")
+        #expect(rig.phase == .working)
+        #expect(rig.session?.subagentActivity == "1 command running")
+    }
+
+    @Test func aCommandTwoAgentsCouldOwnIsListedWithoutHolding() {
+        let rig = Rig()
+        rig.send("SubagentStart", at: 2, agent("a1"))
+        rig.send("SubagentStart", at: 3, agent("a2"))
+        rig.send("Stop", at: 4, stop([agentTask("a1"), agentTask("a2")]))
+        rig.running = [process(suite, started: 5, pid: 7100)]
+        rig.prune(at: 8)
+        #expect(rig.session?.shells.map(\.id) == ["pid:7100"])
+        #expect(rig.session?.shells.first?.agentID == nil)
+        #expect(rig.session?.runningShellCount == 0)
+        rig.send("SubagentStop", at: 10, agent("a1"))
+        rig.send("SubagentStop", at: 11, agent("a2"))
+        #expect(rig.phase == .yourTurn)
     }
 
     @Test func aFoundCommandWithNoKnownAgentIsTheMainThreadsAndDoesNotHold() {
@@ -323,6 +406,7 @@ private final class Rig {
         #expect(rig.phase == .working)
         rig.running = []
         rig.prune(at: 30, times: 2)
+        rig.prune(at: 30 + 91)
         #expect(rig.phase == .yourTurn)
         #expect(rig.finished == 1)
     }
@@ -389,8 +473,21 @@ private final class Rig {
         #expect(ShellLiveness.discover([process(suite, started: 5)], known: known, owner: nil, now: at(10), within: 3600).isEmpty)
     }
 
-    @Test func aCommandTooShortToTrackIsNotFound() {
-        #expect(ShellLiveness.discover([process("ls", started: 5)], known: [], owner: "a1", now: at(10), within: 3600).isEmpty)
+    @Test func aShortCommandIsFoundAndTrackedByItsText() {
+        let found = ShellLiveness.discover([process("ls", started: 5)], known: [], owner: "a1", now: at(10), within: 3600)
+        #expect(found.map(\.command) == ["ls"])
+    }
+
+    @Test func aMultiLineCommandKeepsItsFirstLine() {
+        let script = "set -e\ngo test ./...\nmake lint"
+        #expect(ShellLiveness.claudeCommand(wrapper(script)) == "set -e")
+        let found = ShellLiveness.discover([process(script, started: 5)], known: [], owner: nil, now: at(10), within: 3600)
+        #expect(found.map(\.command) == ["set -e"])
+        // The hook announces the same first line, so the two are one shell.
+        var s = AgentSession(id: "m", at: t0)
+        s.apply("PreToolUse", backgroundBash(script, id: "toolu_m"), at: at(1))
+        #expect(s.shells.map(\.command) == ["set -e"])
+        #expect(ShellLiveness.runs(s.shells[0], wrapper(script)))
     }
 
     @Test func aMainThreadCommandIsListedButDoesNotHold() {

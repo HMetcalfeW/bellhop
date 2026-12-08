@@ -360,7 +360,8 @@ enum Snapshot {
             var ev = event
             ev["session_id"] = id
             ev["cwd"] = "\(projects)/\(id == "b1" ? "drydock" : "site")"
-            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv], replay: true)
+            // A pid: the process check can see these shells end, so a subagent's may hold the row.
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "pid": id == "b1" ? 41001 : 41002], replay: true)
         }
         send("b1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Strip the PR scripts",
                     "model": "claude-opus-5-5"], ago: 50 * 60)
