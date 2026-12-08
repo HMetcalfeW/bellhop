@@ -42,6 +42,7 @@ enum Snapshot {
                 var usage: UsageDemo? = nil
                 var setup: SetupDemo? = nil
                 var newTaskUsage: UsageDemo = .fresh
+                var newTaskState: NewTaskDemo = .codexDefault
                 var notices: [StatusNotice] = []
             }
             let shots = [
@@ -84,7 +85,10 @@ enum Snapshot {
                      recovery: .codexTerminalClosed, settings: .clip),
                 Shot(name: "15-expanded-git-context", store: gitContext, history: noHistory, mode: .expanded),
                 Shot(name: "15-peek-long-branch", store: gitContext, history: noHistory, mode: .peek, peek: "g4"),
-            ] + SetupDemo.allCases.map {
+            ] + NewTaskDemo.allCases.filter { $0 != .codexDefault }.map {
+                Shot(name: $0.fileName, store: full, history: history, mode: .expanded, hover: $0.hover, newTask: true,
+                     newTaskState: $0)
+            } + SetupDemo.allCases.map {
                 Shot(name: $0.fileName, store: empty, history: $0.hasHistory ? history : noHistory, mode: .expanded,
                      hover: $0.hover, setup: $0)
             } + [
@@ -127,7 +131,7 @@ enum Snapshot {
                 }
                 if shot.newTask {
                     ui.newTaskOpen = true
-                    ui.newTaskModel = .demo()
+                    ui.newTaskModel = .demo(shot.newTaskState)
                     ui.taskUsage = demoUsage(shot.newTaskUsage, now: referenceDate)
                 }
                 if let settings = shot.settings {
