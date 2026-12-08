@@ -568,15 +568,21 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(again.shells == [dev])
     }
 
-    @Test func aShellWithoutAProbeNeverGoes() {
-        let r = ShellLiveness.step(shells: [short], misses: ["b": 5], commands: [])
-        #expect(r.shells == [short])
-        #expect(r.misses.isEmpty)
+    @Test func aShellWithoutAProbeIsTrackedByItsExactText() {
+        let quoted = BackgroundShell(id: "q", command: #"cd "/w/repo" && go test ./..."#, startedAt: t0)
+        #expect(ShellLiveness.probe(quoted.command) == nil)
+        let claude = ["/bin/zsh -c source /u/.claude/shell-snapshots/snapshot-zsh-1.sh && eval "
+                      + #"'cd "/w/repo" && go test ./...' < /dev/null && pwd -P >| /tmp/claude-1-cwd"#]
+        #expect(ShellLiveness.step(shells: [quoted], misses: ["q": 1], commands: claude).shells == [quoted])
+        let one = ShellLiveness.step(shells: [short, quoted], misses: [:], commands: [])
+        let two = ShellLiveness.step(shells: one.shells, misses: one.misses, commands: [])
+        #expect(one.shells.count == 2)
+        #expect(two.shells.isEmpty, "absence now ends every shell, probe or not")
     }
 
     @Test func shellsAreJudgedIndependently() {
-        let r = ShellLiveness.step(shells: [dev, short], misses: ["a": 1], commands: [])
-        #expect(r.shells == [short])
+        let r = ShellLiveness.step(shells: [dev, short], misses: ["a": 1, "b": 1], commands: wrapped)
+        #expect(r.shells == [dev])
     }
 }
 
@@ -591,7 +597,8 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     }
 
     private func prune(_ st: SessionStore, _ commands: [String], times: Int = 1) {
-        for _ in 0..<times { st.prune(now: at(10), alive: { _ in true }, descendants: { _ in commands }) }
+        let processes = commands.map { ProcessTree.Descendant(command: $0) }
+        for _ in 0..<times { st.prune(now: at(10), alive: { _ in true }, descendants: { _ in processes }) }
     }
 
     @Test func aShellInTheDescendantListStays() {
@@ -649,10 +656,13 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(asked == 0)
     }
 
-    @Test func droppingAShellChangesNoPhase() {
+    @Test func droppingAMainThreadShellChangesNoPhase() {
         let st = store()
+        var moves = 0
+        st.onTransition = { _, _ in moves += 1 }
         st.ingest(agentEnvelope("Notification", session: "a", ts: 3, pid: 700, extra: ["notification_type": "idle_prompt"]))
-        #expect(st.sessions["a"]?.phase == .yourTurn)
+        #expect(st.sessions["a"]?.phase == .yourTurn)  // a main-thread shell does not hold the row
+        moves = 0
         let before = st.sessions["a"]
         prune(st, [], times: 2)
         let after = st.sessions["a"]
@@ -661,6 +671,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(after?.phaseSince == before?.phaseSince)
         #expect(after?.attention == before?.attention)
         #expect(after?.updatedAt == before?.updatedAt)
+        #expect(moves == 0)
     }
 
     @Test func aShellQueuedBehindAPermissionPromptIsNotDropped() {
@@ -693,12 +704,14 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(st.sessions["a"]?.shells.isEmpty == true)
     }
 
-    @Test func aShellWithAShortProbeIsNeverDropped() {
+    @Test func aShellWithAShortCommandIsTrackedByItsExactText() {
         let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, pid: 700))
         st.ingest(agentEnvelope("PreToolUse", session: "a", ts: 2, pid: 700, extra: bash("ls")))
-        prune(st, [], times: 4)
+        prune(st, ["/bin/zsh -c source /u/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'ls' < /dev/null"], times: 4)
         #expect(st.sessions["a"]?.shells.count == 1)
+        prune(st, [], times: 2)
+        #expect(st.sessions["a"]?.shells.isEmpty == true)
     }
 
     @Test func aDeadSessionIsStillRemovedByTheSamePass() {
@@ -757,6 +770,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         // The shell blocks on its stdin, so it is alive however slow the machine is; closing the
         // pipe in the defer lets it finish on its own. Nothing is signalled.
         let marker = "read line; echo bellhop-wp7-probe"
+        let testStart = Date()
         let child = Process()
         let stdin = Pipe()
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -771,17 +785,21 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         // One read of the process table can miss a live child: the kernel refuses `KERN_PROCARGS2` now
         // and then while many processes start and exit. A miss is a missed read, not a verdict, so the
         // read is repeated until the child shows. The bound only catches a child that never does.
-        var commands: [String] = []
+        var processes: [ProcessTree.Descendant] = []
+        var commands: [String] { processes.map(\.command) }
         let end = ContinuousClock.now + .seconds(60)
         while !commands.contains(where: { $0.contains(marker) }), ContinuousClock.now < end {
-            commands = ProcessTree.descendantCommands(of: getpid())
+            processes = ProcessTree.descendantProcesses(of: getpid())
             if !commands.contains(where: { $0.contains(marker) }) { try await Task.sleep(for: .milliseconds(5)) }
         }
         #expect(commands.contains { $0.contains(marker) })
+        // The start time is the kernel's: after this test began, not in the future.
+        let started = try #require(processes.first { $0.command.contains(marker) }?.started)
+        #expect(started <= Date() && started > testStart.addingTimeInterval(-1))
         let probe = try #require(ShellLiveness.probe(marker))
         #expect(ShellLiveness.step(shells: [BackgroundShell(id: "x", command: marker)], misses: [:], commands: commands)
             .misses.isEmpty)
         #expect(commands.contains { $0.contains(probe) })
-        #expect(ProcessTree.descendantCommands(of: Int32.max).isEmpty)
+        #expect(ProcessTree.descendantProcesses(of: Int32.max).isEmpty)
     }
 }
