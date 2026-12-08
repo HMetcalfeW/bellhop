@@ -650,6 +650,13 @@ extension AgentSession {
             clearNotificationAttention(from: agentID, at: ts)
             if let blocking { raise(blocking, for: tool, from: agentID, thread: thread, at: ts) }
         } else {
+            // In auto mode Claude fires PermissionRequest and its classifier answers, so the hook alone is
+            // no proof a dialog is up (a long build then looked like a prompt for minutes). A Notification
+            // `permission_prompt`, which Claude sends when it does ask, still raises it. A question or a
+            // plan always waits on the human.
+            if blocking == nil, !isCodexSession, Self.unattendedModes.contains(event["permission_mode"] as? String ?? "") {
+                return false
+            }
             let a = blocking ?? Attention(kind: .permission, title: "Allow \(Self.toolLabel(tool.name))?",
                                           detail: Self.summarize(tool.name, input))
             if tool.id == nil, a.kind == .permission {
@@ -838,6 +845,11 @@ extension AgentSession {
               !name.lowercased().hasSuffix("-" + id.lowercased()) else { return nil }
         return path
     }
+
+    private var isCodexSession: Bool { agent == CodexHistory.agent }
+
+    /// Claude permission modes whose permission checks run without the user.
+    private static let unattendedModes: Set<String> = ["auto", "bypassPermissions", "dontAsk"]
 
     private func isCodexWorker(_ agentID: String?, _ event: [String: Any]) -> Bool {
         agentID != nil && codexWorkerThread(event) == agentID

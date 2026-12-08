@@ -421,4 +421,62 @@ private func bash(_ command: String, id: String? = nil, agent: String? = nil) ->
         s.apply("PreToolUse", call(id: "toolu_2"), at: at(213))
         #expect(s.attention == nil)
     }
+
+    // MARK: Auto mode
+
+    private func mode(_ mode: String, _ event: [String: Any]) -> [String: Any] {
+        var e = event
+        e["permission_mode"] = mode
+        return e
+    }
+
+    @Test(arguments: ["auto", "bypassPermissions", "dontAsk"])
+    func anUnattendedModeRequestIsNotNeedsYou(_ permissionMode: String) {
+        var s = session()
+        s.apply("PreToolUse", mode(permissionMode, bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("PermissionRequest", mode(permissionMode, bash("make", agent: "builder")), at: at(2))
+        #expect(s.attention == nil)
+        #expect(s.phase == .working)
+        s.apply("PostToolUse", mode(permissionMode, bash("make", id: "a", agent: "builder")), at: at(3))
+        #expect(s.phase == .working)
+    }
+
+    @Test(arguments: ["default", "acceptEdits", "plan"])
+    func anAttendedModeRequestStillWaits(_ permissionMode: String) {
+        var s = session()
+        s.apply("PreToolUse", mode(permissionMode, bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("PermissionRequest", mode(permissionMode, bash("make", agent: "builder")), at: at(2))
+        #expect(s.phase == .attention)
+        #expect(s.attentionFrom == "builder")
+    }
+
+    @Test func aRequestWithNoModeStillWaits() {
+        var s = session()
+        s.apply("PermissionRequest", bash("make"), at: at(1))
+        #expect(s.phase == .attention)
+    }
+
+    @Test func anAutoModeQuestionStillWaits() {
+        var s = session()
+        s.apply("PermissionRequest", mode("auto", askQuestion), at: at(1))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.kind == .question)
+    }
+
+    @Test func aPermissionPromptNotificationRaisesWhenTheClassifierDidAsk() {
+        var s = session()
+        s.apply("PermissionRequest", mode("auto", bash("make", agent: "builder")), at: at(1))
+        #expect(s.phase == .working)
+        s.apply("Notification", ["notification_type": "permission_prompt", "message": "Claude needs your permission",
+                                 "permission_mode": "auto"], at: at(2))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.kind == .permission)
+    }
+
+    @Test func autoModeDoesNotHideACodexRequest() {
+        var s = session()
+        s.agent = CodexHistory.agent
+        s.apply("PermissionRequest", mode("auto", bash("make")), at: at(1))
+        #expect(s.phase == .attention)
+    }
 }
