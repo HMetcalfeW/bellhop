@@ -4,6 +4,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/test.sh"
+# This script runs as a stage of scripts/test.sh (and of gate.sh), which export their own homes and
+# BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
+unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
+      BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
+      FAKE_BUILD_FAILS FAKE_FAIL_STAGE
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
@@ -59,7 +64,7 @@ run() {
   rm -rf "$dir"/{swift.log,stages.log,realhome.log} "$dir/tmp" "$dir/caller-home"
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
-  out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS \
+  out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
     FAKE_DIR="$dir" FAKE_SWIFT_OUTPUT="${FAKE_SWIFT_OUTPUT-$GOOD}" \
     HOME="${RUN_HOME:-$dir/caller-home}" CFFIXED_USER_HOME="${RUN_HOME:-$dir/caller-home}" \
     BELLHOP_HOME="${RUN_HOME:-$dir/caller-home}/bellhop" CODEX_HOME="${RUN_HOME:-$dir/caller-home}/codex" \
@@ -268,6 +273,20 @@ check "--filter outside unit is a usage error" test "$code" -eq 2
 run all --filter Foo
 check "--filter with all is a usage error" test "$code" -eq 2
 check "a usage error runs nothing" test "$(stage_count)" -eq 0
+
+# Self-check: the same script, started the way a nested run is, with the caller's environment full of
+# another test.sh's homes and BELLHOP_TEST_* values, must still pass.
+if [ -z "${BELLHOP_TEST_ENTRY_NESTED:-}" ]; then
+  nested=0
+  mkdir -p "$dir/nested-home/bellhop" "$dir/nested-home/codex"
+  BELLHOP_TEST_ENTRY_NESTED=1 BELLHOP_TEST_REAL_HOME=/somewhere/else BELLHOP_TEST_HOMES_PROVIDED=1 \
+    HOME="$dir/nested-home" CFFIXED_USER_HOME="$dir/nested-home" BELLHOP_HOME="$dir/nested-home/bellhop" \
+    CODEX_HOME="$dir/nested-home/codex" BELLHOP_TEST_MIN_TESTS=1 BELLHOP_TEST_SWIFT=/usr/bin/false \
+    BELLHOP_TEST_STAGE_DIR=/nowhere BELLHOP_SWIFTPM_FLAGS=--bogus FAKE_FAIL_STAGE=test-hook.sh \
+    bash "$0" > "$dir/nested.log" 2>&1 || nested=$?
+  code=$nested; out="$(grep -v '^ok' "$dir/nested.log" | tail -n 14)"
+  check "the script passes with another test.sh's environment in its caller" test "$nested" -eq 0
+fi
 
 [ "$fail" -eq 0 ] && echo "test entry tests passed"
 exit "$fail"

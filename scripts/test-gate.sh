@@ -3,6 +3,9 @@
 set -euo pipefail
 # The throwaway repo's commit must not pick up the owner's signing, hooks or identity.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+# Runs nested inside test.sh and gate.sh, which export these; gate.sh reads some of them.
+unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
+      BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS BELLHOP_GATE_SWIFT BELLHOP_GATE_TEST
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/gate.sh"
 
