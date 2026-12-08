@@ -19,10 +19,10 @@ struct ClaudeModelSettings: Equatable {
     /// Merges the files, highest precedence first. `model` and `available` come from the first file
     /// that has them; `denied` is the union. A missing or unreadable file, invalid JSON, a file over
     /// 1 MB, or a key of the wrong type counts as absent.
-    static func read(_ files: [URL]) -> ClaudeModelSettings {
+    static func read(_ files: [URL], open: FileOpener = systemOpen) -> ClaudeModelSettings {
         var result = ClaudeModelSettings()
         for file in files {
-            guard let parsed = parse(file) else { continue }
+            guard let parsed = parse(file, open: open) else { continue }
             if result.model == nil { result.model = parsed.model }
             if result.available == nil { result.available = parsed.available }
             for entry in parsed.denied ?? [] where !result.denied.contains(entry) { result.denied.append(entry) }
@@ -47,9 +47,13 @@ struct ClaudeModelSettings: Equatable {
         }
     }
 
+    /// `open(2)`, taken as a parameter so a test can see the flags the reader asks for.
+    typealias FileOpener = (_ path: String, _ flags: Int32) -> Int32
+    static let systemOpen: FileOpener = { Darwin.open($0, $1) }
+
     /// Opens without blocking and reads only a regular file: a project's `.claude/settings.json` can
     /// be a FIFO (or a link to one), and a blocking open or read would stop the main thread for good.
-    private static func readRegularFile(_ url: URL) -> Data? {
+    private static func readRegularFile(_ url: URL, open: FileOpener) -> Data? {
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -59,8 +63,8 @@ struct ClaudeModelSettings: Equatable {
         return data
     }
 
-    private static func parse(_ url: URL) -> (model: String?, available: [String]?, denied: [String]?)? {
-        guard let data = readRegularFile(url),
+    private static func parse(_ url: URL, open: FileOpener) -> (model: String?, available: [String]?, denied: [String]?)? {
+        guard let data = readRegularFile(url, open: open),
               let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
         let model = file.model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trim = { (list: [String]?) in

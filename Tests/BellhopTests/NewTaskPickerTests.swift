@@ -716,25 +716,50 @@ private let forbiddenFlags: Set<String> = [
         #expect(catalog.models.map(\.id) == ["gpt-6.2-sol", "gpt-6-luna"])
     }
 
-    /// A project can name a FIFO, or a link to one, as its settings file; reading it must not block.
-    @Test func aFifoOrALinkToOneIsNotReadAndDoesNotBlock() throws {
-        let dir = try scratch()
-        defer { try? FileManager.default.removeItem(at: dir) }
+    private func fifoAndLink(in dir: URL) throws -> (fifo: URL, link: URL, user: URL) {
         let fifo = dir.appendingPathComponent("settings.local.json")
         #expect(mkfifo(fifo.path, 0o600) == 0)
         let link = dir.appendingPathComponent("settings.json")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fifo)
         let user = dir.appendingPathComponent("user.json")
         try #"{"model":"opus"}"#.write(to: user, atomically: true, encoding: .utf8)
-        let finished = DispatchSemaphore(value: 0)
-        nonisolated(unsafe) var result = ClaudeModelSettings()
-        DispatchQueue.global().async {
-            result = ClaudeModelSettings.read([fifo, link, user])
-            finished.signal()
+        return (fifo, link, user)
+    }
+
+    /// A project can name a FIFO, or a link to one, as its settings file; it counts as absent. The
+    /// test holds a read end open and queues a settings document in the FIFO from a writer it then
+    /// closes, so every read ends at once with data or end-of-file and nothing can block; a reader
+    /// that skipped the regular-file check would return "evil".
+    @Test func aFifoOrALinkToOneIsNotReadAndTheNextFileStillApplies() throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (fifo, link, user) = try fifoAndLink(in: dir)
+        let held = open(fifo.path, O_RDONLY | O_NONBLOCK)
+        try #require(held >= 0)
+        defer { close(held) }
+        let writer = open(fifo.path, O_WRONLY | O_NONBLOCK)
+        try #require(writer >= 0)
+        let queued = Array(#"{"model":"evil"}"#.utf8)
+        #expect(write(writer, queued, queued.count) == queued.count)
+        close(writer)
+        #expect(ClaudeModelSettings.read([fifo, link, user]) == ClaudeModelSettings(model: "opus"))
+        #expect(ClaudeModelSettings.read([fifo, link]) == ClaudeModelSettings())
+    }
+
+    /// With no writer, a blocking open of a FIFO never returns. The reader must ask for O_NONBLOCK on
+    /// every open, FIFO or not; the opener here adds the flag itself so a regression fails instead of hanging.
+    @Test func everyOpenIsNonBlocking() throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (fifo, link, user) = try fifoAndLink(in: dir)
+        var asked: [(path: String, flags: Int32)] = []
+        let result = ClaudeModelSettings.read([fifo, link, user]) { path, flags in
+            asked.append((path, flags))
+            return ClaudeModelSettings.systemOpen(path, flags | O_NONBLOCK)
         }
-        // A blocked read never signals; this long wait only ever runs out on the bug.
-        #expect(finished.wait(timeout: .now() + 20) == .success, "the read blocked on a FIFO")
-        #expect(result == ClaudeModelSettings(model: "opus"), "the FIFO counts as absent; the next file still applies")
+        #expect(result == ClaudeModelSettings(model: "opus"))
+        #expect(asked.map(\.path) == [fifo.path, link.path, user.path])
+        #expect(asked.allSatisfy { $0.flags & O_NONBLOCK != 0 }, "a settings file was opened without O_NONBLOCK")
     }
 
     @Test func aLinkToARegularSettingsFileIsStillRead() throws {
