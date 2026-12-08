@@ -143,7 +143,7 @@ private func stopped(with ids: [String]) -> AgentSession {
         #expect(s.phase == .idle)
     }
 
-    @Test func shellOnlyIsYourTurn() {
+    @Test func aMainThreadShellIsListedButDoesNotHold() {
         var s = session()
         s.apply("UserPromptSubmit", ["prompt": "go"], at: at(1))
         s.apply("PreToolUse", ["tool_name": "Bash", "tool_use_id": "t1",
@@ -151,15 +151,30 @@ private func stopped(with ids: [String]) -> AgentSession {
         s.apply("Stop", stop([task("sh1", "shell")]), at: at(3))
         #expect(s.shells.count == 1)
         #expect(s.runningSubagentCount == 0)
+        #expect(s.runningShellCount == 0)
         #expect(s.phase == .yourTurn)
         #expect(s.subagentActivity == nil)
     }
 
-    @Test func shellsDoNotHoldAHeldSessionEither() {
+    @Test func aShellOfUnknownLauncherIsTheRunningSubagentsAndKeepsHoldingAfterItStops() {
         var s = stopped(with: ["a1"])
-        s.apply("Stop", stop([task("a1"), task("sh1", "shell")]), at: at(20))
+        s.pid = 4242  // the process check can see the shell end
+        s.apply("Stop", stop([task("a1"), task("sh1", "shell")]), at: at(20))  // no hook announced sh1
+        #expect(s.shells.first?.agentID == "a1")
+        #expect(s.subagentActivity == "1 agent, 1 command running")
         s.apply("SubagentStop", started("a1"), at: at(21))
         #expect(s.shells.count == 1)
+        #expect(s.phase == .working)
+        #expect(s.subagentActivity == "1 command running")
+    }
+
+    @Test func aSubagentsShellDoesNotHoldWhereItsEndCannotBeSeen() {
+        var s = stopped(with: ["a1"])  // no pid: no process check
+        s.apply("PreToolUse", ["agent_id": "a1", "agent_type": "Explore", "tool_name": "Bash", "tool_use_id": "t9",
+                               "tool_input": ["command": "go test ./...", "run_in_background": true]], at: at(20))
+        s.apply("SubagentStop", started("a1"), at: at(21))
+        #expect(s.shells.count == 1, "listed")
+        #expect(s.runningShellCount == 0)
         #expect(s.phase == .yourTurn)
     }
 
