@@ -86,12 +86,28 @@ enum CodexTerminals {
         case lone = "only-tui-in-directory"
     }
 
+    /// What the store knows about a thread that the process table cannot say. The default says
+    /// nothing, so a caller with no store keeps the plain matching.
+    struct JumpHints: Equatable {
+        /// TUIs that are pinned to a newer thread than this one. The old id can still sit in such a
+        /// TUI's argv (`/new` or `/resume` inside it keeps it), but the TUI no longer shows this thread.
+        var movedOn: Set<Identity> = []
+        /// Whether the lone-TUI guess may name `loneTUI`. False once the store holds a record of the
+        /// one TUI that was alone in the thread's directory when the thread was last seen there, and
+        /// the TUI now alone is another: that one is a stranger that arrived after the thread's own closed.
+        var restrictLone = false
+        var loneTUI: Identity?
+
+        func allowsLone(_ tui: Identity) -> Bool { !restrictLone || loneTUI == tui }
+    }
+
     /// Compare every plausible TUI from one process snapshot before choosing a tab.
-    static func jumpMatch(for session: AgentSession, sources: Sources = .live) -> JumpMatch {
+    static func jumpMatch(for session: AgentSession, hints: JumpHints = JumpHints(),
+                          sources: Sources = .live) -> JumpMatch {
         guard let processes = sources.processes() else { return session.jumpMetadataPending ? .metadataPending : .unjudged }
         let id = session.id.lowercased()
         let tuis = distinctTUIs(in: processes)
-        if let exact = exactJumpMatch(id, in: tuis, sources: sources) { return exact }
+        if let exact = exactJumpMatch(id, in: tuis, movedOn: hints.movedOn, sources: sources) { return exact }
         if session.jumpMetadataPending { return .metadataPending }
         guard session.origin == .cli, session.originator?.lowercased().contains("exec") != true else { return .unjudged }
 
@@ -103,7 +119,9 @@ enum CodexTerminals {
             return match.cwd.isEmpty ? .ambiguous(1) : .found(terminal(of: match, sources: sources), evidence: .window)
         }
         guard session.originator != nil else { return .unjudged }
-        if candidates.count == 1, let match = candidates.first, !match.cwd.isEmpty {
+        // Alone means no other TUI here: one that names another thread may be this thread's own,
+        // moved on by /new or the picker, so the plain TUI beside it is not evidence of anything.
+        if nearby.count == 1, let match = candidates.first, !match.cwd.isEmpty, hints.allowsLone(match.identity) {
             return .found(terminal(of: match, sources: sources), evidence: .lone)
         }
         // A TUI started on another thread could have moved on through /new or the resume picker.
@@ -111,15 +129,20 @@ enum CodexTerminals {
     }
 
     /// A history resume may reuse a terminal only when it can prove which thread it holds.
-    static func proofMatch(threadID: String, sources: Sources = .live) -> JumpMatch {
+    static func proofMatch(threadID: String, hints: JumpHints = JumpHints(), sources: Sources = .live) -> JumpMatch {
         guard let processes = sources.processes() else { return .unjudged }
-        return exactJumpMatch(threadID.lowercased(), in: distinctTUIs(in: processes), sources: sources) ?? .missing
+        return exactJumpMatch(threadID.lowercased(), in: distinctTUIs(in: processes), movedOn: hints.movedOn,
+                              sources: sources) ?? .missing
     }
 
-    private static func exactJumpMatch(_ id: String, in tuis: [Proc], sources: Sources) -> JumpMatch? {
+    private static func exactJumpMatch(_ id: String, in tuis: [Proc], movedOn: Set<Identity>,
+                                       sources: Sources) -> JumpMatch? {
         let exact = exactClaimants(id, in: tuis)
         if exact.count > 1 { return .ambiguous(exact.count) }
-        return exact.first.map { .found(terminal(of: $0, sources: sources), evidence: .exact) }
+        guard let claimant = exact.first else { return nil }
+        // A stale claim is not a wrong tab to pick but no tab to pick: say it could not be found.
+        if movedOn.contains(claimant.identity) { return .ambiguous(1) }
+        return .found(terminal(of: claimant, sources: sources), evidence: .exact)
     }
 
     static func distinctTUIs(in processes: [Proc]) -> [Proc] {
@@ -199,6 +222,10 @@ enum CodexTerminals {
         /// as the older thread of a creator-made supersession it must not predate the thread's
         /// last update: resuming it would have updated it.
         var earliestOutside: [String: Date] = [:]
+        /// Per thread that has no pin, the one TUI that is alone in its directories and names no
+        /// other thread: the TUI a jump's lone-TUI guess would take. The store keeps the first one
+        /// it sees, so a later stranger in the same directory is told apart from it.
+        var loneTUI: [String: Identity] = [:]
     }
 
     /// One read of the process table, answered for every probe. Nil when the table could not be
@@ -224,6 +251,7 @@ enum CodexTerminals {
         var supersessionTUI: [String: Identity] = [:]
         var creators: [String: Identity] = [:]
         var earliestOutside: [String: Date] = [:]
+        var loneTUI: [String: Identity] = [:]
         for probe in probes {
             let claims = exactClaimants(probe.id.lowercased(), in: tuis)
             let (verdict, tied) = judge(probe, present: present, tuis: tuis, claims: claims)
@@ -231,6 +259,8 @@ enum CodexTerminals {
             let directories = [probe.cwd] + probe.alsoIn
             let only = onlyTUI(inDirectories: directories, of: tuis)
             earliestOutside[probe.id] = tuis.filter { outside(directories, $0) }.map(\.started).min()
+            if probe.pinned == nil, probe.origin == .cli, claims.isEmpty,
+               let lone = loneCandidate(of: probe, in: tuis) { loneTUI[probe.id] = lone }
             // As the older thread, `only` is the whole question; as the newer one it must also be
             // the sole candidate on the machine (`hasTUI(outside:)`).
             var evidence: Identity?
@@ -251,7 +281,17 @@ enum CodexTerminals {
             if let tied, tied == only, tied == evidence { sole.insert(probe.id) }
         }
         return Sweep(verdicts: verdicts, soleTUI: sole, supersessionTUI: supersessionTUI, creators: creators,
-                     earliestOutside: earliestOutside)
+                     earliestOutside: earliestOutside, loneTUI: loneTUI)
+    }
+
+    /// The TUI `jumpMatch` would take by the lone-TUI guess: the only one possibly in the thread's
+    /// directories, with a readable directory, naming no other thread.
+    private static func loneCandidate(of probe: Probe, in tuis: [Proc]) -> Identity? {
+        let nearby = possiblyIn([probe.cwd] + probe.alsoIn, among: tuis)
+        let id = probe.id.lowercased()
+        guard nearby.count == 1, let tui = nearby.first, !tui.cwd.isEmpty, !namesAnotherThread(than: id, in: tui)
+        else { return nil }
+        return tui.identity
     }
 
     /// The verdict for one probe, and the process it is now tied to, if any.

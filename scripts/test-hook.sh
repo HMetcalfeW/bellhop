@@ -110,6 +110,17 @@ check "SessionEnd still forwarded" test "$(q 2 "d['event']['hook_event_name']")"
 BELLHOP_DEMO=1 "$HOOK" <<<'{"session_id":"demo","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 3
 check "demo events are marked synthetic" test "$(q 3 "d.get('synthetic')")" = "True"
+# The start time lets Bellhop tell a reused pid from the session's own process (SessionEnd: nothing is spooled).
+BELLHOP_PID=$$ "$HOOK" <<<'{"session_id":"started","hook_event_name":"SessionEnd"}' >/dev/null
+wait_lines 4
+check "envelope: pid_started is when the reported pid started" test "$(q 4 "abs(d['pid_started'] - $(LC_ALL=C python3 -I -c "
+import subprocess, time
+out = subprocess.run(['ps', '-o', 'lstart=', '-p', '$$'], capture_output=True, text=True).stdout.strip()
+print(time.mktime(time.strptime(out, '%a %b %d %H:%M:%S %Y')))
+")) < 2")" = "True"
+BELLHOP_PID=2147483000 "$HOOK" <<<'{"session_id":"nopid","hook_event_name":"SessionEnd"}' >/dev/null
+wait_lines 5
+check "envelope: no pid_started for a pid that does not exist" test "$(q 5 "'pid_started' in d")" = "False"
 "$HOOK" <<<'{"session_id":"../evil","hook_event_name":"Stop"}' >/dev/null
 check "unsafe session id is not spooled" bash -c "[ ! -e '$SUPPORT/evil.json' ] && [ ! -e '$T/Library/Application Support/evil.json' ] && [ -z \"\$(ls '$SPOOL')\" ]"
 "$HOOK" <<<'{"hook_event_name":"Stop"}' >/dev/null

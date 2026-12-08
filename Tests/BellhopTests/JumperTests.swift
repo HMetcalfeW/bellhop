@@ -399,13 +399,12 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(rec.apps.map(\.bundle) == ["com.googlecode.iterm2"])
     }
 
-    @Test(arguments: ["Apple_Terminal", "iTerm.app"])
-    func noTtyBringsTheAppForwardWithoutANotice(termProgram: String) {
+    @Test func noTtyInITermBringsTheAppForwardWithoutANotice() {
         let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: live(env: ["TERM_PROGRAM": termProgram]), io: rec.io) { outcomes.append($0) }
+        Jumper.jump(to: live(env: ["TERM_PROGRAM": "iTerm.app"]), io: rec.io) { outcomes.append($0) }
         #expect(rec.runs.isEmpty)
-        #expect(rec.apps.count == 1)
+        #expect(rec.apps.map(\.bundle) == ["com.googlecode.iterm2"])
         #expect(outcomes == [nil])
     }
 
@@ -413,8 +412,36 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         let rec = JumpRecorder()
         rec.canOpenApp = false
         var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: live(env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io) { outcomes.append($0) }
+        Jumper.jump(to: live(env: ["TERM_PROGRAM": "iTerm.app"]), io: rec.io) { outcomes.append($0) }
         #expect(outcomes == [.appUnavailable])
+    }
+
+    /// A headless `claude -p` run from a Bash tool has Terminal's bundle id and no tty. The tab in
+    /// front is not its tab, so Terminal is not brought forward.
+    @Test(arguments: [nil, "", "??"])
+    func aClaudeSessionWithNoTtyInTerminalIsReportedNotActivated(tty: String?) {
+        let rec = JumpRecorder()
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(tty: tty, env: ["TERM_PROGRAM": "Apple_Terminal", "__CFBundleIdentifier": "com.apple.Terminal"]),
+                    io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.tabUnavailable])
+        #expect(rec.untouched)
+        #expect(rec.traces.contains { $0.contains("route=terminal-no-tty") })
+    }
+
+    @Test func aClaudeSessionInTerminalWithATtyStillGetsItsTab() {
+        let rec = JumpRecorder()
+        Jumper.jump(to: live(tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("/dev/ttys004"))
+    }
+
+    @Test func aClaudeSessionInTmuxWithNoTtyStillUsesTheTmuxPath() {
+        let rec = JumpRecorder()
+        rec.executables = ["/opt/homebrew/bin/tmux"]
+        let env = ["TMUX": "/tmp/tmux-501/default,123,0", "TMUX_PANE": "%7", "TERM_PROGRAM": "Apple_Terminal"]
+        Jumper.jump(to: live(env: env), io: rec.io)
+        #expect(rec.runs.first?.args == ["-S", "/tmp/tmux-501/default", "switch-client", "-t", "%7"])
     }
 
     @Test func aFailedScriptAlsoFallsBack() {

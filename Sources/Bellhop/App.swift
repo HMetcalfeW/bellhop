@@ -105,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let socketFailure = EventSocket.bind(server.start, replaying: store)
 
         history.start()
+        history.hide(whileRunningIn: store)
         store.onRemove = { [weak self] id in
             self?.history.refresh(touched: id)
             self?.island?.sessionRemoved(id)
