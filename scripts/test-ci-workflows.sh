@@ -201,17 +201,38 @@ REPO_ID=1234567
 FOREIGN_ID=7654321
 # The base repository ids of PRS, by index. "auto" means every PR targets this repository.
 BASES=auto
-# run_rerun <run id> <attempt> <conclusion>: sets RC and CALLS (the recorded gh calls).
+# Every run goes through each interpreter and locale below, and must behave identically. macOS's
+# /bin/bash is 3.2, where a bracket range like [0-9a-f] is collated by the locale and can accept
+# uppercase letters under en_US.UTF-8; the hosted macOS runner has exactly that combination.
+RERUN_SHELLS=()
+for candidate in /bin/bash "$(command -v bash)"; do
+  [ -x "$candidate" ] || continue
+  case " ${RERUN_SHELLS[*]-} " in *" $candidate "*) continue ;; esac
+  RERUN_SHELLS+=("$candidate")
+done
+RERUN_LOCALES=(C en_US.UTF-8)
+# run_rerun <run id> <attempt> <conclusion>: sets RC and CALLS (the recorded gh calls) from the
+# first interpreter and locale, and fails a check if any other combination behaves differently.
 run_rerun() {
-  : > "$TMP/gh.log"
-  RC=0
-  local bases="$BASES"
+  local bases="$BASES" sh loc rc calls first="" sig
   if [ "$bases" = auto ]; then bases="$(jq -c --argjson r "$REPO_ID" 'map($r)' <<<"$PRS" 2>/dev/null || echo '[]')"; fi
-  PATH="$BIN:$PATH" FAKE_GH_LOG="$TMP/gh.log" FAKE_GH_FIX="$FIX" \
-    GH_TOKEN=unused GH_REPO=HMetcalfeW/bellhop \
-    RUN_ID="$1" RUN_ATTEMPT="$2" RUN_CONCLUSION="$3" HEAD_SHA="$SHA" PR_NUMBERS="$PRS" PR_BASE_REPO_IDS="$bases" REPO_ID="$REPO_ID" \
-    bash "$TMP/rerun.sh" >"$TMP/rerun.out" 2>&1 || RC=$?
-  CALLS="$(cat "$TMP/gh.log")"
+  for sh in "${RERUN_SHELLS[@]}"; do
+    for loc in "${RERUN_LOCALES[@]}"; do
+      : > "$TMP/gh.log"
+      rc=0
+      PATH="$BIN:$PATH" LC_ALL="$loc" FAKE_GH_LOG="$TMP/gh.log" FAKE_GH_FIX="$FIX" \
+        GH_TOKEN=unused GH_REPO=HMetcalfeW/bellhop \
+        RUN_ID="$1" RUN_ATTEMPT="$2" RUN_CONCLUSION="$3" HEAD_SHA="$SHA" PR_NUMBERS="$PRS" PR_BASE_REPO_IDS="$bases" REPO_ID="$REPO_ID" \
+        "$sh" "$TMP/rerun.sh" >"$TMP/rerun.out.next" 2>&1 || rc=$?
+      calls="$(cat "$TMP/gh.log")"
+      sig="$rc|$calls"
+      if [ -z "$first" ]; then
+        first="$sig"; RC="$rc"; CALLS="$calls"; cp "$TMP/rerun.out.next" "$TMP/rerun.out"
+      elif [ "$sig" != "$first" ]; then
+        bad "run $1 attempt $2 sha '$SHA' differs under $sh with LC_ALL=$loc (exit $rc, calls: $calls) from the first combination (${first%%|*})"
+      fi
+    done
+  done
 }
 expect_rerun() { # description, run id, attempt
   run_rerun "$2" "$3" failure
@@ -362,6 +383,7 @@ check_not "re-run workflow has no pull_request trigger" grep -Eq '^  pull_reques
 check_not "re-run workflow checks nothing out" grep -Eq 'actions/checkout|git (clone|fetch|checkout)' "$RERUN"
 check_not "re-run workflow uses no action at all" grep -Eq '^ *- *uses:|^ *uses:' "$RERUN"
 check_not "re-run script has no \${{ }} expression in it" grep -Fq '${{' "$TMP/rerun.sh"
+check_not "re-run script has no bracket range (locale-collated in bash 3.2): explicit character lists only" grep -Eq '\[!?\^?[^]]*[0-9A-Za-z]-[0-9A-Za-z]' "$TMP/rerun.sh"
 check_not "re-run script never evals or sources" grep -Eq '(^|[^a-z_])(eval|source)[[:space:]]|^\. ' "$TMP/rerun.sh"
 perms="$(awk '/^permissions:/ { p = 1; next } p && /^  [a-z-]+:/ { print; next } p { exit }' "$RERUN" | sed 's/^ *//' | sort | tr '\n' ' ')"
 if [ "$perms" = "actions: write checks: read pull-requests: read " ]; then ok "re-run permissions are exactly actions: write, checks: read, pull-requests: read"; else bad "re-run permissions are: $perms"; fi

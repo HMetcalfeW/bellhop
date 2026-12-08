@@ -23,6 +23,33 @@ FAIL=0
 SKIPPED=0
 n=0
 
+# The check runs under macOS's /bin/bash (3.2) and the bash on PATH, in the C locale and en_US.UTF-8
+# (the hosted macOS runner's), and must give the same answer every time: bracket ranges and
+# character classes can be collated differently by locale.
+SHELLS=()
+for candidate in /bin/bash "$(command -v bash)"; do
+  [ -x "$candidate" ] || continue
+  case " ${SHELLS[*]-} " in *" $candidate "*) continue ;; esac
+  SHELLS+=("$candidate")
+done
+LOCALES=(C en_US.UTF-8)
+# run_check <dir> <output file>: prints the first combination's exit code; reports any combination that differs.
+run_check() {
+  local dir="$1" out="$2" sh loc rc first=""
+  for sh in "${SHELLS[@]}"; do
+    for loc in "${LOCALES[@]}"; do
+      rc=0
+      LC_ALL="$loc" "$sh" "$CHECK" "$dir" >"$out.next" 2>&1 || rc=$?
+      if [ -z "$first" ]; then
+        first="$rc"; cp "$out.next" "$out"
+      elif [ "$rc" != "$first" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL - $dir: exit $rc under $sh with LC_ALL=$loc, but $first under the first combination"
+      fi
+    done
+  done
+  return "$first"
+}
+
 # fresh_repo <name>: an empty git work tree with a clean baseline file set.
 fresh_repo() {
   local dir="$TMP/$1"
@@ -44,7 +71,7 @@ expect() {
     printf '%s\n' "$content" > "$dir/$file"
     git -C "$dir" add -- "$file"
   fi
-  bash "$CHECK" "$dir" >"$TMP/out.$n" 2>&1 || rc=$?
+  run_check "$dir" "$TMP/out.$n" || rc=$?
   if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -eq 1 ]; }; then
     PASS=$((PASS + 1))
     echo "ok   - $desc"
