@@ -1,0 +1,214 @@
+name: Release
+
+# Pushing a vX.Y.Z tag builds, signs, notarizes and publishes Bellhop. The job waits for an
+# approval on the protected `release` environment, so nothing signs without the owner's click.
+# Setup and per-release steps: docs/releasing.md.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+# One release at a time, and never cancel one that is already signing or publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # A tag push runs the workflow file from the tagged commit, so this job is the first thing that
+  # looks at the tag. It has no environment and no secrets: the approval prompt for `release`
+  # only appears once it passes. A tag ruleset is what keeps tags off unreviewed commits
+  # (docs/releasing.md).
+  guard:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      build: ${{ steps.tag.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The main-ancestry check and the release notes read history and tags.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]] ||
+            { echo "::error::Tag $TAG is not vX.Y.Z"; exit 1; }
+          version="${BASH_REMATCH[1]}"
+
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] ||
+            { echo "::error::The checkout is not the commit that triggered the run"; exit 1; }
+          git rev-parse --verify --quiet refs/remotes/origin/main > /dev/null ||
+            { echo "::error::origin/main is missing from the checkout"; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main ||
+            { echo "::error::$TAG is not on main. Tag a commit that is merged into main."; exit 1; }
+
+          # Info.plist is XML, so plistlib reads it on this Linux runner.
+          plist_version="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))["CFBundleShortVersionString"])' Resources/Info.plist)"
+          [ "$plist_version" = "$version" ] ||
+            { echo "::error::$TAG does not match Info.plist version $plist_version. Bump it by PR first."; exit 1; }
+          build="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))["CFBundleVersion"])' Resources/Info.plist)"
+          [[ "$build" =~ ^[1-9][0-9]*$ ]] ||
+            { echo "::error::Info.plist CFBundleVersion is not a positive integer"; exit 1; }
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::A GitHub release for $TAG already exists"
+            exit 1
+          fi
+
+          {
+            echo "version=$version"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Sign, notarize and publish
+    needs: guard
+    runs-on: macos-26
+    environment: release
+    # Notarization usually takes minutes but can queue for much longer.
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      NOTARY_PROFILE: bellhop-release
+      VERSION: ${{ needs.guard.outputs.version }}
+      BUILD: ${{ needs.guard.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The release notes read history and tags.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] ||
+            { echo "::error::The checkout is not the commit that triggered the run"; exit 1; }
+          # The runner context is not available in job-level env, so the path is set here.
+          echo "KEYCHAIN_PATH=$RUNNER_TEMP/bellhop-release.keychain-db" >> "$GITHUB_ENV"
+
+      - name: Import the Developer ID certificate
+        shell: bash
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          BELLHOP_DEVELOPER_ID: ${{ secrets.BELLHOP_DEVELOPER_ID }}
+        run: |
+          set -euo pipefail
+          keychain_password="$(openssl rand -base64 32)"
+          echo "::add-mask::$keychain_password"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          (umask 077; printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$p12")
+
+          security create-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+          # No automatic lock while a long notarization runs.
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+          security import "$p12" -k "$KEYCHAIN_PATH" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$KEYCHAIN_PATH" > /dev/null
+          rm -f "$p12"
+
+          # notarytool submit is run by release.sh without --keychain, so the profile has to be
+          # in the default keychain. The runner is single-use, so changing it is safe.
+          existing="$(security list-keychains -d user | tr -d '"')"
+          # shellcheck disable=SC2086 # the paths come from the runner and have no spaces
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $existing
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          identities="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          grep -qF -- "$BELLHOP_DEVELOPER_ID" <<<"$identities" ||
+            { echo "::error::BELLHOP_DEVELOPER_ID is not in the imported certificate"; exit 1; }
+
+      - name: Store the notarytool profile
+        shell: bash
+        env:
+          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/notary-api-key.p8"
+          (umask 077; printf '%s' "$NOTARY_API_KEY_P8_BASE64" | base64 --decode > "$key")
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+            --key "$key" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER_ID" \
+            --keychain "$KEYCHAIN_PATH"
+          rm -f "$key"
+
+      - name: Build, sign, notarize and staple
+        shell: bash
+        env:
+          BELLHOP_DEVELOPER_ID: ${{ secrets.BELLHOP_DEVELOPER_ID }}
+          BELLHOP_NOTARY_PROFILE: ${{ env.NOTARY_PROFILE }}
+        run: scripts/release.sh "$VERSION" "$BUILD"
+
+      - name: Publish the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          dir=build/releases
+          base="Bellhop-$VERSION-$BUILD"
+          notes="$RUNNER_TEMP/release-notes.md"
+          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2> /dev/null || true)"
+          {
+            cat "$dir/$base-notes.md"
+            printf '\n## What'\''s changed\n\n'
+            if [ -n "$previous" ]; then
+              git log --no-merges --pretty='- %s' "$previous..$TAG"
+            else
+              git log --no-merges --pretty='- %s' "$TAG"
+            fi
+          } > "$notes"
+          gh release create "$TAG" "$dir/$base.zip" "$dir/$base.zip.sha256" \
+            --title "Bellhop $VERSION" --notes-file "$notes" --verify-tag
+
+      - name: Update the Homebrew tap
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          header="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64)"
+          echo "::add-mask::$header"
+          tap="$RUNNER_TEMP/homebrew-bellhop"
+          # The header goes through the environment of the git process, not its arguments.
+          git_tap() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader \
+              GIT_CONFIG_VALUE_0="Authorization: Basic $header" git "$@"
+          }
+          git_tap clone --quiet https://github.com/HMetcalfeW/homebrew-bellhop.git "$tap"
+          python3 scripts/update-homebrew-cask.py "build/releases/Bellhop-$VERSION-$BUILD.zip" "$tap"
+          git -C "$tap" add Casks/bellhop.rb
+          if git -C "$tap" diff --cached --quiet; then
+            echo "The tap already has Bellhop $VERSION."
+            exit 0
+          fi
+          git -C "$tap" -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --quiet -m "bellhop $VERSION"
+          git_tap -C "$tap" push --quiet origin HEAD
+
+      - name: Remove the keychain and key files
+        if: always()
+        shell: bash
+        run: |
+          # Built from RUNNER_TEMP, not KEYCHAIN_PATH, which is unset if the job failed early.
+          security delete-keychain "$RUNNER_TEMP/bellhop-release.keychain-db" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-api-key.p8"
+          rm -rf "$RUNNER_TEMP/homebrew-bellhop"
