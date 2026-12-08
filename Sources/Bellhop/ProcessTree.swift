@@ -243,8 +243,8 @@ enum ShellLiveness {
     }
 
     /// Background shells found running that no hook announced: a turn ended, so a Claude command
-    /// shell still under the session is background work, unless it is a subagent's current
-    /// `foreground` command. Only one started within `within` of `now` and that no `known` shell
+    /// shell still under the session is background work, unless it is a running subagent's last
+    /// `foreground` Bash call (whole text). Only one started within `within` of `now` and that no `known` shell
     /// already covers. Each is put down to its `owner(among:startedAt:)`, and holds only with one.
     static func discover(_ processes: [ProcessTree.Descendant], known: [BackgroundShell], owners: [Owner],
                          foreground: Set<String> = [], now: Date, within: TimeInterval) -> [BackgroundShell] {
@@ -252,7 +252,7 @@ enum ShellLiveness {
         for process in processes.sorted(by: { $0.started < $1.started }) {
             guard now.timeIntervalSince(process.started) <= within,
                   let script = claudeScript(process.command), let command = claudeCommand(process.command),
-                  !foreground.contains(command) else { continue }
+                  !foreground.contains(script) else { continue }
             // A subshell the command forks carries the same argv, so one command is one shell.
             guard !(known + found).contains(where: { runs($0, process.command) }) else { continue }
             let owner = owner(among: owners, startedAt: process.started)

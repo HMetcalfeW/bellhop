@@ -54,6 +54,9 @@ struct Subagent: Identifiable, Equatable {
     /// `startedAt` is its `SubagentStart`. Otherwise it is only when Bellhop first heard of it (a tool
     /// event, a snapshot, a restart), which can be later than the agent really started.
     var startSeen = false
+    /// The whole text of its last foreground Bash call (its `PreToolUse` or `PostToolUse`). Under the
+    /// session that command looks like any background shell, so it is never taken for one.
+    var foregroundScript: String?
 
     /// `startedAt` and `lastSeenAt` are timing, not identity: they stay out of equality.
     static func == (a: Subagent, b: Subagent) -> Bool {
@@ -73,8 +76,8 @@ struct BackgroundShell: Identifiable, Equatable {
     /// turn while its own shell runs ("waiting on its own background work").
     var agentID: String?
     /// Found in the session's process tree rather than announced as background by a hook or a task
-    /// list (a missed event, a restart). It may be a subagent's foreground command, so its subagent
-    /// stopping ends it (`SubagentStop`) unless that stop lists it as background work.
+    /// list (a missed event, a restart). It may be a subagent's foreground command, so it never starts
+    /// the resume grace, and that subagent's stop drops it if it was its last foreground Bash call.
     var discovered = false
     /// Holds a yielded session at working: only a subagent's shell does (`AgentSession.likelyShellOwner`).
     /// A main-thread shell (a dev server, a watcher) is the main agent handing the turn back with it
@@ -306,10 +309,9 @@ struct AgentSession: Identifiable, Equatable {
         return owners
     }
 
-    /// Commands subagents are running in the foreground right now (their current Bash call). Under the
-    /// session they look like any other command shell, so they are never taken for background work.
+    /// The last foreground Bash call of each running subagent (`Subagent.foregroundScript`).
     var foregroundCommands: Set<String> {
-        Set(subagents.compactMap { $0.holds && $0.tool?.name == "Bash" ? $0.tool?.summary : nil })
+        Set(subagents.compactMap { $0.holds ? $0.foregroundScript : nil })
     }
 
     /// "2 agents working" or "1 command running" when background work is the only reason the session
@@ -541,7 +543,7 @@ extension AgentSession {
         case "SubagentStop":
             guard let agentID else { break }
             shells.removeAll { $0.agentID == agentID && $0.endedAt != nil }  // it resumed and is done
-            settleDiscoveredShells(of: agentID, listedIn: ev["background_tasks"] as? [[String: Any]] ?? [])
+            dropForegroundShells(of: agentID)
             _ = endSubagent(agentID, at: ts)
 
         case "Notification":
@@ -676,6 +678,9 @@ extension AgentSession {
         subagents[i].holds = true
         guard !toolName.isEmpty else { return }
         subagents[i].tool = ToolActivity(name: toolName, summary: Self.summarize(toolName, input))
+        if toolName == "Bash", input["run_in_background"] as? Bool != true, let command = input["command"] as? String {
+            subagents[i].foregroundScript = ShellLiveness.trimmed(command)
+        }
     }
 
     // MARK: Pending requests
@@ -928,19 +933,12 @@ extension AgentSession {
         return true
     }
 
-    /// A subagent stopped. Its found shells that its own task list (`SubagentStop.background_tasks`,
-    /// which covers the whole session) names are background work and stay, now announced; the rest
-    /// were its foreground commands, which end with its turn, and go without any grace.
-    private mutating func settleDiscoveredShells(of agentID: String, listedIn tasks: [[String: Any]]) {
-        let listed = Set(tasks.filter { Self.taskKind($0) == .shell }
-            .compactMap { ($0["command"] as? String).map(ShellLiveness.trimmed) })
-        shells = shells.compactMap { shell in
-            guard shell.agentID == agentID, shell.discovered else { return shell }
-            guard listed.contains(shell.matchText) else { return nil }
-            var announced = shell
-            announced.discovered = false
-            return announced
-        }
+    /// A subagent stopped. A shell found for it that is its last foreground Bash call ended with that
+    /// call, so it goes now, without any grace. Every other found shell is kept: it outlived the
+    /// agent's turn, so it is background work, and the process check drops it once it ends.
+    private mutating func dropForegroundShells(of agentID: String) {
+        guard let script = subagents.first(where: { $0.id == agentID })?.foregroundScript else { return }
+        shells.removeAll { $0.agentID == agentID && $0.discovered && $0.matchText == script }
     }
 
     /// Replaces the shell list from a process-table check, then shows the result.
@@ -991,6 +989,7 @@ extension AgentSession {
                     sub.startedAt = min(known.startedAt, ts)
                     sub.holds = known.holds
                     sub.startSeen = known.startSeen
+                    sub.foregroundScript = known.foregroundScript
                     sub.description = desc ?? known.description
                 }
                 newAgents.append(sub)

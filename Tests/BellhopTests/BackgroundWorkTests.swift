@@ -348,16 +348,20 @@ private final class Rig {
         #expect(rig.finished == 1)
     }
 
-    @Test func aFoundCommandItsAgentsStopDoesNotListEndsWithTheStop() {
+    @Test func aFoundCommandThatWasTheAgentsLastForegroundCallEndsWithItsStop() {
         let rig = Rig()
         rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
         rig.send("SubagentStart", at: 3, agent("a1"))
         rig.send("Stop", at: 4, stop([agentTask("a1")]))
-        // A foreground command whose PreToolUse was missed: it looks like background work.
-        rig.running = [process("go build ./...", started: 7, pid: 7100)]
+        // The check runs before the command's PreToolUse is delivered, so the command is found.
+        rig.running = [process("set -e\ngo build ./...", started: 7, pid: 7100)]
         rig.prune(at: 8)
         #expect(rig.session?.shells.first?.agentID == "a1")
+        let build = ["agent_id": "a1", "agent_type": "builder", "tool_name": "Bash", "tool_use_id": "toolu_b",
+                     "tool_input": ["command": "set -e\ngo build ./..."]] as [String: Any]
+        rig.send("PreToolUse", at: 8.5, build)
         rig.running = []
+        rig.send("PostToolUse", at: 9, build)
         rig.send("SubagentStop", at: 10, ["agent_id": "a1", "agent_type": "builder", "background_tasks": [agentTask("a1")]])
         #expect(rig.session?.shells.isEmpty == true)
         #expect(rig.phase == .yourTurn)
@@ -367,20 +371,22 @@ private final class Rig {
         #expect(rig.finished == 1)
     }
 
-    @Test func aFoundCommandItsAgentsStopListsIsBackgroundWork() {
+    @Test func anotherFoundCommandIsKeptByTheStopButGetsNoGrace() {
         let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
         rig.send("SubagentStart", at: 3, agent("a1"))
         rig.send("Stop", at: 4, stop([agentTask("a1")]))
-        rig.running = [process(suite, started: 7, pid: 7100)]
+        rig.send("PostToolUse", at: 5, ["agent_id": "a1", "agent_type": "builder", "tool_name": "Bash",
+                                        "tool_input": ["command": "set -e\ngo build ./..."]])
+        // Shares the first line with its last foreground call, but is a different script.
+        rig.running = [process("set -e\ngo vet ./...", started: 7, pid: 7100)]
         rig.prune(at: 8)
-        rig.send("SubagentStop", at: 10, ["agent_id": "a1", "agent_type": "builder",
-                                          "background_tasks": [shellTask("bq", suite), agentTask("a1")]])
-        #expect(rig.session?.shells.first?.discovered == false)
+        rig.send("SubagentStop", at: 10, ["agent_id": "a1", "agent_type": "builder", "background_tasks": [agentTask("a1")]])
+        #expect(rig.session?.shells.map(\.id) == ["pid:7100"])
         #expect(rig.phase == .working)
+        // Found, so maybe a foreground command whose hooks were missed: no resume grace once it ends.
         rig.running = []
-        rig.prune(at: 20, times: 2)
-        #expect(rig.phase == .working, "announced now: its agent may resume")
-        rig.prune(at: 20 + 91)
+        rig.prune(at: 12, times: 2)
         #expect(rig.phase == .yourTurn)
         #expect(rig.finished == 1)
     }
@@ -408,14 +414,15 @@ private final class Rig {
         #expect(rig.session?.shells.first?.agentID == "a1")
         #expect(rig.session?.shells.first?.command == suite)
         #expect(rig.session?.shells.first?.startedAt == at(40))
-        // Waiting on its own background work: its stop lists the command, so the found shell is background work.
-        rig.send("SubagentStop", at: 210, ["agent_id": "a1", "agent_type": "builder",
-                                           "background_tasks": [shellTask("bq", suite), agentTask("a1")]])
+        // The review's repro: waiting on its own background work, with a stop that lists only the agent.
+        rig.send("SubagentStop", at: 210, ["agent_id": "a1", "agent_type": "builder", "background_tasks": [agentTask("a1")]])
+        #expect(rig.session?.shells.map(\.id) == ["pid:7100"])
         #expect(rig.phase == .working)
         #expect(rig.session?.subagentActivity == "1 command running")
+        rig.prune(at: 214, times: 3)
+        #expect(rig.phase == .working, "still running")
         rig.running = []
-        rig.prune(at: 214, times: 2)
-        rig.prune(at: 214 + 91)
+        rig.prune(at: 230, times: 2)
         // No main-thread event survived the restart, so the row returns to its base phase.
         #expect(rig.phase == .idle)
         #expect(rig.moves.last.map { $0.0 == .working && $0.1 == .idle } == true)
@@ -473,8 +480,7 @@ private final class Rig {
         rig.prune(at: 8)
         #expect(rig.session?.shells.first?.agentID == "a1")
         #expect(rig.moves.count == moved, "finding a command is silent")
-        rig.send("SubagentStop", at: 10, ["agent_id": "a1", "agent_type": "builder",
-                                          "background_tasks": [shellTask("bq", suite), agentTask("a1")]])
+        rig.send("SubagentStop", at: 10, agent("a1"))
         #expect(rig.phase == .working)
         // A later Stop lists it under its task id: the same command, not a second one.
         rig.send("Stop", at: 20, stop([shellTask("b9", suite)]))
