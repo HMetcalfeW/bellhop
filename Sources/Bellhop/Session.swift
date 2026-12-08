@@ -51,6 +51,8 @@ struct Subagent: Identifiable, Equatable {
     /// Launched in the background, or listed by a `Stop` snapshot (which lists only those).
     /// A foreground subagent ends with the main thread's call, so an interrupt drops it.
     var background = false
+    /// A Codex worker thread, known only by its transcript path (see `codexWorkerThread`).
+    var isCodexThread = false
 
     /// `startedAt` and `lastSeenAt` are timing, not identity: they stay out of equality.
     static func == (a: Subagent, b: Subagent) -> Bool {
@@ -257,7 +259,9 @@ struct AgentSession: Identifiable, Equatable {
         guard n > 0, phase == .working else { return nil }
         let agents = n == 1 ? "1 agent" : "\(n) agents"
         if !awaitedAgentCalls.isEmpty { return "Waiting on \(agents)" }
-        return basePhase != .working && tool == nil ? "\(agents) working" : nil
+        guard basePhase != .working && tool == nil else { return nil }
+        // A Codex main thread that has stopped is waiting on its workers, as one blocked on an agent call is.
+        return agent == CodexHistory.agent ? "Waiting on \(agents)" : "\(agents) working"
     }
 
     var pillLabel: String {
@@ -309,7 +313,7 @@ extension AgentSession {
     /// Apply their request changes without moving the session's metadata or phase clock backward.
     mutating func applyOvertakenAttention(_ name: String, _ ev: [String: Any], at ts: Date) -> OvertakenEvent {
         let before = (pendingAttention, subagents, basePhase, lastSessionStartAt)
-        let agentID = Self.agentID(ev)
+        let agentID = Self.agentID(ev) ?? codexWorkerThread(ev)
         switch name {
         case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
             guard applyToolAttention(name, ev, from: agentID, at: ts) else { return .ignored }
@@ -327,18 +331,19 @@ extension AgentSession {
         case "SubagentStop":
             guard let agentID, ts >= resetTime(for: agentID) else { return .ignored }
             _ = endSubagent(agentID, at: ts)
-        case "SessionStart" where ev["source"] as? String != "compact":
+        case "SessionStart" where ev["source"] as? String != "compact" && codexWorkerThread(ev) == nil:
             guard ts > lastSessionStartAt else { return .ignored }
             lastSessionStartAt = ts
             resetAttention(at: ts)
         case "UserPromptSubmit", "Stop", "StopFailure", "Interrupt":
-            if let agentID, name == "StopFailure" || name == "Interrupt" {
+            if let agentID, name == "StopFailure" || name == "Interrupt" || (name == "Stop" && isCodexWorker(agentID, ev)) {
                 guard ts >= resetTime(for: agentID) else { return .ignored }
                 _ = endSubagent(agentID, at: ts)
             } else {
-                clearRequests(from: agentID, thread: codexThread(ev), at: ts)
+                clearRequests(from: agentID, at: ts)
             }
             if agentID == nil, name != "UserPromptSubmit" {
+                if name == "StopFailure" || name == "Interrupt" { clearWorkerRequests(at: ts) }
                 if name == "Stop", let tasks = ev["background_tasks"] as? [[String: Any]],
                    !tasks.contains(where: { Self.taskKind($0) == .subagent }) {
                     resetAttention(at: ts)
@@ -397,10 +402,15 @@ extension AgentSession {
         if let m = ev["model"] as? String, !m.isEmpty { model = m }
         let toolName = ev["tool_name"] as? String ?? ""
         let input = ev["tool_input"] as? [String: Any] ?? [:]
-        let agentID = Self.agentID(ev)
+        let agentID = Self.agentID(ev) ?? codexWorkerThread(ev)
 
         switch name {
         case "SessionStart":
+            // A worker thread starting says nothing about the session: it must not reset it.
+            if agentID != nil, isCodexWorker(agentID, ev) {
+                subagentTool(agentID!, ev, "", [:], at: ts)
+                break
+            }
             if let t = ev["session_title"] as? String, !t.isEmpty { title = Self.clean(t) }
             if ev["source"] as? String != "compact" {
                 lastSessionStartAt = ts
@@ -414,11 +424,17 @@ extension AgentSession {
             }
 
         case "UserPromptSubmit":
+            // A worker's task prompt is not the user's: it neither sets the session's prompt nor its phase.
+            if let agentID, isCodexWorker(agentID, ev) {
+                clearRequests(from: agentID, at: ts)
+                subagentTool(agentID, ev, "", [:], at: ts)
+                break
+            }
             if let p = ev["prompt"] as? String {
                 lastPrompt = Self.clean(p)
                 if firstPrompt == nil, let p = lastPrompt, !p.isEmpty { firstPrompt = p }
             }
-            clearRequests(from: agentID, thread: codexThread(ev), at: ts)
+            clearRequests(from: agentID, at: ts)
             tool = nil
             awaitedAgentCalls = []
             setPhase(.working, at: ts)
@@ -497,8 +513,13 @@ extension AgentSession {
             }
 
         case "Stop":
+            // A worker's Stop ends that thread only: the session's turn is the main thread's.
+            if let agentID, isCodexWorker(agentID, ev) {
+                _ = endSubagent(agentID, at: ts)
+                break
+            }
             tool = nil
-            clearRequests(from: nil, thread: codexThread(ev), at: ts)
+            clearRequests(from: nil, at: ts)
             awaitedAgentCalls = []
             if let m = ev["last_assistant_message"] as? String, !m.isEmpty { lastMessage = Self.clean(m) }
             if let tasks = ev["background_tasks"] as? [[String: Any]] {
@@ -515,7 +536,8 @@ extension AgentSession {
                 break
             }
             tool = nil
-            clearRequests(from: nil, thread: codexThread(ev), at: ts)
+            clearRequests(from: nil, at: ts)
+            clearWorkerRequests(at: ts)
             awaitedAgentCalls = []
             dropForegroundSubagents(at: ts)
             let err = (ev["error_details"] as? String) ?? (ev["error"] as? String) ?? "The turn failed"
@@ -528,7 +550,8 @@ extension AgentSession {
                 break
             }
             tool = nil
-            clearRequests(from: nil, thread: codexThread(ev), at: ts)
+            clearRequests(from: nil, at: ts)
+            clearWorkerRequests(at: ts)
             awaitedAgentCalls = []
             dropForegroundSubagents(at: ts)
             setPhase(.yourTurn, at: ts)
@@ -592,8 +615,10 @@ extension AgentSession {
     private mutating func subagentTool(_ id: String, _ ev: [String: Any], _ toolName: String, _ input: [String: Any],
                                        at ts: Date) {
         if !subagents.contains(where: { $0.id == id }) {
-            subagents.insert(Subagent(id: id, type: ev["agent_type"] as? String ?? "", startedAt: ts, lastSeenAt: ts,
-                                      background: awaitedAgentCalls.isEmpty), at: 0)
+            let isThread = codexWorkerThread(ev) == id
+            subagents.insert(Subagent(id: id, type: ev["agent_type"] as? String ?? (isThread ? "worker" : ""),
+                                      startedAt: ts, lastSeenAt: ts, background: isThread || awaitedAgentCalls.isEmpty,
+                                      isCodexThread: isThread), at: 0)
         }
         guard let i = subagents.firstIndex(where: { $0.id == id }) else { return }
         subagents[i].lastSeenAt = ts
@@ -610,7 +635,7 @@ extension AgentSession {
         guard ts >= resetTime(for: agentID) else { return false }
         let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
         let thread = codexThread(event)
-        if name != "PermissionRequest" { clearAnsweredRequests(movedOnBy: tool, from: agentID, thread: thread, at: ts) }
+        if name == "PreToolUse" { clearAnsweredRequests(movedOnBy: tool, from: agentID, thread: thread, at: ts) }
         if name == "PostToolUse" || name == "PostToolUseFailure" {
             finishRequest(tool, from: agentID, at: ts)
             return true
@@ -793,24 +818,40 @@ extension AgentSession {
         finishedAttentionTools.removeAll { $0.at <= ts }
     }
 
-    /// The thread a Codex event came from: its transcript path. Codex subagent threads report the parent's
-    /// `session_id` and no `agent_id`, so the path is the only thing that tells threads apart. Nil for
-    /// Claude (its parallel tool calls keep a prompt visible) and for an event with no path, so such an
-    /// event never proves a request answered: that fails toward showing the request.
+    /// The thread a Codex event came from: its transcript path. Nil for Claude (its parallel tool calls
+    /// keep a prompt visible) and for an event with no path, so such an event never proves a request
+    /// answered: that fails toward showing the request.
     private func codexThread(_ event: [String: Any]) -> String? {
         guard agent == CodexHistory.agent,
               let path = event["transcript_path"] as? String, !path.isEmpty else { return nil }
         return path
     }
 
-    /// Codex blocks a thread while its own prompt is up, so a later tool event from the same thread for a
-    /// different call proves the prompt was answered, even though Codex sends no "approved" event and the
-    /// call's own PostToolUse can be minutes away (or never come, for a background terminal).
+    /// The thread of a Codex worker (subagent) event. Workers report the parent's `session_id`, no
+    /// `agent_id` and their own rollout, so the path is their identity and stands in for `agent_id`
+    /// everywhere. The main thread's rollout ends in `-<session_id>.jsonl`; a path that does not end in
+    /// some other thread's UUID is taken for the main thread, so an unfamiliar path never hides its Stop.
+    private func codexWorkerThread(_ event: [String: Any]) -> String? {
+        guard let path = codexThread(event) else { return nil }
+        let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        guard name.count > 36, UUID(uuidString: String(name.suffix(36))) != nil,
+              !name.lowercased().hasSuffix("-" + id.lowercased()) else { return nil }
+        return path
+    }
+
+    private func isCodexWorker(_ agentID: String?, _ event: [String: Any]) -> Bool {
+        agentID != nil && codexWorkerThread(event) == agentID
+    }
+
+    /// Codex blocks a thread while its own prompt is up, so a later PreToolUse for a different call on
+    /// the same thread proves the prompt was answered, even though Codex sends no "approved" event and
+    /// the call's own PostToolUse can be minutes away (or never come, for a background terminal). Only
+    /// a call that starts after the request counts: a parallel call's completion proves nothing.
     private mutating func clearAnsweredRequests(movedOnBy tool: AttentionTool, from agentID: String?,
                                                 thread: String?, at ts: Date) {
         guard let thread else { return }
         pendingAttention.removeAll { request in
-            request.agentID == agentID && request.thread == thread && request.at <= ts
+            request.agentID == agentID && request.thread == thread && request.at < ts
                 && request.attention.kind == .permission && !Self.isSameCall(request, as: tool)
         }
     }
@@ -820,21 +861,16 @@ extension AgentSession {
         guard let asked = request.tool else { return true }
         if let id = tool.id {
             if asked.id == id || request.possibleToolIDs?.contains(id) == true { return true }
-            if asked.id != nil { return false }
+            // The request's own start was seen, so a start with another ID is a new call, even with the
+            // same command (a denial followed by the same command again).
+            if asked.id != nil || request.possibleToolIDs != nil { return false }
         }
         return tool.matchesInput(of: asked)
     }
 
-    /// A turn boundary from `thread` ends that thread's requests. While another Codex thread of the
-    /// session still has one, only this thread's go, and the tool bookkeeping stays for the other.
-    private mutating func clearRequests(from agentID: String?, thread: String?, at ts: Date) {
-        let othersWaiting = thread != nil && pendingAttention.contains {
-            $0.agentID == agentID && $0.at <= ts && $0.thread != nil && $0.thread != thread
-        }
-        guard othersWaiting else { return clearRequests(from: agentID, at: ts) }
-        pendingAttention.removeAll {
-            $0.agentID == agentID && $0.at <= ts && ($0.thread == nil || $0.thread == thread)
-        }
+    /// The main thread was interrupted or failed: no worker's prompt is still waiting either.
+    private mutating func clearWorkerRequests(at ts: Date) {
+        for sub in subagents where sub.isCodexThread { clearRequests(from: sub.id, at: ts) }
     }
 
     private mutating func clearRequests(from agentID: String?, at ts: Date) {
@@ -850,6 +886,11 @@ extension AgentSession {
     /// Seconds without an event attributed to a subagent before it is presumed gone. Claude
     /// fires no hook when a background subagent dies without a `SubagentStop`.
     static let subagentExpiry: TimeInterval = 30 * 60
+
+    /// Seconds without an event before a Codex worker thread is presumed gone (Codex sends a Stop
+    /// only when a worker's turn ends). A worker with an unanswered request is waiting on the human,
+    /// so it keeps `subagentExpiry`: letting it lapse would hide a prompt that is really up.
+    static let codexWorkerWindow: TimeInterval = 3 * 60
 
     /// Removes one subagent without touching `updatedAt`. True when it was running.
     private mutating func endSubagent(_ agentID: String, at ts: Date) -> Bool {
@@ -867,7 +908,11 @@ extension AgentSession {
     /// Drops subagents with no event for `subagentExpiry`. True when any were dropped.
     @discardableResult
     mutating func expireSubagents(now: Date) -> Bool {
-        let expired = Set(subagents.filter { now.timeIntervalSince($0.lastSeenAt) > Self.subagentExpiry }.map(\.id))
+        let expired = Set(subagents.filter { sub in
+            let waiting = pendingAttention.contains { $0.agentID == sub.id }
+            let limit = sub.isCodexThread && !waiting ? Self.codexWorkerWindow : Self.subagentExpiry
+            return now.timeIntervalSince(sub.lastSeenAt) > limit
+        }.map(\.id))
         guard !expired.isEmpty else { return false }
         subagents.removeAll { expired.contains($0.id) }
         for id in expired { clearRequests(from: id, at: now) }
