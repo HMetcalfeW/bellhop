@@ -183,6 +183,26 @@ private final class FakeStatusItem: StatusItemPresenting {
         #expect(rig.c.ui.mode == .collapsed)
     }
 
+    @Test func openingFromTheMenuBarKeepsNoticesBeforeCodexTreeTargets() {
+        let rig = Rig(displays: [plain], anchor: itemFrame)
+        let controller = rig.c
+        controller.store.ingest(agentEnvelope("SessionStart", session: "root", agent: "codex", ts: 1))
+        controller.store.ingest(agentEnvelope("SubagentStart", session: "root", agent: "codex", ts: 2,
+                                             extra: ["agent_id": "worker"]))
+        controller.raiseNotice(.restartAfterUpdate, announce: false)
+        controller.statusItemClicked(secondary: false)
+
+        let notice = IslandTarget.notice(.restart)
+        let summary = IslandTarget.agentTree("root")
+        let worker = IslandTarget.agentNode(session: "root", agent: "worker")
+        #expect(controller.keyRows() == [notice, .jump("root"), summary])
+        controller.perform(summary)
+        #expect(controller.keyRows() == [notice, .jump("root"), summary, worker])
+        controller.clearNotice(.restartAfterUpdate)
+        #expect(controller.keyRows() == [.jump("root"), summary, worker])
+        #expect(controller.ui.mode == .expanded)
+    }
+
     @Test func thePanelIsClampedAtTheRightEdgeOfTheScreen() {
         let rig = Rig(displays: [plain], anchor: itemFrame)
         rig.c.statusItemClicked(secondary: false)

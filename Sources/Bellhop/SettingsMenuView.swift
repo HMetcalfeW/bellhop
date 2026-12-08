@@ -88,13 +88,24 @@ private struct RootRowView: View {
 
 // MARK: - Hooks
 
+private struct AgentIconsKey: EnvironmentKey {
+    static let defaultValue = AgentIcons.shared
+}
+
+extension EnvironmentValues {
+    var agentIcons: AgentIcons {
+        get { self[AgentIconsKey.self] }
+        set { self[AgentIconsKey.self] = newValue }
+    }
+}
+
 /// One switch per agent. Only the switch and "Repair" are targets: the row itself is not, so a
 /// stray click cannot edit `~/.claude/settings.json`. Turning a switch off asks first, in a line
 /// under its row.
 struct SettingsHooksPage: View {
     let model: SettingsModel
     let ui: IslandUI
-    var icons: AgentIcons = .shared
+    @Environment(\.agentIcons) private var icons
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Item: Hashable {

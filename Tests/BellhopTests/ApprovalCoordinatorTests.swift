@@ -150,14 +150,15 @@ private final class CheckGate: @unchecked Sendable {
         #expect(again.unanswered)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
         gate.open()
-        // The three checks that were still waiting return and register as waiters; that is the state
-        // that says the slots are free, however long the hops take.
+        // Registration follows the check returning to the coordinator and releasing its slot.
         try #require(await approvalEventually { rig.coordinator.waitingCount == ApprovalCoordinator.maxChecks - 1 })
-        // The checks returned, so the slots are free again and a new request goes out.
         let next = rig.send(rig.editLine(sid: "session-next"))
-        try #require(await approvalEventually { gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1 })
+        try #require(await approvalEventually {
+            rig.coordinator.waitingCount == ApprovalCoordinator.maxChecks || !next.finishes.isEmpty
+        })
         #expect(next.finishes.isEmpty)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
+        #expect(gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1)
     }
 
     @Test func aHeldCheckThatGivesUpIsReportedAndDoesNotReleaseTheNextOne() async throws {

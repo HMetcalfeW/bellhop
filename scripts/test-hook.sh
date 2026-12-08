@@ -132,7 +132,63 @@ check "no argument still gives claude" test "$(q 2 "d['agent']")" = "claude"
 wait_lines 3
 check "codex argv: spool removed on SessionEnd" test ! -e "$SPOOL/cx-1.json"
 check "codex argv: SessionEnd forwarded as codex" test "$(q 3 "d['agent'],d['event']['hook_event_name']")" = "codex SessionEnd"
+"$HOOK" codex <<<'{"session_id":"cx-root","hook_event_name":"Stop"}' >/dev/null
+"$HOOK" codex <<<'{"session_id":"cx-root","agent_id":"cx-child","hook_event_name":"SubagentStart"}' >/dev/null
+cp "$SPOOL/cx-child.json" "$T/cx-child-start.json"
+"$HOOK" codex <<<'{"session_id":"cx-root","agent_id":"cx-child","hook_event_name":"PostToolUse","tool_name":"Read"}' >/dev/null
+check "codex child spool carries the start time through a later tool event" python3 -I -c "
+import json
+start = json.load(open('$T/cx-child-start.json'))
+tool = json.load(open('$SPOOL/cx-child.json'))
+assert tool['event']['hook_event_name'] == 'PostToolUse'
+assert tool['codex_worker_run']['started_at'] == start['ts']
+"
+"$HOOK" codex <<<'{"session_id":"cx-root","agent_id":"cx-child","hook_event_name":"SubagentStop"}' >/dev/null
+check "codex child events preserve the root spool and save child completion" python3 -I -c "
+import json
+root = json.load(open('$SPOOL/cx-root.json'))['event']
+child = json.load(open('$SPOOL/cx-child.json'))['event']
+assert root['hook_event_name'] == 'Stop'
+assert child['session_id'] == 'cx-root' and child['hook_event_name'] == 'SubagentStop'
+"
+WORKER_ID=12121212-3434-5656-7878-909090909090
+WORKER_CODEX="$T/worker-codex"
+WORKER_ROLLOUT="$WORKER_CODEX/sessions/rollout-$WORKER_ID.jsonl"
+mkdir -p "$WORKER_CODEX/sessions"
+printf '%s\n' "{\"type\":\"session_meta\",\"payload\":{\"id\":\"$WORKER_ID\",\"session_id\":\"cx-root\",\"parent_thread_id\":\"cx-root\",\"source\":\"cli\"}}" > "$WORKER_ROLLOUT"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"PostToolUse\"}" >/dev/null
+check "untagged worker spool uses the verified rollout thread ID" python3 -I -c "
+import json
+root = json.load(open('$SPOOL/cx-root.json'))['event']
+child = json.load(open('$SPOOL/$WORKER_ID.json'))['event']
+assert root['hook_event_name'] == 'Stop'
+assert child['session_id'] == 'cx-root' and child['hook_event_name'] == 'PostToolUse'
+"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"SessionEnd\"}" >/dev/null
+check "untagged worker SessionEnd clears only its own verified spool" test -f "$SPOOL/cx-root.json" -a ! -e "$SPOOL/$WORKER_ID.json"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"other-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"PostToolUse\"}" >/dev/null
+check "a rollout for a different host preserves ordinary spooling" test -f "$SPOOL/other-root.json" -a ! -e "$SPOOL/$WORKER_ID.json"
+printf '%s\n' "{\"type\":\"session_meta\",\"payload\":{\"id\":\"$WORKER_ID\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"cx-root\"}}}}}" > "$WORKER_ROLLOUT"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"PreToolUse\"}" >/dev/null
+check "legacy shared worker spool uses the verified direct parent" python3 -I -c "
+import json
+root = json.load(open('$SPOOL/cx-root.json'))['event']
+child = json.load(open('$SPOOL/$WORKER_ID.json'))['event']
+assert root['hook_event_name'] == 'Stop' and child['hook_event_name'] == 'PreToolUse'
+"
+CODEX_HOME="$WORKER_CODEX" "$HOOK" codex <<<"{\"session_id\":\"cx-root\",\"transcript_path\":\"$WORKER_ROLLOUT\",\"hook_event_name\":\"SessionEnd\"}" >/dev/null
+check "legacy shared worker SessionEnd retains the host spool" test -f "$SPOOL/cx-root.json" -a ! -e "$SPOOL/$WORKER_ID.json"
 stop_listener
+"$HOOK" codex <<<'{"session_id":"cx-cutoff","hook_event_name":"UserPromptSubmit","prompt":"reply"}' >/dev/null
+"$HOOK" codex <<<'{"session_id":"cx-cutoff","hook_event_name":"PostToolUse","tool_name":"Write"}' >/dev/null
+check "codex root spool retains a request cutoff after a later tool event" python3 -I -c "
+import json
+record = json.load(open('$SPOOL/cx-cutoff.json'))
+assert record['event']['hook_event_name'] == 'PostToolUse'
+assert 0 < record['codex_request_cutoff'] < record['ts']
+"
+"$HOOK" codex <<<'{"session_id":"cx-cutoff","hook_event_name":"SessionEnd"}' >/dev/null
+check "codex root SessionEnd removes the spool and request cutoff" test ! -e "$SPOOL/cx-cutoff.json"
 for case in "invalid JSON" "empty stdin" "JSON array"; do
   case "$case" in
     "invalid JSON") input='this is {not json' ;;

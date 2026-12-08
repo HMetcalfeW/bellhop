@@ -4,7 +4,7 @@
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
 #   scripts/test.sh hook                  scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh: release, relaunch, cask, gate, worktree, install-main, queue-check)
+#   (the full run also covers the other scripts/test-*.sh)
 #
 # BELLHOP_SWIFTPM_FLAGS holds extra SwiftPM flags, split on spaces, for every swift test and swift build
 # call here. In a sandbox that blocks SwiftPM's nested sandbox, use BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
@@ -33,7 +33,9 @@ if [ "$what" != hook ]; then
            -Xlinker -rpath -Xlinker "$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
-  swift test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"}
+  # The hosted UI tests and relay tests share the main actor. Running them all at once can hit
+  # test time limits while that actor is busy rendering or driving AppKit.
+  swift test ${swiftpm[@]+"${swiftpm[@]}"} --no-parallel ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"}
 fi
 
 if [ "$what" != unit ]; then
@@ -50,4 +52,5 @@ if [ "$what" = all ]; then
   bash scripts/test-worktree.sh
   bash scripts/test-install-main.sh
   bash scripts/test-queue-check.sh
+  bash scripts/test-test-runner.sh
 fi

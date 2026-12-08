@@ -1,0 +1,42 @@
+import Foundation
+import Testing
+@testable import Bellhop
+
+@Suite @MainActor struct SnapshotClockTests {
+    @Test func agentTreeShotsUseTheFixtureClockForElapsedTime() throws {
+        let clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = try Snapshot.demoAgentTreeStore(now: clock)
+        let waitingStore = try Snapshot.demoAgentTreeStore(now: clock, awaitingApproval: true)
+        let history = HistoryStore(preview: [])
+        let shots = Snapshot.agentTreeShots(store: store, waitingStore: waitingStore,
+                                           history: history, referenceDate: clock)
+        #expect(shots.map(\.name) == ["15-codex-agents", "15-codex-agents-expanded", "15-codex-agents-waiting"])
+        #expect(shots.map { $0.tree?.openSessions["tree"] != nil } == [false, true, true])
+
+        var parentTimes: [String] = []
+        for shot in shots {
+            let view = shot.island(ui: IslandUI())
+            let now = try #require(view.referenceDate)
+            #expect(now == clock)
+            let session = try #require(view.store.sessions["tree"])
+            parentTimes.append(Elapsed.format(now.timeIntervalSince(session.phaseSince)))
+        }
+        #expect(parentTimes == ["4m", "4m", "15s"])
+
+        let waiting = try #require(shots.last)
+        let session = try #require(waiting.store.sessions["tree"])
+        let tree = AgentTreeLayout(session: session, disclosure: try #require(waiting.tree))
+        #expect(tree.rows.filter { $0.state == "Waiting" }.map(\.id) == ["tests"])
+        #expect(RowText.activity(session).text == "test-coverage asks: Allow Bash?")
+    }
+
+    @Test func everyNewTaskShotUsesTheUsageFixtureClock() {
+        let shots = Snapshot.newTaskShots(store: SessionStore(), history: HistoryStore(preview: []))
+        #expect(shots.map(\.name) == ["13-new-task", "13-new-task-recovery", "13-new-task-claude-off"])
+        #expect(shots.map(\.recovery) == [nil, .tabUnavailable, nil])
+        let clock = Date(timeIntervalSince1970: 1_800_000_000)
+        for shot in shots {
+            #expect(shot.island(ui: IslandUI()).referenceDate == clock)
+        }
+    }
+}

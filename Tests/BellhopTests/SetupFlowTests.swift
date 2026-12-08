@@ -793,6 +793,56 @@ private final class Rig {
         #expect(rig.c.peekFuseArmed)
     }
 
+    @Test func aWorkerHookBeforeTheFirstSessionConfirmsHooksAndLeavesThePeekArmed() {
+        let rig = Rig()
+        rig.start()
+        rig.c.set(.collapsed)
+        rig.c.store.ingest(agentEnvelope("SubagentStart", session: "first-codex", agent: "codex", ts: 1,
+                                       extra: ["agent_id": "worker"]))
+        #expect(rig.c.store.liveHookAgents == [.codex])
+        #expect(rig.c.store.sessions.isEmpty)
+        #expect(!rig.c.setupDone && rig.stored.value == false)
+        #expect(rig.ui.mode == .collapsed)
+
+        rig.liveSession("first-codex", ts: 2, agent: "codex")
+        #expect(rig.c.setupDone && rig.stored.value == true)
+        #expect(rig.ui.mode == .peek && rig.ui.peekID == "first-codex")
+        #expect(rig.c.peekFuseArmed)
+    }
+
+    @Test func aRestoredSessionCanCompleteSetupAfterAWorkerConfirmedTheSameHook() {
+        let rig = Rig(stored: false, presence: HookPresence(claude: true))
+        let store = rig.c.store
+        store.ingest(agentEnvelope("SessionStart", session: "restored-codex", agent: "codex"), replay: true)
+        rig.start()
+        rig.c.set(.collapsed)
+        store.ingest(agentEnvelope("SubagentStart", session: "unseen-codex", agent: "codex", ts: 2,
+                                   extra: ["agent_id": "worker"]))
+        #expect(store.liveHookAgents == [.codex])
+        #expect(!rig.c.setupDone)
+
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "restored-codex", agent: "codex", ts: 3))
+        #expect(rig.c.setupDone && rig.stored.value == true)
+        #expect(rig.ui.mode == .collapsed && !rig.c.peekFuseArmed)
+    }
+
+    @Test func theFirstActionableSessionPeeksOnce() {
+        let rig = Rig()
+        let soundFile = TestEnv.support.appendingPathComponent("setup-muted-\(UUID()).json")
+        rig.c.soundStore = SoundSettingsStore(file: soundFile, legacySound: { false })
+        rig.start()
+        rig.c.set(.collapsed)
+        let generation = rig.ui.peekGeneration
+
+        rig.c.store.ingest(agentEnvelope("PermissionRequest", session: "first-action", agent: "codex",
+                                       extra: ["tool_name": "Read", "tool_use_id": "first-read"]))
+        #expect(rig.c.setupDone)
+        #expect(rig.c.store.sessions["first-action"]?.phase == .attention)
+        #expect(rig.ui.mode == .peek && rig.ui.peekID == "first-action")
+        #expect(rig.ui.peekGeneration == generation + 1)
+        #expect(rig.c.peekFuseArmed)
+    }
+
     @Test func withTheIslandOpenTheListShowsTheRowAndNoPeek() {
         let rig = Rig()
         rig.start()

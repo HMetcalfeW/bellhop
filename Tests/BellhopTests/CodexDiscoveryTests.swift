@@ -82,6 +82,25 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         #expect(store.sessions.count == 1)
     }
 
+    @Test func aDiscoveredResumeDisplaysWorkerActivityAlreadyReceived() throws {
+        let db = fixture { $0.codexThread(resumed, title: "Fix the build", created: millis(at(-3600))) }
+        let machine = Machine()
+        let store = makeStore(machine, db: db)
+        store.ingest(agentEnvelope("PermissionRequest", session: resumed, agent: "codex", ts: 2,
+                                   extra: ["agent_id": "worker", "tool_name": "Read"]))
+        store.ingest(agentEnvelope("SubagentStart", session: "other-root", agent: "codex", ts: 3,
+                                   extra: ["agent_id": "unrelated-worker"]))
+        #expect(store.sessions.isEmpty)
+
+        machine.procs = [resume(resumed)]
+        store.sweepCodexTerminals(now: at(5))
+        let row = try #require(store.sessions[resumed])
+        #expect(row.tty == "ttys002")
+        #expect(row.subagents.map(\.id) == ["worker"])
+        #expect(row.attentionFrom == "worker")
+        #expect(store.sessions.count == 1)
+    }
+
     @Test func theFirstPromptTitlesAThreadWithNoName() throws {
         let db = fixture { $0.codexThread(resumed, first: "make the island wider", created: millis(at(-60))) }
         let machine = Machine()
