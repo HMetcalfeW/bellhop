@@ -21,10 +21,11 @@ decision is marked `architect decided: <why>` or `needs Hunter`.
   changes for a user who does not turn it on.
 - **A decision needs three things at once**: an island the user opened by a click or the hot key
   (never a hover or a peek); a card that has been on screen, unmoved, for one second; and an
-  explicit click on the button, or Command-Return (Allow) / Command-D (Deny) once the pointer has
-  moved or clicked inside the island. Plain Return never decides. The decision is bound to the
-  request id the card was armed for. No global shortcut, timer, default or remembered answer
-  decides. Bellhop only ever sends the bare `allow` or `deny`.
+  explicit click on the button, or Command-Return (Allow) / Command-D (Deny) once the pointer,
+  keyboard focus or VoiceOver focus has moved to the card. Someone who uses only the keyboard or
+  only VoiceOver can decide. Plain Return never decides. The decision is bound to the request id
+  the card was armed for. No global shortcut, timer, default or remembered answer decides.
+  Bellhop only ever sends the bare `allow` or `deny`.
 - **Never allow what was not shown.** The card prints every field of the request. Only an
   allowlist of characters is drawn as itself; everything else is an escape. Rows are wrapped by
   measured width in the real font, and a request that does not fit whole inside its box can be
@@ -128,7 +129,7 @@ answer the terminal as easily as the island.
 | T5 | **A stale request.** Claude was answered in the terminal, but its hook is still waiting (F2). | The coordinator ends the request when the session moves on (5.2). Until the next event arrives a stale card can remain; its answer goes to a hook whose output Claude ignores (F2), and it can never reach a different request, because each hook process answers only its own invocation. "Answer in Terminal" dismisses it without a decision, and it never stands in front of another session's request (5.4). Residual in risk 2. |
 | T6 | **Two requests waiting in one session.** | Each has its own waiter, id and card content. Within the session, oldest first, with "1 of 2". The second is armed afresh after the first is answered (T3). An end condition that cannot tell them apart ends the older one, which fails towards the terminal (5.2). Spikes S8 and S11 record whether Claude and Codex ever hold two at once. |
 | T7 | **A disguised request.** A prompt-injected agent writes a command that looks harmless at a glance: a long line, trailing text after whitespace, invisible, blank, right-to-left or very wide characters, a flag in a field the card leaves out, or a soothing `description`. | 5.4: only an allowlist of characters is drawn as itself and the rest are escape chips; every row is forced left to right and wrapped by its measured width in the real font; every input key is printed except the model's `description` on a known tool; and a request with any row wider than its box, or too long, cannot be allowed (L4, L19, L20). |
-| T8 | **A reflex.** The same key that answers the terminal, or a stray Return, allows. | Allow is a chord, Command-Return. Plain Return can never reach a button, even with the pointer resting on Allow, because the approval targets are not key rows and the arming check is told the input kind (5.5 rule 3). Deny is Command-D, not Command-Delete, because Delete sits beside Return. The chords work only while the island holds the keyboard (K5), the card is armed, and the user has moved or clicked the pointer inside the island since it opened, so the hot key followed by the chord does nothing. |
+| T8 | **A reflex.** The same key that answers the terminal, or a stray Return, allows. | Allow is a chord, Command-Return. Plain Return can never reach a button, even with the pointer resting on Allow, because Allow and Deny are not key rows and the arming check is told the input kind (5.5 rule 3). Return on the highlighted card does nothing. Deny is Command-D, not Command-Delete, because Delete sits beside Return. The chords work only while the island holds the keyboard (K5), the card is armed, the user has acted inside the island since it opened, and the card has focus (5.5 rule 5), so the hot key followed by the chord does nothing. |
 | T9 | **VoiceOver.** The focused element changes under the VoiceOver cursor, or an accessibility press skips the guards (K7). | Section 5.10: accessibility presses of Allow and Deny are one of the three input kinds and get no exemption from arming or from the user-opened rule; each request's buttons are new elements named for their request; a change of request is announced and moves focus to the card's text. |
 | T10 | **Asking forever.** With Codex the terminal cannot be answered while Bellhop holds the request (F3). | The 120 s wait stands (F4). The card's "Answer in Terminal" and a click on the session's row hand that session's requests back at once, for both agents (5.7). Quitting Bellhop hands back everything. |
 | T11 | **The switch turned on behind the user's back** (`defaults write`). | It could only make cards appear; nothing decides without the user. The hook entry is also needed, and that needs write access to the user's config, which is already game over. |
@@ -319,16 +320,35 @@ it:
    buttons are drawn at 40 % and are not targets, as a dimmed switch is not.
 3. **The input is one of three kinds, and the check is told which.** A pointer click on the
    button itself; the chord for that button; or an accessibility press of the button. Nothing
-   else can decide: the approval targets are never members of `keyRows()`
-   (`IslandController.swift:1728-1745`), so plain Return, Space and the digit keys, which act on
-   the highlighted or hovered row (`:1774-1787`), cannot reach them even with the pointer
-   resting on Allow. A click with a count above one does nothing; a key repeat does nothing.
+   else can decide: no `.approval(...)` target (Allow, Deny, "Click to answer", a stub, "Answer
+   in Terminal") is ever a member of `keyRows()` (`IslandController.swift:1728-1745`), so plain
+   Return, Space and the digit keys, which act on the highlighted or hovered row (`:1774-1787`),
+   cannot reach them even with the pointer resting on Allow. The card itself is a key row
+   (rule 5), a separate target that performs nothing. A click with a count above one does
+   nothing; a key repeat does nothing.
 4. **The decision is bound to the request id the card was armed for.** The target, the chord and
    the press all carry that id; the coordinator refuses an id that is not waiting locally.
-5. **For the chord only: the user has touched the island since it opened.** Command-Return and
-   Command-D are accepted only after the pointer has moved inside the island or a click has
-   landed in it during this open. A hot-key open followed straight away by the chord does
-   nothing, however long the card has been armed.
+5. **For the chord only: the user has acted inside the island since it opened, and the card
+   has focus.** Both are checked when the chord arrives.
+   - *An interaction in this open.* One of: the pointer moved inside the island, or a click
+     landed in it; the keyboard moved the highlight (Up, Down, Tab or Shift-Tab); or the user
+     moved the VoiceOver cursor onto the card or within it. Opening the island is not one, so
+     a hot-key open followed straight away by the chord does nothing, however long the card
+     has been armed. A pointer that was resting where the island opened and has not moved is
+     not one. VoiceOver focus that Bellhop itself placed on the card (5.10) is not one.
+   - *Focus on the card now.* The island's one highlight (`ui.hovered`, which the pointer and
+     the keyboard both drive) is on the card or on a control inside it, or the VoiceOver
+     cursor is inside the card. A highlight on a session row, a notice or a stub is focus
+     somewhere else, and the chord does nothing.
+
+   For this the card is one stop in the keyboard order: a key row, `.approvalCard`, after the
+   notices and before the sessions, where it sits on screen, present only in a user-opened
+   island's list view. With the highlight on it the card is drawn one step lighter, as a
+   highlighted row is (M11). Performing it does nothing: Return, Space and Delete on the
+   highlighted card decide nothing, jump nowhere and remove nothing. It carries no session id,
+   so Delete (`IslandController.swift:1879`) cannot remove a session through it, and the digit
+   keys still count session rows only (`HotKey.swift:78-81`). Landing on the card does not
+   move its frame, so it does not restart the arming clock.
 
 Keys, only while the island holds the keyboard and the list view is showing:
 
@@ -336,7 +356,9 @@ Keys, only while the island holds the keyboard and the list view is showing:
 |---|---|
 | Command-Return | Allow the open card's request (rules 1 to 5) |
 | Command-D | Deny the open card's request (rules 1 to 5) |
-| Return, Space, digits, arrows, Delete, Esc, Command-F | What they do today. Return on a highlighted row still jumps to its terminal; Esc closes the island and decides nothing. |
+| Up, Down | Move the highlight, as today. The card is a stop between the notices and the sessions. |
+| Tab, Shift-Tab | New, in the list view only: the same as Down and Up. They do nothing today (`HotKey.swift:34-52`), so no key changes meaning. |
+| Return, Space, digits, Delete, Esc, Command-F | What they do today. Return on a highlighted session row still jumps to its terminal; on the highlighted card Return, Space and Delete do nothing; Esc closes the island and decides nothing. |
 
 The global hot keys (open the island; jump to the next waiting session) decide nothing.
 
@@ -352,8 +374,19 @@ disappearing or changing height does nothing, because the list has just moved un
 request has usually been waiting longer than that already, and one rule is easier to test and to
 review than a rule per input. `architect decided`: user-opened only, at the cost of one more
 click from a hover or a peek. It is the same condition that already gates the keyboard.
-Decided in review: rule 5. Its cost is that someone who uses no pointer at all cannot use the
-chords; they press the buttons through VoiceOver, which rule 3 allows (5.10).
+Decided in review: rule 5, and that it must not shut out someone who uses only the keyboard or
+only VoiceOver. The keyboard highlight and the VoiceOver cursor count as the pointer does, and
+the chord needs the card to have focus whichever of the three brought it there.
+`architect decided`: VoiceOver focus that Bellhop placed on the card does not count as the
+interaction. Bellhop moves the cursor there whenever a request appears (5.10), so counting it
+would let the hot key followed by the chord decide for anyone with VoiceOver on.
+`architect decided`: Tab and Shift-Tab move the highlight in the list view only, not in
+settings, the finder or New Task. Tab is the first key a keyboard user tries, it is unused in
+the list, and the other three views have their own text fields and key handling.
+`architect decided`: the stubs and "Answer in Terminal" are not keyboard stops. Every stop
+beside the card that Return performs is one more reflex path. A keyboard user hands a request
+back with Return on its session row, and reaches another session's request by answering or
+handing back the open one. VoiceOver reaches both as buttons.
 
 ### 5.6 After a decision
 
@@ -476,14 +509,24 @@ it; for Claude it does not prove the harness used it (risk 2).
   new elements for each request, so the VoiceOver cursor cannot stay on a button while the
   request behind it changes.
 - When the card's request changes, VoiceOver focus moves to the card's text (the existing
-  `MovesVoiceOverHere`) and the change is announced.
+  `MovesVoiceOverHere`) and the change is announced. That move is Bellhop's, not the user's, and
+  is not an interaction for rule 5 of 5.5.
 - An accessibility press of Allow or Deny is one of the three input kinds and goes through
   rules 1 to 4 of 5.5. This is the one place a target does not take K7's exemption. While
   unarmed the buttons carry the disabled trait.
 - "Click to answer", a stub and "Answer in Terminal" are buttons.
-- The chords need the pointer to have moved or clicked in the island (5.5 rule 5), so someone who
-  uses no pointer decides by pressing the buttons through VoiceOver, not by the chords. The hot
-  key still opens the island and a highlighted row's Return still goes to the terminal.
+- **Keyboard only, no VoiceOver.** The hot key opens the island. Down or Tab moves the highlight
+  to the card, which is the first stop after any notice, and the card shows it (M11). After the
+  arming second Command-Return allows and Command-D denies. Return on the card does nothing;
+  Return on the session's row goes to its terminal and hands the request back. No pointer is
+  needed at any step.
+- **VoiceOver.** A press of Allow or Deny needs nothing but rules 1 to 4. The chords work as
+  well once the user has moved the VoiceOver cursor onto the card or within it. The card's
+  elements report the cursor through `AccessibilityFocusState`; the first report after
+  Bellhop's own request, naming the element it asked for, is dropped, and every other arrival
+  on a card element is the user's. Spike S12 checks that the island's panel reports the
+  cursor at all. If it does not, VoiceOver focus does not count, and a VoiceOver user decides
+  by the button press or by the arrow keys, as above.
 - Reduce Motion: arming changes opacity with no animation. Increase Contrast: the `Theme`
   levels already switch.
 - A long request read aloud can outlast Codex's 120 s. The request then returns to Codex's own
@@ -504,7 +547,7 @@ Each is `architect decided`.
 | L7 | Shell commands, MCP tools and files outside the project are approvable locally. | 5.3. |
 | L8 | A pinned card above the list, not a row that grows. | K8: rows are frozen under the pointer. A fixed place also makes arming a statement about one frame. |
 | L9 | One open card; a queue per session, oldest first within it; other sessions as stubs the user opens. | 5.4. A single queue lets one request block every session. Opening another card is not a decision and re-arms. |
-| L10 | Command-Return and Command-D, only after the pointer has moved or clicked in the island; plain Return never. | T8; 5.5 rules 3 and 5. |
+| L10 | Command-Return and Command-D, only with focus on the card after the pointer, the keyboard or VoiceOver moved in this open; plain Return never. | T8; 5.5 rules 3 and 5. Keyboard-only and VoiceOver users must be able to decide (decided in review). |
 | L11 | "Deny" and "Allow". | The hooks' own words and the roadmap's; Deny sits left, Allow at the trailing edge as the primary button, as the kit's confirm lines do. |
 | L12 | One neutral deny message for both channels. | 5.6; no third reply line on a protocol that is exact bytes. |
 | L13 | After a decision the store is told, by tool name and age. | 5.6. |
@@ -705,6 +748,23 @@ jumps.
 A failed row carries a red dot beside grey words; an untrusted Codex row an amber dot and
 **Repair**. No text is tinted.
 
+**M11. The card with the highlight.** Reached with Down or Tab, or with the pointer on the
+card. The card is one step lighter, as a highlighted row is: a `Theme` grey, no hue, written
+`#` and `=` here. Command-Return and Command-D act only in this state (5.5 rule 5); Return
+does nothing.
+
+```
+|  #======================================================================#  |
+|  # [C](*)  Fix flaky retry test   Claude Code . bellhop             12s #  |
+|  #         Allow Bash?                                                  #  |
+|  #         in ~/Projects/bellhop                                        #  |
+|  #  +----------------------------------------------------------------+  #  |
+|  #  | npm test -- --filter RetryPolicy                               |  #  |
+|  #  +----------------------------------------------------------------+  #  |
+|  #  Answer in Terminal ->                    [ Deny ⌘D ]  [ Allow ⌘↩ ]  #  |
+|  #======================================================================#  |
+```
+
 ## 7. Interfaces between packages
 
 Names and shapes the packages build against. Bodies are the builders'.
@@ -714,12 +774,12 @@ Names and shapes the packages build against. Bodies are the builders'.
 | WP-A1 | `struct ApprovalDetail { let question: [Run]; let directory: [[Run]]; let rows: [[Run]]; let complete: Bool }`, where `enum Run { case text(String), escape(UInt32) }`; `static func render(tool:input:cwd:oversize:) -> ApprovalDetail`; `static let font`, `static let boxWidth`, `static let maxRows`; `static func width(of: [Run]) -> CGFloat` (Core Text, the same call the view's layout test uses). |
 | WP-A1 | `struct LocalRequest: Identifiable, Equatable { id (the request id), agent, sessionID, agentID?, tool, cwd, detail, offeredAt; var canAllow: Bool }`. |
 | WP-A1 | `enum LocalApprovalRules { static let excludedTools; static let sessionCap = 4; static func refusal(tool:sessionKnown:waitingInSession:) -> String? }` (the audit reason, or nil when offered). |
-| WP-A1 | `enum ApprovalInput { case buttonClick, chord, accessibilityPress }`; `struct ApprovalArming` : pure; `mutating func shown(id:frame:at:)`, `mutating func touched(at:)`, `mutating func opened(at:)`, `func permits(id:input:at:) -> Bool`, `static let delay`. |
+| WP-A1 | `enum ApprovalInput { case buttonClick, chord, accessibilityPress }`; `struct ApprovalArming` : pure; `mutating func shown(id:frame:at:)`, `mutating func touched(at:)` (any of rule 5's interactions), `mutating func focus(onCard: Bool)`, `mutating func opened(at:)` (clears both), `func permits(id:input:at:) -> Bool`, `static let delay`. |
 | WP-A1 | `struct ApprovalQueues` : pure; from `[LocalRequest]` and the session the user last opened, the open card, its position in its session's queue and the stubs. |
 | WP-A1 | `struct LocalApprovals { var requests: () -> [LocalRequest]; var decide: (String, ReplyDecision) -> Bool; var handBack: (String) -> Void }` (`handBack` takes a session id) : the seam the island holds. Default: no requests, refuses everything. |
 | WP-A2 | On `ApprovalCoordinator`: init gains `local: (String) -> Bool`, `sessionKnown: (String, String) -> Bool`, `onLocalChange: ([LocalRequest]) -> Void`, `onLocalDecision: (LocalRequest, ReplyDecision) -> Void`, each with a default that leaves today's behaviour. `var localRequests`, `func decideLocally(_:_:) -> Bool`, `func handBack(sessionID:)`, `func localSettingChanged()`, `func sessionMoved(agent:sessionID:agentID:event:tool:input:)`. |
 | WP-A4 | `SessionStore.permissionAnswered(sessionID:agentID:tool:)`. |
-| WP-A5 | `IslandController.approvals: LocalApprovals`, `func approvalsChanged()`; target `IslandTarget.approval(ApprovalAction)` with `.allow(id)`, `.deny(id)`, `.claim`, `.terminal(sessionID)`, `.show(sessionID)`; `KeyAction.allow`, `.deny`. |
+| WP-A5 | `IslandController.approvals: LocalApprovals`, `func approvalsChanged()`; target `IslandTarget.approval(ApprovalAction)` with `.allow(id)`, `.deny(id)`, `.claim`, `.terminal(sessionID)`, `.show(sessionID)`; `IslandTarget.approvalCard` (the card's keyboard stop: no session id, not `inList`, performs nothing); `KeyAction.allow`, `.deny`, `.tab(Int)`. |
 | WP-A6 | `enum LocalApprovalSetting { static func isOn(_ agent:) ; static func set(_:agent:) }`; `struct ApprovalHooks { func sync(_ agent:, completion:) }` behind a protocol, taking "hooks on", "local on" and "phone on" as closures. |
 
 ## 8. Work packages
@@ -760,6 +820,7 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 | S9 | Claude: a subagent's request. Does it carry `agent_id`, and is a hook `allow` honoured? | Both yes | Requests with an `agent_id` are not offered |
 | S10 | Codex: a hook that waits 20 s and then exits 0 with no output. Does Codex's prompt return within 1 s, as it did for an immediate exit? | Yes | The hand-back copy says how long it takes; the 120 s stands |
 | S11 | Codex: two tool calls in one turn that both need approval. Do two `PermissionRequest` hooks run at once or one after the other, and is each `allow` applied to its own call? | Recorded either way | None needed if they run in turn. If they run at once and an answer can land on the wrong call, 5.3 gains "one local request per Codex session" |
+| S12 | VoiceOver on, a scratch SwiftUI view in a non-activating panel like the island's: does `AccessibilityFocusState` on the card's elements report the VoiceOver cursor arriving and leaving, and does the report for a move the view asked for arrive first, so it can be told from the user's? | Both yes | VoiceOver focus does not count for the chord (5.5 rule 5, 5.10). VoiceOver users keep the button press and the arrow keys |
 
 ### WP-A1: what a request shows (new files only)
 
@@ -792,9 +853,11 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     than two lines, and true at 20.
   - `refusal` for each rule of 5.3 and for the fifth request of a session.
   - Arming: refused before the delay and permitted at it; restarted by a new id, a moved frame
-    and a re-open; an id other than the armed one is refused; `chord` is refused until `touched`
-    and permitted after, and `opened` clears it; `buttonClick` and `accessibilityPress` do not
-    need `touched`.
+    and a re-open; an id other than the armed one is refused; `chord` needs both `touched`
+    and focus on the card: refused with a touch and no focus, refused with focus and no touch
+    (the case of VoiceOver focus that Bellhop placed), permitted with both, refused again when
+    focus leaves the card, and `opened` clears both; `buttonClick` and `accessibilityPress`
+    need neither.
   - Queues: one session with two requests gives its older as the open card and "1 of 2"; two
     sessions give the older head open and the other as a stub; choosing a stub's session opens
     its head; when the open request ends, the oldest remaining head opens.
@@ -886,7 +949,7 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
   `Tests/BellhopTests/InteractionPolicyTests.swift`, `Tests/BellhopTests/KeyboardTests.swift`,
   new `Tests/BellhopTests/ApprovalCardTests.swift`, `docs/screens/17-approval-*.png`.
 - **Depends on:** A1.
-- **Spec.** Sections 5.4 (the view), 5.5, 5.7's island column, 5.10 and mock-ups M1 to M9.
+- **Spec.** Sections 5.4 (the view), 5.5, 5.7's island column, 5.10 and mock-ups M1 to M9 and M11.
   - The card and its stubs sit between the status notices and the list, outside the scrolling
     list, and their height is one function in `Metrics` used by the view, the panel frame and
     the list's maximum. They are not drawn in settings, the finder or New Task.
@@ -894,22 +957,33 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     row, forced left to right, with no wrapping and no truncation of its own; an escape is a
     chip. A test lays out sample rows in the view and checks none is wider than the box.
   - The controller holds `approvals`, asks `ApprovalQueues` which card is open, tracks whether
-    the island is the user's, feeds `ApprovalArming` (shown, touched, opened), and runs one
+    the island is the user's, feeds `ApprovalArming` (shown, touched, focus, opened), and runs one
     timer to redraw when the card arms.
   - `.approval(.allow)` and `.deny` call `decide` only through `ApprovalArming.permits`, which
     is passed the input kind: a click routed to the button, the chord, or the accessibility
-    action. There is no other caller. **The approval targets are never added to `keyRows()`**,
-    so `handle(.activate)`, `.space` and `.jumpIndex` cannot perform them whatever `ui.hovered`
-    is. `.claim` promotes a hover-opened island as opening settings does today
+    action. There is no other caller. **No `.approval(...)` target is ever added to
+    `keyRows()`**, so `handle(.activate)`, `.space` and `.jumpIndex` cannot perform them whatever
+    `ui.hovered` is. `.claim` promotes a hover-opened island as opening settings does today
     (`IslandController.swift:1595`). `.show` opens another session's card. `.terminal`, and a
     click on a row whose session has a waiting request, call `handBack` for that session and
     then jump, for both agents.
-  - Keys: `KeyPolicy.action` maps Command-Return and Command-D; nothing else changes meaning.
-    The controller records "touched" when the pointer moves inside the island or a click lands
-    in it, and clears it on every open.
+  - The card's keyboard stop: `keyRows()` gains `.approvalCard` after the notices' targets and
+    before the sessions, only when a card is drawn with buttons (a user-opened island, list
+    view, finder closed). The pointer over the card's body hits the same target. `perform` of
+    it does nothing. The view draws the card one step lighter while `ui.hovered` is it (M11).
+  - Keys: `KeyPolicy.action` maps Command-Return and Command-D, and Tab and Shift-Tab to
+    `.tab(1)` and `.tab(-1)`, which `handle` treats as `.move` in the list view with the finder
+    closed and ignores everywhere else. Nothing else changes meaning.
+  - Interaction and focus (5.5 rule 5). The controller calls `touched` when the pointer moves
+    inside the island (the existing `moved` test, `IslandController.swift:769`, with `inside`),
+    when a click lands in it, when a `.move` or `.tab` key moves the highlight, and when the
+    card view reports a VoiceOver move that was the user's (5.10). It calls `focus(onCard:)`
+    whenever `ui.hovered` or the reported VoiceOver cursor changes: true while `ui.hovered` is
+    `.approvalCard` or an `.approval` target of the open card, or the cursor is in the card.
+    Every open clears both.
   - The peek for a session with a card: the band's hint, and the whole peek opens.
-  - Snapshots: one per mock-up M1 to M9, plus a long session title, a real notch fixture, the
-    menu-bar presentation (#42) and Increase Contrast for M1. No provider logos.
+  - Snapshots: one per mock-up M1 to M9 and M11, plus a long session title, a real notch
+    fixture, the menu-bar presentation (#42) and Increase Contrast for M1. No provider logos.
 - **Tests.**
   - Policy (pure): Allow and Deny each perform only when user-opened and armed; not in a
     hover-opened island, a peek, the first second, after the request changed, after a stub was
@@ -918,22 +992,40 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     changed does nothing.
   - **Plain Return cannot press a button.** With the island user-opened, the card armed and the
     pointer resting on Allow (`ui.hovered` is the allow target): Return, keypad Enter, Space and
-    each digit call `decide` zero times. The same on Deny. `keyRows()` contains no approval
-    target in any state, including the finder.
+    each digit call `decide` zero times. The same on Deny. `keyRows()` contains no
+    `.approval(...)` target in any state, including the finder; `.approvalCard` is in it only
+    in a user-opened island's list view that shows a card with buttons.
   - Keys: Command-Return and Command-D map to allow and deny; Return, Command-Delete, Option- and
     Control-Return, digits and letters do not; neither chord acts while the panel is not key,
     while settings, the finder or New Task is open, or while a text field has focus.
-  - **The chord needs a touch.** Hot key, wait past the arming delay, Command-Return: `decide` is
-    not called. After a pointer move inside the island, or a click in it, the same chord calls
-    it once. Closing and opening again with the hot key clears the touch. A pointer that was
-    already over the island when it opened and has not moved does not count.
+  - **The chord needs an interaction and the card's focus.** Each with a fake clock past the
+    arming delay:
+    - Hot key, then Command-Return at once: `decide` is not called. The same with the pointer
+      resting, unmoved, where the card appeared, and with a VoiceOver report for the focus
+      Bellhop itself asked for.
+    - **Keyboard only.** Hot key, Down (and, as a second case, Tab) until the highlight is on
+      the card, Command-Return: `decide` is called once with `allow` and the card's id;
+      Command-D gives `deny`. The test sends no pointer event. With a notice showing, the
+      card is the second stop.
+    - Focus elsewhere. Down once more onto a session row, Command-Return: not called. Up, back
+      onto the card: called once.
+    - Pointer. A move onto the card, then the chord: called once. A move onto a session row,
+      then the chord: not called.
+    - VoiceOver. A reported user move of the cursor onto a card element, then the chord:
+      called once. The cursor reported outside the card: not called.
+    - Closing and opening again with the hot key clears both.
+  - **The highlighted card performs nothing.** With the highlight on the card: Return, keypad
+    Enter and Space call `decide` zero times and jump nowhere; Delete removes no session; a
+    digit still jumps to the nth session row, so the card does not shift the numbering.
+  - Tab and Shift-Tab move the highlight as Down and Up do in the list view, and do nothing in
+    settings, the finder and New Task.
   - Controller, with a fake `LocalApprovals`: a decision calls `decide` once with the card's id;
     a refused `decide` leaves the card; "Click to answer" claims and does not decide; a stub
     opens its session's card and does not decide; the accessibility action is refused while
-    unarmed and accepted when armed without a touch; "Answer in Terminal" and a row click call
-    `handBack` with the session id and then jump, for a Claude and a Codex session; no card and
-    no change in behaviour when `requests` is empty (the default seam), which every existing
-    island test exercises.
+    unarmed and accepted when armed with no interaction and no focus; "Answer in Terminal"
+    and a row click call `handBack` with the session id and then jump, for a Claude and a
+    Codex session; no card and no change in behaviour when `requests` is empty (the default
+    seam), which every existing island test exercises.
   - Layout: the card's height for 1, 3 and 20 rows, for the too-long form and with 0, 1 and 3
     stubs; the panel frame and hit targets agree with it.
 - **Acceptance:** `scripts/test.sh unit --filter 'ClickPolicyTests|KeyPolicyTests|ControllerKeyboardTests|SessionFinderKeyboardTests|ApprovalCard|PanelGeometryTests|MetaPlanTests|RowMeasureTests|ViewModelTests|Peek'`
@@ -997,10 +1089,12 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 
 One Opus reviewer who built none of it gets the diff, this plan and the playbook, with a security
 brief: try to get `allow` to a hook without a click on Allow, an accessibility press of it, or
-Command-Return after a touch, in a user-opened, armed island; try through a hover, a peek, a
-double-click, a held key, plain Return or Space with the pointer on Allow, the hot key followed
-by the chord, a stub, a request that changed, a card that moved, a stale id, an oversize or
-too-long request, an excluded tool and a switch that is off; try to get a phone reply accepted
+Command-Return with the card focused after an interaction, in a user-opened, armed island; try
+through a hover, a peek, a double-click, a held key, plain Return or Space with the pointer on
+Allow or the highlight on the card, the hot key followed by the chord with VoiceOver on and
+off, the chord with the highlight on a session row, a stub, a request that changed, a card
+that moved, a stale id, an oversize or too-long request, an excluded tool and a switch that is
+off; try to get a phone reply accepted
 after any close of the phone channel; try to make the card show anything its own connection did
 not send, or hide anything it did: a field left off, a character that draws blank, wide, right to
 left or outside the box, a literal that looks like an escape; try to make the app write anything
@@ -1026,9 +1120,9 @@ nothing listens and every existing test passes unchanged. No high finding may be
 | Not offered | Each rule of 5.3, with its audit reason | A request for an agent whose switch is off never reaches the island |
 | The card | Each tool family, every unused key printed, 1 to 20 rows, the queue count | 21 rows, oversize, a long directory and any row measured wider than the box offer no Allow |
 | Characters | Printable ASCII, left-to-right letters and digits, up to two combining marks drawn as themselves | Every other scalar is an escape chip, the list in A1's tests included; U+FDFD, U+12219 and U+1242B cannot push text outside the box |
-| Keys | Command-Return and Command-D after a touch | Plain Return, Space and digits with the pointer on a button; the chord straight after a hot-key open; a held chord |
+| Keys | Command-Return and Command-D with the card focused, reached by the pointer, by Down or Tab with no pointer event, and by a VoiceOver move | Plain Return, Space and digits with the pointer on a button; Return, Space and Delete on the highlighted card; the chord straight after a hot-key open; the chord with focus on a session row; the chord on VoiceOver focus Bellhop placed; a held chord |
 | Hover and peek | "Click to answer" claims; the peek opens | No button target exists before the claim |
-| VoiceOver | Buttons named for the request; focus moves on change; a press when armed decides without a pointer | An accessibility press while unarmed is refused |
+| VoiceOver | Buttons named for the request; focus moves on change; a press when armed decides without a pointer; the chord decides after the user moves the cursor in the card | An accessibility press while unarmed is refused; the chord is refused while the only focus is the one Bellhop placed |
 | The switch | Confirm, save, sync, on; off saves first | A failed sync writes it back off; Cancel, hooks off, the guard |
 | Hook entry | `sync` over all eight combinations; timeouts 320 and 140 | The fast-path entries are byte-identical; no entry without a switch |
 | Audit | Each new event and reason | No command, path or title in any line |
@@ -1052,8 +1146,10 @@ on the exact head; the security review with no high finding.
 No test can show these, and each is unverified until done:
 
 1. Claude: switch on, new session, a Bash request. Open the island with the hot key and press
-   Command-Return at once: nothing happens. Move the pointer onto the island, wait for the
-   buttons, Command-Return: the command runs and the pane says a hook allowed it.
+   Command-Return at once: nothing happens. Without touching the pointer, press Down until the
+   card is highlighted, wait for the buttons, Command-Return: the command runs and the pane
+   says a hook allowed it. A second request: the same with the pointer moved onto the card,
+   and with the pointer moved onto a session row the chord does nothing.
 2. Claude: Deny from the island; the model is told "Denied in Bellhop".
 3. Claude: answer in the terminal while the card is up; the card leaves when the tool finishes.
    "Answer in Terminal" removes a card at once and Claude's prompt is still there.
@@ -1063,7 +1159,9 @@ No test can show these, and each is unverified until done:
 6. Two sessions asking at once: one card, one stub; the stub opens the other card.
 7. A command with a pasted right-to-left or zero-width character shows it as a chip.
 8. VoiceOver: the card reads the whole command; Allow is refused in the first second; a second
-   request is announced; a press of Allow works with no pointer.
+   request is announced; a press of Allow works with no pointer. The hot key followed at once
+   by Command-Return does nothing; after moving the VoiceOver cursor within the card it allows
+   (if S12 passed).
 9. Switch off: a new session's requests show no card.
 
 ## 10. Risks
@@ -1074,8 +1172,8 @@ No test can show these, and each is unverified until done:
 | 2 | **A stale Claude card.** After a terminal Allow of a long command, the card stays until the command ends or 300 s pass. A click then sends an answer Claude ignores (F2), the card leaves, and the log holds a `local_decision` the harness never used. A Deny there does not stop the running command. | Stated in the README. "Answer in Terminal" dismisses it without a decision, and it does not stand in front of another session's request. The card cannot affect any other request. S7 checks the deny case. No hook event exists between the terminal answer and the tool's end, so there is nothing sooner to end it on. |
 | 3 | Codex hides its own prompt for up to 120 s while Bellhop holds a request; a user who did not see the island is stuck looking at "Running hook". | Off by default; stated beside the switch; the existing peek, dot and sound; one click hands back; quitting Bellhop hands back. |
 | 4 | An end condition ends the wrong one of two same-tool requests. | Fails towards the terminal either way (5.2). |
-| 5 | The arming second, the extra click from a hover, or the touch the chord needs, feels slow. | Each is decided here on the safe side. Loosening any is a Safety change and the owner's. |
-| 13 | Someone who uses neither a pointer nor VoiceOver cannot decide in the island: the chords need a pointer touch (5.5 rule 5). | Decided in review. The terminal still answers, and the hot key and Return still take them there. Named in the README. |
+| 5 | The arming second, the extra click from a hover, or the interaction and focus the chord needs, feels slow. | Each is decided here on the safe side. Loosening any is a Safety change and the owner's. |
+| 13 | Closed in review as first written (no pointer and no VoiceOver meant no decision in the island): the keyboard highlight and the VoiceOver cursor now count, and the chord needs focus on the card (5.5 rule 5). What is left: VoiceOver focus counts only if the panel reports the cursor (S12), and no test can drive real VoiceOver; the stubs and "Answer in Terminal" are not keyboard stops. | The keyboard-only path is unit-tested with no pointer event (A5) and checked on the owner's Mac (9.3, 1 and 8). If S12 fails, VoiceOver users keep the button press and the arrow keys. A keyboard user hands back with Return on the session's row, which also brings up the next request. The keys are named in the README. |
 | 14 | Commands with non-ASCII punctuation, emoji or right-to-left text show many escape chips and may not fit 20 rows. | They can still be denied or answered in the terminal, which draws them natively. An allowlist that is too small fails towards the terminal. |
 | 15 | The view draws a row differently from how A1 measured it (another font, a fallback face). | One font constant and one run type shared by both; A5's layout test measures drawn rows against the box. |
 | 6 | The waiter entry is removed by hand, or its session predates the switch: the switch reads On and no card appears. | The terminal still asks, so nothing is lost. The footer says "sessions started from now on". Off and on restores the entry. A status check for the entry is a follow-up. |
@@ -1104,16 +1202,17 @@ Not applied by this plan's PR. WP-A7 applies it in the feature's PR once H1 is d
    verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
 +- **Local approval is opt-in and never auto-allows.** Allow and Deny in the island are off by
 +  default, per agent. Bellhop sends `allow` to a hook only for a click on Allow, an accessibility
-+  press of it, or Command-Return after the pointer has moved or clicked inside the island, and
-+  only in an island the user opened by a click or the hot key, for a request whose tool, working
-+  directory and whole request as rendered have been on screen and unmoved for a second. The
-+  decision is bound to the request id the card was armed for. Only allowlisted characters are
-+  drawn as themselves; the rest are written as escapes, and a request that cannot be rendered
-+  whole inside its box can be denied, never allowed. No global shortcut, plain Return, hover,
-+  peek, timer, rule, default or remembered answer ever decides. Bellhop sends only the bare
-+  `allow` or `deny`: never `updatedInput`, `updatedPermissions` or `interrupt`. Every other end
-+  produces no decision and leaves the request with the agent's own prompt. Shell commands are
-+  approvable here because the person is at the Mac; they stay unapprovable from the phone.
++  press of it, or Command-Return after the pointer, keyboard focus or VoiceOver focus has moved
++  to the card inside the island, and only in an island the user opened by a click or the hot
++  key, for a request whose tool, working directory and whole request as rendered have been on
++  screen and unmoved for a second. The decision is bound to the request id the card was armed
++  for. Only allowlisted characters are drawn as themselves; the rest are written as escapes,
++  and a request that cannot be rendered whole inside its box can be denied, never allowed. No
++  global shortcut, plain Return, hover, peek, timer, rule, default or remembered answer ever
++  decides. Bellhop sends only the bare `allow` or `deny`: never `updatedInput`,
++  `updatedPermissions` or `interrupt`. Every other end produces no decision and leaves the
++  request with the agent's own prompt. Shell commands are approvable here because the person is
++  at the Mac; they stay unapprovable from the phone.
 ```
 
 ## 13. What this changes in the phone plans
