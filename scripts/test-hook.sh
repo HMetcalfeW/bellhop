@@ -519,6 +519,13 @@ for line in sys.stdin:
             time.sleep(300)
         if m == "exit":
             sys.exit(0)
+        if m == "flood":
+            # More than the reply cap in one unfinished line, then silence: the helper must stop it at the cap.
+            open(os.environ["FAKE_APPPID"], "w").write(str(os.getpid()))
+            for _ in range(48):
+                sys.stdout.write("x" * 65536)
+                sys.stdout.flush()
+            time.sleep(300)
         if m == "error":
             print(json.dumps({"id": msg["id"], "error": {"code": -32603, "message": "not signed in"}}), flush=True)
             continue
@@ -742,6 +749,11 @@ setmode app hang
 runmodels
 check "models/fallback: app-server never answers: bundled list after its limit" mjq "d['source'] == 'bundled' and len(d['models']) == 4"
 check "models/fallback: the silent app-server was killed" dead "$T/fake-app-pid"
+setmode app flood
+runmodels
+check "models/fallback: app-server floods stdout: bundled list" mjq "d['source'] == 'bundled' and len(d['models']) == 4"
+check "models/fallback: the flood is stopped at the cap, not left to the time limit" grep -q 'reply is over 2097152 bytes' "$T/m.err"
+check "models/fallback: the flooding app-server was killed" dead "$T/fake-app-pid"
 
 # The bundled catalog's own limits and failures (the app-server fails every time here).
 setmode app error

@@ -686,3 +686,64 @@ private let forbiddenFlags: Set<String> = [
         #expect(rig.c.ui.mode == .collapsed)
     }
 }
+
+/// The two ways the live sources meet the outside world: the hook binary's output, and project files.
+@Suite struct NewTaskLiveSourcesTests {
+    init() { _ = TestEnv.support }
+
+    private func scratch() throws -> URL {
+        let dir = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        return dir
+    }
+
+    /// The app's own runner against a fake hook that prints its fallback note on stderr, then the
+    /// bundled list on stdout, as `bellhop-hook codex-models` does when the account's list fails.
+    @MainActor @Test func theLiveRunnerReadsStdoutOnlyWhenTheHookNotesOnStderr() async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let hook = dir.appendingPathComponent("fake-hook")
+        let script = "#!/bin/sh\nprintf '%s\\n' \"bellhop-hook codex-models: app-server: not signed in; using the bundled catalog\" >&2\n"
+            + "printf '%s' '\(bundledList)'\nexit 0\n"
+        try script.write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hook.path)
+        let catalog = CodexModelCatalog(binary: hook.path, runner: NewTaskSources.hookRunner)
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            catalog.onChange = { if catalog.state != .loading { catalog.onChange = nil; done.resume() } }
+            catalog.refresh()
+        }
+        #expect(catalog.state == .loaded && catalog.source == .bundled)
+        #expect(catalog.models.map(\.id) == ["gpt-6.2-sol", "gpt-6-luna"])
+    }
+
+    /// A project can name a FIFO, or a link to one, as its settings file; reading it must not block.
+    @Test func aFifoOrALinkToOneIsNotReadAndDoesNotBlock() throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fifo = dir.appendingPathComponent("settings.local.json")
+        #expect(mkfifo(fifo.path, 0o600) == 0)
+        let link = dir.appendingPathComponent("settings.json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fifo)
+        let user = dir.appendingPathComponent("user.json")
+        try #"{"model":"opus"}"#.write(to: user, atomically: true, encoding: .utf8)
+        let finished = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var result = ClaudeModelSettings()
+        DispatchQueue.global().async {
+            result = ClaudeModelSettings.read([fifo, link, user])
+            finished.signal()
+        }
+        // A blocked read never signals; this long wait only ever runs out on the bug.
+        #expect(finished.wait(timeout: .now() + 20) == .success, "the read blocked on a FIFO")
+        #expect(result == ClaudeModelSettings(model: "opus"), "the FIFO counts as absent; the next file still applies")
+    }
+
+    @Test func aLinkToARegularSettingsFileIsStillRead() throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let real = dir.appendingPathComponent("real.json")
+        try #"{"model":"sonnet","deniedModels":["haiku"]}"#.write(to: real, atomically: true, encoding: .utf8)
+        let link = dir.appendingPathComponent("link.json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        #expect(ClaudeModelSettings.read([link]) == ClaudeModelSettings(model: "sonnet", denied: ["haiku"]))
+    }
+}

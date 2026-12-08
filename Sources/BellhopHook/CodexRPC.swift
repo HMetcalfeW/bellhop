@@ -41,6 +41,7 @@ enum CodexRPCError: Error, CustomStringConvertible {
     case malformed(String)
     case backup
     case notTrusted
+    case tooLarge
 
     var description: String {
         switch self {
@@ -51,6 +52,7 @@ enum CodexRPCError: Error, CustomStringConvertible {
         case .malformed(let m): return "unexpected reply: \(m)"
         case .backup: return "could not back up config.toml"
         case .notTrusted: return "hooks are still untrusted after the trust write"
+        case .tooLarge: return "codex app-server reply is over \(CodexRPC.replyCap) bytes"
         }
     }
 }
@@ -61,11 +63,15 @@ enum CodexRPCError: Error, CustomStringConvertible {
 final class CodexRPC {
     static let perCall: TimeInterval = 10
     static let overall: TimeInterval = 20
+    /// The most one call may take in from the child, and the most an unfinished line may hold. A child
+    /// that floods stdout is stopped here instead of growing the buffer until the deadline.
+    static let replyCap = 2 * 1024 * 1024
 
     private let process = Process()
     private let toChild = Pipe()
     private let fromChild = Pipe()
     private var buffer = Data()
+    private var receivedThisCall = 0
     private var nextID = 0
     private let hardDeadline: Date
 
@@ -128,7 +134,9 @@ final class CodexRPC {
             let n = read(fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { throw CodexRPCError.closed }
+            receivedThisCall += n
             buffer.append(contentsOf: chunk[0..<n])
+            if receivedThisCall > Self.replyCap || buffer.count > Self.replyCap { throw CodexRPCError.tooLarge }
         }
     }
 
@@ -136,6 +144,7 @@ final class CodexRPC {
     func call(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
         let id = nextID
         nextID += 1
+        receivedThisCall = 0
         try send(["id": id, "method": method, "params": params])
         let deadline = min(Date().addingTimeInterval(Self.perCall), hardDeadline)
         while true {

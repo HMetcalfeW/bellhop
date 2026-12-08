@@ -47,10 +47,20 @@ struct ClaudeModelSettings: Equatable {
         }
     }
 
+    /// Opens without blocking and reads only a regular file: a project's `.claude/settings.json` can
+    /// be a FIFO (or a link to one), and a blocking open or read would stop the main thread for good.
+    private static func readRegularFile(_ url: URL) -> Data? {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size <= fileLimit,
+              let data = try? handle.read(upToCount: fileLimit + 1), data.count <= fileLimit else { return nil }
+        return data
+    }
+
     private static func parse(_ url: URL) -> (model: String?, available: [String]?, denied: [String]?)? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: fileLimit + 1), data.count <= fileLimit,
+        guard let data = readRegularFile(url),
               let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
         let model = file.model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trim = { (list: [String]?) in
