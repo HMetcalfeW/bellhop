@@ -1,0 +1,1016 @@
+import BellhopSupport
+import Foundation
+import Testing
+@testable import Bellhop
+
+// The app target declares its own `Harness`, so these tests use `AgentHarness`, which is
+// `BellhopSupport.Harness` under a name that cannot clash.
+
+private func reading(_ id: String, _ value: HarnessValue?, instance: String? = nil, origin: HarnessLayer? = .user,
+                     layers: [HarnessLayerValue]? = nil, locked: Bool = false) -> HarnessReading {
+    HarnessReading(id: id, instance: instance, value: value, origin: value == nil ? nil : origin,
+                   layers: layers ?? (value.flatMap { value in origin.map { [HarnessLayerValue(layer: $0, value: value)] } } ?? []),
+                   locked: locked)
+}
+
+private func snap(_ harness: AgentHarness, _ readings: [HarnessReading] = [], models: [HarnessModel] = [],
+                  files: [HarnessFile]? = nil) -> HarnessSnapshot {
+    HarnessSnapshot(harness: harness, version: "sha256:t",
+                    files: files ?? [HarnessFile(layer: .user, path: "/Users/you/.\(harness.rawValue)/"
+                        + (harness == .claude ? "settings.json" : "config.toml"), state: "ok")],
+                    readings: readings, models: models)
+}
+
+private func row(_ id: String, _ instance: String? = nil, in snapshot: HarnessSnapshot) -> AgentRow? {
+    AgentRows.groups(snapshot.harness, snapshot).flatMap(\.rows).first { $0.id == HarnessRowID(id, instance) }
+}
+
+/// A model whose store runs through a fake runner.
+private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock(), folders: [String] = [],
+                       exists: @escaping (String) -> Bool = { _ in true },
+                       reveal: @escaping (URL) -> Void = { _ in }) -> AgentsSettingsModel {
+    AgentsSettingsModel(store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner,
+                                                    now: { clock.date }),
+                        folders: { folders }, home: "/Users/you", fileExists: exists, reveal: reveal)
+}
+
+// MARK: - Reading and actions
+
+@Suite struct AgentsSettingsModelReadTests {
+    @Test func aModelBuiltWithNoStoreRunsNothingAndShowsNothing() {
+        let model = AgentsSettingsModel()
+        model.settingsDidOpen()
+        model.pageDidOpen()
+        model.perform(.tab(.codex))
+        model.perform(.retry)
+        #expect(model.store.loads.isEmpty)
+        #expect(model.pageState == .loading)
+        #expect(model.groups.isEmpty)
+        #expect(model.rootValue == "")
+        #expect(model.rootWarns == false)
+        #expect(model.folderChoices.isEmpty)
+        #expect(model.folderValue == "Your defaults")
+    }
+
+    @Test func enteringThePageReadsTheShownHarnessForcedWithModels() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake)
+        model.pageDidOpen()
+        model.pageDidOpen()
+        #expect(fake.calls.map(\.args) == [["harness-config", "read", "claude"], ["harness-config", "read", "claude"]])
+        model.perform(.tab(.codex))
+        #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--models"])
+    }
+
+    @Test func theTabForcesARefreshOfTheNewHarnessWithTheFolder() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake, folders: ["/Users/you/work/site"])
+        model.perform(.pickFolder("/Users/you/work/site"))
+        #expect(fake.calls.last?.args == ["harness-config", "read", "claude", "--cwd", "/Users/you/work/site"])
+        model.perform(.tab(.codex))
+        #expect(model.tab == .codex)
+        #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--cwd", "/Users/you/work/site", "--models"])
+        let count = fake.calls.count
+        model.perform(.tab(.codex))
+        #expect(fake.calls.count == count, "the shown tab again reads nothing")
+    }
+
+    @Test func theFolderForcesARefreshAndReturnsToHome() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake, folders: ["/Users/you/work/site", "/Users/you/notes"])
+        model.perform(.tab(.codex))
+        #expect(model.perform(.pickFolder("/Users/you/notes")) == .home)
+        #expect(model.folder == "/Users/you/notes")
+        #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--cwd", "/Users/you/notes", "--models"])
+        #expect(model.perform(.pickFolder(nil)) == .home)
+        #expect(model.folder == nil)
+        #expect(fake.calls.last?.args == ["harness-config", "read", "codex", "--models"])
+    }
+
+    @Test func aFolderThatIsNotOfferedIsNotPicked() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake, folders: ["/Users/you/work/site"])
+        #expect(model.perform(.pickFolder("/etc")) == nil)
+        #expect(model.folder == nil)
+        #expect(fake.calls.isEmpty)
+    }
+
+    @Test func tryAgainForcesARead() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake)
+        model.perform(.retry)
+        model.perform(.retry)
+        #expect(fake.calls.count == 2)
+    }
+
+    @Test func openingSettingsResetsTheFolderAndReadsBothHarnessesWithoutModelsOnceInFiveMinutes() {
+        let fake = FakeHarnessRunner(), clock = StoreClock()
+        let model = liveModel(fake, clock: clock, folders: ["/Users/you/work/site"])
+        model.perform(.pickFolder("/Users/you/work/site"))
+        fake.answer(0, 0, harnessJSON(snap(.claude)))
+        let before = fake.calls.count
+        model.settingsDidOpen()
+        #expect(model.folder == nil, "the choice is not kept")
+        let opened = fake.calls[before...].map(\.args)
+        #expect(opened == [["harness-config", "read", "claude"], ["harness-config", "read", "codex"]])
+        model.settingsDidOpen()
+        #expect(fake.calls.count == before + 2, "reused inside five minutes")
+        clock.advance(HarnessSettingsStore.refreshInterval)
+        model.settingsDidOpen()
+        #expect(fake.calls.count == before + 4)
+    }
+
+    @Test func modelListIsNeverRequestedByTheRootsRefresh() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake)
+        model.settingsDidOpen()
+        #expect(fake.calls.allSatisfy { !$0.args.contains("--models") })
+        model.pageDidOpen()
+        model.perform(.tab(.codex))
+        #expect(fake.calls.last?.args.contains("--models") == true)
+    }
+
+    @Test func navigationActionsReturnTheirPage() {
+        let good = snap(.claude, [reading("claude.plugins", .list(["a"]),
+                                          layers: [HarnessLayerValue(layer: .user, detail: "a", value: .bool(true))])])
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(good)]))
+        #expect(model.perform(.openFolder) == .folder)
+        #expect(model.perform(.open(HarnessRowID("claude.plugins"))) == .list(HarnessRowID("claude.plugins")))
+        #expect(model.perform(.open(HarnessRowID("claude.model"))) == nil, "not a list")
+        #expect(model.perform(.open(HarnessRowID("nope"))) == nil)
+    }
+
+    @Test(arguments: [
+        (AgentsRoute.home, AgentsRoute?.none),
+        (.folder, .home),
+        (.list(HarnessRowID("claude.plugins")), .home),
+    ])
+    func backGoesToThePageThatOpenedThisOne(_ route: AgentsRoute, _ expected: AgentsRoute?) {
+        #expect(AgentsSettingsModel().back(from: route) == expected)
+    }
+
+    @Test func titlesAreThePagesNames() {
+        let good = snap(.claude, [reading("claude.plugins", .list(["a"]))])
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(good)]))
+        #expect(model.title(for: .home) == "Agents")
+        #expect(model.title(for: .folder) == "Folder")
+        #expect(model.title(for: .list(HarnessRowID("claude.plugins"))) == "Plugins")
+        #expect(model.title(for: .list(HarnessRowID("claude.nope"))) == "Agents")
+    }
+
+    @Test func theSegmentsAndTheReadingLineNameTheAgents() {
+        let model = AgentsSettingsModel()
+        #expect(model.tabTitles.map(\.title) == ["Claude Code", "Codex"])
+        #expect(model.readingText == "Reading Claude Code's settings…")
+        model.perform(.tab(.codex))
+        #expect(model.readingText == "Reading Codex's settings…")
+    }
+
+    @Test func theFooterSaysWhatEachReadCanSee() {
+        let model = AgentsSettingsModel()
+        #expect(model.footer == "Read from settings.json and the folder's project files. Bellhop can't see managed "
+                + "settings, your shell's environment or a --settings flag, and any of them can override these.")
+        model.perform(.tab(.codex))
+        #expect(model.footer == "Read from Codex itself, so project files and managed settings are included.")
+    }
+}
+
+@Suite struct AgentsSettingsModelPageStateTests {
+    private func state(_ loads: [AgentHarness: HarnessSettingsStore.Load],
+                       kept: [AgentHarness: HarnessSnapshot] = [:]) -> AgentsPageState {
+        AgentsSettingsModel(store: HarnessSettingsStore(demo: loads, kept: kept)).pageState
+    }
+
+    @Test func eachStateOfTheRead() {
+        let good = snap(.claude)
+        #expect(state([:]) == .loading)
+        #expect(state([.claude: .loading]) == .loading)
+        #expect(state([.claude: .loading], kept: [.claude: good]) == .refreshing)
+        #expect(state([.claude: .loaded(good)]) == .loaded)
+        let invalid = AgentRows.failureStatus(.unparsable, .claude)
+        #expect(state([.claude: .failed(.unparsable)]) == .failed(invalid))
+        #expect(state([.claude: .failed(.unparsable)], kept: [.claude: good]) == .failedStale(invalid))
+    }
+
+    @Test(arguments: [
+        (HarnessSettingsStore.Failure.unparsable, AgentHarness.claude,
+         "settings.json isn't valid JSON. Fix it in an editor; Bellhop won't change it.", AgentsDot.red),
+        (.unreadable, .claude, "Couldn't read settings.json.", .red),
+        (.noProgram, .codex, "Codex isn't installed, or Bellhop can't find it.", .amber),
+        (.noAnswer, .codex, "Codex didn't answer.", .red),
+        (.other, .claude, "Couldn't read these settings.", .red),
+        (.other, .codex, "Couldn't read these settings.", .red),
+        (.noProgram, .claude, "Couldn't read these settings.", .red),
+        (.unparsable, .codex, "Couldn't read these settings.", .red),
+    ])
+    func readFailuresUseThePlansWords(_ failure: HarnessSettingsStore.Failure, _ harness: AgentHarness,
+                                      _ text: String, _ dot: AgentsDot) {
+        #expect(AgentRows.failureStatus(failure, harness) == AgentsReadStatus(text: text, dot: dot))
+    }
+
+    @Test func aFailedRefreshStillShowsTheLastGroups() {
+        let good = snap(.codex, [reading("codex.model", .string("gpt-6.2-sol"))])
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.codex: .failed(.noAnswer)], kept: [.codex: good]))
+        model.perform(.tab(.codex))
+        #expect(!model.groups.isEmpty)
+        guard case .failedStale = model.pageState else { Issue.record("not stale"); return }
+    }
+}
+
+// MARK: - Key rows, folder and reveal
+
+@Suite struct AgentsSettingsModelKeyTests {
+    private func model(_ snapshot: HarnessSnapshot, exists: @escaping (String) -> Bool = { _ in true },
+                       reveal: @escaping (URL) -> Void = { _ in }) -> AgentsSettingsModel {
+        AgentsSettingsModel(store: HarnessSettingsStore(demo: [snapshot.harness: .loaded(snapshot)]),
+                            home: "/Users/you", fileExists: exists, reveal: reveal)
+    }
+
+    @Test func homeKeyRowsAreFolderThenTargetsThenReveal() {
+        let members = reading("claude.plugins", .list(["on:a", "off:b"]))
+        let subject = model(snap(.claude, [
+            reading("claude.model", .string("fable")), members,
+            reading("claude.extraFolders", .list(["/Users/you/notes"])),
+            reading("claude.hooks", .count(2)),
+            reading("claude.mode", .string("plan"), locked: true),
+        ]))
+        #expect(subject.keyRows(for: .home) == [
+            .openFolder, .open(HarnessRowID("claude.extraFolders")), .open(HarnessRowID("claude.plugins")),
+            .reveal(.claude),
+        ])
+    }
+
+    @Test func informationLockedAndEmptyRowsAreSkipped() {
+        let subject = model(snap(.claude, [
+            reading("claude.plugins", .list(["a"]), locked: true),
+            reading("claude.extraFolders", .list([])),
+        ]))
+        #expect(subject.keyRows(for: .home) == [.openFolder, .reveal(.claude)])
+    }
+
+    @Test func offScreenRowsAreIncluded() {
+        let many = (0..<30).map { "on:plugin\($0)" }
+        let subject = model(snap(.claude, [reading("claude.plugins", .list(many))]))
+        #expect(subject.keyRows(for: .home).contains(.open(HarnessRowID("claude.plugins"))))
+    }
+
+    @Test func withNothingCachedOnlyTheFolderRowIsReachable() {
+        let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .failed(.unparsable)]))
+        #expect(subject.keyRows(for: .home) == [.openFolder])
+        #expect(subject.revealTitle == nil)
+    }
+
+    @Test func theFolderPageKeysAreItsRowsAndAListPageHasNone() {
+        let subject = AgentsSettingsModel(folders: { ["/a", "/b"] })
+        #expect(subject.keyRows(for: .folder) == [.pickFolder(nil), .pickFolder("/a"), .pickFolder("/b")])
+        #expect(subject.keyRows(for: .list(HarnessRowID("claude.plugins"))).isEmpty)
+    }
+
+    @Test(arguments: [
+        (AgentsAction.openFolder, true, true, true),
+        (.pickFolder("/a"), true, true, false),
+        (.open(HarnessRowID("x")), true, true, true),
+        (.reveal(.claude), true, true, false),
+        (.tab(.codex), false, false, false),
+        (.retry, false, false, false),
+    ])
+    func actionTraitsForTheSharedTypes(_ action: AgentsAction, _ inList: Bool, _ isRow: Bool, _ chevron: Bool) {
+        #expect(action.inList == inList)
+        #expect(action.isRow == isRow)
+        #expect(action.hasChevron == chevron)
+    }
+
+    @Test func revealOpensOnlyTheUserFileNamedInTheSnapshot() {
+        var opened: [URL] = []
+        let subject = model(snap(.claude), reveal: { opened.append($0) })
+        #expect(subject.revealTitle == "Show settings.json in Finder")
+        subject.perform(.reveal(.claude))
+        #expect(opened == [URL(fileURLWithPath: "/Users/you/.claude/settings.json")])
+        subject.perform(.reveal(.codex))
+        #expect(opened.count == 1, "only the shown harness's file")
+    }
+
+    @Test func revealNamesTheCodexFile() {
+        let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.codex: .loaded(snap(.codex))]))
+        subject.perform(.tab(.codex))
+        #expect(subject.revealTitle == "Show config.toml in Finder")
+    }
+
+    @Test(arguments: [
+        ("settings.json", "ok", false, false),                          // missing on disk
+        ("relative/settings.json", "ok", true, false),                  // not absolute
+        ("/Users/you/.claude/other.json", "ok", true, false),           // not one of the two names
+        ("/Users/you/.claude/settings.json.bak", "ok", true, false),
+        ("/Users/you/.claude/settings.json", "missing", true, false),   // the hook says there is no file
+        ("/Users/you/.claude/settings.json", "invalid", true, false),
+        ("/Users/you/.claude/settings.json", "ok", true, true),
+        ("/Users/you/.codex/config.toml", "ok", true, true),
+    ])
+    func revealRefusesAnythingElse(_ path: String, _ state: String, _ exists: Bool, _ opens: Bool) {
+        var opened = 0
+        let file = HarnessFile(layer: .user, path: path, state: state)
+        let subject = model(snap(.claude, files: [file]), exists: { _ in exists }, reveal: { _ in opened += 1 })
+        subject.perform(.reveal(.claude))
+        #expect(opened == (opens ? 1 : 0))
+    }
+
+    @Test func aProjectFileIsNeverRevealed() {
+        var opened = 0
+        let file = HarnessFile(layer: .project, path: "/Users/you/work/.claude/settings.json", state: "ok")
+        let subject = model(snap(.claude, files: [file]), reveal: { _ in opened += 1 })
+        #expect(subject.revealTitle == nil)
+        subject.perform(.reveal(.claude))
+        #expect(opened == 0)
+    }
+
+    @Test func theDefaultRevealDoesNothingAndTheDefaultExistenceCheckIsReal() {
+        let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(snap(.claude))]))
+        subject.perform(.reveal(.claude))
+        #expect(subject.revealTarget(.claude) == nil, "/Users/you does not exist on this Mac")
+    }
+}
+
+@Suite struct AgentsSettingsModelFolderTests {
+    @Test func foldersAreDistinctNewestFirstAndAtMostEight() {
+        let live = ["/a", "/b", "/a", "", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"]
+        let subject = AgentsSettingsModel(folders: { live })
+        #expect(subject.folderChoices == ["/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h"])
+    }
+
+    @Test func theFolderRowsStartWithYourDefaultsAndTickTheCurrentOne() {
+        let subject = AgentsSettingsModel(folders: { ["/Users/you/work/site", "/Users/you/notes"] }, home: "/Users/you")
+        #expect(subject.folderRows == [
+            AgentFolderRow(path: nil, title: "Your defaults", selected: true),
+            AgentFolderRow(path: "/Users/you/work/site", title: "~/work/site", selected: false),
+            AgentFolderRow(path: "/Users/you/notes", title: "~/notes", selected: false),
+        ])
+        subject.perform(.pickFolder("/Users/you/notes"))
+        #expect(subject.folderRows.map(\.selected) == [false, false, true])
+        #expect(subject.folderValue == "~/notes")
+    }
+
+    @Test func aChosenFolderKeepsItsRowAfterItsSessionEnds() {
+        var live = ["/Users/you/work/site"]
+        let subject = AgentsSettingsModel(folders: { live }, home: "/Users/you")
+        subject.perform(.pickFolder("/Users/you/work/site"))
+        live = []
+        #expect(subject.folderRows.map(\.path) == [nil, "/Users/you/work/site"])
+        #expect(subject.folderRows.last?.selected == true)
+    }
+
+    @Test func aLongFolderIsCutInTheMiddleOnItsRowAndShortenedWithATilde() {
+        let long = "/Users/you/Projects/client-portal-redesign/packages/web-app"
+        let subject = AgentsSettingsModel(folders: { [long] }, home: "/Users/you")
+        subject.perform(.pickFolder(long))
+        #expect(subject.folderValue.count == AgentsSettingsModel.folderLimit)
+        #expect(subject.folderValue.hasPrefix("~/Projects/"))
+        #expect(subject.folderValue.contains("…"))
+        #expect(subject.folderValue.hasSuffix("web-app"))
+    }
+
+    @Test(arguments: [
+        ("/Users/you", "~"), ("/Users/you/a/b", "~/a/b"), ("/Users/youth/a", "/Users/youth/a"),
+        ("/etc/hosts", "/etc/hosts"), ("", ""),
+    ])
+    func shortPathReplacesOnlyTheHomeFolder(_ path: String, _ expected: String) {
+        #expect(AgentsSettingsModel(home: "/Users/you").shortPath(path) == expected)
+    }
+
+    @Test func aHomeOfSlashIsNotShortened() {
+        #expect(AgentsSettingsModel(home: "/").shortPath("/a") == "/a")
+    }
+}
+
+// MARK: - Row text
+
+@Suite struct AgentsSettingsModelRowTextTests {
+    @Test(arguments: [
+        ("claude.mode", "plan", "Plan"), ("claude.mode", "default", "Ask"), ("claude.mode", "manual", "Ask"),
+        ("claude.mode", "acceptEdits", "Accept edits"), ("claude.mode", "auto", "Auto"),
+        ("claude.mode", "dontAsk", "Don't ask"), ("claude.mode", "bypassPermissions", "Bypass permissions"),
+        ("claude.mode", "somethingNew", "somethingNew"),
+        ("codex.approval", "on-request", "On request"), ("codex.approval", "never", "Never ask"),
+        ("codex.approval", "untrusted", "Untrusted only"), ("codex.approval", "granular", "Custom"),
+        ("codex.reviewer", "user", "You"), ("codex.reviewer", "auto_review", "Auto review"),
+        ("codex.reviewer", "guardian_subagent", "Auto review"),
+        ("codex.sandbox", "read-only", "Read only"), ("codex.sandbox", "workspace-write", "Workspace write"),
+        ("codex.sandbox", "danger-full-access", "Full access"),
+        ("codex.profile", ":read-only", "Read only"), ("codex.profile", ":workspace", "Workspace"),
+        ("codex.profile", ":danger-full-access", "Full access"), ("codex.profile", "agentic", "agentic"),
+        ("codex.web", "disabled", "Off"), ("codex.web", "cached", "Cached"), ("codex.web", "indexed", "Indexed"),
+        ("codex.web", "live", "Live"),
+        ("claude.notify", "auto", "Automatic"), ("claude.notify", "terminal_bell", "Terminal bell"),
+        ("claude.notify", "iterm2", "iTerm2"), ("claude.notify", "kitty", "Kitty"),
+        ("claude.notify", "ghostty", "Ghostty"), ("claude.notify", "notifications_disabled", "Off"),
+        ("claude.effortCap", "low", "Low"), ("claude.effortCap", "medium", "Medium"), ("claude.effortCap", "high", "High"),
+        ("claude.effortCap", "xhigh", "Extra high"), ("claude.effortCap", "max", "Max"),
+        ("codex.effort", "minimal", "Minimal"), ("codex.planEffort", "xhigh", "Extra high"),
+        ("claude.compactAt", "auto", "Auto"), ("claude.compactAt", "350000", "350,000"),
+        ("codex.compactAt", "100000", "100,000"), ("claude.compactAt", "weird", "weird"),
+        ("claude.model", "fable", "Fable"), ("claude.model", "claude-sonnet-5-5", "Sonnet 5.5"),
+        ("claude.model", "my-private-model", "my-private-model"), ("claude.subagentModel", "haiku", "Haiku"),
+        ("codex.model", "unlisted-model", "unlisted-model"),
+        ("claude.commitTrailer", "", "Off"), ("claude.commitTrailer", "Built with care", "Custom"),
+        ("claude.prLine", "", "Off"),
+        ("claude.retention", "45", "45 days"),
+        ("codex.window", "272000", "272,000"),
+        ("claude.autoModeOff", "true", "On"), ("claude.autoModeOff", "false", "Off"),
+        ("claude.compactPct", "80", "80"),
+    ])
+    func stringsReadAsThePlansTableSays(_ id: String, _ raw: String, _ shown: String) {
+        let harness: AgentHarness = id.hasPrefix("claude") ? .claude : .codex
+        let subject = snap(harness, [reading(id, .string(raw))])
+        #expect(row(id, in: subject)?.fullValue == shown)
+        #expect(row(id, in: subject)?.valueIsUnset == false)
+    }
+
+    @Test(arguments: [
+        ("claude.sandbox", HarnessValue.bool(true), "On"), ("claude.sandbox", .bool(false), "Off"),
+        ("claude.retention", .int(30), "30 days"), ("claude.retention", .int(1), "1 day"),
+        ("claude.compactAt", .int(200_000), "200,000"), ("claude.compactAt", .int(1_250_000), "1,250,000"),
+        ("claude.statusLine", .present, "Set"), ("claude.hooks", .count(0), "None"),
+        ("claude.hooks", .count(1), "1"), ("claude.hooks", .count(7), "7"),
+        ("claude.extraFolders", .list([]), "None"), ("claude.extraFolders", .list(["/a"]), "1"),
+        ("claude.extraFolders", .list(["/a", "/b", "/c"]), "3"),
+        ("claude.commitTrailer", .bool(true), "On"),
+        ("codex.notifications", .bool(true), "On"), ("codex.notifications", .bool(false), "Off"),
+        ("codex.notifications", .list(["agent-turn-complete"]), "Custom"),
+        ("codex.window", .int(272_000), "272,000"), ("codex.turnCompact", .int(80), "80"),
+    ])
+    func otherValueKindsRead(_ id: String, _ value: HarnessValue, _ shown: String) {
+        let harness: AgentHarness = id.hasPrefix("claude") ? .claude : .codex
+        #expect(row(id, in: snap(harness, [reading(id, value)]))?.fullValue == shown)
+    }
+
+    @Test func aCodexModelShowsItsNameFromTheModelListElseItsID() {
+        let models = [HarnessModel(id: "gpt-6.2-sol", name: "GPT-6.2-Sol", tiers: [HarnessOptionName(id: "fast", name: "Fast")])]
+        let readings = [reading("codex.model", .string("gpt-6.2-sol")), reading("codex.speed", .string("fast")),
+                        reading("codex.reviewModel", .string("gpt-9")), reading("codex.subagentModel", .string("gpt-6.2-sol"))]
+        let withModels = snap(.codex, readings, models: models)
+        #expect(row("codex.model", in: withModels)?.value == "GPT-6.2-Sol")
+        #expect(row("codex.speed", in: withModels)?.value == "Fast")
+        #expect(row("codex.reviewModel", in: withModels)?.value == "gpt-9")
+        #expect(row("codex.subagentModel", in: withModels)?.value == "GPT-6.2-Sol")
+        let without = snap(.codex, readings)
+        #expect(row("codex.model", in: without)?.value == "gpt-6.2-sol")
+        #expect(row("codex.speed", in: without)?.value == "fast")
+    }
+
+    @Test func anUnsetRowReadsDefaultInTertiary() {
+        let unset = snap(.claude)
+        #expect(row("claude.model", in: unset)?.value == "Default")
+        #expect(row("claude.model", in: unset)?.valueIsUnset == true)
+        #expect(row("claude.model", in: unset)?.origin == nil)
+        #expect(row("claude.extraFolders", in: unset)?.value == "None")
+        #expect(row("claude.extraFolders", in: unset)?.valueIsUnset == true)
+        #expect(row("codex.provider", in: snap(.codex))?.value == "OpenAI")
+        #expect(row("codex.provider", in: snap(.codex, [reading("codex.provider", .string("azure"))]))?.value == "azure")
+    }
+
+    @Test func anUnsetRowTakesItsNameFromTheCatalogsWriteWhenThereIsOne() {
+        func setting(_ write: HarnessWrite?) -> HarnessSetting {
+            HarnessSetting(id: "claude.fast", harness: .claude, group: .model, label: "Fast mode",
+                           path: [.key("fastMode")], kind: .toggle, tier: .toggle, read: .scalar, write: write)
+        }
+        let empty = snap(.claude)
+        func text(_ write: HarnessWrite?) -> String? {
+            AgentRows.settingRows(setting(write), in: empty).first?.value
+        }
+        #expect(text(nil) == "Default")
+        #expect(text(HarnessWrite(options: .models, unsetName: "None")) == "None")
+        #expect(text(HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .remove))) == "Off")
+        #expect(text(HarnessWrite(options: .onOff(on: .remove, off: .write(.bool(false))))) == "On")
+        #expect(text(HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .write(.bool(false))))) == "Default")
+    }
+
+    @Test(arguments: [
+        (HarnessLayer.user, AgentHarness.claude, "settings.json"), (.user, .codex, "config.toml"),
+        (.project, .claude, "Project"), (.project, .codex, "Project"),
+        (.local, .claude, "Project (local)"), (.environment, .claude, "Environment"),
+        (.managed, .codex, "Managed"), (.flags, .codex, "Launch flags"),
+    ])
+    func theOriginNamesTheLayer(_ layer: HarnessLayer, _ harness: AgentHarness, _ expected: String) {
+        #expect(AgentRows.originName(layer, harness) == expected)
+        let id = harness == .claude ? "claude.model" : "codex.model"
+        let subject = snap(harness, [reading(id, .string("x"), origin: layer)])
+        #expect(row(id, in: subject)?.origin == expected)
+    }
+
+    @Test func aListRowCarriesNoOrigin() {
+        let subject = snap(.claude, [reading("claude.extraFolders", .list(["/a"]))])
+        #expect(row("claude.extraFolders", in: subject)?.origin == nil)
+    }
+
+    @Test func aLockedRowHasALockAndNoTarget() {
+        let subject = snap(.codex, [reading("codex.web", .string("cached"), origin: .managed, locked: true),
+                                    reading("codex.rules", .list(["a.rules"]), origin: .managed, locked: true)])
+        let web = row("codex.web", in: subject)
+        #expect(web?.locked == true)
+        #expect(web?.origin == "Managed")
+        #expect(web?.action == nil)
+        #expect(row("codex.rules", in: subject)?.locked == true)
+        #expect(row("codex.rules", in: subject)?.action == nil, "a locked list does not open")
+    }
+
+    @Test func perModelRowsAppendTheMemberToTheLabel() {
+        let subject = snap(.claude, [
+            reading("claude.effort", .string("high"), instance: "claude-fable-5-2"),
+            reading("claude.effort", .string("xhigh"), instance: "claude-opus-5-5"),
+            reading("claude.effort", .string("low"), instance: "custom-model"),
+        ])
+        let effort = AgentRows.groups(.claude, subject).first { $0.group == .model }?.rows
+            .filter { $0.id.setting == "claude.effort" }
+        #expect(effort?.map(\.label) == ["Effort · Fable 5.2", "Effort · Opus 5.5", "Effort · custom-model"])
+        #expect(effort?.map(\.value) == ["High", "Extra high", "Low"])
+        #expect(effort?.map(\.id.instance) == ["claude-fable-5-2", "claude-opus-5-5", "custom-model"])
+    }
+
+    @Test func effortWithNoPerModelEntryIsOneInformationRow() {
+        let hint = row("claude.effort", in: snap(.claude))
+        #expect(hint?.label == "Effort")
+        #expect(hint?.value == "Set per model with /effort in Claude Code")
+        #expect(hint?.fullValue == "Set per model with /effort in Claude Code")
+        #expect(hint?.valueIsUnset == true)
+        #expect(hint?.action == nil)
+        #expect(row("claude.compactAtModel", in: snap(.claude)) == nil, "no per-model compaction row until one is set")
+    }
+
+    @Test func aCodexServerIsAnInstanceOfTheMcpRow() {
+        let subject = snap(.codex, [reading("codex.mcp", .bool(true), instance: "linear"),
+                                    reading("codex.mcp", .bool(false), instance: "github")])
+        let rows = AgentRows.groups(.codex, subject).flatMap(\.rows).filter { $0.id.setting == "codex.mcp" }
+        #expect(rows.map(\.label) == ["MCP server · linear", "MCP server · github"])
+        #expect(rows.map(\.value) == ["On", "Off"])
+        #expect(AgentRows.groups(.codex, snap(.codex)).flatMap(\.rows).allSatisfy { $0.id.setting != "codex.mcp" })
+    }
+
+    @Test func rowsThatShowOnlyWhenSetAppearOnlyWhenSet() {
+        #expect(row("claude.effortAll", in: snap(.claude)) == nil)
+        #expect(row("claude.compactPct", in: snap(.claude)) == nil)
+        #expect(row("claude.autoModeOff", in: snap(.claude)) == nil)
+        #expect(row("claude.compactPct", in: snap(.claude, [reading("claude.compactPct", .string("80"))]))?.label
+                == "Compact at percent")
+        #expect(row("claude.autoModeOff", in: snap(.claude, [reading("claude.autoModeOff", nil)])) == nil,
+                "a reading with no value is unset")
+        #expect(row("codex.summary", in: snap(.codex, [reading("codex.summary", .string("auto"))]))?.value == "auto")
+    }
+
+    @Test func claudeRulesAreOneSummaryRowAndNotThree() {
+        let subject = snap(.claude, [
+            reading("claude.allow", .list((1...45).map { "Bash(c\($0) *)" })),
+            reading("claude.ask", .list((1...17).map { "Edit(f\($0))" })),
+            reading("claude.deny", .count(108)),
+        ])
+        let rules = row("claude.rules", in: subject)
+        #expect(rules?.label == "Rules")
+        #expect(rules?.value == "45 allow · 17 ask · 108 deny")
+        #expect(rules?.action == nil, "PR 1 shows the counts only")
+        #expect(row("claude.allow", in: subject) == nil)
+        #expect(row("claude.ask", in: subject) == nil)
+        #expect(row("claude.deny", in: subject) == nil)
+        #expect(row("claude.rules", in: snap(.claude))?.value == "None")
+        #expect(row("claude.rules", in: snap(.claude))?.valueIsUnset == true)
+    }
+
+    @Test func claudeProviderIsOneFixedRowUnlessAProviderIsSet() {
+        let plain = AgentRows.groups(.claude, snap(.claude)).last
+        #expect(plain?.title == "PROVIDER")
+        #expect(plain?.rows.map(\.label) == ["Provider"])
+        #expect(plain?.rows.first?.value == "Anthropic")
+        #expect(HarnessCatalog.setting(plain?.rows.first?.id.setting ?? "") == nil, "it has no catalog id")
+        let custom = AgentRows.groups(.claude, snap(.claude, [reading("claude.bedrock", .present)])).last
+        #expect(custom?.rows.map(\.label) == ["Bedrock"])
+        #expect(custom?.rows.first?.value == "Set")
+    }
+
+    @Test func aFixedNoteIsShownWholeOnTheRow() {
+        let note = "Set in your ChatGPT account. Bellhop can't read it."
+        let attribution = row("codex.attribution", in: snap(.codex))
+        #expect(attribution?.value == note)
+        #expect(attribution?.valueIsUnset == false)
+    }
+
+    @Test func groupsComeInThePlansOrderWithTheirHeaders() {
+        let titles = AgentRows.groups(.codex, snap(.codex)).map(\.title)
+        #expect(titles == ["MODEL", "CONTEXT", "SUBAGENTS", "PERMISSIONS", "TOOLS", "GIT", "NOTIFICATIONS",
+                           "PRIVACY AND UPDATES", "PROVIDER"])
+        for harness in AgentHarness.allCases {
+            let groups = AgentRows.groups(harness, snap(harness))
+            #expect(groups.allSatisfy { !$0.rows.isEmpty }, "a group with no row is left out")
+        }
+        #expect(AgentRows.groupTitle(.privacy) == "PRIVACY AND UPDATES")
+    }
+}
+
+@Suite struct AgentsSettingsModelLongValueTests {
+    private let longID = "acme.codex-experimental-reasoning-model-2026-12-08-preview-1"
+
+    @Test func aLongRawValueIsCutInTheMiddleOnARowAndWholeOnTheDetail() {
+        #expect(longID.count == 60)
+        let subject = snap(.codex, [reading("codex.model", .string(longID))])
+        let model = row("codex.model", in: subject)
+        #expect(model?.value.count == AgentRows.rowLimit)
+        #expect(model?.value.hasPrefix("acme.codex-") == true)
+        #expect(model?.value.hasSuffix("preview-1") == true)
+        #expect(model?.value.contains("…") == true)
+        #expect(model?.fullValue == longID)
+    }
+
+    @Test func aShortValueIsNotCut() {
+        let exactly = String(repeating: "a", count: AgentRows.rowLimit)
+        let subject = snap(.codex, [reading("codex.model", .string(exactly))])
+        #expect(row("codex.model", in: subject)?.value == exactly)
+        let over = snap(.codex, [reading("codex.model", .string(exactly + "b"))])
+        #expect(row("codex.model", in: over)?.value.count == AgentRows.rowLimit)
+    }
+
+    @Test func aLongNameFromTheModelListIsCutToo() {
+        let name = String(repeating: "N", count: 40)
+        let subject = snap(.codex, [reading("codex.model", .string("m"))], models: [HarnessModel(id: "m", name: name)])
+        #expect(row("codex.model", in: subject)?.value.count == AgentRows.rowLimit)
+        #expect(row("codex.model", in: subject)?.fullValue == name)
+    }
+
+    @Test(arguments: [
+        ("gp\u{07}t\u{00}-x", "gpt-x"), ("one\ntwo", "onetwo"), ("tab\there", "tabhere"),
+        ("a\u{202E}b\u{2066}c", "abc"), ("x\u{2028}y\u{2029}z", "xyz"), ("plain", "plain"),
+    ])
+    func controlCharactersNeverReachALabel(_ raw: String, _ cleaned: String) {
+        #expect(AgentRows.clean(raw) == cleaned)
+        let subject = snap(.codex, [reading("codex.model", .string(raw))])
+        #expect(row("codex.model", in: subject)?.value == cleaned)
+        #expect(row("codex.model", in: subject)?.fullValue == cleaned)
+    }
+
+    @Test func controlCharactersInAMemberNameOrAListItemAreRemoved() {
+        let subject = snap(.claude, [
+            reading("claude.effort", .string("high"), instance: "mo\u{07}del\n"),
+            reading("claude.plugins", .list(["on:pl\u{1B}ug\nin"])),
+        ])
+        #expect(row("claude.effort", "mo\u{07}del\n", in: subject)?.label == "Effort · model")
+        let page = AgentRows.listPage(HarnessRowID("claude.plugins"), .claude, in: subject)
+        #expect(page?.items.map(\.text) == ["plugin"])
+    }
+
+    @Test(arguments: [
+        (1_234_567, "1,234,567"), (0, "0"), (999, "999"), (1_000, "1,000"), (100_000, "100,000"), (-4_500, "-4,500"),
+    ])
+    func groupedDigits(_ number: Int, _ expected: String) {
+        #expect(AgentRows.grouped(number) == expected)
+    }
+
+    @Test func aCountReadsNoneOneOrN() {
+        #expect([0, -1, 1, 2, 11].map(AgentRows.countText) == ["None", "None", "1", "2", "11"])
+    }
+}
+
+// MARK: - Lists
+
+@Suite struct AgentsSettingsModelListTests {
+    private func plugins() -> HarnessReading {
+        reading("claude.plugins", .list(["on:a", "off:b", "on:c"]))
+    }
+
+    @Test func aListWithMembersOpensAndShowsOnAndOff() {
+        let subject = snap(.claude, [plugins()])
+        let list = row("claude.plugins", in: subject)
+        #expect(list?.value == "2 on", "the summary counts the members that are on")
+        #expect(list?.action == .open(HarnessRowID("claude.plugins")))
+        let page = AgentRows.listPage(HarnessRowID("claude.plugins"), .claude, in: subject)
+        #expect(page?.title == "Plugins")
+        #expect(page?.items == [AgentListItem(text: "a", trailing: "On"), AgentListItem(text: "b", trailing: "Off"),
+                                AgentListItem(text: "c", trailing: "On")])
+        #expect(page?.footer == nil)
+    }
+
+    @Test func codexPluginsAndAppsReadTheSameWay() {
+        let subject = snap(.codex, [reading("codex.plugins", .list(["on:github", "off:linear"])),
+                                    reading("codex.apps", .list(["off:calendar"]))])
+        #expect(row("codex.plugins", in: subject)?.value == "1 on")
+        #expect(row("codex.apps", in: subject)?.value == "0 on")
+        #expect(AgentRows.listPage(HarnessRowID("codex.plugins"), .codex, in: subject)?.items
+                == [AgentListItem(text: "github", trailing: "On"), AgentListItem(text: "linear", trailing: "Off")])
+    }
+
+    @Test func aCodexAttributionWithNoValueShowsTheCatalogNote() {
+        let subject = snap(.codex, [reading("codex.attribution", nil)])
+        #expect(row("codex.attribution", in: subject)?.value == "Set in your ChatGPT account. Bellhop can't read it.")
+    }
+
+    @Test func aValueFromPackagedDefaultsIsUnset() {
+        let subject = snap(.codex, [reading("codex.model", nil)])
+        #expect(row("codex.model", in: subject)?.value == "Default")
+        #expect(row("codex.model", in: subject)?.valueIsUnset == true)
+        #expect(row("codex.model", in: subject)?.origin == nil)
+    }
+
+    @Test func aMemberWithNoStateShowsNothingAtTheRight() {
+        let subject = snap(.claude, [reading("claude.plugins", .list(["a", "on:b", "off:on:c"]))])
+        let page = AgentRows.listPage(HarnessRowID("claude.plugins"), .claude, in: subject)
+        #expect(page?.items == [AgentListItem(text: "a", trailing: nil), AgentListItem(text: "b", trailing: "On"),
+                                AgentListItem(text: "on:c", trailing: "Off")])
+        #expect(row("claude.plugins", in: subject)?.value == "1 on")
+    }
+
+    @Test func aPlainListShowsEachItemsOrigin() {
+        let layers = [HarnessLayerValue(layer: .user, detail: "/a", value: .string("/a")),
+                      HarnessLayerValue(layer: .project, detail: "/b", value: .string("/b"))]
+        let subject = snap(.claude, [reading("claude.extraFolders", .list(["/a", "/b", "/c"]), layers: layers)])
+        let page = AgentRows.listPage(HarnessRowID("claude.extraFolders"), .claude, in: subject)
+        #expect(page?.items == [AgentListItem(text: "/a", trailing: "settings.json"),
+                                AgentListItem(text: "/b", trailing: "Project"), AgentListItem(text: "/c", trailing: nil)])
+    }
+
+    @Test func fileNameListsOpenToTheirNames() {
+        let subject = snap(.codex, [reading("codex.rules", .list(["default.rules", "git.rules"]))])
+        #expect(row("codex.rules", in: subject)?.value == "2")
+        #expect(AgentRows.listPage(HarnessRowID("codex.rules"), .codex, in: subject)?.items.map(\.text)
+                == ["default.rules", "git.rules"])
+    }
+
+    @Test func anEmptyListShowsNoneAndOpensNothing() {
+        let subject = snap(.claude, [reading("claude.plugins", .list([]))])
+        #expect(row("claude.plugins", in: subject)?.value == "None")
+        #expect(row("claude.plugins", in: subject)?.action == nil)
+        #expect(AgentRows.listPage(HarnessRowID("claude.plugins"), .claude, in: subject) == nil)
+        #expect(row("claude.plugins", in: snap(.claude))?.action == nil)
+    }
+
+    @Test func aCountOnlyListHasNoPage() {
+        let subject = snap(.claude, [reading("claude.hooks", .count(3))])
+        #expect(row("claude.hooks", in: subject)?.value == "3")
+        #expect(row("claude.hooks", in: subject)?.action == nil)
+        #expect(AgentRows.listPage(HarnessRowID("claude.hooks"), .claude, in: subject) == nil)
+    }
+
+    @Test func anInformationRowAndAnotherHarnessHaveNoListPage() {
+        let subject = snap(.claude, [reading("claude.model", .string("fable")), plugins()])
+        #expect(AgentRows.listPage(HarnessRowID("claude.model"), .claude, in: subject) == nil)
+        #expect(AgentRows.listPage(HarnessRowID("claude.plugins"), .codex, in: subject) == nil)
+        #expect(AgentRows.listPage(HarnessRowID("codex.plugins"), .claude, in: subject) == nil)
+        #expect(AgentRows.listPage(HarnessRowID("claude.unknown"), .claude, in: subject) == nil)
+    }
+
+    @Test func theEffortForAllModelsPageSaysItIsIgnored() {
+        let layers = [HarnessLayerValue(layer: .project, value: .string("max")),
+                      HarnessLayerValue(layer: .user, value: .string("xhigh"))]
+        let subject = snap(.claude, [reading("claude.effortAll", .string("max"), origin: .project, layers: layers)])
+        let effort = row("claude.effortAll", in: subject)
+        #expect(effort?.value == "Max")
+        #expect(effort?.origin == "Project")
+        #expect(effort?.action == .open(HarnessRowID("claude.effortAll")))
+        let page = AgentRows.listPage(HarnessRowID("claude.effortAll"), .claude, in: subject)
+        #expect(page?.items == [AgentListItem(text: "Max", trailing: "Project"),
+                                AgentListItem(text: "Extra high", trailing: "settings.json")])
+        #expect(page?.footer == "Claude Code ignores this for current models. Effort is set per model.")
+    }
+}
+
+// MARK: - Warnings and the root
+
+@Suite struct AgentsSettingsModelWarningTests {
+    @Test(arguments: [
+        ("claude.mode", HarnessValue.string("bypassPermissions"), AgentWarning.promptsOff),
+        ("claude.mode", .string("dontAsk"), .promptsOff),
+        ("codex.approval", .string("never"), .promptsOff),
+        ("codex.sandbox", .string("danger-full-access"), .fullAccess),
+        ("codex.profile", .string(":danger-full-access"), .fullAccess),
+        ("claude.hooksOff", .bool(true), .caution),
+        ("claude.warningHidden", .bool(true), .caution),
+    ])
+    func eachWarningValueLightsItsRow(_ id: String, _ value: HarnessValue, _ expected: AgentWarning) {
+        let harness: AgentHarness = id.hasPrefix("claude") ? .claude : .codex
+        #expect(AgentRows.warning(id, value) == expected)
+        #expect(row(id, in: snap(harness, [reading(id, value)]))?.warning == expected)
+    }
+
+    @Test(arguments: [
+        ("claude.mode", HarnessValue.string("plan")), ("claude.mode", .string("default")),
+        ("claude.mode", .string("manual")), ("claude.mode", .string("acceptEdits")), ("claude.mode", .string("auto")),
+        ("codex.approval", .string("on-request")), ("codex.approval", .string("untrusted")),
+        ("codex.approval", .string("granular")),
+        ("codex.sandbox", .string("read-only")), ("codex.sandbox", .string("workspace-write")),
+        ("codex.profile", .string(":read-only")), ("codex.profile", .string(":workspace")),
+        ("codex.profile", .string("agentic")), ("codex.reviewer", .string("auto_review")),
+        ("claude.hooksOff", .bool(false)), ("claude.model", .string("bypassPermissions")),
+        ("codex.web", .string("live")), ("claude.mode", .present),
+    ])
+    func nothingElseLightsAnything(_ id: String, _ value: HarnessValue) {
+        #expect(AgentRows.warning(id, value) == nil)
+    }
+
+    @Test func anUnsetValueWarnsAboutNothing() {
+        #expect(AgentRows.warning("claude.mode", nil) == nil)
+        #expect(row("claude.mode", in: snap(.claude))?.warning == nil)
+    }
+
+    @Test(arguments: [
+        ([("codex.approval", "never")], "Prompts off"),
+        ([("codex.approval", "never"), ("codex.sandbox", "danger-full-access")], "Prompts off"),
+        ([("codex.sandbox", "danger-full-access")], "Full access"),
+        ([("codex.profile", ":danger-full-access")], "Full access"),
+        ([("codex.approval", "on-request"), ("codex.sandbox", "workspace-write")], ""),
+    ])
+    func codexReadsPromptsOffBeforeFullAccess(_ values: [(String, String)], _ phrase: String) {
+        let snapshot = snap(.codex, values.map { reading($0.0, .string($0.1)) })
+        let warning = AgentRows.rootWarning(snapshot)
+        #expect(warning.flatMap(AgentRows.phrase) ?? "" == phrase)
+    }
+
+    @Test(arguments: [
+        (AgentWarning?.none, AgentWarning?.none, ""),
+        (.promptsOff, nil, "Prompts off in Claude Code"),
+        (nil, .promptsOff, "Prompts off in Codex"),
+        (nil, .fullAccess, "Full access in Codex"),
+        (.promptsOff, .promptsOff, "Prompts off in both"),
+        (.promptsOff, .fullAccess, "Prompts off in Claude Code, full access in Codex"),
+        (.caution, nil, ""),
+        (.caution, .promptsOff, "Prompts off in Codex"),
+    ])
+    func theRootValueUsesThePlansPhrases(_ claude: AgentWarning?, _ codex: AgentWarning?, _ expected: String) {
+        #expect(AgentRows.rootValue(claude: claude, codex: codex) == expected)
+    }
+
+    @Test func theRootValueComesFromTheLastSnapshotsOfBothHarnesses() {
+        let claude = snap(.claude, [reading("claude.mode", .string("bypassPermissions"))])
+        let codex = snap(.codex, [reading("codex.sandbox", .string("danger-full-access"))])
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(claude), .codex: .loaded(codex)]))
+        #expect(model.rootValue == "Prompts off in Claude Code, full access in Codex")
+        #expect(model.rootWarns)
+        let both = snap(.codex, [reading("codex.approval", .string("never"))])
+        let twice = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(claude), .codex: .loaded(both)]))
+        #expect(twice.rootValue == "Prompts off in both")
+    }
+
+    @Test func theRootValueSurvivesAFailedRefresh() {
+        let codex = snap(.codex, [reading("codex.approval", .string("never"))])
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.codex: .failed(.noAnswer)], kept: [.codex: codex]))
+        #expect(model.rootValue == "Prompts off in Codex")
+    }
+
+    @Test func theRootValueIsEmptyUntilASnapshotExists() {
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loading, .codex: .failed(.noProgram)]))
+        #expect(model.rootValue == "")
+        #expect(model.rootWarns == false)
+    }
+
+    @Test func aValueTheCatalogOffersLightsNothingAtTheRoot() {
+        let claude = snap(.claude, [reading("claude.mode", .string("acceptEdits")), reading("claude.hooksOff", .bool(true))])
+        let codex = snap(.codex, [reading("codex.approval", .string("on-request")),
+                                  reading("codex.profile", .string(":workspace"))])
+        let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(claude), .codex: .loaded(codex)]))
+        #expect(model.rootValue == "", "a caution row warns on its own row and not on the root")
+    }
+}
+
+// MARK: - Demo states
+
+@Suite struct AgentsSettingsModelDemoTests {
+    @Test func oneCaseForEveryPlanShotOfPR1() {
+        let shots = ["settings-root-agents-warning", "settings-agents-claude", "settings-agents-codex",
+                     "settings-agents-project", "settings-agents-managed", "settings-agents-noprompt",
+                     "settings-agents-long", "settings-agents-loading", "settings-agents-failed",
+                     "settings-agents-failed-stale", "settings-agents-invalid", "settings-agents-no-codex",
+                     "settings-agents-end", "settings-agents-folder", "settings-agents-list"]
+        #expect(AgentsDemoState.allCases.map(\.fileName) == shots)
+        #expect(Set(shots).count == shots.count)
+    }
+
+    @Test func everyStateBuildsWithoutStartingAnything() {
+        for state in AgentsDemoState.allCases {
+            let model = AgentsSettingsModel.demo(state)
+            let before = model.store.loads
+            model.settingsDidOpen()
+            model.pageDidOpen()
+            model.perform(.retry)
+            model.perform(.tab(model.tab == .claude ? .codex : .claude))
+            model.perform(.tab(model.tab == .claude ? .codex : .claude))
+            #expect(model.store.loads == before, "\(state): the demo store has no runner")
+        }
+    }
+
+    @Test(arguments: [
+        (AgentsDemoState.rootWarning, AgentsRoute?.none, false), (.claude, .home, false), (.codex, .home, false),
+        (.project, .home, false), (.managed, .home, false), (.noPrompt, .home, false), (.long, .home, false),
+        (.loading, .home, false), (.failed, .home, false), (.failedStale, .home, false), (.invalid, .home, false),
+        (.noCodex, .home, false), (.end, .home, true), (.folder, .folder, false),
+        (.list, .list(HarnessRowID("claude.plugins")), false),
+    ])
+    func eachStateNamesItsPageAndScroll(_ state: AgentsDemoState, _ route: AgentsRoute?, _ end: Bool) {
+        #expect(state.route == route)
+        #expect(state.scrollsToEnd == end)
+    }
+
+    @Test func theLoadedStatesShowGroupsForTheirHarness() {
+        for (state, tab) in [(AgentsDemoState.claude, AgentHarness.claude), (.codex, .codex), (.project, .codex),
+                             (.managed, .codex), (.noPrompt, .codex), (.long, .codex), (.end, .claude),
+                             (.list, .claude), (.folder, .claude)] {
+            let model = AgentsSettingsModel.demo(state)
+            #expect(model.tab == tab, "\(state)")
+            #expect(model.pageState == .loaded, "\(state)")
+            #expect(!model.groups.isEmpty, "\(state)")
+            #expect(model.groups.flatMap(\.rows).allSatisfy { !$0.value.isEmpty && !$0.label.isEmpty }, "\(state)")
+        }
+    }
+
+    @Test func theFailureStatesShowTheirStatus() {
+        #expect(AgentsSettingsModel.demo(.loading).pageState == .loading)
+        #expect(AgentsSettingsModel.demo(.loading).groups.isEmpty)
+        #expect(AgentsSettingsModel.demo(.failed).pageState
+                == .failed(AgentsReadStatus(text: "Codex didn't answer.", dot: .red)))
+        #expect(AgentsSettingsModel.demo(.invalid).pageState
+                == .failed(AgentsReadStatus(text: "settings.json isn't valid JSON. Fix it in an editor; Bellhop won't change it.",
+                                            dot: .red)))
+        #expect(AgentsSettingsModel.demo(.noCodex).pageState
+                == .failed(AgentsReadStatus(text: "Codex isn't installed, or Bellhop can't find it.", dot: .amber)))
+        let stale = AgentsSettingsModel.demo(.failedStale)
+        #expect(stale.pageState == .failedStale(AgentsReadStatus(text: "Codex didn't answer.", dot: .red)))
+        #expect(!stale.groups.isEmpty, "the last groups stay under the status line")
+    }
+
+    @Test func theRootShotWarnsAboutCodex() {
+        let model = AgentsSettingsModel.demo(.rootWarning)
+        #expect(model.rootValue == "Prompts off in Codex")
+        #expect(model.rootWarns)
+        #expect(AgentsSettingsModel.demo(.noPrompt).rootValue == "Prompts off in Codex")
+        #expect(AgentsSettingsModel.demo(.claude).rootValue == "")
+    }
+
+    @Test func theNoPromptShotLightsBothRows() {
+        let model = AgentsSettingsModel.demo(.noPrompt)
+        let rows = model.groups.flatMap(\.rows)
+        #expect(rows.first { $0.id.setting == "codex.approval" }?.warning == .promptsOff)
+        #expect(rows.first { $0.id.setting == "codex.approval" }?.value == "Never ask")
+        #expect(rows.first { $0.id.setting == "codex.sandbox" }?.warning == .fullAccess)
+        #expect(rows.first { $0.id.setting == "codex.sandbox" }?.value == "Full access")
+    }
+
+    @Test func theManagedShotHasALockedRow() {
+        let rows = AgentsSettingsModel.demo(.managed).groups.flatMap(\.rows)
+        let web = rows.first { $0.id.setting == "codex.web" }
+        #expect(web?.locked == true)
+        #expect(web?.origin == "Managed")
+        #expect(web?.action == nil)
+    }
+
+    @Test func theProjectShotChoosesAFolderAndShowsAProjectOrigin() {
+        let model = AgentsSettingsModel.demo(.project)
+        #expect(model.folder == "/Users/you/work/site")
+        #expect(model.folderValue == "~/work/site")
+        let modelRow = model.groups.flatMap(\.rows).first { $0.id.setting == "codex.model" }
+        #expect(modelRow?.origin == "Project")
+        #expect(modelRow?.value == "GPT-6.2-Sol")
+    }
+
+    @Test func theLongShotCutsAModelAFolderAndKeepsTheProfileWhole() {
+        let model = AgentsSettingsModel.demo(.long)
+        let rows = model.groups.flatMap(\.rows)
+        let modelRow = rows.first { $0.id.setting == "codex.model" }
+        #expect(modelRow?.fullValue.count == 60)
+        #expect(modelRow?.value.count == AgentRows.rowLimit)
+        let profile = rows.first { $0.id.setting == "codex.profile" }
+        #expect(profile?.fullValue == "team-sandbox-with-network-access-and-readonly-credentials")
+        #expect(profile?.value.count == AgentRows.rowLimit)
+        #expect(model.folderValue.count == AgentsSettingsModel.folderLimit)
+        #expect(model.folderValue.contains("…"))
+    }
+
+    @Test func theClaudeShotMatchesThePlansMockUp() {
+        let model = AgentsSettingsModel.demo(.claude)
+        let rows = model.groups.flatMap(\.rows)
+        func text(_ id: String, _ instance: String? = nil) -> String? {
+            rows.first { $0.id == HarnessRowID(id, instance) }.map { "\($0.label)|\($0.value)|\($0.origin ?? "")" }
+        }
+        #expect(text("claude.model") == "Model|Fable|settings.json")
+        #expect(text("claude.effort", "claude-fable-5-2") == "Effort · Fable 5.2|High|settings.json")
+        #expect(text("claude.effort", "claude-opus-5-5") == "Effort · Opus 5.5|Extra high|settings.json")
+        #expect(text("claude.rules") == "Rules|45 allow · 17 ask · 108 deny|")
+        #expect(model.groups.map(\.title).first == "MODEL")
+        #expect(model.revealTitle == "Show settings.json in Finder")
+    }
+
+    @Test func theListShotHasElevenPluginsOnAndOff() {
+        let model = AgentsSettingsModel.demo(.list)
+        guard case .list(let id)? = AgentsDemoState.list.route else { Issue.record("no list route"); return }
+        let page = model.listPage(id)
+        #expect(page?.items.count == 11)
+        #expect(page?.items.contains { $0.trailing == "On" } == true)
+        #expect(page?.items.contains { $0.trailing == "Off" } == true)
+        #expect(model.title(for: .list(id)) == "Plugins")
+    }
+
+    @Test func theFolderShotHasThreeFoldersOneLong() {
+        let model = AgentsSettingsModel.demo(.folder)
+        #expect(model.folderRows.count == 4)
+        #expect(model.folderRows.dropFirst().map(\.selected) == [false, true, false])
+        #expect(model.folderRows.contains { $0.title.contains("…") })
+        #expect(model.folderChoices.count == 3)
+    }
+
+    @Test func theEndShotEndsWithTheFixedProviderRowAndTheRevealRow() {
+        let model = AgentsSettingsModel.demo(.end)
+        #expect(model.groups.last?.title == "PROVIDER")
+        #expect(model.groups.last?.rows.first?.value == "Anthropic")
+        #expect(model.keyRows(for: .home).last == .reveal(.claude))
+    }
+}
