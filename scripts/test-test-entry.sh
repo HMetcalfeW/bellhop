@@ -63,10 +63,17 @@ if [ -n "${FAKE_RM_FAILS:-}" ]; then
 fi
 exec /bin/rm "$@"
 STUB
-# Fake stage scripts: one per real stage, each logging the homes it ran under and failing when
-# FAKE_FAIL_STAGE names it.
-for name in test-hook.sh test-release.sh test-release-workflow.sh test-homebrew-cask.sh test-relaunch.sh test-gate.sh \
-            test-worktree.sh test-install-main.sh test-queue-check.sh test-test-entry.sh; do
+# Fake stage scripts: one per `bash "$stages/test-*.sh"` stage in test.sh (read from it, so a new
+# stage needs no edit here), each logging the homes it ran under and failing when FAKE_FAIL_STAGE
+# names it. test-task-hook.py is the one python stage, faked below.
+shell_stages=()
+# shellcheck disable=SC2016  # the $stages in the pattern is text to match, not an expansion
+while IFS= read -r name; do shell_stages+=("$name"); done \
+  < <(sed -n 's/^.*bash "\$stages\/\(test-[a-z-]*\.sh\)".*$/\1/p' "$SCRIPT")
+n_shell=${#shell_stages[@]}
+n_stages=$((n_shell + 1))
+[ "$n_shell" -ge 9 ] || { echo "FAIL could not read the stage list from test.sh (found $n_shell)"; exit 1; }
+for name in "${shell_stages[@]}"; do
   cat > "$fakes/stages/$name" <<'STUB'
 #!/bin/bash
 name="$(basename "$0")"
@@ -129,7 +136,7 @@ run
 check "all green exits 0" test "$code" -eq 0
 check "all green says so" has "all stages passed"
 check "the count is shown" has "swift test ran 2870 tests (floor 2000)"
-check "all 11 scripted stages ran" test "$(stage_count)" -eq 11
+check "every scripted stage ran once" test "$(stage_count)" -eq "$n_stages"
 check "a stage prints one line with name, result and seconds" grep -Eqx '== release: PASS \([0-9]+s\)' <<<"$out"
 check "the summary table has its own row for the release stage" grep -Eqx 'PASS +[0-9]+s  release' <<<"$out"
 check "the summary table has its own row for the swift stage" grep -Eqx 'PASS +[0-9]+s  swift tests' <<<"$out"
@@ -150,7 +157,7 @@ check "zero tests names the swift stage" has "FAILED: swift tests"
 FAKE_SWIFT_OUTPUT="Build complete!" run
 check "no count line exits non-zero" test "$code" -ne 0
 check "no count line says so" has "printed no \"Test run with N tests\" line"
-check "no count line still runs the later stages" test "$(stage_count)" -eq 11
+check "no count line still runs the later stages" test "$(stage_count)" -eq "$n_stages"
 FAKE_SWIFT_OUTPUT="" run
 check "empty swift output exits non-zero" test "$code" -ne 0
 
@@ -187,7 +194,7 @@ check "the count message starts on its own line after unterminated output" grep 
 FAKE_SWIFT_OUTPUT="Test run with 2870 tests in 100 suites failed after 3.2 seconds with 1 issue." run
 check "a failed count line exits non-zero" test "$code" -ne 0
 check "a failed count line says so" has "does not say passed"
-check "a failed count line still runs the later stages" test "$(stage_count)" -eq 11
+check "a failed count line still runs the later stages" test "$(stage_count)" -eq "$n_stages"
 
 # (d) A focused run needs only one test, runs only the Swift stage, and passes the filter on.
 FAKE_SWIFT_OUTPUT="Test run with 3 tests in 1 suite passed after 0.1 seconds." run unit --filter Foo
@@ -219,7 +226,7 @@ FAKE_FAIL_STAGE=test-task-hook.py run
 check "a failing python stage exits non-zero" test "$code" -ne 0
 check "a failing python stage still lets the hook stage run" ran test-hook.sh
 FAKE_SWIFT_EXIT=1 run
-check "a failing swift stage does not stop the stages after it" test "$(stage_count)" -eq 11
+check "a failing swift stage does not stop the stages after it" test "$(stage_count)" -eq "$n_stages"
 FAKE_FAIL_STAGE=test-release.sh FAKE_SWIFT_EXIT=1 run
 check "two failures are both named" has "FAILED: swift tests, release"
 FAKE_BUILD_FAILS=1 run
@@ -236,7 +243,7 @@ check "later stages still ran after a failed build" ran test-release.sh
 run
 caller="$dir/caller-home"
 check "stages do not run under the caller's HOME" test "$(grep -c "|$caller" "$dir/stages.log" || true)" -eq 0
-check "every stage gets a HOME under TMPDIR" test "$(grep -c "^[^|]*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/stages.log")" -eq 11
+check "every stage gets a HOME under TMPDIR" test "$(grep -c "^[^|]*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/stages.log")" -eq "$n_stages"
 check "BELLHOP_HOME and CODEX_HOME sit under that HOME" grep -Eq "^test-release\\.sh\\|($dir/tmp/[^|]*)\\|\\1/bellhop\\|\\1/codex\\|\\1\$" "$dir/stages.log"
 check "swift runs under the same temp home" grep -q "^test|.*|$dir/tmp/bellhop-test-home\\.[^|/]*|" "$dir/swift.log"
 check "the temp home is removed after the run" test -z "$(ls -A "$dir/tmp")"
@@ -290,11 +297,11 @@ check "SIGTERM keeps exit 143 when removal fails" test "$code" -eq 143
 # for the bundled Codex there) and is never written to.
 run
 check "every stage gets the caller's original HOME as BELLHOP_TEST_REAL_HOME" \
-  test "$(grep -cx "$caller" "$dir/realhome.log")" -eq 10
+  test "$(grep -cx "$caller" "$dir/realhome.log")" -eq "$n_shell"
 check "the caller's HOME is left empty" test -z "$(ls -A "$caller")"
 RUN_ENV=(BELLHOP_TEST_REAL_HOME=/already/set)
 run
-check "an already-set BELLHOP_TEST_REAL_HOME is kept" test "$(grep -cx /already/set "$dir/realhome.log")" -eq 10
+check "an already-set BELLHOP_TEST_REAL_HOME is kept" test "$(grep -cx /already/set "$dir/realhome.log")" -eq "$n_shell"
 RUN_ENV=()
 
 # No swift log is left behind, after a pass, a failure, or a signal.
@@ -324,16 +331,16 @@ RUN_HOME="$prov"
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
 run
 check "provided homes exit 0" test "$code" -eq 0
-check "provided homes reach every stage" test "$(grep -c "^[^|]*|$prov|$prov/bellhop|$prov/codex|$prov\$" "$dir/stages.log")" -eq 11
+check "provided homes reach every stage" test "$(grep -c "^[^|]*|$prov|$prov/bellhop|$prov/codex|$prov\$" "$dir/stages.log")" -eq "$n_stages"
 check "no temp home is made when homes are provided" test -z "$(ls -A "$dir/tmp")"
 check "provided homes are not removed" test -d "$prov"
-check "provided homes leave BELLHOP_TEST_REAL_HOME unset" test "$(grep -cx UNSET "$dir/realhome.log")" -eq 10
+check "provided homes leave BELLHOP_TEST_REAL_HOME unset" test "$(grep -cx UNSET "$dir/realhome.log")" -eq "$n_shell"
 FAKE_SWIFT_EXIT=1 run
 check "no swift log remains after a failing run with provided homes" test -z "$(ls -A "$dir/tmp")"
 check "provided homes get no swift log either" test -z "$(ls -A "$prov")"
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1 BELLHOP_TEST_REAL_HOME=/owner/home)
 run
-check "provided homes keep an already-set BELLHOP_TEST_REAL_HOME" test "$(grep -cx /owner/home "$dir/realhome.log")" -eq 10
+check "provided homes keep an already-set BELLHOP_TEST_REAL_HOME" test "$(grep -cx /owner/home "$dir/realhome.log")" -eq "$n_shell"
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1)
 RUN_ENV=(BELLHOP_TEST_HOMES_PROVIDED=1 BELLHOP_HOME=)
 run
