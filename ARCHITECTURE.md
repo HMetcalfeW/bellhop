@@ -63,7 +63,7 @@ Not in the shipping code: the Codex `model/list` call. It is gated in
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
 | Distribution | GitHub Releases, and a Homebrew cask in the tap `HMetcalfeW/homebrew-bellhop` that `scripts/update-homebrew-cask.py` regenerates | `.github/workflows/release.yml`, `docs/releasing.md` |
 | CI | GitHub Actions, workflow "macOS tests", job "Swift and hook tests" on the `macos-26` runner: `scripts/test.sh`, then a release build that fails on any `warning:`. The release workflow has a tag-check job on `ubuntu-latest` and a "Sign, notarize and publish" job on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/release.yml` |
-| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator, the queue linter (`.agents/skills/bellhop-workstream/scripts/queue-check.py`) and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
+| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
 | Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
 
 ## 3. Dependencies
