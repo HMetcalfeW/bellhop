@@ -118,7 +118,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | `/bin/sh` | The relaunch command | `StatusNotices.swift` |
 | The Smart Titles custom command (a file the user chose) | Only when Settings → Smart Titles is set to Custom Command: one run per title or summary request, and one for Send Test Request. Started with `posix_spawn`, no shell and no arguments, in a fresh temporary directory, in its own process group. Its environment is an allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `BELLHOP_CLASSIFIER=1`) and never holds the API key. 20 s timeout (SIGTERM, then SIGKILL), 16 KB cap on stdout, stderr discarded. It runs as the user, so Bellhop cannot make a hostile program safe | `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 
-The app reads the process table with `sysctl`, not with `ps` or `lsof`, and reads Git branches by
+The app and the hook read the process table with `sysctl` (shared `ProcessTree`), not with `ps` or `lsof`, and the app reads Git branches by
 parsing `.git/HEAD`, not by running `git`.
 
 Terminals Bellhop knows how to focus, by bundle id in `Jumper.swift`: Terminal, iTerm2, WezTerm,
@@ -173,7 +173,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 |---|---|
 | `Sources/Bellhop/` | The app. `App.swift` (entry point), `IslandController.swift` (panel, state, click routing), `IslandView.swift` (the island), `SessionStore.swift` and `Session.swift` (session model and event folding), `EventServer.swift` and `DecisionServer.swift` (the two sockets), `Jumper.swift` (jump to terminal), `Setup*.swift` (first-run guide), `Settings*.swift` (settings inside the island), `Relay*.swift`, `Phone*.swift` and `NtfyTransport.swift` (phone relay), `Codex*.swift` (Codex discovery, history, usage, terminals), `Theme.swift` (every colour), `Snapshot.swift` (every rendered state) |
 | `Sources/BellhopHook/` | `bellhop-hook`: the hook program (`main.swift`), `Installer.swift` and `CodexInstaller.swift` (hook install and removal), `CodexRPC.swift` (the app-server client), `Await.swift` (phone approval), `ClaudeStatusLine.swift` (usage capture), `TaskCommand.swift` (New Task launches) |
-| `Sources/BellhopSupport/` | Code shared by the app and the hook: `ChildEnvironment.swift` (the allowlisted environment for child processes), `TaskLaunch.swift`, `UsageReading.swift` |
+| `Sources/BellhopSupport/` | Code shared by the app and the hook: `ChildEnvironment.swift` (the allowlisted environment for child processes), `ProcessTree.swift` (the `sysctl` process table and named-key environment reads), `CodexLocator.swift` (finding the `codex` binary), `BackupNames.swift` (hook installer backup names), `TaskLaunch.swift`, `UsageReading.swift` |
 | `Tests/BellhopTests/` | Swift Testing suites and shared fixtures (`Support.swift`, `ApprovalFixtures.swift`, and others) |
 | `scripts/` | Build, test, gate, release, install, worktree and demo scripts, and their `test-*.sh` checks |
 | `Resources/` | `Info.plist`, `AppIcon.icns`, `Release.entitlements`; `ThirdPartyLicenses/` arrives with the first third-party package |

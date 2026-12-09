@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import os
 
 /// The jump's diagnostic trail: `.notice`, so it persists and `log show` finds it later. Session

@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 // The first-run guide's model: what the island's empty state says while an agent is not connected,
