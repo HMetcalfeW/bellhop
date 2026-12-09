@@ -204,13 +204,31 @@ BASES=auto
 # Every run goes through each interpreter and locale below, and must behave identically. macOS's
 # /bin/bash is 3.2, where a bracket range like [0-9a-f] is collated by the locale and can accept
 # uppercase letters under en_US.UTF-8; the hosted macOS runner has exactly that combination.
+# Interpreters and locales for the matrix: /bin/bash, the bash on PATH, and Homebrew's bash if it is
+# installed. Shells are de-duplicated by $BASH_VERSION, not by path, so
+# the matrix is only as wide as the distinct bash versions that exist (macOS: 3.2 plus a newer one).
+# The UTF-8 locale is looked up with `locale -a` and used under whatever spelling exists. When a leg
+# is missing, a counted SKIP line says which one; the run still passes on the legs it has.
 RERUN_SHELLS=()
-for candidate in /bin/bash "$(command -v bash)"; do
+seen_versions=" "
+for candidate in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do
   [ -x "$candidate" ] || continue
-  case " ${RERUN_SHELLS[*]-} " in *" $candidate "*) continue ;; esac
+  version="$("$candidate" -c 'echo "$BASH_VERSION"' 2>/dev/null)" || continue
+  case "$seen_versions" in *" $version "*) continue ;; esac
+  seen_versions="$seen_versions$version "
   RERUN_SHELLS+=("$candidate")
 done
-RERUN_LOCALES=(C en_US.UTF-8)
+utf8_locale="$(locale -a 2>/dev/null | grep -iE '^en_US\.utf-?8$' | head -n 1 || true)"
+RERUN_LOCALES=(C)
+[ -z "$utf8_locale" ] || RERUN_LOCALES+=("$utf8_locale")
+versions_seen="${seen_versions# }"
+versions_seen="${versions_seen% }"
+if [ "${#RERUN_SHELLS[@]}" -lt 2 ]; then
+  skip "only one distinct bash version ($versions_seen): the bash 3.2 versus 5 leg of the re-run matrix did not run"
+fi
+if [ -z "$utf8_locale" ]; then
+  skip "no en_US UTF-8 locale in \`locale -a\`: the UTF-8 leg of the re-run matrix did not run"
+fi
 # run_rerun <run id> <attempt> <conclusion>: sets RC and CALLS (the recorded gh calls) from the
 # first interpreter and locale, and fails a check if any other combination behaves differently.
 run_rerun() {

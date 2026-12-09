@@ -26,24 +26,43 @@ n=0
 # The check runs under macOS's /bin/bash (3.2) and the bash on PATH, in the C locale and en_US.UTF-8
 # (the hosted macOS runner's), and must give the same answer every time: bracket ranges and
 # character classes can be collated differently by locale.
+# Interpreters and locales for the matrix: /bin/bash, the bash on PATH, and Homebrew's bash if it is
+# installed. Shells are de-duplicated by $BASH_VERSION, not by path, so
+# the matrix is only as wide as the distinct bash versions that exist (macOS: 3.2 plus a newer one).
+# The UTF-8 locale is looked up with `locale -a` and used under whatever spelling exists. When a leg
+# is missing, a counted SKIP line says which one; the run still passes on the legs it has.
 SHELLS=()
-for candidate in /bin/bash "$(command -v bash)"; do
+seen_versions=" "
+for candidate in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do
   [ -x "$candidate" ] || continue
-  case " ${SHELLS[*]-} " in *" $candidate "*) continue ;; esac
+  version="$("$candidate" -c 'echo "$BASH_VERSION"' 2>/dev/null)" || continue
+  case "$seen_versions" in *" $version "*) continue ;; esac
+  seen_versions="$seen_versions$version "
   SHELLS+=("$candidate")
 done
-LOCALES=(C en_US.UTF-8)
-# run_check <dir> <output file>: prints the first combination's exit code; reports any combination that differs.
+utf8_locale="$(locale -a 2>/dev/null | grep -iE '^en_US\.utf-?8$' | head -n 1 || true)"
+LOCALES=(C)
+[ -z "$utf8_locale" ] || LOCALES+=("$utf8_locale")
+versions_seen="${seen_versions# }"
+versions_seen="${versions_seen% }"
+if [ "${#SHELLS[@]}" -lt 2 ]; then
+  SKIPPED=$((SKIPPED + 1)); echo "SKIP - only one distinct bash version ($versions_seen): the bash 3.2 versus 5 leg of the matrix did not run"
+fi
+if [ -z "$utf8_locale" ]; then
+  SKIPPED=$((SKIPPED + 1)); echo "SKIP - no en_US UTF-8 locale in \`locale -a\`: the UTF-8 leg of the matrix did not run"
+fi
+# run_check <dir or empty> <output file>: returns the first combination's exit code and reports any
+# combination that differs. An empty dir runs the check with no argument (its default: this repo).
 run_check() {
   local dir="$1" out="$2" sh loc rc first=""
   for sh in "${SHELLS[@]}"; do
     for loc in "${LOCALES[@]}"; do
       rc=0
-      LC_ALL="$loc" "$sh" "$CHECK" "$dir" >"$out.next" 2>&1 || rc=$?
+      LC_ALL="$loc" "$sh" "$CHECK" ${dir:+"$dir"} >"$out.next" 2>&1 || rc=$?
       if [ -z "$first" ]; then
         first="$rc"; cp "$out.next" "$out"
       elif [ "$rc" != "$first" ]; then
-        FAIL=$((FAIL + 1)); echo "FAIL - $dir: exit $rc under $sh with LC_ALL=$loc, but $first under the first combination"
+        FAIL=$((FAIL + 1)); echo "FAIL - ${dir:-the real tree}: exit $rc under $sh with LC_ALL=$loc, but $first under the first combination"
       fi
     done
   done
@@ -137,7 +156,7 @@ git -C "$repo_u" add -A
 rm -f "$repo_u/Sources/App/Gone.swift"
 n=$((n + 1))
 rc=0
-bash "$CHECK" "$repo_u" >"$TMP/out.$n" 2>&1 || rc=$?
+run_check "$repo_u" "$TMP/out.$n" || rc=$?
 if [ "$rc" -eq 2 ] && grep -q 'cannot open' "$TMP/out.$n"; then
   PASS=$((PASS + 1)); echo "ok   - a tracked file that cannot be opened exits 2 with a message"
 else
@@ -150,7 +169,7 @@ if [ "$(id -u)" -ne 0 ]; then
   chmod 000 "$repo_p/Sources/App/Locked.swift"
   n=$((n + 1))
   rc=0
-  bash "$CHECK" "$repo_p" >"$TMP/out.$n" 2>&1 || rc=$?
+  run_check "$repo_p" "$TMP/out.$n" || rc=$?
   chmod 600 "$repo_p/Sources/App/Locked.swift"
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
     PASS=$((PASS + 1)); echo "ok   - a permission-denied file is an error, not a pass"
@@ -223,7 +242,7 @@ expect pass "check's own test is exempt" "$(fresh_repo b9)" scripts/test-check-b
 # --- error handling --------------------------------------------------------------------------
 n=$((n + 1))
 rc=0
-bash "$CHECK" "$TMP/not-a-repo-$$" >"$TMP/out.$n" 2>&1 || rc=$?
+run_check "$TMP/not-a-repo-$$" "$TMP/out.$n" || rc=$?
 if [ "$rc" -eq 2 ]; then
   PASS=$((PASS + 1)); echo "ok   - a directory that is not a git work tree exits 2"
 else
@@ -233,7 +252,7 @@ fi
 # --- the real tree ---------------------------------------------------------------------------
 n=$((n + 1))
 rc=0
-bash "$CHECK" >"$TMP/out.$n" 2>&1 || rc=$?
+run_check "" "$TMP/out.$n" || rc=$?
 if [ "$rc" -eq 0 ]; then
   PASS=$((PASS + 1)); echo "ok   - the current tree passes"
 else
