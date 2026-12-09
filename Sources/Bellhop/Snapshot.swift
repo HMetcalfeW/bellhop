@@ -66,6 +66,7 @@ enum Snapshot {
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
                 Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
+                Shot(name: "7-expanded-background-work", store: demoBackgroundWork(), history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
                 Shot(name: "11-peek-same-folder-long-title", store: sameFolder, history: noHistory, mode: .peek, peek: "f3"),
@@ -379,6 +380,42 @@ enum Snapshot {
                     "model": "claude-opus-5-5"], at: 3600, tty: "ttys003")
         send("f4", ["hook_event_name": "SessionStart", "source": "startup", "session_title": longTitle + " in the web app",
                     "model": "claude-opus-5-5"], at: 3630, tty: "ttys004")
+        return store
+    }
+
+    /// Background work after the turn ended: a subagent's own test run holds its session at working
+    /// ("waiting on its own background work"), a main-thread dev server only lists its command.
+    static func demoBackgroundWork() -> SessionStore {
+        let store = inlineStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = "\(projects)/\(id == "b1" ? "drydock" : "site")"
+            // A pid: the process check can see these shells end, so a subagent's may hold the row.
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "pid": id == "b1" ? 41001 : 41002], replay: true)
+        }
+        send("b1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Strip the PR scripts",
+                    "model": "claude-opus-5-5"], ago: 50 * 60)
+        send("b1", ["hook_event_name": "UserPromptSubmit", "prompt": "build WP1 in the background"], ago: 45 * 60)
+        send("b1", ["hook_event_name": "PreToolUse", "tool_name": "Agent",
+                    "tool_input": ["subagent_type": "builder", "description": "WP1: strip scripts", "run_in_background": true]],
+             ago: 44 * 60 + 1)
+        send("b1", ["hook_event_name": "SubagentStart", "agent_id": "w1", "agent_type": "builder"], ago: 44 * 60)
+        send("b1", ["hook_event_name": "Stop", "last_assistant_message": "WP1 is running in the background.",
+                    "background_tasks": [["id": "w1", "type": "subagent", "agent_type": "builder", "description": "WP1: strip scripts"]]],
+             ago: 44 * 60 - 5)
+        send("b1", ["hook_event_name": "PreToolUse", "agent_id": "w1", "agent_type": "builder", "tool_name": "Bash",
+                    "tool_use_id": "g1", "tool_input": ["command": "go test -race ./hack/...", "run_in_background": true]], ago: 6 * 60)
+        send("b1", ["hook_event_name": "SubagentStop", "agent_id": "w1", "agent_type": "builder"], ago: 6 * 60 - 3)
+
+        send("b2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Landing page hero animation",
+                    "model": "claude-sonnet-5-5"], ago: 15 * 60)
+        send("b2", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "dev1",
+                    "tool_input": ["command": "npm run dev", "run_in_background": true]], ago: 14 * 60)
+        send("b2", ["hook_event_name": "Stop", "last_assistant_message": "The dev server is running on :5173.",
+                    "background_tasks": [["id": "bx1", "type": "shell", "command": "npm run dev"]]], ago: 60)
         return store
     }
 

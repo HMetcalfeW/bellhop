@@ -107,7 +107,8 @@ enum RowText {
         let agents = newestFirst(s.subagents, since: \.startedAt).map {
             ChildItem(id: "a:" + $0.id, kind: .agent, label: agentLabel($0), since: $0.startedAt)
         }
-        let shells = newestFirst(s.shells, since: \.startedAt).map {
+        // An ended shell only waits for its subagent to resume (`BackgroundShell.endedAt`); it is not running.
+        let shells = newestFirst(s.shells.filter { $0.endedAt == nil }, since: \.startedAt).map {
             ChildItem(id: "s:" + $0.id, kind: .shell, label: truncateMiddle($0.command, limit: shellLimit), since: $0.startedAt)
         }
         let all = agents + shells
