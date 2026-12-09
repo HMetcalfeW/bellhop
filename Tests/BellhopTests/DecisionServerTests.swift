@@ -336,15 +336,49 @@ private func drainMain() {
         #expect(r.seen.count == 0)
     }
 
-    @Test func aSlowDripDoesNotExtendTheDeadline() throws {
-        let r = try rig(limits: .init(readTimeout: 0.05))
-        defer { cleanUp(r) }
-        let client = try #require(Client(path: r.path))
-        for _ in 0..<10 {
-            if !client.send("a") { break }
+    private enum Drip { case closedInTime, closedAfterAStall, neverClosed }
+
+    /// Sends one byte every 20 ms until a send fails. A close counts for the deadline only when no
+    /// gap since `start` reached `timeout`; after a longer gap even a deadline that restarts on every
+    /// byte would have closed the connection.
+    private func drip(_ client: Client, timeout: Duration, since start: ContinuousClock.Instant) -> Drip {
+        let clock = ContinuousClock()
+        var last = start
+        var stalled = false
+        let giveUp = Date(timeIntervalSinceNow: hangGuard)
+        while Date() < giveUp {
+            let now = clock.now
+            if now - last >= timeout { stalled = true }
+            last = now
+            if !client.send("a") {
+                // A stall between reading the clock and the send is a gap too.
+                if clock.now - last >= timeout { stalled = true }
+                return stalled ? .closedAfterAStall : .closedInTime
+            }
             usleep(20_000)
         }
-        let (bytes, eof) = client.readToEnd()
+        return .neverClosed
+    }
+
+    @Test func aSlowDripDoesNotExtendTheDeadline() throws {
+        let timeout: TimeInterval = 0.2
+        let r = try rig(limits: .init(readTimeout: timeout))
+        defer { cleanUp(r) }
+        // One absolute deadline closes the connection while the client is still dripping, so a send
+        // fails. A deadline that restarted on every byte would leave the loop running to the hang
+        // guard. A runner stall can stretch one gap past the timeout and close any server, so such an
+        // attempt proves nothing and is repeated on a fresh connection.
+        var outcome = Drip.closedAfterAStall
+        var client: Client?
+        for _ in 0..<5 where outcome == .closedAfterAStall {
+            let start = ContinuousClock().now
+            let attempt = try #require(Client(path: r.path))
+            client = attempt
+            outcome = drip(attempt, timeout: .seconds(timeout), since: start)
+        }
+        try #require(outcome != .closedAfterAStall, "every attempt had a gap as long as the timeout")
+        try #require(outcome == .closedInTime, "the server kept reading a client that never finished its line")
+        let (bytes, eof) = try #require(client).readToEnd()
         #expect(bytes.isEmpty)
         #expect(eof)
         drainMain()

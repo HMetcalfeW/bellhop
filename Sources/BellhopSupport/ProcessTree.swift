@@ -13,9 +13,34 @@ public enum ProcessTree {
 
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
 
-    /// The command lines of every descendant of `pid`, each argv joined with single spaces.
-    public static func descendantCommands(of pid: Int32) -> [String] {
-        descendants(of: pid, parents: parentTable()).compactMap { arguments(of: $0).map { $0.joined(separator: " ") } }
+    /// A process under a session: its argv joined with single spaces, and when it started.
+    public struct Descendant: Equatable {
+        public var pid: Int32
+        public var command: String
+        public var started: Date
+
+        public init(pid: Int32 = 0, command: String, started: Date = .distantPast) {
+            self.pid = pid
+            self.command = command
+            self.started = started
+        }
+    }
+
+    /// Every descendant of `pid` whose argv can be read, from one read of the process table.
+    public static func descendantProcesses(of pid: Int32) -> [Descendant] {
+        let procs = kernelProcesses()
+        let parents = Dictionary(procs.map { ($0.kp_proc.p_pid, $0.kp_eproc.e_ppid) }, uniquingKeysWith: { first, _ in first })
+        let starts = Dictionary(procs.map { ($0.kp_proc.p_pid, startTime($0)) }, uniquingKeysWith: { first, _ in first })
+        return descendants(of: pid, parents: parents).compactMap { child in
+            arguments(of: child).map {
+                Descendant(pid: child, command: $0.joined(separator: " "), started: starts[child] ?? .distantPast)
+            }
+        }
+    }
+
+    private static func startTime(_ proc: kinfo_proc) -> Date {
+        let t = proc.kp_proc.p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(t.tv_sec) + TimeInterval(t.tv_usec) / 1_000_000)
     }
 
     /// Every transitive child of `root` (not `root` itself), given a pid -> ppid table.
