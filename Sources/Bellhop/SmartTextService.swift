@@ -368,6 +368,7 @@ final class SmartTextService {
     /// A live hook event reached the store. Replay at launch never comes here.
     func sessionEvent(_ session: AgentSession, _ event: String) {
         guard prefs.provider != .off else { return }
+        dropTitleOvertakenByAuthored(session)
         restoreTitle(for: session)
         if event == "UserPromptSubmit" { promptArrived(session) }
         if event == "Stop" { turnEnded(session) }
@@ -385,6 +386,14 @@ final class SmartTextService {
     func restoreTitles() {
         guard prefs.provider != .off else { return }
         for session in store.sessions.values { restoreTitle(for: session) }
+    }
+
+    /// The user renamed the session after a smart title was written: the harness's title wins for good
+    /// (D3), so the cached one must not come back through Recents.
+    private func dropTitleOvertakenByAuthored(_ session: AgentSession) {
+        guard !Self.isUntitled(session), titles[session.id] != nil else { return }
+        titles[session.id] = nil
+        persist()
     }
 
     private func restoreTitle(for session: AgentSession) {

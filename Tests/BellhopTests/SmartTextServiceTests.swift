@@ -124,6 +124,10 @@ private final class FakeRunner: SmartCommandRunning, @unchecked Sendable {
     private let lock = NSLock()
     private var inputs: [Data] = []
     private var outcome: SmartCommandOutcome = .exited(status: 0, output: Data())
+    private var runs: [(executable: URL, environment: [String: String])] = []
+
+    /// What each run was started with: the file, and exactly the environment it got.
+    var started: [(executable: URL, environment: [String: String])] { lock.withLock { runs } }
 
     var requests: [[String: Any]] {
         lock.withLock { inputs }.compactMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
@@ -132,7 +136,7 @@ private final class FakeRunner: SmartCommandRunning, @unchecked Sendable {
 
     func run(executable: URL, input: Data, environment: [String: String], timeout: TimeInterval,
              maxOutput: Int) async -> SmartCommandOutcome {
-        lock.withLock { inputs.append(input); return outcome }
+        lock.withLock { inputs.append(input); runs.append((executable, environment)); return outcome }
     }
 }
 
@@ -350,6 +354,30 @@ private func titleOf(_ request: SmartRequest) -> String {
         await h.service.settled()
         #expect(h.title() == nil)
         #expect(h.store.sessions["a"]?.displayTitle == "Renamed in the harness")
+    }
+
+    @Test func aLaterRenameDropsTheSmartTitleFromRecentsAndTheFile() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        #expect(h.title() == "Speed up island hover" && h.service.cachedTitle(for: "a") != nil)
+        #expect(h.file()?.titles["a"] != nil)
+        h.ingest("SessionStart", extra: ["session_title": "Renamed by the user"])
+        #expect(h.service.cachedTitle(for: "a") == nil, "Recents must not show the model's title over the user's")
+        #expect(h.file()?.titles["a"] == nil, "and a restart must not bring it back")
+        #expect(h.store.sessions["a"]?.displayTitle == "Renamed by the user")
+    }
+
+    @Test func aSessionTheUserNeverRenamedKeepsItsCachedTitleAcrossEvents() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        h.ingest("PreToolUse", extra: ["tool_name": "Read"])
+        h.ingest("UserPromptSubmit", extra: ["prompt": "next"])
+        #expect(h.service.cachedTitle(for: "a") == "Speed up island hover")
+        #expect(h.file()?.titles["a"] != nil)
     }
 
     @Test func anEmptyResultTriesAgainOnTheNextPromptAtMostThreeTimes() async {
@@ -1355,14 +1383,15 @@ private func titleOf(_ request: SmartRequest) -> String {
     ]
 
     /// A harness that uses the real classifiers over a fake transport and a fake runner.
-    private func harness(_ route: Route, runner: FakeRunner) throws -> (Harness, URL?) {
+    private func harness(_ route: Route, runner: FakeRunner, storeKey: Bool = false,
+                         parentEnvironment: [String: String] = [:]) throws -> (Harness, URL?) {
         var script: URL?
-        let h = Harness(provider: route.provider, key: route.provider == .claudeAPI) { config in
+        let h = Harness(provider: route.provider, key: route.provider == .claudeAPI || storeKey) { config in
             switch config.provider {
             case .command:
                 guard let path = config.commandPath else { return nil }
                 return CommandClassifier(executable: URL(fileURLWithPath: path), model: config.commandModel.isEmpty ? nil : config.commandModel,
-                                         runner: runner, parentEnvironment: [:])
+                                         runner: runner, parentEnvironment: parentEnvironment)
             default:
                 return SmartTextService.liveClassifier(config)
             }
@@ -1475,14 +1504,25 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 
     @Test func theCommandIsGivenNoKey() async throws {
+        let key = fakeKey()
         let runner = FakeRunner()
-        let (h, _) = try harness(Self.routes[4], runner: runner)
+        // A key is stored for the Claude API, and the parent process even has one in its environment.
+        let parent = ["ANTHROPIC_API_KEY": key, "HOME": "/Users/someone", "LANG": "en_US.UTF-8", "SECRET_TOKEN": key]
+        let (h, script) = try harness(Self.routes[4], runner: runner, storeKey: true, parentEnvironment: parent)
+        #expect(h.service.settingsState.hasKey, "the key is stored, so a leak would be possible")
         runner.use(commandReply("Speed up island hover"))
         h.start()
         await h.prompt(firstPrompt)
-        let text = String(decoding: (try? JSONSerialization.data(withJSONObject: runner.requests)) ?? Data(), as: UTF8.self)
-        #expect(!text.contains("sk-ant"))
-        #expect(h.transport.requests.isEmpty)
+        let runs = runner.started
+        #expect(runs.count == 1, "the command ran")
+        let run = try #require(runs.first)
+        #expect(run.executable == script, "the file the user chose, and no argument exists to carry anything")
+        #expect(!run.environment.keys.contains { $0.localizedCaseInsensitiveContains("key") || $0 == "SECRET_TOKEN" })
+        #expect(!run.environment.values.contains { $0.contains(key) || $0.contains("sk-ant") })
+        #expect(Set(run.environment.keys).isSubset(of: ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "BELLHOP_CLASSIFIER"]))
+        let body = String(decoding: (try? JSONSerialization.data(withJSONObject: runner.requests)) ?? Data(), as: UTF8.self)
+        #expect(!body.contains(key) && !body.contains("sk-ant"))
+        #expect(h.transport.requests.isEmpty, "and nothing went to the API")
     }
 
     @Test func theLiveClassifierIsBuiltOnlyForAChosenProvider() {

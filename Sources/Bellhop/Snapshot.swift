@@ -642,7 +642,9 @@ extension Snapshot {
 /// The Smart Titles pages and the root row, with fixed state: nothing is read from this Mac and nothing is sent.
 enum SmartSettingsDemoState: String, CaseIterable {
     case off, needsKey = "needs-key", ready, tested, rejected, command, commandMissing = "command-missing"
+    case commandTestFailed = "command-test-failed"
     case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
+    case modelNotFound = "model-not-found"
     case rootReady = "root-ready", rootRejected = "root-rejected"
 
     var fileName: String {
@@ -654,7 +656,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
     var route: SettingsRoute {
         switch self {
-        case .model, .modelList, .modelListFailed, .modelBadID: .smartModel
+        case .model, .modelList, .modelListFailed, .modelBadID, .modelNotFound: .smartModel
         case .sent: .smartSent
         case .rootReady, .rootRejected: .root
         default: .smart
@@ -688,6 +690,12 @@ enum SmartSettingsDemoState: String, CaseIterable {
             s.requestsToday = 9
         case .commandMissing:
             s.provider = .command; s.commandStatus = .notFound(fileName: "title-writer")
+        case .commandTestFailed:
+            s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer"); s.requestsToday = 3
+            s.test = .failed(reason: SmartCopy.reason(for: .commandFailed, timeout: 20))
+        case .modelNotFound:
+            s.provider = .claudeAPI; s.keyStatus = key; s.model = "claude-opus-9-9"; s.problem = .modelNotFound
+            s.requestsToday = 4
         case .sent: break
         }
         switch self {

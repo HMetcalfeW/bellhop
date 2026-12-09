@@ -212,6 +212,18 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(!m.smart.modelIDInvalid, "editing clears the message")
     }
 
+    @Test func aTypedIDTheAPIDoesNotKnowSaysNotFoundNotNotValid() {
+        var s = state()
+        s.model = "claude-opus-9-9"
+        s.problem = .modelNotFound
+        let m = model(s, route: .smartModel)
+        #expect(m.smart.modelIDText == "claude-opus-9-9")
+        #expect(m.smart.modelIDStatus == SmartLine("Not found", .error))
+        m.smart.setModelIDText("opus 4")
+        m.smart.commitDrafts()
+        #expect(m.smart.modelIDStatus == SmartLine("Not a valid ID", .error), "malformed input is told apart")
+    }
+
     @Test func anEmptyIDChangesNothingAndTheSameIDIsNotSentAgain() {
         let calls = Calls()
         var s = state()
@@ -289,7 +301,7 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(found.isEmpty, "\(state): \(found.prefix(3))")
     }
 
-    @Test(arguments: [SmartSettingsDemoState.needsKey, .rejected, .commandMissing, .modelBadID])
+    @Test(arguments: [SmartSettingsDemoState.needsKey, .rejected, .commandMissing, .modelBadID, .modelNotFound, .commandTestFailed])
     func aProblemHasOnlyItsDotAsHue(state: SmartSettingsDemoState) async throws {
         let px = try render(state.makeModel(), hover: state.hover)
         let found = await px.scan { shot in

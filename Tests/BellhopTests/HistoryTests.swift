@@ -279,7 +279,9 @@ import Testing
 
     @Test func theServiceAnswersWithItsCachedTitleAndNothingWhileOff() {
         _ = TestEnv.support
-        let defaults = UserDefaults(suiteName: "bellhop-history-smart-" + UUID().uuidString)!
+        let suite = "bellhop-history-smart-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("smart-history-" + UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: url) }
         let file = SmartTitleFile(titles: ["a": .init(title: "Fix island stuck open", at: at(0).timeIntervalSince1970, prompts: 0)])

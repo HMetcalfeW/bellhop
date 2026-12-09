@@ -56,7 +56,7 @@ Not in the shipping code: the Codex `model/list` call. It is gated in
 | UI | SwiftUI views hosted in one AppKit `NSPanel` subclass (`IslandPanel`) through `NSHostingView`; `NSStatusItem` for the menu bar item; `NSOpenPanel` for file choosers; clicks are routed by `IslandController`, not SwiftUI gestures, because the panel rarely becomes key: it can only when a click or the hot key opened the island (`keyAllowed`), so the user keeps typing in their terminal otherwise | `Sources/Bellhop/IslandController.swift`, `StatusItem.swift`, `SettingsServices.swift` |
 | App type | Agent app (`LSUIElement`): no Dock icon, no window | `Resources/Info.plist` |
 | Concurrency | Grand Central Dispatch (`DispatchQueue`, `DispatchSource` for sockets and timers), `@MainActor` for UI state, `async`/`await` for networking and the relay, the `@Observable` macro (Observation) for models. No Combine | `Sources/Bellhop` |
-| Persistence | `UserDefaults`, JSON files in `~/Library/Application Support/Bellhop`, one Keychain item for the phone pairing | see section 3 |
+| Persistence | `UserDefaults`, JSON files in `~/Library/Application Support/Bellhop`, two Keychain items of its own (the phone pairing and, if the user pastes one, the Smart Titles API key) | see section 3 |
 | Testing | Swift Testing (`import Testing`, `@Test`, `@Suite`) in `Tests/BellhopTests`; bash and python3 end-to-end scripts (`scripts/test-*.sh`, `scripts/test-task-hook.py`) | `Tests/`, `scripts/test.sh` |
 | Build | SwiftPM only. Command Line Tools are enough; there is no Xcode project. `scripts/build.sh` builds a release and assembles the `.app` | `Package.swift`, `scripts/build.sh`, `scripts/assemble-app.sh` |
 | Packaging | `scripts/assemble-app.sh` copies the `Bellhop` and `bellhop-hook` executables, `Resources/Info.plist` and `Resources/AppIcon.icns` into `Bellhop.app`. A release is a universal binary (`arm64` and `x86_64`, `lipo`) in a zip named `Bellhop-<version>-<build>.zip` | `scripts/assemble-app.sh`, `scripts/release.sh` |
@@ -96,7 +96,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | AVFoundation | `AVAudioPlayer` for alert sounds, waveform and clip rendering |
 | iTunesLibrary | `ITLibrary`, to list the user's songs as alert-sound choices (needs `NSAppleMusicUsageDescription`) |
 | CryptoKit | AES-GCM, HKDF, HMAC and P-256 for the phone relay; a SHA-256 cache key in `SmartText.swift` |
-| Security | The login Keychain item that holds the phone pairing |
+| Security | The login Keychain items Bellhop created: the phone pairing and the Smart Titles API key (`KeychainSecretStore.swift`) |
 | ServiceManagement | `SMAppService.mainApp`, for Open at Login |
 | Carbon.HIToolbox | `RegisterEventHotKey`, the global Control-Option-B shortcut |
 | SQLite3 | Read-only access to Codex's `state_5.sqlite` (also linked through `linkedLibrary("sqlite3")`) |
@@ -116,6 +116,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | `bellhop-hook` (inside the app bundle) | The app runs it for hook install, removal and status, and for the usage status line | `IslandController.swift`, `TaskUsage.swift`, `CodexHooks.swift` |
 | `wezterm`, `kitty`, `tmux` | Focus a pane or window (`wezterm cli activate-pane`, `kitty @ focus-window`, `tmux select-pane` and friends) | `Jumper.swift` |
 | `/bin/sh` | The relaunch command | `StatusNotices.swift` |
+| The Smart Titles custom command (a file the user chose) | Only when Settings → Smart Titles is set to Custom Command: one run per title or summary request, and one for Send Test Request. Started with `posix_spawn`, no shell and no arguments, in a fresh temporary directory, in its own process group. Its environment is an allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `BELLHOP_CLASSIFIER=1`) and never holds the API key. 20 s timeout (SIGTERM, then SIGKILL), 16 KB cap on stdout, stderr discarded. It runs as the user, so Bellhop cannot make a hostile program safe | `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 
 The app reads the process table with `sysctl`, not with `ps` or `lsof`, and reads Git branches by
 parsing `.git/HEAD`, not by running `git`.
@@ -127,23 +128,19 @@ CLIs; the rest come forward as an app.
 
 ### 3.4 External services
 
-The app talks to the network in three places. ntfy and the iTunes Search API are opt-in or
-user-triggered. The `gh` lookup is on by default when `gh` is installed, and **Settings → Show pull
+The app talks to the network in four places. ntfy, the iTunes Search API and the Anthropic API are
+opt-in or user-triggered. The `gh` lookup is on by default when `gh` is installed, and **Settings → Show pull
 requests (uses GitHub CLI)** turns it off.
 
 | Service | What is sent | When |
 |---|---|---|
 | ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
+| Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, an agent's question and options, or an agent's last message, after the privacy pipeline (up to 600, 300, 1,200 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 | GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login | On by default, while the pull-request setting is on and `gh` is installed. Bellhop reads no token |
 
 The phone page itself is served from `https://hmetcalfew.github.io/bellhop/remote/` (the default
 `RelayConfig.defaultPageURL`; its source is `docs/remote/`).
-
-Code that is present but not used by the running app: `SmartClassifiers.swift` contains a client for
-the Anthropic API (`api.anthropic.com`: `/v1/messages` and `/v1/models`) and a user-chosen-command provider for smart titles.
-Nothing under `Sources/` constructs either one, and the provider defaults to off, so the shipping app
-makes no such request today.
 
 The app never calls usage or OAuth endpoints and never reads `~/.codex/auth.json` or other
 credentials. Usage readings come only from files the agents write locally.
@@ -167,6 +164,8 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `~/Library/Application Support/Bellhop/` | Read and write | `bellhop.sock`, `decide.sock`, `sessions/` (the spool), `usage/`, `launch/`, `sound-settings.json`, `Sounds/`, `relay-audit.jsonl` |
 | App preferences (`UserDefaults`) | Read and write | Settings such as hover-open and the setup flag |
 | Login Keychain, service `dev.bellhop.app.relay` | Read and write | The phone pairing record |
+| Login Keychain, service `dev.bellhop.app.smart`, account `anthropic-api-key` | Read and write | The Anthropic API key the user pasted from the clipboard. Not synchronised, `AfterFirstUnlockThisDeviceOnly`. Written by Paste Key and deleted by Remove; choosing Off leaves it. Only its last four characters are kept in `UserDefaults` (`smart.keyHint`), beside `smart.provider`, `smart.model`, `smart.commandPath` and `smart.commandModel` |
+| `~/Library/Application Support/Bellhop/smart-titles.json` | Read and write | Smart Titles cache: titles by session id, and the day's request count. Mode 0600, written through a temporary file and `rename`. Never prompts or keys. Entries older than 14 days are dropped on load. Choosing Off clears every smart title and deletes the file |
 
 ## 4. Module map
 
