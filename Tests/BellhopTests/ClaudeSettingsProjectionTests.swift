@@ -1,0 +1,600 @@
+import BellhopSupport
+import Foundation
+import Testing
+
+// No `@testable import Bellhop` here: the app target has its own internal `Harness` enum, and
+// importing it would make `Harness` ambiguous with BellhopSupport's. Every value below is synthetic.
+
+private typealias Projection = (readings: [HarnessReading], states: [String])
+
+/// The three files, highest first (local, project, user). A nil argument is a missing file.
+private func project(user: String? = nil, project: String? = nil, local: String? = nil,
+                     agents: [String: [String]] = [:]) -> Projection {
+    ClaudeSettingsProjection.readings(
+        layers: [(.local, local.map { Data($0.utf8) }), (.project, project.map { Data($0.utf8) }),
+                 (.user, user.map { Data($0.utf8) })],
+        fileNames: agents)
+}
+
+private func pick(_ id: String, _ instance: String? = nil, in result: Projection) -> HarnessReading? {
+    result.readings.first { $0.id == id && $0.instance == instance }
+}
+
+private func encoded(_ readings: [HarnessReading]) throws -> String {
+    let snapshot = HarnessSnapshot(harness: .claude, readings: readings)
+    return String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
+}
+
+// MARK: - Values
+
+@Suite struct ClaudeSettingsProjectionReadTests {
+    @Test func aScalarComesFromTheUserFileWithItsLayer() throws {
+        let result = project(user: #"{"model":"opus","fastMode":true,"cleanupPeriodDays":30}"#)
+        #expect(result.states == ["missing", "missing", "ok"])
+        let model = try #require(pick("claude.model", in: result))
+        #expect(model.value == .string("opus"))
+        #expect(model.origin == .user)
+        #expect(model.originDetail == nil)
+        #expect(model.layers == [HarnessLayerValue(layer: .user, value: .string("opus"))])
+        #expect(model.locked == false)
+        #expect(pick("claude.fast", in: result)?.value == .bool(true))
+        #expect(pick("claude.retention", in: result)?.value == .int(30))
+    }
+
+    @Test func aWrongTypeMakesOneKeyAbsentAndNotTheFileInvalid() throws {
+        let result = project(user: #"{"model":{"a":1},"fastMode":[true],"cleanupPeriodDays":1.5,"effortCap":null,"maxEffortLevel":"high","outputStyle":{"a":1}}"#)
+        #expect(result.states == ["missing", "missing", "ok"])
+        #expect(pick("claude.model", in: result)?.value == nil)
+        #expect(pick("claude.model", in: result)?.layers == [])
+        #expect(pick("claude.fast", in: result)?.value == nil)
+        #expect(pick("claude.retention", in: result)?.value == nil)
+        #expect(pick("claude.outputStyle", in: result) == nil)   // set by no layer, and not shown when unset
+        #expect(pick("claude.effortCap", in: result)?.value == .string("high"))
+    }
+
+    @Test func aScalarIsReadAsWrittenWhateverItsKind() throws {
+        // The app shows an unknown raw value as it is (7.8), so a number under `model` is a number.
+        let result = project(user: #"{"model":5,"fastMode":"yes","cleanupPeriodDays":true}"#)
+        #expect(pick("claude.model", in: result)?.value == .int(5))
+        #expect(pick("claude.fast", in: result)?.value == .string("yes"))
+        #expect(pick("claude.retention", in: result)?.value == .bool(true))
+    }
+
+    @Test func numbersOutsideTheCatalogLeaveTheReadWhole() throws {
+        let result = project(user: #"{"unrelated":1e400,"alsoUnrelated":12345678901234567890,"nested":{"x":-1.5E+300},"model":"sonnet"}"#)
+        #expect(result.states[2] == "ok")
+        #expect(pick("claude.model", in: result)?.value == .string("sonnet"))
+    }
+
+    @Test func aNumberThatDoesNotFitUnderACatalogKeyMakesOnlyThatKeyAbsent() throws {
+        let result = project(user: #"{"cleanupPeriodDays":1e400,"autoCompactWindow":12345678901234567890,"model":"sonnet","maxEffortLevel":"max"}"#)
+        #expect(result.states[2] == "ok")
+        #expect(pick("claude.retention", in: result)?.value == nil)
+        #expect(pick("claude.compactAt", in: result)?.value == nil)
+        #expect(pick("claude.model", in: result)?.value == .string("sonnet"))
+        #expect(pick("claude.effortCap", in: result)?.value == .string("max"))
+    }
+
+    @Test func aRowWithNoMemberAndNoLayerIsUnsetAndItsRowIsKept() throws {
+        let result = project(user: #"{"model":"opus"}"#)
+        let cap = try #require(pick("claude.effortCap", in: result))
+        #expect(cap.value == nil)
+        #expect(cap.origin == nil)
+        #expect(cap.layers == [])
+    }
+
+    @Test func rowsThatShowOnlyWhenSetAreLeftOutOtherwise() throws {
+        let result = project(user: #"{}"#)
+        for id in ["claude.statusLine", "claude.keyHelper", "claude.startAgent", "claude.hooksOff", "claude.effortAll"] {
+            #expect(pick(id, in: result) == nil, "\(id)")
+        }
+        let set = project(user: #"{"agent":"reviewer","disableAllHooks":true,"effortLevel":"high"}"#)
+        #expect(pick("claude.startAgent", in: set)?.value == .string("reviewer"))
+        #expect(pick("claude.hooksOff", in: set)?.value == .bool(true))
+        #expect(pick("claude.effortAll", in: set)?.value == .string("high"))
+    }
+
+    @Test func eachRowsHaveOneReadingPerModelTableSortedByID() throws {
+        let user = """
+        {"modelSettings":{
+          "claude-opus-5-5":{"effortLevel":"high"},
+          "claude-sonnet-5-5":{"effortLevel":"xhigh","autoCompactWindow":200000},
+          "claude-haiku-5-5":{"autoCompactWindow":"auto"},
+          "claude-fable-5-5":{},
+          "not-a-table":"low"}}
+        """
+        let result = project(user: user)
+        let efforts = result.readings.filter { $0.id == "claude.effort" }
+        #expect(efforts.map(\.instance) == ["claude-fable-5-5", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"])
+        #expect(efforts.map(\.value) == [nil, nil, .string("high"), .string("xhigh")])
+        // a member with no level is still a reading, so it counts as existing (A9)
+        #expect(pick("claude.effort", "claude-fable-5-5", in: result)?.layers == [])
+        #expect(pick("claude.effort", "not-a-table", in: result) == nil)
+        #expect(pick("claude.effort", in: result) == nil)
+        let windows = result.readings.filter { $0.id == "claude.compactAtModel" }
+        #expect(windows.map(\.instance) == ["claude-fable-5-5", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"])
+        #expect(pick("claude.compactAtModel", "claude-sonnet-5-5", in: result)?.value == .int(200_000))
+        #expect(pick("claude.compactAtModel", "claude-haiku-5-5", in: result)?.value == .string("auto"))
+        #expect(pick("claude.effort", "claude-opus-5-5", in: result)?.origin == .user)
+    }
+
+    @Test func eachRowsTakeTheirMembersFromEveryLayer() throws {
+        let result = project(user: #"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"low"}}}"#,
+                             project: #"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"high"},"claude-haiku-5-5":{"effortLevel":"medium"}}}"#)
+        #expect(result.readings.filter { $0.id == "claude.effort" }.map(\.instance) == ["claude-haiku-5-5", "claude-opus-5-5"])
+        let opus = try #require(pick("claude.effort", "claude-opus-5-5", in: result))
+        #expect(opus.value == .string("high"))
+        #expect(opus.origin == .project)
+        #expect(opus.layers.map(\.layer) == [.project, .user])
+    }
+
+    @Test func aMergedListIsTheUnionWithEachLayersItems() throws {
+        let result = project(user: #"{"permissions":{"allow":["Bash(git status)","Read"],"deny":["Read(.env)"]}}"#,
+                             project: #"{"permissions":{"allow":["Read","Bash(ls)"]}}"#,
+                             local: #"{"permissions":{"ask":["Bash(rm *)"]}}"#)
+        let allow = try #require(pick("claude.allow", in: result))
+        #expect(allow.value == .list(["Read", "Bash(ls)", "Bash(git status)"]))
+        #expect(allow.origin == .project)
+        #expect(allow.layers == [HarnessLayerValue(layer: .project, value: .list(["Read", "Bash(ls)"])),
+                                 HarnessLayerValue(layer: .user, value: .list(["Bash(git status)", "Read"]))])
+        #expect(pick("claude.ask", in: result)?.layers.map(\.layer) == [.local])
+        #expect(pick("claude.deny", in: result)?.value == .list(["Read(.env)"]))
+        // an empty array that a layer sets is a value; no layer at all is not
+        #expect(pick("claude.allow", in: project(user: #"{"permissions":{"allow":[]}}"#))?.value == .list([]))
+        #expect(pick("claude.allow", in: project(user: #"{}"#))?.value == nil)
+    }
+
+    @Test func aFallbackChainComesWholeFromTheHighestLayerAndOtherListsMerge() throws {
+        let result = project(user: #"{"fallbackModel":["opus"],"availableModels":["opus","sonnet"],"permissions":{"additionalDirectories":["/a"]}}"#,
+                             project: #"{"fallbackModel":["sonnet","haiku"],"availableModels":["sonnet","haiku"]}"#)
+        #expect(pick("claude.fallback", in: result)?.value == .list(["sonnet", "haiku"]))
+        #expect(pick("claude.allowedModels", in: result)?.value == .list(["sonnet", "haiku", "opus"]))
+        #expect(pick("claude.extraFolders", in: result)?.value == .list(["/a"]))
+    }
+
+    @Test func presenceRowsReadSetAndNeverTheValue() throws {
+        let user = """
+        {"statusLine":{"type":"command","command":"synthetic-status"},"apiKeyHelper":"synthetic-helper",
+         "autoMemoryDirectory":"/synthetic/dir","env":{"ANTHROPIC_BASE_URL":"https://synthetic.invalid",
+         "CLAUDE_CODE_USE_BEDROCK":"1","DISABLE_TELEMETRY":"1","DO_NOT_TRACK":"1"}}
+        """
+        let result = project(user: user)
+        for id in ["claude.statusLine", "claude.keyHelper", "claude.memoryFolder", "claude.endpoint", "claude.bedrock",
+                   "claude.telemetryOff", "claude.doNotTrack"] {
+            let reading = try #require(pick(id, in: result), "\(id)")
+            #expect(reading.value == .present, "\(id)")
+            #expect(reading.layers == [HarnessLayerValue(layer: .user, value: .present)], "\(id)")
+        }
+        #expect(pick("claude.vertex", in: result) == nil)
+        // null is not set
+        #expect(pick("claude.statusLine", in: project(user: #"{"statusLine":null}"#)) == nil)
+    }
+
+    @Test func countRowsReadHowManyAndAddUpAcrossLayers() throws {
+        let user = #"{"claudeMdExcludes":["a","b"],"extraKnownMarketplaces":{"one":{},"two":{},"three":{}},"autoMode":{"environment":["x","y"],"allow":["z"]}}"#
+        let projectFile = #"{"claudeMdExcludes":["c"],"autoMode":{"soft_deny":["p","q","r"]},"sandbox":{"network":{"allowedDomains":["d"],"x":1}}}"#
+        let result = project(user: user, project: projectFile)
+        #expect(pick("claude.mdExcludes", in: result)?.value == .count(3))
+        #expect(pick("claude.mdExcludes", in: result)?.layers.map(\.value) == [.count(1), .count(2)])
+        #expect(pick("claude.marketplaces", in: result)?.value == .count(3))
+        #expect(pick("claude.autoRules", in: result)?.value == .count(6))
+        #expect(pick("claude.sandboxNetwork", in: result)?.value == .count(2))
+        #expect(pick("claude.mdExcludes", in: project(user: #"{"claudeMdExcludes":"a"}"#)) == nil)
+    }
+
+    @Test func pluginSwitchesMergeByNameWithTheHighestLayerWinning() throws {
+        let result = project(user: #"{"enabledPlugins":{"a@m":true,"b@m":true}}"#,
+                             project: #"{"enabledPlugins":{"b@m":false,"c@m":true}}"#)
+        let plugins = try #require(pick("claude.plugins", in: result))
+        #expect(plugins.value == .list(["on:a@m", "off:b@m", "on:c@m"]))
+        #expect(plugins.origin == .project)
+        #expect(plugins.layers.map(\.value) == [.list(["off:b@m", "on:c@m"]), .list(["on:a@m", "on:b@m"])])
+        #expect(pick("claude.plugins", in: project(user: #"{"enabledPlugins":{"a@m":"yes"}}"#))?.value == nil)
+    }
+
+    @Test func hooksCountTheEntriesThatAreNotBellhops() throws {
+        let user = """
+        {"hooks":{
+          "PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"synthetic-one"},
+                                                   {"type":"command","command":"/x/bellhop-hook claude pre"}]}],
+          "Stop":[{"hooks":[{"type":"command","command":"/x/bellhop-hook claude stop"}]},
+                  {"hooks":[{"type":"http","url":"https://synthetic.invalid"}]}],
+          "Notification":[{"type":"command","command":"synthetic-flat"},{"type":"command","command":"bellhop-hook flat"}]}}
+        """
+        let hooks = try #require(pick("claude.hooks", in: project(user: user)))
+        #expect(hooks.value == .count(3))
+        #expect(hooks.layers == [HarnessLayerValue(layer: .user, value: .count(3))])
+        let ours = project(user: #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/x/bellhop-hook claude stop"}]}]}}"#)
+        #expect(pick("claude.hooks", in: ours)?.value == .count(0))
+        #expect(pick("claude.hooks", in: project(user: #"{"hooks":[1,2]}"#))?.value == nil)
+    }
+
+    @Test func namedEnvMembersAreReadAsRowsAndOnlyThose() throws {
+        let user = #"{"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"haiku","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"80","CLAUDE_CODE_SUBAGENT_EFFORT":"low","SOMETHING_ELSE":"x"}}"#
+        let result = project(user: user)
+        #expect(pick("claude.subagentModel", in: result)?.value == .string("haiku"))
+        #expect(pick("claude.compactPct", in: result)?.value == .string("80"))
+        #expect(pick("claude.subagentEffort", in: result)?.value == .string("low"))
+        #expect(pick("claude.subagentModel", in: project(user: #"{"env":"x"}"#))?.value == nil)
+    }
+
+    @Test func agentFilesComeFromTheCallerPerLayerAndAreFiltered() throws {
+        let result = project(user: #"{}"#, agents: [
+            "user": ["b.md", "a.md", ".DS_Store", "notes.txt", "sub/c.md", ".hidden.md", ".md", "a.md"],
+            "project": ["z.md"], "elsewhere": ["q.md"],
+        ])
+        let agents = try #require(pick("claude.agentFiles", in: result))
+        #expect(agents.value == .list(["z.md", "a.md", "b.md"]))
+        #expect(agents.origin == .project)
+        #expect(agents.layers == [HarnessLayerValue(layer: .project, value: .list(["z.md"])),
+                                  HarnessLayerValue(layer: .user, value: .list(["a.md", "b.md"]))])
+        #expect(pick("claude.agentFiles", in: project(user: #"{}"#))?.value == nil)
+        // a folder of agents is listed even when no settings file exists
+        #expect(pick("claude.agentFiles", in: project(agents: ["user": ["a.md"]]))?.value == .list(["a.md"]))
+    }
+
+    @Test func withNoFilesOnlyTheAlwaysShownRowsAppearAndAllAreUnset() throws {
+        let result = project()
+        #expect(result.states == ["missing", "missing", "missing"])
+        let expected = Set(HarnessCatalog.all.filter { $0.harness == .claude && $0.shownWhenUnset && !$0.path.contains(.each) }.map(\.id))
+        #expect(Set(result.readings.map(\.id)) == expected)
+        #expect(result.readings.allSatisfy { $0.value == nil && $0.origin == nil && $0.layers.isEmpty && $0.instance == nil })
+        #expect(result.readings.allSatisfy { HarnessCatalog.setting($0.id)?.harness == .claude })
+    }
+
+    @Test func theReadingsEncodeAsAContractSnapshotThatTheAppAccepts() throws {
+        let user = #"{"model":"opus","permissions":{"allow":["Read"]},"modelSettings":{"claude-opus-5-5":{"effortLevel":"high"}}}"#
+        let result = project(user: user, agents: ["user": ["a.md"]])
+        let snapshot = HarnessSnapshot(harness: .claude, version: ClaudeSettingsProjection.version(of: Data(user.utf8)),
+                                       readings: result.readings, blind: ["managed", "shellEnvironment", "settingsFlag"])
+        let data = try JSONEncoder().encode(snapshot)
+        #expect(HarnessSnapshot.decode(data, expecting: .claude) == snapshot)
+        #expect(HarnessSnapshot.decode(data, expecting: .codex) == nil)
+    }
+}
+
+// MARK: - Precedence
+
+@Suite struct ClaudeSettingsProjectionPrecedenceTests {
+    @Test func eachLayerBeatsTheOneBelow() throws {
+        let all = project(user: #"{"model":"user"}"#, project: #"{"model":"project"}"#, local: #"{"model":"local"}"#)
+        let model = try #require(pick("claude.model", in: all))
+        #expect(model.value == .string("local"))
+        #expect(model.origin == .local)
+        #expect(model.layers.map(\.layer) == [.local, .project, .user])
+        #expect(model.layers.map(\.value) == [.string("local"), .string("project"), .string("user")])
+
+        let noLocal = project(user: #"{"model":"user"}"#, project: #"{"model":"project"}"#)
+        #expect(pick("claude.model", in: noLocal)?.origin == .project)
+        let onlyUser = project(user: #"{"model":"user"}"#, local: #"{}"#)
+        #expect(pick("claude.model", in: onlyUser)?.origin == .user)
+        let userAndLocal = project(user: #"{"model":"user"}"#, local: #"{"model":"local"}"#)
+        #expect(pick("claude.model", in: userAndLocal)?.layers.map(\.layer) == [.local, .user])
+    }
+
+    @Test func anInvalidHigherLayerContributesNothingAndHidesNothing() throws {
+        let result = project(user: #"{"model":"user"}"#, project: #"{"model":"project",}"#, local: nil)
+        #expect(result.states == ["missing", "invalid", "ok"])
+        let model = try #require(pick("claude.model", in: result))
+        #expect(model.value == .string("user"))
+        #expect(model.layers.map(\.layer) == [.user])
+    }
+
+    @Test func anEnvMemberBeatsItsKeyAndNamesItself() throws {
+        let result = project(user: #"{"model":"opus","env":{"ANTHROPIC_MODEL":"haiku"}}"#, project: #"{"model":"sonnet"}"#)
+        let model = try #require(pick("claude.model", in: result))
+        #expect(model.value == .string("haiku"))
+        #expect(model.origin == .environment)
+        #expect(model.originDetail == "ANTHROPIC_MODEL")
+        #expect(model.layers.map(\.layer) == [.environment, .project, .user])
+        #expect(model.layers.first?.detail == "ANTHROPIC_MODEL")
+        #expect(model.layers.first?.value == .string("haiku"))
+        #expect(model.locked == false)
+
+        // an env member in a higher layer beats one in a lower layer
+        let twoEnv = project(user: #"{"env":{"ANTHROPIC_MODEL":"user-env"}}"#, project: #"{"env":{"ANTHROPIC_MODEL":"project-env"}}"#)
+        #expect(pick("claude.model", in: twoEnv)?.value == .string("project-env"))
+    }
+
+    @Test func anEmptyOrWrongTypedEnvMemberDoesNotOverride() throws {
+        for env in [#"{"ANTHROPIC_MODEL":""}"#, #"{"ANTHROPIC_MODEL":5}"#, #"{"ANTHROPIC_MODEL":null}"#, #"{"OTHER":"haiku"}"#] {
+            let model = try #require(pick("claude.model", in: project(user: #"{"model":"opus","env":\#(env)}"#)))
+            #expect(model.value == .string("opus"), "\(env)")
+            #expect(model.origin == .user, "\(env)")
+            #expect(model.originDetail == nil, "\(env)")
+        }
+    }
+
+    @Test func theEffortEnvMemberOverridesEveryModelsEffort() throws {
+        let result = project(user: #"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"max"},"modelSettings":{"claude-opus-5-5":{"effortLevel":"low"},"claude-haiku-5-5":{}}}"#)
+        for model in ["claude-opus-5-5", "claude-haiku-5-5"] {
+            let effort = try #require(pick("claude.effort", model, in: result))
+            #expect(effort.value == .string("max"))
+            #expect(effort.origin == .environment)
+            #expect(effort.originDetail == "CLAUDE_CODE_EFFORT_LEVEL")
+        }
+        // the row that has no override is not touched by the member
+        #expect(pick("claude.compactAtModel", "claude-opus-5-5", in: result)?.origin == nil)
+    }
+
+    @Test(arguments: ["project", "local"]) func autoAndBypassFromAProjectFileAreIgnored(file: String) throws {
+        for mode in ["auto", "bypassPermissions"] {
+            let doc = #"{"permissions":{"defaultMode":"\#(mode)"}}"#
+            let result = file == "project"
+                ? project(user: #"{"permissions":{"defaultMode":"plan"}}"#, project: doc)
+                : project(user: #"{"permissions":{"defaultMode":"plan"}}"#, local: doc)
+            let reading = try #require(pick("claude.mode", in: result))
+            #expect(reading.value == .string("plan"), "\(file) \(mode)")
+            #expect(reading.origin == .user, "\(file) \(mode)")
+            #expect(reading.layers.count == 2)
+            #expect(reading.layers.first?.ignored == true)
+            #expect(reading.layers.first?.value == .string(mode))
+            #expect(reading.layers.last?.ignored == false)
+        }
+    }
+
+    @Test func anIgnoredModeLeavesTheRowUnsetWhenNothingBelowSetsIt() throws {
+        let reading = try #require(pick("claude.mode", in: project(project: #"{"permissions":{"defaultMode":"bypassPermissions"}}"#)))
+        #expect(reading.value == nil)
+        #expect(reading.origin == nil)
+        #expect(reading.layers == [HarnessLayerValue(layer: .project, value: .string("bypassPermissions"), ignored: true)])
+    }
+
+    @Test func otherModesFromAProjectFileAndAnyModeFromTheUserFileCount() throws {
+        for mode in ["plan", "default", "manual", "acceptEdits", "dontAsk"] {
+            let reading = try #require(pick("claude.mode", in: project(user: #"{"permissions":{"defaultMode":"auto"}}"#,
+                                                                       project: #"{"permissions":{"defaultMode":"\#(mode)"}}"#)))
+            #expect(reading.value == .string(mode), "\(mode)")   // both spellings of ask are read as written (V4)
+            #expect(reading.origin == .project, "\(mode)")
+            #expect(reading.layers.allSatisfy { !$0.ignored }, "\(mode)")
+        }
+        for mode in ["auto", "bypassPermissions"] {
+            let reading = try #require(pick("claude.mode", in: project(user: #"{"permissions":{"defaultMode":"\#(mode)"}}"#)))
+            #expect(reading.value == .string(mode))
+            #expect(reading.origin == .user)
+            #expect(reading.layers.allSatisfy { !$0.ignored })
+        }
+    }
+
+    @Test func theIgnoredRuleAppliesToTheModeRowAlone() throws {
+        let result = project(project: #"{"model":"auto","permissions":{"defaultMode":"acceptEdits"},"effortCap":"auto","maxEffortLevel":"auto"}"#)
+        #expect(pick("claude.model", in: result)?.origin == .project)
+        #expect(pick("claude.effortCap", in: result)?.origin == .project)
+    }
+
+    @Test func autoModeOffIsFoundAtTheTopLevelOrUnderPermissions() throws {
+        let top = try #require(pick("claude.autoModeOff", in: project(user: #"{"disableAutoMode":"disable"}"#)))
+        #expect(top.value == .string("disable"))
+        let nested = try #require(pick("claude.autoModeOff", in: project(user: #"{"permissions":{"disableAutoMode":"disable"}}"#)))
+        #expect(nested.value == .string("disable"))
+        #expect(nested.origin == .user)
+        let split = project(user: #"{"disableAutoMode":"disable"}"#, project: #"{"permissions":{"disableAutoMode":"disable"}}"#)
+        #expect(pick("claude.autoModeOff", in: split)?.layers.map(\.layer) == [.project, .user])
+        #expect(pick("claude.autoModeOff", in: project(user: #"{"permissions":{}}"#)) == nil)
+    }
+}
+
+// MARK: - Syntax
+
+@Suite struct ClaudeSettingsProjectionValidityTests {
+    @Test(arguments: [
+        #"{"model":"opus",}"#, #"{"model":"opus"} x"#, "// c\n{}", "/* c */ {}", #"{"a":-}"#, #"{"a":01}"#, #"{"a":1.}"#,
+        #"{"a":.5}"#, #"{"a":+1}"#, #"{"a":1e}"#, #"{"a":NaN}"#, #"{"a":Infinity}"#, #"{'a':1}"#, #"{a:1}"#,
+        #"{"a":tru}"#, #"{"a":nul}"#, #"{"a":"\q"}"#, #"{"a":"\u12G4"}"#, #"{"a":"x"#, #"{"a":1"#, #"{"a" 1}"#,
+        #"{"a":1 "b":2}"#, #"[1,]"#, "", "   ", "{", #"{"a":[}"#, "{\"a\":\"tab\there\"}", "{\"a\":\"line\nbreak\"}",
+        #"{"model":"opus"}{"model":"sonnet"}"#,
+        // valid JSON that is not an object has no settings in it
+        "[]", #""text""#, "3", "true", "null",
+    ]) func invalidTextIsInvalidAndReadsNothing(text: String) throws {
+        let result = project(user: #"{"model":"user"}"#, project: text)
+        #expect(result.states == ["missing", "invalid", "ok"], "\(text)")
+        let model = try #require(pick("claude.model", in: result))
+        #expect(model.layers.map(\.layer) == [.user], "\(text)")
+    }
+
+    @Test(arguments: [
+        "{}", " \n\t\r{ }\n", #"{"model":"opus"}"#, #"{"a":[1,-2,0,0.5,-0.5e+3,1E5,2e-2,true,false,null,"x",{},[]]}"#,
+        #"{"a":"\" \\ \/ \b \f \n \r \t é 😀"}"#, "{\"a\":\"é ☃ 😀\"}", "\u{FEFF}{\"model\":\"bom\"}",
+        #"{"a":1e400,"b":12345678901234567890123}"#,
+    ]) func validTextIsOk(text: String) {
+        #expect(project(user: text).states == ["missing", "missing", "ok"], "\(text)")
+    }
+
+    @Test func aByteOrderMarkDoesNotHideTheValues() throws {
+        let result = project(user: "\u{FEFF}{\"model\":\"bom\"}")
+        #expect(pick("claude.model", in: result)?.value == .string("bom"))
+    }
+
+    @Test func invalidUTF8IsInvalid() {
+        var bytes = Array(#"{"model":"a"#.utf8)
+        bytes.append(0xFF)
+        bytes += Array(#""}"#.utf8)
+        let result = ClaudeSettingsProjection.readings(layers: [(.user, Data(bytes))], fileNames: [:])
+        #expect(result.states == ["invalid"])
+        #expect(result.readings.allSatisfy { $0.value == nil })
+    }
+
+    @Test func nestingIsBoundedAndAnOverlongFileIsUnreadable() {
+        let fine = String(repeating: "[", count: 200) + String(repeating: "]", count: 200)
+        #expect(project(user: #"{"a":\#(fine)}"#).states[2] == "ok")
+        let deep = String(repeating: "[", count: 300) + String(repeating: "]", count: 300)
+        #expect(project(user: #"{"a":\#(deep)}"#).states[2] == "invalid")
+
+        let edge = Data((#"{"pad":""#.utf8) + [UInt8](repeating: 0x61, count: HarnessContract.maxSnapshotBytes - 10) + (#""}"#.utf8))
+        #expect(edge.count <= HarnessContract.maxSnapshotBytes)
+        #expect(ClaudeSettingsProjection.readings(layers: [(.user, edge)], fileNames: [:]).states == ["ok"])
+        let over = Data(repeating: 0x20, count: HarnessContract.maxSnapshotBytes + 1)
+        let result = ClaudeSettingsProjection.readings(layers: [(.user, over)], fileNames: [:])
+        #expect(result.states == ["unreadable"])
+        #expect(result.readings.allSatisfy { $0.value == nil })
+    }
+
+    @Test func statesFollowTheOrderOfTheLayersGiven() {
+        let result = ClaudeSettingsProjection.readings(
+            layers: [(.user, Data("{}".utf8)), (.project, nil), (.local, Data("{".utf8))], fileNames: [:])
+        #expect(result.states == ["ok", "missing", "invalid"])
+        #expect(ClaudeSettingsProjection.readings(layers: [], fileNames: [:]).states == [])
+    }
+}
+
+// MARK: - Secrecy
+
+@Suite struct ClaudeSettingsProjectionSecrecyTests {
+    private static let secrets = [
+        "FAKE-ENV-SECRET-0001", "FAKE-ENV-SECRET-0002", "FAKE-ENDPOINT-0003", "FAKE-HELPER-0004", "FAKE-STATUS-0005",
+        "FAKE-HOOK-0006", "FAKE-UNKNOWN-0007", "FAKE-DEEP-0008", "FAKE-AWS-0009", "FAKE-MEMORY-0010",
+        "FAKE-EXCLUDE-0011", "FAKE-AUTORULE-0012", "FAKE-MARKET-0013", "FAKE-NETWORK-0014", "FAKE-HTTPHOOK-0015",
+        "FAKE-OTEL-0016", "FAKE-WRONGTYPE-0017",
+    ]
+
+    private static let userFile = """
+    {
+      "model": "opus",
+      "env": {
+        "ANTHROPIC_API_KEY": "FAKE-ENV-SECRET-0001",
+        "AWS_SECRET_ACCESS_KEY": "FAKE-ENV-SECRET-0002",
+        "ANTHROPIC_BASE_URL": "https://FAKE-ENDPOINT-0003.invalid",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "CLAUDE_CODE_SUBAGENT_MODEL": "haiku"
+      },
+      "apiKeyHelper": "FAKE-HELPER-0004 --print",
+      "statusLine": {"type": "command", "command": "FAKE-STATUS-0005"},
+      "hooks": {
+        "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "FAKE-HOOK-0006 --token x"},
+                                                      {"type": "command", "command": "/x/bellhop-hook claude pre"}]}],
+        "Stop": [{"hooks": [{"type": "http", "url": "https://FAKE-HTTPHOOK-0015.invalid"}]}]
+      },
+      "unknownKey": "FAKE-UNKNOWN-0007",
+      "nested": {"deep": {"token": "FAKE-DEEP-0008"}},
+      "awsAuthRefresh": "FAKE-AWS-0009",
+      "autoMemoryDirectory": "/Users/FAKE-MEMORY-0010",
+      "claudeMdExcludes": ["FAKE-EXCLUDE-0011"],
+      "autoMode": {"environment": ["FAKE-AUTORULE-0012"]},
+      "extraKnownMarketplaces": {"FAKE-MARKET-0013": {"source": {"url": "x"}}},
+      "sandbox": {"network": {"allowedDomains": ["FAKE-NETWORK-0014"]}},
+      "otelHeadersHelper": "FAKE-OTEL-0016",
+      "cleanupPeriodDays": {"token": "FAKE-WRONGTYPE-0017"}
+    }
+    """
+
+    @Test func noValueOutsideTheCatalogReachesTheEncodedSnapshot() throws {
+        let text = try encoded(project(user: Self.userFile, project: Self.userFile).readings)
+        for secret in Self.secrets {
+            #expect(!text.contains(secret), "\(secret)")
+        }
+        // the names of the members around them are not read either
+        for name in ["ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "unknownKey", "awsAuthRefresh", "otelHeadersHelper"] {
+            #expect(!text.contains(name), "\(name)")
+        }
+        // what the catalog names is still there
+        #expect(text.contains("opus"))
+        #expect(text.contains("haiku"))
+    }
+
+    @Test func presenceAndCountRowsCarryNoStringAnywhere() throws {
+        let result = project(user: Self.userFile)
+        for reading in result.readings {
+            let row = try #require(HarnessCatalog.setting(reading.id))
+            let values = [reading.value].compactMap { $0 } + reading.layers.map(\.value)
+            switch row.read {
+            case .presence: #expect(values.allSatisfy { $0 == .present }, "\(row.id)")
+            case .count: #expect(values.allSatisfy { if case .count = $0 { return true } else { return false } }, "\(row.id)")
+            default: break
+            }
+        }
+        #expect(pick("claude.keyHelper", in: result)?.value == .present)
+        #expect(pick("claude.statusLine", in: result)?.value == .present)
+        #expect(pick("claude.endpoint", in: result)?.value == .present)
+        #expect(pick("claude.bedrock", in: result)?.value == .present)
+        #expect(pick("claude.memoryFolder", in: result)?.value == .present)
+        #expect(pick("claude.mdExcludes", in: result)?.value == .count(1))
+        #expect(pick("claude.marketplaces", in: result)?.value == .count(1))
+        #expect(pick("claude.hooks", in: result)?.value == .count(2))
+        #expect(pick("claude.subagentModel", in: result)?.value == .string("haiku"))
+    }
+
+    @Test func anEnvMemberThatOnlyOverridesCarriesItsValueAndNothingNextToIt() throws {
+        let doc = #"{"env":{"ANTHROPIC_MODEL":"haiku","ANTHROPIC_AUTH_TOKEN":"FAKE-ENV-SECRET-0001","ANTHROPIC_BEDROCK_BASE_URL":"FAKE-ENDPOINT-0003"}}"#
+        let text = try encoded(project(user: doc).readings)
+        #expect(text.contains("haiku"))
+        #expect(!text.contains("FAKE-ENV-SECRET-0001"))
+        #expect(!text.contains("FAKE-ENDPOINT-0003"))
+        #expect(!text.contains("ANTHROPIC_AUTH_TOKEN"))
+    }
+
+    @Test func aFileThatIsNotValidContributesNothingAndLeaksNothing() throws {
+        let broken = Self.userFile.replacingOccurrences(of: "\"model\": \"opus\",", with: "\"model\": \"opus\",,")
+        let result = project(user: broken)
+        #expect(result.states == ["missing", "missing", "invalid"])
+        let text = try encoded(result.readings)
+        for secret in Self.secrets { #expect(!text.contains(secret), "\(secret)") }
+        #expect(!text.contains("opus"))
+    }
+
+    @Test func aWrongTypedCatalogKeyDoesNotLeakItsContents() throws {
+        let doc = #"{"model":{"token":"FAKE-WRONGTYPE-0017"},"permissions":{"allow":[{"rule":"FAKE-WRONGTYPE-0017"}]},"enabledPlugins":{"a@m":"FAKE-WRONGTYPE-0017"}}"#
+        let text = try encoded(project(user: doc).readings)
+        #expect(!text.contains("FAKE-WRONGTYPE-0017"))
+    }
+
+    @Test func theVersionIsAHashAndHoldsNoContent() {
+        let version = ClaudeSettingsProjection.version(of: Data(Self.userFile.utf8))
+        for secret in Self.secrets { #expect(!version.contains(secret)) }
+        #expect(version.count == "sha256:".count + 64)
+    }
+}
+
+// MARK: - Version
+
+@Suite struct ClaudeSettingsProjectionVersionTests {
+    @Test func theSameBytesGiveTheSameVersionAndOneByteMoreOrLessGivesAnother() {
+        let a = Data(#"{"model":"opus"}"#.utf8)
+        let sameCopy = Data(Array(a))
+        #expect(ClaudeSettingsProjection.version(of: a) == ClaudeSettingsProjection.version(of: sameCopy))
+        #expect(ClaudeSettingsProjection.version(of: a) != ClaudeSettingsProjection.version(of: Data(#"{"model":"opuz"}"#.utf8)))
+        #expect(ClaudeSettingsProjection.version(of: a) != ClaudeSettingsProjection.version(of: a + [0x0A]))
+        #expect(ClaudeSettingsProjection.version(of: a) != ClaudeSettingsProjection.version(of: Data()))
+    }
+
+    @Test func noFileIsTheEmptyVersionAndAnEmptyFileIsNot() {
+        #expect(ClaudeSettingsProjection.version(of: nil) == "")
+        #expect(ClaudeSettingsProjection.version(of: Data()) ==
+                "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+
+    @Test func theVersionIsTheSha256OfTheBytes() {
+        #expect(ClaudeSettingsProjection.version(of: Data("abc".utf8)) ==
+                "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+}
+
+// MARK: - Limits
+
+@Suite struct ClaudeSettingsProjectionLimitsTests {
+    @Test func aStringIsCutAt512CharactersAndControlCharactersAreRemoved() throws {
+        let long = String(repeating: "x", count: 600)
+        let doc = #"{"model":"\#(long)","outputStyle":"a\u0007b\u001b[31mc d\ne","agent":"ok"}"#
+        let result = project(user: doc)
+        #expect(pick("claude.model", in: result)?.value == .string(String(repeating: "x", count: 512)))
+        #expect(pick("claude.outputStyle", in: result)?.value == .string("ab[31mcde"))
+        #expect(pick("claude.startAgent", in: result)?.value == .string("ok"))
+    }
+
+    @Test func aListIsCutAt500ItemsAndItsStringsAreCleaned() throws {
+        let items = (0..<600).map { "\"rule-\($0)\"" }.joined(separator: ",")
+        let result = project(user: #"{"permissions":{"allow":[\#(items)],"deny":["a\u0000b"]}}"#)
+        guard case .list(let allow)? = pick("claude.allow", in: result)?.value else {
+            Issue.record("allow is not a list")
+            return
+        }
+        #expect(allow.count == 500)
+        #expect(allow.first == "rule-0")
+        #expect(allow.last == "rule-499")
+        #expect(pick("claude.deny", in: result)?.value == .list(["ab"]))
+    }
+
+    @Test func aModelIDWithControlCharactersIsCleanedAsAnInstance() throws {
+        let result = project(user: #"{"modelSettings":{"claude-a\u0007b":{"effortLevel":"low"}}}"#)
+        #expect(result.readings.filter { $0.id == "claude.effort" }.map(\.instance) == ["claude-ab"])
+    }
+}
