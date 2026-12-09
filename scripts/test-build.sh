@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Tests scripts/build.sh in a throwaway project with fake swift, security, codesign and ditto and a
+# fake relaunch. The real build, keychain, signing, install and app are never run or touched.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+SRC="$PWD"
+
+dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-build-tests.XXXXXXXX")"
+trap 'rm -rf "$dir"' EXIT
+dir="$(cd "$dir" && pwd -P)"
+fakes="$dir/fakes"
+proj="$dir/proj"
+mkdir -p "$fakes" "$proj/scripts" "$proj/Resources" "$dir/bin" "$dir/home"
+cp "$SRC/scripts/build.sh" "$SRC/scripts/assemble-app.sh" "$proj/scripts/"
+cp "$SRC/Resources/Info.plist" "$SRC/Resources/Release.entitlements" "$proj/Resources/"
+: > "$dir/bin/Bellhop"
+: > "$dir/bin/bellhop-hook"
+chmod +x "$dir/bin/Bellhop" "$dir/bin/bellhop-hook"
+
+# swift: only `build -c release [--show-bin-path]` exists here.
+cat > "$fakes/swift" <<'STUB'
+#!/bin/bash
+echo "swift $*" >> "$FAKE_DIR/calls.log"
+[ "${1:-}" = build ] && [ "${2:-}" = -c ] && [ "${3:-}" = release ] || { echo "fake swift: unexpected: $*" >&2; exit 2; }
+[ "${4:-}" = --show-bin-path ] && echo "$FAKE_DIR/bin"
+exit 0
+STUB
+
+# security: find-identity prints the real listing format, with the identity only if FAKE_IDENTITY is set.
+cat > "$fakes/security" <<'STUB'
+#!/bin/bash
+case "${1:-}" in
+  find-identity)
+    echo "security $*" >> "$FAKE_DIR/calls.log"
+    [ "${2:-}" = -v ] && [ "${3:-}" = -p ] && [ "${4:-}" = codesigning ] || { echo "fake security: unexpected: $*" >&2; exit 2; }
+    if [ -n "${FAKE_IDENTITY:-}" ]; then
+      echo '  1) 0123456789ABCDEF0123456789ABCDEF01234567 "Bellhop Local Signing"'
+      echo '     1 valid identities found'
+    else
+      echo '     0 valid identities found'
+    fi ;;
+  unlock-keychain)
+    # `unlock-keychain -p PASSWORD KEYCHAIN`; the password is never logged.
+    [ "${2:-}" = -p ] && [ $# -eq 4 ] || { echo "fake security: unexpected: unlock-keychain args" >&2; exit 2; }
+    echo "security unlock-keychain ${!#}" >> "$FAKE_DIR/calls.log"
+    exit 0 ;;
+  *) echo "fake security: unexpected subcommand: ${1:-}" >&2; exit 2 ;;
+esac
+STUB
+
+# codesign: parses the real option syntax and logs one line per call. FAKE_CODESIGN_FAILS=hook|app
+# makes the call for that identifier fail.
+cat > "$fakes/codesign" <<'STUB'
+#!/bin/bash
+sign="" id="" opts="" ent="" target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force|-f) shift ;;
+    --sign|-s) sign="$2"; shift 2 ;;
+    --identifier|-i) id="$2"; shift 2 ;;
+    --options|-o) opts="$2"; shift 2 ;;
+    --entitlements) ent="$2"; shift 2 ;;
+    -*) echo "fake codesign: unknown option $1" >&2; exit 2 ;;
+    *) target="$1"; shift ;;
+  esac
+done
+[ -n "$sign" ] && [ -n "$target" ] || { echo "fake codesign: missing --sign or path" >&2; exit 2; }
+[ -e "$target" ] || { echo "fake codesign: $target: No such file or directory" >&2; exit 1; }
+if [ -n "$ent" ]; then
+  grep -q 'com.apple.security.automation.apple-events' "$ent" 2>/dev/null ||
+    { echo "fake codesign: bad entitlements $ent" >&2; exit 1; }
+fi
+echo "codesign sign=$sign id=$id options=$opts entitlements=$ent target=$target" >> "$FAKE_DIR/calls.log"
+[ "${FAKE_CODESIGN_FAILS:-}" != "${id#dev.bellhop.}" ] || { echo "fake codesign: signing failed" >&2; exit 1; }
+STUB
+
+# ditto: SRC DST copy only.
+cat > "$fakes/ditto" <<'STUB'
+#!/bin/bash
+echo "ditto $*" >> "$FAKE_DIR/calls.log"
+[ $# -eq 2 ] || { echo "fake ditto: unexpected: $*" >&2; exit 2; }
+cp -R "$1" "$2"
+STUB
+chmod +x "$fakes"/*
+
+cat > "$proj/scripts/relaunch.sh" <<'STUB'
+#!/bin/bash
+echo "relaunch $*" >> "$FAKE_DIR/calls.log"
+STUB
+chmod +x "$proj/scripts/relaunch.sh"
+
+export FAKE_DIR="$dir"
+# A temp HOME and keychain path keep the owner's ~/Applications and signing keychain out of reach.
+export HOME="$dir/home"
+export BELLHOP_SIGN_KEYCHAIN="$dir/no-such.keychain-db"
+unset FAKE_IDENTITY FAKE_CODESIGN_FAILS
+
+fail=0
+out=""
+code=0
+
+# build ARGS... : fresh state, runs the copied build.sh in the throwaway project with fakes first on PATH.
+build() {
+  rm -rf "$dir/calls.log" "$proj/build" "$dir/home/Applications"
+  : > "$dir/calls.log"
+  code=0
+  out="$(cd "$proj" && PATH="$fakes:$PATH" scripts/build.sh "$@" 2>&1)" || code=$?
+}
+check() { # NAME CONDITION...
+  local name="$1"; shift
+  if "$@"; then echo "ok   $name"; else echo "FAIL $name (exit $code): $out"; fail=1; fi
+}
+# shellcheck disable=SC2329  # invoked through check
+has() { case "$out" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
+# shellcheck disable=SC2329
+lacks() { ! has "$1"; }
+calls_have() { grep -qF -- "$1" "$dir/calls.log"; }
+# shellcheck disable=SC2329
+calls_lack() { ! calls_have "$1"; }
+codesigns() { grep -c '^codesign ' "$dir/calls.log" || true; }
+# line_of PATTERN: the line number of the first call matching a fixed string, or 0.
+line_of() { grep -nF -- "$1" "$dir/calls.log" | head -1 | cut -d: -f1 | grep . || echo 0; }
+# ordered FIRST SECOND: both calls happened, FIRST before SECOND.
+# shellcheck disable=SC2329
+ordered() {
+  local a b
+  a="$(line_of "$1")"; b="$(line_of "$2")"
+  [ "$a" -gt 0 ] && [ "$b" -gt 0 ] && [ "$a" -lt "$b" ]
+}
+
+# With the stable identity: both signatures carry the hardened runtime.
+FAKE_IDENTITY=1 build
+check "build with the identity succeeds" test "$code" -eq 0
+check "build reports the identity" has "Signing with 'Bellhop Local Signing'"
+check "two codesign calls" test "$(codesigns)" -eq 2
+check "hook is signed with the identity" calls_have "codesign sign=Bellhop Local Signing id=dev.bellhop.hook "
+check "hook carries the hardened runtime" calls_have "id=dev.bellhop.hook options=runtime "
+check "hook is signed without entitlements" calls_have "id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
+check "app is signed with the identity" calls_have "codesign sign=Bellhop Local Signing id=dev.bellhop.app "
+check "app carries the hardened runtime" calls_have "id=dev.bellhop.app options=runtime "
+check "app carries the release entitlements" calls_have "id=dev.bellhop.app options=runtime entitlements=Resources/Release.entitlements target=build/Bellhop.app"
+check "the hook is signed before the app" ordered 'id=dev.bellhop.hook' 'id=dev.bellhop.app'
+check "the app is assembled before signing" test -x "$proj/build/Bellhop.app/Contents/MacOS/bellhop-hook"
+check "a plain build does not relaunch" calls_lack "relaunch"
+check "a plain build does not install" test ! -e "$dir/home/Applications"
+check "a plain build does not sign without the runtime" calls_lack "options= "
+
+# Without the identity: ad hoc, with the same hardened-runtime flags.
+build
+check "build without the identity succeeds" test "$code" -eq 0
+check "build says it is signing ad hoc" has "Signing ad-hoc"
+check "no identity name is used" calls_lack "Bellhop Local Signing"
+check "hook is signed ad hoc" calls_have "codesign sign=- id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
+check "app is signed ad hoc with the runtime and entitlements" calls_have "codesign sign=- id=dev.bellhop.app options=runtime entitlements=Resources/Release.entitlements target=build/Bellhop.app"
+check "ad hoc signs the hook before the app" ordered 'id=dev.bellhop.hook' 'id=dev.bellhop.app'
+check "ad hoc build signs exactly twice" test "$(codesigns)" -eq 2
+
+# A failing codesign fails the build, and nothing is reported as built or installed.
+FAKE_IDENTITY=1 FAKE_CODESIGN_FAILS=app build install
+check "a failing app signature fails the build" test "$code" -ne 0
+check "a failing app signature is not reported as built" lacks "Built "
+check "a failing app signature does not relaunch" calls_lack "relaunch"
+check "a failing app signature does not install" test ! -e "$dir/home/Applications"
+FAKE_CODESIGN_FAILS=hook build
+check "a failing hook signature fails the build" test "$code" -ne 0
+check "a failing hook signature stops before the app is signed" test "$(codesigns)" -eq 1
+check "a failing hook signature is not reported as built" lacks "Built "
+
+# install: stops the app, copies the signed bundle into the temp home, starts it.
+FAKE_IDENTITY=1 build install
+check "install succeeds" test "$code" -eq 0
+check "install copies into the home Applications folder" test -x "$dir/home/Applications/Bellhop.app/Contents/MacOS/bellhop-hook"
+check "install stops the running app" calls_have "relaunch stop"
+check "install copies the built bundle" calls_have "ditto build/Bellhop.app $dir/home/Applications/Bellhop.app"
+check "install stops before it copies" ordered 'relaunch stop' 'ditto build/Bellhop.app'
+check "install copies before it starts" ordered 'ditto build/Bellhop.app' 'relaunch start'
+check "install starts the copied app" calls_have "relaunch start $dir/home/Applications/Bellhop.app"
+check "install signs before it stops the running app" ordered 'id=dev.bellhop.app' 'relaunch stop'
+
+# The signing keychain is unlocked only when its file exists, and only that keychain.
+: > "$dir/present.keychain-db"
+BELLHOP_SIGN_KEYCHAIN="$dir/present.keychain-db" FAKE_IDENTITY=1 build
+check "a present keychain file is unlocked" calls_have "security unlock-keychain $dir/present.keychain-db"
+check "unlocking comes before the identity lookup" ordered 'security unlock-keychain' 'security find-identity'
+check "a present keychain does not stop the build" test "$code" -eq 0
+FAKE_IDENTITY=1 build
+check "an absent keychain file is not unlocked" calls_lack "unlock-keychain"
+check "an absent keychain file still builds" test "$code" -eq 0
+
+[ "$fail" -eq 0 ] && echo "build tests passed"
+exit "$fail"

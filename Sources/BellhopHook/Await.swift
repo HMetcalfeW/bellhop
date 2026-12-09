@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -125,9 +126,7 @@ enum Await {
     /// The agent's pid and tty, found the way hook mode finds them: the first ancestor that is not
     /// a shell.
     static func agentProcess(environment: [String: String]) -> (pid: Int, tty: String) {
-        let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
-        var agent = procInfo(getppid())
-        while let p = agent, shells.contains(p.comm), p.ppid > 1 { agent = procInfo(p.ppid) }
+        let agent = ProcessTree.firstNonShell(from: getppid())
         var pid = Int(agent?.pid ?? 0)
         if let override = environment["BELLHOP_PID"], let p = Int(override) { pid = p }
         var tty = ""
@@ -136,18 +135,6 @@ enum Await {
             if s != "??" { tty = s }
         }
         return (pid, tty)
-    }
-
-    private struct ProcInfo { let pid: pid_t; let ppid: pid_t; let tdev: dev_t; let comm: String }
-
-    private static func procInfo(_ pid: pid_t) -> ProcInfo? {
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-        var comm = info.kp_proc.p_comm
-        let name = withUnsafeBytes(of: &comm) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
-        return ProcInfo(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name)
     }
 
     static func connect(to path: String) -> Int32? {
