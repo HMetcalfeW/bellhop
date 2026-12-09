@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 private func row(_ id: String, cwd: String = "/Users/h/Projects/atlas", branch: String? = nil,
                  agent: String = "claude") -> AgentSession {

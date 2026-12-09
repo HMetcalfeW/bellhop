@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // A Claude session whose turn has ended but whose background agents or commands still run shows
 // as working, and turns to your turn once the last of them ends. Payloads follow Claude Code's
