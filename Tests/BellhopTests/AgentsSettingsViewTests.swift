@@ -1,0 +1,627 @@
+import AppKit
+import BellhopSupport
+import Foundation
+import SwiftUI
+import Testing
+@testable import Bellhop
+
+// The Agents pages as drawn (plan 8.3, 8.4, 8.6, 8.8 A and C to J): the demo states render at the
+// island body's size, colour sits only in dots, the groups, tabs and rows are where the grid puts
+// them, and only the rows that should be targets are. Everything runs on the demo states and inert
+// stores: no process starts and nothing reads a real home. Click targets are a stub (`stub`) because
+// wiring an `AgentsAction` into the shared settings types is not this package's.
+
+private let notch = CGSize(width: 200, height: 37)
+private let bodyWidth = Metrics.expandedWidth
+private let pageHeight = AgentsSettingsView.height
+
+/// Any one-to-one mapping will do: the view only registers frames and compares `ui.hovered`.
+private func stub(_ action: AgentsAction) -> IslandTarget { .jump("agents:\(action)") }
+private let stubTargets = AgentsTargets(map: stub)
+
+private func notchUI(hovering action: AgentsAction? = nil) -> IslandUI {
+    let ui = IslandUI()
+    ui.notch = notch
+    ui.mode = .expanded
+    ui.hovered = action.map(stub)
+    return ui
+}
+
+// MARK: - Rendering
+
+/// A page as the snapshots draw it: inside the island frame, under the notch band.
+@MainActor private func render(_ model: AgentsSettingsModel, route: AgentsRoute = .home, hover: AgentsAction? = nil,
+                               scrollsToEnd: Bool = false, snapshotOffset: CGFloat = 0) throws -> Shot {
+    let ui = notchUI(hovering: hover)
+    let view = SettingsIslandFrame(ui: ui, route: .main, pageHeight: pageHeight) {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: notch.height)
+            AgentsSettingsView(model: model, ui: ui, route: route, targets: stubTargets, scrollsToEnd: scrollsToEnd,
+                               snapshotOffset: snapshotOffset)
+                .frame(height: pageHeight)
+        }
+    }
+    .environment(\.bellhopSnapshot, true)
+    .environment(\.colorScheme, .dark)
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = 1
+    return Shot(try #require(renderer.cgImage, "the page did not render"))
+}
+
+@MainActor private var shotCache: [String: Shot] = [:]
+
+/// Each demo state is rendered once for the whole run.
+@MainActor private func shot(_ state: AgentsDemoState) throws -> Shot {
+    if let cached = shotCache[state.rawValue] { return cached }
+    let made = try render(.demo(state), route: state.route ?? .home, scrollsToEnd: state.scrollsToEnd)
+    shotCache[state.rawValue] = made
+    return made
+}
+
+/// One row view on its own, 560 wide with the group's 10 pt inset: content from x 20 to 540.
+@MainActor private func rowShot(_ row: some View) throws -> Shot {
+    let view = row.padding(.horizontal, SettingsGrid.inset)
+        .frame(width: bodyWidth, height: 32)
+        .background(Color.black)
+        .environment(\.bellhopSnapshot, true)
+        .environment(\.colorScheme, .dark)
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = 1
+    return Shot(try #require(renderer.cgImage, "the row did not render"))
+}
+
+/// The coloured pixels of a render, grouped into the dots they belong to.
+private func dots(in px: Shot) -> [CGRect] {
+    let found = px.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(px.width), height: CGFloat(px.height)), over: 24)
+    var boxes: [CGRect] = []
+    for point in found {
+        let cell = CGRect(x: point.x, y: point.y, width: 0, height: 0)
+        if let index = boxes.firstIndex(where: { $0.insetBy(dx: -3, dy: -3).contains(point) }) {
+            boxes[index] = boxes[index].union(cell)
+        } else {
+            boxes.append(cell)
+        }
+    }
+    return boxes
+}
+
+// MARK: - Live hosting, for click targets
+
+/// What a live page registers: every target frame and the list's visible region.
+private final class LiveProbe {
+    var targets: [TargetFrame] = []
+    var region: CGRect?
+
+    func frame(_ action: AgentsAction) -> CGRect? { targets.first { $0.target == stub(action) }?.rect }
+
+    /// The registered actions among `candidates`, top to bottom.
+    func actions(among candidates: [AgentsAction]) -> [AgentsAction] {
+        candidates.compactMap { action in frame(action).map { (action, $0.minY) } }
+            .sorted { $0.1 < $1.1 }.map(\.0)
+    }
+}
+
+/// The page laid out live (a ScrollView, a lazy list), where targets and the list region register.
+@MainActor private func live(_ model: AgentsSettingsModel, route: AgentsRoute = .home,
+                             expectsTargets: Bool = true) -> LiveProbe {
+    let probe = LiveProbe()
+    let ui = notchUI()
+    let size = CGSize(width: bodyWidth, height: notch.height + pageHeight)
+    let view = VStack(spacing: 0) {
+        Color.clear.frame(height: notch.height)
+        AgentsSettingsView(model: model, ui: ui, route: route, targets: stubTargets).frame(height: pageHeight)
+    }
+    .frame(width: size.width, height: size.height, alignment: .top)
+    .coordinateSpace(name: IslandSpace.name)
+    .environment(\.colorScheme, .dark)
+    .onPreferenceChange(TargetFramesKey.self) { probe.targets = $0 }
+    .onPreferenceChange(ListRegionKey.self) { probe.region = $0 }
+    let host = NSHostingView(rootView: view)
+    host.frame = CGRect(origin: .zero, size: size)
+    let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    window.contentView = host
+    host.layoutSubtreeIfNeeded()
+    let deadline = Date().addingTimeInterval(3)
+    while probe.region == nil || (expectsTargets && probe.targets.isEmpty), Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    // One more turn so everything registered in the same pass has arrived.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    return probe
+}
+
+private let pageTop = notch.height + SettingsMetrics.pageInset
+/// The list starts under the 28 pt segmented control and an 8 pt gap.
+private let listTop = pageTop + SettingsMetrics.tabRowHeight + SettingsMetrics.sectionGap
+private let bottom = notch.height + pageHeight
+
+private func model(claude readings: [HarnessReading], files: [HarnessFile] = []) -> AgentsSettingsModel {
+    let snapshot = HarnessSnapshot(harness: .claude, version: "sha256:test", files: files, readings: readings)
+    return AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(snapshot)]), home: "/Users/you")
+}
+
+private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) -> HarnessReading {
+    HarnessReading(id: id, instance: instance, value: value, origin: .user,
+                   layers: [HarnessLayerValue(layer: .user, value: value)])
+}
+
+// MARK: - Size, groups and the grid
+
+@MainActor @Suite struct AgentsSettingsViewRenderTests {
+    init() { _ = TestEnv.support }
+    private let ear = Metrics.ear(.expanded)
+
+    @Test(arguments: AgentsDemoState.allCases.filter { $0.route != nil })
+    func everyAgentsShotRendersAtTheIslandBodySize(state: AgentsDemoState) throws {
+        let px = try shot(state)
+        #expect(CGFloat(px.width) == bodyWidth + 2 * ear, "\(state)")
+        #expect(CGFloat(px.height) == notch.height + SettingsLayout.full, "\(state)")
+        #expect(pageHeight == 488)
+    }
+
+    @Test func theFolderGroupIsFillRaisedFromX10To550AndBlackOutsideIt() throws {
+        let px = try shot(.claude)
+        let y = listTop + 16
+        #expect(px.isColour(ear + 12, y, Theme.fillRaisedHex) && px.isColour(ear + 548, y, Theme.fillRaisedHex))
+        #expect(px.isColour(ear + 8, y, "000000") && px.isColour(ear + 552, y, "000000"), "black outside the group")
+        #expect(px.isColour(ear + 500, listTop - 2, "000000"), "the list starts at y 44")
+        #expect(px.isColour(ear + 500, listTop + 2, Theme.fillRaisedHex))
+        #expect(px.isColour(ear + 500, listTop + 30, Theme.fillRaisedHex), "a 32 pt row")
+        #expect(px.isColour(ear + 500, listTop + 34, "000000"), "then the footer's black")
+    }
+
+    @Test func theSegmentedControlIsAt8To36AndTheShownAgentIsTheSelectedSegment() throws {
+        let px = try shot(.claude)
+        let mid = pageTop + 14
+        #expect(px.isColour(ear + 240, mid, Theme.fillControlHex), "Claude Code is selected: fillControl")
+        #expect(px.isColour(ear + 500, mid, Theme.fillRaisedHex), "Codex is not: the track")
+        #expect(px.isColour(ear + 240, pageTop - 1, "000000") && px.isColour(ear + 240, pageTop + 1, Theme.fillRaisedHex),
+                "the track begins at y 8")
+        #expect(px.isColour(ear + 240, pageTop + 27, Theme.fillRaisedHex) && px.isColour(ear + 240, pageTop + 29, "000000"),
+                "and is 28 tall")
+
+        let codex = try shot(.codex)
+        #expect(codex.isColour(ear + 240, mid, Theme.fillRaisedHex) && codex.isColour(ear + 500, mid, Theme.fillControlHex))
+    }
+
+    @Test func switchingTheTabMovesTheSelectionAndRefreshesNothingOnAnInertStore() throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let before = try render(agents)
+        #expect(agents.perform(.tab(.codex)) == nil)
+        let after = try render(agents)
+        let mid = pageTop + 14
+        #expect(before.isColour(ear + 240, mid, Theme.fillControlHex) && after.isColour(ear + 500, mid, Theme.fillControlHex))
+        let kept = try #require(agents.store.last[.codex])
+        #expect(agents.store.load(.codex) == .loaded(kept), "the demo store is untouched")
+    }
+
+    @Test func aHighlightedRowIsLitAndAnUnlitOneIsNot() throws {
+        let y = listTop + 16
+        let plain = try render(.demo(.claude))
+        let lit = try render(.demo(.claude), hover: .openFolder)
+        #expect(plain.isColour(ear + 250, y, Theme.fillRaisedHex))
+        #expect(!lit.isColour(ear + 250, y, Theme.fillRaisedHex), "the keyboard's or pointer's highlight fills the row")
+        #expect(lit.isColour(ear + 8, y, "000000"), "and stops at the group's edge")
+    }
+
+    @Test func theFolderRowEndsInAChevronAndAnInformationRowDoesNot() throws {
+        let px = try shot(.claude)
+        let chevron = CGRect(x: ear + 531, y: listTop + 8, width: 9, height: 16)
+        #expect(px.brightest(in: chevron) > 60, "the Folder row opens a page")
+        let info = try rowShot(AgentsValueRow(label: "Model", value: "Fable", ui: notchUI(), targets: stubTargets))
+        #expect(info.brightest(in: CGRect(x: 541, y: 4, width: 9, height: 24)) < 60, "nothing past x 540 on a plain row")
+    }
+}
+
+// MARK: - Colour only in dots
+
+@MainActor @Suite struct AgentsSettingsViewHueTests {
+    init() { _ = TestEnv.support }
+    private let ear = Metrics.ear(.expanded)
+
+    @Test(arguments: [AgentsDemoState.claude, .codex, .project, .managed, .long, .loading, .end, .folder, .list])
+    func aPageWithNothingToWarnAboutHasNoHueAtAll(state: AgentsDemoState) throws {
+        let px = try shot(state)
+        #expect(dots(in: px).isEmpty, "\(state): \(dots(in: px).prefix(3))")
+    }
+
+    @Test(arguments: [(AgentsDemoState.failed, Phase.error.tintHex), (.invalid, Phase.error.tintHex),
+                      (.failedStale, Phase.error.tintHex), (.noCodex, Phase.attention.tintHex)])
+    func aReadFailureHasExactlyOneDotWhoseColourIsItsSeverity(state: AgentsDemoState, hex: String) throws {
+        let px = try shot(state)
+        let found = dots(in: px)
+        try #require(found.count == 1, "\(state): \(found)")
+        let dot = found[0]
+        #expect(dot.width <= 7 && dot.height <= 7, "one 6 pt dot, not a block: \(dot)")
+        #expect(px.isColour(dot.midX, dot.midY, hex, tolerance: 8), "\(state)")
+        #expect(dot.minX < ear + 30, "at the status line's left, x 20")
+    }
+
+    @Test func theTopOfTheNoPromptPageHasNoDotBecausePermissionsAreBelowTheFold() throws {
+        #expect(dots(in: try shot(.noPrompt)).isEmpty)
+    }
+
+    @Test func aNoPromptModeLightsOneAmberDotPerWarningRowAndNothingElse() throws {
+        // Permissions are under the fold at the top of the page: a snapshot scrolls to them.
+        let px = try render(.demo(.noPrompt), snapshotOffset: 250)
+        let found = dots(in: px)
+        #expect(found.count == 2, "Ask before acting and Sandbox: \(found)")
+        for dot in found {
+            #expect(dot.width <= 7 && dot.height <= 7, "\(dot)")
+            #expect(px.isColour(dot.midX, dot.midY, Phase.attention.tintHex, tolerance: 8), "\(dot)")
+            #expect(dot.minX > ear + 300, "the dot sits before the value, not before the label: \(dot)")
+        }
+    }
+
+    @Test func aWarningRowDrawsADotBeforeItsValueAndAnOrdinaryRowDoesNot() throws {
+        let dotted = try rowShot(AgentsValueRow(label: "Sandbox", value: "Full access", warning: .fullAccess,
+                                                ui: notchUI(), targets: stubTargets))
+        let plain = try rowShot(AgentsValueRow(label: "Sandbox", value: "Full access",
+                                               ui: notchUI(), targets: stubTargets))
+        #expect(dots(in: dotted).count == 1)
+        #expect(dots(in: plain).isEmpty)
+        let dot = try #require(dots(in: dotted).first)
+        #expect(dot.maxX < 540 - 60, "left of the value, which is right-aligned and about 70 pt wide")
+    }
+
+    @Test func aLockedRowShowsItsLockInGreyAndItsOriginWithoutHue() throws {
+        let row = try #require(AgentsSettingsModel.demo(.managed).groups.flatMap(\.rows).first { $0.locked })
+        #expect(row.origin == "Managed" && row.action == nil)
+        let px = try rowShot(AgentsRowView(row: row, place: .only, ui: notchUI(), targets: stubTargets))
+        #expect(dots(in: px).isEmpty)
+    }
+}
+
+// MARK: - Rows
+
+@MainActor @Suite struct AgentsSettingsViewRowTests {
+    init() { _ = TestEnv.support }
+
+    private func lit(_ px: Shot, columns: ClosedRange<Int>) -> Bool {
+        columns.contains { px.brightest(in: CGRect(x: $0, y: 4, width: 1, height: 24)) > 50 }
+    }
+
+    @Test func aLockIsDrawnAfterTheValueAndTheValueMovesLeftOfIt() throws {
+        let ui = notchUI()
+        let free = try rowShot(AgentsValueRow(label: "Web search", value: "MMMM", ui: ui, targets: stubTargets))
+        let locked = try rowShot(AgentsValueRow(label: "Web search", value: "MMMM", locked: true, ui: ui, targets: stubTargets))
+        #expect(lit(free, columns: 526...529), "the value runs to x 540")
+        #expect(!lit(locked, columns: 527...530), "a gap before the lock")
+        #expect(lit(locked, columns: 533...539), "the lock ends at x 540")
+    }
+
+    @Test func aChevronRowEndsAtX540WithTheValueEightPointsBeforeIt() throws {
+        let ui = notchUI()
+        let plain = try rowShot(AgentsValueRow(label: "Folder", value: "MMMM", ui: ui, targets: stubTargets))
+        let chevron = try rowShot(AgentsValueRow(label: "Folder", value: "MMMM", chevron: true, ui: ui, targets: stubTargets))
+        #expect(lit(plain, columns: 536...539))
+        #expect(!lit(chevron, columns: 528...531), "the value stops short of the chevron")
+        #expect(lit(chevron, columns: 534...539), "a chevron ends the row")
+    }
+
+    @Test func theLabelKeepsAtLeast160PointsAndALongValueIsCutInTheMiddle() throws {
+        let long = String(repeating: "M", count: 60)
+        let px = try rowShot(AgentsValueRow(label: "Model", value: long, ui: notchUI(), targets: stubTargets))
+        #expect(!lit(px, columns: 80...176), "the label's 160 pt are its own")
+        #expect(lit(px, columns: 200...530), "the value takes the rest")
+        #expect(px.brightest(in: CGRect(x: 541, y: 4, width: 9, height: 24)) < 60, "and stops at x 540")
+    }
+
+    @Test func theOriginIsDrawnAfterTheValueAtTertiaryWeight() throws {
+        let ui = notchUI()
+        let bare = try rowShot(AgentsValueRow(label: "Model", value: "Fable", ui: ui, targets: stubTargets))
+        let sourced = try rowShot(AgentsValueRow(label: "Model", value: "Fable", origin: "settings.json", ui: ui,
+                                                 targets: stubTargets))
+        let end = CGRect(x: 470, y: 4, width: 70, height: 24)
+        #expect(sourced.brightest(in: end) > 60, "the origin ends the row")
+        #expect(sourced.brightest(in: end) < bare.brightest(in: end), "11 pt tertiary, dimmer than the value that ends a bare row")
+        #expect(bare.brightest(in: CGRect(x: 380, y: 4, width: 60, height: 24)) < 60, "nothing there without an origin")
+    }
+
+    @Test func anUnsetValueIsDrawnDimmerThanASetOne() throws {
+        let ui = notchUI()
+        let set = try rowShot(AgentsValueRow(label: "Fast mode", value: "On", ui: ui, targets: stubTargets))
+        let unset = try rowShot(AgentsValueRow(label: "Fast mode", value: "On", unset: true, ui: ui, targets: stubTargets))
+        let box = CGRect(x: 500, y: 4, width: 40, height: 24)
+        #expect(set.brightest(in: box) > unset.brightest(in: box))
+        #expect(unset.brightest(in: box) > 60, "still readable")
+    }
+
+    @Test func aLongFolderRowKeepsItsValueWithinTheRow() throws {
+        let px = try shot(.long)
+        let ear = Metrics.ear(.expanded)
+        #expect(px.brightest(in: CGRect(x: ear + 552, y: listTop, width: 6, height: 40)) < 20, "nothing past the group's edge")
+        #expect(AgentsSettingsModel.demo(.long).folderValue.count <= AgentsSettingsModel.folderLimit)
+    }
+}
+
+// MARK: - The failure and loading states
+
+@MainActor @Suite struct AgentsSettingsViewStateTests {
+    init() { _ = TestEnv.support }
+    private let ear = Metrics.ear(.expanded)
+
+    @Test func loadingShowsTheFolderRowAndOneQuietLineAndNoGroups() throws {
+        let px = try shot(.loading)
+        let line = CGRect(x: ear + 20, y: listTop + 40, width: 300, height: 30)
+        #expect(px.brightest(in: line) > 60, "Reading Codex's settings…")
+        #expect(px.isColour(ear + 500, listTop + 48 + 60, "000000"), "nothing below it")
+        #expect(AgentsSettingsModel.demo(.loading).readingText == "Reading Codex's settings…")
+        #expect(AgentsSettingsModel().readingText == "Reading Claude Code's settings…")
+    }
+
+    @Test func aFailureWithNothingCachedShowsAStatusLineAndAButtonOnBlack() throws {
+        let px = try shot(.failed)
+        // The button on black is a 28 pt raised pill at x 10, under the status line.
+        let button = CGRect(x: ear + 10, y: listTop + 32 + 8, width: 120, height: 80)
+        let raised = px.brightness(in: button).filter { $0 > 20 && $0 < 40 }
+        #expect(raised.count > 28 * 40, "a fillRaised button, not a group")
+        #expect(px.isColour(ear + 500, listTop + 100, "000000"), "no group under it")
+        #expect(px.brightest(in: CGRect(x: ear + 20, y: listTop + 36, width: 300, height: 20)) > 100, "the status words")
+    }
+
+    @Test func aFailureOverACachedReadKeepsTheGroupsUnderTheStatusLine() throws {
+        let px = try shot(.failedStale)
+        let groups = AgentsSettingsModel.demo(.failedStale).groups
+        #expect(!groups.isEmpty && AgentsSettingsModel.demo(.failedStale).pageState != .loaded)
+        // Below the button the first headed group still draws its rows on fillRaised.
+        let rows = px.brightness(in: CGRect(x: ear + 12, y: listTop + 120, width: 6, height: 300))
+        #expect(rows.filter { $0 > 20 && $0 < 40 }.count > 600, "groups are drawn under the status")
+    }
+
+    @Test func theFolderFooterSitsUnderTheFolderRowAboveTheStatusLineOfAStaleRead() throws {
+        let stale = try shot(.failedStale), failed = try shot(.failed)
+        // The footer runs to about x 386; the short status line of a failed Codex read stops by x 160.
+        let under = CGRect(x: ear + 260, y: listTop + 32 + 6, width: 120, height: 14)
+        #expect(stale.brightest(in: under) > 60, "Changes are saved to your own settings…")
+        let staleDot = try #require(dots(in: stale).first), failedDot = try #require(dots(in: failed).first)
+        #expect(staleDot.midY > failedDot.midY + 15, "the status line comes after that footer")
+        #expect(failed.brightest(in: under) < 60, "with nothing read there is no footer about changes")
+    }
+
+    @Test func theEndOfTheListShowsTheFooterAndTheSixteenPointFootAndNotTheStart() throws {
+        let end = try shot(.end)
+        let start = try shot(.claude)
+        let folderValue = CGRect(x: ear + 420, y: listTop + 8, width: 100, height: 16)
+        #expect(start.brightest(in: folderValue) > 100, "from the top the Folder row's value is there")
+        #expect(end.brightest(in: folderValue) < 60, "scrolled past the Folder row")
+        #expect(end.brightest(in: CGRect(x: ear + 20, y: bottom - 16 - 44, width: 520, height: 40)) > 60, "the footer")
+        #expect(end.brightest(in: CGRect(x: ear, y: bottom - 14, width: 560, height: 12)) < 5, "a 16 pt foot under it")
+    }
+
+    @Test func aRowThatIsOnlyInformationHasNoTargetAndNeitherDoesALockedOne() throws {
+        let agents = AgentsSettingsModel.demo(.managed)
+        let rows = agents.groups.flatMap(\.rows)
+        let locked = try #require(rows.first { $0.locked })
+        #expect(locked.action == nil && locked.warning == nil)
+        #expect(rows.contains { $0.action == nil && !$0.locked }, "and information rows exist")
+        #expect(!agents.keyRows(for: .home).contains { action in
+            if case .open(let id) = action { id == locked.id } else { false }
+        })
+    }
+}
+
+// MARK: - Folder and list pages
+
+@MainActor @Suite struct AgentsSettingsViewPagesTests {
+    init() { _ = TestEnv.support }
+    private let ear = Metrics.ear(.expanded)
+
+    private func rowY(_ index: Int) -> CGFloat { pageTop + 32 * CGFloat(index) + 16 }
+
+    @Test func theFolderPageTicksOnlyTheChosenFolderInTheMarkColumn() throws {
+        let agents = AgentsSettingsModel.demo(.folder)
+        let rows = agents.folderRows
+        let chosen = try #require(rows.firstIndex { $0.selected })
+        #expect(rows.count == 4 && chosen == 2)
+        let px = try shot(.folder)
+        for index in rows.indices {
+            let tick = px.brightest(in: CGRect(x: ear + 22, y: rowY(index) - 5, width: 12, height: 10))
+            #expect((tick > 150) == (index == chosen), "row \(index): brightest \(tick)")
+        }
+    }
+
+    @Test func theFolderPageIsOneGroupWithItsTextAtX44AndItsFooterBelow() throws {
+        let px = try shot(.folder)
+        let rows = AgentsSettingsModel.demo(.folder).folderRows.count
+        let end = pageTop + 32 * CGFloat(rows)
+        #expect(px.isColour(ear + 500, rowY(0), Theme.fillRaisedHex) && px.isColour(ear + 500, end - 2, Theme.fillRaisedHex))
+        #expect(px.isColour(ear + 500, end + 2, "000000"), "one group of 32 pt rows")
+        #expect(px.brightest(in: CGRect(x: ear + 44, y: rowY(0) - 6, width: 80, height: 12)) > 150, "Your defaults at x 44")
+        #expect(px.brightest(in: CGRect(x: ear + 20, y: end + 6, width: 300, height: 30)) > 60, "the footer")
+        #expect(px.isColour(ear + 8, rowY(1), "000000") && px.isColour(ear + 12, rowY(1), Theme.fillRaisedHex))
+    }
+
+    @Test func aLongFolderIsCutToTheRowAndStaysInsideTheGroup() throws {
+        let agents = AgentsSettingsModel.demo(.long)
+        let folders = AgentsSettingsModel.demo(.folder).folderRows
+        #expect(folders.contains { $0.title.contains("…") }, "the long folder is cut in the middle")
+        #expect(agents.folderRows.allSatisfy { $0.title.count <= AgentsSettingsModel.folderLimit })
+    }
+
+    @Test func theListPageDrawsOneGroupOfRowsAndNoSegmentedControl() throws {
+        let px = try shot(.list)
+        let agents = AgentsSettingsModel.demo(.list)
+        let page = try #require(agents.listPage(HarnessRowID("claude.plugins")))
+        #expect(page.items.count == 11)
+        let end = pageTop + 32 * CGFloat(page.items.count)
+        #expect(px.isColour(ear + 500, pageTop + 2, Theme.fillRaisedHex), "the group starts at y 8, there is no tab row")
+        #expect(px.isColour(ear + 500, end - 2, Theme.fillRaisedHex) && px.isColour(ear + 500, end + 4, "000000"))
+        // On and Off are drawn at the right of each row, in secondary.
+        for index in page.items.indices {
+            #expect(px.brightest(in: CGRect(x: ear + 500, y: rowY(index) - 8, width: 40, height: 16)) > 100, "row \(index)")
+        }
+    }
+
+    @Test func aListWithAFooterDrawsItAndOneWithoutDoesNot() throws {
+        let effort = model(claude: [user("claude.effortAll", .string("high"))])
+        let folders = model(claude: [user("claude.extraFolders", .list(["/Users/you/notes"]))])
+        let withFooter = try render(effort, route: .list(HarnessRowID("claude.effortAll")))
+        let without = try render(folders, route: .list(HarnessRowID("claude.extraFolders")))
+        #expect(effort.listPage(HarnessRowID("claude.effortAll"))?.footer
+                == "Claude Code ignores this for current models. Effort is set per model.")
+        #expect(folders.listPage(HarnessRowID("claude.extraFolders"))?.footer == nil)
+        let under = CGRect(x: ear + 20, y: pageTop + 32 + 6, width: 520, height: 40)
+        #expect(withFooter.brightest(in: under) > 60)
+        #expect(without.brightest(in: under) < 5)
+    }
+
+    @Test func aListThatIsGoneShowsNoneOnBlackAndNoGroup() throws {
+        // The Codex tab has no Claude Plugins list: the page the route names does not exist.
+        let agents = AgentsSettingsModel.demo(.codex)
+        #expect(agents.listPage(HarnessRowID("claude.plugins")) == nil)
+        let px = try render(agents, route: .list(HarnessRowID("claude.plugins")))
+        #expect(px.isColour(ear + 500, rowY(0), "000000"), "no group")
+        #expect(px.brightest(in: CGRect(x: ear + 20, y: rowY(0) - 8, width: 60, height: 16)) > 60, "None")
+    }
+
+    @Test func aListedItemTooLongForItsRowIsCutWithinTheGroup() throws {
+        let rule = "Bash(" + String(repeating: "m", count: 140) + " *)"
+        let agents = model(claude: [user("claude.extraFolders", .list([rule, "/short"]))])
+        let px = try render(agents, route: .list(HarnessRowID("claude.extraFolders")))
+        #expect(px.brightest(in: CGRect(x: ear + 552, y: pageTop, width: 6, height: 70)) < 20)
+        #expect(px.brightest(in: CGRect(x: ear + 20, y: rowY(0) - 8, width: 500, height: 16)) > 100)
+    }
+}
+
+// MARK: - Click targets
+
+@MainActor @Suite struct AgentsSettingsViewTargetTests {
+    init() { _ = TestEnv.support }
+
+    private func candidates(_ agents: AgentsSettingsModel, _ route: AgentsRoute = .home) -> [AgentsAction] {
+        agents.keyRows(for: route) + [.tab(.claude), .tab(.codex), .retry]
+    }
+
+    @Test func theFolderRowIsAFullWidthThirtyTwoPointTargetAtY44() throws {
+        let probe = live(.demo(.claude))
+        let folder = try #require(probe.frame(.openFolder))
+        #expect(folder == CGRect(x: 10, y: listTop, width: 540, height: 32), "\(folder)")
+    }
+
+    @Test func theTwoSegmentsAreTwentyEightPointTargetsAtY8AboveTheList() throws {
+        let probe = live(.demo(.claude))
+        let claude = try #require(probe.frame(.tab(.claude))), codex = try #require(probe.frame(.tab(.codex)))
+        #expect(claude.minY == pageTop && claude.height == 28 && codex.minY == pageTop && codex.height == 28)
+        #expect(claude.minX == 12 && codex.maxX == 548 && abs(claude.width - codex.width) < 1)
+        let region = try #require(probe.region)
+        #expect(region.minY == listTop && region.maxY == bottom, "the list runs from y 44 to the island's foot: \(region)")
+        #expect(!region.contains(CGPoint(x: claude.midX, y: claude.midY)), "a segment is not a row of the list")
+        #expect(region.minX == 10 && region.maxX == 550)
+    }
+
+    @Test func onlyTheRowsTheKeysReachAreTargetsAndInTheModelsOrder() throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let probe = live(agents)
+        let keys = agents.keyRows(for: .home)
+        let registered = probe.actions(among: keys)
+        #expect(registered.first == .openFolder, "the Folder row leads")
+        #expect(registered == Array(keys.prefix(registered.count)),
+                "information rows register nothing, so what is laid out is the front of the key order")
+    }
+
+    @Test func aRowBelowTheFoldIsNotLaidOutSoItHasNoGeometryButKeysStillReachIt() throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let probe = live(agents)
+        let keys = agents.keyRows(for: .home)
+        #expect(keys.last == .reveal(.claude))
+        #expect(probe.frame(.reveal(.claude)) == nil, "the list is lazy: the last row is not laid out")
+    }
+
+    @Test func aListRowIsInListAndASegmentIsNot() {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let id = HarnessRowID("claude.plugins")
+        for action in [AgentsAction.openFolder, .pickFolder(nil), .open(id), .reveal(.claude)] {
+            #expect(action.inList && action.isRow, "\(action)")
+        }
+        for action in [AgentsAction.tab(.claude), .tab(.codex), .retry] {
+            #expect(!action.inList && !action.isRow, "\(action)")
+        }
+        #expect(agents.keyRows(for: .home).allSatisfy { $0.inList }, "every key row is a row of the scrolling list")
+    }
+
+    @Test func loadingRegistersOnlyTheTabsAndTheFolderRow() throws {
+        let probe = live(.demo(.loading))
+        #expect(probe.targets.count == 3, "\(probe.targets.map(\.target))")
+        #expect(probe.frame(.retry) == nil && probe.frame(.openFolder) != nil)
+        let inert = live(AgentsSettingsModel())
+        #expect(inert.targets.count == 3, "an inert store reads as loading")
+    }
+
+    @Test func aFailureWithNothingCachedOffersTryAgainAsAButtonOnBlackAndNoRows() throws {
+        let probe = live(.demo(.failed))
+        let retry = try #require(probe.frame(.retry))
+        #expect(retry.minX == 10 && retry.height == 28, "\(retry)")
+        #expect(retry.minY > listTop + 32, "under the Folder row and the status line")
+        #expect(probe.targets.count == 4, "two segments, the Folder row and Try Again: \(probe.targets.map(\.target))")
+        let invalid = live(.demo(.invalid))
+        #expect(invalid.frame(.retry) != nil && invalid.targets.count == 4)
+        let none = live(.demo(.noCodex))
+        #expect(none.frame(.retry) != nil, "Codex not installed can still be tried again")
+    }
+
+    @Test func aFailureOverACachedReadPutsTryAgainUnderTheFolderRowInsideTheScrollingList() throws {
+        let agents = AgentsSettingsModel.demo(.failedStale)
+        let probe = live(agents)
+        let folder = try #require(probe.frame(.openFolder)), retry = try #require(probe.frame(.retry))
+        #expect(folder.maxY <= retry.minY)
+        for row in probe.actions(among: agents.keyRows(for: .home)).dropFirst() {
+            #expect(try #require(probe.frame(row)).minY > retry.maxY, "\(row) is under the button")
+        }
+        let region = try #require(probe.region)
+        #expect(region.contains(CGPoint(x: retry.midX, y: retry.midY)), "Try Again scrolls with the list")
+    }
+
+    @Test func aLoadedPageOffersNoTryAgain() {
+        for state in [AgentsDemoState.claude, .codex, .project, .managed, .noPrompt, .long] {
+            #expect(live(.demo(state)).frame(.retry) == nil, "\(state)")
+        }
+    }
+
+    @Test func theFolderPageRegistersOneFullWidthTargetPerFolderInOrder() throws {
+        let agents = AgentsSettingsModel.demo(.folder)
+        let probe = live(agents, route: .folder)
+        let rows = agents.folderRows
+        #expect(probe.targets.count == rows.count)
+        for (index, row) in rows.enumerated() {
+            let frame = try #require(probe.frame(.pickFolder(row.path)), "\(row.title)")
+            #expect(frame == CGRect(x: 10, y: pageTop + 32 * CGFloat(index), width: 540, height: 32), "\(frame)")
+        }
+        #expect(agents.keyRows(for: .folder) == rows.map { .pickFolder($0.path) })
+        let region = try #require(probe.region)
+        #expect(region.minY == pageTop && region.maxY == bottom)
+    }
+
+    @Test func aFolderPageWithNoLiveSessionHoldsOnlyYourDefaults() throws {
+        let agents = AgentsSettingsModel()
+        let probe = live(agents, route: .folder)
+        #expect(agents.folderRows.count == 1 && probe.targets.count == 1)
+        #expect(probe.frame(.pickFolder(nil)) != nil)
+    }
+
+    @Test func aListPageRegistersNoTargetBecauseListsAreReadOnly() throws {
+        let probe = live(.demo(.list), route: .list(HarnessRowID("claude.plugins")), expectsTargets: false)
+        #expect(probe.targets.isEmpty, "\(probe.targets.map(\.target))")
+        #expect(probe.region?.minY == pageTop)
+    }
+
+    @Test func theShownTabChoosesWhichRowsAreTargets() throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let before = live(agents).targets.count
+        agents.perform(.tab(.codex))
+        let codex = live(agents)
+        #expect(codex.frame(.open(HarnessRowID("claude.plugins"))) == nil, "a Claude list is not on the Codex tab")
+        #expect(before >= 3 && codex.targets.count >= 3)
+    }
+
+    @Test func eachActionTheViewRegistersIsOneOfTheModelsOrATabOrTryAgain() throws {
+        for state in [AgentsDemoState.claude, .codex, .project, .managed, .noPrompt, .long, .failedStale] {
+            let agents = AgentsSettingsModel.demo(state)
+            let probe = live(agents)
+            let known = candidates(agents)
+            for target in probe.targets {
+                #expect(known.contains { stub($0) == target.target }, "\(state): \(target.target)")
+            }
+        }
+    }
+}
