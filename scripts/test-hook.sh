@@ -1571,24 +1571,42 @@ sl="$(awk -F'\t' '$1=="statusLine"{print $2}' "$T/lc-claude.tsv")"
 out="$(printf '{"rate_limits":{"five_hour":{"used_percentage":12,"resets_at":1}}}' | sh -c "$sl" 2>&1)"; rc=$?
 check "program present: the status line command reads the usage on stdin and prints it" test $rc -eq 0 -a "$out" = "5h 12% used"
 
+# Runs `shell -c cmd` with the payload `producer...` prints on its stdin, merging stderr into stdout,
+# and returns the command's own exit status. A pipeline would also return the producer's status, and
+# a command that exits without reading stdin (every one here, once the program is gone) can close the
+# pipe before the producer writes: the producer then dies with SIGPIPE (141), or, when the runner
+# started the job with SIGPIPE ignored, printf fails with EPIPE (1). Which one lost the race varied
+# per run and per command, so CI failed on a single command now and then. A process substitution's
+# status never reaches this function's caller.
+feed_cmd() { local shell="$1" cmd="$2"; shift 2; "$shell" -c "$cmd" 2>&1 < <("$@" 2>/dev/null); }
+# The producer is deliberately slow, so the command has already exited and closed its stdin when the
+# payload is written: the case the old pipeline lost at random. SIGPIPE ignored is how some runners start jobs.
+race_producer() { sleep 0.3; printf '{"hook_event_name":"Stop"}'; }
+out="$(trap '' PIPE; feed_cmd bash true race_producer)"; rc=$?
+check "feed_cmd: a command that never reads stdin exits 0 even when the payload is written after it exited" test $rc -eq 0 -a -z "$out"
+out="$(trap '' PIPE; feed_cmd bash 'exit 3' race_producer)"; rc=$?
+check "feed_cmd: still returns the command's own non-zero status" test $rc -eq 3
+(trap '' PIPE; race_producer 2>/dev/null | bash -c true; exit "${PIPESTATUS[0]}") >/dev/null 2>&1; rc=$?
+check "feed_cmd: the plain pipeline it replaces does fail that way (the race is real)" test $rc -ne 0
+
 # The program is gone (brew uninstall). Every command is now a no-op: exit 0, no output, any shell.
 rm -f "$AH"
 for shell in sh bash zsh; do
   bad_runs=0
   for tsv in claude codex; do
     while IFS=$'\t' read -r ev cmd; do
-      out="$(printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev" | "$shell" -c "$cmd" 2>&1)"; rc=$?
+      out="$(feed_cmd "$shell" "$cmd" printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev")"; rc=$?
       [ $rc -eq 0 ] && [ -z "$out" ] || { bad_runs=$((bad_runs+1)); echo "    $shell $ev: rc=$rc out=$out"; }
     done < "$T/lc-$tsv.tsv"
   done
   check "program gone ($shell): all 26 commands exit 0 with no output" test $bad_runs -eq 0
 done
 while IFS=$'\t' read -r ev cmd; do
-  out="$(printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
+  out="$(feed_cmd sh "$cmd" printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev")"; rc=$?
   check "program gone: Claude $ev command exits 0, no output" test $rc -eq 0 -a -z "$out"
 done < "$T/lc-claude.tsv"
 while IFS=$'\t' read -r ev cmd; do
-  out="$(printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
+  out="$(feed_cmd sh "$cmd" printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev")"; rc=$?
   check "program gone: Codex $ev command exits 0, no output" test $rc -eq 0 -a -z "$out"
 done < "$T/lc-codex.tsv"
 check "program gone: no files were created by the hooks" test ! -e "$SPOOL/gone.json"
