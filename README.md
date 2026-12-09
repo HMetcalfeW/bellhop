@@ -497,6 +497,10 @@ Report a vulnerability privately through the repository's **Security** tab, **Re
 vulnerability**, and not in a public issue. [SECURITY.md](SECURITY.md) says what to include and
 what to expect.
 
+## Architecture
+
+The tech stack, every dependency and how the pieces fit: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
