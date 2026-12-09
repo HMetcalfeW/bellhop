@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -30,68 +31,14 @@ enum CodexInstaller {
     static var hooksURL: URL { codexHome.appendingPathComponent("hooks.json") }
     static var configURL: URL { codexHome.appendingPathComponent("config.toml") }
 
-    /// Where a CLI install lands. A GUI-launched app has no shell PATH, so these are explicit.
-    static let systemBinDirs = ["/opt/homebrew/bin", "/usr/local/bin"]
-
-    /// The first executable codex: `$BELLHOP_CODEX`, the system and home bin directories, then the
-    /// newest bundled codex of the VS Code and Cursor extensions. A copy of
-    /// `CodexLocator.resolve` in the Bellhop target (this one is a separate executable and
-    /// cannot import it); keep the two in step. The source is logged to stderr.
+    /// The first executable codex, by `CodexLocator`'s order, without the machine's own installs
+    /// when `BELLHOP_HOME` redirects the home. The source is logged to stderr.
     static func findCodex() -> URL? {
         let env = ProcessInfo.processInfo.environment
-        // A redirected BELLHOP_HOME is a sandboxed run: keep the machine's own installs out of it.
-        let system = (env["BELLHOP_HOME"] ?? "").isEmpty ? systemBinDirs : []
-        guard let found = locateCodex(environment: env, home: Installer.home, systemBinDirs: system) else { return nil }
+        guard let found = CodexLocator.resolve(environment: env, home: Installer.home,
+                                               systemBinDirs: CodexLocator.systemBinDirs(forHook: env)) else { return nil }
         FileHandle.standardError.write(Data("bellhop-hook: using codex \(found.url.path) (\(found.source))\n".utf8))
         return found.url
-    }
-
-    static func locateCodex(
-        environment: [String: String], home: URL, systemBinDirs: [String],
-        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
-    ) -> (url: URL, source: String)? {
-        if let custom = environment["BELLHOP_CODEX"], !custom.isEmpty, isExecutable(custom) {
-            return (URL(fileURLWithPath: custom), "BELLHOP_CODEX")
-        }
-        let dirs = systemBinDirs + [".local/bin", ".npm-global/bin", ".bun/bin"].map { home.appendingPathComponent($0).path }
-        for dir in dirs {
-            let path = (dir as NSString).appendingPathComponent("codex")
-            if isExecutable(path) { return (URL(fileURLWithPath: path), dir) }
-        }
-        for (name, path) in [("VS Code extension", ".vscode/extensions"), ("Cursor extension", ".cursor/extensions")] {
-            if let url = bundledCodex(in: home.appendingPathComponent(path, isDirectory: true)) { return (url, name) }
-        }
-        return nil
-    }
-
-    /// The newest `openai.chatgpt-*` extension's bundled codex, if it is executable.
-    static func bundledCodex(in extensions: URL) -> URL? {
-        let fm = FileManager.default
-        let prefix = "openai.chatgpt-"
-        let dirs = ((try? fm.contentsOfDirectory(atPath: extensions.path)) ?? [])
-            .filter { $0.hasPrefix(prefix) }
-            .sorted { versionLess(String($0.dropFirst(prefix.count)), String($1.dropFirst(prefix.count))) }
-        for dir in dirs.reversed() {
-            let bin = extensions.appendingPathComponent(dir).appendingPathComponent("bin", isDirectory: true)
-            for arch in ((try? fm.contentsOfDirectory(atPath: bin.path)) ?? []).sorted() {
-                let candidate = bin.appendingPathComponent(arch).appendingPathComponent("codex")
-                if fm.isExecutableFile(atPath: candidate.path) { return candidate }
-            }
-        }
-        return nil
-    }
-
-    /// Numeric comparison of the leading dotted number ("26.1201.41126-darwin-arm64"), name order as tiebreak.
-    static func versionLess(_ a: String, _ b: String) -> Bool {
-        func numbers(_ s: String) -> [Int] {
-            s.prefix { $0.isNumber || $0 == "." }.split(separator: ".").compactMap { Int($0) }
-        }
-        let (x, y) = (numbers(a), numbers(b))
-        for i in 0..<max(x.count, y.count) {
-            let (p, q) = (i < x.count ? x[i] : 0, i < y.count ? y[i] : 0)
-            if p != q { return p < q }
-        }
-        return a < b
     }
 
     // MARK: hooks.json
@@ -378,8 +325,7 @@ enum CodexInstaller {
         let realDefault = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path
         return codexProcesses().contains { proc in
             guard proc.started < mtime else { return false }
-            let env = processEnvironment(pid: proc.pid)
-            guard let env else { return false }
+            guard let env = ProcessTree.environment(of: proc.pid, keys: ["CODEX_HOME"]) else { return false }
             let theirs = (env["CODEX_HOME"]).flatMap { $0.isEmpty ? nil : $0 } ?? realDefault
             return resolved(theirs) == ours
         }
@@ -392,44 +338,10 @@ enum CodexInstaller {
     struct HostProcess { let pid: pid_t; let started: Date }
 
     static func codexProcesses() -> [HostProcess] {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
-        var size = 0
-        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return [] }
-        let count = size / MemoryLayout<kinfo_proc>.stride + 16
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-        size = count * MemoryLayout<kinfo_proc>.stride
-        guard sysctl(&mib, u_int(mib.count), &procs, &size, nil, 0) == 0 else { return [] }
-        return procs.prefix(size / MemoryLayout<kinfo_proc>.stride).compactMap { p in
-            var comm = p.kp_proc.p_comm
-            let name = withUnsafeBytes(of: &comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            guard name == "codex" else { return nil }
-            let t = p.kp_proc.p_un.__p_starttime
+        ProcessTree.kernelProcesses(uid: getuid()).compactMap { p in
+            guard ProcessTree.name(of: p) == "codex" else { return nil }
+            let t = p.kp_proc.p_starttime
             return HostProcess(pid: p.kp_proc.p_pid, started: Date(timeIntervalSince1970: Double(t.tv_sec) + Double(t.tv_usec) / 1e6))
         }
-    }
-
-    /// The environment of another same-user process, from KERN_PROCARGS2: argc, exec path,
-    /// NUL padding, argv, then the environment strings.
-    static func processEnvironment(pid: pid_t) -> [String: String]? {
-        var maxArgs: Int32 = 0
-        var len = MemoryLayout<Int32>.size
-        guard sysctlbyname("kern.argmax", &maxArgs, &len, nil, 0) == 0, maxArgs > 0 else { return nil }
-        var buf = [UInt8](repeating: 0, count: Int(maxArgs))
-        var size = buf.count
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        guard sysctl(&mib, u_int(mib.count), &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
-        let argc = Int(buf.withUnsafeBytes { $0.load(as: Int32.self) })
-        var strings = buf[MemoryLayout<Int32>.size..<size].split(separator: 0, omittingEmptySubsequences: false)
-            .map { String(decoding: $0, as: UTF8.self) }
-        // strings[0] is the exec path; blanks are the padding after it.
-        strings.removeFirst()
-        while strings.first == "" { strings.removeFirst() }
-        guard strings.count > argc else { return [:] }
-        var env: [String: String] = [:]
-        for s in strings.dropFirst(argc) {
-            guard let eq = s.firstIndex(of: "=") else { continue }
-            env[String(s[s.startIndex..<eq])] = String(s[s.index(after: eq)...])
-        }
-        return env
     }
 }
