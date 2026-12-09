@@ -358,18 +358,21 @@ enum Snapshot {
         return store
     }
 
-    /// Background work after the turn ended: a subagent's own test run holds its session at working
-    /// ("waiting on its own background work"), a main-thread dev server only lists its command.
+    /// Background work after the turn ended: a subagent's own test run and a main-thread CI watch hold
+    /// their rows at working; a main-thread dev server held for `AgentSession.mainShellHold` and then
+    /// only lists its command.
     static func demoBackgroundWork() -> SessionStore {
         let store = inlineStore()
         let projects = demoRoot.appendingPathComponent("Projects").path
         let now = Date().timeIntervalSince1970
+        let pids = ["b1": 41001, "b2": 41002, "b3": 41003]
+        let folders = ["b1": "drydock", "b2": "site", "b3": "docs"]
         func send(_ id: String, _ event: [String: Any], ago: Double) {
             var ev = event
             ev["session_id"] = id
-            ev["cwd"] = "\(projects)/\(id == "b1" ? "drydock" : "site")"
-            // A pid: the process check can see these shells end, so a subagent's may hold the row.
-            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "pid": id == "b1" ? 41001 : 41002], replay: true)
+            ev["cwd"] = "\(projects)/\(folders[id] ?? "site")"
+            // A pid: the process check can see these shells end, so they may hold the row.
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "pid": pids[id] ?? 0], replay: true)
         }
         send("b1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Strip the PR scripts",
                     "model": "claude-opus-5-5"], ago: 50 * 60)
@@ -387,11 +390,35 @@ enum Snapshot {
 
         send("b2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Landing page hero animation",
                     "model": "claude-sonnet-5-5"], ago: 15 * 60)
-        send("b2", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "dev1",
-                    "tool_input": ["command": "npm run dev", "run_in_background": true]], ago: 14 * 60)
-        send("b2", ["hook_event_name": "Stop", "last_assistant_message": "The dev server is running on :5173.",
-                    "background_tasks": [["id": "bx1", "type": "shell", "command": "npm run dev"]]], ago: 60)
+        send("b2", ["hook_event_name": "UserPromptSubmit", "prompt": "push it and watch CI"], ago: 14 * 60)
+        send("b2", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "ci1",
+                    "tool_input": ["command": "gh run watch 4821 --exit-status", "run_in_background": true]], ago: 3 * 60)
+        send("b2", ["hook_event_name": "Stop", "last_assistant_message": "Pushed. Watching the CI run.",
+                    "background_tasks": [["id": "bx1", "type": "shell", "command": "gh run watch 4821 --exit-status"]]], ago: 2 * 60)
+
+        send("b3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Docs site preview",
+                    "model": "claude-sonnet-5-5"], ago: 40 * 60)
+        send("b3", ["hook_event_name": "UserPromptSubmit", "prompt": "serve the docs"], ago: 35 * 60)
+        send("b3", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "dev1",
+                    "tool_input": ["command": "npm run dev", "run_in_background": true]], ago: 34 * 60)
+        send("b3", ["hook_event_name": "Stop", "last_assistant_message": "The dev server is running on :5173.",
+                    "background_tasks": [["id": "bx2", "type": "shell", "command": "npm run dev"]]], ago: 20 * 60)
+        // The dev server still runs but outlasted its hold; the tick that sees that is the housekeeping one.
+        let commands = [41001: "go test -race ./hack/...", 41002: "gh run watch 4821 --exit-status", 41003: "npm run dev"]
+        // Checked the second after its hold ran out, so its row dates "your turn" from then.
+        let ran = Date(timeIntervalSince1970: now - 20 * 60).addingTimeInterval(AgentSession.mainShellHold + 1)
+        store.prune(now: ran, alive: { _ in true }, descendants: { pid in
+            commands[Int(pid)].map {
+                [ProcessTree.Descendant(pid: pid + 100, command: demoShellWrapper($0),
+                                        started: ran.addingTimeInterval(-40 * 60))]
+            } ?? []
+        })
         return store
+    }
+
+    /// The argv Claude Code runs a Bash command under, as `ShellLiveness.claudeScript` reads it.
+    private static func demoShellWrapper(_ command: String) -> String {
+        "/bin/zsh -c source /Users/demo/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && eval '\(command)' < /dev/null"
     }
 
     /// Three sessions in long, similar folders: the label keeps each one's first component and the basename.
