@@ -19,7 +19,7 @@ enum TaskCommand {
             return report(.folder, "The selected folder is unavailable.")
         } catch TaskLaunch.Failure.prompt {
             return report(.prompt, "The prompt is invalid.")
-        } catch TaskLaunch.Failure.invalid, TaskLaunch.Failure.expired {
+        } catch TaskLaunch.Failure.invalid, TaskLaunch.Failure.expired, TaskLaunch.Failure.choice {
             return report(.request, "The launch request expired or could not be read.")
         } catch {
             return fail("The launch request expired, was already used, or could not be read.")
@@ -31,7 +31,10 @@ enum TaskCommand {
         do {
             let child = try spawn(binary, arguments: spec.arguments)
             TaskLaunch.acknowledge(.started, for: id, in: directory)
-            return wait(for: child)
+            let status = wait(for: child)
+            // The app decides on its own clock whether this was an exit right after the start.
+            if status != 0 { TaskLaunch.acknowledgeExit(status, for: id, in: directory) }
+            return status
         } catch {
             return report(.executable, "Could not start \(spec.harness.name): \(error.localizedDescription).")
         }
