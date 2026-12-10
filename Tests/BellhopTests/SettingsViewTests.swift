@@ -100,6 +100,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
          .libraryAction, .searchResult:
         true
+    case .agents(let action):
+        // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
+        action.inList || action == .retry
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .submitSearch, .openStore, .playDraft, .saveDraft,
          .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,

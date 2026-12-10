@@ -172,11 +172,11 @@ enum HookStatusLevel: Equatable {
 
 /// The colour of a root row's tile (8.1). The values live in the theme; this names which.
 enum SettingsTileKind: Equatable {
-    case sounds, phone, hooks, neutral
+    case sounds, phone, agents, hooks, neutral
 }
 
 enum RootRowKind: Equatable, CaseIterable {
-    case sounds, phone, hooks, general, about
+    case sounds, phone, agents, hooks, general, about
 }
 
 struct RootRow: Equatable {
@@ -236,12 +236,15 @@ enum SystemRows {
 
     // MARK: Root
 
-    static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up") -> [RootRow] {
+    static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up",
+                         agentsValue: String = "") -> [RootRow] {
         let hooks = hooksSummary(state)
         return [
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
                     value: state.soundsOn ? "On" : "Off", dot: nil),
             RootRow(kind: .phone, title: "Phone", symbol: "iphone", tile: .phone, value: phoneValue, dot: nil),
+            RootRow(kind: .agents, title: "Agents", symbol: "slider.horizontal.3", tile: .agents,
+                    value: agentsValue.isEmpty ? nil : agentsValue, dot: agentsValue.isEmpty ? nil : .amber),
             RootRow(kind: .hooks, title: "Hooks", symbol: "link", tile: .hooks,
                     value: hooks.text, dot: hooks.dot),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,

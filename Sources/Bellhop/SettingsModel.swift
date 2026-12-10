@@ -38,6 +38,12 @@ struct ClipWork {
         })
 }
 
+/// Where a snapshot draws the Agents list: `toEnd` from its end, else `offset` points down from its top.
+struct AgentsSnapshotScroll: Equatable {
+    var toEnd = false
+    var offset: CGFloat = 0
+}
+
 /// What the model asks the window to do. The model never touches AppKit.
 enum SettingsEffect: Equatable {
     case setOpen(Bool)       // the settings view should show / hide
@@ -194,6 +200,9 @@ final class SettingsModel {
     private(set) var shrinking = false               // the last page change made the island shorter
     @ObservationIgnored let direction = PageDirection()
     let phone: PhoneSettingsModel
+    let agents: AgentsSettingsModel
+    /// A snapshot cannot scroll: how far down the Agents list is drawn. Only `demo` sets it; a live list ignores it.
+    private(set) var agentsScroll = AgentsSnapshotScroll()
     var phoneNotifications: PhoneNotifications? {
         get { phone.notifications }
         set { phone.notifications = newValue }
@@ -227,6 +236,7 @@ final class SettingsModel {
          makeID: @escaping () -> String = { UUID().uuidString },
          now: @escaping () -> Date = Date.init,
          phone: PhoneSettingsModel = PhoneSettingsModel(),
+         agents: AgentsSettingsModel = AgentsSettingsModel(),
          liveHookAgents: @escaping () -> Set<HookAgent> = { [] },
          effect: @escaping (SettingsEffect) -> Void) {
         self.store = store
@@ -239,6 +249,7 @@ final class SettingsModel {
         self.makeID = makeID
         self.now = now
         self.phone = phone
+        self.agents = agents
         self.liveHookAgents = liveHookAgents
         self.effect = effect
     }
@@ -277,7 +288,8 @@ final class SettingsModel {
     var currentSlot: SoundSlot? {
         switch route {
         case .picker(let s), .clip(let s): s
-        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut, .about, nil: nil
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut,
+             .about, .agents, nil: nil
         }
     }
 
@@ -351,6 +363,7 @@ final class SettingsModel {
         case .phone(let action):
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
+        case .agents(let action): performAgents(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
@@ -366,6 +379,9 @@ final class SettingsModel {
             if a == .openHooks { go(.hooks) } else if route == nil { go(.root) }
             effect(.setOpen(true))
             effect(.refreshHookStatus)
+            // Settings are visible again: the root row reads fresh, and a kept Agents page reads like a new one.
+            agents.settingsDidOpen()
+            if case .agents = route { agents.pageDidOpen() }
         case .back:
             switch route {
             case .clip(let slot): go(.picker(slot))
@@ -378,6 +394,7 @@ final class SettingsModel {
                 if step == .back { go(.main) } else { perform(step) }
             case .waitingShortcut: go(.general)
             case .main, .hooks, .general, .about: go(.root)
+            case .agents(let page): go(agents.back(from: page).map(SettingsRoute.agents) ?? .root)
             case .root:
                 go(nil)
                 isShown = false
@@ -659,6 +676,7 @@ extension SettingsModel {
         case .openPage(let kind):
             guard route == .root else { return }
             go(kind.route)
+            if kind == .agents { agents.pageDidOpen() }
         case .toggleHook(let agent): toggleHook(agent)
         case .confirmHookOff(let agent):
             guard route == .hooks, confirmingHookOff == agent else { return }
@@ -754,6 +772,17 @@ extension SettingsModel {
         }
     }
 
+    /// An Agents action is valid only on the Agents page that draws its target. A page it opens is
+    /// entered through `go`, like every other route change.
+    private func performAgents(_ action: AgentsAction) {
+        guard isShown, case .agents(let page) = route else { return }
+        switch (page, action) {
+        case (.home, .tab), (.home, .openFolder), (.home, .open), (.home, .retry), (.home, .reveal), (.folder, .pickFolder): break
+        default: return
+        }
+        if let next = agents.perform(action) { go(.agents(next)) }
+    }
+
     @MainActor
     private func sendPairingTest() {
         guard let delivery = phone.queuePairingTest() else { return }
@@ -797,6 +826,7 @@ extension SettingsModel {
         case .about: [.openRepository, .quit]
         case .phone, .phonePairing, .phoneSubscription, .phoneAlerts:
             phone.keyActions(for: route).map(SettingsAction.phone)
+        case .agents(let page): agents.keyRows(for: page).map(SettingsAction.agents)
         case .picker(let slot): pickerKeyRows(slot)
         }
     }
@@ -1168,7 +1198,8 @@ enum SettingsRows {
     static func headerContext(_ route: SettingsRoute?) -> String {
         switch route {
         case .picker(let s), .clip(let s): context(s)
-        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut, .about, nil: ""
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut,
+             .about, .agents, nil: ""
         }
     }
 
@@ -1347,6 +1378,8 @@ extension SettingsModel {
     /// file, a computed waveform. Nothing is read from this Mac and nothing is ever played.
     static func demo(route: SettingsRoute = .main, tab: PickerTab = .builtin,
                      phone: PhoneSettingsModel = PhoneSettingsModel(),
+                     agents: AgentsSettingsModel = AgentsSettingsModel(),
+                     agentsScroll: AgentsSnapshotScroll = AgentsSnapshotScroll(),
                      liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
@@ -1360,8 +1393,9 @@ extension SettingsModel {
             store: store, tones: tones, player: SilentPreview(),
             search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
             libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"),
-            phone: phone, liveHookAgents: liveHookAgents, effect: { _ in })
+            phone: phone, agents: agents, liveHookAgents: liveHookAgents, effect: { _ in })
         model.isShown = true
+        model.agentsScroll = agentsScroll
         model.route = route
         model.tab = tab
         let slot = model.currentSlot

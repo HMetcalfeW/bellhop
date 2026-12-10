@@ -125,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let island = IslandController(store: store, history: history, taskUsage: usage,
                                       phoneNotifications: phoneNotifications)
+        island.harnessStore = .live()
         let pullRequests = PullRequestWatcher(store: store)
         pullRequests.enabled = Prefs.showPullRequests
         island.pullRequests = pullRequests
@@ -171,5 +172,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         approval?.server.stop()
+    }
+}
+
+extension HarnessSettingsStore {
+    /// The app's store: `bellhop-hook harness-config read` runs detached, with a 25 s timeout, and its stderr
+    /// never reaches the output the store decodes. A hook that is missing, too old to know the subcommand or
+    /// slow ends as a failed read, which the Agents page shows with Try Again; nothing here can crash.
+    static func live(binary: String = Paths.hookBinary.path) -> HarnessSettingsStore {
+        HarnessSettingsStore(binary: binary, runner: { executable, args, completion in
+            // Inherits the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude
+            // and Codex through HOME, PATH and CODEX_HOME, and reads nothing else from it.
+            Run.detached(executable, args, timeout: 25, discardStderr: true, completion: completion)
+        })
     }
 }

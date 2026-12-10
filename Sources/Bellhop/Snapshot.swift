@@ -639,7 +639,28 @@ extension Snapshot {
         for shot in PhoneSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
+        for shot in AgentsDemoState.allCases {
+            writeSettingsShot(agentsModel(shot), hover: nil, to: out.appendingPathComponent("\(shot.fileName).png"))
+        }
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
+    }
+
+    /// How far down a shot's Agents list is drawn: a snapshot cannot scroll. `.end` is drawn from its end.
+    private static func agentsOffset(_ shot: AgentsDemoState) -> CGFloat {
+        switch shot {
+        case .noPrompt: 250      // Permissions, under the model and context groups
+        case .managed: 640       // Web search, under TOOLS
+        default: 0
+        }
+    }
+
+    /// An Agents shot: the page, or the root for the one that shows its warning.
+    @MainActor private static func agentsModel(_ shot: AgentsDemoState) -> SettingsModel {
+        let model = SettingsModel.demo(
+            route: shot.route.map(SettingsRoute.agents) ?? .root, agents: AgentsSettingsModel.demo(shot),
+            agentsScroll: AgentsSnapshotScroll(toEnd: shot.scrollsToEnd, offset: agentsOffset(shot)))
+        model.updateSystem { $0 = .healthy }
+        return model
     }
 
     /// One settings page in the island's surface at its own height, over the fake menu bar.

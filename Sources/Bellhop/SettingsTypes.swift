@@ -24,6 +24,7 @@ enum SettingsRoute: Equatable {
     case about
     case picker(SoundSlot)
     case clip(SoundSlot)
+    case agents(AgentsRoute)
 
     /// How many pages deep: the root is 1. Forward is a deeper page.
     var depth: Int {
@@ -32,6 +33,11 @@ enum SettingsRoute: Equatable {
         case .main, .phone, .hooks, .general, .about: 2
         case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut: 3
         case .clip: 4
+        case .agents(let route):
+            switch route {
+            case .home: 2
+            case .folder, .list: 3
+            }
         }
     }
 
@@ -46,6 +52,7 @@ extension RootRowKind {
         switch self {
         case .sounds: .main
         case .phone: .phone
+        case .agents: .agents(.home)
         case .hooks: .hooks
         case .general: .general
         case .about: .about
@@ -65,6 +72,7 @@ enum SettingsAction: Hashable {
     // The menu.
     case openPage(RootRowKind)
     case phone(PhoneSettingsAction)
+    case agents(AgentsAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage
@@ -80,6 +88,8 @@ enum SettingsAction: Hashable {
         case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
              .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction, .searchResult:
             true
+        // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
+        case .agents(let action): action.inList || action == .retry
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
@@ -108,6 +118,7 @@ enum SettingsAction: Hashable {
              .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             true
+        case .agents(let action): action.isRow
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .confirmHookOff, .cancelHookOff, .repairHook:
@@ -120,6 +131,7 @@ enum SettingsAction: Hashable {
         switch self {
         case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
         case .phone(.setup), .phone(.subscription), .phone(.moments): true
+        case .agents(let action): action.hasChevron
         default: false
         }
     }
@@ -128,7 +140,7 @@ enum SettingsAction: Hashable {
 enum SettingsLayout {
     /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
-    static let root: CGFloat = compact + SettingsMetrics.playRowHeight
+    static let root: CGFloat = compact + 2 * SettingsMetrics.playRowHeight
     static let phonePairing: CGFloat = 256
     /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
@@ -148,7 +160,7 @@ enum SettingsLayout {
         case .general: general
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
-        case .main, .picker, .clip: full
+        case .main, .picker, .clip, .agents: full
         }
     }
 }

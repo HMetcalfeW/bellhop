@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import SwiftUI
 import Testing
@@ -216,12 +217,13 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let hookRuns = Box<[String]>([])
         let jumps = Box<[String]>([])
         let output = RecordingOutput()
+        let revealed = Box<[URL]>([])
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
 
         var model: SettingsModel { controller.settingsModel! }
         var ui: IslandUI { controller.ui }
 
-        init(wired: Bool = true) {
+        init(wired: Bool = true, harness: HarnessSettingsStore? = nil) {
             _ = TestEnv.support
             let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
             c.general = fakeGeneralControls()
@@ -237,6 +239,9 @@ private func url(_ s: String) -> URL { URL(string: s)! }
             let (menus, hookRuns) = (menus, hookRuns)
             c.presentSettingsMenu = { menus.value.append($0) }
             c.runHooks = { command, _ in hookRuns.value.append(command) }
+            let revealed = revealed
+            c.revealInFinder = { revealed.value.append($0) }
+            if let harness { c.harnessStore = harness }
             c.set(.expanded, opener: .click)
             if wired { c.wireSettings() }
         }
@@ -455,6 +460,179 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(!rig.controller.keyGoesToField(keyCode: KeyPolicy.escape))
         rig.model.setTextFocused(false)
         #expect(!rig.controller.keyGoesToField(keyCode: 0))
+    }
+
+    // MARK: Agents
+
+    /// A store that already holds a loaded Claude Code snapshot whose user file is `path`.
+    private func claudeStore(userFile path: String) -> HarnessSettingsStore {
+        let snapshot = HarnessSnapshot(harness: .claude, version: "sha256:t",
+                                       files: [HarnessFile(layer: .user, path: path, state: "ok")], readings: [])
+        return HarnessSettingsStore(demo: [.claude: .loaded(snapshot)])
+    }
+
+    @Test func theFolderChoicesAreTheDistinctFoldersOfLiveSessionsNewestFirst() {
+        let rig = Rig()
+        for (id, ts, cwd) in [("a", 1.0, "/p/a"), ("b", 3.0, "/p/b"), ("c", 2.0, "/p/a")] {
+            rig.store.ingest(agentEnvelope("SessionStart", session: id, ts: ts, cwd: cwd))
+        }
+        #expect(rig.model.agents.folderChoices == ["/p/b", "/p/a"])
+    }
+
+    @Test func settingsReadsThroughTheInstalledStoreAndEnteringAgentsForcesTheShownOne() {
+        let runner = FakeHarnessRunner()
+        let rig = Rig(harness: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: runner.runner))
+        #expect(runner.calls.isEmpty, "building the model reads nothing")
+        rig.controller.perform(.settings(.open))
+        #expect(runner.calls.map(\.args) == [["harness-config", "read", "claude"], ["harness-config", "read", "codex"]])
+        #expect(runner.calls.allSatisfy { $0.executable == "/fake/bellhop-hook" })
+        rig.controller.perform(.settings(.openPage(.agents)))
+        #expect(rig.model.route == .agents(.home))
+        #expect(runner.calls.count == 3 && runner.calls[2].args == ["harness-config", "read", "claude"])
+    }
+
+    @Test func aControllerWithNoStoreInstalledStartsNothingAndTheAgentsPageShowsItsReadingState() {
+        let rig = Rig()
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        #expect(rig.model.agents.pageState == .loading)
+        #expect(rig.model.agents.store.load(.claude) == .idle)
+    }
+
+    @Test func theKeysWalkTheAgentsPageHighlightRevealAndOpenOrGoBack() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.handle(.move(1))
+        #expect(rig.ui.hovered == .settings(.agents(.openFolder)), "the highlight is the hover")
+        #expect(rig.model.reveal == .agents(.openFolder), "a key sets the reveal")
+        rig.controller.handle(.right)
+        #expect(rig.model.route == .agents(.folder), "Right opens a chevron row")
+        rig.controller.handle(.close)
+        #expect(rig.model.route == .agents(.home), "Esc goes back one level")
+        rig.ui.hovered = nil
+        rig.controller.handle(.move(1))
+        rig.controller.handle(.activate)
+        #expect(rig.model.route == .agents(.folder), "Return performs the highlighted row")
+        rig.controller.handle(.left)
+        rig.controller.handle(.left)
+        #expect(rig.model.route == .root, "Left goes back, home to the root")
+    }
+
+    @Test func thePointerNeverSetsTheRevealAndRightDoesNothingOnARowWithoutAChevron() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.perform(.settings(.agents(.openFolder)))
+        #expect(rig.model.route == .agents(.folder) && rig.model.reveal == nil, "a click is not a key")
+        rig.controller.perform(.settings(.back))
+        rig.ui.hovered = .settings(.agents(.reveal(.claude)))
+        rig.model.highlight(.agents(.reveal(.claude)))
+        rig.controller.handle(.right)
+        #expect(rig.model.route == .agents(.home), "the reveal row has no chevron")
+    }
+
+    @Test func revealOpensFinderOnTheSnapshotsUserFileAndOnlyWhenItExists() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-agents-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("settings.json")
+        try Data("{}".utf8).write(to: file)
+        let rig = Rig(harness: claudeStore(userFile: file.path))
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.perform(.settings(.agents(.reveal(.claude))))
+        #expect(rig.revealed.value == [file])
+
+        let missing = Rig(harness: claudeStore(userFile: dir.appendingPathComponent("gone/settings.json").path))
+        missing.controller.perform(.settings(.open))
+        missing.controller.perform(.settings(.openPage(.agents)))
+        missing.controller.perform(.settings(.agents(.reveal(.claude))))
+        #expect(missing.revealed.value.isEmpty, "a path that does not exist is never shown")
+
+        let other = Rig(harness: claudeStore(userFile: dir.appendingPathComponent("notes.txt").path))
+        other.controller.perform(.settings(.open))
+        other.controller.perform(.settings(.openPage(.agents)))
+        other.controller.perform(.settings(.agents(.reveal(.claude))))
+        #expect(other.revealed.value.isEmpty, "only settings.json and config.toml")
+    }
+
+    @Test func closingTheIslandKeepsTheAgentsRouteAndTheGearComesBackToIt() {
+        let rig = Rig(harness: AgentsSettingsModel.demo(.claude).store)
+        rig.controller.perform(.settings(.open))
+        rig.controller.perform(.settings(.openPage(.agents)))
+        rig.controller.perform(.settings(.agents(.openFolder)))
+        rig.controller.set(.collapsed)
+        #expect(rig.model.route == .agents(.folder) && !rig.model.isShown)
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.perform(.settings(.open))
+        #expect(rig.model.route == .agents(.folder) && rig.ui.settingsOpen)
+    }
+}
+
+// MARK: - The live store
+
+@MainActor
+@Suite struct SettingsWiringAgentsStoreTests {
+    /// Waits for the store's loading and finishing changes, with no clock.
+    private func finish(_ store: HarnessSettingsStore, _ harness: AgentHarness) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            var changes = 0
+            store.onChange = {
+                changes += 1
+                if changes == 2 { done.resume() }
+            }
+            store.refresh(harness, cwd: nil)
+        }
+    }
+
+    private func script(_ body: String) throws -> (url: URL, dir: URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-live-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("bellhop-hook")
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return (url, dir)
+    }
+
+    @Test func aMissingHookFailsSoftlyAndThePageShowsItsReadFailure() async {
+        let store = HarnessSettingsStore.live(binary: "/nonexistent/bellhop-hook")
+        await finish(store, .claude)
+        #expect(store.load(.claude) == .failed(.other))
+        let agents = AgentsSettingsModel(store: store)
+        #expect(agents.pageState == .failed(AgentRows.failureStatus(.other, .claude)))
+        #expect(agents.groups.isEmpty)
+    }
+
+    @Test func aHookThatDoesNotKnowTheSubcommandIsAFailedReadToo() async throws {
+        let (hook, dir) = try script("exit 0")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = HarnessSettingsStore.live(binary: hook.path)
+        await finish(store, .codex)
+        #expect(store.load(.codex) == .failed(.other), "exit 0 with nothing to decode")
+    }
+
+    @Test func theLiveRunnerPassesTheArgumentsKeepsStderrOutAndDecodesTheSnapshot() async throws {
+        let snapshot = HarnessSnapshot(harness: .claude, version: "sha256:live",
+                                       readings: [HarnessReading(id: "claude.model", value: .string("fable"), origin: .user)])
+        let json = harnessJSON(snapshot)
+        let (hook, dir) = try script("echo \"$@\" > \"$0.args\"\necho noise >&2\ncat <<'EOF'\n\(json)\nEOF")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = HarnessSettingsStore.live(binary: hook.path)
+        await finish(store, .claude)
+        #expect(store.load(.claude) == .loaded(snapshot), "stderr did not reach the text the store decodes")
+        let args = try String(contentsOf: URL(fileURLWithPath: hook.path + ".args"), encoding: .utf8)
+        #expect(args == "harness-config read claude\n")
+    }
+
+    @Test func aHookExitCodeBecomesItsNamedFailure() async throws {
+        for (code, failure) in [(3, HarnessSettingsStore.Failure.unparsable), (4, .noProgram), (5, .noAnswer), (6, .unreadable)] {
+            let (hook, dir) = try script("exit \(code)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = HarnessSettingsStore.live(binary: hook.path)
+            await finish(store, .claude)
+            #expect(store.load(.claude) == .failed(failure), "exit \(code)")
+        }
     }
 }
 

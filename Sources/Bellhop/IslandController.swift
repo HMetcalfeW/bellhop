@@ -231,6 +231,11 @@ final class IslandController: NSObject {
     var settingsAction: ((SettingsAction) -> Void)?
     /// The settings state the island's settings view reads. Nil until the first gear press (or `wireSettings()`).
     private(set) var settingsModel: SettingsModel?
+    /// What the Agents page reads Claude Code's and Codex's settings through. Inert until `App` installs the
+    /// live one; set it before `wireSettings()`, which builds the page's model around it.
+    var harnessStore: HarnessSettingsStore = .inert
+    /// Shows a settings file in Finder. The Agents model has checked the path; tests replace this.
+    var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 
     /// Sound settings, the tone list and the player. Built on first use; `show()` touches them
     /// off the first frame's path. Tests replace them to keep audio out.
@@ -415,6 +420,10 @@ final class IslandController: NSObject {
                 guard let self else { return }
                 self.phoneComparisonShownAt = self.now
             }),
+            agents: AgentsSettingsModel(
+                store: harnessStore,
+                folders: { [store] in store.sessions.values.sorted { $0.updatedAt > $1.updatedAt }.map(\.cwd) },
+                reveal: { [weak self] in self?.revealInFinder($0) }),
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
