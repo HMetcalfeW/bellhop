@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 import Observation
@@ -222,6 +223,7 @@ final class SessionStore {
         if let agent = envelope["agent"] as? String { s.agent = agent }
 
         s.apply(name, ev, at: ts)
+        if replay, name == "Stop", AgentSession.agentID(ev) == nil { s.holdRestoredMainShells(stoppedAt: ts, now: clock()) }
         let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
 
         if s.cwd != oldCwd {
@@ -778,7 +780,10 @@ final class SessionStore {
         let running = Set(s.subagents.filter(\.holds).map(\.id))
         // Only announced background work makes its subagent resume; a found shell may have been foreground.
         let ended = live.filter { shell in
-            guard !kept.contains(shell.id), shell.holds, !shell.discovered, let agent = shell.agentID else { return false }
+            guard !kept.contains(shell.id), shell.holds, !shell.discovered else { return false }
+            // The main thread's own shell: Claude Code wakes the model when it exits. A restored
+            // session has no turn to wait for.
+            guard let agent = shell.agentID else { return !restored.contains(id) }
             return !running.contains(agent)
         }.map { shell -> BackgroundShell in
             var shell = shell

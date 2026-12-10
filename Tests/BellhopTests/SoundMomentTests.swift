@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 /// Hook events in, sounds out: a `SessionStore` feeding an `IslandController` whose player
 /// writes to a recording output. No panel, no audio.

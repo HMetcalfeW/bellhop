@@ -5,6 +5,7 @@
 // and hands it to the Bellhop app over a Unix socket. It never prints to
 // stdout and always exits 0, so it can't change what Claude does.
 
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -98,26 +99,7 @@ for key in ["last_assistant_message", "prompt", "message", "error"] {
 
 // MARK: Which process and terminal is this?
 
-struct Proc { let pid: pid_t; let ppid: pid_t; let tdev: dev_t; let comm: String; let started: Double }
-
-func procInfo(_ pid: pid_t) -> Proc? {
-    var info = kinfo_proc()
-    var size = MemoryLayout<kinfo_proc>.stride
-    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-    guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-    var comm = info.kp_proc.p_comm
-    let name = withUnsafeBytes(of: &comm) { raw in
-        String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
-    }
-    let start = info.kp_proc.p_starttime
-    let started = Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000
-    return Proc(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name, started: started)
-}
-
-// Claude may run the hook through a shell; the agent is the first ancestor that isn't one.
-let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
-var agent = procInfo(getppid())
-while let p = agent, shells.contains(p.comm), p.ppid > 1 { agent = procInfo(p.ppid) }
+let agent = ProcessTree.firstNonShell(from: getppid())
 
 var agentPid = agent?.pid ?? 0
 if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = Int32(override) {
@@ -126,7 +108,7 @@ if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = In
 
 // When that process started: a pid alone is reused, so Bellhop compares this before it trusts the
 // pid is still the same session. Read for the pid actually reported, override included.
-let agentStarted = agentPid > 0 ? procInfo(agentPid)?.started : nil
+let agentStarted = agentPid > 0 ? ProcessTree.entry(of: agentPid)?.started : nil
 
 var tty = ""
 if let p = agent, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {

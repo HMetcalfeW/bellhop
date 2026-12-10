@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // A Claude session whose turn has ended but whose background agents or commands still run shows
 // as working, and turns to your turn once the last of them ends. Payloads follow Claude Code's
@@ -48,6 +49,7 @@ private func process(_ command: String, started: Double, pid: Int32 = 7000) -> P
 }
 
 private let suite = "go test -race -count=1 ./hack/..."
+private let ciWatch = "gh run watch 4821 --exit-status"
 
 private let a1 = ShellLiveness.Owner(id: "a1", startedAt: nil)
 
@@ -150,24 +152,242 @@ private final class Rig {
         #expect(rig.session?.subagentActivity == "1 command running")
     }
 
-    @Test func aMainThreadDevServerEndsTheTurnWithTheUsualMoment() {
+    // MARK: The main thread's own background shell
+
+    private func watching(_ rig: Rig, stopAt: Double = 4) {
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "push and watch CI"])
+        rig.send("PreToolUse", at: 2, backgroundBash(ciWatch, id: "toolu_w"))
+        rig.send("PostToolUse", at: 3, backgroundBash(ciWatch, id: "toolu_w"))
+        rig.send("Stop", at: stopAt, ["last_assistant_message": "Watching the run.",
+                                      "background_tasks": [shellTask("b1", ciWatch)]])
+    }
+
+    @Test func aMainThreadShellHoldsTheRowAtStopAndItsExitIsOneMoment() {
+        let rig = Rig()
+        watching(rig)
+        #expect(rig.phase == .working)
+        #expect(rig.session?.subagentActivity == "A shell is running")
+        #expect(RowText.activity(rig.session!).verb == "A shell is running")
+        #expect(rig.finished == 0, "no sound while the shell runs")
+        #expect(rig.session?.shells.map(\.command) == [ciWatch], "still listed on the child line")
+        rig.running = [process(ciWatch, started: 2)]
+        rig.prune(at: 30, times: 3)
+        #expect(rig.phase == .working)
+        // The run finishes; Claude Code wakes the model, so the row waits for it rather than flashing green.
+        rig.running = []
+        rig.prune(at: 60, times: 2)
+        #expect(rig.phase == .working)
+        #expect(rig.session?.shells.isEmpty == false, "kept as ended, not listed")
+        #expect(RowText.children(rig.session!).items.isEmpty)
+        #expect(rig.finished == 0)
+        #expect(AgentSession.resumeGrace == 90)
+        rig.prune(at: 60 + 90)
+        #expect(rig.phase == .working)  // exactly the grace: not yet
+        // Nothing woke the model: one finished sound, when the grace runs out.
+        rig.prune(at: 60 + 91)
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.session?.phaseSince == at(60 + 91))
+        #expect(rig.session?.shells.isEmpty == true)
+        #expect(rig.finished == 1)
+        rig.prune(at: 400, times: 3)
+        #expect(rig.finished == 1)
+    }
+
+    @Test func aWokenModelsStopIsTheOnlySoundWhenAMainThreadShellEnds() {
+        let rig = Rig()
+        watching(rig)
+        rig.running = [process(ciWatch, started: 2)]
+        rig.prune(at: 30)
+        rig.running = []
+        rig.prune(at: 60, times: 2)
+        #expect(rig.phase == .working)
+        #expect(rig.finished == 0)
+        rig.send("PreToolUse", at: 70, ["tool_name": "Read", "tool_input": ["file_path": "/tmp/b1.output"]])
+        rig.send("Stop", at: 75, ["last_assistant_message": "CI is green."])
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.finished == 1, "the woken turn's Stop is the one sound")
+        rig.prune(at: 60 + 200, times: 3)
+        #expect(rig.finished == 1, "the grace does not sound a second time")
+        #expect(rig.session?.shells.isEmpty == true)
+    }
+
+    @Test func aRestoredRowDropsAnEndedMainThreadShellWithoutGrace() {
+        let rig = Rig()
+        rig.store.clock = { at(110) }
+        rig.send("Stop", at: 100, stop([shellTask("b1", ciWatch)]), replay: true)
+        #expect(rig.phase == .working)
+        rig.prune(at: 120, times: 2)  // it ended while Bellhop was not running
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.moves.isEmpty, "a restored row never sounds")
+    }
+
+    // MARK: A restart keeps the hold
+
+    @Test func aReplayedStopInsideTheWindowStillHoldsWithoutASound() {
+        let rig = Rig()
+        rig.store.clock = { at(100 + AgentSession.mainShellHold - 60) }
+        rig.send("Stop", at: 100, stop([shellTask("b1", ciWatch)]), replay: true)
+        #expect(rig.phase == .working)
+        #expect(rig.session?.subagentActivity == "A shell is running")
+        rig.running = [process(ciWatch, started: 50)]
+        rig.prune(at: 100 + AgentSession.mainShellHold)
+        #expect(rig.phase == .working)
+        rig.prune(at: 100 + AgentSession.mainShellHold + 1)
+        #expect(rig.phase == .yourTurn, "the hold runs out fifteen minutes after the Stop, not after the restart")
+        #expect(rig.session?.shells.count == 1)
+        #expect(rig.moves.isEmpty, "replay and a restored row never sound")
+    }
+
+    @Test func aReplayedStopPastTheWindowDoesNotHold() {
+        let rig = Rig()
+        rig.store.clock = { at(100 + AgentSession.mainShellHold + 1) }
+        rig.send("Stop", at: 100, stop([shellTask("b1", ciWatch)]), replay: true)
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.session?.shells.count == 1, "still listed")
+        rig.running = [process(ciWatch, started: 50)]
+        rig.prune(at: 100 + AgentSession.mainShellHold + 2)
+        #expect(rig.phase == .yourTurn)
+    }
+
+    // MARK: A hold that ran out stays out
+
+    @Test func aWakeUpStopDoesNotStartAnotherHoldAfterOneRanOut() {
+        let rig = Rig()
+        watching(rig)
+        rig.running = [process(ciWatch, started: 2)]
+        let late = 4 + AgentSession.mainShellHold + 1
+        rig.prune(at: late)
+        #expect(rig.phase == .yourTurn)
+        rig.send("PreToolUse", at: late + 5, ["tool_name": "Read", "tool_input": ["file_path": "/tmp/x"]])
+        rig.send("Stop", at: late + 10, stop([shellTask("b1", ciWatch)]))
+        #expect(rig.phase == .yourTurn, "the shell is still there but its hold is spent")
+        #expect(rig.session?.subagentActivity == nil)
+    }
+
+    @Test func aSnapshotMatchesThisTurnsShellBeforeAnEarlierTurnsWithTheSameCommand() {
+        let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
+        rig.send("PreToolUse", at: 2, backgroundBash(ciWatch, id: "toolu_1"))
+        rig.send("Stop", at: 3, stop([shellTask("b1", ciWatch)]))
+        rig.send("UserPromptSubmit", at: 10, ["prompt": "again"])  // retires the first
+        rig.send("PreToolUse", at: 11, backgroundBash(ciWatch, id: "toolu_2"))
+        rig.send("Stop", at: 12, stop([shellTask("b2", ciWatch)]))
+        #expect(rig.phase == .working, "the new shell is the one that just ended its turn")
+        #expect(rig.session?.shells.map(\.id) == ["b2"])
+    }
+
+    @Test func twoMainThreadShellsHoldUntilTheLastEnds() {
+        let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
+        rig.send("PreToolUse", at: 2, backgroundBash(ciWatch, id: "toolu_w"))
+        rig.send("PreToolUse", at: 3, backgroundBash(suite, id: "toolu_s"))
+        rig.send("Stop", at: 4, stop([shellTask("b1", ciWatch), shellTask("b2", suite)]))
+        #expect(rig.session?.subagentActivity == "2 shells running")
+        rig.running = [process(suite, started: 3)]  // the watch ended
+        rig.prune(at: 30, times: 2)
+        #expect(rig.phase == .working)
+        #expect(rig.session?.subagentActivity == "A shell is running")
+        #expect(rig.finished == 0)
+        rig.running = []
+        rig.prune(at: 40, times: 2)
+        #expect(rig.phase == .working, "the last one ended: the row waits for the model to wake")
+        #expect(rig.finished == 0)
+        rig.prune(at: 40 + 91)
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.finished == 1)
+    }
+
+    @Test func aMainThreadShellStopsHoldingFifteenMinutesAfterTheTurnEnded() {
+        let rig = Rig()
+        // A long turn: the limit counts from the Stop, not from when the shell started.
+        watching(rig, stopAt: 1_000)
+        rig.running = [process(ciWatch, started: 2)]
+        #expect(AgentSession.mainShellHold == 15 * 60)
+        rig.prune(at: 1_000 + AgentSession.mainShellHold)
+        #expect(rig.phase == .working)  // exactly the limit: not yet
+        let late = 1_000 + AgentSession.mainShellHold + 1
+        rig.prune(at: late)
+        #expect(rig.phase == .yourTurn, "a dev server never ends: the owner is not kept waiting")
+        #expect(rig.session?.phaseSince == at(late))
+        #expect(rig.session?.shells.map(\.command) == [ciWatch], "the shell stays listed")
+        #expect(rig.session?.subagentActivity == nil)
+        #expect(rig.finished == 1, "the turn's finished moment, once")
+        rig.prune(at: late + 60, times: 3)
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.finished == 1)
+        rig.running = []
+        rig.prune(at: late + 120, times: 2)
+        #expect(rig.session?.shells.isEmpty == true)
+        #expect(rig.finished == 1, "its later end is not a second moment")
+    }
+
+    @Test func aQuestionDuringAMainThreadShellStillNeedsTheOwner() {
+        let rig = Rig()
+        watching(rig)
+        #expect(rig.phase == .working)
+        rig.send("PreToolUse", at: 20, ["tool_name": "AskUserQuestion", "tool_use_id": "toolu_q",
+                                        "tool_input": ["questions": [["question": "Merge it?", "options": []]]]])
+        #expect(rig.phase == .attention)
+        #expect(rig.session?.pillLabel == "question")
+        rig.running = [process(ciWatch, started: 2)]
+        rig.prune(at: 30, times: 3)
+        #expect(rig.phase == .attention)
+        #expect(rig.session?.shells.count == 1, "the shell is kept while the owner is asked")
+    }
+
+    @Test func aShellFromAnEarlierTurnDoesNotHoldALaterTurn() {
+        let rig = Rig()
+        watching(rig)
+        rig.running = [process(ciWatch, started: 2)]
+        rig.send("UserPromptSubmit", at: 10, ["prompt": "now something else"])
+        rig.send("Stop", at: 12, stop([shellTask("b1", ciWatch)]))
+        #expect(rig.phase == .yourTurn, "the shell is not this turn's")
+        #expect(rig.session?.shells.count == 1)
+        #expect(rig.session?.subagentActivity == nil)
+        rig.prune(at: 20, times: 3)
+        #expect(rig.phase == .yourTurn)
+    }
+
+    @Test func aStopThatListsNoShellEndsTheTurnAtOnce() {
         let rig = Rig()
         rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
         rig.send("PreToolUse", at: 2, backgroundBash("npm run dev", id: "toolu_d"))
-        rig.send("PostToolUse", at: 3, backgroundBash("npm run dev", id: "toolu_d"))
-        rig.send("Stop", at: 4, ["last_assistant_message": "The dev server is running on :5173.",
-                                 "background_tasks": [shellTask("b1", "npm run dev")]])
+        rig.send("Stop", at: 4, stop())  // the shell already ended
         #expect(rig.phase == .yourTurn)
-        #expect(rig.finished == 1, "the your-turn sound plays at Stop")
-        #expect(RowText.activity(rig.session!).text == "The dev server is running on :5173.")
-        #expect(rig.session?.shells.map(\.command) == ["npm run dev"], "still listed on the child line")
-        rig.running = [process("npm run dev", started: 2)]
-        rig.prune(at: 10, times: 3)
-        #expect(rig.phase == .yourTurn)
-        rig.running = []
-        rig.prune(at: 20, times: 2)
         #expect(rig.session?.shells.isEmpty == true)
-        #expect(rig.finished == 1, "its end is not a second moment")
+        #expect(rig.finished == 1)
+    }
+
+    @Test func aStopWithoutAShellListDoesNotHoldTheRow() {
+        // An older Claude Code sends no list: the main thread's shells are dropped, as before.
+        let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
+        rig.send("PreToolUse", at: 2, backgroundBash(ciWatch, id: "toolu_w"))
+        rig.send("Stop", at: 4, ["last_assistant_message": "Watching."])
+        #expect(rig.phase == .yourTurn)
+        #expect(rig.session?.shells.isEmpty == true)
+    }
+
+    @Test func aMainThreadShellWithNoProcessCheckIsOnlyListed() {
+        // No pid: nothing can see the shell end, so it would hold the row for the whole limit.
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        _ = TestEnv.support
+        store.ingest(agentEnvelope("PreToolUse", session: "np", ts: 2, extra: backgroundBash(ciWatch, id: "toolu_w")))
+        store.ingest(agentEnvelope("Stop", session: "np", ts: 4, extra: stop([shellTask("b1", ciWatch)])))
+        #expect(store.sessions["np"]?.phase == .yourTurn)
+        #expect(store.sessions["np"]?.shells.count == 1)
+        store.remove("np")
+    }
+
+    @Test func aMainThreadShellBesideASubagentsReadsAsCommands() {
+        let rig = Rig()
+        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
+        rig.send("PreToolUse", at: 2, backgroundBash(ciWatch, id: "toolu_w"))
+        rig.send("PreToolUse", at: 3, backgroundBash(suite, id: "toolu_s", agent: "a1"))
+        rig.send("SubagentStop", at: 4, agent("a1"))
+        rig.send("Stop", at: 5, stop([shellTask("b1", ciWatch), shellTask("b2", suite)]))
+        #expect(rig.phase == .working)
+        #expect(rig.session?.subagentActivity == "2 commands running")
     }
 
     @Test func aSubagentsBackgroundTestRunHoldsUntilItsProcessEnds() {
@@ -246,16 +466,18 @@ private final class Rig {
         rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
         rig.send("PreToolUse", at: 2, backgroundBash("make test", id: "toolu_m"))
         rig.send("Stop", at: 4, stop([shellTask("b1", "make test")]))
-        #expect(rig.phase == .yourTurn)
-        #expect(rig.finished == 1)
+        #expect(rig.phase == .working)
+        #expect(rig.finished == 0)
         rig.prune(at: 30, times: 2)  // it completed
+        #expect(rig.phase == .working, "the model is being woken: no flash of your turn")
+        #expect(rig.finished == 0)
         // The completion notice wakes the main thread, which reads the output and answers.
         rig.send("PreToolUse", at: 35, ["tool_name": "Read", "tool_input": ["file_path": "/tmp/b1.output"]])
         #expect(rig.phase == .working)
         #expect(rig.session?.subagentActivity == nil)  // the main thread's own work shows
         rig.send("Stop", at: 40, stop())
         #expect(rig.phase == .yourTurn)
-        #expect(rig.finished == 2)
+        #expect(rig.finished == 1, "the woken turn's Stop is the only sound")
     }
 
     @Test func aTurnThatRestartsWhileTheAgentsCommandIsStillListedFinishesOnce() {
@@ -526,6 +748,17 @@ private final class Rig {
         #expect(asked == 0)
         #expect(store.sessions["cx"]?.shells.isEmpty == true)
         store.remove("cx")
+    }
+
+    @Test func aCodexSessionsBackgroundShellNeverHoldsTheRow() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.ingest(agentEnvelope("PreToolUse", session: "cx2", agent: "codex", ts: 2, pid: pid,
+                                   extra: backgroundBash(ciWatch, id: "toolu_w")))
+        store.ingest(agentEnvelope("Stop", session: "cx2", agent: "codex", ts: 4, pid: pid, extra: stop([shellTask("b1", ciWatch)])))
+        #expect(store.sessions["cx2"]?.phase == .yourTurn)
+        #expect(store.sessions["cx2"]?.subagentActivity == nil)
+        store.remove("cx2")
     }
 }
 
