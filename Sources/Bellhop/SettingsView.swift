@@ -528,7 +528,7 @@ struct LinkLabel: View {
     }
 }
 
-/// The button on black: raised fill, 28 pt, radius 8. Primary: white with a black label.
+/// The button on black: raised fill. Primary: white with a black label.
 struct QuietButton: View {
     var glyph: String?
     let label: String

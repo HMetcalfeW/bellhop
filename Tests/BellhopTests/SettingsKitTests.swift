@@ -63,7 +63,7 @@ private func whiteContrast(on hex: String) -> Double {
     }
 
     @Test func aWhiteGlyphKeepsItsContrastOnEveryTileAndOnTheOnTrack() {
-        // The 3:1 floor for glyphs: Apple's own pairings (plan R8).
+        // The 3:1 floor for glyphs: Apple's own pairings.
         for hex in [Theme.tileSoundsHex, Theme.tileHooksHex, Theme.tileNeutralHex, Theme.fillSwitchOnHex] {
             #expect(whiteContrast(on: hex) >= 3.0, "white on #\(hex): \(whiteContrast(on: hex))")
         }
@@ -171,7 +171,7 @@ private func whiteContrast(on hex: String) -> Double {
         #expect(hue.isEmpty, "\(hue.count) coloured pixels outside the tiles")
     }
 
-    /// S15: a white 40 pt square under a black glyph inside the island stays white, because the
+    /// A white 40 pt square under a black glyph inside the island stays white, because the
     /// island's shadow is drawn on the flattened island and not under every element.
     @Test func aWhiteSquareUnderABlackGlyphInTheIslandIsWhiteAtItsCentre() throws {
         let ui = IslandUI()

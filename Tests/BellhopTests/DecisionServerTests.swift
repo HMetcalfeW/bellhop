@@ -648,7 +648,7 @@ private func drainMain() {
         r.seen.connection(0).finish(nil)
     }
 
-    // MARK: A stop between admit and start (F1)
+    // MARK: A stop between admit and start
 
     @Test func aStopBetweenAdmitAndStartClosesTheDescriptorAndStartsNothing() throws {
         let directory = try makeTempDirectory()
@@ -694,7 +694,7 @@ private func drainMain() {
         #expect(connection.descriptorReleased)
     }
 
-    // MARK: What is at the socket path (F2, F3)
+    // MARK: What is at the socket path
 
     private func fileMode(_ path: String) -> mode_t? {
         var info = stat()
@@ -774,7 +774,7 @@ private func drainMain() {
         #expect(Client(path: path) != nil)
     }
 
-    // MARK: The socket directory (F2)
+    // MARK: The socket directory
 
     @Test func aSymlinkAsTheSocketDirectoryFailsTheStartAndNothingIsCreatedThroughIt() throws {
         let directory = try makeTempDirectory()
@@ -808,7 +808,7 @@ private func drainMain() {
         #expect(Client(path: directory + "/d.sock") != nil)
     }
 
-    // MARK: A failed listen removes only the socket it bound (F3)
+    // MARK: A failed listen removes only the socket it bound
 
     @Test func aFailedListenRemovesTheSocketItBound() throws {
         let directory = try makeTempDirectory()
@@ -868,7 +868,7 @@ private func drainMain() {
         #expect(!FileManager.default.fileExists(atPath: path))
     }
 
-    // MARK: A reply that cannot be written at once (F5)
+    // MARK: A reply that cannot be written at once
 
     /// A `write` that fails with `errors` first, then writes `chunk` bytes at a time.
     private final class FlakyWrite: @unchecked Sendable {
