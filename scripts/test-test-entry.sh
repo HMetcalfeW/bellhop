@@ -57,8 +57,9 @@ echo "$* home=$([ -d "$HOME" ] && echo present || echo gone)" >> "$FAKE_DIR/deta
 STUB
 cat > "$fakes/rm" <<'STUB'
 #!/bin/bash
+echo "$*" >> "$FAKE_DIR/rm.log"
 if [ -n "${FAKE_RM_FAILS:-}" ]; then
-  for i in 1 2 3 4 5; do echo "rm: $2/Library/air-opt-$i: Read-only file system" >&2; done
+  for i in 1 2 3 4 5; do echo "rm: ${!#}/Library/air-opt-$i: Read-only file system" >&2; done
   exit 1
 fi
 exec /bin/rm "$@"
@@ -101,7 +102,7 @@ GOOD="Test run with 2870 tests in 100 suites passed after 3.2 seconds."
 # run ARGS... : fresh state; runs test.sh with the fakes as a caller whose real HOME is
 # $dir/caller-home. Extra variables come from the environment of the call (FAKE_*, BELLHOP_*).
 run() {
-  rm -rf "$dir"/{swift.log,stages.log,realhome.log,detach.log} "$dir/tmp" "$dir/caller-home"
+  rm -rf "$dir"/{swift.log,stages.log,realhome.log,detach.log,rm.log} "$dir/tmp" "$dir/caller-home"
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
   out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
@@ -130,6 +131,19 @@ ran() { [ -f "$dir/stages.log" ] && grep -q "^$1|" "$dir/stages.log"; }
 never_ran() { ! ran "$1"; }
 detach_count() { if [ -f "$dir/detach.log" ]; then wc -l < "$dir/detach.log" | tr -d ' '; else echo 0; fi; }
 stage_count() { if [ -f "$dir/stages.log" ]; then wc -l < "$dir/stages.log" | tr -d ' '; else echo 0; fi; }
+
+# The stage list is read from test.sh, so also check it against the disk: a stage line lost from
+# test.sh, or a new scripts/test-*.sh never wired in, must fail here.
+stage_list="$(printf '%s\n' "${shell_stages[@]}" | sort)"
+disk_list="$(find scripts -maxdepth 1 -name 'test-*.sh' -exec basename {} \; | sort)"
+out="on disk but not a stage: $(comm -13 <(echo "$stage_list") <(echo "$disk_list") | tr '\n' ' ')
+a stage with no script on disk: $(comm -23 <(echo "$stage_list" | uniq) <(echo "$disk_list") | tr '\n' ' ')
+listed more than once: $(echo "$stage_list" | uniq -d | tr '\n' ' ')"
+check "test.sh runs every scripts/test-*.sh on disk as a stage" test "$stage_list" = "$disk_list"
+check "test.sh lists no stage script twice" test -z "$(echo "$stage_list" | uniq -d)"
+# shellcheck disable=SC2016  # the $stages is literal text in test.sh
+check "test.sh runs the python task-hook stage" grep -qF 'python3 -I "$stages/test-task-hook.py"' "$SCRIPT"
+check "the python task-hook script is on disk" test -f scripts/test-task-hook.py
 
 # (a) A count above the floor passes, every stage runs once, and each reports a line.
 run
@@ -255,6 +269,7 @@ mkdir -p "$prov_early"
 # Cleanup: a mount under the temp home (Xcode mounts the Metal toolchain image there) is detached
 # before the home is removed, deepest first; mounts elsewhere are left alone.
 check "no mounts, no detach" test ! -e "$dir/detach.log"
+check "no mounts, no note" lacks "note: detached"
 FAKE_MOUNTS=1 run
 check "a run with mounts under the temp home exits 0" test "$code" -eq 0
 check "exactly the two mounts under the temp home are detached" test "$(detach_count)" -eq 2
@@ -262,6 +277,14 @@ check "the inner mount is detached first" grep -Eq "^detach $dir/tmp/bellhop-tes
 check "the outer mount is detached second" grep -Eq "^detach $dir/tmp/bellhop-test-home\\.[^/]*/Library/Developer/DVTDownloads/MetalToolchain/mounts/abc home=present\$" <(sed -n 2p "$dir/detach.log")
 check "a lookalike prefix and a mount elsewhere are not detached" test "$(grep -c -e '-other' -e caller-home "$dir/detach.log" || true)" -eq 0
 check "the temp home is removed after detaching" test -z "$(ls -A "$dir/tmp")"
+check "each detach prints one note on stderr (inner)" test "$(grep -c '^note: detached .*/mounts/abc/inner from the temp home$' <<<"$out")" -eq 1
+check "each detach prints one note on stderr (outer)" test "$(grep -c '^note: detached .*/mounts/abc from the temp home$' <<<"$out")" -eq 1
+check "no note for a mount outside the temp home" test "$(grep -c '^note: detached' <<<"$out")" -eq 2
+case "$(uname -s)" in
+  Darwin) rm_flag=-rfx ;;
+  *) rm_flag="-rf --one-file-system" ;;
+esac
+check "rm never crosses a mount point ($rm_flag)" grep -q "^$rm_flag $dir/tmp/bellhop-test-home\\." "$dir/rm.log"
 FAKE_MOUNTS=1 FAKE_DETACH_PLAIN_FAILS=1 run
 check "a failed plain detach is retried with -force" test "$(grep -c '^detach -force ' "$dir/detach.log")" -eq 2
 check "a forced detach lets the run exit 0" test "$code" -eq 0

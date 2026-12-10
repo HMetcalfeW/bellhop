@@ -85,17 +85,21 @@ detach_mounts_under() { # DIR
       [ -n "$p" ] || continue
       case "$mp" in "$p"|"$p"/*) hit=1 ;; esac
     done <<<"$prefixes"
-    [ -z "$hit" ] || "$detach_cmd" detach "$mp" >/dev/null 2>&1 || "$detach_cmd" detach -force "$mp" >/dev/null 2>&1 || true
+    if [ -n "$hit" ] && { "$detach_cmd" detach "$mp" >/dev/null 2>&1 || "$detach_cmd" detach -force "$mp" >/dev/null 2>&1; }; then
+      echo "note: detached $mp from the temp home" >&2
+    fi
   done <<<"$list"
 }
 
 # Removes the temp home. Never changes the run's result: a failure is one warning line, not rm's
 # own output, which can run to hundreds of lines.
 remove_tmp_home() {
-  local errs n
+  local errs n rm_flags
   detach_mounts_under "$tmp_home"
   errs="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-rm.XXXXXX")" || errs=/dev/null
-  if "$rm_cmd" -rf "$tmp_home" 2>"$errs" && [ ! -e "$tmp_home" ]; then
+  # Never cross into a volume that is still mounted (a detach that failed): BSD rm -x, GNU --one-file-system.
+  case "$(uname -s)" in Darwin) rm_flags=(-rfx) ;; *) rm_flags=(-rf --one-file-system) ;; esac
+  if "$rm_cmd" "${rm_flags[@]}" "$tmp_home" 2>"$errs" && [ ! -e "$tmp_home" ]; then
     [ "$errs" = /dev/null ] || rm -f "$errs"
     return 0
   fi
