@@ -1,6 +1,6 @@
 import Foundation
 
-// The real AlertTransport: ntfy over HTTPS (docs/plans/bellhop-phone-relay.md sections 3.4, 3.5).
+// The real AlertTransport: ntfy over HTTPS (docs/plans/bellhop-phone-relay.md).
 // Errors carry no URL, topic or token, so a caller that logs one cannot leak them.
 
 enum NtfyError: Error, Equatable {
@@ -120,7 +120,7 @@ final class NtfyTransport: AlertTransport {
         return URLSession(configuration: config, delegate: guardrail, delegateQueue: nil)
     }
 
-    /// The hygiene of plan 3.4: no cookies, cache or stored credentials, a TLS floor, and an idle
+    /// Session hygiene: no cookies, cache or stored credentials, a TLS floor, and an idle
     /// timeout (`timeout`) plus an optional overall deadline (`total`). `base` keeps its protocol classes.
     static func makeConfiguration(base: URLSessionConfiguration, timeout: TimeInterval,
                                   total: TimeInterval? = nil) -> URLSessionConfiguration {
@@ -169,7 +169,7 @@ final class NtfyTransport: AlertTransport {
     }
 
     /// `keepalive` carries nothing. `open` is passed on: it is the coordinator's proof that the
-    /// stream is up (the 5 s open check of plan 3.5). Everything else, even unparseable, goes through.
+    /// stream is up (the coordinator's 5 s open check). Everything else, even unparseable, goes through.
     private static func isHousekeeping(_ line: Data) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let event = object["event"] as? String else { return false }

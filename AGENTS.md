@@ -96,6 +96,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   Include long-title and real notch fixtures.
 - **Keep `docs/screens/` in step.** Every shot in `Snapshot.swift` has a committed PNG. Re-render
   after any UI change and every merge from `main`, and commit the shots that changed.
+- **Comments explain a non-obvious why.** No plan, finding, review or PR IDs and no history ("used
+  to", "now", "after the fix") in comments: they go stale, and the git log already holds history.
 
 ## Git and PRs
 

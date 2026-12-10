@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 // The two providers behind smart titles: the Claude API and a command the user chose
-// (docs/plans/bellhop-smart-titles.md sections 8 and 9). A classifier returns the model's text as
+// (docs/plans/bellhop-smart-titles.md). A classifier returns the model's text as
 // it came off the wire; the caller applies `SmartText.accept`, the one place replies are judged.
 // Nothing here logs, stores or shows a response body: a failure is one of the cases below.
 
@@ -259,7 +259,7 @@ protocol SmartCommandRunning {
              maxOutput: Int) async -> SmartCommandOutcome
 }
 
-/// What a command child may see (plan section 9): a fixed `PATH`, `HOME` and `TMPDIR`; `LANG`, `LC_ALL`
+/// What a command child may see: a fixed `PATH`, `HOME` and `TMPDIR`; `LANG`, `LC_ALL`
 /// and `LC_CTYPE` when set; and `BELLHOP_CLASSIFIER=1`. Nothing else is inherited.
 enum SmartCommandEnvironment {
     static let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"

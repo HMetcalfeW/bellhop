@@ -141,7 +141,7 @@ private func uuid7(at date: Date) -> String {
     }
 
     @Test func aClosedThreadNeverFocusesAnotherThreadsTUI() {
-        // The reviewer's case: a Recent thread that is closed, and a live TUI in the same directory
+        // A Recent thread that is closed, and a live TUI in the same directory
         // that started before the thread (it is on a different thread). Resume, do not focus.
         let other = tui(40, start: -3600)
         #expect(proofTerminal(threadID: threadB, from: [other]) == nil)

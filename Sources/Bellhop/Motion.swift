@@ -2,11 +2,10 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// Every duration, spring, delay and slop in the island, in one place (plan 3.1).
-/// No other file contains a literal timing value. Seconds unless the name says points.
+/// Every duration, spring, delay and slop in the island, in one place. Seconds unless the name says points.
 enum Motion {
     // Click
-    /// First commit after a click, measured and logged in the `motion` category.
+    /// The time budget for the first commit after a click.
     static let clickOpenBudget: TimeInterval = 0.016
 
     // Hover

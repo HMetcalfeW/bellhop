@@ -1,12 +1,12 @@
 import Foundation
 
-/// Finds secrets in text that may leave the Mac (plan 3.4). Pure. A hit never gets masked and
+/// Finds secrets in text that may leave the Mac. Pure. A hit never gets masked and
 /// sent: the caller makes the request Mac-only, so the masked text here is for display and
 /// logs, and `hits` is the signal that matters.
 enum Redactor {
     static let mask = "[redacted]"
 
-    /// Patterns in the order the plan lists them. Each match is replaced by `mask` and counted.
+    /// Patterns in a fixed order. Each match is replaced by `mask` and counted.
     private static let patterns: [NSRegularExpression] = [
         // PEM blocks; a block cut off before its END line still counts.
         #"-----BEGIN [A-Z0-9 ]+-----(?:[\s\S]*?-----END [A-Z0-9 ]+-----|[\s\S]*)"#,
