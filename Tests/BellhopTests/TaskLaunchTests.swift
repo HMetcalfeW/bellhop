@@ -291,8 +291,11 @@ import Testing
     @MainActor @Test func expandedIslandOpensTheFormAndRoutesItsLaunch() throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let usage = TaskUsage(codexRoot: dir, support: dir)
-        let controller = IslandController(store: SessionStore(), history: HistoryStore(preview: []), taskUsage: usage)
+        let usage = TaskUsage(codexRoot: dir, support: dir, hook: dir.appendingPathComponent("unused-hook"))
+        let controller = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
+                                          codexHooks: fakeCodexHooks(), taskUsage: usage)
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.ui.taskUsage = usage
         controller.ui.newTaskModel = controller.newTaskModel
         controller.ui.mode = .expanded

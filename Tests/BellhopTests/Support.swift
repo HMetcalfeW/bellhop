@@ -21,6 +21,14 @@ enum TestEnv {
     }()
 }
 
+/// A `TaskUsage` whose Codex root, support folder and hook all sit in a throwaway directory, so a
+/// controller built with it never lists `~/.codex/sessions` or runs a real hook.
+func tempTaskUsage() -> TaskUsage {
+    let dir = TestEnv.support.appendingPathComponent("usage-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return TaskUsage(codexRoot: dir, support: dir, hook: dir.appendingPathComponent("unused-hook"))
+}
+
 let t0 = Date(timeIntervalSince1970: 1_000_000)
 func at(_ s: Double) -> Date { t0.addingTimeInterval(s) }
 

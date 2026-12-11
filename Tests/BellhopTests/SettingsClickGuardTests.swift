@@ -26,7 +26,7 @@ import Testing
                                        if holdCodex { codexDone.value = completion } else { completion(codexExit, "") } })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: codex,
-                                     phoneNotifications: phoneNotifications)
+                                     taskUsage: tempTaskUsage(), phoneNotifications: phoneNotifications)
             self.c = c
             let (runs, completions, quits) = (runs, completions, quits)
             c.runHooks = { cmd, done in runs.value.append(cmd); completions.value.append(done) }

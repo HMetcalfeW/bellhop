@@ -123,7 +123,8 @@ import Testing
             store = SessionStore(metadataWork: { work in
                 if let holdMetadata { holdMetadata(work) } else { work() }
             }, metadataDelivery: { $0() })
-            controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
             if delayMetadata {
                 holdMetadata = { [weak self] in self?.metadata.append($0) }
                 store.detailsLookup = { _, _, _ in TitleLookup.Details(originator: "codex_cli_rs") }
