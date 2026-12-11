@@ -115,13 +115,15 @@ enum Theme {
     /// never decoration, except here.
     static let tileSoundsHex = "FF2D55"   // systemPink
     static let tilePhoneHex = "40C8E0"    // systemTeal (dark)
-    static let tileAgentsHex = "BF5AF2"   // systemPurple (dark): no state's hue, and above indigo Hooks
+    static let tileAgentsHex = "A2845E"   // systemBrown (light): no other tile's hue and no state's, 3.5:1 under white
     static let tileHooksHex = "5E5CE6"    // systemIndigo: Apple's link blue is the island's working colour
+    static let tileSmartHex = "BF5AF2"    // systemPurple: Smart Titles; not a state dot's hue
     static let tileNeutralHex = "8E8E93"  // systemGray: General and About
     static let tileSounds = Color(hex: tileSoundsHex)
     static let tilePhone = Color(hex: tilePhoneHex)
     static let tileAgents = Color(hex: tileAgentsHex)
     static let tileHooks = Color(hex: tileHooksHex)
+    static let tileSmart = Color(hex: tileSmartHex)
     static let tileNeutral = Color(hex: tileNeutralHex)
 
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {

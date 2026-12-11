@@ -1,0 +1,135 @@
+# Smart Titles
+
+Smart Titles lets a model write two things Bellhop would otherwise take from the agent or your first
+prompt: a short **title** for a session, and a one-line **summary** of a long question or of an
+agent's last message. It is off until you turn it on in **Settings → Smart Titles**.
+
+Titles and summaries are marked as written by a model and the original text stays one hover away.
+Permissions and plans are never summarised, option labels are never rewritten, and nothing a model
+wrote reaches your phone or sits beside Allow or Deny.
+
+## Turning it on
+
+Open **Settings → Smart Titles** and pick where the text is written:
+
+- **Off**: nothing is sent anywhere. Titles come from the agent or your first prompt.
+- **Claude API**: Bellhop sends the text below to `api.anthropic.com` with your own API key.
+- **Custom Command**: Bellhop runs a program you choose, on this Mac, and gives it the text.
+
+For **Claude API**, copy an Anthropic API key and press **Paste Key**. Bellhop reads the clipboard
+once, keeps the key in its own Keychain item (service `dev.bellhop.app.smart`) and shows only its
+last four characters. It never reads a key from the environment, another app's Keychain item,
+Claude Code's login or an `ant` profile. **Remove** deletes the item. The **Model** page lists
+Haiku 5.5 (recommended), Sonnet 5.5 and Opus 5.5 with a rough cost per 1,000 titles, the models your
+key can use, and a Model ID field. **Send Test Request** writes one title from a made-up prompt and
+shows it with the time it took, so you can see the setup works before a real session needs it.
+
+Bellhop calls only `POST /v1/messages` and `GET /v1/models`, and only while Claude API is on. The
+model list is asked for when you open the Model page and sends the key and nothing else.
+
+## What gets sent
+
+Only the live events of a session trigger work; restoring sessions at launch never does.
+
+| Sent | Size |
+|---|---|
+| Your first prompt, to write a title | up to 600 characters |
+| Your latest prompt, to refresh a title | up to 300 characters |
+| An agent's question and its choices, to summarise a long one | up to 1,200 characters |
+| The agent's last message when it stops, to summarise it | up to 1,200 characters |
+
+Never sent: tool output, files, commands and plans. Text that looks like a secret (an API key, a
+token, a private key) is not sent at all and the request is skipped. Protected paths (`.env`,
+`.ssh`, keys) are replaced with `[path]`. After that, the provider's own terms apply to what it
+receives: Bellhop cannot control retention at Anthropic, and text sent to a command is handled by
+that command.
+
+## Limits and failures
+
+Two requests run at once and at most eight wait, newest first for the same session. Bellhop sends at
+most 500 requests a day (counted since local midnight, shown as **Today**). Three failures in a row
+pause requests for five minutes. A key that is rejected, a model that is not found or cannot take
+the request, or a command that is missing or not executable stops requests until you fix it: paste
+a new key, pick another model or command, or pass **Send Test Request**. The root row shows what
+stopped, with a dot (amber needs you, red stopped). A skipped request is not a failure.
+
+## What is stored
+
+`smart-titles.json` in Bellhop's Application Support folder (mode 0600) holds titles and the day's
+request count, never prompts or keys. Entries older than 14 days are dropped. Choosing **Off** clears
+every smart title and summary and deletes the file. Summaries are kept in memory only.
+
+## Custom command
+
+Choose any executable file. Bellhop runs it directly: an absolute path, no shell, no arguments, a
+fresh temporary working directory, and an environment of only `PATH` (`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`),
+`HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE` (the last three when set) and `BELLHOP_CLASSIFIER=1`.
+The file is checked at every run. It runs as you, so only choose a program you trust. The **Model**
+field is optional text passed to it as `model`.
+
+**Request.** One JSON object on stdin, then end of file:
+
+```json
+{
+  "bellhop_classifier": 1,
+  "task": "title",
+  "agent": "claude",
+  "model": "llama3.2",
+  "instructions": "<the instructions Bellhop would give Claude for this task>",
+  "limits": { "max_chars": 60, "max_words": 8 },
+  "input": {
+    "first_prompt": "can you look at why the island takes a moment to open when I hover",
+    "latest_prompt": "also make the close animation match",
+    "current_title": "Speed up island hover open"
+  }
+}
+```
+
+A summary request has `"task": "summary"`, `"limits": { "max_chars": 120 }` and an `input` of
+`kind` (`"question"`), `text`, `options` and `question_count`.
+
+| Key | Meaning |
+|---|---|
+| `bellhop_classifier` | The contract version, the integer 1. A command that does not know it exits non-zero. |
+| `task` | `"title"` or `"summary"`. A command that does not handle a task exits non-zero or returns an empty `text`. |
+| `agent` | `"claude"` or `"codex"`. |
+| `model` | The Model field; absent when it is empty. |
+| `instructions` | The prompt Bellhop would give Claude. A command may use it or its own. |
+| `limits` | What Bellhop accepts. Longer replies are rejected. |
+| `input` | The task's data after the privacy pipeline. `latest_prompt`, `current_title` and `options` are absent when there is nothing to send. |
+
+New keys may be added within version 1, so ignore keys you do not know.
+
+**Reply.** One JSON object on stdout and exit status 0:
+
+```json
+{ "text": "Speed up island hover open" }
+```
+
+`text` is a string; empty means no result and is not an error. An optional `error` string makes the
+run a failure, and its first 60 characters are shown next to Send Test Request only. Any non-zero
+exit, stdout that is not one JSON object with a string `text`, more than 16 KB on stdout, or no exit
+within 20 seconds is a failure. stderr is discarded. Bellhop checks `text` as it checks a model's
+reply.
+
+### Example: a local Ollama model
+
+This needs `curl` and `jq`. It has not been run against a live Ollama here, only syntax-checked, so
+treat it as a starting point.
+
+```sh
+#!/bin/sh
+# Bellhop classifier: a local Ollama model. chmod +x, then choose it in Settings > Smart Titles.
+set -eu
+req=$(cat)
+body=$(printf '%s' "$req" | jq '{
+  model: (.model // "llama3.2"),
+  stream: false,
+  format: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  messages: [
+    { role: "system", content: (.instructions + "\nReply as JSON: {\"text\": \"...\"}") },
+    { role: "user", content: (.input | tojson) }
+  ]
+}')
+curl -sS --max-time 15 http://127.0.0.1:11434/api/chat -d "$body" | jq -c '.message.content | fromjson | { text: .text }'
+```

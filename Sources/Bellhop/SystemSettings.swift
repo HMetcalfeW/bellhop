@@ -172,11 +172,11 @@ enum HookStatusLevel: Equatable {
 
 /// The colour of a root row's tile. The values live in the theme; this names which.
 enum SettingsTileKind: Equatable {
-    case sounds, phone, agents, hooks, neutral
+    case sounds, phone, agents, hooks, smart, neutral
 }
 
 enum RootRowKind: Equatable, CaseIterable {
-    case sounds, phone, agents, hooks, general, about
+    case sounds, phone, agents, hooks, smart, general, about
 }
 
 struct RootRow: Equatable {
@@ -237,7 +237,8 @@ enum SystemRows {
     // MARK: Root
 
     static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up",
-                         agentsValue: String = "") -> [RootRow] {
+                         agentsValue: String = "",
+                         smart: SmartLine = SmartLine("Off")) -> [RootRow] {
         let hooks = hooksSummary(state)
         return [
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
@@ -247,11 +248,22 @@ enum SystemRows {
                     value: agentsValue.isEmpty ? nil : agentsValue, dot: agentsValue.isEmpty ? nil : .amber),
             RootRow(kind: .hooks, title: "Hooks", symbol: "link", tile: .hooks,
                     value: hooks.text, dot: hooks.dot),
+            RootRow(kind: .smart, title: "Smart Titles", symbol: "textformat", tile: .smart,
+                    value: smart.text, dot: smartDot(smart.tone)),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
                     value: nil, dot: nil),
             RootRow(kind: .about, title: "About", symbol: "info", tile: .neutral,
                     value: state.version, dot: nil),
         ]
+    }
+
+    /// Smart Titles' value: an amber dot for what needs the user, a red one for what stopped.
+    static func smartDot(_ tone: SmartTone) -> StatusDot? {
+        switch tone {
+        case .neutral: nil
+        case .warning: .amber
+        case .error: .red
+        }
     }
 
     /// First match wins. `trustUnknown` counts as installed and fine here.

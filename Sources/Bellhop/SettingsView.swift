@@ -96,6 +96,9 @@ extension SettingsModel {
         case .phoneSubscription: return "Subscription"
         case .phoneAlerts(let agent): return agent.label
         case .hooks: return "Hooks"
+        case .smart: return SmartCopy.pageTitle
+        case .smartModel: return SmartCopy.modelPageTitle
+        case .smartSent: return SmartCopy.whatGetsSentLabel
         case .general: return "General"
         case .waitingShortcut: return "Jump shortcut"
         case .about: return "About"
@@ -172,6 +175,9 @@ private struct SettingsContent: View {
         case .phoneSubscription: "phone-subscription"
         case .phoneAlerts: "phone-alerts"
         case .hooks: "hooks"
+        case .smart: "smart"
+        case .smartModel: "smart-model"
+        case .smartSent: "smart-sent"
         case .general: "general"
         case .waitingShortcut: "waiting-shortcut"
         case .about: "about"
@@ -204,6 +210,9 @@ private struct SettingsContent: View {
         case .phonePairing, .phoneSubscription: PhonePairingPage(model: model, ui: ui)
         case .phoneAlerts(let agent): PhoneAlertMomentsPage(model: model, ui: ui, agent: agent)
         case .hooks: SettingsHooksPage(model: model, ui: ui)
+        case .smart: SmartSettingsPage(model: model, ui: ui)
+        case .smartModel: SmartModelPage(model: model, ui: ui)
+        case .smartSent: SmartSentPage()
         case .general: SettingsGeneralPage(model: model, ui: ui)
         case .waitingShortcut: SettingsWaitingShortcutPage(model: model, ui: ui)
         case .about: SettingsAboutPage(model: model, ui: ui)
@@ -520,7 +529,7 @@ private struct SettingsParagraph: View {
 }
 
 /// The selection mark, or the space it would take.
-private struct CheckMark: View {
+struct CheckMark: View {
     let shown: Bool
 
     var body: some View {

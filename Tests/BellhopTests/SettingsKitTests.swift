@@ -35,7 +35,7 @@ private func whiteContrast(on hex: String) -> Double {
         #expect(Theme.fillSwitchOnHex == "8E8E93")
         #expect(Theme.fillTileHex == "636366")
         #expect(Theme.tileSoundsHex == "FF2D55" && Theme.tileHooksHex == "5E5CE6" && Theme.tileNeutralHex == "8E8E93")
-        #expect(Theme.tilePhoneHex == "40C8E0" && Theme.tileAgentsHex == "BF5AF2")
+        #expect(Theme.tilePhoneHex == "40C8E0" && Theme.tileAgentsHex == "A2845E" && Theme.tileSmartHex == "BF5AF2")
         let knob = rgb(Theme.knob)
         #expect(knob.r == 1 && knob.g == 1 && knob.b == 1 && knob.a == 1, "the knob is white")
     }
@@ -59,14 +59,17 @@ private func whiteContrast(on hex: String) -> Double {
         let states: Set<String> = [Theme.needsYouHex, Theme.yourTurnHex, Theme.workingHex, Theme.errorHex]
         #expect(!states.contains(Theme.tileSoundsHex) && !states.contains(Theme.tileHooksHex))
         #expect(!states.contains(Theme.tilePhoneHex) && !states.contains(Theme.tileAgentsHex))
+        #expect(!states.contains(Theme.tileSmartHex))
         #expect(Theme.tileSoundsHex != Theme.tileHooksHex)
-        let tiles = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileAgentsHex, Theme.tileHooksHex, Theme.tileNeutralHex]
-        #expect(Set(tiles).count == tiles.count, "the purple Agents tile sits above indigo Hooks and equals no other tile")
+        let tiles = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileAgentsHex, Theme.tileHooksHex, Theme.tileSmartHex,
+                     Theme.tileNeutralHex]
+        #expect(Set(tiles).count == tiles.count, "no two root tiles share a colour")
     }
 
     @Test func aWhiteGlyphKeepsItsContrastOnEveryTileAndOnTheOnTrack() {
         // The 3:1 floor for glyphs: Apple's own pairings.
-        for hex in [Theme.tileSoundsHex, Theme.tileAgentsHex, Theme.tileHooksHex, Theme.tileNeutralHex, Theme.fillSwitchOnHex] {
+        for hex in [Theme.tileSoundsHex, Theme.tileAgentsHex, Theme.tileHooksHex, Theme.tileSmartHex, Theme.tileNeutralHex,
+                    Theme.fillSwitchOnHex] {
             #expect(whiteContrast(on: hex) >= 3.0, "white on #\(hex): \(whiteContrast(on: hex))")
         }
         #expect(whiteContrast(on: Theme.fillTileHex) >= 4.5, "the fallback tile")

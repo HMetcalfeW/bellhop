@@ -142,8 +142,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func theRootFitsSixRowsAndShortMenuPagesStayCompact() {
-        #expect(SettingsLayout.height(for: .root) == 296, "8 + 80 + 16 + 120 + 16 + 40 + 16")
+    @Test func theRootFitsSevenRowsAndShortMenuPagesStayCompact() {
+        #expect(SettingsLayout.height(for: .root) == 336, "8 + 80 + 16 + 160 + 16 + 40 + 16")
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
             #expect(SettingsLayout.height(for: route) == 488)
         }
@@ -394,10 +394,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "General", "About"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
         #expect(rows[1].value == "Set up")
         #expect(rows[3].value == "Claude Code needs repair" && rows[3].dot == .amber, "with the Hooks page never opened")
-        #expect(model.keyRows.count == 6)
+        #expect(model.keyRows.count == 7)
     }
 }
 
@@ -407,7 +407,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
         #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.agents), .openPage(.hooks),
-                                  .openPage(.general), .openPage(.about)])
+                                  .openPage(.smart), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
         model.perform(.back)
@@ -703,7 +703,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.perform(.openPage(.agents))
         #expect(model.pageHeight == 488 && !model.shrinking, "the root grows into Agents")
         model.perform(.back)
-        #expect(model.pageHeight == 296 && model.shrinking)
+        #expect(model.pageHeight == 336 && model.shrinking)
     }
 
     @Test func aKeyRevealsTheAgentsRowAndOtherPagesRevealNothing() {
@@ -1080,8 +1080,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.ui.hovered == .settings(.openPage(.sounds)), "with no highlight Down takes the first row")
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.phone)))
-        rig.press(.move(1), times: 3)
-        #expect(rig.ui.hovered == .settings(.openPage(.general)), "Agents, Hooks, then General")
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.smart)))
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.general)))
+        rig.press(.move(-1))
+        #expect(rig.ui.hovered == .settings(.openPage(.smart)))
         rig.press(.move(-1))
         #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
         rig.press(.activate)
@@ -1430,18 +1438,19 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let ear = ear
         #expect(px.isColour(ear + 22, notch.height + 28, "FF2D55", tolerance: 3), "Sounds is pink")
         #expect(px.isColour(ear + 22, notch.height + 68, "40C8E0", tolerance: 3), "Phone is teal")
-        #expect(px.isColour(ear + 22, notch.height + 124, "BF5AF2", tolerance: 3), "Agents is purple")
-        #expect(px.isColour(ear + 22, notch.height + 164, "5E5CE6", tolerance: 3), "Hooks is indigo, under the purple one")
+        #expect(px.isColour(ear + 22, notch.height + 124, "A2845E", tolerance: 3), "Agents is brown")
+        #expect(px.isColour(ear + 22, notch.height + 164, "5E5CE6", tolerance: 3), "Hooks is indigo, under the brown one")
+        #expect(px.isColour(ear + 22, notch.height + 204, "BF5AF2", tolerance: 3), "Smart Titles is purple")
         let tiles = rootTiles
         let stray = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
         }
-        #expect(stray.isEmpty, "colour outside the four tiles: \(stray.prefix(3))")
+        #expect(stray.isEmpty, "colour outside the five tiles: \(stray.prefix(3))")
     }
 
     private var rootTiles: [CGRect] {
-        [16, 56, 112, 152].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
+        [16, 56, 112, 152, 192].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
     }
 
     @Test func aCodexProblemAddsOneDotSizedRegionBesideTheHooksValue() async throws {

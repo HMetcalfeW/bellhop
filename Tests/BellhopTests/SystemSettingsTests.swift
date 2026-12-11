@@ -413,24 +413,33 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 }
 
 @Suite struct RootRowTests {
-    @Test func theRowsAreSoundsPhoneAgentsHooksGeneralAbout() {
+    @Test func theRowsAreSoundsPhoneAgentsHooksSmartTitlesGeneralAbout() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "General", "About"])
-        #expect(rows.map(\.kind) == [.sounds, .phone, .agents, .hooks, .general, .about])
-        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "slider.horizontal.3", "link", "gearshape.fill", "info"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
+        #expect(rows.map(\.kind) == [.sounds, .phone, .agents, .hooks, .smart, .general, .about])
+        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "slider.horizontal.3", "link", "textformat",
+                                       "gearshape.fill", "info"])
     }
 
-    @Test func theTilesArePinkTealPurpleIndigoAndTwoNeutral() {
-        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .agents, .hooks, .neutral, .neutral])
+    @Test func theTilesArePinkTealBrownIndigoPurpleAndTwoNeutral() {
+        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .agents, .hooks, .smart, .neutral, .neutral])
     }
 
     @Test func theAgentsTileEqualsNoStateColourAndNoOtherTile() {
-        let others = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileHooksHex, Theme.tileNeutralHex]
+        let others = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileHooksHex, Theme.tileSmartHex, Theme.tileNeutralHex]
         let states = [Theme.workingHex, Theme.needsYouHex, Theme.yourTurnHex, Theme.errorHex]
-        #expect(Theme.tileAgentsHex == "BF5AF2")
+        #expect(Theme.tileAgentsHex == "A2845E")
         #expect(!others.contains(Theme.tileAgentsHex))
         #expect(!states.contains(Theme.tileAgentsHex))
         #expect(SettingsTint.tile(.agents) == Theme.tileAgents)
+    }
+
+    @Test func theSmartTitlesTileEqualsNoStateColourAndNoOtherTile() {
+        let others = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileAgentsHex, Theme.tileHooksHex, Theme.tileNeutralHex]
+        let states = [Theme.workingHex, Theme.needsYouHex, Theme.yourTurnHex, Theme.errorHex, Theme.readyHex]
+        #expect(!others.contains(Theme.tileSmartHex))
+        #expect(!states.contains(Theme.tileSmartHex))
+        #expect(SettingsTint.tile(.smart) == Theme.tileSmart)
     }
 
     @Test func agentsHasNoValueUntilItHasSomethingToWarnAbout() throws {

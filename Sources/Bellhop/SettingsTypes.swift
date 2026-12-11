@@ -19,6 +19,9 @@ enum SettingsRoute: Equatable {
     case phoneSubscription
     case phoneAlerts(PhoneAlertAgent)
     case hooks
+    case smart
+    case smartModel
+    case smartSent
     case general
     case waitingShortcut
     case about
@@ -30,8 +33,8 @@ enum SettingsRoute: Equatable {
     var depth: Int {
         switch self {
         case .root: 1
-        case .main, .phone, .hooks, .general, .about: 2
-        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut: 3
+        case .main, .phone, .hooks, .smart, .general, .about: 2
+        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent: 3
         case .clip: 4
         case .agents(let route):
             switch route {
@@ -54,10 +57,20 @@ extension RootRowKind {
         case .phone: .phone
         case .agents: .agents(.home)
         case .hooks: .hooks
+        case .smart: .smart
         case .general: .general
         case .about: .about
         }
     }
+}
+
+/// What the Smart Titles pages can ask for. The text fields are not actions: they edit drafts the model commits.
+enum SmartAction: Hashable {
+    case select(SmartProvider)
+    case pasteKey, removeKey, chooseCommand
+    case openModel, openSent
+    case sendTest
+    case chooseModel(String)
 }
 
 enum SettingsAction: Hashable {
@@ -73,6 +86,7 @@ enum SettingsAction: Hashable {
     case openPage(RootRowKind)
     case phone(PhoneSettingsAction)
     case agents(AgentsAction)
+    case smart(SmartAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage
@@ -86,14 +100,15 @@ enum SettingsAction: Hashable {
     var inList: Bool {
         switch self {
         case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
-             .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult:
+             .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult,
+             .smart(.chooseModel):
             true
         // Try Again sits inside the scrolling list, so a tab click above it cannot be swallowed by it.
         case .agents(let action): action.inList || action == .retry
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
-             .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             false
@@ -115,10 +130,13 @@ enum SettingsAction: Hashable {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
-             .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
+             .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             true
         case .agents(let action): action.isRow
+        case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
+            false
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .confirmHookOff, .cancelHookOff, .repairHook:
@@ -130,6 +148,7 @@ enum SettingsAction: Hashable {
     var hasChevron: Bool {
         switch self {
         case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
+        case .smart(.openModel), .smart(.openSent): true
         case .phone(.setup), .phone(.subscription), .phone(.moments): true
         case .agents(let action): action.hasChevron
         default: false
@@ -140,7 +159,10 @@ enum SettingsAction: Hashable {
 enum SettingsLayout {
     /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
-    static let root: CGFloat = compact + 2 * SettingsMetrics.playRowHeight
+    /// Seven rows in three groups: the Agents and Smart Titles rows each made the root 40 pt taller than five.
+    static let root: CGFloat = compact + 3 * SettingsMetrics.playRowHeight
+    /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
+    static let smart: CGFloat = 384
     static let phonePairing: CGFloat = 256
     /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
@@ -158,6 +180,7 @@ enum SettingsLayout {
         case .root, nil: root
         case .hooks, .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
+        case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .clip, .agents: full

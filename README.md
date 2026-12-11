@@ -190,6 +190,10 @@ page of its own.
   whether the hooks are whole, need repair or failed, with a Repair button when they do. A
   connected agent shows **Awaiting first event** until Bellhop gets a live event from it, then
   **Receiving events**.
+- **Smart Titles** (off until you turn it on) has a model write session titles and one-line summaries
+  of long questions and of an agent's last message, with your own Claude API key or a program you
+  choose. It sends only prompts, questions and last messages, never tool output or files, and
+  skips anything that looks like a secret. See [docs/smart-titles.md](docs/smart-titles.md).
 - **General** has Open at Login, Open on hover, Keep history open (the history list starts open
   each time the island opens) and Show pull requests (uses GitHub CLI), which is on when `gh` is
   installed and stops every `gh` call when you turn it off.
