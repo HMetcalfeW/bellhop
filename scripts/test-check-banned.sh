@@ -58,7 +58,7 @@ run_check() {
   for sh in "${SHELLS[@]}"; do
     for loc in "${LOCALES[@]}"; do
       rc=0
-      LC_ALL="$loc" "$sh" "$CHECK" ${dir:+"$dir"} >"$out.next" 2>&1 || rc=$?
+      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.next" 2>&1 || rc=$?
       if [ -z "$first" ]; then
         first="$rc"; cp "$out.next" "$out"
       elif [ "$rc" != "$first" ]; then
@@ -209,25 +209,55 @@ expect fail "a copied ChatGPT desktop app icon (com.openai.chat only) is flagged
 expect pass "a screenshot named after an agent is not a vendor icon" "$(fresh_repo v8)" docs/screens/13-new-task-claude-off.png "x"
 expect pass "a doc that mentions the extension ids in its text only" "$(fresh_repo v9)" docs/notes.md "reads anthropic.claude-code- and openai.chatgpt- icons at run time"
 
-# The per-line allow marker: a trailing `// check-banned: allow <reason>` (or `#`) after the match.
+# The per-line allow marker. A marked line is exempt only if its path and exact text are pinned in the
+# ALLOWLIST inside check-banned.sh (one entry today). The marker alone exempts nothing.
+PIN_PATH=Sources/Bellhop/NewTaskModel.swift
+PIN_TEXT="model.customDraft = \"$MODE\"  // check-banned: allow fixture for the refused custom model"
 OK_C="// check-banned: allow fixture for a refused value"
-expect pass "marker with a reason exempts a flag in Swift" "$(fresh_repo m1)" Sources/App/Fixture.swift "let draft = \"$MODE\"  $OK_C"
-expect pass "marker with '#' exempts a flag in a shell script" "$(fresh_repo m2)" scripts/launch.sh "codex $MODE # check-banned: allow documents the refusal"
-expect pass "marker with '#' exempts a flag in a Python script" "$(fresh_repo m3)" scripts/launch.py "args = ['$SKIP']  # check-banned: allow fixture"
-expect pass "marker exempts '-a never' and the config spelling too" "$(fresh_repo m4)" Sources/App/Fixture.swift "let s = \"-c $POLICY=never\" $OK_C"
-expect fail "marker without a reason does not exempt" "$(fresh_repo m5)" Sources/App/Fixture.swift "let draft = \"$MODE\"  // check-banned: allow"
-expect fail "marker with only spaces after it does not exempt" "$(fresh_repo m6)" Sources/App/Fixture.swift "let draft = \"$MODE\"  // check-banned: allow   "
-expect fail "marker on the previous line does not exempt" "$(fresh_repo m7)" Sources/App/Fixture.swift "$OK_C
-let draft = \"$MODE\""
-expect fail "marker on the next line does not exempt" "$(fresh_repo m8)" Sources/App/Fixture.swift "let draft = \"$MODE\"
-$OK_C"
-expect fail "a flag that sits inside the marker's own reason does not exempt" "$(fresh_repo m9)" Sources/App/Fixture.swift "let ok = 1 // check-banned: allow $MODE"
-expect fail "marker without the colon is not a marker" "$(fresh_repo m10)" Sources/App/Fixture.swift "let draft = \"$MODE\" // check-banned allow fixture"
-expect fail "marker with no space after // is not a marker" "$(fresh_repo m11)" Sources/App/Fixture.swift "let draft = \"$MODE\" //check-banned: allow fixture"
-expect fail "a marked line does not exempt an unmarked flag elsewhere in the file" "$(fresh_repo m12)" Sources/App/Fixture.swift "let a = \"$MODE\" $OK_C
-let b = \"$SKIP\""
-expect pass "marker at the end of a split argv pair exempts it" "$(fresh_repo m13)" Sources/App/Fixture.swift "let argv = [\"codex\", \"-a\",
+
+# with_pin <path> <exact text>: runs the checks below against a copy of check-banned.sh whose only
+# allowlist entry is the one given, so logic that sits behind the allowlist can be tested too.
+VARIANTS="$TMP/variants"
+mkdir -p "$VARIANTS"
+with_pin() {
+  local name="v$((n + 1))"
+  awk -v entry="$1\\\\t$2" '
+    index($0, "  $'"'"'Sources/Bellhop/NewTaskModel.swift") == 1 { print "  $'"'"'" entry "'"'"'"; next }
+    { print }
+  ' "$CHECK" > "$VARIANTS/$name.sh"
+  CHECK_SCRIPT="$VARIANTS/$name.sh"
+}
+real_script() { CHECK_SCRIPT=""; }
+
+# --- the pinned line ---
+expect pass "the pinned line in the pinned file passes" "$(fresh_repo m1)" "$PIN_PATH" "            $PIN_TEXT"
+expect pass "the pinned line passes with no indentation and trailing spaces" "$(fresh_repo m1b)" "$PIN_PATH" "$PIN_TEXT   "
+expect fail "the same text in another file fails" "$(fresh_repo m2)" Sources/Bellhop/Other.swift "            $PIN_TEXT"
+expect fail "the same text in the pinned file's name under another directory fails" "$(fresh_repo m2b)" Sources/App/NewTaskModel.swift "$PIN_TEXT"
+expect fail "a changed reason on the pinned line fails" "$(fresh_repo m3)" "$PIN_PATH" "model.customDraft = \"$MODE\"  // check-banned: allow a different reason"
+expect fail "an extra token on the pinned line fails" "$(fresh_repo m3b)" "$PIN_PATH" "$PIN_TEXT; extra()"
+expect fail "a different flag on a marked line in the pinned file fails" "$(fresh_repo m3c)" "$PIN_PATH" "model.customDraft = \"$SKIP\"  // check-banned: allow fixture for the refused custom model"
+expect fail "a marked command-building line that is not pinned fails (the reviewer's probe)" "$(fresh_repo m4)" Sources/Bellhop/Run.swift "args.append(\"$MODE\") // check-banned: allow needed for headless runs"
+expect fail "a marked line in a script is not pinned either" "$(fresh_repo m4b)" scripts/launch.sh "codex $MODE # check-banned: allow documents the refusal"
+expect fail "a marked line in a Python script is not pinned either" "$(fresh_repo m4c)" scripts/launch.py "args = ['$SKIP']  # check-banned: allow fixture"
+expect fail "a marked '-a never' / config spelling line is not pinned" "$(fresh_repo m4d)" Sources/App/Fixture.swift "let s = \"-c $POLICY=never\" $OK_C"
+expect fail "a marked split argv pair is not pinned" "$(fresh_repo m4e)" Sources/App/Fixture.swift "let argv = [\"codex\", \"-a\",
     \"never\"] $OK_C"
+expect fail "the pinned line does not cover an unmarked flag elsewhere in the file" "$(fresh_repo m5)" "$PIN_PATH" "$PIN_TEXT
+let b = \"$SKIP\""
+repo_np="$(fresh_repo m6)"
+expect fail "(setup) unpinned marked line" "$repo_np" Sources/Bellhop/Run.swift "args.append(\"$MODE\") // check-banned: allow needed for headless runs"
+if grep -q 'exemptions need the owner and an edit to ALLOWLIST in scripts/check-banned.sh' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the failure tells the author exemptions need the owner and an allowlist edit"; else FAIL=$((FAIL + 1)); echo "FAIL - no allowlist hint in: $(cat "$TMP/out.$n")"; fi
+
+# --- the marker's own form ---
+expect fail "marker without a reason does not exempt" "$(fresh_repo m7)" "$PIN_PATH" "model.customDraft = \"$MODE\"  // check-banned: allow"
+expect fail "marker on the previous line does not exempt" "$(fresh_repo m8)" "$PIN_PATH" "$OK_C
+model.customDraft = \"$MODE\""
+expect fail "marker on the next line does not exempt" "$(fresh_repo m9)" "$PIN_PATH" "model.customDraft = \"$MODE\"
+$OK_C"
+expect fail "marker without the colon is not a marker" "$(fresh_repo m10)" "$PIN_PATH" "model.customDraft = \"$MODE\" // check-banned allow fixture"
+expect fail "marker with no space after // is not a marker" "$(fresh_repo m11)" "$PIN_PATH" "model.customDraft = \"$MODE\" //check-banned: allow fixture"
+expect fail "a flag inside the marker's own reason does not exempt" "$(fresh_repo m12)" Sources/App/Fixture.swift "let ok = 1 // check-banned: allow $MODE"
 expect fail "marker on the line before a split argv pair does not exempt it" "$(fresh_repo m14)" Sources/App/Fixture.swift "$OK_C
 let argv = [\"codex\", \"-a\",
     \"never\"]"
@@ -238,15 +268,38 @@ expect fail "marker never exempts a 'Generated with' line" "$(fresh_repo m17)" d
 expect fail "marker never exempts a vendor extension path" "$(fresh_repo m18)" "assets/openai.chatgpt-0.4.1/icon.png" "x $OK_C"
 expect fail "marker never exempts an extra .icns" "$(fresh_repo m19)" Resources/Vendor.icns "x $OK_C"
 
-# Allowed lines are counted in the ok message.
-repo_m="$(fresh_repo m20)"
-expect pass "(setup) one marked line" "$repo_m" Sources/App/A.swift "let a = \"$MODE\" $OK_C"
+# --- flags after the marker (pinned in a variant, so only the 'nothing may follow' rule can refuse them) ---
+AFTER1="run([\"$MODE\", \"// check-banned: allow r\", \"$SKIP\"])"
+AFTER2="codex $MODE /* // check-banned: allow r */ $SKIP"
+BEFORE_ONLY="codex $MODE # check-banned: allow only the flag before the marker"
+with_pin scripts/launch.sh "$BEFORE_ONLY"
+expect pass "(control) a pinned line with the flag only before the marker passes" "$(fresh_repo l1)" scripts/launch.sh "$BEFORE_ONLY"
+with_pin scripts/launch.sh "$AFTER1"
+expect fail "a second flag after the marker fails, even if the line is pinned (inside a string)" "$(fresh_repo l2)" scripts/launch.sh "$AFTER1"
+with_pin scripts/launch.sh "$AFTER2"
+expect fail "a second flag after the marker fails, even if the line is pinned (after a block comment)" "$(fresh_repo l3)" scripts/launch.sh "$AFTER2"
+real_script
+expect fail "the two lines above fail unpinned as well" "$(fresh_repo l4)" scripts/launch.sh "$AFTER1
+$AFTER2"
+
+# --- a path with colons cannot carry the marker or shift the line split ---
+COLON_PATH="scripts/a:b:$MODE # check-banned: allow r.sh"
+expect fail "an unmarked flag in a file whose name has colons and a marker fails" "$(fresh_repo k1)" "$COLON_PATH" "codex $SKIP"
+expect fail "a flag in a file whose name has colons fails (no marker)" "$(fresh_repo k2)" "scripts/x:1:2:3.sh" "codex $MODE"
+with_pin "$COLON_PATH" "codex $SKIP"
+expect fail "(variant pins the same text under that path) the marker is still missing from the line" "$(fresh_repo k3)" "$COLON_PATH" "codex $SKIP"
+real_script
+
+# --- counts ---
+repo_c="$(fresh_repo m20)"
+expect pass "(setup) one pinned line" "$repo_c" "$PIN_PATH" "$PIN_TEXT"
 n=$((n + 1))
-run_check "$repo_m" "$TMP/out.$n" || true
+run_check "$repo_c" "$TMP/out.$n" || true
 if grep -qx 'check-banned: ok (1 line allowed by marker)' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the ok message counts one allowed line"; else FAIL=$((FAIL + 1)); echo "FAIL - ok message for one allowed line: $(cat "$TMP/out.$n")"; fi
-expect pass "(setup) a second marked line" "$repo_m" scripts/b.sh "codex $MODE # check-banned: allow fixture"
+expect pass "(setup) the pinned text twice" "$repo_c" "$PIN_PATH" "$PIN_TEXT
+$PIN_TEXT"
 n=$((n + 1))
-run_check "$repo_m" "$TMP/out.$n" || true
+run_check "$repo_c" "$TMP/out.$n" || true
 if grep -qx 'check-banned: ok (2 lines allowed by marker)' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the ok message counts two allowed lines"; else FAIL=$((FAIL + 1)); echo "FAIL - ok message for two allowed lines: $(cat "$TMP/out.$n")"; fi
 n=$((n + 1))
 run_check "$(fresh_repo m21)" "$TMP/out.$n" || true

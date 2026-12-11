@@ -4,7 +4,8 @@
 #
 # (a) The permission-skipping flags must never appear in the app's sources or in the scripts that
 #     build commands, written as a string or as argv array elements. Tests, which assert the flags
-#     are rejected, and this script are exempt.
+#     are rejected, and this script are exempt. A line may carry an exemption only if it is also
+#     pinned in ALLOWLIST below, which takes an edit to this file and so the owner's review.
 # (b) AI-attribution strings must not appear in any tracked file except the documents that state
 #     the rule (AGENTS.md) and this check and its test.
 #
@@ -37,14 +38,64 @@ ARGV_RE='["'"'"'`](-a|--ask-for-approval)["'"'"'`]\s*,\s*["'"'"'`]never["'"'"'`]
 
 failed=0
 allowed=0
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 
-# A flag match is exempt only when the SAME line ends in a comment of exactly this form, with a
-# non-empty reason, after the match: `// check-banned: allow <reason>` (or `#` in shell and Python).
-# For an argv pair split over lines, the marker goes on the line where the pair ends. The marker
-# covers the flag checks only: attribution strings and vendor-icon paths can never be allowed. Every
-# allowed line is counted in the final message, so exemptions stay visible in CI logs.
+# THE ALLOWLIST. A flag line is exempt only if BOTH hold: the line itself ends in the comment
+#   // check-banned: allow <reason>     (or `#` in shell and Python), after the banned text, so the
+#                                        exemption is visible where it is used, and
+# its file and exact text (leading and trailing whitespace trimmed, marker comment included) are
+# pinned here. A marked line that is not pinned fails. Adding an entry is a change to this control
+# file: it needs the owner, who is named in a comment on the entry with the date and the reason.
+# Entry format: path, a TAB, the exact line text.
+ALLOWLIST=(
+  # Approved by the owner on 2026-12-10: the snapshot fixture that fills the custom-model field with
+  # a value the app refuses, so the picture shows the refusal message. Not a command Bellhop builds.
+  $'Sources/Bellhop/NewTaskModel.swift\tmodel.customDraft = "--permission-mode"  // check-banned: allow fixture for the refused custom model'
+)
+# The text after the marker must hold no banned pattern, and the marker must follow the match.
 PERL_MARKER_RE='(?://|#) check-banned: allow \S'
 MARKER_RE='(//|#) check-banned: allow [^[:space:]]'
+not_pinned_hint="exemptions need the owner and an edit to ALLOWLIST in scripts/check-banned.sh"
+
+trim() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+# is_pinned <path> <text>: true if the trimmed text is pinned for that path.
+is_pinned() {
+  local want entry
+  want="$(trim "$2")"
+  for entry in "${ALLOWLIST[@]}"; do
+    if [ "${entry%%$'\t'*}" = "$1" ] && [ "${entry#*$'\t'}" = "$want" ]; then return 0; fi
+  done
+  return 1
+}
+
+kept=""
+# judge <path> <line> <text> <needs-match-before-marker: 1|0>: counts the hit as allowed, or adds
+# it to $kept with the reason it was refused.
+judge() {
+  local path="$1" lineno="$2" text="$3" before_needed="$4" before after
+  if ! [[ "$text" =~ $MARKER_RE ]]; then
+    kept="$kept$path:$lineno:$text"$'\n'
+    return
+  fi
+  before="${text%%check-banned: allow*}"
+  after="${text#*check-banned: allow}"
+  if [ "$before_needed" = 1 ] && ! grep -Eq -e "$SINGLE_LINE_RE" <<<"$before"; then
+    kept="$kept$path:$lineno:$text   <- the banned text must come before the marker"$'\n'
+  elif grep -Eq -e "$SINGLE_LINE_RE" <<<"$after"; then
+    kept="$kept$path:$lineno:$text   <- a banned pattern follows the marker"$'\n'
+  elif ! is_pinned "$path" "$text"; then
+    kept="$kept$path:$lineno:$text   <- marked but not in the allowlist: $not_pinned_hint"$'\n'
+  else
+    allowed=$((allowed + 1))
+  fi
+}
 
 # Prints the matches and records a failure. git grep exits 1 for "no match" and above 1 for an error.
 scan() { # label, then git grep arguments
@@ -61,41 +112,22 @@ scan() { # label, then git grep arguments
   fi
 }
 
-# Like scan, for the flag check: a git grep hit whose line carries a valid marker after the match is
-# counted in $allowed instead of failing. Hit lines look like path:line:text.
-scan_flags() { # label, then git grep arguments
-  local label="$1" out rc=0 line text before kept=""
-  shift
-  out="$(git -C "$ROOT" grep -n -I "$@")" || rc=$?
-  if [ "$rc" -eq 1 ]; then return 0; fi
-  if [ "$rc" -ne 0 ]; then
-    echo "check-banned: git grep failed (exit $rc) while checking: $label" >&2
-    exit 2
-  fi
-  while IFS= read -r line; do
-    text="${line#*:}"
-    text="${text#*:}"
-    if [[ "$text" =~ $MARKER_RE ]]; then
-      before="${text%%check-banned: allow*}"
-      if grep -Eq -e "$SINGLE_LINE_RE" <<<"$before"; then
-        allowed=$((allowed + 1))
-        continue
-      fi
-    fi
-    kept="$kept$line"$'\n'
-  done <<<"$out"
-  if [ -n "$kept" ]; then
-    echo "check-banned: $label" >&2
-    printf '%s' "$kept" >&2
-    failed=1
-  fi
-}
-
 # The scope of the flag checks: the app's sources and the scripts, minus tests and this script.
 FLAG_SCOPE=(Sources 'scripts/*.sh' 'scripts/*.py' ':(exclude)scripts/test-*' ':(exclude)scripts/check-banned.sh')
 
-scan_flags "permission-skipping flag in Sources/ or a command-building script (AGENTS.md: Safety)" \
-  -E -e "$SINGLE_LINE_RE" -- "${FLAG_SCOPE[@]}"
+# The flag check. `git grep -z` prints path NUL line NUL text NEWLINE, so a path may hold colons
+# (or newlines) without confusing the split. Every hit goes through judge.
+rc=0
+git -C "$ROOT" grep -z -n -I -E -e "$SINGLE_LINE_RE" -- "${FLAG_SCOPE[@]}" >"$work/grep.out" || rc=$?
+if [ "$rc" -gt 1 ]; then
+  echo "check-banned: git grep failed (exit $rc) while checking the flag patterns" >&2
+  exit 2
+fi
+while IFS= read -r -d '' hit_path; do
+  IFS= read -r -d '' hit_line
+  IFS= read -r hit_text || true
+  judge "$hit_path" "$hit_line" "$hit_text" 1
+done <"$work/grep.out"
 
 # Multi-line argv pairs.
 if ! command -v perl >/dev/null 2>&1; then
@@ -108,8 +140,10 @@ while IFS= read -r -d '' file; do
 done < <(git -C "$ROOT" ls-files -z -- "${FLAG_SCOPE[@]}")
 if [ "${#scope_files[@]}" -gt 0 ]; then
   rc=0
-  hits="$(cd "$ROOT" && perl -e '
-    my ($re, $marker) = (shift @ARGV, shift @ARGV); my $found = 0;
+  # Records on stdout, NUL separated: kind, path, line, text. MARKED means the line where the pair
+  # ends carries the marker after the match (judge decides); HIT means no marker.
+  (cd "$ROOT" && perl -e '
+    my ($re, $marker) = (shift @ARGV, shift @ARGV);
     for my $f (@ARGV) {
       open(my $fh, "<", $f) or die "check-banned: cannot open $f: $!\n";
       local $/; my $text = <$fh>; close $fh;
@@ -117,25 +151,37 @@ if [ "${#scope_files[@]}" -gt 0 ]; then
       while ($text =~ /$re/g) {
         my ($start, $end) = ($-[0], $+[0]);
         my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);
-        # The marker must sit on the line where the match ends, after the match.
+        my $bol = rindex($text, "\n", $end - 1) + 1;
         my $eol = index($text, "\n", $end); $eol = length($text) if $eol < 0;
         my $tail = substr($text, $end, $eol - $end);
-        if ($tail =~ /$marker/) { print "ALLOW\t$f:$line\n"; next; }
-        print "HIT\t$f:$line: $&\n"; $found = 1;
+        if ($tail =~ /$marker/) {
+          print "MARKED\0$f\0$line\0", substr($text, $bol, $eol - $bol), "\0";
+        } else {
+          print "HIT\0$f\0$line\0$&\0";
+        }
       }
     }
-    exit($found ? 1 : 0);
-  ' "$ARGV_RE" "$PERL_MARKER_RE" "${scope_files[@]}")" || rc=$?
-  allowed=$((allowed + $(grep -c $'^ALLOW\t' <<<"$hits" || true)))
-  hits="$(grep -v $'^ALLOW\t' <<<"$hits" | sed $'s/^HIT\t//' || true)"
-  if [ "$rc" -eq 1 ]; then
-    echo "check-banned: banned approval argv elements in Sources/ or a command-building script (AGENTS.md: Safety)" >&2
-    echo "$hits" >&2
-    failed=1
-  elif [ "$rc" -ne 0 ]; then
+  ' "$ARGV_RE" "$PERL_MARKER_RE" "${scope_files[@]}") >"$work/perl.out" || rc=$?
+  if [ "$rc" -ne 0 ]; then
     echo "check-banned: perl failed (exit $rc) during the multi-line argv check" >&2
     exit 2
   fi
+  while IFS= read -r -d '' kind; do
+    IFS= read -r -d '' hit_path
+    IFS= read -r -d '' hit_line
+    IFS= read -r -d '' hit_text
+    if [ "$kind" = MARKED ]; then
+      judge "$hit_path" "$hit_line" "$hit_text" 0
+    else
+      kept="$kept$hit_path:$hit_line:$hit_text   <- banned approval argv elements"$'\n'
+    fi
+  done <"$work/perl.out"
+fi
+
+if [ -n "$kept" ]; then
+  echo "check-banned: permission-skipping flag or approval argv in Sources/ or a command-building script (AGENTS.md: Safety)" >&2
+  printf '%s' "$kept" >&2
+  failed=1
 fi
 
 # (c) Vendor icons. AGENTS.md: "No third-party logos ... Never commit a `--local-icons` render or a
