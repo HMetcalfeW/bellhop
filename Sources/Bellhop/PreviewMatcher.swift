@@ -38,16 +38,8 @@ enum PreviewMatcher {
         return winner?.track
     }
 
-    /// ISRC first (undocumented endpoint, so a bad answer falls back), then the name search.
-    /// A network failure is thrown: the search would fail the same way.
+    /// Searches by artist, then title. A network failure is thrown.
     static func match(_ song: LibrarySong, using s: MusicPreviewSearch) async throws -> PreviewTrack? {
-        if let isrc = song.isrc, !isrc.isEmpty {
-            do {
-                if let first = try await s.lookup(isrc: isrc).first { return first }
-            } catch PreviewError.badResponse {
-            } catch PreviewError.http {
-            }
-        }
         let term = [song.artist, song.title].filter { !$0.isEmpty }.joined(separator: " ")
         return best(song, in: try await s.search(term))
     }

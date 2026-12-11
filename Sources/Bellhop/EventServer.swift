@@ -8,8 +8,6 @@ final class EventServer {
     private let path: String
     private let handler: ([String: Any]) -> Void
     private var fd: Int32 = -1
-    /// The socket's descriptor while one is held, else -1. A failed start holds none.
-    var heldDescriptor: Int32 { fd }
     private var source: DispatchSourceRead?
     private let acceptQueue = DispatchQueue(label: "bellhop.accept")
     private let readQueue = DispatchQueue(label: "bellhop.read")  // serial: keeps events in order
@@ -44,7 +42,7 @@ final class EventServer {
     /// Where the one note about a socket left wider than owner-only goes. Never the environment.
     var log: (String) -> Void = { NSLog("Bellhop: %@", $0) }
 
-    /// The listening descriptor, or -1 once closed. For tests only.
+    /// The listening descriptor, or -1 once closed or after a failed start. For tests only.
     var listenerDescriptor: Int32 { fd }
 
     func start() throws {
