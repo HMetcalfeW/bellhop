@@ -291,7 +291,7 @@ private enum Fix {
     }
 
     @Test func requestDetailSealsAndOpens() throws {
-        let body = try detail().seal(keys: keys)
+        let body = try detail().sealed(keys: keys).box
         #expect(RequestDetail.open(body, keys: keys) == detail())
     }
 
@@ -318,7 +318,7 @@ private enum Fix {
         let base = try detail(show: "").plaintext().count
         #expect(try detail(show: String(repeating: "a", count: 2600 - base)).plaintext().count == 2600)
         #expect(throws: RelayError.tooLarge) { try detail(show: String(repeating: "a", count: 2601 - base)).plaintext() }
-        #expect(throws: RelayError.tooLarge) { try detail(show: String(repeating: "a", count: 5000)).seal(keys: keys) }
+        #expect(throws: RelayError.tooLarge) { try detail(show: String(repeating: "a", count: 5000)).sealed(keys: keys) }
     }
 
     @Test func requestDetailParserIsStrict() throws {
@@ -344,7 +344,7 @@ private enum Fix {
     }
 
     @Test func requestDetailOpenRejectsTamperAndWrongPairing() throws {
-        let body = try detail().seal(keys: keys)
+        let body = try detail().sealed(keys: keys).box
         #expect(RequestDetail.open(body, keys: keys) != nil)
         // Flip one bit of the decoded bytes, so the tamper always changes the data (editing the
         // base64 text can be a no-op on padding bits): nonce, ciphertext and tag each in turn.
