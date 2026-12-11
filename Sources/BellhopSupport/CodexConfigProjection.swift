@@ -42,12 +42,15 @@ public enum CodexConfigProjection {
 
     /// What a Codex home that does not exist reads as: its `config.toml` is missing and nothing is
     /// set. Starting `codex app-server` would create the home and its databases, so the hook builds
-    /// this instead when it finds no home folder.
+    /// this instead when it finds no home folder. No system or managed layer and no requirements were
+    /// asked for, so the snapshot says it is blind to "managed" (requirements are managed settings,
+    /// and the contract has no separate word for them).
     public static func notSetUp(userFile: String, cwd: String?) -> HarnessSnapshot {
         let empty: [String: Any] = ["config": [String: Any](), "origins": [String: Any]()]
         var result = snapshot(configRead: empty, models: [], profiles: [], requirements: nil,
                               fileNames: [:], cwd: cwd) ?? HarnessSnapshot(harness: .codex, cwd: cwd)
         result.files = [HarnessFile(layer: .user, path: clean(userFile), state: "missing")]
+        result.blind = ["managed"]
         return result
     }
 

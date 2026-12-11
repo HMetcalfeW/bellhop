@@ -14,9 +14,10 @@ import Foundation
 public enum ClaudeSettingsProjection {
     /// The readings for every Claude row of the catalog, and one state per layer, in `layers`' order:
     /// "ok", "missing" (nil bytes), "invalid" (not RFC 8259 JSON, or not an object) or "unreadable"
-    /// (over 1 MB). A file with no bytes, or only JSON whitespace, is "ok" and sets nothing, as an empty
-    /// `{}`: the installer and a JSON text editor treat a blank file that way, and an editor that
-    /// saves one leaves exactly that. A layer that is not "ok" contributes nothing; it never hides a lower one.
+    /// (over 1 MB). A file with no bytes, or only JSON whitespace, is "ok" and sets nothing, as if it
+    /// held `{}`: it has no settings and nothing in it is wrong, so failing the whole read over it would
+    /// help no one. (The installer reads only a zero-byte file this way.) A layer that is not "ok"
+    /// contributes nothing; it never hides a lower one.
     ///
     /// - Parameters:
     ///   - layers: each settings file's bytes, highest precedence first; nil bytes is a missing file.

@@ -361,6 +361,17 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(subject.groups.flatMap(\.rows).allSatisfy { $0.origin == nil && !$0.locked && $0.warning == nil })
         #expect(subject.revealTitle == nil)
         #expect(subject.rootValue == "")
+        #expect(subject.footer == AgentsSettingsModel.codexUnaskedFooter, "says what it could not see")
+        #expect(subject.footer.contains("managed"))
+    }
+
+    @Test func aCodexThatWasReadKeepsItsFooterAndClaudeKeepsItsOwn() {
+        let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [
+            .codex: .loaded(snap(.codex)), .claude: .loaded(snap(.claude))]))
+        subject.perform(.tab(.codex))
+        #expect(subject.footer == AgentsSettingsModel.codexFooter)
+        subject.perform(.tab(.claude))
+        #expect(subject.footer == AgentsSettingsModel.claudeFooter)
     }
 
     @Test(arguments: [

@@ -1036,8 +1036,9 @@ done
 for blank in '' ' ' $'\n' $' \t\r\n '; do
   printf '%s' "$blank" > "$HCSET"
   runhc read claude
-  check "harness-config/claude: a blank user file ($(printf '%s' "$blank" | wc -c | tr -d ' ') bytes): exit 0, state ok, nothing read from it" test $rc -eq 0
-  check "harness-config/claude: a blank user file ($(printf '%s' "$blank" | wc -c | tr -d ' ') bytes): the file is ok and sets no model" hjq "d['files']==[{'layer':'user','path':'$HCH/.claude/settings.json','state':'ok'}] and R[('claude.model',None)].get('value') is None"
+  blankname="bytes $(printf '%s' "$blank" | od -An -tx1 | tr -s ' ' | sed 's/^ //')"
+  check "harness-config/claude: a blank user file (${blankname}): exit 0" test $rc -eq 0
+  check "harness-config/claude: a blank user file (${blankname}): the file is ok and sets no model" hjq "d['files']==[{'layer':'user','path':'$HCH/.claude/settings.json','state':'ok'}] and R[('claude.model',None)].get('value') is None"
 done
 rm -f "$HCSET"; mkfifo "$HCSET"
 runhc read claude
@@ -1195,14 +1196,33 @@ runhc read codex
 hfail "harness-config/codex: an app-server that never answers is stopped at its limit" 5
 check "harness-config/codex: the silent app-server was killed" dead "$T/fake-app-pid"
 rm -f "$HS/config.mode"
-# Each answer comes after 7 s, inside the 10 s a call may take, so only the 12 s limit on the whole exchange
-# can stop the second call; it does, with the handshake done and config/read waiting. This run takes 12 s.
-printf '7' > "$HS/delay"
+# Each answer comes 4.5 s late, inside the 10 s a call may take. config/read is answered at 9 s, inside the
+# 12 s limit on the whole exchange, and permissionProfile/list would be answered at 13.5 s, after it. Only the
+# overall limit can stop that call at 12 s: its own limit would allow it until 19.5 s, and a run with no overall
+# limit gets the profiles. So the read goes on with no profiles (and no requirements, the time being spent).
+# This run takes 12 s.
+printf '4.5' > "$HS/delay"
 runhc read codex
-hfail "harness-config/codex: slow answers that together pass the 12 s overall limit are stopped by it" 5
-check "harness-config/codex: the overall limit is a timeout, reached during config/read" bash -c "grep -q 'did not answer in time' '$T/hc.err' && [ \"\$(cut -f1 '$T/fake-methods.log' | paste -sd' ' -)\" = 'initialize initialized config/read' ]"
-check "harness-config/codex: the slow app-server was killed" dead "$T/fake-app-pid"
+check "harness-config/codex: slow answers: exit 0, the config read at 9 s is kept, and no profiles came before the overall limit" hjq "$rc==0 and d['version']=='sha256:user0001' and d['profiles']==[] and 'requirements' not in d"
+check "harness-config/codex: slow answers: the profile list is the call the overall limit stopped" bash -c "grep -q 'permissionProfile/list failed (codex app-server did not answer in time)' '$T/hc.err' && [ \"\$(cut -f1 '$T/fake-methods.log' | paste -sd' ' -)\" = 'initialize initialized config/read permissionProfile/list' ]"
+check "harness-config/codex: slow answers: the slow app-server was killed" dead "$T/fake-app-pid"
 rm -f "$HS/delay"
+
+# A reply Codex could send within the 2 MB reply cap can still print as more than 1 MB: each list is printed as
+# the value and again as its layer's. That is exit 5, with nothing on stdout.
+python3 -I - "$HS/config-read.json" "$HCX/config.toml" <<'PY'
+import json, sys
+names = ["n%03d" % i + "x" * 350 for i in range(500)]
+table = {n: True for n in names}
+cfg = {"plugins": table, "apps": table, "features": table, "project_doc_fallback_filenames": names}
+layer = {"name": {"type": "user", "file": sys.argv[2], "profile": None}, "version": "sha256:big", "config": cfg}
+open(sys.argv[1], "w").write(json.dumps({"config": cfg, "origins": {}, "layers": [layer]}))
+PY
+check "harness-config/codex: the large reply is under the 2 MB reply cap" test "$(wc -c < "$HS/config-read.json" | tr -d ' ')" -lt 2097152
+runhc read codex
+hfail "harness-config/codex: a snapshot over 1 MB" 5
+check "harness-config/codex: a snapshot over 1 MB says so" grep -q 'over 1 MB' "$T/hc.err"
+hsfixtures
 
 # A Codex home that does not exist is not set up: a snapshot with no config file, and Codex is not started
 # (it would create the folder and its databases because a page was opened).

@@ -523,6 +523,9 @@ final class AgentsSettingsModel {
     static let claudeFooter = "Read from settings.json and the folder's project files. Bellhop can't see managed "
         + "settings, your shell's environment or a --settings flag, and any of them can override these."
     static let codexFooter = "Read from Codex itself, so project files and managed settings are included."
+    /// A Codex that has no settings folder was not asked, so nothing beyond the user's own file was read.
+    static let codexUnaskedFooter = "Codex has no settings folder yet. Bellhop can't see project files or managed "
+        + "settings until it does."
     /// Folders of live sessions: at most this many.
     static let maxFolders = 8
     /// Characters of the folder on its row.
@@ -595,7 +598,10 @@ final class AgentsSettingsModel {
 
     var readingText: String { "Reading \(tab == .claude ? "Claude Code's" : "Codex's") settings…" }
 
-    var footer: String { tab == .claude ? Self.claudeFooter : Self.codexFooter }
+    var footer: String {
+        if tab == .claude { return Self.claudeFooter }
+        return snapshot?.blind.contains("managed") == true ? Self.codexUnaskedFooter : Self.codexFooter
+    }
 
     /// The Folder row's value.
     var folderValue: String {

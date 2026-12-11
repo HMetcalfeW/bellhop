@@ -135,6 +135,7 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
         #expect(snapshot.cwd == "/Users/you/work/site")
         #expect(snapshot.files == [HarnessFile(layer: .user, path: userFile, state: "missing")])
         #expect(snapshot.version == "")
+        #expect(snapshot.blind == ["managed"], "no system or managed layer and no requirements were asked for")
         #expect(snapshot.readings.allSatisfy { $0.value == nil && $0.layers.isEmpty })
         #expect(snapshot.models.isEmpty && snapshot.profiles.isEmpty && snapshot.requirements == nil)
         #expect(HarnessSnapshot.decode(try JSONEncoder().encode(snapshot), expecting: .codex) == snapshot)
