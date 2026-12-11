@@ -385,7 +385,10 @@ final class SmartTextService {
     /// After a restart the store replays only each session's last event: titles come back from the file.
     func restoreTitles() {
         guard prefs.provider != .off else { return }
-        for session in store.sessions.values { restoreTitle(for: session) }
+        for session in store.sessions.values {
+            dropTitleOvertakenByAuthored(session)
+            restoreTitle(for: session)
+        }
     }
 
     /// The user renamed the session after a smart title was written: the harness's title wins for good

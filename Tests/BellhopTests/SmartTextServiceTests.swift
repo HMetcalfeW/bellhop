@@ -918,6 +918,33 @@ private func titleOf(_ request: SmartRequest) -> String {
         let again = h.rebuild()
         #expect(again.requestsToday == 1)
     }
+
+    @Test func aSessionRenamedWhileBellhopWasQuitLosesItsCachedTitleAtLaunch() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Some fine title") }
+        h.start()
+        await h.prompt(firstPrompt)
+        h.start("b")
+        #expect(h.file()?.titles["a"] != nil)
+        // The user renamed "a" while Bellhop was not running: only the replayed last event shows it.
+        h.ingest("SessionStart", extra: ["session_title": "Renamed while quit"], replay: true)
+        let again = h.rebuild()
+        again.restoreTitles()
+        #expect(again.cachedTitle(for: "a") == nil, "Recents must not show the model's title over the user's")
+        #expect(h.file()?.titles["a"] == nil, "and the file forgets it")
+        #expect(h.store.sessions["a"]?.displayTitle == "Renamed while quit")
+    }
+
+    @Test func aSessionNeverRenamedGetsItsCachedTitleBackAtLaunch() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Some fine title") }
+        h.start()
+        await h.prompt(firstPrompt)
+        let again = h.rebuild()
+        again.restoreTitles()
+        #expect(again.cachedTitle(for: "a") == "Some fine title")
+        #expect(h.file()?.titles["a"] != nil)
+    }
 }
 
 // MARK: - The breaker and the hard stops
