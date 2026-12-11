@@ -13,16 +13,16 @@ import Testing
     }
 
     @Test func theSameVersionOnDiskNeedsNoRestart() {
-        #expect(!watch(disk: BundleVersion(short: "0.2.0", build: "7")).needsRestart())
+        #expect(watch(disk: BundleVersion(short: "0.2.0", build: "7")).notice() == nil)
     }
 
     @Test(arguments: [("0.3.0", "7"), ("0.2.0", "8"), ("0.1.0", "7")])
     func aDifferentVersionOrBuildOnDiskNeedsARestart(short: String, build: String) {
-        #expect(watch(disk: BundleVersion(short: short, build: build)).needsRestart())
+        #expect(watch(disk: BundleVersion(short: short, build: build)).notice() != nil)
     }
 
     @Test func aBundleThatIsGoneNeedsNothing() {
-        #expect(!watch(disk: nil).needsRestart())
+        #expect(watch(disk: nil).notice() == nil)
     }
 
     @Test func theTimerAsksNoMoreOftenThanEveryFiveMinutes() {
@@ -32,7 +32,7 @@ import Testing
     @Test func theWatchReadsTheDiskEachTimeItIsAsked() {
         var reads = [BundleVersion?]([nil, running, BundleVersion(short: "0.3.0", build: "8")])
         let w = UpdateWatch(running: running, readDisk: { reads.removeFirst() })
-        #expect([w.needsRestart(), w.needsRestart(), w.needsRestart()] == [false, false, true])
+        #expect([w.notice() != nil, w.notice() != nil, w.notice() != nil] == [false, false, true])
     }
 }
 
@@ -805,13 +805,13 @@ private final class Rig {
         let server = EventServer(path: path) { _ in }
         for _ in 0..<5 {
             #expect(throws: EventServer.Failure.self) { try server.start() }  // the folder is not there yet
-            #expect(server.heldDescriptor == -1, "a failed attempt closes its own descriptor")
+            #expect(server.listenerDescriptor == -1, "a failed attempt closes its own descriptor")
         }
 
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try server.start()
-        #expect(server.heldDescriptor >= 0)
+        #expect(server.listenerDescriptor >= 0)
         // A client can now connect: the retry really listens.
         let client = socket(AF_UNIX, SOCK_STREAM, 0)
         defer { close(client) }

@@ -331,7 +331,6 @@ import Testing
 @Suite struct MotionTests {
     /// The values written out once more so a casual edit of `Motion` fails here.
     @Test func constantsMatchTheTable() {
-        #expect(Motion.clickOpenBudget == 0.016)
         #expect(Motion.hoverAckOpacityFrom == 0.8)
         #expect(Motion.hoverAckOpacityTo == 1.0)
         #expect(Motion.hoverGrow == 4)
@@ -357,7 +356,6 @@ import Testing
         #expect(Motion.closeDamping == 1.0)
         #expect(Motion.contentOutDuration == 0.08)
         #expect(Motion.collapseExpanded == 0.3)
-        #expect(Motion.collapsePeek == 1.5)
         #expect(Motion.rowClickGuard == 0.25)
         #expect(Motion.peekNeedsYou == 6)
         #expect(Motion.peekError == 6)

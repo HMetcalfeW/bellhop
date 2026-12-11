@@ -96,6 +96,9 @@ extension SettingsModel {
         case .phoneSubscription: return "Subscription"
         case .phoneAlerts(let agent): return agent.label
         case .hooks: return "Hooks"
+        case .smart: return SmartCopy.pageTitle
+        case .smartModel: return SmartCopy.modelPageTitle
+        case .smartSent: return SmartCopy.whatGetsSentLabel
         case .general: return "General"
         case .waitingShortcut: return "Jump shortcut"
         case .about: return "About"
@@ -165,6 +168,9 @@ private struct SettingsContent: View {
         case .phoneSubscription: "phone-subscription"
         case .phoneAlerts: "phone-alerts"
         case .hooks: "hooks"
+        case .smart: "smart"
+        case .smartModel: "smart-model"
+        case .smartSent: "smart-sent"
         case .general: "general"
         case .waitingShortcut: "waiting-shortcut"
         case .about: "about"
@@ -196,6 +202,9 @@ private struct SettingsContent: View {
         case .phonePairing, .phoneSubscription: PhonePairingPage(model: model, ui: ui)
         case .phoneAlerts(let agent): PhoneAlertMomentsPage(model: model, ui: ui, agent: agent)
         case .hooks: SettingsHooksPage(model: model, ui: ui)
+        case .smart: SmartSettingsPage(model: model, ui: ui)
+        case .smartModel: SmartModelPage(model: model, ui: ui)
+        case .smartSent: SmartSentPage()
         case .general: SettingsGeneralPage(model: model, ui: ui)
         case .waitingShortcut: SettingsWaitingShortcutPage(model: model, ui: ui)
         case .about: SettingsAboutPage(model: model, ui: ui)
@@ -497,7 +506,7 @@ private struct SettingsParagraph: View {
 }
 
 /// The selection mark, or the space it would take.
-private struct CheckMark: View {
+struct CheckMark: View {
     let shown: Bool
 
     var body: some View {
@@ -743,11 +752,6 @@ private struct FilterFieldRow: View {
     let ui: IslandUI
     @Environment(\.bellhopSnapshot) private var snapshot
 
-    private var blockedAction: LibraryAction? {
-        guard case .library(let id) = model.tab, case .blocked(_, let a) = model.libraryState(id).phase else { return nil }
-        return a
-    }
-
     private var placeholder: String {
         switch model.tab {
         case .builtin: "Filter sounds"
@@ -758,15 +762,12 @@ private struct FilterFieldRow: View {
     }
 
     private func libraryPlaceholder(_ id: String) -> String {
-        if let prompt = blockedAction?.textPrompt { return prompt }
-        return model.libraryState(id).showsPlaylists ? "Filter playlists" : "Filter songs"
+        model.libraryState(id).showsPlaylists ? "Filter playlists" : "Filter songs"
     }
 
     private func submit() {
         if model.tab == .search {
             model.perform(.submitSearch)
-        } else if let a = blockedAction, a.textPrompt != nil {
-            model.perform(.libraryAction(a.id))
         }
     }
 
@@ -1030,27 +1031,14 @@ private struct LibraryList: View {
             if state.openPlaylist == nil {
                 // A filter narrows the songs; the playlists are another list, and a library with none has no row.
                 if model.showsFixedRows, !state.playlists.isEmpty { PlaylistsEntry(ui: ui, count: state.playlists.count) }
-                songsHeader(state)
+                SettingsGroupHeader(title: "Songs")
             }
             ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
                 SongRow(ui: ui, song: song, note: model.songNote(libraryID, song),
                         unavailable: state.noPreview.contains(song.id), place: RowPlace(index, of: songs.count))
             }
             emptyNote(count: songs.count, state)
-            if state.next != nil { LoadMoreRow(ui: ui, loading: state.loading) }
         }
-    }
-
-    /// "Songs", with the library's second action (a Disconnect, say) at its right.
-    private func songsHeader(_ state: LibraryState) -> some View {
-        SettingsGroupHeader(title: "Songs")
-            .overlay(alignment: .bottomTrailing) {
-                if let a = state.secondary {
-                    LinkLabel(text: a.label, hot: ui.isHot(.libraryAction(a.id)))
-                        .settingsTarget(.libraryAction(a.id))
-                        .padding(.bottom, 2)
-                }
-            }
     }
 
     @ViewBuilder
@@ -1099,11 +1087,6 @@ private struct BlockedLibrary: View {
                 QuietButton(label: action.label, hot: ui.isHot(.libraryAction(action.id)))
                     .settingsTarget(.libraryAction(action.id))
                     .padding(.horizontal, SettingsGrid.inset)
-                if action.textPrompt != nil {
-                    Text("Type it in the field above, then press Return.")
-                        .font(.system(size: 11)).foregroundStyle(Theme.text3)
-                        .padding(.horizontal, SettingsGrid.pad)
-                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1148,24 +1131,6 @@ private struct PlaylistRow: View {
         .accessibilityLabel(list.name)
         .accessibilityValue("\(list.count)")
         .settingsTarget(.libraryPlaylist(list.id))
-    }
-}
-
-private struct LoadMoreRow: View {
-    let ui: IslandUI
-    let loading: Bool
-
-    var body: some View {
-        let hot = ui.isHot(.libraryMore)
-        SettingsRow(hot: hot) {
-            Text(loading ? "Reading…" : "Load more")
-                .font(.system(size: 13))
-                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
-            Spacer(minLength: 0)
-        }
-        .contentShape(Rectangle())
-        .settingsTarget(.libraryMore)
-        .padding(.top, SettingsMetrics.sectionGap)
     }
 }
 

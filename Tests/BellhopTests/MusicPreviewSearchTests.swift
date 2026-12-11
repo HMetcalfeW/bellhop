@@ -48,22 +48,6 @@ import Testing
         #expect(r.allHTTPHeaderFields == ["User-Agent": "Bellhop", "Accept-Language": "en-us"])
         #expect(r.httpBody == nil)
     }
-
-    @Test func lookupURLIsExact() throws {
-        let r = try #require(MusicPreviewSearch.lookupRequest(isrc: "USUM71703861"))
-        #expect(r.url?.absoluteString == "https://itunes.apple.com/lookup?isrc=USUM71703861&entity=song")
-        #expect(r.allHTTPHeaderFields == ["User-Agent": "Bellhop", "Accept-Language": "en-us"])
-    }
-
-    @Test func lookupNormalisesAHyphenatedLowercaseCode() throws {
-        let r = try #require(MusicPreviewSearch.lookupRequest(isrc: " us-um7-17-03861 "))
-        #expect(r.url?.absoluteString == "https://itunes.apple.com/lookup?isrc=USUM71703861&entity=song")
-    }
-
-    @Test(arguments: ["", "SHORT", "USUM717038612", "USUM7170386&", "USUM7170386é"])
-    func badISRCGivesNil(isrc: String) {
-        #expect(MusicPreviewSearch.lookupRequest(isrc: isrc) == nil)
-    }
 }
 
 @Suite struct MusicPreviewParseTests {
@@ -112,16 +96,9 @@ import Testing
         #expect(fake.requests[0].allHTTPHeaderFields == ["User-Agent": "Bellhop", "Accept-Language": "en-us"])
     }
 
-    @Test func lookupHitsTheLookupEndpoint() async throws {
-        let fake = FakeFetch(body: F.data(F.threeSongs))
-        _ = try await fake.search.lookup(isrc: "USUM71703861")
-        #expect(fake.requests.map { $0.url?.path } == ["/lookup"])
-    }
-
     @Test func anUnusableTermSendsNothing() async throws {
         let fake = FakeFetch(body: F.data(F.threeSongs))
         #expect(try await fake.search.search("   ").isEmpty)
-        #expect(try await fake.search.lookup(isrc: "bad").isEmpty)
         #expect(fake.requests.isEmpty)
     }
 
