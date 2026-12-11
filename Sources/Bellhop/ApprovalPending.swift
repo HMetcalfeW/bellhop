@@ -41,7 +41,6 @@ struct ApprovalPending {
     private var books: [String: Book] = [:]
     private var arrivals: [TimeInterval] = []
 
-    var isEmpty: Bool { requests.isEmpty }
     var waitingRids: [String] { requests.values.filter { $0.state == .waiting }.map(\.rid).sorted() }
     var hasWaiting: Bool { requests.values.contains { $0.state == .waiting } }
 

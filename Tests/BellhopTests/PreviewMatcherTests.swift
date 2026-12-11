@@ -140,32 +140,7 @@ import Testing
         URLComponents(url: r.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "term" }?.value
     }
 
-    @Test func anISRCLookupWinsAndSkipsTheSearch() async throws {
-        let hit = F.track(7, "Whatever", "Anyone")
-        let fake = FakeFetch(body: F.json([hit, F.track(8, "Other", "Other")]))
-        let found = try await PreviewMatcher.match(F.song("Halo", "Beyoncé", isrc: "USSM10803620"), using: fake.search)
-        #expect(found?.id == 7)
-        #expect(fake.requests.map { $0.url?.path } == ["/lookup"])
-    }
-
-    @Test func anEmptyLookupFallsBackToTheSearch() async throws {
-        let fake = FakeFetch { r in
-            r.url?.path == "/lookup" ? (F.data(F.empty), 200) : (F.json([F.track(5, "Halo", "Beyoncé")]), 200)
-        }
-        let found = try await PreviewMatcher.match(F.song("Halo", "Beyoncé", isrc: "USSM10803620"), using: fake.search)
-        #expect(found?.id == 5)
-        #expect(fake.requests.map { $0.url?.path } == ["/lookup", "/search"])
-    }
-
-    @Test func aBrokenLookupFallsBackToTheSearch() async throws {
-        let fake = FakeFetch { r in
-            r.url?.path == "/lookup" ? (Data("<html>".utf8), 200) : (F.json([F.track(5, "Halo", "Beyoncé")]), 200)
-        }
-        let found = try await PreviewMatcher.match(F.song("Halo", "Beyoncé", isrc: "USSM10803620"), using: fake.search)
-        #expect(found?.id == 5)
-    }
-
-    @Test func aSongWithoutAnISRCSearchesForArtistThenTitle() async throws {
+    @Test func theSearchTermIsArtistThenTitle() async throws {
         let fake = FakeFetch(body: F.json([F.track(5, "Halo", "Beyoncé")]))
         let found = try await PreviewMatcher.match(F.song("Halo", "Beyoncé"), using: fake.search)
         #expect(found?.id == 5)
@@ -182,7 +157,7 @@ import Testing
     @Test func aNetworkFailureIsThrown() async {
         let offline = MusicPreviewSearch { _ in throw URLError(.notConnectedToInternet) }
         await #expect(throws: PreviewError.offline) {
-            try await PreviewMatcher.match(F.song("Halo", "Beyoncé", isrc: "USSM10803620"), using: offline)
+            try await PreviewMatcher.match(F.song("Halo", "Beyoncé"), using: offline)
         }
         let limited = FakeFetch(status: 429)
         await #expect(throws: PreviewError.rateLimited) {

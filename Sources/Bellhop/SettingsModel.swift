@@ -93,12 +93,10 @@ struct LibraryState: Equatable {
     enum Phase: Equatable { case idle, loading, blocked(String, LibraryAction?), ready }
 
     var phase: Phase = .idle
-    var secondary: LibraryAction?
     var showsPlaylists = false
     var playlists: [LibraryPlaylist] = []
     var openPlaylist: LibraryPlaylist?
     var songs: [LibrarySong] = []
-    var next: String?
     var loading = false             // a songs or playlists page is being read
     var findingSong: String?
     var noPreview: Set<String> = []
@@ -356,7 +354,7 @@ final class SettingsModel {
         switch a {
         case .open, .openHooks, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
         case .choose, .clipTone, .chooseFile, .deleteClip: pick(a)
-        case .librarySongs, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction:
+        case .librarySongs, .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction:
             browse(a)
         case .submitSearch, .searchResult, .openStore: lookup(a)
         case .playDraft, .saveDraft: edit(a)
@@ -456,18 +454,14 @@ final class SettingsModel {
         switch a {
         case .librarySongs:
             update(id) { $0.showsPlaylists = false; $0.openPlaylist = nil }
-            loadSongs(id, playlist: nil, cursor: nil)
+            loadSongs(id, playlist: nil)
         case .libraryPlaylists:
             update(id) { $0.showsPlaylists = true; $0.openPlaylist = nil }
             loadPlaylists(id)
         case .libraryPlaylist(let pid):
             guard let list = libraryState(id).playlists.first(where: { $0.id == pid }) else { return }
             update(id) { $0.showsPlaylists = false; $0.openPlaylist = list }
-            loadSongs(id, playlist: pid, cursor: nil)
-        case .libraryMore:
-            let s = libraryState(id)
-            guard let next = s.next, !s.loading else { return }
-            loadSongs(id, playlist: s.openPlaylist?.id, cursor: next)
+            loadSongs(id, playlist: pid)
         case .librarySong(let songID):
             guard let song = libraryState(id).songs.first(where: { $0.id == songID }) else { return }
             pickSong(song, library: id)
@@ -850,8 +844,7 @@ extension SettingsModel {
             if state.showsPlaylists { return visiblePlaylists(id).map { .libraryPlaylist($0.id) } }
             let entry: [SettingsAction] = state.openPlaylist == nil && showsFixedRows && !state.playlists.isEmpty
                 ? [.libraryPlaylists] : []
-            let more: [SettingsAction] = state.next != nil ? [.libraryMore] : []
-            return entry + visibleSongs(id).map { .librarySong($0.id) } + more
+            return entry + visibleSongs(id).map { .librarySong($0.id) }
         case .search:
             return search.phase == .done ? search.results.map { .searchResult($0.id) } : []
         }
@@ -921,9 +914,9 @@ extension SettingsModel {
             switch access {
             case .blocked(let why, let action):
                 update(id) { $0.phase = .blocked(why, action) }
-            case .ready(let secondary):
-                update(id) { $0.phase = .ready; $0.secondary = secondary }
-                await fetchSongs(id, lib, playlist: nil, cursor: nil, epoch: epoch)
+            case .ready:
+                update(id) { $0.phase = .ready }
+                await fetchSongs(id, lib, playlist: nil, epoch: epoch)
                 // The "Playlists" row only exists for a library that has some, so they are counted with it.
                 guard libraryEpochs[id] == epoch, let lists = try? await lib.playlists(),
                       libraryEpochs[id] == epoch else { return }
@@ -932,22 +925,19 @@ extension SettingsModel {
         }
     }
 
-    private func loadSongs(_ id: String, playlist: String?, cursor: String?) {
+    private func loadSongs(_ id: String, playlist: String?) {
         guard let lib = library(id) else { return }
         let epoch = bumpEpoch(id)
-        spawn { [self] in await fetchSongs(id, lib, playlist: playlist, cursor: cursor, epoch: epoch) }
+        spawn { [self] in await fetchSongs(id, lib, playlist: playlist, epoch: epoch) }
     }
 
-    private func fetchSongs(_ id: String, _ lib: SongLibrary, playlist: String?, cursor: String?, epoch: Int) async {
+    private func fetchSongs(_ id: String, _ lib: SongLibrary, playlist: String?, epoch: Int) async {
         update(id) { $0.loading = true }
         defer { if libraryEpochs[id] == epoch { update(id) { $0.loading = false } } }
         do {
-            let page = try await lib.songs(playlist: playlist, cursor: cursor)
+            let page = try await lib.songs(playlist: playlist, cursor: nil)
             guard libraryEpochs[id] == epoch else { return }
-            update(id) {
-                $0.songs = cursor == nil ? page.songs : $0.songs + page.songs
-                $0.next = page.next
-            }
+            update(id) { $0.songs = page.songs }
         } catch {
             guard libraryEpochs[id] == epoch else { return }
             fail(error)
@@ -971,18 +961,12 @@ extension SettingsModel {
         }
     }
 
-    /// Runs a blocked-state or secondary action (the field's text goes with it when it asks for
-    /// one), then asks for access again.
+    /// Runs the blocked state's action, then asks for access again.
     private func runLibraryAction(_ actionID: String, on lib: SongLibrary) {
-        let s = libraryState(lib.id)
-        var action: LibraryAction?
-        if case .blocked(_, let a) = s.phase, a?.id == actionID { action = a }
-        if action == nil, s.secondary?.id == actionID { action = s.secondary }
-        guard let action else { return }
-        let text = action.textPrompt == nil ? nil : query
+        guard case .blocked(_, let a) = libraryState(lib.id).phase, let action = a, action.id == actionID else { return }
         query = ""
         spawn { [self] in
-            await lib.perform(action, text: text)
+            await lib.perform(action, text: nil)
             if case .library(lib.id) = tab, case .picker = route { openLibrary(lib.id) }
         }
     }
