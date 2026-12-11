@@ -351,9 +351,9 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
 }
 
 @Suite struct HarnessCatalogAliasTests {
-    /// Values copied from #56 at f0835a1: `ClaudeModelCatalog.aliases` and the cases its
-    /// `TaskModelCatalogOptionsTests` feed `family` through `isDenied`.
-    @Test func aliasListIsNumberFiftySixsInItsOrder() {
+    /// The picker lists these in this order, and `TaskModelCatalogOptionsTests` feeds the same
+    /// cases through `family` by way of `isDenied`.
+    @Test func aliasListKeepsThePickersOrder() {
         #expect(ClaudeModelAliases.aliases == ["opus", "sonnet", "haiku", "fable"])
     }
 
