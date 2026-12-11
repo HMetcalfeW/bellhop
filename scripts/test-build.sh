@@ -10,9 +10,17 @@ trap 'rm -rf "$dir"' EXIT
 dir="$(cd "$dir" && pwd -P)"
 fakes="$dir/fakes"
 proj="$dir/proj"
-mkdir -p "$fakes" "$proj/scripts" "$proj/Resources" "$dir/bin" "$dir/home"
+mkdir -p "$fakes" "$proj/scripts" "$proj/Resources/ThirdPartyLicenses" "$dir/bin" "$dir/home"
 cp "$SRC/scripts/build.sh" "$SRC/scripts/assemble-app.sh" "$proj/scripts/"
 cp "$SRC/Resources/Info.plist" "$SRC/Resources/Release.entitlements" "$proj/Resources/"
+cp "$SRC/Resources/ThirdPartyLicenses/Sparkle.txt" "$proj/Resources/ThirdPartyLicenses/"
+# A Sparkle.framework with the real layout SwiftPM leaves in the bin directory: the parts the build
+# signs, and the Versions/Current symlink the signature seals.
+sparkle="$dir/bin/Sparkle.framework/Versions/B"
+mkdir -p "$sparkle/XPCServices/Installer.xpc" "$sparkle/XPCServices/Downloader.xpc" "$sparkle/Updater.app"
+: > "$sparkle/Sparkle"
+: > "$sparkle/Autoupdate"
+ln -s B "$dir/bin/Sparkle.framework/Versions/Current"
 : > "$dir/bin/Bellhop"
 : > "$dir/bin/bellhop-hook"
 chmod +x "$dir/bin/Bellhop" "$dir/bin/bellhop-hook"
@@ -24,6 +32,22 @@ echo "swift $*" >> "$FAKE_DIR/calls.log"
 [ "${1:-}" = build ] && [ "${2:-}" = -c ] && [ "${3:-}" = release ] || { echo "fake swift: unexpected: $*" >&2; exit 2; }
 [ "${4:-}" = --show-bin-path ] && echo "$FAKE_DIR/bin"
 exit 0
+STUB
+
+# xcrun: only `otool -l BINARY` (the real LC_RPATH listing format) and `install_name_tool -delete_rpath`.
+cat > "$fakes/xcrun" <<'STUB'
+#!/bin/bash
+echo "xcrun $*" >> "$FAKE_DIR/calls.log"
+case "${1:-}" in
+  otool)
+    [ "${2:-}" = -l ] && [ $# -eq 3 ] || { echo "fake xcrun: unexpected: $*" >&2; exit 2; }
+    for rp in @executable_path/../Frameworks /Library/Developer/CommandLineTools/usr/lib/swift-5.5/macosx /usr/lib/swift; do
+      printf 'Load command 1\n          cmd LC_RPATH\n      cmdsize 40\n         path %s (offset 12)\n' "$rp"
+    done ;;
+  install_name_tool)
+    [ "${2:-}" = -delete_rpath ] && [ $# -eq 4 ] || { echo "fake xcrun: unexpected: $*" >&2; exit 2; } ;;
+  *) echo "fake xcrun: unexpected tool: ${1:-}" >&2; exit 2 ;;
+esac
 STUB
 
 # security: find-identity prints the real listing format, with the identity only if FAKE_IDENTITY is set.
@@ -52,7 +76,7 @@ STUB
 # makes the call for that identifier fail.
 cat > "$fakes/codesign" <<'STUB'
 #!/bin/bash
-sign="" id="" opts="" ent="" target=""
+sign="" id="" opts="" ent="" keep="" target=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --force|-f) shift ;;
@@ -60,6 +84,7 @@ while [ $# -gt 0 ]; do
     --identifier|-i) id="$2"; shift 2 ;;
     --options|-o) opts="$2"; shift 2 ;;
     --entitlements) ent="$2"; shift 2 ;;
+    --preserve-metadata=*) keep="${1#*=}"; shift ;;
     -*) echo "fake codesign: unknown option $1" >&2; exit 2 ;;
     *) target="$1"; shift ;;
   esac
@@ -70,8 +95,8 @@ if [ -n "$ent" ]; then
   grep -q 'com.apple.security.automation.apple-events' "$ent" 2>/dev/null ||
     { echo "fake codesign: bad entitlements $ent" >&2; exit 1; }
 fi
-echo "codesign sign=$sign id=$id options=$opts entitlements=$ent target=$target" >> "$FAKE_DIR/calls.log"
-[ "${FAKE_CODESIGN_FAILS:-}" != "${id#dev.bellhop.}" ] || { echo "fake codesign: signing failed" >&2; exit 1; }
+echo "codesign sign=$sign id=$id options=$opts entitlements=$ent${keep:+ preserve=$keep} target=$target" >> "$FAKE_DIR/calls.log"
+[ -z "${FAKE_CODESIGN_FAILS:-}" ] || [ "${FAKE_CODESIGN_FAILS}" != "${id#dev.bellhop.}" ] || { echo "fake codesign: signing failed" >&2; exit 1; }
 STUB
 
 # ditto: SRC DST copy only.
@@ -120,6 +145,8 @@ calls_lack() { ! calls_have "$1"; }
 codesigns() { grep -c '^codesign ' "$dir/calls.log" || true; }
 # line_of PATTERN: the line number of the first call matching a fixed string, or 0.
 line_of() { grep -nF -- "$1" "$dir/calls.log" | head -1 | cut -d: -f1 | grep . || echo 0; }
+# line_of_exact LINE: the line number of the first call that is exactly LINE, or 0.
+line_of_exact() { grep -nxF -- "$1" "$dir/calls.log" | head -1 | cut -d: -f1 | grep . || echo 0; }
 # ordered FIRST SECOND: both calls happened, FIRST before SECOND.
 # shellcheck disable=SC2329
 ordered() {
@@ -128,11 +155,32 @@ ordered() {
   [ "$a" -gt 0 ] && [ "$b" -gt 0 ] && [ "$a" -lt "$b" ]
 }
 
-# With the stable identity: both signatures carry the hardened runtime.
+# With the stable identity: every signature carries the hardened runtime, and Sparkle's parts are
+# signed with the same identity first, inside out, so library validation loads the framework.
+SP="build/Bellhop.app/Contents/Frameworks/Sparkle.framework"
 FAKE_IDENTITY=1 build
 check "build with the identity succeeds" test "$code" -eq 0
 check "build reports the identity" has "Signing with 'Bellhop Local Signing'"
-check "two codesign calls" test "$(codesigns)" -eq 2
+check "five Sparkle parts, the hook and the app are signed" test "$(codesigns)" -eq 7
+check "the framework is embedded in the app" test -d "$proj/build/Bellhop.app/Contents/Frameworks/Sparkle.framework/Versions/B"
+check "the toolchain rpaths are scrubbed from the app binary" calls_have "xcrun install_name_tool -delete_rpath /Library/Developer/CommandLineTools/usr/lib/swift-5.5/macosx"
+check "the Swift runtime and Frameworks rpaths are kept" calls_lack "-delete_rpath /usr/lib/swift"
+check "Installer.xpc is signed with the identity and the runtime" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP/Versions/B/XPCServices/Installer.xpc"
+check "Downloader.xpc is signed with the identity and the runtime, keeping its entitlements" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= preserve=entitlements target=$SP/Versions/B/XPCServices/Downloader.xpc"
+check "only Downloader.xpc preserves metadata" test "$(grep -c ' preserve=' "$dir/calls.log")" -eq 1
+check "Autoupdate is signed with the identity and the runtime" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP/Versions/B/Autoupdate"
+check "Updater.app is signed with the identity and the runtime" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP/Versions/B/Updater.app"
+FW_CALL="codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP"
+check "the framework is signed with the identity and the runtime" test "$(line_of_exact "$FW_CALL")" -gt 0
+check "no signature uses --deep" calls_lack "deep"
+check "Installer.xpc is signed before Downloader.xpc" ordered "target=$SP/Versions/B/XPCServices/Installer.xpc" "target=$SP/Versions/B/XPCServices/Downloader.xpc"
+check "the XPC services are signed before Autoupdate" ordered "target=$SP/Versions/B/XPCServices/Downloader.xpc" "target=$SP/Versions/B/Autoupdate"
+check "Autoupdate is signed before Updater.app" ordered "target=$SP/Versions/B/Autoupdate" "target=$SP/Versions/B/Updater.app"
+check "Updater.app is signed before the framework" test "$(line_of "target=$SP/Versions/B/Updater.app")" -lt "$(line_of_exact "$FW_CALL")"
+check "Updater.app is signed before the hook" ordered "target=$SP/Versions/B/Updater.app" 'id=dev.bellhop.hook'
+check "the framework is signed before the hook" test "$(line_of_exact "$FW_CALL")" -gt 0 -a "$(line_of_exact "$FW_CALL")" -lt "$(line_of 'id=dev.bellhop.hook')"
+check "the framework is signed before the app" test "$(line_of_exact "$FW_CALL")" -lt "$(line_of 'id=dev.bellhop.app')"
+
 check "hook is signed with the identity" calls_have "codesign sign=Bellhop Local Signing id=dev.bellhop.hook "
 check "hook carries the hardened runtime" calls_have "id=dev.bellhop.hook options=runtime "
 check "hook is signed without entitlements" calls_have "id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
@@ -153,7 +201,8 @@ check "no identity name is used" calls_lack "Bellhop Local Signing"
 check "hook is signed ad hoc" calls_have "codesign sign=- id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
 check "app is signed ad hoc with the runtime and entitlements" calls_have "codesign sign=- id=dev.bellhop.app options=runtime entitlements=Resources/Release.entitlements target=build/Bellhop.app"
 check "ad hoc signs the hook before the app" ordered 'id=dev.bellhop.hook' 'id=dev.bellhop.app'
-check "ad hoc build signs exactly twice" test "$(codesigns)" -eq 2
+check "ad hoc signs Sparkle's parts ad hoc too" calls_have "codesign sign=- id= options=runtime entitlements= target=$SP/Versions/B/Autoupdate"
+check "ad hoc build signs five Sparkle parts, the hook and the app" test "$(codesigns)" -eq 7
 
 # A failing codesign fails the build, and nothing is reported as built or installed.
 FAKE_IDENTITY=1 FAKE_CODESIGN_FAILS=app build install
@@ -163,7 +212,7 @@ check "a failing app signature does not relaunch" calls_lack "relaunch"
 check "a failing app signature does not install" test ! -e "$dir/home/Applications"
 FAKE_CODESIGN_FAILS=hook build
 check "a failing hook signature fails the build" test "$code" -ne 0
-check "a failing hook signature stops before the app is signed" test "$(codesigns)" -eq 1
+check "a failing hook signature stops before the app is signed" test "$(codesigns)" -eq 6
 check "a failing hook signature is not reported as built" lacks "Built "
 
 # install: stops the app, copies the signed bundle into the temp home, starts it.

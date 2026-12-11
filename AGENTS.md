@@ -38,6 +38,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   ("fork failed: resource temporarily unavailable"), and that breaks every session on the Mac. Run
   at most two `scripts/test.sh` or release builds at once across all sessions. Give builders
   focused runs; one session runs the full gate. If a shell says "fork failed", wait 30 s and retry.
+- **The first build in a fresh worktree or build path downloads Sparkle's binary** (about 10 MB, from
+  GitHub). A session with no network cannot do it, so build in a worktree that has `.build` or hand it on.
 - **Sandboxed sessions** (Codex sets `CODEX_SANDBOX`). Set `BELLHOP_SWIFTPM_FLAGS=--disable-sandbox`;
   `scripts/test.sh` and `scripts/gate.sh` pass it to SwiftPM. A sandbox may still be unable to bind
   the hook test's Unix socket, reach DNS or `gh`, remove worktrees (EPERM) or launch the app bundle
