@@ -232,7 +232,7 @@ final class CodexRPC {
         let pending = ours.filter { !$0.isTrusted }
         if pending.isEmpty { return ours }
 
-        if FileManager.default.fileExists(atPath: config.path), !Installer.backUp(config) {
+        if FileManager.default.fileExists(atPath: config.path), !ConfigFile.backUp(config) {
             throw CodexRPCError.backup
         }
         let edits: [[String: Any]] = pending.map {
@@ -254,7 +254,7 @@ final class CodexRPC {
     /// A key is a quoted path segment because it holds dots and slashes.
     static func apply(_ plan: TrustPlan, codex: URL, home: URL, config: URL) throws {
         if plan.isEmpty { return }
-        if FileManager.default.fileExists(atPath: config.path), !Installer.backUp(config) {
+        if FileManager.default.fileExists(atPath: config.path), !ConfigFile.backUp(config) {
             throw CodexRPCError.backup
         }
         let rpc = try CodexRPC(codex: codex, home: home)

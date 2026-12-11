@@ -88,7 +88,7 @@ enum ClaudeStatusLine {
     static func status() -> Status { settings().map { state(of: $0) } ?? .unavailable }
 
     private static func settings() -> [String: Any]? {
-        let target = Installer.resolvedTarget(Installer.settingsURL)
+        let target = ConfigFile.resolvedTarget(Installer.settingsURL)
         guard FileManager.default.fileExists(atPath: target.path) else { return [:] }
         guard let data = try? Data(contentsOf: target) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -119,10 +119,10 @@ enum ClaudeStatusLine {
                 return Status.unavailable.rawValue
             }
         }
-        let target = Installer.resolvedTarget(Installer.settingsURL)
+        let target = ConfigFile.resolvedTarget(Installer.settingsURL)
         do {
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: target.path), !Installer.backUp(target) { return Status.unavailable.rawValue }
+            if fm.fileExists(atPath: target.path), !ConfigFile.backUp(target) { return Status.unavailable.rawValue }
             settings["statusLine"] = install ? ["type": "command", "command": command] : nil
             let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes])
             try prepareUsageDirectory()

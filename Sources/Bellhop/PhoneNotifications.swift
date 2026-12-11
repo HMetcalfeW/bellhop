@@ -23,11 +23,11 @@ final class PhoneNotifications {
         fileprivate let approval: [String: Bool]
 
         func alertEnabled(bucket: String, moment: SoundMoment) -> Bool {
-            alerts[bucket]?[moment.rawValue] ?? true
+            RelayConfig.alertEnabled(alerts, bucket: bucket, moment: moment.rawValue)
         }
 
         func approvalEnabled(bucket: String) -> Bool {
-            approval[bucket] ?? false
+            RelayConfig.approvalEnabled(approval, bucket: bucket)
         }
     }
 
@@ -302,9 +302,7 @@ final class PhoneNotifications {
         }
         guard let url = URL(string: config.server, encodingInvalidCharacters: false),
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
-              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              (config.token ?? "").utf8.allSatisfy({ (0x21...0x7E).contains($0) }),
+              NtfyServer.isPlain(parts), NtfyServer.isValidToken(config.token),
               let keys = config.keys else { throw Failure.invalidPairing }
         let transport: AlertTransport
         do { transport = try makeTransport(url, config.token) } catch { throw Failure.invalidPairing }

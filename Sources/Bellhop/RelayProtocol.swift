@@ -64,8 +64,18 @@ struct RelayConfig: Codable, Equatable {
     var pairingId: String? { keys?.pid }
     var canApprove: Bool { phoneKey != nil }
 
-    func alertEnabled(bucket: String, moment: String) -> Bool { alerts[bucket]?[moment] ?? true }
-    func approvalEnabled(bucket: String) -> Bool { approval[bucket] ?? false }
+    func alertEnabled(bucket: String, moment: String) -> Bool {
+        Self.alertEnabled(alerts, bucket: bucket, moment: moment)
+    }
+
+    func approvalEnabled(bucket: String) -> Bool { Self.approvalEnabled(approval, bucket: bucket) }
+
+    /// The defaults live here once: an absent moment is on, an absent approval is off.
+    static func alertEnabled(_ alerts: [String: [String: Bool]], bucket: String, moment: String) -> Bool {
+        alerts[bucket]?[moment] ?? true
+    }
+
+    static func approvalEnabled(_ approval: [String: Bool], bucket: String) -> Bool { approval[bucket] ?? false }
     func categoryEnabled(_ category: String) -> Bool {
         categories[category] ?? Self.defaultCategories[category] ?? false
     }
@@ -92,10 +102,18 @@ enum StrictJSON {
 /// One line of an ntfy JSON stream. Only `event == "message"` carries a payload; the payload is
 /// the `message` string, capped at 512 bytes, inside a line capped at 4,096 bytes.
 enum NtfyLine {
+    /// Longest line the stream will hand on; a longer one is dropped whole.
     static let maxLine = 4096
     static let maxBody = 512
 
     private struct Wire: Decodable { let event: String; let message: String }
+    private struct Event: Decodable { let event: String }
+
+    /// The stream's first line: an ntfy `open` event. The coordinator and the pairing both take it as
+    /// proof that the stream is up.
+    static func isOpen(_ line: Data) -> Bool {
+        line.count <= maxLine && (try? JSONDecoder().decode(Event.self, from: line))?.event == "open"
+    }
 
     static func body(_ line: Data) -> Data? {
         guard line.count <= maxLine,
