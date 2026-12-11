@@ -58,7 +58,7 @@ enum SettingsAction: Hashable {
     case editSlot(SoundSlot), playSlot(SoundSlot), resetSlot(SoundSlot)
     case tab(PickerTab)
     case choose(SoundChoice), clipTone(String), chooseFile, deleteClip(String)
-    case librarySongs, libraryPlaylists, libraryPlaylist(String), libraryMore
+    case librarySongs, libraryPlaylists, libraryPlaylist(String)
     case librarySong(String), libraryAction(String)
     case submitSearch, searchResult(Int), openStore(String)
     case playDraft, saveDraft
@@ -73,12 +73,12 @@ enum SettingsAction: Hashable {
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
-    /// and its second link (Disconnect, say) scroll with the songs, so `.libraryPlaylists` and
-    /// `.libraryAction` are rows.
+    /// scrolls with the songs, so `.libraryPlaylists` is a row. `.libraryAction` is a row too: its
+    /// blocked-state button sits inside the clipped list region (`PickerList`).
     var inList: Bool {
         switch self {
         case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
-             .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction, .searchResult:
+             .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult:
             true
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs,
@@ -104,7 +104,7 @@ enum SettingsAction: Hashable {
     var isRow: Bool {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
-             .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult,
+             .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             true
