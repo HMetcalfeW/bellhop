@@ -65,6 +65,31 @@ func makeApprovalPath(
     return ApprovalPath(server: server, coordinator: coordinator)
 }
 
+extension NewTaskSources {
+    /// Runs the hook binary for `codex-models`. Stdout only: the helper prints a note on stderr when
+    /// the account's list did not answer, and that note must not land in front of the JSON.
+    static let hookRunner: CodexModelCatalog.Runner = { executable, args, completion in
+        Run.detached(executable, args, discardStderr: true, completion: completion)
+    }
+
+    /// What the running app gives the New Task form: Claude's settings files, the hook binary's
+    /// `codex-models`, and the remembered choice in Bellhop's support folder. Only `BELLHOP_HOME` is
+    /// read from the environment.
+    static func live() -> NewTaskSources {
+        let override = ProcessInfo.processInfo.environment["BELLHOP_HOME"] ?? ""
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return NewTaskSources(
+            claudeSettings: { folder in
+                ClaudeModelSettings.read(ClaudeModelCatalog.settingsFiles(
+                    folder: folder, environment: ["BELLHOP_HOME": override], home: home))
+            },
+            // The child inherits the environment: bellhop-hook builds its own allow-listed one for Codex
+            // and needs PATH and CODEX_HOME to find it.
+            codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
+            memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")))
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
     let history = HistoryStore()
@@ -142,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.hotKey = hotKey
 
+        island.newTaskModel.use(.live())
         island.show()
         self.island = island
 

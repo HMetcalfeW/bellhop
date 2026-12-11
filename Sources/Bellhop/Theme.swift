@@ -14,7 +14,7 @@ import SwiftUI
 // The settings root's category tiles and a real product's own icon are the other places hue appears.
 //
 // Every colour, level and fill lives here. No other file but Snapshot contains a hex literal or a
-// white opacity (the plan's gate G4).
+// white opacity.
 
 extension Color {
     init(hex: String) {
@@ -88,8 +88,8 @@ enum Theme {
     /// field, the segmented track, the header discs, a button on black and the fallback icon tile.
     static let fillRaisedHex = "1C1C1E"
     static let fillRaised = Color(hex: fillRaisedHex)
-    /// The overview strip's viewport. The slider track, the switch and the segment moved to
-    /// `fillControl`: `#2C2C2E` disappears on a group.
+    /// The overview strip's viewport. Controls on a group use `fillControl` instead, because
+    /// `#2C2C2E` disappears on a group.
     static let fillStrong = Color(hex: "2C2C2E")
     /// The clip window over the waveform.
     static let fillWindow = Color.white.opacity(0.10)

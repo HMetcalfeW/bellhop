@@ -481,7 +481,7 @@ private struct NotificationRig {
     }
 }
 
-// MARK: - The approval seam (plan 6.5.4)
+// MARK: - The approval seam
 
 @MainActor
 @Suite(.timeLimit(.minutes(2))) struct PhoneNotificationsApprovalTests {

@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 
-// Phone relay cryptography (plan sections 3.3 and 3.4). Pure: no I/O, no clock, no globals.
-// Every function here has a fixed cross-implementation vector in plan section 6.1.
+// Phone relay cryptography. Pure: no I/O, no clock, no globals.
+// Every function here has a fixed cross-implementation vector that the phone page's JavaScript also checks.
 
 enum RelayError: Error, Equatable {
     case badSecret          // S is not 32 bytes
@@ -56,7 +56,7 @@ enum Base32 {
 
 // MARK: - Key derivation
 
-/// Everything derived from the pairing secret `S` with HKDF-SHA256 (plan 3.3).
+/// Everything derived from the pairing secret `S` with HKDF-SHA256.
 struct RelayKeys {
     static let salt = Data("bellhop-relay-v1".utf8)
 
@@ -88,7 +88,7 @@ struct RelayKeys {
 // MARK: - Box (Mac to page: request details; page to Mac: hello)
 
 /// `base64url(nonce(12) || AES-256-GCM ciphertext || tag(16))`, associated data
-/// `bellhop-v1|<pid>|<kind>` (plan 3.4).
+/// `bellhop-v1|<pid>|<kind>`.
 enum RelayBox {
     enum Kind: String { case req, hello, commit, reveal }
 
@@ -124,13 +124,13 @@ func canonicalDigest(_ toolInput: Any) -> String? {
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-/// SHA-256, lowercase hex, of the exact plaintext bytes sealed into a request (plan 3.5 `ct`).
+/// SHA-256, lowercase hex, of the exact plaintext bytes sealed into a request (the `ct` field).
 /// The phone signs it, so the Mac accepts an approval only for the text it sealed.
 func contentDigest(_ plaintext: Data) -> String {
     SHA256.hash(data: plaintext).map { String(format: "%02x", $0) }.joined()
 }
 
-/// The comparison code of plan 3.3 step 4, built so that neither side can grind it: the Mac
+/// The pairing comparison code, built so that neither side can grind it: the Mac
 /// commits to `nMac` before it sees the phone's key and nonce, and reveals `nMac` only afterwards.
 enum PairingCode {
     static let nonceLength = 32
@@ -155,7 +155,7 @@ enum PairingCode {
     }
 }
 
-/// Acknowledgements on the data topic are authenticated with `K_ack` (plan 3.5).
+/// Acknowledgements on the data topic are authenticated with `K_ack`.
 enum RelayAckMAC {
     static func message(pid: String, rid: String, result: String) -> Data {
         Data("bellhop-ack-v1\n\(pid)\n\(rid)\n\(result)".utf8)

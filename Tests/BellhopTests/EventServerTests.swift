@@ -211,7 +211,7 @@ fileprivate func serverWithWideSocket(
         #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("other".utf8), "the replacement stays")
     }
 
-    // MARK: A filesystem that cannot change the mode (B3)
+    // MARK: A filesystem that cannot change the mode
 
     @Test(arguments: ModeChange.allCases)
     func anUnsupportedModeChangeInAnOwnerOnlyDirectoryStillListensAndLogsOnce(_ change: ModeChange) throws {
