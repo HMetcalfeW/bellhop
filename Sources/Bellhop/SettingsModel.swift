@@ -380,8 +380,13 @@ final class SettingsModel {
             effect(.setOpen(true))
             effect(.refreshHookStatus)
             // Settings are visible again: the root row reads fresh, and a kept Agents page reads like a new one.
-            agents.settingsDidOpen()
-            if case .agents = route { agents.pageDidOpen() }
+            if case .agents = route {
+                // The page reads the shown harness forced; its quiet read here would be a second process.
+                agents.settingsDidOpen(pageIsOpen: true)
+                agents.pageDidOpen()
+            } else {
+                agents.settingsDidOpen()
+            }
         case .back:
             switch route {
             case .clip(let slot): go(.picker(slot))

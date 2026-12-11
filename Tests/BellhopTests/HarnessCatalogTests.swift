@@ -54,9 +54,9 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         claude.fallback|Fallback models|fallbackModel|list|view
         claude.allowedModels|Allowed models|availableModels|list|view
         claude.blockedModels|Blocked models|deniedModels|list|view
-        claude.compactOn|Auto-compact|autoCompactEnabled|toggle|toggle
         claude.compactAt|Compact at|autoCompactWindow|choice|edit
         claude.compactAtModel|Compact at|modelSettings.*.autoCompactWindow|choice|edit
+        claude.compactOn|Auto-compact|autoCompactEnabled|toggle|toggle
         claude.compactPct|Compact at percent|env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE|info|view
         claude.idleCompact|Idle compaction|idleCompaction|toggle|toggle
         claude.memory|Auto memory|autoMemoryEnabled|toggle|toggle
@@ -202,6 +202,15 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         #expect(HarnessCatalog.settings(.codex, .git).map(\.id) == ["codex.attribution"])
     }
 
+    @Test func contextOpensWithCompactAtThenAutoCompactAsInThePlansMockUp() {
+        // 8.2 and mock-up A: Compact at, Auto-compact, Idle compaction, Auto memory.
+        let context = HarnessCatalog.settings(.claude, .context).map(\.id)
+        #expect(context == ["claude.compactAt", "claude.compactAtModel", "claude.compactOn", "claude.compactPct",
+                            "claude.idleCompact", "claude.memory", "claude.memoryFolder", "claude.mdExcludes"])
+        let at = context.firstIndex(of: "claude.compactAt"), on = context.firstIndex(of: "claude.compactOn")
+        #expect(at != nil && on != nil && at! < on!)
+    }
+
     @Test func memberRowsAreExactlyTheEachPaths() {
         let each = HarnessCatalog.all.filter { $0.path.contains(.each) }.map(\.id)
         #expect(each == ["claude.effort", "claude.compactAtModel", "codex.mcp"])
@@ -246,6 +255,40 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         #expect(setting("claude.model")?.shownWhenUnset == true)
         #expect(setting("claude.effortAll")?.shownWhenUnset == false)
         #expect(setting("codex.sandbox")?.shownWhenUnset == true)
+    }
+
+    /// Sections 5.2 and 5.3: a row whose reading says "when set" appears only when some layer sets it
+    /// (`shownWhenUnset` false); every other row is shown with nothing set.
+    private static let shownOnlyWhenSet: Set<String> = [
+        // Claude Code
+        "claude.effortAll", "claude.allowedModels", "claude.blockedModels", "claude.compactPct",
+        "claude.memoryFolder", "claude.mdExcludes", "claude.subagentEffort", "claude.startAgent",
+        "claude.teammate", "claude.bgIsolation", "claude.crossSession", "claude.agentView",
+        "claude.autoModeOff", "claude.denyNoPrompt", "claude.blockReads", "claude.blockWrites",
+        "claude.warningHidden", "claude.sandboxNetwork", "claude.sandboxFiles", "claude.marketplaces",
+        "claude.projectMcp", "claude.mcpOn", "claude.mcpOff", "claude.hooksOff", "claude.coAuthored",
+        "claude.outputStyle", "claude.remoteStart", "claude.remoteOff", "claude.telemetryOff",
+        "claude.doNotTrack", "claude.errorsOff", "claude.quietNetwork", "claude.bedrock", "claude.vertex",
+        "claude.endpoint", "claude.keyHelper",
+        // Codex
+        "codex.summary", "codex.verbosity", "codex.compactScope", "codex.turnCompact", "codex.window",
+        "codex.toolOutput", "codex.docBytes", "codex.docNames", "codex.memories", "codex.instructions",
+        "codex.instructionsFile", "codex.compactPrompt", "codex.autoReview", "codex.shellEnv",
+        "codex.loginShell", "codex.notifyProgram", "codex.notifyMethod", "codex.notifyWhen",
+        "codex.telemetryExport", "codex.endpoint", "codex.providers",
+    ]
+
+    @Test func everyRowsShownWhenUnsetFollowsItsWhenSetNote() {
+        let known = Set(HarnessCatalog.all.map(\.id))
+        #expect(Self.shownOnlyWhenSet.isSubset(of: known), "a pinned id that is not in the catalog")
+        for setting in HarnessCatalog.all {
+            #expect(setting.shownWhenUnset == !Self.shownOnlyWhenSet.contains(setting.id), "\(setting.id)")
+        }
+    }
+
+    @Test(arguments: ["claude.autoRules", "claude.statusLine", "codex.apps", "codex.features"])
+    func aRowThePlanDoesNotMarkWhenSetShowsWithNothingSet(id: String) {
+        #expect(HarnessCatalog.setting(id)?.shownWhenUnset == true)
     }
 
     // MARK: - The rules section 5.1 pins

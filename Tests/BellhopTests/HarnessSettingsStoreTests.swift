@@ -18,7 +18,13 @@ final class FakeHarnessRunner {
         }
     }
 
-    func answer(_ index: Int, _ code: Int32, _ output: String = "") { pending[index](code, output) }
+    func answer(_ index: Int, _ code: Int32, _ output: String = "") {
+        guard pending.indices.contains(index) else {
+            Issue.record("no read \(index): the store started \(pending.count)")
+            return
+        }
+        pending[index](code, output)
+    }
 }
 
 /// A clock the test moves by hand.

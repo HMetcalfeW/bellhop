@@ -382,7 +382,8 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     @Test func theEndOfTheListShowsTheFooterAndTheSixteenPointFootAndNotTheStart() throws {
         let end = try shot(.end)
         let start = try shot(.claude)
-        let folderValue = CGRect(x: ear + 420, y: listTop + 8, width: 100, height: 16)
+        // Most of "Your defaults", short of x 500: the Status line row's "None" now tops the scrolled list and starts at 507.
+        let folderValue = CGRect(x: ear + 430, y: listTop + 8, width: 70, height: 16)
         #expect(start.brightest(in: folderValue) > 100, "from the top the Folder row's value is there")
         #expect(end.brightest(in: folderValue) < 60, "scrolled past the Folder row")
         #expect(end.brightest(in: CGRect(x: ear + 20, y: bottom - 16 - 44, width: 520, height: 40)) > 60, "the footer")

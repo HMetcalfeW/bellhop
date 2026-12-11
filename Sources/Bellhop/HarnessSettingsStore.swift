@@ -27,8 +27,21 @@ final class HarnessSettingsStore {
 
     /// Where each harness stands. A harness never read is `.idle`.
     private(set) var loads: [AgentHarness: Load] = [:]
-    /// The last good snapshot, kept through a refresh or a failure.
-    private(set) var last: [AgentHarness: HarnessSnapshot] = [:]
+    /// What was read, and for which folder: a snapshot read for a project folder is not "Your defaults".
+    struct Kept: Hashable {
+        let harness: AgentHarness
+        let cwd: String?
+    }
+
+    /// The last good snapshot of each harness and folder, kept through a refresh or a failure. Besides
+    /// "Your defaults", only the latest folder of a harness is kept.
+    private(set) var kept: [Kept: HarnessSnapshot] = [:]
+    /// The last good snapshot of each harness for "Your defaults" (the root row reads these).
+    var last: [AgentHarness: HarnessSnapshot] {
+        var defaults: [AgentHarness: HarnessSnapshot] = [:]
+        for (key, snapshot) in kept where key.cwd == nil { defaults[key.harness] = snapshot }
+        return defaults
+    }
     /// Called after `loads` changes.
     @ObservationIgnored var onChange: (() -> Void)?
 
@@ -53,8 +66,9 @@ final class HarnessSettingsStore {
         now = Date.init
     }
 
-    /// An inert store that already holds `loads`, for demo states and tests. `last` is every
-    /// loaded snapshot, plus `kept` for a harness that failed over an earlier good read.
+    /// An inert store that already holds `loads`, for demo states and tests. Every loaded snapshot is
+    /// kept, plus `kept` for a harness that failed over an earlier good read, each under the folder
+    /// the snapshot names (`cwd`).
     convenience init(demo loads: [AgentHarness: Load], kept: [AgentHarness: HarnessSnapshot] = [:]) {
         self.init()
         self.loads = loads
@@ -62,10 +76,15 @@ final class HarnessSettingsStore {
         for (harness, load) in loads {
             if case .loaded(let snapshot) = load { snapshots[harness] = snapshot }
         }
-        last = snapshots
+        for (harness, snapshot) in snapshots { self.kept[Kept(harness: harness, cwd: snapshot.cwd)] = snapshot }
     }
 
     func load(_ harness: AgentHarness) -> Load { loads[harness] ?? .idle }
+
+    /// The last good snapshot of `harness` read for `cwd` (nil: "Your defaults"), or nil.
+    func snapshot(_ harness: AgentHarness, cwd: String?) -> HarnessSnapshot? {
+        kept[Kept(harness: harness, cwd: cwd)]
+    }
 
     /// Reads `harness`. `models` passes `--models` (Codex's `model/list`, which may go online), so
     /// only the open Agents page asks for it. Unless `force`, a read that started under
@@ -87,7 +106,7 @@ final class HarnessSettingsStore {
         if let cwd { args += ["--cwd", cwd] }
         if wantModels { args.append("--models") }
         runner(binary, args) { [weak self] code, output in
-            self?.finish(harness, token: token, code: code, output: output)
+            self?.finish(harness, cwd: cwd, token: token, code: code, output: output)
         }
     }
 
@@ -97,10 +116,12 @@ final class HarnessSettingsStore {
         HarnessSnapshot.decode(output, expecting: harness)
     }
 
-    private func finish(_ harness: AgentHarness, token: Int, code: Int32, output: String) {
+    private func finish(_ harness: AgentHarness, cwd: String?, token: Int, code: Int32, output: String) {
         guard token == generation[harness] else { return }
         if code == 0, let snapshot = Self.decode(output, expecting: harness) {
-            last[harness] = snapshot
+            // One folder per harness besides the defaults, so a long session cannot pile up megabytes.
+            if cwd != nil { kept = kept.filter { $0.key.harness != harness || $0.key.cwd == nil } }
+            kept[Kept(harness: harness, cwd: cwd)] = snapshot
             loads[harness] = .loaded(snapshot)
         } else {
             loads[harness] = .failed(Self.failure(forExit: code))

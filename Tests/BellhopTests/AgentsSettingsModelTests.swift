@@ -120,6 +120,49 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(fake.calls.count == before + 4)
     }
 
+    @Test func aSnapshotReadForAFolderIsNeverDrawnUnderYourDefaults() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake, folders: ["/Users/you/work/site"])
+        model.perform(.pickFolder("/Users/you/work/site"))
+        let inFolder = snap(.claude, [reading("claude.model", .string("sonnet"))])
+        fake.answer(0, 0, harnessJSON(inFolder))
+        #expect(model.snapshot == inFolder, "the folder's own page shows it")
+        model.settingsDidOpen()
+        #expect(model.folder == nil)
+        #expect(model.snapshot == nil, "the folder's snapshot is not Your defaults")
+        #expect(model.groups.isEmpty)
+        #expect(model.pageState == .loading)
+        let defaults = snap(.claude, [reading("claude.model", .string("fable"))])
+        fake.answer(1, 0, harnessJSON(defaults))
+        #expect(model.snapshot == defaults)
+        model.perform(.pickFolder("/Users/you/work/site"))
+        #expect(model.snapshot == inFolder, "kept for its folder through the read that follows")
+        #expect(model.pageState == .refreshing)
+    }
+
+    @Test func aFolderSnapshotNeitherCausesNorHidesTheRootWarning() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake, folders: ["/Users/you/work/site"])
+        func approval(_ policy: String) -> String {
+            harnessJSON(snap(.codex, [reading("codex.approval", .string(policy))]))
+        }
+        model.perform(.tab(.codex))                              // 0: Your defaults
+        fake.answer(0, 0, approval("on-request"))
+        #expect(model.rootValue == "" && !model.rootWarns)
+        model.perform(.pickFolder("/Users/you/work/site"))       // 1: the folder
+        fake.answer(1, 0, approval("never"))
+        #expect(model.snapshot?.readings.first?.value == .string("never"), "the folder's page shows its own value")
+        #expect(model.rootValue == "" && !model.rootWarns, "a project file does not light the root row")
+
+        model.perform(.pickFolder(nil))                          // 2: Your defaults again
+        fake.answer(2, 0, approval("never"))
+        #expect(model.rootValue == "Prompts off in Codex")
+        model.perform(.pickFolder("/Users/you/work/site"))       // 3: the folder, reading fine
+        fake.answer(3, 0, approval("on-request"))
+        #expect(model.rootValue == "Prompts off in Codex", "a folder that reads fine does not clear it")
+        #expect(model.rootWarns)
+    }
+
     @Test func modelListIsNeverRequestedByTheRootsRefresh() {
         let fake = FakeHarnessRunner()
         let model = liveModel(fake)
@@ -467,6 +510,58 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(row("codex.provider", in: snap(.codex, [reading("codex.provider", .string("azure"))]))?.value == "azure")
     }
 
+    /// Every row shown with nothing set, and what it says (plan 5.2, 5.3 and mock-up A). A toggle reads
+    /// its default state, never "Default".
+    private static let unsetClaude: [String: String] = [
+        "claude.model": "Default", "claude.effort": "Set per model with /effort in Claude Code",
+        "claude.effortCap": "None", "claude.fast": "Off", "claude.fallback": "None",
+        "claude.compactAt": "Default", "claude.compactOn": "On", "claude.idleCompact": "On", "claude.memory": "On",
+        "claude.subagentModel": "Same as session", "claude.agentFiles": "None",
+        "claude.mode": "Default", "claude.rules": "None", "claude.extraFolders": "None",
+        "claude.blockBypass": "Off", "claude.autoRules": "None", "claude.sandbox": "Default",
+        "claude.plugins": "None", "claude.hooks": "None", "claude.statusLine": "None",
+        "claude.commitTrailer": "On", "claude.prLine": "On", "claude.notify": "Default",
+        "claude.retention": "30 days", "claude.updates": "Default", "claude.provider": "Anthropic",
+    ]
+    private static let unsetCodex: [String: String] = [
+        "codex.model": "Default", "codex.effort": "Default", "codex.planEffort": "Default", "codex.speed": "Default",
+        "codex.reviewModel": "Same as session", "codex.compactAt": "Default",
+        "codex.subagentModel": "Same as session", "codex.subagentEffort": "Same as session",
+        "codex.maxThreads": "Codex decides", "codex.agentsOn": "On", "codex.agentFiles": "None",
+        "codex.approval": "Default", "codex.reviewer": "Default", "codex.profile": "Default",
+        "codex.sandbox": "Default", "codex.sandboxNetwork": "Default", "codex.sandboxFolders": "None",
+        "codex.rules": "None", "codex.trusted": "None", "codex.web": "Default", "codex.plugins": "None",
+        "codex.apps": "None", "codex.features": "None",
+        "codex.attribution": "Set in your ChatGPT account. Bellhop can't read it.",
+        "codex.notifications": "On", "codex.history": "Default", "codex.analytics": "Default",
+        "codex.feedback": "Default", "codex.updateCheck": "Default", "codex.provider": "OpenAI",
+    ]
+
+    @Test(arguments: [AgentHarness.claude, .codex])
+    func everyRowShownWithNothingSetSaysThePlansText(harness: AgentHarness) {
+        let expected = harness == .claude ? Self.unsetClaude : Self.unsetCodex
+        let rows = AgentRows.groups(harness, snap(harness)).flatMap(\.rows)
+        #expect(Dictionary(uniqueKeysWithValues: rows.map { ($0.id.setting, $0.fullValue) }) == expected)
+        for row in rows where !["claude.provider", "codex.attribution"].contains(row.id.setting) {
+            #expect(row.valueIsUnset, "\(row.id.setting) is tertiary")
+            #expect(row.origin == nil && row.warning == nil && !row.locked)
+        }
+        for setting in HarnessCatalog.all where setting.harness == harness && setting.kind == .toggle {
+            guard let shown = rows.first(where: { $0.id.setting == setting.id })?.fullValue else { continue }
+            #expect(shown == "On" || shown == "Off", "\(setting.id): a toggle reads its default state, not \(shown)")
+        }
+    }
+
+    @Test func aRowSetToItsOwnValueIsNotTheUnsetText() {
+        let subject = snap(.claude, [reading("claude.fast", .bool(true)), reading("claude.compactOn", .bool(false)),
+                                     reading("claude.retention", .int(7)), reading("claude.effortCap", .string("max"))])
+        #expect(row("claude.fast", in: subject)?.value == "On")
+        #expect(row("claude.compactOn", in: subject)?.value == "Off")
+        #expect(row("claude.retention", in: subject)?.value == "7 days")
+        #expect(row("claude.effortCap", in: subject)?.value == "Max")
+        #expect(row("claude.fast", in: subject)?.valueIsUnset == false)
+    }
+
     @Test func anUnsetRowTakesItsNameFromTheCatalogsWriteWhenThereIsOne() {
         func setting(_ write: HarnessWrite?) -> HarnessSetting {
             HarnessSetting(id: "claude.fast", harness: .claude, group: .model, label: "Fast mode",
@@ -712,13 +807,44 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(row("claude.plugins", in: subject)?.value == "1 on")
     }
 
-    @Test func aPlainListShowsEachItemsOrigin() {
-        let layers = [HarnessLayerValue(layer: .user, detail: "/a", value: .string("/a")),
-                      HarnessLayerValue(layer: .project, detail: "/b", value: .string("/b"))]
-        let subject = snap(.claude, [reading("claude.extraFolders", .list(["/a", "/b", "/c"]), layers: layers)])
+    @Test func aPlainListShowsTheLayerOfTheFirstNonIgnoredLayerThatHoldsEachItem() {
+        // One value per layer, a list of that layer's items, no per-item detail: the shape the projections emit.
+        let layers = [HarnessLayerValue(layer: .project, value: .list(["/b", "/c"])),
+                      HarnessLayerValue(layer: .user, value: .list(["/a", "/b"]))]
+        let subject = snap(.claude, [reading("claude.extraFolders", .list(["/b", "/c", "/a", "/d"]), layers: layers)])
         let page = AgentRows.listPage(HarnessRowID("claude.extraFolders"), .claude, in: subject)
-        #expect(page?.items == [AgentListItem(text: "/a", trailing: "settings.json"),
-                                AgentListItem(text: "/b", trailing: "Project"), AgentListItem(text: "/c", trailing: nil)])
+        #expect(page?.items == [AgentListItem(text: "/b", trailing: "Project"), AgentListItem(text: "/c", trailing: "Project"),
+                                AgentListItem(text: "/a", trailing: "settings.json"), AgentListItem(text: "/d", trailing: nil)])
+    }
+
+    @Test func anIgnoredLayerIsNotAnItemsOrigin() {
+        let layers = [HarnessLayerValue(layer: .project, value: .list(["/a"]), ignored: true),
+                      HarnessLayerValue(layer: .user, value: .list(["/a"]))]
+        let subject = snap(.claude, [reading("claude.extraFolders", .list(["/a"]), layers: layers)])
+        #expect(AgentRows.listPage(HarnessRowID("claude.extraFolders"), .claude, in: subject)?.items.map(\.trailing)
+                == ["settings.json"])
+    }
+
+    @Test func aSingleStringLayerValueAndAnOnOffPrefixAreMatchedByName() {
+        let one = HarnessReading(id: "claude.fallback", value: .string("opus"), origin: .local,
+                                 layers: [HarnessLayerValue(layer: .local, value: .string("opus"))])
+        #expect(AgentRows.listPage(HarnessRowID("claude.fallback"), .claude, in: snap(.claude, [one]))?.items
+                == [AgentListItem(text: "opus", trailing: "Project (local)")])
+        let layers = [HarnessLayerValue(layer: .project, value: .list(["off:x", "on:y"])),
+                      HarnessLayerValue(layer: .user, value: .list(["on:z"]))]
+        let held = reading("claude.fallback", .list(["x", "on:y", "z", "w"]), layers: layers)
+        #expect(AgentRows.listPage(HarnessRowID("claude.fallback"), .claude, in: snap(.claude, [held]))?.items
+                == [AgentListItem(text: "x", trailing: "Project"), AgentListItem(text: "on:y", trailing: "Project"),
+                    AgentListItem(text: "z", trailing: "settings.json"), AgentListItem(text: "w", trailing: nil)],
+                "an on: or off: prefix is not part of the name")
+    }
+
+    @Test func aListWithNoLayersTakesTheReadingsOwnOrigin() {
+        let files = HarnessReading(id: "codex.rules", value: .list(["a.rules"]), origin: .user)
+        #expect(AgentRows.listPage(HarnessRowID("codex.rules"), .codex, in: snap(.codex, [files]))?.items
+                == [AgentListItem(text: "a.rules", trailing: "config.toml")])
+        let none = HarnessReading(id: "codex.rules", value: .list(["a.rules"]))
+        #expect(AgentRows.listPage(HarnessRowID("codex.rules"), .codex, in: snap(.codex, [none]))?.items.first?.trailing == nil)
     }
 
     @Test func fileNameListsOpenToTheirNames() {
@@ -767,6 +893,107 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 }
 
 // MARK: - Warnings and the root
+
+// MARK: - Lists from the real projections (H1)
+
+/// The model driven by what the two projections print for fixture bytes, since a hand-built reading can
+/// hold a shape the projections never produce: both emit one `.list` per layer and set no per-item detail.
+@Suite struct AgentsSettingsModelProjectedListTests {
+    private func claude(user: String? = nil, project: String? = nil, local: String? = nil,
+                        agents: [String: [String]] = [:]) -> HarnessSnapshot {
+        let result = ClaudeSettingsProjection.readings(
+            layers: [(.local, local.map { Data($0.utf8) }), (.project, project.map { Data($0.utf8) }),
+                     (.user, user.map { Data($0.utf8) })],
+            fileNames: agents)
+        return HarnessSnapshot(harness: .claude, version: "sha256:t", readings: result.readings)
+    }
+
+    private func origins(_ id: String, _ harness: AgentHarness, in snapshot: HarnessSnapshot) -> [String: String?] {
+        let items = AgentRows.listPage(HarnessRowID(id), harness, in: snapshot)?.items ?? []
+        return Dictionary(uniqueKeysWithValues: items.map { ($0.text, $0.trailing) })
+    }
+
+    @Test func claudeExtraFoldersShowTheLayerThatHoldsEachFolder() {
+        let subject = claude(
+            user: #"{"permissions":{"additionalDirectories":["/Users/you/notes","/Users/you/shared"]}}"#,
+            project: #"{"permissions":{"additionalDirectories":["/Users/you/shared","/Users/you/assets"]}}"#,
+            local: #"{"permissions":{"additionalDirectories":["/Users/you/scratch"]}}"#)
+        #expect(origins("claude.extraFolders", .claude, in: subject) == [
+            "/Users/you/notes": "settings.json", "/Users/you/shared": "Project", "/Users/you/assets": "Project",
+            "/Users/you/scratch": "Project (local)"])
+    }
+
+    @Test func claudeFallbackModelsComeFromTheOneFileThatWins() {
+        let subject = claude(user: #"{"fallbackModel":["opus"]}"#, project: #"{"fallbackModel":["sonnet","haiku"]}"#)
+        #expect(origins("claude.fallback", .claude, in: subject) == ["sonnet": "Project", "haiku": "Project"])
+    }
+
+    @Test func claudeProjectServersShowTheirFile() {
+        let subject = claude(project: #"{"enabledMcpjsonServers":["linear"]}"#,
+                             local: #"{"enabledMcpjsonServers":["github"],"disabledMcpjsonServers":["slack"]}"#)
+        #expect(origins("claude.mcpOn", .claude, in: subject) == ["linear": "Project", "github": "Project (local)"])
+        #expect(origins("claude.mcpOff", .claude, in: subject) == ["slack": "Project (local)"])
+    }
+
+    @Test func claudeCustomAgentsShowTheFolderTheyAreIn() {
+        let subject = claude(user: "{}", agents: ["user": ["reviewer.md", "planner.md"], "project": ["planner.md", "site.md"]])
+        let shown = origins("claude.agentFiles", .claude, in: subject)
+        #expect(shown.count == 3)
+        #expect(shown["reviewer.md"] == "settings.json")
+        #expect(shown["planner.md"] == "Project", "the project's copy is the one in effect")
+        #expect(shown["site.md"] == "Project")
+    }
+
+    @Test func claudePluginsStillShowOnAndOffAndNoOrigin() {
+        let subject = claude(user: #"{"enabledPlugins":{"a@m":true,"b@m":false}}"#,
+                             project: #"{"enabledPlugins":{"b@m":true}}"#)
+        #expect(origins("claude.plugins", .claude, in: subject) == ["a@m": "On", "b@m": "On"])
+    }
+
+    // MARK: Codex
+
+    private func object(_ json: String) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+    }
+
+    private func codex(config: String, origins: String, layers: String, fileNames: [String: [String]] = [:]) -> HarnessSnapshot {
+        let reply = object(#"{"config":\#(config),"origins":\#(origins),"layers":\#(layers)}"#)
+        return CodexConfigProjection.snapshot(configRead: reply, models: [], profiles: [], requirements: nil,
+                                              fileNames: fileNames, cwd: nil)
+            ?? HarnessSnapshot(harness: .codex)
+    }
+
+    private let userName = #"{"type":"user","file":"/Users/you/.codex/config.toml","profile":null}"#
+    private let projectName = #"{"type":"project","dotCodexFolder":"/Users/you/work/site/.codex"}"#
+
+    @Test func codexProjectDocNamesShowTheLayerInEffect() {
+        let key = "project_doc_fallback_filenames"
+        let subject = codex(
+            config: #"{"\#(key)":["TEAM.md","LOCAL.md"]}"#,
+            origins: #"{"\#(key)":{"name":\#(projectName),"version":"sha256:p"}}"#,
+            layers: #"""
+            [{"name":\#(projectName),"version":"sha256:p","config":{"\#(key)":["TEAM.md","LOCAL.md"]}},
+             {"name":\#(userName),"version":"sha256:u","config":{"\#(key)":["CLAUDE.md"]}}]
+            """#)
+        #expect(origins("codex.docNames", .codex, in: subject) == ["TEAM.md": "Project", "LOCAL.md": "Project"])
+    }
+
+    @Test func codexRuleFilesAndAgentFilesShowTheUserFile() {
+        let subject = codex(config: "{}", origins: "{}",
+                            layers: #"[{"name":\#(userName),"version":"sha256:u","config":{}}]"#,
+                            fileNames: ["rules": ["default.rules", "git.rules"], "agents": ["triage.toml"]])
+        #expect(origins("codex.rules", .codex, in: subject) == ["default.rules": "config.toml", "git.rules": "config.toml"])
+        #expect(origins("codex.agentFiles", .codex, in: subject) == ["triage.toml": "config.toml"])
+    }
+
+    @Test func codexPluginsShowOnAndOff() {
+        let subject = codex(
+            config: #"{"plugins":{"github":{"enabled":true},"linear":{"enabled":false}}}"#,
+            origins: "{}", layers: #"[{"name":\#(userName),"version":"sha256:u","config":{"plugins":{"github":{"enabled":true},"linear":{"enabled":false}}}}]"#)
+        let page = AgentRows.listPage(HarnessRowID("codex.plugins"), .codex, in: subject)
+        #expect(page?.items == [AgentListItem(text: "github", trailing: "On"), AgentListItem(text: "linear", trailing: "Off")])
+    }
+}
 
 @Suite struct AgentsSettingsModelWarningTests {
     @Test(arguments: [
@@ -869,7 +1096,8 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     @Test func oneCaseForEveryPlanShotOfPR1() {
         let shots = ["settings-root-agents-warning", "settings-agents-claude", "settings-agents-codex",
                      "settings-agents-project", "settings-agents-managed", "settings-agents-noprompt",
-                     "settings-agents-long", "settings-agents-loading", "settings-agents-failed",
+                     "settings-agents-long", "settings-agents-long-profile", "settings-agents-loading",
+                     "settings-agents-failed",
                      "settings-agents-failed-stale", "settings-agents-invalid", "settings-agents-no-codex",
                      "settings-agents-end", "settings-agents-folder", "settings-agents-list"]
         #expect(AgentsDemoState.allCases.map(\.fileName) == shots)
@@ -892,6 +1120,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     @Test(arguments: [
         (AgentsDemoState.rootWarning, AgentsRoute?.none, false), (.claude, .home, false), (.codex, .home, false),
         (.project, .home, false), (.managed, .home, false), (.noPrompt, .home, false), (.long, .home, false),
+        (.longProfile, .home, false),
         (.loading, .home, false), (.failed, .home, false), (.failedStale, .home, false), (.invalid, .home, false),
         (.noCodex, .home, false), (.end, .home, true), (.folder, .folder, false),
         (.list, .list(HarnessRowID("claude.plugins")), false),
@@ -962,8 +1191,9 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(modelRow?.value == "GPT-6.2-Sol")
     }
 
-    @Test func theLongShotCutsAModelAFolderAndKeepsTheProfileWhole() {
-        let model = AgentsSettingsModel.demo(.long)
+    @Test(arguments: [AgentsDemoState.long, .longProfile])
+    func theLongShotsCutAModelAFolderAndKeepTheProfileWhole(state: AgentsDemoState) {
+        let model = AgentsSettingsModel.demo(state)
         let rows = model.groups.flatMap(\.rows)
         let modelRow = rows.first { $0.id.setting == "codex.model" }
         #expect(modelRow?.fullValue.count == 60)

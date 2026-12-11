@@ -85,8 +85,13 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
 
     @Test func rowsThatShowOnlyWhenSetAreLeftOutOtherwise() throws {
         let result = project(user: #"{}"#)
-        for id in ["claude.statusLine", "claude.keyHelper", "claude.startAgent", "claude.hooksOff", "claude.effortAll"] {
+        for id in ["claude.keyHelper", "claude.startAgent", "claude.hooksOff", "claude.effortAll"] {
             #expect(pick(id, in: result) == nil, "\(id)")
+        }
+        // The status line and the auto mode rules are shown with nothing set (5.2): a reading with no value.
+        for id in ["claude.statusLine", "claude.autoRules"] {
+            let unset = try #require(pick(id, in: result), "\(id)")
+            #expect(unset.value == nil && unset.layers == [], "\(id)")
         }
         let set = project(user: #"{"agent":"reviewer","disableAllHooks":true,"effortLevel":"high"}"#)
         #expect(pick("claude.startAgent", in: set)?.value == .string("reviewer"))
@@ -167,7 +172,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         }
         #expect(pick("claude.vertex", in: result) == nil)
         // null is not set
-        #expect(pick("claude.statusLine", in: project(user: #"{"statusLine":null}"#)) == nil)
+        #expect(pick("claude.statusLine", in: project(user: #"{"statusLine":null}"#))?.value == nil)
     }
 
     @Test func countRowsReadHowManyAndAddUpAcrossLayers() throws {

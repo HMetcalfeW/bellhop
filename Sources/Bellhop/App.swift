@@ -183,7 +183,10 @@ extension HarnessSettingsStore {
         HarnessSettingsStore(binary: binary, runner: { executable, args, completion in
             // Inherits the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude
             // and Codex through HOME, PATH and CODEX_HOME, and reads nothing else from it.
-            Run.detached(executable, args, timeout: 25, discardStderr: true, completion: completion)
+            // The reader accepts a snapshot of at most 1 MB, so more output than that is a failed read at the
+            // source and never held in memory.
+            Run.detached(executable, args, timeout: 25, discardStderr: true,
+                         outputLimit: HarnessContract.maxSnapshotBytes, completion: completion)
         })
     }
 }

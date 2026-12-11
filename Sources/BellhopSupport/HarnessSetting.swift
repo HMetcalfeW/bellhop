@@ -81,11 +81,16 @@ public struct HarnessSetting: Equatable, Sendable {
     /// two Claude rows the plan lists under several keys (`autoModeOff`, `autoRules`) need them, and
     /// an extra defaulted member leaves every pinned call site as it was.
     public let alsoPaths: [[HarnessPathPart]]
+    /// What the page says for a row nothing sets, when "Default" would mislead: a toggle's default
+    /// state ("On", "Off"), "None", "Same as session", "30 days" (plan 5.2, 5.3, 7.8 and mock-up A).
+    /// Display only, apart from `write`: PR 2's `unsetName` is the entry that removes the key and
+    /// must read the same. Not part of section 5.1's pinned shape; an extra defaulted member.
+    public let unsetText: String?
 
     public init(id: String, harness: Harness, group: HarnessGroup, label: String, path: [HarnessPathPart],
                 kind: HarnessKind, tier: HarnessTier, read: HarnessRead, write: HarnessWrite? = nil,
                 applies: HarnessApplies = .unknown, consequence: String? = nil, shownWhenUnset: Bool = true,
-                envOverride: String? = nil, alsoPaths: [[HarnessPathPart]] = []) {
+                envOverride: String? = nil, alsoPaths: [[HarnessPathPart]] = [], unsetText: String? = nil) {
         self.id = id
         self.harness = harness
         self.group = group
@@ -100,6 +105,7 @@ public struct HarnessSetting: Equatable, Sendable {
         self.shownWhenUnset = shownWhenUnset
         self.envOverride = envOverride
         self.alsoPaths = alsoPaths
+        self.unsetText = unsetText
     }
 }
 
@@ -380,17 +386,19 @@ private enum HarnessTable {
     static func row(_ harness: Harness, _ id: String, _ label: String, _ group: HarnessGroup,
                     _ path: [HarnessPathPart], _ kind: HarnessKind, _ tier: HarnessTier, _ read: HarnessRead,
                     applies: HarnessApplies = .unknown, shown: Bool = true, env: String? = nil,
-                    also: [[HarnessPathPart]] = []) -> HarnessSetting {
+                    also: [[HarnessPathPart]] = [], unset: String? = nil) -> HarnessSetting {
         HarnessSetting(id: "\(harness.rawValue).\(id)", harness: harness, group: group, label: label, path: path,
                        kind: kind, tier: tier, read: read, write: nil, applies: applies, consequence: nil,
-                       shownWhenUnset: shown, envOverride: env, alsoPaths: also)
+                       shownWhenUnset: shown, envOverride: env, alsoPaths: also, unsetText: unset)
     }
 
     static let claude: [HarnessSetting] = {
         func r(_ id: String, _ label: String, _ group: HarnessGroup, _ path: [HarnessPathPart],
                _ kind: HarnessKind, _ tier: HarnessTier, _ read: HarnessRead, applies: HarnessApplies = .unknown,
-               shown: Bool = true, env: String? = nil, also: [[HarnessPathPart]] = []) -> HarnessSetting {
-            row(.claude, id, label, group, path, kind, tier, read, applies: applies, shown: shown, env: env, also: also)
+               shown: Bool = true, env: String? = nil, also: [[HarnessPathPart]] = [],
+               unset: String? = nil) -> HarnessSetting {
+            row(.claude, id, label, group, path, kind, tier, read, applies: applies, shown: shown, env: env,
+                also: also, unset: unset)
         }
         return [
             // Model
@@ -399,28 +407,31 @@ private enum HarnessTable {
             r("effort", "Effort", .model, keys("modelSettings", "*", "effortLevel"), .choice, .edit, .scalar,
               applies: .newSessions, env: "CLAUDE_CODE_EFFORT_LEVEL"),
             r("effortAll", "Effort (all models)", .model, keys("effortLevel"), .info, .view, .scalar, shown: false),
-            r("effortCap", "Effort cap", .model, keys("maxEffortLevel"), .choice, .edit, .scalar),
-            r("fast", "Fast mode", .model, keys("fastMode"), .toggle, .toggle, .scalar),
+            r("effortCap", "Effort cap", .model, keys("maxEffortLevel"), .choice, .edit, .scalar, unset: "None"),
+            r("fast", "Fast mode", .model, keys("fastMode"), .toggle, .toggle, .scalar, unset: "Off"),
             r("fallback", "Fallback models", .model, keys("fallbackModel"), .list, .view, .names),
             r("allowedModels", "Allowed models", .model, keys("availableModels"), .list, .view, .names, shown: false),
             r("blockedModels", "Blocked models", .model, keys("deniedModels"), .list, .view, .names, shown: false),
             // Context
-            r("compactOn", "Auto-compact", .context, keys("autoCompactEnabled"), .toggle, .toggle, .scalar),
+            // Compact at comes before Auto-compact (8.2, mock-up A); the per-model rows follow their own row.
             r("compactAt", "Compact at", .context, keys("autoCompactWindow"), .choice, .edit, .scalar),
             r("compactAtModel", "Compact at", .context, keys("modelSettings", "*", "autoCompactWindow"),
               .choice, .edit, .scalar),
+            r("compactOn", "Auto-compact", .context, keys("autoCompactEnabled"), .toggle, .toggle, .scalar,
+              unset: "On"),
             r("compactPct", "Compact at percent", .context, keys("env", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"),
               .info, .view, .scalar, shown: false),
             r("idleCompact", "Idle compaction", .context, keys("idleCompaction"), .toggle, .toggle, .scalar,
-              applies: .live),
-            r("memory", "Auto memory", .context, keys("autoMemoryEnabled"), .toggle, .toggle, .scalar),
+              applies: .live, unset: "On"),
+            r("memory", "Auto memory", .context, keys("autoMemoryEnabled"), .toggle, .toggle, .scalar,
+              unset: "On"),
             r("memoryFolder", "Memory folder", .context, keys("autoMemoryDirectory"), .info, .never, .presence,
               shown: false),
             r("mdExcludes", "Excluded CLAUDE.md files", .context, keys("claudeMdExcludes"), .list, .never, .count,
               shown: false),
             // Subagents
             r("subagentModel", "Subagent model", .subagents, keys("env", "CLAUDE_CODE_SUBAGENT_MODEL"), .choice,
-              .edit, .scalar, applies: .newSessions),
+              .edit, .scalar, applies: .newSessions, unset: "Same as session"),
             r("subagentEffort", "Subagent effort", .subagents, keys("env", "CLAUDE_CODE_SUBAGENT_EFFORT"), .info,
               .view, .scalar, shown: false),
             r("agentFiles", "Custom agents", .subagents, [], .list, .view, .fileNames(directory: "agents", suffix: ".md")),
@@ -440,7 +451,7 @@ private enum HarnessTable {
             r("extraFolders", "Extra folders", .permissions, keys("permissions", "additionalDirectories"), .list,
               .perm, .names),
             r("blockBypass", "Block bypass mode", .permissions, keys("permissions", "disableBypassPermissionsMode"),
-              .toggle, .perm, .scalar),
+              .toggle, .perm, .scalar, unset: "Off"),
             r("autoModeOff", "Auto mode off", .permissions, keys("disableAutoMode"), .info, .view, .scalar,
               shown: false, also: [keys("permissions", "disableAutoMode")]),
             r("denyNoPrompt", "Deny instead of asking", .permissions, keys("permissions", "denyInsteadOfPrompting"),
@@ -452,7 +463,6 @@ private enum HarnessTable {
             r("warningHidden", "Bypass warning hidden", .permissions, keys("skipDangerousModePermissionPrompt"),
               .info, .never, .scalar, shown: false),
             r("autoRules", "Auto mode rules", .permissions, keys("autoMode", "environment"), .list, .perm, .count,
-              shown: false,
               also: [keys("autoMode", "allow"), keys("autoMode", "soft_deny"), keys("autoMode", "hard_deny")]),
             r("sandbox", "Sandbox", .permissions, keys("sandbox", "enabled"), .info, .view, .scalar),
             r("sandboxNetwork", "Sandbox network rules", .permissions, keys("sandbox", "network"), .list, .perm,
@@ -471,10 +481,12 @@ private enum HarnessTable {
               shown: false),
             r("hooks", "Hooks", .tools, keys("hooks"), .list, .view, .count),
             r("hooksOff", "All hooks off", .tools, keys("disableAllHooks"), .info, .view, .scalar, shown: false),
-            r("statusLine", "Status line", .tools, keys("statusLine"), .info, .never, .presence, shown: false),
+            r("statusLine", "Status line", .tools, keys("statusLine"), .info, .never, .presence, unset: "None"),
             // Git
-            r("commitTrailer", "Add Claude to commits", .git, keys("attribution", "commit"), .toggle, .toggle, .scalar),
-            r("prLine", "Add Claude to pull requests", .git, keys("attribution", "pr"), .toggle, .toggle, .scalar),
+            r("commitTrailer", "Add Claude to commits", .git, keys("attribution", "commit"), .toggle, .toggle, .scalar,
+              unset: "On"),
+            r("prLine", "Add Claude to pull requests", .git, keys("attribution", "pr"), .toggle, .toggle, .scalar,
+              unset: "On"),
             r("coAuthored", "Co-authored-by (old key)", .git, keys("includeCoAuthoredBy"), .info, .view, .scalar,
               shown: false),
             // Notifications
@@ -485,7 +497,8 @@ private enum HarnessTable {
               .scalar, shown: false),
             r("remoteOff", "Remote Control off", .privacy, keys("disableRemoteControl"), .info, .view, .scalar,
               shown: false),
-            r("retention", "Keep transcripts", .privacy, keys("cleanupPeriodDays"), .info, .view, .scalar),
+            r("retention", "Keep transcripts", .privacy, keys("cleanupPeriodDays"), .info, .view, .scalar,
+              unset: "30 days"),
             r("telemetryOff", "Telemetry off", .privacy, keys("env", "DISABLE_TELEMETRY"), .info, .view, .presence,
               shown: false),
             r("doNotTrack", "Do not track", .privacy, keys("env", "DO_NOT_TRACK"), .info, .view, .presence,
@@ -509,8 +522,8 @@ private enum HarnessTable {
     static let codex: [HarnessSetting] = {
         func r(_ id: String, _ label: String, _ group: HarnessGroup, _ path: [HarnessPathPart],
                _ kind: HarnessKind, _ tier: HarnessTier, _ read: HarnessRead, applies: HarnessApplies = .unknown,
-               shown: Bool = true) -> HarnessSetting {
-            row(.codex, id, label, group, path, kind, tier, read, applies: applies, shown: shown)
+               shown: Bool = true, unset: String? = nil) -> HarnessSetting {
+            row(.codex, id, label, group, path, kind, tier, read, applies: applies, shown: shown, unset: unset)
         }
         return [
             // Model
@@ -521,7 +534,7 @@ private enum HarnessTable {
               applies: .newSessions),
             r("speed", "Speed", .model, keys("service_tier"), .choice, .edit, .scalar, applies: .newSessions),
             r("reviewModel", "Review model", .model, keys("review_model"), .choice, .edit, .scalar,
-              applies: .newSessions),
+              applies: .newSessions, unset: "Same as session"),
             r("summary", "Reasoning summary", .model, keys("model_reasoning_summary"), .info, .view, .scalar,
               shown: false),
             r("verbosity", "Verbosity", .model, keys("model_verbosity"), .info, .view, .scalar, shown: false),
@@ -548,13 +561,13 @@ private enum HarnessTable {
               shown: false),
             // Subagents
             r("subagentModel", "Subagent model", .subagents, keys("agents", "default_subagent_model"), .choice, .edit,
-              .scalar, applies: .newSessions),
+              .scalar, applies: .newSessions, unset: "Same as session"),
             r("subagentEffort", "Subagent effort", .subagents, keys("agents", "default_subagent_reasoning_effort"),
-              .choice, .edit, .scalar, applies: .newSessions),
+              .choice, .edit, .scalar, applies: .newSessions, unset: "Same as session"),
             r("maxThreads", "Threads at once", .subagents, keys("agents", "max_concurrent_threads_per_session"),
-              .choice, .edit, .scalar, applies: .newSessions),
+              .choice, .edit, .scalar, applies: .newSessions, unset: "Codex decides"),
             r("agentsOn", "Subagents", .subagents, keys("agents", "enabled"), .toggle, .toggle, .scalar,
-              applies: .newSessions),
+              applies: .newSessions, unset: "On"),
             r("agentFiles", "Custom agents", .subagents, [], .list, .view, .fileNames(directory: "agents", suffix: ".toml")),
             // Permissions
             r("approval", "Ask before acting", .permissions, keys("approval_policy"), .choice, .perm, .scalar,
@@ -581,15 +594,15 @@ private enum HarnessTable {
             r("mcp", "MCP server", .tools, keys("mcp_servers", "*", "enabled"), .toggle, .toggle, .scalar,
               applies: .reload),
             r("plugins", "Plugins", .tools, keys("plugins"), .list, .view, .enabledMembers),
-            r("apps", "Apps", .tools, keys("apps"), .list, .view, .enabledMembers, shown: false),
-            r("features", "Feature flags", .tools, keys("features"), .list, .view, .enabledMembers, shown: false),
+            r("apps", "Apps", .tools, keys("apps"), .list, .view, .enabledMembers),
+            r("features", "Feature flags", .tools, keys("features"), .list, .view, .enabledMembers),
             r("notifyProgram", "Notify program", .tools, keys("notify"), .info, .never, .presence, shown: false),
             // Git
             r("attribution", "Commit attribution", .git, [], .info, .view,
               .fixed("Set in your ChatGPT account. Bellhop can't read it.")),
             // Notifications
             r("notifications", "Notifications", .notifications, keys("tui", "notifications"), .toggle, .toggle,
-              .scalar, applies: .restart),
+              .scalar, applies: .restart, unset: "On"),
             r("notifyMethod", "Notification method", .notifications, keys("tui", "notification_method"), .info,
               .view, .scalar, shown: false),
             r("notifyWhen", "Notify when", .notifications, keys("tui", "notification_condition"), .info, .view,
@@ -603,7 +616,7 @@ private enum HarnessTable {
             r("telemetryExport", "Telemetry export", .privacy, keys("otel", "exporter"), .info, .view, .names,
               shown: false),
             // Provider
-            r("provider", "Provider", .provider, keys("model_provider"), .info, .never, .scalar),
+            r("provider", "Provider", .provider, keys("model_provider"), .info, .never, .scalar, unset: "OpenAI"),
             r("endpoint", "Custom endpoint", .provider, keys("openai_base_url"), .info, .never, .presence,
               shown: false),
             r("providers", "Custom providers", .provider, keys("model_providers"), .list, .never, .count,

@@ -216,6 +216,8 @@ enum AgentRows {
 
     private static func unsetDescription(_ setting: HarnessSetting) -> Described {
         func described(_ text: String) -> Described { Described(text: text, unset: true, cuttable: false) }
+        // The catalog's own display text first (a toggle reads its default state), then the list's "None".
+        if let text = setting.unsetText { return described(text) }
         if setting.kind == .list { return described("None") }
         if let write = setting.write {
             if let name = write.unsetName { return described(name) }
@@ -224,7 +226,7 @@ enum AgentRows {
                 if off == .remove { return described("Off") }
             }
         }
-        return described(setting.id == "codex.provider" ? "OpenAI" : "Default")
+        return described("Default")
     }
 
     private static func valueText(_ setting: HarnessSetting, _ value: HarnessValue,
@@ -463,10 +465,26 @@ enum AgentRows {
             return AgentListPage(title: setting.label, items: items, footer: nil)
         }
         let items = members(of: reading).map { name in
-            AgentListItem(text: name, trailing: reading.layers.first { $0.detail == name }
-                .map { originName($0.layer, harness) })
+            AgentListItem(text: name, trailing: itemOrigin(name, in: reading).map { originName($0, harness) })
         }
         return AgentListPage(title: setting.label, items: items, footer: nil)
+    }
+
+    /// The layer an item comes from: the first layer, highest first, that is not ignored and whose
+    /// value holds it. Both projections give one value per layer, a `.list` of the layer's items, and
+    /// set no per-item detail. A list of file names read from the harness's own home has no layers,
+    /// so the reading's own origin speaks for every item. An `on:` or `off:` prefix is not part of the name.
+    private static func itemOrigin(_ item: String, in reading: HarnessReading) -> HarnessLayer? {
+        func name(_ text: String) -> String { enabledMembers([text]).first?.name ?? text }
+        func holds(_ value: HarnessValue) -> Bool {
+            switch value {
+            case .list(let entries): entries.contains { clean($0) == item || name($0) == name(item) }
+            case .string(let entry): clean(entry) == item || name(entry) == name(item)
+            default: false
+            }
+        }
+        if reading.layers.isEmpty { return reading.origin }
+        return reading.layers.first { !$0.ignored && holds($0.value) }?.layer
     }
 
     private static func effortText(_ value: HarnessValue) -> String {
@@ -536,9 +554,14 @@ final class AgentsSettingsModel {
 
     /// Settings became visible: the folder is back to "Your defaults" and each harness is read again
     /// unless a result under five minutes old exists, without `model/list`.
-    func settingsDidOpen() {
+    ///
+    /// `pageIsOpen`: settings reopen onto the Agents page, whose `pageDidOpen` reads the shown harness
+    /// again, forced. That harness's quiet read is skipped, so the page starts one read and not two (L3).
+    func settingsDidOpen(pageIsOpen: Bool = false) {
         folder = nil
-        for harness in AgentHarness.allCases { store.refresh(harness, cwd: nil, force: false, models: false) }
+        for harness in AgentHarness.allCases where !(pageIsOpen && harness == tab) {
+            store.refresh(harness, cwd: nil, force: false, models: false)
+        }
     }
 
     /// The Agents page opened: read the shown harness, forced, with `model/list`.
@@ -548,7 +571,9 @@ final class AgentsSettingsModel {
 
     // MARK: What the page shows
 
-    var snapshot: HarnessSnapshot? { store.last[tab] }
+    /// The shown harness's last good snapshot for the folder on the page: a snapshot read for another
+    /// folder is never drawn under this one (L2).
+    var snapshot: HarnessSnapshot? { store.snapshot(tab, cwd: folder) }
 
     var pageState: AgentsPageState {
         let cached = snapshot != nil
@@ -616,7 +641,8 @@ final class AgentsSettingsModel {
 
     // MARK: Root row
 
-    /// The root row's value, empty until a snapshot says something to warn about (8.2).
+    /// The root row's value, empty until a snapshot says something to warn about (8.2). It reads only
+    /// "Your defaults" snapshots: a folder's project files do not speak for the row.
     var rootValue: String {
         AgentRows.rootValue(claude: store.last[.claude].flatMap(AgentRows.rootWarning),
                             codex: store.last[.codex].flatMap(AgentRows.rootWarning))
@@ -705,6 +731,8 @@ enum AgentsDemoState: String, CaseIterable {
     case rootWarning = "root-agents-warning"
     case claude = "agents-claude", codex = "agents-codex", project = "agents-project"
     case managed = "agents-managed", noPrompt = "agents-noprompt", long = "agents-long"
+    /// The `long` page scrolled to the permission profile row, which the first shot does not reach (8.8 F).
+    case longProfile = "agents-long-profile"
     case loading = "agents-loading", failed = "agents-failed", failedStale = "agents-failed-stale"
     case invalid = "agents-invalid", noCodex = "agents-no-codex", end = "agents-end"
     case folder = "agents-folder", list = "agents-list"
@@ -744,7 +772,7 @@ extension AgentsSettingsModel {
             folder = AgentsDemoData.folders[1]
         case .managed: loads[.codex] = .loaded(AgentsDemoData.codex(webManaged: true))
         case .noPrompt: loads[.codex] = .loaded(AgentsDemoData.codex(approval: "never", sandbox: "danger-full-access"))
-        case .long:
+        case .long, .longProfile:
             loads[.codex] = .loaded(AgentsDemoData.codexLong())
             folder = AgentsDemoData.folders[0]
         case .loading: loads[.codex] = .loading
@@ -759,6 +787,9 @@ extension AgentsSettingsModel {
         case .folder:
             folder = AgentsDemoData.folders[1]
             tab = .claude
+            var inFolder = claude
+            inFolder.cwd = folder
+            loads[.claude] = .loaded(inFolder)
         }
         // `.loading` and `.failed` hold nothing cached: only a loaded harness, or `kept`, has a last snapshot.
         let store = HarnessSettingsStore(demo: loads, kept: kept)

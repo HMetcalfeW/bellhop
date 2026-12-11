@@ -596,6 +596,40 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(reads(runner).last == ["harness-config", "read", "claude"], "read for the defaults, forced")
     }
 
+    @Test func reopeningOntoTheAgentsPageStartsOneReadOfTheShownHarnessNotTwo() {
+        let (runner, agents) = fake(folders: ["/Users/you/work/site"])
+        let model = opened(EffectLog(), agents: agents)
+        model.perform(.openPage(.agents))
+        model.perform(.agents(.openFolder))
+        model.perform(.agents(.pickFolder("/Users/you/work/site")))
+        model.islandClosed()
+        let closed = reads(runner).count
+        model.perform(.open)
+        #expect(model.route == .agents(.home))
+        #expect(reads(runner)[closed...].map { $0 } == [["harness-config", "read", "claude"]],
+                "the forced read of the page, and no quiet read of the same harness before it")
+        // The other harness still reads quietly (here: reused, since it was read a moment ago).
+        model.perform(.agents(.tab(.codex)))
+        model.islandClosed()
+        let again = reads(runner).count
+        model.perform(.open)
+        #expect(reads(runner)[again...].map { $0 } == [["harness-config", "read", "codex", "--models"]])
+    }
+
+    @Test func reopeningOntoAgentsStillReadsTheOtherHarnessQuietlyWhenItIsStale() {
+        let runner = FakeHarnessRunner(), clock = StoreClock()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: runner.runner, now: { clock.date })
+        let model = opened(EffectLog(), agents: AgentsSettingsModel(store: store, home: "/Users/you"))
+        model.perform(.openPage(.agents))
+        model.islandClosed()
+        clock.advance(HarnessSettingsStore.refreshInterval)
+        let closed = reads(runner).count
+        model.perform(.open)
+        #expect(reads(runner)[closed...].map { $0 }
+                == [["harness-config", "read", "codex"], ["harness-config", "read", "claude"]],
+                "Codex quietly, then the page's own forced read of Claude")
+    }
+
     @Test func reopeningOntoTheRootOrAnotherPageDoesNotForceAnAgentsRead() {
         let (runner, agents) = fake()
         let model = opened(EffectLog(), agents: agents)
