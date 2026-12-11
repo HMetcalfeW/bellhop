@@ -425,21 +425,13 @@ The hook installer backs up `settings.json` first and only touches its own entri
 connect from the island itself (**Connect** in the empty island or the switches in
 **Settings → Hooks**).
 Claude Code sessions that were already running need a restart to pick up the hooks.
+To work on Bellhop itself, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Stable code signing (recommended for source builds)
 
-Bellhop drives Terminal.app via AppleScript, so macOS asks for Automation permission.
-Ad-hoc signed builds get a new identity on every rebuild, so that permission can be
-re-asked or silently lost. Create a local signing identity once:
-
-    scripts/make-signing-identity.sh
-
-This makes a self-signed "Bellhop Local Signing" certificate in a dedicated keychain
-(`~/Library/Keychains/bellhop-signing.keychain-db`), adds it to your keychain search list,
-and trusts it for code signing only (user domain; nothing in the System keychain).
-`scripts/build.sh` then signs with it automatically and falls back to ad-hoc if it's missing.
-`codesign -d -r- build/Bellhop.app` should show `certificate leaf = H"..."` instead of `cdhash`.
-Undo everything with `scripts/make-signing-identity.sh --remove`.
+Ad-hoc signed source builds get a new identity on every rebuild, so macOS can re-ask for
+Automation permission. A one-time local signing identity prevents that; see
+[Stable code signing](CONTRIBUTING.md#stable-code-signing) in the contributor guide.
 
 ## Command line
 
@@ -495,86 +487,26 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
   Automation permission). VS Code / Cursor / Zed focus the window for the repo. tmux,
   WezTerm and kitty panes are selected through their CLIs; anything else is activated.
 
-## Develop
-
-```sh
-swift build                                 # debug build
-scripts/test.sh                             # Swift tests, then the hook, release, cask and helper-script checks
-scripts/test.sh unit                        # Swift tests only
-scripts/demo.sh                             # fake four sessions in every state
-scripts/demo.sh clear
-.build/release/Bellhop --snapshot docs/screens   # render every state to PNG
-```
-
-Plain `swift test` runs nothing under the Command Line Tools; `scripts/test.sh` passes the
-flags that make it work. Snapshots use the fallback agent glyphs, so no third-party logo
-ends up in `docs/screens`; add `--local-icons` to render this Mac's real icons (do not commit
-those).
-
-`Sources/Bellhop/Theme.swift` holds every colour, text level and fill; `IslandView.swift` the
-layout; `RowText.swift` the words and counts on every row; `Marks.swift` the harness icon, state
-dot and hover fill; `Motion.swift` every timing and the Core Animation layers; `Session.swift`
-the hook → state rules.
-
-## Package a release
-
-Run this from the repository root with your full Developer ID Application identity,
-including its team ID, and the name of an existing `notarytool` profile. Use a `BUILD`
-number higher than every previous public build.
-
-```sh
-BELLHOP_DEVELOPER_ID='Developer ID Application: …' BELLHOP_NOTARY_PROFILE='…' scripts/release.sh VERSION BUILD
-```
-
-The script writes the signed and notarized `build/releases/Bellhop-VERSION-BUILD.zip`.
-After approving the release, upload that ZIP as an asset to the matching `vVERSION`
-release on GitHub and publish it manually.
-
-### Maintain the Homebrew tap
-
-After the official ZIP is uploaded, create the empty public `HMetcalfeW/homebrew-bellhop`
-repository on GitHub if it does not exist, and clone it separately from Bellhop. For each
-release, use the selected local ZIP and an existing tap checkout:
-
-```sh
-git clone https://github.com/HMetcalfeW/homebrew-bellhop.git ~/Projects/homebrew-bellhop
-VERSION=1.2.3
-BUILD=45
-ARCHIVE="build/releases/Bellhop-$VERSION-$BUILD.zip"
-TAP_DIR="$HOME/Projects/homebrew-bellhop"
-python3 scripts/update-homebrew-cask.py "$ARCHIVE" "$TAP_DIR"
-```
-
-Substitute the released version and build above. The generator checks the archive name,
-bundle metadata and required executables, then writes `Casks/bellhop.rb` with the archive's
-SHA-256. It does not verify provenance or signing; use the approved release artifact.
-Download the public asset and compare it byte for byte with the selected ZIP, then review
-the cask's version and SHA-256 against the download:
-
-```sh
-(
-  set -e
-  download="$(mktemp "${TMPDIR:-/tmp}/bellhop-release.XXXXXXXX")"
-  trap 'rm -f "$download"' EXIT
-  curl -q -fL "https://github.com/HMetcalfeW/bellhop/releases/download/v$VERSION/Bellhop-$VERSION-$BUILD.zip" -o "$download"
-  cmp "$ARCHIVE" "$download"
-  shasum -a 256 "$download"
-  git -C "$TAP_DIR" diff -- Casks/bellhop.rb
-  git -C "$TAP_DIR" add Casks/bellhop.rb
-  git -C "$TAP_DIR" diff --cached -- Casks/bellhop.rb
-)
-```
-
-Review the staged cask before publishing the tap. Repeat the generation and verification
-for every release, including a new build of the same version.
-
 ## Known limits
 
 - After you approve a permission prompt, the session stays "needs you" until that
   tool finishes; Claude Code sends no event at the moment of approval.
-- Without the local signing identity, macOS may re-ask for Automation permission after a rebuild.
+- Without the [local signing identity](CONTRIBUTING.md#stable-code-signing), macOS may re-ask for Automation permission after a rebuild.
 - Claude Code and Codex report today. Other agents can join by sending the same
   envelope to the socket (see `Sources/BellhopHook/main.swift`).
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers
+building and testing Bellhop, the pull request flow and how maintainers cut a release. Everyone
+taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md). [MAINTAINERS.md](MAINTAINERS.md)
+lists who looks after the project.
+
+## Security
+
+Report a vulnerability privately through the repository's **Security** tab, **Report a
+vulnerability**, and not in a public issue. [SECURITY.md](SECURITY.md) says what to include and
+what to expect.
 
 ## Architecture
 
