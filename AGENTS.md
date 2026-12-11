@@ -55,6 +55,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   `homeDirectoryForCurrentUser` ignores it.
 - **Credentials:** never read `~/.codex/auth.json`, Keychain items or OAuth tokens. Never call usage
   or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+  Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
   Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
   and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook
   keeps only the keys named in `HarnessCatalog` and the four requirement allow-lists; the rest of a
@@ -101,6 +102,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   Include long-title and real notch fixtures.
 - **Keep `docs/screens/` in step.** Every shot in `Snapshot.swift` has a committed PNG. Re-render
   after any UI change and every merge from `main`, and commit the shots that changed.
+- **Comments explain a non-obvious why.** No plan, finding, review or PR IDs and no history ("used
+  to", "now", "after the fix") in comments: they go stale, and the git log already holds history.
 
 ## Git and PRs
 
@@ -139,26 +142,35 @@ to it for Claude Code). Use them instead of improvising the steps:
 
 - `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge, install.
 - `bellhop-snapshots`: render the UI, open the changed images, keep `docs/screens` in step.
-- `bellhop-workstream`: claim, hand over and close queue items; worktrees; `queue-check.py` lint.
+- `bellhop-workstream`: Bellhop's states and close-out for queue items, and worktrees.
 
 They hold only Bellhop specifics; the owner's user-level `implement`, `review` and `playbook` skills still apply.
 
 ## Coordination: the workstream queue
 
 The queue is `.workstreams/` in the **main checkout**. It is git-excluded, so linked worktrees do
-not contain it. From any worktree:
+not contain it. The queue and the `ws` command that manages it are the owner's local setup:
+neither is in this repo, and outside contributors do not need them. Agents on the owner's Mac
+reach the queue from any worktree through `ws`, which finds the main checkout itself.
 
-```sh
-Q="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.workstreams"
-```
-
-- Read `$Q/README.md`, then `$Q/BOARD.md`, before starting or resuming work. The README sets out the
-  claim protocol, states and item template. Use `mkdir "$Q/claims/<id>"` to claim atomically. If it
-  fails, someone else owns the item. The `bellhop-workstream` skill walks through it.
-- Every state change updates the item log and the board row: claimed, PR opened, graded, merged, installed.
-- **Hand over, don't hold.** When you pass work to another tool, move `claims/<id>/owner.txt` and
-  the item's `owner:` in the same step. Release claims as soon as you stop. A stale claim blocked a
-  Codex session for an hour.
+- Read `$(ws where)/README.md`, then run `ws ready` and `ws list`, before starting or resuming
+  work. The README sets out the protocol, states and item template; the user-level `workstream`
+  skill and the `bellhop-workstream` skill cover the commands and Bellhop's states.
+- Change the queue only through `ws`: `ws claim <id> --as <name>` before any work, `ws state <id>
+  <state>` at each stage (`building`, `review`, `ci`, `merged`, `installed`), `ws handover` when you
+  pass work on, `ws release` when you stop. Events that are not states, such as "PR opened" or
+  "graded", go in with `ws log <id> "<text>"` or a `-m` message. `ws` is the only writer and
+  generates the board, so a hand edit of the board table, `claims/` or an item's front matter is
+  overwritten or flagged as inconsistent.
+- **Hand over, don't hold.** When you pass work to another tool, run `ws handover` so the claim
+  and the item's owner move in the same step. Release claims as soon as you stop. A stale claim
+  blocked a Codex session for an hour. `ws takeover` works only on a stale claim, or with
+  `--force --reason` when you can say why the owner's claim is dead.
+- **The session that merges and installs must hold the claim**, because only the holder can set
+  `installed` (exit 3 otherwise). When the author hands a PR over to be graded, it runs
+  `ws handover <id> --to <grader> -m "<PR link>"` in the same step. If it did not, the host runs
+  `ws takeover <id>` (stale claim) or `ws takeover <id> --force --reason "merged and installed
+  <sha>"` (live claim, owner confirms the merge); the `bellhop-workstream` skill has the commands.
 - Facts private to the owner's machine (absolute paths, account names, CI logs) go in the queue, never in committed files.
 
 ## Worktrees

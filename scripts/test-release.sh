@@ -361,7 +361,7 @@ if [ "$real_lipo" = 1 ]; then
       fail "$executable is not universal: $archs"
     xcrun lipo "$universal" -verify_arch arm64 x86_64 || fail "$executable failed real lipo -verify_arch"
   done
-  # The pre-fix order really is invalid, so the check above is not vacuous.
+  # The swapped order (archs before the file) is invalid, so the check above is not vacuous.
   if xcrun lipo -verify_arch arm64 x86_64 "$universal" > /dev/null 2>&1; then
     fail 'real lipo accepted the old argument order'
   fi

@@ -930,6 +930,7 @@ final class IslandController: NSObject {
         ui.finderQuery = ""
         ui.scrollRequest = nil
         panel?.makeFirstResponder(nil)  // before the close path hands key back
+        newTaskModel.closeTransients()
         newTaskModel.focus(false)
         settingsModel?.islandClosed()
         ui.hovered = nil
@@ -1566,7 +1567,10 @@ final class IslandController: NSObject {
         }
         panel?.makeFirstResponder(nil)
         withAnimation(Motion.open) { ui.newTaskOpen = open }
-        if !open { newTaskModel.focus(false) }
+        if !open {
+            newTaskModel.closeTransients()
+            newTaskModel.focus(false)
+        }
         syncFrame(for: ui.mode)
         refreshPointer()
     }
@@ -1585,6 +1589,16 @@ final class IslandController: NSObject {
         case .back: setNewTaskOpen(false)
         case .selectHarness(let harness): newTaskModel.select(harness)
         case .recentFolder(let index): newTaskModel.selectRecent(index)
+        case .modelList: newTaskModel.toggleList(.model)
+        case .effortList: newTaskModel.toggleList(.effort)
+        case .pickModel(let index):
+            newTaskModel.pickModel(index)
+            if newTaskModel.customEditing { ensureKeyForTyping() }  // Custom… opens a field that takes typing focus
+        case .pickEffort(let index): newTaskModel.pickEffort(index)
+        case .commitCustom:
+            newTaskModel.commitCustom()
+            if !newTaskModel.customEditing { panel?.makeFirstResponder(nil) }
+        case .retryModels: newTaskModel.retryModels()
         case .chooseFolder:
             guard newTaskModel.beginChoosing() else { return }
             SettingsServices.chooseFolder(above: panel) { [weak self] url in self?.newTaskModel.finishChoosing(url) }
@@ -1813,8 +1827,23 @@ final class IslandController: NSObject {
     }
 
     private func handleNewTaskKey(_ action: KeyAction) {
+        // An open list takes the arrows, Return and Space; Esc closes it (or the custom field) before the panel.
+        let listTargets = newTaskModel.listTargets
         switch action {
-        case .close: setNewTaskOpen(false)
+        case .close:
+            guard newTaskModel.dismissTransient() else { return setNewTaskOpen(false) }
+            keyHighlighted = false
+            if !newTaskModel.textFocused { panel?.makeFirstResponder(nil) }
+        case .move(let delta) where !listTargets.isEmpty:
+            let current = ui.hovered.flatMap { listTargets.contains($0) ? $0 : nil }
+            guard let next = KeyPolicy.next(current: current, order: listTargets, delta: delta) else { return }
+            selectWithKeyboard(next)
+        case .activate, .space:
+            guard listTargets.isEmpty else {
+                if let target = ui.hovered, listTargets.contains(target) { perform(target) }
+                return
+            }
+            if let target = highlightedRecovery { perform(target) }
         case .move(let delta):
             guard let next = KeyPolicy.next(current: highlightedRecovery, order: recoveryKeys, delta: delta) else { return }
             if newTaskModel.textFocused {
@@ -1822,8 +1851,6 @@ final class IslandController: NSObject {
                 newTaskModel.focus(false)
             }
             selectWithKeyboard(next)
-        case .activate, .space:
-            if let target = highlightedRecovery { perform(target) }
         default: break
         }
     }
