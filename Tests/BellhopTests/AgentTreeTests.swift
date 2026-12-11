@@ -3,6 +3,7 @@ import Observation
 import SwiftUI
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 @MainActor @Suite(.serialized) struct AgentTreeTests {
     private static let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
@@ -17,13 +18,15 @@ import Testing
         let window: IslandPanel?
         private let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
-        init(hosted: Bool = false, depth: Int = 0, accessibilityFixture: Bool = false) throws {
+        init(hosted: Bool = false, depth: Int = 0, accessibilityFixture: Bool = false,
+             fixture: SessionStore? = nil, peekID: String? = nil) throws {
             _ = TestEnv.support
-            store = try Snapshot.demoAgentTreeStore(now: referenceDate, additionalLevels: depth)
+            store = try fixture ?? Snapshot.demoAgentTreeStore(now: referenceDate, additionalLevels: depth)
             let history = HistoryStore(preview: [])
             let c = IslandController(store: store, history: history)
             controller = c
-            c.set(.expanded, opener: .click)
+            c.ui.peekID = peekID
+            c.set(peekID == nil ? .expanded : .peek, opener: peekID == nil ? .click : .peek)
             guard hosted else {
                 window = nil
                 return
@@ -628,6 +631,88 @@ import Testing
         #expect(!accessibilityElements(in: hosted).contains { $0.label == "test-coverage" })
         #expect(rig.controller.ui.agentTree.openSessions.isEmpty)
         #expect(jumps.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func possiblyStaleApprovalsAnnounceStatusAndKeepTheJump(inPeek: Bool, restored: Bool) async throws {
+        let store = try retainedApprovalFixture(restored: restored)
+        #expect(store.sessions["tree"]?.possiblyStaleApproval == false)
+        let now = Self.referenceDate.addingTimeInterval(AgentSession.subagentExpiry + 4)
+        store.prune(now: now, alive: { _ in true })
+        let rootSession = try #require(store.sessions["tree"])
+        #expect(rootSession.possiblyStaleApproval)
+
+        let rig = try Rig(hosted: true, accessibilityFixture: true, fixture: store, peekID: inPeek ? "tree" : nil)
+        let c = rig.controller
+        let target = IslandTarget.jump("tree")
+        if !inPeek {
+            c.ui.hovered = target
+            c.perform(.agentTree("tree"))
+        }
+        try await rig.waitForUpdate {
+            rig.frame(target) != nil && (inPeek || rig.frame(.dismiss("tree")) != nil)
+        }
+        let hosted = try #require(rig.window?.contentView)
+        hosted.layoutSubtreeIfNeeded()
+        let spoken = accessibilityElements(in: hosted).flatMap { [$0.label, $0.value].compactMap { $0 } }
+        #expect(spoken.contains(where: { $0.contains("Possibly stale") }))
+        if restored {
+            #expect(spoken.contains(where: { $0.contains("Details unavailable after restart. Jump to Codex.") }))
+            #expect(!spoken.contains(where: { $0.contains("Which database?") || $0.contains("Postgres") }))
+        } else {
+            #expect(spoken.contains(where: { $0.contains("Which database?") }))
+            #expect(spoken.contains(where: { $0.contains("Postgres") && $0.contains("SQLite") }))
+        }
+        if !inPeek {
+            let rows = AgentTreeLayout(session: rootSession, disclosure: c.ui.agentTree).rows
+            let worker = try #require(rows.first)
+            #expect(worker.stateText == "Waiting · Possibly stale")
+            #expect(worker.accessibilityValue(at: now).hasPrefix("Waiting, Possibly stale, "))
+        }
+
+        let row = try #require(rig.frame(target))
+        let hit = try #require(c.hit(CGPoint(x: row.midX, y: row.midY)))
+        #expect(hit == target)
+        var jumped: String?
+        c.runJump = { session, complete in
+            jumped = session.id
+            complete(nil)
+        }
+        c.perform(hit)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(jumped == "tree")
+    }
+
+    private func retainedApprovalFixture(restored: Bool) throws -> SessionStore {
+        _ = TestEnv.support
+        let home = TestEnv.support.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = home
+        let referenceDate = Self.referenceDate
+        store.clock = { referenceDate }
+        let time = referenceDate.timeIntervalSince(t0)
+        let root = agentEnvelope("SessionStart", session: "tree", agent: "codex", ts: time,
+                                 extra: ["session_title": "Review fixture changes"])
+        var tool = askQuestion
+        tool["agent_id"] = "worker"
+        tool["tool_use_id"] = "question"
+        let request = agentEnvelope("PermissionRequest", session: "worker", agent: "codex", ts: time + 1, extra: tool)
+        if restored {
+            let later = agentEnvelope("PreToolUse", session: "worker", agent: "codex", ts: time + 2,
+                                      extra: ["agent_id": "worker", "tool_name": "Read", "tool_use_id": "other"])
+            let spool = home.appendingPathComponent("spool")
+            for envelope in [root, request, later] { try CodexSpool.save(envelope, in: spool, home: home) }
+            store.loadSpool(at: spool)
+        } else {
+            store.ingest(root)
+            store.ingest(request)
+        }
+        store.ingest(agentEnvelope("SubagentStart", session: "tree", agent: "codex", ts: time + 3,
+                                   extra: ["agent_id": "worker"]))
+        return store
     }
 
     private func longOutline() async throws -> (Rig, IslandTarget, CGRect) {

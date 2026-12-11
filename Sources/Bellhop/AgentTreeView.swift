@@ -35,11 +35,13 @@ struct AgentTreeLayout {
         let harness: String
         let isOpen: Bool
         let isWaiting: Bool
+        let isPossiblyStale: Bool
 
         var id: String { node.id }
         var parentID: String? { parent?.id }
         var name: String { AgentTreeLayout.label(node.agent, harness: harness) }
         var state: String { isWaiting ? "Waiting" : "Working" }
+        var stateText: String { isPossiblyStale ? "\(state) · \(RowText.possiblyStale)" : state }
         var phase: Phase { isWaiting ? .attention : .working }
         var startedAt: Date? { node.agent.startedAt == .distantPast ? nil : node.agent.startedAt }
         var target: IslandTarget { .agentNode(session: sessionID, agent: id) }
@@ -53,7 +55,8 @@ struct AgentTreeLayout {
 
         func accessibilityValue(at date: Date) -> String {
             let elapsed = startedAt.map { Elapsed.format(date.timeIntervalSince($0)) }
-            return [state, elapsed, accessibilityLocation].compactMap { $0 }.joined(separator: ", ")
+            let stale = isPossiblyStale ? RowText.possiblyStale : nil
+            return [state, stale, elapsed, accessibilityLocation].compactMap { $0 }.joined(separator: ", ")
         }
 
         var detailText: String {
@@ -112,7 +115,8 @@ struct AgentTreeLayout {
             for node in nodes {
                 rows.append(Row(node: node, sessionID: session.id, depth: depth, parent: parent,
                                 harness: session.agent, isOpen: details.contains(node.id),
-                                isWaiting: waiting.contains(node.id)))
+                                isWaiting: waiting.contains(node.id),
+                                isPossiblyStale: session.possiblyStaleWorkerIDs.contains(node.id)))
                 append(node.children, depth: depth + 1, parent: node.agent)
             }
         }
@@ -246,7 +250,7 @@ struct AgentTreeView: View {
                 .lineLimit(1)
                 .help(row.name)
             Spacer(minLength: 4)
-            Text(row.state)
+            Text(row.stateText)
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.text2)
                 .fixedSize()

@@ -1,0 +1,338 @@
+import CryptoKit
+import Foundation
+
+package protocol ToolAttentionContent: Equatable {
+    var isPermission: Bool { get }
+    var hasDetail: Bool { get }
+}
+
+package struct AttentionTool: Hashable, Codable {
+    /// Fields only some permission requests carry. Codex adds its `description` (the model's justification)
+    /// to the request's `tool_input`, so the request never equals the PreToolUse or PostToolUse input.
+    private static let requestOnlyKeys: Set<String> = ["description"]
+
+    package var id: String?
+    package let name: String
+    let inputDigest: String?
+    /// The input without `requestOnlyKeys`.
+    let coreDigest: String?
+    /// The input itself carries a request-only key. Claude's tool events do (Bash, Agent), so its
+    /// requests compare whole; only a tool event without the key lets the request's copy be ignored.
+    let hasRequestOnlyKeys: Bool
+    let isRequest: Bool
+
+    package init(_ event: [String: Any], isRequest: Bool = false) {
+        id = (event["tool_use_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        name = event["tool_name"] as? String ?? ""
+        let input = event["tool_input"] as? [String: Any]
+        inputDigest = input.flatMap(Self.digest)
+        hasRequestOnlyKeys = input?.keys.contains { Self.requestOnlyKeys.contains($0) } == true
+        coreDigest = hasRequestOnlyKeys
+            ? input.flatMap { Self.digest($0.filter { !Self.requestOnlyKeys.contains($0.key) }) }
+            : inputDigest
+        self.isRequest = isRequest
+    }
+
+    /// Canonical JSON digest shared by relay approvals and worker tool matching.
+    package static func digest(_ input: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(input),
+              let data = try? JSONSerialization.data(withJSONObject: input,
+                                                     options: [.sortedKeys, .withoutEscapingSlashes])
+        else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func matchesInput(of other: AttentionTool) -> Bool {
+        let (mine, theirs) = comparableDigests(with: other)
+        return (name.isEmpty || other.name.isEmpty || name == other.name)
+            && (mine == nil || theirs == nil || mine == theirs)
+    }
+
+    /// Showing raw input requires stronger evidence than correlating a completion.
+    func canShowInput(from other: AttentionTool) -> Bool {
+        guard name == other.name, id == nil || other.id == nil || id == other.id else { return false }
+        let (mine, theirs) = comparableDigests(with: other)
+        if let mine, let theirs { return mine == theirs }
+        return self == other || (id != nil && id == other.id)
+    }
+
+    private func comparableDigests(with other: AttentionTool) -> (String?, String?) {
+        let toolSide = isRequest ? other : self
+        let ignoreRequestKeys = isRequest != other.isRequest && !toolSide.hasRequestOnlyKeys
+        return ignoreRequestKeys ? (coreDigest, other.coreDigest) : (inputDigest, other.inputDigest)
+    }
+}
+
+package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
+    package let agentID: String?
+    package var tool: AttentionTool?
+    package var attention: Content
+    package var at: Date = .distantPast
+    package var possibleToolIDs: Set<String>?
+
+    package init(agentID: String?, tool: AttentionTool? = nil, attention: Content, at: Date = .distantPast,
+                 possibleToolIDs: Set<String>? = nil) {
+        self.agentID = agentID
+        self.tool = tool
+        self.attention = attention
+        self.at = at
+        self.possibleToolIDs = possibleToolIDs
+    }
+}
+
+extension PendingAttention: Codable where Content: Codable {}
+
+package struct AttentionToolEvent: Equatable, Codable {
+    package let agentID: String?
+    package let tool: AttentionTool
+    package let at: Date
+}
+
+/// Matches tools and approvals for live sessions and across independent Codex hook writes.
+package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
+    package var pending: [PendingAttention<Content>] = []
+    package private(set) var active: [AttentionToolEvent] = []
+    package private(set) var finished: [AttentionToolEvent] = []
+    package var resetAt: Date = .distantPast
+    private var resetByOrigin: [String?: Date] = [:]
+
+    package init() {}
+
+    package mutating func apply(_ name: String, tool: AttentionTool, attention: Content?,
+                                from agentID: String?, at ts: Date) -> Bool {
+        // Hooks can share a timestamp. Within a tie, apply state changes in delivery order.
+        guard ts >= resetTime(for: agentID) else { return false }
+        if name == "PostToolUse" || name == "PostToolUseFailure" {
+            finishRequest(tool, from: agentID, at: ts)
+            return true
+        }
+        if name == "PreToolUse" {
+            guard !wasFinished(tool, from: agentID, after: ts) else { return false }
+            noteToolStart(tool, from: agentID, at: ts)
+            // A request without an ID clears only on its matching completion, Stop or UserPromptSubmit.
+            clearNotificationAttention(from: agentID, at: ts)
+            if let attention { raise(attention, for: tool, from: agentID, at: ts) }
+        } else if let attention {
+            if tool.id == nil, attention.isPermission {
+                noteAnonymousPermission(attention, for: tool, from: agentID, at: ts)
+            } else {
+                guard !wasFinished(tool, from: agentID, after: ts) else { return false }
+                raise(attention, for: tool, from: agentID, at: ts)
+            }
+        }
+        return true
+    }
+
+    package func wasFinished(_ tool: AttentionTool, from agentID: String?, after ts: Date) -> Bool {
+        finished.contains {
+            guard $0.agentID == agentID else { return false }
+            // A tied completion identifies the same call only when its ID matches.
+            if let id = tool.id { return $0.tool.id == id && $0.at >= ts }
+            return $0.at > ts && !tool.name.isEmpty && !$0.tool.name.isEmpty && tool.matchesInput(of: $0.tool)
+        }
+    }
+
+    package mutating func noteToolStart(_ tool: AttentionTool, from agentID: String?, at ts: Date) {
+        guard let id = tool.id,
+              !active.contains(where: { $0.agentID == agentID && $0.tool.id == id && $0.at > ts })
+        else { return }
+        active.removeAll { $0.agentID == agentID && $0.tool.id == id }
+        active.append(AttentionToolEvent(agentID: agentID, tool: tool, at: ts))
+        for i in pending.indices {
+            let request = pending[i]
+            guard request.agentID == agentID, request.at >= ts, request.attention.isPermission,
+                  let signature = request.tool, signature.id == nil, signature.matchesInput(of: tool) else { continue }
+            pending[i].possibleToolIDs = (request.possibleToolIDs ?? []).union([id])
+        }
+    }
+
+    private mutating func noteAnonymousPermission(_ a: Content, for tool: AttentionTool, from agentID: String?,
+                                                 at ts: Date) {
+        let possibleIDs = Set(active.compactMap { active -> String? in
+            guard active.agentID == agentID, active.at <= ts, !tool.name.isEmpty,
+                  tool.matchesInput(of: active.tool) else { return nil }
+            let id = active.tool.id
+            return pending.contains { $0.agentID == agentID && $0.tool?.id == id } ? nil : id
+        })
+        if possibleIDs.isEmpty {
+            if !wasFinished(tool, from: agentID, after: ts) { raise(a, for: tool, from: agentID, at: ts) }
+            return
+        }
+        let existing = pending.filter { $0.agentID == agentID && $0.tool == tool }
+        let allPossibleIDs = existing.reduce(possibleIDs) { $0.union($1.possibleToolIDs ?? []) }
+        guard existing.count < allPossibleIDs.count else { return }
+        removePermissionNotification(from: agentID, at: ts)
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs))
+    }
+
+    package mutating func addRequest(_ request: PendingAttention<Content>) {
+        let index = pending.firstIndex { $0.at > request.at } ?? pending.endIndex
+        pending.insert(request, at: index)
+    }
+
+    private mutating func removePermissionNotification(from agentID: String?, at ts: Date) {
+        pending.removeAll {
+            $0.agentID == agentID && $0.at <= ts && $0.tool == nil && $0.attention.isPermission
+        }
+    }
+
+    package func matchingRequest(_ tool: AttentionTool, from agentID: String?, through ts: Date) -> Int? {
+        if let id = tool.id,
+           let exact = pending.firstIndex(where: { $0.agentID == agentID && $0.at <= ts && $0.tool?.id == id }) {
+            return exact
+        }
+        guard tool.id == nil || !tool.name.isEmpty else { return nil }
+        let matches = pending.indices.filter { i in
+            let request = pending[i]
+            guard request.agentID == agentID, request.at <= ts, request.possibleToolIDs == nil,
+                  let signature = request.tool,
+                  signature.id == nil || (tool.id == nil && !tool.name.isEmpty) else { return false }
+            return tool.matchesInput(of: signature)
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private mutating func raise(_ a: Content, for tool: AttentionTool, from agentID: String?, at ts: Date) {
+        removePermissionNotification(from: agentID, at: ts)
+        if let index = matchingRequest(tool, from: agentID, through: .distantFuture) {
+            if tool.id != nil { pending[index].tool?.id = tool.id }
+            // A sparse duplicate adds no detail and must preserve any existing recovery guidance.
+            if a.hasDetail, !pending[index].attention.hasDetail { pending[index].attention = a }
+            return
+        }
+        if tool.id == nil, pending.contains(where: {
+               $0.agentID == agentID && $0.tool.map { tool.matchesInput(of: $0) } == true
+           }) { return }
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts))
+    }
+
+    package mutating func finishRequest(_ eventTool: AttentionTool, from agentID: String?, at ts: Date) {
+        var tool = eventTool
+        if tool.id == nil {
+            let matches = active.filter {
+                $0.agentID == agentID && $0.at <= ts && tool.matchesInput(of: $0.tool)
+            }
+            if matches.count == 1 { tool.id = matches.first?.tool.id }
+        }
+        if let index = matchingRequest(tool, from: agentID, through: ts) {
+            pending.remove(at: index)
+        }
+        clearNotificationAttention(from: agentID, at: ts)
+        if let id = tool.id {
+            active.removeAll { $0.agentID == agentID && $0.at <= ts && $0.tool.id == id }
+            resolvePossibleOwner(id, from: agentID, at: ts)
+        }
+        let receipt = AttentionToolEvent(agentID: agentID, tool: tool, at: ts)
+        if let index = finished.firstIndex(where: { $0.agentID == agentID && $0.tool == tool }) {
+            if finished[index].at < ts { finished[index] = receipt }
+        } else {
+            finished.append(receipt)
+        }
+    }
+
+    private mutating func resolvePossibleOwner(_ id: String, from agentID: String?, at ts: Date) {
+        let affected = Set(pending.compactMap { pending in
+            pending.agentID == agentID && pending.at <= ts && pending.possibleToolIDs?.contains(id) == true
+                ? pending.tool : nil
+        })
+        for signature in affected {
+            let indices = pending.indices.filter {
+                let p = pending[$0]
+                return p.agentID == agentID && p.at <= ts && p.tool == signature && p.possibleToolIDs != nil
+            }
+            var remaining: Set<String> = []
+            var removed: Set<Int> = []
+            for index in indices {
+                pending[index].possibleToolIDs?.remove(id)
+                let possible = pending[index].possibleToolIDs ?? []
+                if possible.isEmpty { removed.insert(index) }
+                remaining.formUnion(possible)
+            }
+            // These prompts have identical inputs. Keep at most one prompt per possible live owner.
+            let surplus = indices.count - removed.count - remaining.count
+            if surplus > 0 { removed.formUnion(indices.filter { !removed.contains($0) }.suffix(surplus)) }
+            for index in removed.sorted(by: >) { pending.remove(at: index) }
+        }
+    }
+
+    private mutating func clearNotificationAttention(from agentID: String?, at ts: Date) {
+        pending.removeAll { $0.agentID == agentID && $0.at <= ts && $0.tool == nil }
+    }
+
+    package func resetTime(for agentID: String?) -> Date {
+        max(resetAt, resetByOrigin[agentID] ?? .distantPast)
+    }
+
+    package mutating func resetAttention(at ts: Date) {
+        resetAt = max(resetAt, ts)
+        resetByOrigin = resetByOrigin.filter { $0.value > ts }
+        pending.removeAll { $0.at <= ts }
+        active.removeAll { $0.at <= ts }
+        finished.removeAll { $0.at <= ts }
+    }
+
+    package mutating func clearRequests(from agentID: String?, at ts: Date) {
+        guard ts >= resetTime(for: agentID) else { return }
+        resetByOrigin[agentID] = ts
+        pending.removeAll { $0.agentID == agentID && $0.at <= ts }
+        active.removeAll { $0.agentID == agentID && $0.at <= ts }
+        finished.removeAll { $0.agentID == agentID && $0.at <= ts }
+    }
+
+    package mutating func restoreWorker<Stored>(_ saved: ToolAttentionRequests<Stored>, after cutoff: Date,
+                                                present: (AttentionTool) -> Content) {
+        var recovered = saved
+        recovered.resetAttention(at: cutoff)
+        let liveReset = resetTime(for: nil)
+        if liveReset > recovered.resetTime(for: nil) { recovered.clearRequests(from: nil, at: liveReset) }
+        recovered.mergeWorkerCompletions(finished)
+
+        let savedReset = saved.resetTime(for: nil)
+        if savedReset > max(liveReset, cutoff) { clearRequests(from: nil, at: savedReset) }
+        mergeWorkerCompletions(recovered.finished)
+        for event in recovered.active where event.at >= resetTime(for: nil) {
+            guard !wasFinished(event.tool, from: nil, after: event.at) else { continue }
+            noteToolStart(event.tool, from: nil, at: event.at)
+        }
+
+        var unmatched = pending
+        for request in recovered.pending {
+            guard let tool = request.tool else { continue }
+            let attention = present(tool)
+            if let index = unmatched.firstIndex(where: { $0.tool == tool && $0.at == request.at }) {
+                let existing = unmatched.remove(at: index)
+                if attention.hasDetail, !existing.attention.hasDetail, let index = pending.firstIndex(of: existing) {
+                    pending[index].attention = attention
+                }
+                continue
+            }
+            // Multiple anonymous prompts can have the same input when several calls are active.
+            if request.possibleToolIDs == nil,
+               matchingRequest(tool, from: nil, through: .distantFuture) != nil { continue }
+            addRequest(PendingAttention(agentID: nil, tool: tool, attention: attention, at: request.at,
+                                        possibleToolIDs: request.possibleToolIDs))
+        }
+    }
+
+    private mutating func mergeWorkerCompletions(_ receipts: [AttentionToolEvent]) {
+        let reset = resetTime(for: nil)
+        if pending.isEmpty, active.isEmpty, finished.isEmpty {
+            // A fresh worker can adopt reduced receipts without matching each one against the others.
+            finished = receipts.filter { $0.at >= reset }
+            return
+        }
+        for receipt in receipts.sorted(by: { $0.at < $1.at }) where receipt.at >= reset {
+            guard !finished.contains(where: { $0.tool == receipt.tool && $0.at >= receipt.at }) else { continue }
+            finishRequest(receipt.tool, from: nil, at: receipt.at)
+        }
+    }
+
+    func isWorkerState(through time: Date) -> Bool {
+        resetByOrigin.keys.allSatisfy { $0 == nil } && resetTime(for: nil) <= time
+            && pending.allSatisfy { $0.agentID == nil && $0.tool != nil && $0.at <= time }
+            && active.allSatisfy { $0.agentID == nil && $0.at <= time }
+            && finished.allSatisfy { $0.agentID == nil && $0.at <= time }
+    }
+}
+
+extension ToolAttentionRequests: Codable where Content: Codable {}

@@ -141,15 +141,30 @@ public enum CodexSpool {
     }
 
     public static func rootEnds(in directory: URL) -> [String: Date] {
-        let folder = directory.appendingPathComponent(CodexSpoolEnds.rootFolder)
+        endMarks(in: directory, worker: false)
+    }
+
+    public static func workerEnds(in directory: URL) -> [String: Date] {
+        endMarks(in: directory, worker: true)
+    }
+
+    private static func endMarks(in directory: URL, worker: Bool) -> [String: Date] {
+        let folder = directory.appendingPathComponent(worker ? CodexSpoolEnds.workerFolder : CodexSpoolEnds.rootFolder)
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        return files.reduce(into: [:]) { ends, file in
+        var ends = files.reduce(into: [String: Date]()) { ends, file in
             let id = file.deletingPathExtension().lastPathComponent
             guard file.pathExtension == "json", safeID(id) else { return }
-            let timestamp = CodexSpoolEnds(in: directory, id: id, worker: false).timestamp
+            let timestamp = CodexSpoolEnds(in: directory, id: id, worker: worker).timestamp
             guard timestamp.isFinite else { return }
             ends[id] = Date(timeIntervalSince1970: timestamp)
         }
+        if worker, let legacy = try? Data(contentsOf: directory.appendingPathComponent(".codex-worker-ends")),
+           let timestamps = try? JSONDecoder().decode([String: Double].self, from: legacy) {
+            for (id, timestamp) in timestamps where timestamp.isFinite && safeID(id) && ends[id] == nil {
+                ends[id] = Date(timeIntervalSince1970: timestamp)
+            }
+        }
+        return ends
     }
 
     private struct Pending {
@@ -238,7 +253,7 @@ public enum CodexSpool {
 
 struct CodexSpoolEnds {
     fileprivate static let rootFolder = ".codex-ended-roots"
-    private static let workerFolder = ".codex-ended-workers"
+    fileprivate static let workerFolder = ".codex-ended-workers"
     private let file: URL
     let timestamp: Double
 

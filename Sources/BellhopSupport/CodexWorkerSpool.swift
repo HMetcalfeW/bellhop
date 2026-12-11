@@ -68,13 +68,23 @@ public struct CodexWorkerSpool {
 
             var run = CodexWorkerRun()
             let snapshot = previous.flatMap(CodexWorkerRun.snapshot(in:))
+            var attention = snapshot?.attention ?? CodexWorkerAttention()
             if let last {
                 run.record(last.name, turn: last.turn, at: last.time, snapshot: snapshot)
+                if snapshot?.attention == nil {
+                    attention.record(last.name, event: last.event, at: last.time)
+                }
             }
+            let appliesEarlier = run.acceptsEarlierActivity(turn: next.turn, at: next.time, snapshot: nil)
             let change = run.record(next.name, turn: next.turn, at: next.time)
-            guard change != .ignored else { return }
-            var record = change == .timing ? previous ?? envelope : envelope
-            let latest = change == .timing ? last ?? next : next
+            let keepsLatest = change == .timing || change == .ignored
+            guard change != .ignored || (appliesEarlier && CodexWorkerAttention.events.contains(next.name)) else {
+                return
+            }
+            if change == .newRun || change == .stopped { attention = CodexWorkerAttention() }
+            if change != .stopped { attention.record(next.name, event: next.event, at: next.time) }
+            var record = keepsLatest ? previous ?? envelope : envelope
+            let latest = keepsLatest ? last ?? next : next
             // A later hook on the worker's own session may have no readable rollout.
             var hint = [latest.sessionID, last?.sessionID, snapshot?.sessionHint, next.sessionID, sessionHint]
                 .compactMap { $0 }.first { $0 != workerID && !$0.isEmpty }
@@ -82,7 +92,7 @@ public struct CodexWorkerSpool {
                let meta = inferredWorker(event, session: session), meta.id == workerID {
                 hint = meta.rootID ?? meta.parentID
             }
-            run.saveSnapshot(in: &record, sessionHint: hint)
+            try run.saveSnapshot(in: &record, sessionHint: hint, attention: attention)
             try CodexSpool.write(Self.canonical(record, workerID: workerID), to: file)
         }
     }
@@ -97,6 +107,7 @@ public struct CodexWorkerSpool {
     }
 
     private struct Hook {
+        let event: [String: Any]
         let name: String
         let sessionID: String?
         let turn: String?
@@ -105,6 +116,7 @@ public struct CodexWorkerSpool {
         init?(_ envelope: [String: Any]) {
             guard let event = envelope["event"] as? [String: Any], let name = event["hook_event_name"] as? String,
                   let time = CodexSpool.timestamp(envelope) else { return nil }
+            self.event = event
             self.name = name
             self.sessionID = event["session_id"] as? String
             self.turn = event["turn_id"] as? String

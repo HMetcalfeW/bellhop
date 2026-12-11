@@ -90,7 +90,8 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
                                    extra: ["agent_id": "worker", "tool_name": "Read"]))
         store.ingest(agentEnvelope("SubagentStart", session: "other-root", agent: "codex", ts: 3,
                                    extra: ["agent_id": "unrelated-worker"]))
-        #expect(store.sessions.isEmpty)
+        #expect(Set(store.sessions.keys) == ["worker"])
+        #expect(store.sessions["worker"]?.attention?.title == "Allow Read?")
 
         machine.procs = [resume(resumed)]
         store.sweepCodexTerminals(now: at(5))

@@ -108,8 +108,14 @@ extension EnvironmentValues {
 }
 
 extension Attention {
-    /// Whether the row carries a third line of its own: option hints, or the command.
-    var hasAction: Bool { kind == .question ? !options.isEmpty : !(detail ?? "").isEmpty }
+    var restartDetailsNotice: String? {
+        detailsUnavailableAfterRestart ? "Details unavailable after restart. Jump to Codex." : nil
+    }
+
+    /// Whether the row carries a third line of its own.
+    var hasAction: Bool {
+        restartDetailsNotice != nil || (kind == .question ? !options.isEmpty : !(detail ?? "").isEmpty)
+    }
 }
 
 struct SessionGroup: Identifiable {
@@ -196,8 +202,8 @@ enum Metrics {
         !s.shells.isEmpty || (s.agent == "claude" && s.subagents.contains { !$0.holds })
     }
 
-    /// 58 pt; 80 with option hints or a command; 78 with a child line. Hints win over the child
-    /// line, and the peek never shows one.
+    /// 58 pt, 80 with an action line, or 78 with a child line. The action line has priority.
+    /// The peek never shows a child line.
     static func rowHeight(_ s: AgentSession, peek: Bool = false, labels: RowLabels? = nil,
                           frozen: FrozenOrder? = nil) -> CGFloat {
         if !peek, let height = frozen?.heights[s.id] { return height }
@@ -669,7 +675,11 @@ struct PeekView: View {
             HStack(spacing: 0) {
                 StateWord(text: band.text, phase: band.phase, dot: false)
                 Spacer(minLength: ui.notch.width + 16)
-                if count <= 1 { Elapsed(since: s.phaseSince) }
+                if s.possiblyStaleApproval {
+                    PossiblyStaleLabel().accessibilityHidden(true)
+                } else if count <= 1 {
+                    Elapsed(since: s.phaseSince)
+                }
             }
             .padding(.horizontal, 20)
             .frame(height: ui.notch.height)
@@ -1194,11 +1204,17 @@ struct SessionRow: View {
 
             if !inPeek {
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(s.pillLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Theme.text2)
-                        .lineLimit(1)
-                        .frame(height: 16)
+                    Group {
+                        if s.possiblyStaleApproval {
+                            PossiblyStaleLabel()
+                        } else {
+                            Text(s.pillLabel)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.text2)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(height: 16)
                     ZStack(alignment: .trailing) {
                         Elapsed(since: s.phaseSince, referenceDate: referenceDate).opacity(hot ? 0 : 1)
                         HStack(spacing: 3) {
@@ -1221,7 +1237,17 @@ struct SessionRow: View {
         .background(HoverFill(hot: hot).padding(.vertical, 1.5))
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.jump(s.id))
+        .accessibilityValue(inPeek && s.possiblyStaleApproval ? RowText.possiblyStale : "")
         .modifier(Stagger(index: animateIn ? order : -1000))
+    }
+}
+
+private struct PossiblyStaleLabel: View {
+    var body: some View {
+        Text(RowText.possiblyStale)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(Theme.text2)
+            .fixedSize()
     }
 }
 
@@ -1365,16 +1391,17 @@ struct ChildItemView: View {
     }
 }
 
-/// The third line of a needs-you row: option hints, or the command or plan in mono.
+/// The third line of a needs-you row.
 struct ActionLine: View {
     let attention: Attention
 
     var body: some View {
-        if attention.kind == .question {
+        let notice = attention.restartDetailsNotice
+        if attention.kind == .question, notice == nil {
             OptionHints(options: attention.options)
-        } else if let d = attention.detail, !d.isEmpty {
+        } else if let d = notice ?? attention.detail, !d.isEmpty {
             Text(d)
-                .font(attention.kind == .permission ? Theme.mono(10.5) : .system(size: 12))
+                .font(attention.kind == .permission && notice == nil ? Theme.mono(10.5) : .system(size: 12))
                 .foregroundStyle(Theme.text2)
                 .lineLimit(1)
                 .truncationMode(.middle)

@@ -1,3 +1,4 @@
+import BellhopSupport
 import CryptoKit
 import Foundation
 
@@ -117,11 +118,7 @@ enum RelayBox {
 /// SHA-256 (lowercase hex) of `tool_input` re-serialised with sorted keys and unescaped slashes.
 /// Nil when the value is not a JSON object or array.
 func canonicalDigest(_ toolInput: Any) -> String? {
-    guard JSONSerialization.isValidJSONObject(toolInput),
-          let data = try? JSONSerialization.data(withJSONObject: toolInput,
-                                                 options: [.sortedKeys, .withoutEscapingSlashes])
-    else { return nil }
-    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    AttentionTool.digest(toolInput)
 }
 
 /// SHA-256, lowercase hex, of the exact plaintext bytes sealed into a request (plan 3.5 `ct`).

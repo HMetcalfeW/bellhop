@@ -8,6 +8,7 @@ public struct CodexWorkerRun {
     public struct Snapshot {
         public let sessionHint: String?
         public let startedAt: Date
+        package let attention: CodexWorkerAttention?
         fileprivate let turn: String?
         fileprivate let previousTurn: String?
         fileprivate let previousRunAt: Date?
@@ -93,18 +94,20 @@ public struct CodexWorkerRun {
               let start = date(fields["started_at"]), start <= latest else { return nil }
         let boundary = date(fields["previous_run_at"]).flatMap { $0 <= start ? $0 : nil }
         return Snapshot(sessionHint: fields["session_hint"] as? String,
-                        startedAt: start, turn: fields["turn"] as? String,
+                        startedAt: start, attention: CodexWorkerAttention.snapshot(in: fields, through: latest),
+                        turn: fields["turn"] as? String,
                         previousTurn: boundary == nil ? nil : fields["previous_turn"] as? String,
                         previousRunAt: boundary)
     }
 
-    func saveSnapshot(in envelope: inout [String: Any], sessionHint: String?) {
+    func saveSnapshot(in envelope: inout [String: Any], sessionHint: String?, attention: CodexWorkerAttention) throws {
         guard let startedAt else { return }
         var fields: [String: Any] = ["started_at": startedAt.timeIntervalSince1970]
         fields["turn"] = turn
         fields["previous_turn"] = previousTurn
         fields["previous_run_at"] = previousRunAt?.timeIntervalSince1970
         fields["session_hint"] = sessionHint
+        try attention.save(in: &fields)
         envelope[Self.key] = fields
     }
 

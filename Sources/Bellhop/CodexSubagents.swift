@@ -6,6 +6,7 @@ struct CodexSubagents {
         let id: String
         let time: Date
         let attention: Attention
+        var possiblyStale = false
     }
 
     private struct Entry {
@@ -14,6 +15,7 @@ struct CodexSubagents {
         var persistedRootID: String?
         var run = CodexWorkerRun()
         var attention: AgentSession
+        var transferredApprovals: Set<AgentSession.WorkerApprovalKey> = []
         var hasPersistedRole = false
 
         init(id: String, at time: Date) {
@@ -87,13 +89,25 @@ struct CodexSubagents {
             entry.sessionHint = hint
         }
         defer {
+            if change == .newRun || change == .stopped {
+                entry.transferredApprovals.removeAll()
+            } else if !entry.transferredApprovals.isEmpty {
+                let pending = entry.attention.workerApprovalKeys
+                let unchanged = entry.transferredApprovals.intersection(pending)
+                var unidentified = entry.transferredApprovals.subtracting(unchanged)
+                // A duplicate legacy request may add a call ID to the same pending approval.
+                let identified = pending.subtracting(unchanged).filter { unidentified.remove($0.withoutID) != nil }
+                entry.transferredApprovals = unchanged.union(identified)
+            }
             entries[id] = entry
             if let meta { enrich(id, with: meta) }
         }
         if let start = entry.run.startedAt { entry.child.startedAt = start }
         switch change {
         case .ignored, .timing:
-            return applyEarlier && entry.attention.applyWorkerAttention(name, event, at: time)
+            return applyEarlier && entry.attention.applyWorkerAttention(name, event, at: time,
+                                                                        saved: snapshot?.attention,
+                                                                        after: cutoff)
         case .stopped:
             entry.child.holds = false
             entry.attention = AgentSession(id: id, at: time, followingEnd: time)
@@ -108,7 +122,8 @@ struct CodexSubagents {
                 let input = event["tool_input"] as? [String: Any] ?? [:]
                 entry.child.tool = ToolActivity(name: tool, summary: AgentSession.summarize(tool, input))
             }
-            _ = entry.attention.applyWorkerAttention(name, event, at: time)
+            _ = entry.attention.applyWorkerAttention(name, event, at: time, saved: snapshot?.attention,
+                                                     after: cutoff)
         }
         entry.child.lastSeenAt = time
         return true
@@ -119,12 +134,52 @@ struct CodexSubagents {
         if child.type.isEmpty || Subagent.meaningful(role) != nil { child.type = role }
     }
 
-    func requests(for children: [Subagent], since time: Date, after end: Date) -> [Request] {
+    func requests(for children: [Subagent], since time: Date, after end: Date, asOf observed: Date) -> [Request] {
         children.compactMap { child in
-            guard child.holds, let pending = entries[child.id]?.attention.latestWorkerAttention,
-                  pending.time >= time, pending.time > end else { return nil }
-            return Request(id: child.id, time: pending.time, attention: pending.attention)
+            guard var request = request(for: child.id), request.time >= time, request.time > end else { return nil }
+            if let entry = entries[child.id], let key = entry.attention.latestWorkerAttention?.key,
+               entry.transferredApprovals.contains(key) {
+                request.possiblyStale = approvalIsInactive(for: child.id, asOf: observed)
+            }
+            return request
         }
+    }
+
+    func request(for id: String) -> Request? {
+        guard let entry = entries[id], entry.child.holds,
+              let pending = entry.attention.latestWorkerAttention else { return nil }
+        return Request(id: id, time: pending.time, attention: pending.attention)
+    }
+
+    func approvalIsInactive(for id: String, asOf observed: Date) -> Bool {
+        guard let entry = entries[id] else { return false }
+        return observed.timeIntervalSince(entry.child.lastSeenAt) > AgentSession.subagentExpiry
+    }
+
+    mutating func keepTransferredApprovals(_ id: String, since start: Date, after cutoff: Date) {
+        guard let pending = entries[id]?.attention.workerApprovalKeys else { return }
+        entries[id]?.transferredApprovals = pending.filter { $0.time >= start && $0.time > cutoff }
+    }
+
+    func hasTransferredApproval(_ id: String, since start: Date, after cutoff: Date) -> Bool {
+        entries[id]?.transferredApprovals.contains { $0.time >= start && $0.time > cutoff } == true
+    }
+
+    mutating func endTransferredApproval(_ id: String, at time: Date) -> Bool {
+        guard let entry = entries[id], entry.transferredApprovals.contains(where: { $0.time <= time }) else { return false }
+        if entry.child.lastSeenAt > time {
+            endWorkerApprovals(id, through: time)
+            return true
+        }
+        return record("SessionEnd", id: id, sessionID: id, event: [:], meta: nil, at: time, snapshot: nil,
+                      after: .distantPast)
+    }
+
+    mutating func endWorkerApprovals(_ id: String, through cutoff: Date) {
+        guard var entry = entries[id] else { return }
+        entry.attention.endWorkerApprovals(through: cutoff)
+        entry.transferredApprovals = entry.transferredApprovals.filter { $0.time > cutoff }
+        entries[id] = entry
     }
 
     func root(for id: String, among roots: Set<String>) -> String? {
@@ -200,8 +255,8 @@ struct CodexSubagents {
         return ids.compactMap { entries.removeValue(forKey: $0)?.child }
     }
 
-    mutating func expire(at now: Date) -> [Subagent] {
-        for entry in entries.values where entry.child.holds {
+    mutating func expire(at now: Date, keeping waiting: Set<String>) -> [Subagent] {
+        for entry in entries.values where entry.child.holds && !waiting.contains(entry.child.id) {
             let end = entry.child.lastSeenAt.addingTimeInterval(AgentSession.subagentExpiry)
             guard now > end else { continue }
             entries[entry.child.id]?.child.holds = false
@@ -210,8 +265,9 @@ struct CodexSubagents {
 
         // Keep a quiet parent's ancestry while a recent descendant still depends on it.
         var keep: Set<String> = []
-        var pending = entries.values.filter { now.timeIntervalSince($0.child.lastSeenAt) <= AgentSession.subagentExpiry }
-            .map(\.child.id)
+        var pending = entries.values.filter {
+            waiting.contains($0.child.id) || now.timeIntervalSince($0.child.lastSeenAt) <= AgentSession.subagentExpiry
+        }.map(\.child.id)
         while let id = pending.popLast() {
             guard keep.insert(id).inserted, let entry = entries[id] else { continue }
             if let parent = entry.child.parentID { pending.append(parent) }
