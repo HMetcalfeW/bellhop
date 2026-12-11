@@ -7,7 +7,7 @@ import Observation
 typealias AgentHarness = BellhopSupport.Harness
 
 /// Runs `bellhop-hook harness-config read` through an injectable runner and keeps the last
-/// snapshot per harness (plan 8.1). Inert by default: `HarnessSettingsStore()` never calls a runner
+/// snapshot per harness. Inert by default: `HarnessSettingsStore()` never calls a runner
 /// and never reads a file, so a test or a snapshot cannot touch a real home. Call it from the queue
 /// the runner reports on (the main queue in the app).
 @Observable

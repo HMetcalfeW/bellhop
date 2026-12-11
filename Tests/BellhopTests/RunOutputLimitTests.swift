@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-/// `Run.detached(outputLimit:)` (L4): output over the limit is a failure and is never read into memory.
+/// `Run.detached(outputLimit:)`: output over the limit is a failure and is never read into memory.
 @Suite struct RunOutputLimitTests {
     private let queue = DispatchQueue(label: "bellhop.tests.run.limit")
 

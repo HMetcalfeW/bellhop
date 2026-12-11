@@ -1,6 +1,6 @@
 import Foundation
 
-// Codex's app-server replies, projected onto the catalog (plan section 7.2). Pure: parsed replies in,
+// Codex's app-server replies, projected onto the catalog. Pure: parsed replies in,
 // a `HarnessSnapshot` out. No file is opened and no process started; the RPC calls belong to the hook.
 //
 // A `config/read` reply carries MCP server `env` and headers, instructions and provider definitions.
@@ -131,7 +131,7 @@ private struct Source {
     let layer: HarnessLayer?
     let file: String?
 
-    /// Layer names map as 7.2 says. A `user` name with a profile is refused: Bellhop never passes `--profile`.
+    /// Each layer name maps to one `HarnessLayer`. A `user` name with a profile is refused: Bellhop never passes `--profile`.
     init(_ name: Any?) throws {
         guard let name = name as? [String: Any], let type = name["type"] as? String else { throw NotUnderstood() }
         func file(_ key: String) throws -> String {
@@ -188,7 +188,7 @@ private struct Reply {
         self.layers = layers
     }
 
-    /// The user layer's version; "" with no user layer (7.2).
+    /// The user layer's version; "" with no user layer.
     var userVersion: String {
         let user = layers.first { $0.source.layer == .user }
         return user?.version.map(CodexConfigProjection.clean) ?? ""
@@ -242,7 +242,7 @@ private struct Reply {
         if let effective {
             switch try origin(of: effective.path, instance: instance) {
             case .layer(let layer): source = layer
-            // The packaged defaults are what "unset" means (7.2): a value only they set is no value.
+            // The packaged defaults are what "unset" means: a value only they set is no value.
             case .defaults: unset = true
             case .unknown: source = nil
             }
@@ -264,7 +264,7 @@ private struct Reply {
 
     private enum Origin { case layer(HarnessLayer), defaults, unknown }
 
-    /// The layer `origins` names for the path, or for the longest prefix of it that has an entry. V2:
+    /// The layer `origins` names for the path, or for the longest prefix of it that has an entry.
     /// `origins` has one entry per leaf, so a path that is a table has none and is `.unknown`.
     private func origin(of path: [HarnessPathPart], instance: String?) throws -> Origin {
         var keys = path.map { part -> String in

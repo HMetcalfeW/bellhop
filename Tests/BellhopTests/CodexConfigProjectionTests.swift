@@ -53,10 +53,10 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
     String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
 }
 
-// MARK: - Values, origins and layers (test 12)
+// MARK: - Values, origins and layers
 
 @Suite struct CodexConfigProjectionValueTests {
-    /// The reply the V2 run printed for a scratch home, with a trusted project folder added.
+    /// The reply a real Codex run printed for a scratch home, with a trusted project folder added.
     private func twoLayers() -> [String: Any] {
         read(
             config: #"{"model":"gpt-project","model_reasoning_effort":"high","approval_policy":"on-request","agents":{"max_concurrent_threads_per_session":3},"tui":{"notifications":true}}"#,
@@ -133,7 +133,7 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
         (#"{"type":"legacyManagedConfigTomlFromMdm"}"#, HarnessLayer.managed),
         (#"{"type":"sessionFlags"}"#, HarnessLayer.flags),
     ])
-    func everyLayerTypeMapsAsThePlanSays(name: String, expected: HarnessLayer) throws {
+    func everyLayerTypeMapsToItsHarnessLayer(name: String, expected: HarnessLayer) throws {
         let layers = #"[{"name":\#(name),"version":"sha256:v","config":{"model":"m"}}]"#
         let snapshot = try #require(project(read(config: #"{"model":"m"}"#,
                                                  origins: #"{"model":\#(origin(name))}"#, layers: layers)))
@@ -184,7 +184,7 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
     }
 
     @Test func aTableRowWithNoOriginTakesTheHighestLayerThatSetsIt() throws {
-        // V2: `origins` has an entry per leaf (`features.memories`), none for the table `features`.
+        // `origins` has an entry per leaf (`features.memories`), none for the table `features`.
         let snapshot = try #require(project(read(
             config: #"{"features":{"memories":true,"fast":false}}"#,
             origins: #"{"features.memories":\#(origin(userName)),"features.fast":\#(origin(userName))}"#,
@@ -227,7 +227,7 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
     }
 
     @Test func aMissingConfigTomlStillHasAUserLayer() throws {
-        // V2: with no config.toml `config/read` returns the user layer with `{}` and the hash of
+        // With no config.toml `config/read` returns the user layer with `{}` and the hash of
         // nothing; a write then creates the file.
         let layers = """
         [{"name":\(flagsName),"version":"sha256:flags","config":{"analytics":{"enabled":false}}},
@@ -266,7 +266,7 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
     }
 
     @Test func aUserLayerNamingAProfileIsNotUnderstood() {
-        // Bellhop's app-server never gets `--profile`, so Codex reports no profile layer (review L1).
+        // Bellhop's app-server never gets `--profile`, so Codex reports no profile layer.
         let named = #"{"type":"user","file":"/Users/you/.codex/work.toml","profile":"work"}"#
         let layers = #"[{"name":\#(named),"version":"sha256:p","config":{"model":"m"}}]"#
         #expect(project(read(config: #"{"model":"m"}"#, layers: layers)) == nil)
@@ -559,7 +559,7 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
     }
 }
 
-// MARK: - Models, profiles and requirements (test 14)
+// MARK: - Models, profiles and requirements
 
 @Suite struct CodexConfigProjectionListTests {
     private let emptyRead = read(config: "{}")

@@ -11,7 +11,7 @@ private func snapshot(_ harness: AgentHarness, _ model: String) -> HarnessSnapsh
                     readings: [HarnessReading(id: "\(harness.rawValue).model", value: .string(model), origin: .user)])
 }
 
-/// What the store keeps is keyed by harness and folder (L2): a snapshot read for a project folder is
+/// What the store keeps is keyed by harness and folder: a snapshot read for a project folder is
 /// not "Your defaults".
 @Suite struct HarnessSettingsStoreFolderTests {
     private func store(_ fake: FakeHarnessRunner) -> HarnessSettingsStore {

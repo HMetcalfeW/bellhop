@@ -44,7 +44,7 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
 }
 
 @Suite struct HarnessCatalogShapeTests {
-    @Test func claudeRowsMatchSection52() {
+    @Test func claudeRowsAreAsPinned() {
         #expect(lines(.claude) == """
         claude.model|Model|model|choice|edit
         claude.effort|Effort|modelSettings.*.effortLevel|choice|edit
@@ -113,7 +113,7 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         """.split(separator: "\n").map(String.init))
     }
 
-    @Test func codexRowsMatchSection53() {
+    @Test func codexRowsAreAsPinned() {
         #expect(lines(.codex) == """
         codex.model|Model|model|choice|edit
         codex.effort|Effort|model_reasoning_effort|choice|edit
@@ -202,8 +202,8 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         #expect(HarnessCatalog.settings(.codex, .git).map(\.id) == ["codex.attribution"])
     }
 
-    @Test func contextOpensWithCompactAtThenAutoCompactAsInThePlansMockUp() {
-        // 8.2 and mock-up A: Compact at, Auto-compact, Idle compaction, Auto memory.
+    @Test func contextOpensWithCompactAtThenAutoCompact() {
+        // The page's order: Compact at, Auto-compact, Idle compaction, Auto memory.
         let context = HarnessCatalog.settings(.claude, .context).map(\.id)
         #expect(context == ["claude.compactAt", "claude.compactAtModel", "claude.compactOn", "claude.compactPct",
                             "claude.idleCompact", "claude.memory", "claude.memoryFolder", "claude.mdExcludes"])
@@ -242,7 +242,7 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         #expect(read("codex.telemetryExport") == .names)
     }
 
-    @Test func overridesAndAppliesFollowThePlan() {
+    @Test func overridesAndAppliesAreAsPinned() {
         func setting(_ id: String) -> HarnessSetting? { HarnessCatalog.setting(id) }
         #expect(setting("claude.model")?.envOverride == "ANTHROPIC_MODEL")
         #expect(setting("claude.effort")?.envOverride == "CLAUDE_CODE_EFFORT_LEVEL")
@@ -257,7 +257,7 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         #expect(setting("codex.sandbox")?.shownWhenUnset == true)
     }
 
-    /// Sections 5.2 and 5.3: a row whose reading says "when set" appears only when some layer sets it
+    /// A row whose reading says "when set" appears only when some layer sets it
     /// (`shownWhenUnset` false); every other row is shown with nothing set.
     private static let shownOnlyWhenSet: Set<String> = [
         // Claude Code
@@ -287,15 +287,15 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
     }
 
     @Test(arguments: ["claude.autoRules", "claude.statusLine", "codex.apps", "codex.features"])
-    func aRowThePlanDoesNotMarkWhenSetShowsWithNothingSet(id: String) {
+    func aRowNotMarkedWhenSetShowsWithNothingSet(id: String) {
         #expect(HarnessCatalog.setting(id)?.shownWhenUnset == true)
     }
 
-    // MARK: - The rules section 5.1 pins
+    // MARK: - Rules every row obeys
 
     @Test func tierAndWriteAgreeAndNothingIsWritableYet() {
         for setting in HarnessCatalog.all {
-            #expect(setting.write == nil, "\(setting.id) has a write in the See PR")
+            #expect(setting.write == nil, "\(setting.id) has a write, and no row is writable yet")
             if setting.write != nil {
                 #expect([HarnessTier.edit, .toggle, .perm].contains(setting.tier), "\(setting.id)")
             }

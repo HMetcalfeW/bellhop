@@ -1,7 +1,7 @@
 import Foundation
 
-// The catalog of harness settings Bellhop shows: one declarative table (plan section 5). Pure
-// data and pure functions; nothing here opens a file or starts a process (H4, A1).
+// The catalog of harness settings Bellhop shows: one declarative table. Pure data and pure
+// functions; nothing here opens a file or starts a process.
 
 public enum Harness: String, Codable, CaseIterable, Sendable { case claude, codex }
 public enum HarnessGroup: String, CaseIterable, Sendable {
@@ -37,22 +37,22 @@ public struct HarnessOption: Equatable, Sendable {
 public enum HarnessSide: Equatable, Sendable { case write(HarnessValue), remove, notOffered }
 public enum HarnessOptions: Equatable, Sendable {
     case fixed([HarnessOption])              // a closed list in the table
-    case models                              // Codex: model/list. Claude: A8
+    case models                              // Codex: model/list. Claude: the aliases and the known model IDs
     case efforts(ofModel: String)            // what the model named by that setting id advertises
     case serviceTiers(ofModel: String)
     case profiles                            // permissionProfile/list, minus `:danger-full-access` and what requirements forbid
     case onOff(on: HarnessSide, off: HarnessSide)
-    case members                             // PR 4: add or remove one validated list item
+    case members                             // add or remove one validated list item
 }
 /// `byRank`: a raw value's rank, lower is more careful. A value missing from the map, and the
-/// unset state when `unset` is nil, cannot be ranked (7.6).
+/// unset state when `unset` is nil, cannot be ranked.
 public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?) }
 
 public struct HarnessWrite: Equatable, Sendable {
     public let options: HarnessOptions
     public let unsetName: String?            // the name of the entry that removes the key ("Default"), or nil
     public let loosens: HarnessLoosens
-    public let existingMembersOnly: Bool     // for an `each` path: never create a member (A9)
+    public let existingMembersOnly: Bool     // for an `each` path: never create a member
 
     public init(options: HarnessOptions, unsetName: String? = nil, loosens: HarnessLoosens = .never,
                 existingMembersOnly: Bool = false) {
@@ -77,14 +77,13 @@ public struct HarnessSetting: Equatable, Sendable {
     public let consequence: String?          // the confirm line's first sentence, when the default is not enough
     public let shownWhenUnset: Bool          // false: the row appears only when a layer sets it
     public let envOverride: String?          // Claude: the `env` member that beats this key, shown as "Environment"
-    /// Further keys the same row reads, after `path`. Not part of section 5.1's pinned shape: the
-    /// two Claude rows the plan lists under several keys (`autoModeOff`, `autoRules`) need them, and
-    /// an extra defaulted member leaves every pinned call site as it was.
+    /// Further keys the same row reads, after `path`. Two Claude rows (`autoModeOff`, `autoRules`)
+    /// read several keys; the defaulted member leaves the other rows' declarations as they are.
     public let alsoPaths: [[HarnessPathPart]]
     /// What the page says for a row nothing sets, when "Default" would mislead: a toggle's default
-    /// state ("On", "Off"), "None", "Same as session", "30 days" (plan 5.2, 5.3, 7.8 and mock-up A).
-    /// Display only, apart from `write`: PR 2's `unsetName` is the entry that removes the key and
-    /// must read the same. Not part of section 5.1's pinned shape; an extra defaulted member.
+    /// state ("On", "Off"), "None", "Same as session", "30 days".
+    /// Display only, apart from `write`: its `unsetName` is the entry that removes the key and
+    /// must read the same.
     public let unsetText: String?
 
     public init(id: String, harness: Harness, group: HarnessGroup, label: String, path: [HarnessPathPart],
@@ -110,7 +109,7 @@ public struct HarnessSetting: Equatable, Sendable {
 }
 
 public enum HarnessCatalog {
-    /// Every row, Claude Code first, each harness in the order of plan sections 5.2 and 5.3.
+    /// Every row, Claude Code first, each harness in the order the Agents page shows its rows.
     public static let all: [HarnessSetting] = HarnessTable.claude + HarnessTable.codex
 
     private static let byID: [String: HarnessSetting] = Dictionary(all.map { ($0.id, $0) },
@@ -129,7 +128,7 @@ public enum HarnessCatalog {
     /// A row with no `write` has no choices. The entry that removes the key (`unsetName`) comes
     /// first, with a nil value; a toggle's two sides stand in for it. A value already in the user's
     /// layer that is a model, effort or service tier the lists do not offer is kept at the end, so a
-    /// hand-set value is never silently lost (A7).
+    /// hand-set value is never silently lost.
     public static func options(for setting: HarnessSetting, instance: String?, in snapshot: HarnessSnapshot) -> [HarnessOption] {
         guard let write = setting.write else { return [] }
         let unset = write.unsetName.map { [HarnessOption(value: nil, name: $0)] } ?? []
@@ -161,7 +160,7 @@ public enum HarnessCatalog {
         }
     }
 
-    /// True unless the change is a tightening one under 7.6's rule: both ends have a rank and the
+    /// True unless the change is a tightening one: both ends have a rank and the
     /// target's is lower. Anything else loosens, an unchanged value included, because a change from
     /// or to a value Bellhop cannot rank is never a tightening one. `.never` rows, and rows with no
     /// `write`, return false.
@@ -225,8 +224,8 @@ public enum HarnessCatalog {
         return keepCurrent(listed, current: current, valid: isModelID, name: { $0 })
     }
 
-    /// The four aliases (A8), then the model IDs already under `modelSettings`, then the current
-    /// value, with #56's matching: case and `[1m]` ignored, deny beats allow, and denying any model
+    /// The four aliases, then the model IDs already under `modelSettings`, then the current
+    /// value, with the task model picker's matching: case and `[1m]` ignored, deny beats allow, and denying any model
     /// of a family hides its alias.
     private static func claudeModels(current: String?, in snapshot: HarnessSnapshot) -> [HarnessOption] {
         func entries(_ id: String) -> [String]? {
@@ -305,7 +304,7 @@ public enum HarnessCatalog {
     }
 
     /// A requirement that lists values narrows the rows it names; a nil list restricts nothing.
-    /// `sandbox_mode` is never written, so its list narrows nothing here (H7).
+    /// `sandbox_mode` is never written, so its list narrows nothing here.
     private static func narrow(_ options: [HarnessOption], for setting: HarnessSetting,
                                requirements: HarnessRequirements?) -> [HarnessOption] {
         guard setting.harness == .codex, let requirements else { return options }
@@ -329,7 +328,7 @@ public enum HarnessCatalog {
         return options + [HarnessOption(value: .string(current), name: name(current))]
     }
 
-    // MARK: - Names and value classes (7.5)
+    // MARK: - Names and value classes
 
     private static func effortName(_ word: String) -> String {
         switch word {
@@ -376,8 +375,7 @@ public enum HarnessCatalog {
 
 // MARK: - The table
 
-/// Rows with no `write`: PR 2 and PR 3 fill that in, row by row (A11). `*` in a path is the
-/// `each` part.
+/// Rows with no `write` are shown and never edited. `*` in a path is the `each` part.
 private enum HarnessTable {
     static func keys(_ parts: String...) -> [HarnessPathPart] {
         parts.map { $0 == "*" ? .each : .key($0) }
@@ -413,7 +411,7 @@ private enum HarnessTable {
             r("allowedModels", "Allowed models", .model, keys("availableModels"), .list, .view, .names, shown: false),
             r("blockedModels", "Blocked models", .model, keys("deniedModels"), .list, .view, .names, shown: false),
             // Context
-            // Compact at comes before Auto-compact (8.2, mock-up A); the per-model rows follow their own row.
+            // Compact at comes before Auto-compact; the per-model rows follow their own row.
             r("compactAt", "Compact at", .context, keys("autoCompactWindow"), .choice, .edit, .scalar),
             r("compactAtModel", "Compact at", .context, keys("modelSettings", "*", "autoCompactWindow"),
               .choice, .edit, .scalar),

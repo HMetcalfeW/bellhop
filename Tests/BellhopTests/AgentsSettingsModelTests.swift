@@ -246,7 +246,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         (.noProgram, .claude, "Couldn't read these settings.", .red),
         (.unparsable, .codex, "Couldn't read these settings.", .red),
     ])
-    func readFailuresUseThePlansWords(_ failure: HarnessSettingsStore.Failure, _ harness: AgentHarness,
+    func readFailuresUseTheirStatusWords(_ failure: HarnessSettingsStore.Failure, _ harness: AgentHarness,
                                       _ text: String, _ dot: AgentsDot) {
         #expect(AgentRows.failureStatus(failure, harness) == AgentsReadStatus(text: text, dot: dot))
     }
@@ -460,7 +460,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         ("claude.autoModeOff", "true", "On"), ("claude.autoModeOff", "false", "Off"),
         ("claude.compactPct", "80", "80"),
     ])
-    func stringsReadAsThePlansTableSays(_ id: String, _ raw: String, _ shown: String) {
+    func stringsReadAsTheNamedVocabularySays(_ id: String, _ raw: String, _ shown: String) {
         let harness: AgentHarness = id.hasPrefix("claude") ? .claude : .codex
         let subject = snap(harness, [reading(id, .string(raw))])
         #expect(row(id, in: subject)?.fullValue == shown)
@@ -510,7 +510,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(row("codex.provider", in: snap(.codex, [reading("codex.provider", .string("azure"))]))?.value == "azure")
     }
 
-    /// Every row shown with nothing set, and what it says (plan 5.2, 5.3 and mock-up A). A toggle reads
+    /// Every row shown with nothing set, and what it says. A toggle reads
     /// its default state, never "Default".
     private static let unsetClaude: [String: String] = [
         "claude.model": "Default", "claude.effort": "Set per model with /effort in Claude Code",
@@ -538,7 +538,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
     ]
 
     @Test(arguments: [AgentHarness.claude, .codex])
-    func everyRowShownWithNothingSetSaysThePlansText(harness: AgentHarness) {
+    func everyRowShownWithNothingSetSaysItsUnsetText(harness: AgentHarness) {
         let expected = harness == .claude ? Self.unsetClaude : Self.unsetCodex
         let rows = AgentRows.groups(harness, snap(harness)).flatMap(\.rows)
         #expect(Dictionary(uniqueKeysWithValues: rows.map { ($0.id.setting, $0.fullValue) }) == expected)
@@ -659,7 +659,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let rules = row("claude.rules", in: subject)
         #expect(rules?.label == "Rules")
         #expect(rules?.value == "45 allow · 17 ask · 108 deny")
-        #expect(rules?.action == nil, "PR 1 shows the counts only")
+        #expect(rules?.action == nil, "the rules row shows the counts only")
         #expect(row("claude.allow", in: subject) == nil)
         #expect(row("claude.ask", in: subject) == nil)
         #expect(row("claude.deny", in: subject) == nil)
@@ -685,7 +685,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(attribution?.valueIsUnset == false)
     }
 
-    @Test func groupsComeInThePlansOrderWithTheirHeaders() {
+    @Test func groupsComeInTheCatalogOrderWithTheirHeaders() {
         let titles = AgentRows.groups(.codex, snap(.codex)).map(\.title)
         #expect(titles == ["MODEL", "CONTEXT", "SUBAGENTS", "PERMISSIONS", "TOOLS", "GIT", "NOTIFICATIONS",
                            "PRIVACY AND UPDATES", "PROVIDER"])
@@ -894,7 +894,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 
 // MARK: - Warnings and the root
 
-// MARK: - Lists from the real projections (H1)
+// MARK: - Lists from the real projections
 
 /// The model driven by what the two projections print for fixture bytes, since a hand-built reading can
 /// hold a shape the projections never produce: both emit one `.list` per layer and set no per-item detail.
@@ -1054,7 +1054,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         (.caution, nil, ""),
         (.caution, .promptsOff, "Prompts off in Codex"),
     ])
-    func theRootValueUsesThePlansPhrases(_ claude: AgentWarning?, _ codex: AgentWarning?, _ expected: String) {
+    func theRootValueUsesTheWarningPhrases(_ claude: AgentWarning?, _ codex: AgentWarning?, _ expected: String) {
         #expect(AgentRows.rootValue(claude: claude, codex: codex) == expected)
     }
 
@@ -1093,7 +1093,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
 // MARK: - Demo states
 
 @Suite struct AgentsSettingsModelDemoTests {
-    @Test func oneCaseForEveryPlanShotOfPR1() {
+    @Test func oneCaseForEveryAgentsSnapshot() {
         let shots = ["settings-root-agents-warning", "settings-agents-claude", "settings-agents-codex",
                      "settings-agents-project", "settings-agents-managed", "settings-agents-noprompt",
                      "settings-agents-long", "settings-agents-long-profile", "settings-agents-loading",
@@ -1205,7 +1205,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(model.folderValue.contains("…"))
     }
 
-    @Test func theClaudeShotMatchesThePlansMockUp() {
+    @Test func theClaudeShotShowsTheExpectedRows() {
         let model = AgentsSettingsModel.demo(.claude)
         let rows = model.groups.flatMap(\.rows)
         func text(_ id: String, _ instance: String? = nil) -> String? {
