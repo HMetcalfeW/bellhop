@@ -54,7 +54,8 @@ private final class FakeLibrary: SongLibrary {
 }
 
 /// A model on fakes, with the effects it asks for recorded.
-private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2) -> SettingsModel {
+private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2,
+                       agents: AgentsSettingsModel = AgentsSettingsModel()) -> SettingsModel {
     let dir = soundTempDir("settings-menu")
     let names = (0..<tones).map { String(format: "Tone%02d.aiff", $0) }
     let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(names))])
@@ -63,13 +64,13 @@ private func menuModel(_ log: EffectLog, tones: Int = 3, playlists: Int = 2) -> 
         store: store, tones: library, player: SilentPlayer(),
         search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
         libraries: [FakeLibrary(playlists: playlists)], previewsDir: dir.appendingPathComponent("previews"),
-        effect: { log.list.append($0) })
+        agents: agents, effect: { log.list.append($0) })
 }
 
 /// The model with settings open and the controller's reads answered.
 private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, tones: Int = 3,
-                    playlists: Int = 2) -> SettingsModel {
-    let model = menuModel(log, tones: tones, playlists: playlists)
+                    playlists: Int = 2, agents: AgentsSettingsModel = AgentsSettingsModel()) -> SettingsModel {
+    let model = menuModel(log, tones: tones, playlists: playlists, agents: agents)
     model.perform(.open)
     model.updateSystem { $0 = state }
     return model
@@ -141,8 +142,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .root)
     }
 
-    @Test func theRootFitsSixRowsAndShortMenuPagesStayCompact() {
-        #expect(SettingsLayout.height(for: .root) == 296)
+    @Test func theRootFitsSevenRowsAndShortMenuPagesStayCompact() {
+        #expect(SettingsLayout.height(for: .root) == 336, "8 + 80 + 16 + 160 + 16 + 40 + 16")
         for route in [SettingsRoute.main, .picker(slot), .clip(slot)] {
             #expect(SettingsLayout.height(for: route) == 488)
         }
@@ -393,10 +394,10 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Hooks", "Smart Titles", "General", "About"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
         #expect(rows[1].value == "Set up")
-        #expect(rows[2].value == "Claude Code needs repair" && rows[2].dot == .amber, "with the Hooks page never opened")
-        #expect(model.keyRows.count == 6)
+        #expect(rows[3].value == "Claude Code needs repair" && rows[3].dot == .amber, "with the Hooks page never opened")
+        #expect(model.keyRows.count == 7)
     }
 }
 
@@ -405,7 +406,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @Suite struct SettingsKeyRowsTests {
     @Test func theRootAndTheMenuPagesListTheirRowsInOrder() {
         let model = opened(EffectLog())
-        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.hooks), .openPage(.smart), .openPage(.general), .openPage(.about)])
+        #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.agents), .openPage(.hooks),
+                                  .openPage(.smart), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
         #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
         model.perform(.back)
@@ -481,6 +483,256 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         model.highlight(.openPage(.hooks))
         model.clearKeyFocus()
         #expect(model.keyFocus == nil && model.reveal == .openPage(.hooks), "the pointer moving drops only the highlight")
+    }
+}
+
+// MARK: - Agents
+
+/// The Agents page in the settings model: its route, Back, lifecycle, key rows and click-target flags. The
+/// store runs through a fake runner, so nothing starts a process and nothing reads ~/.claude or ~/.codex.
+@Suite struct SettingsMenuAgentsTests {
+    private let plugins = HarnessRowID("claude.plugins")
+
+    private func fake(folders: [String] = []) -> (runner: FakeHarnessRunner, agents: AgentsSettingsModel) {
+        let runner = FakeHarnessRunner()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: runner.runner)
+        return (runner, AgentsSettingsModel(store: store, folders: { folders }, home: "/Users/you"))
+    }
+
+    private func reads(_ runner: FakeHarnessRunner) -> [[String]] { runner.calls.map(\.args) }
+
+    @Test func theRowOpensTheHomePageAndBackIsTheRoot() {
+        let model = opened(EffectLog())
+        model.perform(.openPage(.agents))
+        #expect(model.route == .agents(.home))
+        #expect(model.pageTitle == "Agents")
+        model.perform(.back)
+        #expect(model.route == .root)
+        #expect(model.pageTitle == "Settings")
+    }
+
+    @Test func backWalksFromAListAndFromFolderToHomeAndHomeToTheRoot() {
+        let model = opened(EffectLog(), agents: .demo(.claude))
+        model.perform(.openPage(.agents))
+        model.perform(.agents(.open(plugins)))
+        #expect(model.route == .agents(.list(plugins)))
+        #expect(model.pageTitle == "Plugins", "a list is titled with its row's label")
+        #expect(model.direction.forward)
+        model.perform(.back)
+        #expect(model.route == .agents(.home) && !model.direction.forward)
+        model.perform(.agents(.openFolder))
+        #expect(model.route == .agents(.folder) && model.pageTitle == "Folder")
+        model.perform(.back)
+        #expect(model.route == .agents(.home))
+        model.perform(.back)
+        #expect(model.route == .root)
+    }
+
+    @Test func pickingAFolderGoesBackToHomeAndAFolderNobodyListedStaysOnThePage() {
+        let (_, agents) = fake(folders: ["/Users/you/work/site"])
+        let model = opened(EffectLog(), agents: agents)
+        model.perform(.openPage(.agents))
+        model.perform(.agents(.openFolder))
+        model.perform(.agents(.pickFolder("/not/a/live/session")))
+        #expect(model.route == .agents(.folder) && agents.folder == nil, "only a listed folder can be chosen")
+        model.perform(.agents(.pickFolder("/Users/you/work/site")))
+        #expect(model.route == .agents(.home) && agents.folder == "/Users/you/work/site")
+    }
+
+    @Test func anAgentsActionActsOnlyOnThePageThatDrawsItAndOnlyWhileSettingsAreShown() {
+        let (_, agents) = fake(folders: ["/a"])
+        let model = opened(EffectLog(), agents: agents)
+        model.perform(.agents(.openFolder))
+        #expect(model.route == .root, "nothing opens from the root")
+        model.perform(.openPage(.agents))
+        model.perform(.agents(.pickFolder("/a")))
+        #expect(agents.folder == nil && model.route == .agents(.home), "a folder is picked on the Folder page")
+        model.perform(.agents(.openFolder))
+        model.perform(.agents(.tab(.codex)))
+        #expect(agents.tab == .claude, "the segments belong to home")
+        model.perform(.back)
+        model.islandClosed()
+        model.perform(.agents(.tab(.codex)))
+        #expect(agents.tab == .claude, "settings are not shown")
+    }
+
+    @Test func anAgentsRowOpensOnlyFromTheRoot() {
+        let model = opened(EffectLog(), agents: .demo(.claude))
+        model.perform(.openPage(.hooks))
+        model.perform(.openPage(.agents))
+        #expect(model.route == .hooks)
+    }
+
+    // MARK: Lifecycle
+
+    @Test func theGearReadsBothQuietlyAndEnteringAgentsReadsTheShownOneForced() {
+        let (runner, agents) = fake()
+        let model = opened(EffectLog(), agents: agents)
+        #expect(reads(runner) == [["harness-config", "read", "claude"], ["harness-config", "read", "codex"]],
+                "settings became visible: both, unforced, no model list")
+        model.perform(.openPage(.agents))
+        #expect(reads(runner).count == 3, "forced: a read right after the others still runs")
+        #expect(reads(runner).last == ["harness-config", "read", "claude"])
+        model.perform(.agents(.tab(.codex)))
+        #expect(reads(runner).last == ["harness-config", "read", "codex", "--models"], "the page asks for the model list")
+        #expect(!reads(runner).prefix(2).contains { $0.contains("--models") }, "the root's read never does")
+    }
+
+    @Test func tryAgainReadsAgainAndReopeningOntoAKeptAgentsPageReadsLikeANewPage() {
+        let (runner, agents) = fake(folders: ["/Users/you/work/site"])
+        let model = opened(EffectLog(), agents: agents)
+        model.perform(.openPage(.agents))
+        let entered = reads(runner).count
+        model.perform(.agents(.retry))
+        #expect(reads(runner).count == entered + 1, "Try Again is a forced read")
+        model.perform(.agents(.openFolder))
+        model.perform(.agents(.pickFolder("/Users/you/work/site")))
+        #expect(reads(runner).last == ["harness-config", "read", "claude", "--cwd", "/Users/you/work/site"])
+        model.islandClosed()
+        let closed = reads(runner).count
+        model.perform(.open)
+        #expect(model.route == .agents(.home) && agents.folder == nil, "the folder is Your defaults again")
+        #expect(reads(runner).count > closed)
+        #expect(reads(runner).last == ["harness-config", "read", "claude"], "read for the defaults, forced")
+    }
+
+    @Test func reopeningOntoTheAgentsPageStartsOneReadOfTheShownHarnessNotTwo() {
+        let (runner, agents) = fake(folders: ["/Users/you/work/site"])
+        let model = opened(EffectLog(), agents: agents)
+        model.perform(.openPage(.agents))
+        model.perform(.agents(.openFolder))
+        model.perform(.agents(.pickFolder("/Users/you/work/site")))
+        model.islandClosed()
+        let closed = reads(runner).count
+        model.perform(.open)
+        #expect(model.route == .agents(.home))
+        #expect(reads(runner)[closed...].map { $0 } == [["harness-config", "read", "claude"]],
+                "the forced read of the page, and no quiet read of the same harness before it")
+        // The other harness still reads quietly (here: reused, since it was read a moment ago).
+        model.perform(.agents(.tab(.codex)))
+        model.islandClosed()
+        let again = reads(runner).count
+        model.perform(.open)
+        #expect(reads(runner)[again...].map { $0 } == [["harness-config", "read", "codex", "--models"]])
+    }
+
+    @Test func reopeningOntoAgentsStillReadsTheOtherHarnessQuietlyWhenItIsStale() {
+        let runner = FakeHarnessRunner(), clock = StoreClock()
+        let store = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: runner.runner, now: { clock.date })
+        let model = opened(EffectLog(), agents: AgentsSettingsModel(store: store, home: "/Users/you"))
+        model.perform(.openPage(.agents))
+        model.islandClosed()
+        clock.advance(HarnessSettingsStore.refreshInterval)
+        let closed = reads(runner).count
+        model.perform(.open)
+        #expect(reads(runner)[closed...].map { $0 }
+                == [["harness-config", "read", "codex"], ["harness-config", "read", "claude"]],
+                "Codex quietly, then the page's own forced read of Claude")
+    }
+
+    @Test func reopeningOntoTheRootOrAnotherPageDoesNotForceAnAgentsRead() {
+        let (runner, agents) = fake()
+        let model = opened(EffectLog(), agents: agents)
+        let first = reads(runner).count
+        model.islandClosed()
+        model.perform(.open)
+        #expect(reads(runner).count == first, "a result under five minutes old is reused")
+        model.perform(.openPage(.hooks))
+        model.islandClosed()
+        model.perform(.open)
+        #expect(reads(runner).count == first, "nor does a kept Hooks page")
+    }
+
+    @Test func goingBackWithinAgentsIsNotEnteringThePage() {
+        let (runner, agents) = fake()
+        let model = opened(EffectLog(), agents: agents)
+        model.perform(.openPage(.agents))
+        model.perform(.agents(.openFolder))
+        let before = reads(runner).count
+        model.perform(.back)
+        #expect(model.route == .agents(.home) && reads(runner).count == before)
+    }
+
+    @Test func settingsReadNothingWhenTheModelIsInert() {
+        let model = opened(EffectLog())
+        model.perform(.openPage(.agents))
+        #expect(model.agents.pageState == .loading, "an inert store has nothing and starts nothing")
+        model.perform(.agents(.retry))
+        #expect(model.route == .agents(.home))
+    }
+
+    // MARK: Keys, flags and layout
+
+    @Test func theKeyRowsAreTheSubModelsAndEveryOneIsARow() {
+        let model = opened(EffectLog(), agents: .demo(.claude))
+        model.perform(.openPage(.agents))
+        let rows = model.keyRows
+        #expect(rows == model.agents.keyRows(for: .home).map(SettingsAction.agents))
+        #expect(rows.first == .agents(.openFolder) && rows.last == .agents(.reveal(.claude)))
+        #expect(rows.contains(.agents(.open(plugins))))
+        for row in rows { #expect(row.isRow, "\(row)") }
+        #expect(!rows.contains(.agents(.tab(.codex))) && !rows.contains(.agents(.retry)), "pointer-only controls")
+        model.perform(.agents(.openFolder))
+        #expect(model.keyRows == [SettingsAction.agents(.pickFolder(nil))] + model.agents.folderChoices.map { SettingsAction.agents(.pickFolder($0)) })
+    }
+
+    @Test func theAgentsFlagsFollowTheActionsOwnAndRetryIsInTheList() {
+        let table: [(AgentsAction, inList: Bool, isRow: Bool, chevron: Bool)] = [
+            (.tab(.claude), false, false, false), (.openFolder, true, true, true), (.pickFolder(nil), true, true, false),
+            (.pickFolder("/a"), true, true, false), (.open(plugins), true, true, true),
+            (.retry, true, false, false), (.reveal(.codex), true, true, false),
+        ]
+        for (action, inList, isRow, chevron) in table {
+            let wrapped = SettingsAction.agents(action)
+            #expect(wrapped.inList == inList, "inList \(action)")
+            #expect(wrapped.isRow == isRow, "isRow \(action)")
+            #expect(wrapped.hasChevron == chevron, "hasChevron \(action)")
+            #expect(IslandTarget.settings(wrapped).inList == inList, "the click target agrees: \(action)")
+        }
+    }
+
+    @Test func everyAgentsRouteIsTheFullHeightAndDeeperThanTheRoot() {
+        for route in [AgentsRoute.home, .folder, .list(plugins)] {
+            #expect(SettingsLayout.height(for: .agents(route)) == SettingsLayout.full)
+            #expect(AgentsSettingsView.height == SettingsLayout.full)
+            #expect(SettingsRoute.agents(route).depth > SettingsRoute.root.depth)
+        }
+        #expect(SettingsRoute.agents(.home).depth == 2)
+        #expect(SettingsRoute.agents(.folder).depth == 3 && SettingsRoute.agents(.list(plugins)).depth == 3)
+        let model = opened(EffectLog())
+        model.perform(.openPage(.agents))
+        #expect(model.pageHeight == 488 && !model.shrinking, "the root grows into Agents")
+        model.perform(.back)
+        #expect(model.pageHeight == 336 && model.shrinking)
+    }
+
+    @Test func aKeyRevealsTheAgentsRowAndOtherPagesRevealNothing() {
+        let model = opened(EffectLog(), agents: .demo(.claude))
+        #expect(model.agentsReveal == nil)
+        model.highlight(.openPage(.agents))
+        #expect(model.agentsReveal == nil, "a root row is not an Agents row")
+        model.perform(.openPage(.agents))
+        model.highlight(.agents(.reveal(.claude)))
+        #expect(model.agentsReveal == .reveal(.claude) && model.keyFocus == .agents(.reveal(.claude)))
+        model.perform(.agents(.openFolder))
+        #expect(model.agentsReveal == nil, "a page change clears it")
+    }
+
+    @Test func theRootSaysWhatNeedsAttentionWithAnAmberDot() throws {
+        let model = opened(EffectLog(), agents: .demo(.rootWarning))
+        let row = try #require(SystemRows.rootRows(model.systemState, agentsValue: model.agents.rootValue)
+            .first { $0.kind == .agents })
+        #expect(row.value == "Prompts off in Codex" && row.dot == .amber)
+        let quiet = try #require(SystemRows.rootRows(opened(EffectLog()).systemState,
+                                                      agentsValue: opened(EffectLog()).agents.rootValue)
+            .first { $0.kind == .agents })
+        #expect(quiet.value == nil && quiet.dot == nil, "an inert model has nothing to say")
+    }
+
+    @Test func aSnapshotScrollIsSetOnlyByTheDemo() {
+        #expect(SettingsModel.demo(route: .agents(.home)).agentsScroll == AgentsSnapshotScroll())
+        let shot = SettingsModel.demo(route: .agents(.home), agentsScroll: AgentsSnapshotScroll(toEnd: true, offset: 250))
+        #expect(shot.agentsScroll.toEnd && shot.agentsScroll.offset == 250)
     }
 }
 
@@ -577,12 +829,13 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func aPartialStatusReachesTheRootWithoutTheHooksPageEverOpening() {
         let rig = Rig(codexMentionsHooks: true)
         rig.gear()
-        #expect(SystemRows.rootRows(rig.model.systemState)[2].value == "Checking…", "until the first answers")
+        #expect(SystemRows.rootRows(rig.model.systemState).first { $0.kind == .hooks }?.value == "Checking…",
+                "until the first answers")
         rig.answer(1, "Bellhop hooks: 9/13 events installed")
         #expect(rig.model.system.claude == .installed(count: 9, total: 13))
         #expect(rig.model.system.codex == .active, "Codex's answer came through onChange")
-        let hooks = SystemRows.rootRows(rig.model.systemState)[2]
-        #expect(hooks.value == "Claude Code needs repair" && hooks.dot == .amber)
+        let hooks = SystemRows.rootRows(rig.model.systemState).first { $0.kind == .hooks }
+        #expect(hooks?.value == "Claude Code needs repair" && hooks?.dot == .amber)
     }
 
     @Test func aLaterReadKeepsTheLastValueOnScreenUntilTheNewOneArrives() {
@@ -674,8 +927,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             #expect(row.switchOn && row.switchEnabled, "still connected")
             #expect(row.offersUpdate && !row.offersRepair, "an Update, never a Repair")
         }
-        let root = SystemRows.rootRows(rig.model.systemState)[2]
-        #expect(root.value == "Claude Code, Codex" && root.dot == nil, "the root says connected, with no alarm")
+        let root = SystemRows.rootRows(rig.model.systemState).first { $0.kind == .hooks }
+        #expect(root?.value == "Claude Code, Codex" && root?.dot == nil, "the root says connected, with no alarm")
     }
 
     @Test func plainStatusesAreNotOutdated() {
@@ -828,6 +1081,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.phone)))
         rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.agents)))
+        rig.press(.move(1))
+        #expect(rig.ui.hovered == .settings(.openPage(.hooks)))
         rig.press(.move(1))
         #expect(rig.ui.hovered == .settings(.openPage(.smart)))
         rig.press(.move(1))
@@ -1182,18 +1438,19 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let ear = ear
         #expect(px.isColour(ear + 22, notch.height + 28, "FF2D55", tolerance: 3), "Sounds is pink")
         #expect(px.isColour(ear + 22, notch.height + 68, "40C8E0", tolerance: 3), "Phone is teal")
-        #expect(px.isColour(ear + 22, notch.height + 124, "5E5CE6", tolerance: 3), "Hooks is indigo")
-        #expect(px.isColour(ear + 22, notch.height + 164, "BF5AF2", tolerance: 3), "Smart Titles is purple")
+        #expect(px.isColour(ear + 22, notch.height + 124, "A2845E", tolerance: 3), "Agents is brown")
+        #expect(px.isColour(ear + 22, notch.height + 164, "5E5CE6", tolerance: 3), "Hooks is indigo, under the brown one")
+        #expect(px.isColour(ear + 22, notch.height + 204, "BF5AF2", tolerance: 3), "Smart Titles is purple")
         let tiles = rootTiles
         let stray = await px.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
         }
-        #expect(stray.isEmpty, "colour outside the four tiles: \(stray.prefix(3))")
+        #expect(stray.isEmpty, "colour outside the five tiles: \(stray.prefix(3))")
     }
 
     private var rootTiles: [CGRect] {
-        [16, 56, 112, 152].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
+        [16, 56, 112, 152, 192].map { CGRect(x: ear + 20, y: notch.height + $0, width: 24, height: 24) }
     }
 
     @Test func aCodexProblemAddsOneDotSizedRegionBesideTheHooksValue() async throws {
@@ -1206,7 +1463,23 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         }
         let xs = extra.map(\.x), ys = extra.map(\.y)
         #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
-        #expect(abs(ys.min()! - (notch.height + 124)) < 6, "on the Hooks row")
+        #expect(abs(ys.min()! - (notch.height + 164)) < 6, "on the Hooks row")
+        #expect(xs.min()! > ear + 300, "beside the value, not the tile")
+    }
+
+    @Test func anAgentsWarningAddsOneDotSizedRegionBesideItsValueAndNothingElseHasHue() async throws {
+        let model = SettingsModel.demo(route: .root, agents: .demo(.rootWarning))
+        model.updateSystem { $0 = .healthy }
+        let px = try render(model, hover: nil)
+        let ear = ear
+        let tiles = rootTiles
+        let extra = await px.scan { shot in
+            shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
+                .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
+        }
+        let xs = extra.map(\.x), ys = extra.map(\.y)
+        #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one 6 pt dot")
+        #expect(abs(ys.min()! - (notch.height + 124)) < 6, "on the Agents row")
         #expect(xs.min()! > ear + 300, "beside the value, not the tile")
     }
 

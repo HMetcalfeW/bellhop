@@ -59,6 +59,11 @@ swift build -c release                # must finish with zero warnings (CI fails
   source is on. Never use Claude Code's login, an `ant` profile or any other credential, and never
   call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
+  Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
+  and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook
+  keeps only the keys named in `HarnessCatalog` and the four requirement allow-lists; the rest of a
+  reply (MCP `env`, headers, instructions, provider definitions) is never printed, logged or passed
+  to the app.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,

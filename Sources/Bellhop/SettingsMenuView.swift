@@ -22,6 +22,7 @@ extension SettingsTint {
         switch tile {
         case .sounds: Theme.tileSounds
         case .phone: Theme.tilePhone
+        case .agents: Theme.tileAgents
         case .hooks: Theme.tileHooks
         case .smart: Theme.tileSmart
         case .neutral: Theme.tileNeutral
@@ -47,16 +48,17 @@ private let groupGap: CGFloat = 16
 
 // MARK: - Root
 
-/// Six rows in three groups: Sounds and Phone; Hooks, Smart Titles and General; About. Each row shows its
-/// value, so the root doubles as a status page.
+/// Seven rows in three groups: Sounds and Phone; Agents, Hooks, Smart Titles and General; About. Each row shows
+/// its value, so the root doubles as a status page.
 struct SettingsRootPage: View {
     let model: SettingsModel
     let ui: IslandUI
 
     var body: some View {
         let rows = SystemRows.rootRows(model.systemState, phoneValue: model.phone.rootValue,
+                                       agentsValue: model.agents.rootValue,
                                        smart: SmartCopy.rootValue(model.smart.state))
-        let groups = [[RootRowKind.sounds, .phone], [.hooks, .smart, .general], [.about]]
+        let groups = [[RootRowKind.sounds, .phone], [.agents, .hooks, .smart, .general], [.about]]
         MenuPage {
             ForEach(Array(groups.enumerated()), id: \.offset) { index, kinds in
                 VStack(spacing: 0) {

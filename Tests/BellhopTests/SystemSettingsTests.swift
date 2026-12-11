@@ -413,15 +413,40 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 }
 
 @Suite struct RootRowTests {
-    @Test func theRowsAreSoundsPhoneHooksSmartTitlesGeneralAbout() {
+    @Test func theRowsAreSoundsPhoneAgentsHooksSmartTitlesGeneralAbout() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Hooks", "Smart Titles", "General", "About"])
-        #expect(rows.map(\.kind) == [.sounds, .phone, .hooks, .smart, .general, .about])
-        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "link", "textformat", "gearshape.fill", "info"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
+        #expect(rows.map(\.kind) == [.sounds, .phone, .agents, .hooks, .smart, .general, .about])
+        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "slider.horizontal.3", "link", "textformat",
+                                       "gearshape.fill", "info"])
     }
 
-    @Test func theTilesArePinkTealIndigoPurpleAndTwoNeutral() {
-        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .smart, .neutral, .neutral])
+    @Test func theTilesArePinkTealBrownIndigoPurpleAndTwoNeutral() {
+        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .agents, .hooks, .smart, .neutral, .neutral])
+    }
+
+    @Test func theAgentsTileEqualsNoStateColourAndNoOtherTile() {
+        let others = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileHooksHex, Theme.tileSmartHex, Theme.tileNeutralHex]
+        let states = [Theme.workingHex, Theme.needsYouHex, Theme.yourTurnHex, Theme.errorHex]
+        #expect(Theme.tileAgentsHex == "A2845E")
+        #expect(!others.contains(Theme.tileAgentsHex))
+        #expect(!states.contains(Theme.tileAgentsHex))
+        #expect(SettingsTint.tile(.agents) == Theme.tileAgents)
+    }
+
+    @Test func theSmartTitlesTileEqualsNoStateColourAndNoOtherTile() {
+        let others = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileAgentsHex, Theme.tileHooksHex, Theme.tileNeutralHex]
+        let states = [Theme.workingHex, Theme.needsYouHex, Theme.yourTurnHex, Theme.errorHex, Theme.readyHex]
+        #expect(!others.contains(Theme.tileSmartHex))
+        #expect(!states.contains(Theme.tileSmartHex))
+        #expect(SettingsTint.tile(.smart) == Theme.tileSmart)
+    }
+
+    @Test func agentsHasNoValueUntilItHasSomethingToWarnAbout() throws {
+        let quiet = try #require(SystemRows.rootRows(.healthy).first { $0.kind == .agents })
+        #expect(quiet.value == nil && quiet.dot == nil)
+        let warned = try #require(SystemRows.rootRows(.healthy, agentsValue: "Prompts off in Codex").first { $0.kind == .agents })
+        #expect(warned.value == "Prompts off in Codex" && warned.dot == .amber)
     }
 
     @Test func soundsShowsOnOrOff() {
@@ -449,11 +474,13 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         #expect(rows.first { $0.kind == .about }?.value == "1.2.3")
     }
 
-    @Test func onlyTheHooksRowEverHasADot() {
+    @Test func onlyTheHooksRowEverHasADotUnlessAgentsWarns() {
         for s in [SystemSettingsState.healthy, .codexUntrusted, .claudePartial, .nothingInstalled,
                   .checking, .running, .failed] {
             let rows = SystemRows.rootRows(s)
             #expect(rows.filter { $0.kind != .hooks }.allSatisfy { $0.dot == nil })
+            let warned = SystemRows.rootRows(s, agentsValue: "Prompts off in both")
+            #expect(warned.filter { $0.kind != .hooks && $0.kind != .agents }.allSatisfy { $0.dot == nil })
         }
     }
 

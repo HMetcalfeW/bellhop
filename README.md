@@ -184,6 +184,7 @@ page of its own.
 
 - **Sounds** is the sound grid below.
 - **Phone** sets up ntfy alerts and controls delivery for Claude Code and Codex.
+- **Agents** shows how Claude Code and Codex are set up (see below).
 - **Hooks** shows Claude Code and Codex, each with a switch. Turning one on installs its hooks;
   turning one off asks first, in the page, and says what stops working. A line under the name says
   whether the hooks are whole, need repair or failed, with a Repair button when they do. A
@@ -202,6 +203,17 @@ A back arrow, Esc or Left goes up one level; from the menu itself it returns to 
 
 Right-click (or control-click) the island for: Claude Code and Codex hooks, Play Sounds, open on
 hover, Open at Login, Quit. The gear in the open header opens the settings menu instead.
+
+### Agent settings
+
+Settings → Agents shows how Claude Code and Codex are set up: the default model and effort, when
+the context is compacted, subagent defaults, permissions, plugins and more. Each value says where
+it comes from: your own file, a project or managed settings. Pick a folder to see what its
+project settings change.
+
+Codex's settings are read from Codex itself. Claude Code's are read from `~/.claude/settings.json`
+and the folder's `.claude` files; Bellhop can't see managed settings, your shell's environment or
+a `--settings` flag, and any of them can override what is shown.
 
 ### Phone alerts
 
