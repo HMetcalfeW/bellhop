@@ -15,13 +15,19 @@ scripts/assemble-app.sh "$BIN" "$APP"
 SIGN_NAME="Bellhop Local Signing"
 SIGN_KC="${BELLHOP_SIGN_KEYCHAIN:-$HOME/Library/Keychains/bellhop-signing.keychain-db}"
 [ -f "$SIGN_KC" ] && security unlock-keychain -p "${BELLHOP_SIGN_PW:-bellhop}" "$SIGN_KC" 2>/dev/null || true
-if grep -Fq "\"$SIGN_NAME\"" <<<"$(security find-identity -v -p codesigning)"; then
+ids="$(security find-identity -v -p codesigning || true)"
+if grep -Fq "\"$SIGN_NAME\"" <<<"$ids"; then
   SIGN="$SIGN_NAME"; echo "Signing with '$SIGN_NAME'"
 else
   SIGN="-"; echo "Signing ad-hoc (run scripts/make-signing-identity.sh for a stable identity)"
 fi
-codesign --force --sign "$SIGN" --identifier dev.bellhop.hook "$APP/Contents/MacOS/bellhop-hook"
-codesign --force --sign "$SIGN" --identifier dev.bellhop.app "$APP"
+# The hardened runtime (as in scripts/release.sh, minus --timestamp, which needs Apple's server)
+# stops other processes from injecting code into the app and acting with its permissions. The
+# entitlement lets the app drive the terminal with Apple Events (tab focus, resume and launch scripts).
+codesign --force --sign "$SIGN" --identifier dev.bellhop.hook --options runtime \
+  "$APP/Contents/MacOS/bellhop-hook"
+codesign --force --sign "$SIGN" --identifier dev.bellhop.app --options runtime \
+  --entitlements Resources/Release.entitlements "$APP"
 echo "Built $APP"
 
 if [ "${1:-}" = "install" ]; then

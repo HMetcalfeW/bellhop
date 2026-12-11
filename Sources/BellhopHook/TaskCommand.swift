@@ -77,7 +77,7 @@ enum TaskCommand {
     private static func binary(for harness: TaskHarness) -> String? {
         let env = ProcessInfo.processInfo.environment
         let home = Installer.home
-        let system = (env["BELLHOP_HOME"] ?? "").isEmpty ? CodexInstaller.systemBinDirs : []
+        let system = CodexLocator.systemBinDirs(forHook: env)
         let path = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
         let fm = FileManager.default
         let executable: (String) -> Bool = { candidate in
@@ -93,8 +93,8 @@ enum TaskCommand {
                 .map { ($0 as NSString).appendingPathComponent("claude") }.first(where: executable)
         case .codex:
             let absolute = env.filter { $0.key != "BELLHOP_CODEX" || $0.value.hasPrefix("/") }
-            let located = CodexInstaller.locateCodex(environment: absolute, home: home, systemBinDirs: system,
-                                                    isExecutable: executable)?.url.path
+            let located = CodexLocator.resolve(environment: absolute, home: home, systemBinDirs: system,
+                                               isExecutable: executable)?.url.path
             return located.flatMap { executable($0) ? $0 : nil }
         }
     }
