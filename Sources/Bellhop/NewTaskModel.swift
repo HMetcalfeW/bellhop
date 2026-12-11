@@ -494,7 +494,7 @@ extension NewTaskModel {
             model.openList = .model
         case .invalid:
             model.customEditing = true
-            model.customDraft = "--permission-mode"
+            model.customDraft = "--permission-mode"  // check-banned: allow fixture for the refused custom model
             model.focusedField = .custom
             model.message = invalidCustomMessage
         case .codexAccount, .codexList, .codexListFull, .codexBundled, .codexLoading, .codexFailed:

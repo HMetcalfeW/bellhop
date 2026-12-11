@@ -1,0 +1,151 @@
+name: Re-run on runner loss
+
+# A macOS job that is never given a runner ends as a failure after 15 minutes with no steps, no log,
+# and the annotation "The job was not acquired by Runner of type hosted even after multiple
+# attempts". Nothing is wrong with the code, so re-run the run, at most twice (three attempts in
+# total). A job that ran any step, or failed for any other reason, is left alone, and so is a pull
+# request run for a commit that is no longer the PR's head.
+#
+# SECURITY. workflow_run runs in the base repository with a write token, even for runs started by
+# fork PRs. So this workflow checks nothing out, runs nothing from the PR, uses no third-party
+# action, and puts no event text into the script. Only numbers, a commit SHA and a fixed word reach
+# the script, through env, and the script validates every one. Branch names and titles never do. Keep it that way: do not add a checkout, and
+# do not write ${{ ... }} inside the run block.
+on:
+  workflow_run:
+    workflows: ["macOS tests"]
+    types: [completed]
+
+# Least privilege. actions: write re-runs a run (and reads runs and jobs); checks: read lists a
+# check run's annotations; pull-requests: read looks up a PR's current head commit. Every other
+# scope is none.
+permissions:
+  actions: write
+  checks: read
+  pull-requests: read
+
+jobs:
+  rerun:
+    name: Re-run when no runner was acquired
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # A cheap pre-filter; the script repeats both checks.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    steps:
+      - name: Detect runner loss and re-run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          # A commit SHA, a JSON array of PR numbers and a parallel array of the ids of the
+          # repositories those PRs target ([] for push and schedule runs). Fork-PR runs list no
+          # pull requests, so they are always re-run (accepted: re-running a superseded fork run
+          # could, in a small window, cancel the newer run).
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBERS: ${{ toJSON(github.event.workflow_run.pull_requests.*.number) }}
+          PR_BASE_REPO_IDS: ${{ toJSON(github.event.workflow_run.pull_requests.*.base.repo.id) }}
+          REPO_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+
+          # scripts/test-ci-workflows.sh extracts this block and runs it against fixture API
+          # responses, so the logic below is what is tested. Keep it self-contained.
+          MAX_ATTEMPTS=3
+          # Jobs that ended badly without running a single step.
+          ZERO_STEP_JOBS='.jobs[] | select((.steps // []) | length == 0) | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .id'
+          # Jobs that ran steps and then really failed. Re-running the whole run would retry them too.
+          REAL_FAILURE_JOBS='.jobs[] | select((.steps // []) | length > 0) | select(.conclusion == "failure" or .conclusion == "timed_out") | .id'
+          # True when any annotation says the runner was never acquired.
+          RUNNER_LOSS_NOTE='[.[][]] | any((.message // "") | contains("was not acquired by Runner"))'
+
+          # Explicit character lists, never ranges: in bash 3.2 (macOS) a range such as 0-9 or a-f is
+          # collated by the locale, and under en_US.UTF-8 it can match uppercase letters.
+          is_number() { case "$1" in '' | *[!0123456789]*) return 1 ;; *) return 0 ;; esac; }
+          # A JSON array whose every element is a positive whole number.
+          is_id_array() { jq -e 'type == "array" and all(.[]; type == "number" and . == floor and . > 0)' >/dev/null 2>&1 <<<"$1"; }
+          is_sha() {
+            [ "${#1}" -eq 40 ] || return 1
+            case "$1" in *[!0123456789abcdef]*) return 1 ;; *) return 0 ;; esac
+          }
+
+          is_number "$RUN_ID" || { echo "::error::run id is not a number"; exit 1; }
+          is_number "$RUN_ATTEMPT" || { echo "::error::run attempt is not a number"; exit 1; }
+          is_sha "$HEAD_SHA" || { echo "::error::head sha is not 40 hex characters"; exit 1; }
+          is_number "$REPO_ID" || { echo "::error::repository id is not a number"; exit 1; }
+          # An empty value means the expression did not run as expected; only [] means "no PR".
+          [ -n "$PR_NUMBERS" ] && [ -n "$PR_BASE_REPO_IDS" ] || { echo "::error::PR list is missing"; exit 1; }
+          is_id_array "$PR_NUMBERS" || { echo "::error::PR numbers are not an array of positive whole numbers"; exit 1; }
+          is_id_array "$PR_BASE_REPO_IDS" || { echo "::error::PR base repository ids are not an array of positive whole numbers"; exit 1; }
+
+          if [ "$RUN_CONCLUSION" != "failure" ]; then
+            echo "Run $RUN_ID did not fail; nothing to do."
+            exit 0
+          fi
+          if [ "$RUN_ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "Run $RUN_ID is on attempt $RUN_ATTEMPT of $MAX_ATTEMPTS; not re-running again."
+            exit 0
+          fi
+
+          jobs_json="$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")"
+          real_failures="$(jq -r "$REAL_FAILURE_JOBS" <<<"$jobs_json")"
+          if [ -n "$real_failures" ]; then
+            echo "::notice::Run $RUN_ID has a job that ran and failed; not re-running, because that would retry it too."
+            exit 0
+          fi
+          candidates="$(jq -r "$ZERO_STEP_JOBS" <<<"$jobs_json")"
+          if [ -z "$candidates" ]; then
+            echo "Every job in run $RUN_ID ran at least one step; this is not runner loss."
+            exit 0
+          fi
+
+          lost=0
+          for job_id in $candidates; do
+            is_number "$job_id" || { echo "::error::job id is not a number"; exit 1; }
+            notes="$(gh api --paginate "repos/$GH_REPO/check-runs/$job_id/annotations?per_page=100")"
+            if jq -e -s "$RUNNER_LOSS_NOTE" >/dev/null <<<"$notes"; then
+              lost=$((lost + 1))
+            fi
+          done
+          if [ "$lost" -eq 0 ]; then
+            echo "No job in run $RUN_ID carries the runner-not-acquired annotation; leaving it failed."
+            exit 0
+          fi
+
+          # A pull request run whose commit is no longer the head of any of its PRs is superseded:
+          # a newer push already has its own run. A run with no PR (push, schedule, fork PR) is
+          # re-run. If a PR's head cannot be read (API error, odd response), fail closed: say so
+          # and do not re-run, rather than guess.
+          # Only PRs that target this repository count, paired with their numbers by index. If the
+          # two arrays differ in length, nothing can be trusted, so treat it as "no PR listed".
+          prs=""
+          if [ "$(jq 'length' <<<"$PR_NUMBERS")" -eq "$(jq 'length' <<<"$PR_BASE_REPO_IDS")" ]; then
+            prs="$(jq -r --argjson ids "$PR_BASE_REPO_IDS" --argjson repo "$REPO_ID" \
+              '. as $n | [range(0; length) | select($ids[.] == $repo) | $n[.]] | .[] | tostring' <<<"$PR_NUMBERS")"
+          fi
+          if [ -n "$prs" ]; then
+            current=0
+            unknown=0
+            while IFS= read -r pr; do
+              is_number "$pr" || { echo "::error::PR number is not a number"; exit 1; }
+              head="$(gh api "repos/$GH_REPO/pulls/$pr" 2>/dev/null | jq -r '.head.sha // empty' 2>/dev/null || true)"
+              if ! is_sha "$head"; then
+                unknown=$((unknown + 1))
+              elif [ "$head" = "$HEAD_SHA" ]; then
+                current=$((current + 1))
+              fi
+            done <<<"$prs"
+            if [ "$current" -eq 0 ] && [ "$unknown" -gt 0 ]; then
+              echo "::notice::Could not read the head of a PR for run $RUN_ID; not re-running."
+              exit 0
+            fi
+            if [ "$current" -eq 0 ]; then
+              echo "Run $RUN_ID tested a commit that is no longer its PR's head; not re-running."
+              exit 0
+            fi
+          fi
+
+          echo "Run $RUN_ID attempt $RUN_ATTEMPT lost its runner ($lost job(s)); re-running."
+          gh run rerun "$RUN_ID"

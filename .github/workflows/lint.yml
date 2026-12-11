@@ -1,0 +1,70 @@
+name: Lint
+
+# Cheap static checks on a Linux runner: shellcheck, actionlint, the banned-content scan, and the
+# tests of those checks. The macOS job "Swift and hook tests" stays the only required check.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shellcheck and actionlint
+        # Pinned releases, each verified against a sha256 recorded here. The hashes match the
+        # digests GitHub publishes for the release assets. To bump a tool, change the version and
+        # the hash together.
+        shell: bash
+        env:
+          SHELLCHECK_VERSION: v0.12.0
+          SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          bin="$RUNNER_TEMP/lint-bin"
+          dl="$RUNNER_TEMP/lint-dl"
+          mkdir -p "$bin" "$dl"
+
+          sc="shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL -o "$dl/$sc" "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/${sc}"
+          echo "${SHELLCHECK_SHA256}  $dl/$sc" | sha256sum -c -
+          tar -xJf "$dl/$sc" -C "$dl"
+          install "$dl/shellcheck-${SHELLCHECK_VERSION}/shellcheck" "$bin/shellcheck"
+
+          al="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$dl/$al" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${al}"
+          echo "${ACTIONLINT_SHA256}  $dl/$al" | sha256sum -c -
+          tar -xzf "$dl/$al" -C "$dl" actionlint
+          install "$dl/actionlint" "$bin/actionlint"
+
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: shellcheck
+        shell: bash
+        run: |
+          shellcheck --version
+          shellcheck --severity=warning scripts/*.sh
+      - name: actionlint
+        shell: bash
+        run: actionlint
+      - name: Banned content
+        shell: bash
+        run: scripts/check-banned.sh
+      - name: Tests of the checks
+        shell: bash
+        run: |
+          scripts/test-check-banned.sh
+          scripts/test-ci-workflows.sh
