@@ -2105,7 +2105,7 @@ check "symlink: a dangling link is filled in, not replaced" test -L "$HJ" -a "$(
 rm -rf "${CX:?}" "${CLAUDE:?}" "${REAL:?}"
 
 echo "== codex trust (real bundled codex, sandboxed wrapper)"
-REAL_CODEX="$(ls -d "$HOME"/.vscode/extensions/openai.chatgpt-*/bin/*/codex 2>/dev/null | sort -V | tail -1)"
+REAL_CODEX="$(ls -d "${BELLHOP_TEST_REAL_HOME:-$HOME}"/.vscode/extensions/openai.chatgpt-*/bin/*/codex 2>/dev/null | sort -V | tail -1)"
 if [ -z "$REAL_CODEX" ] || [ ! -x "$REAL_CODEX" ]; then
   echo "  SKIP codex trust checks: bundled codex binary not found"
   skip=$((skip+1))

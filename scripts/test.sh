@@ -4,7 +4,24 @@
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
 #   scripts/test.sh hook                  scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh: release, relaunch, build, cask, gate, worktree, install-main)
+#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, test-entry)
+#
+# Every stage runs even when an earlier one fails. Each stage ends with one "== name: PASS|FAIL (Ns)"
+# line, a summary table closes the run, and the exit status is non-zero if any stage failed or was
+# not run (the two hook stages need the hook build, and show NOT RUN if it fails).
+#
+# The Swift stage also fails unless its output has a "Test run with N tests" line with N at or above
+# a floor: BELLHOP_TEST_MIN_TESTS (default 2000, at least 1; the full run is about 2,870), or 1 with
+# --filter. The count line must also say "passed", so a run that prints a failed count fails.
+# This catches the Command Line Tools trap where `swift test` passes having run nothing.
+#
+# Homes: every stage runs under a throwaway HOME, CFFIXED_USER_HOME, BELLHOP_HOME and CODEX_HOME in
+# a temp dir that is removed on exit, so a run never reads the owner's ~/.claude or ~/.codex.
+# scripts/gate.sh sets BELLHOP_TEST_HOMES_PROVIDED=1 with its own homes (kept for inspection); test.sh
+# then uses those four variables as given, and exits 2 if one is empty.
+# BELLHOP_TEST_REAL_HOME holds the caller's original HOME (set before the redirect, and left alone
+# if already set or if the homes are provided). Its one use is scripts/test-hook.sh finding the
+# bundled Codex binary under .vscode/extensions; nothing reads anything else from it.
 #
 # BELLHOP_SWIFTPM_FLAGS holds extra SwiftPM flags, split on spaces, for every swift test and swift build
 # call here. In a sandbox that blocks SwiftPM's nested sandbox, use BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
@@ -12,8 +29,15 @@
 # With only the Command Line Tools (no Xcode), Swift Testing lives in a private
 # Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
 # silently runs nothing. The extra flags below fix that; with Xcode they are harmless.
+#
+# Test seams (scripts/test-test-entry.sh): BELLHOP_TEST_SWIFT (default swift) and
+# BELLHOP_TEST_STAGE_DIR (default scripts), the directory the stage scripts are read from, and the
+# cleanup commands BELLHOP_TEST_MOUNT (lists mounts, default mount), BELLHOP_TEST_DETACH (default
+# hdiutil) and BELLHOP_TEST_RM (default rm). Before the temp home is removed, any mount under it
+# is detached; a removal that still fails prints one warning and never changes the exit status.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+usage="Usage: scripts/test.sh [all|unit|hook] [--filter PATTERN, unit only]"
 what="${1:-all}"
 [ $# -eq 0 ] || shift
 filter=()
@@ -22,33 +46,193 @@ if [ "${1:-}" = --filter ]; then
   filter=(--filter "$2")
   shift 2
 fi
-[ $# -eq 0 ] || { echo "Usage: scripts/test.sh [all|unit|hook] [--filter PATTERN, unit only]" >&2; exit 2; }
+[ $# -eq 0 ] || { echo "$usage" >&2; exit 2; }
+case "$what" in all|unit|hook) ;; *) echo "$usage" >&2; exit 2 ;; esac
 read -r -a swiftpm <<<"${BELLHOP_SWIFTPM_FLAGS:-}"
+swift_cmd="${BELLHOP_TEST_SWIFT:-swift}"
+stages="${BELLHOP_TEST_STAGE_DIR:-scripts}"
+min_tests="${BELLHOP_TEST_MIN_TESTS:-2000}"
+case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number of at least 1" >&2; exit 2 ;; esac
+[ "$((10#$min_tests))" -ge 1 ] || { echo "BELLHOP_TEST_MIN_TESTS must be a number of at least 1" >&2; exit 2; }
+[ ${#filter[@]} -eq 0 ] || min_tests=1
 
-if [ "$what" != hook ]; then
-  flags=()
-  CLT=/Library/Developer/CommandLineTools/Library/Developer
+swift_log=""
+tmp_home=""
+mount_cmd="${BELLHOP_TEST_MOUNT:-mount}"
+detach_cmd="${BELLHOP_TEST_DETACH:-hdiutil}"
+rm_cmd="${BELLHOP_TEST_RM:-rm}"
+
+# Detach every mount at or under the temp home, deepest first. Xcode tools run with HOME redirected
+# can mount a disk image (the Metal toolchain) under $HOME/Library/Developer, and rm cannot remove
+# a mounted image. Matches both spellings of the path (/var/... and /private/var/...).
+detach_mounts_under() { # DIR
+  local dir="$1" canon prefixes mp p hit list
+  canon="$(cd "$dir" && pwd -P)" || canon="$dir"
+  prefixes="$dir"$'\n'"$canon"$'\n'
+  for p in "$dir" "$canon"; do
+    case "$p" in
+      /private/*) prefixes="$prefixes${p#/private}"$'\n' ;;
+      /var/*|/tmp/*|/etc/*) prefixes="$prefixes/private$p"$'\n' ;;
+    esac
+  done
+  list="$("$mount_cmd" 2>/dev/null | sed -n 's/^[^ ]* on \(.*\) ([^()]*)$/\1/p' || true)"
+  # Longest path first, so a mount inside another is detached before its parent.
+  list="$(while IFS= read -r mp; do [ -z "$mp" ] || printf '%s %s\n' "${#mp}" "$mp"; done <<<"$list" | sort -rn | cut -d' ' -f2-)"
+  while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    hit=""
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      case "$mp" in "$p"|"$p"/*) hit=1 ;; esac
+    done <<<"$prefixes"
+    if [ -n "$hit" ] && { "$detach_cmd" detach "$mp" >/dev/null 2>&1 || "$detach_cmd" detach -force "$mp" >/dev/null 2>&1; }; then
+      echo "note: detached $mp from the temp home" >&2
+    fi
+  done <<<"$list"
+}
+
+# Removes the temp home. Never changes the run's result: a failure is one warning line, not rm's
+# own output, which can run to hundreds of lines.
+remove_tmp_home() {
+  local errs n rm_flags
+  detach_mounts_under "$tmp_home"
+  errs="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-rm.XXXXXX")" || errs=/dev/null
+  # Never cross into a volume that is still mounted (a detach that failed): BSD rm -x, GNU --one-file-system.
+  case "$(uname -s)" in Darwin) rm_flags=(-rfx) ;; *) rm_flags=(-rf --one-file-system) ;; esac
+  if "$rm_cmd" "${rm_flags[@]}" "$tmp_home" 2>"$errs" && [ ! -e "$tmp_home" ]; then
+    [ "$errs" = /dev/null ] || rm -f "$errs"
+    return 0
+  fi
+  n="$(wc -l <"$errs" | tr -d ' ')"
+  [ "$errs" = /dev/null ] || rm -f "$errs"
+  echo "warning: could not remove the temp home $tmp_home ($n error lines from rm); the run's result is unchanged" >&2
+}
+
+cleanup() {
+  local status=$?
+  [ -z "$swift_log" ] || rm -f "$swift_log"
+  [ -z "$tmp_home" ] || remove_tmp_home || true
+  exit "$status"
+}
+# Signals exit through the EXIT trap so the temp files are removed on Ctrl-C and kill too.
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ "${BELLHOP_TEST_HOMES_PROVIDED:-}" = 1 ]; then
+  for var in HOME CFFIXED_USER_HOME BELLHOP_HOME CODEX_HOME; do
+    [ -n "${!var:-}" ] || { echo "BELLHOP_TEST_HOMES_PROVIDED=1 needs $var set" >&2; exit 2; }
+  done
+else
+  tmp_home="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-home.XXXXXX")"
+  tmp_home="$(cd "$tmp_home" && pwd)"
+  export BELLHOP_TEST_REAL_HOME="${BELLHOP_TEST_REAL_HOME:-$HOME}"
+  mkdir -p "$tmp_home/bellhop" "$tmp_home/codex"
+  export HOME="$tmp_home" CFFIXED_USER_HOME="$tmp_home" BELLHOP_HOME="$tmp_home/bellhop" CODEX_HOME="$tmp_home/codex"
+fi
+
+failed=()
+summary=()
+
+record() { # NAME STATUS SECONDS
+  echo "== $1: $2 ($3s)"
+  summary+=("$(printf '%-8s %5ss  %s' "$2" "$3" "$1")")
+  [ "$2" = PASS ] || failed+=("$1")
+}
+# stage NAME CMD...: run one stage and record it. The command runs inside `||`, so set -e is off
+# in it: a stage function must check each step itself and return non-zero on failure.
+stage() {
+  local name="$1" started=$SECONDS status=PASS
+  shift
+  "$@" || status=FAIL
+  record "$name" "$status" "$((SECONDS - started))"
+}
+skip_stage() { # NAME REASON
+  echo "== $1: NOT RUN ($2)"
+  summary+=("$(printf '%-8s %5s   %s' 'NOT RUN' - "$1")")
+  failed+=("$1")
+}
+
+# A message on its own line even when swift's last output had no trailing newline.
+note() { printf '\n%s\n' "$*"; }
+
+# Swift tests, streamed to the terminal and kept in a temp file to read the count from.
+unit_stage() {
+  local code count last
+  local flags=()
+  local CLT=/Library/Developer/CommandLineTools/Library/Developer
   if [ -d "$CLT/Frameworks/Testing.framework" ]; then
     flags=(-Xswiftc -F"$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
-  swift test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"}
+  swift_log="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || return 1
+  "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} 2>&1 | tee "$swift_log"
+  code="${PIPESTATUS[0]}"
+  # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
+  # it carries no colour codes) and drop thousands separators.
+  last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "$swift_log" | tail -n 1 || true)"
+  rm -f "$swift_log"; swift_log=""
+  count="$(grep -Eo 'with [0-9,]+' <<<"$last" | tr -dc '0-9' || true)"
+  if [ "$code" -ne 0 ]; then
+    note "swift test exited $code"
+    return 1
+  fi
+  if [ -z "$count" ]; then
+    note "FAIL: swift test printed no \"Test run with N tests\" line, so it may have run nothing (see the Command Line Tools note in AGENTS.md)"
+    return 1
+  fi
+  case "$last" in *" passed"*) ;; *)
+    note "FAIL: swift test exited 0 but its last count line does not say passed: $last"
+    return 1 ;;
+  esac
+  if [ "$count" -lt "$min_tests" ]; then
+    note "FAIL: swift test ran $count tests, below the floor of $min_tests (BELLHOP_TEST_MIN_TESTS)"
+    return 1
+  fi
+  note "swift test ran $count tests (floor $min_tests)"
+}
+
+hook_build_stage() { "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook; }
+
+if [ "$what" != hook ]; then
+  stage "swift tests" unit_stage
 fi
 
 if [ "$what" != unit ]; then
-  swift build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook
-  python3 -I scripts/test-task-hook.py .build/debug/bellhop-hook
-  scripts/test-hook.sh
+  # The two hook stages run the freshly built binary, never a stale one.
+  hook_started=$SECONDS
+  if hook_build_stage; then
+    record "hook build" PASS "$((SECONDS - hook_started))"
+    stage "task-hook" python3 -I "$stages/test-task-hook.py" .build/debug/bellhop-hook
+    stage "hook" bash "$stages/test-hook.sh"
+  else
+    record "hook build" FAIL "$((SECONDS - hook_started))"
+    skip_stage "task-hook" "hook build failed"
+    skip_stage "hook" "hook build failed"
+  fi
 fi
 
 if [ "$what" = all ]; then
-  scripts/test-release.sh
-  bash scripts/test-release-workflow.sh
-  bash scripts/test-homebrew-cask.sh
-  bash scripts/test-relaunch.sh
-  bash scripts/test-build.sh
-  bash scripts/test-gate.sh
-  bash scripts/test-worktree.sh
-  bash scripts/test-install-main.sh
+  stage "release" bash "$stages/test-release.sh"
+  stage "release-workflow" bash "$stages/test-release-workflow.sh"
+  stage "cask" bash "$stages/test-homebrew-cask.sh"
+  stage "relaunch" bash "$stages/test-relaunch.sh"
+  stage "build" bash "$stages/test-build.sh"
+  stage "gate" bash "$stages/test-gate.sh"
+  stage "worktree" bash "$stages/test-worktree.sh"
+  stage "install-main" bash "$stages/test-install-main.sh"
+  stage "test-entry" bash "$stages/test-test-entry.sh"
 fi
+
+echo
+echo "== summary"
+printf '%s\n' "${summary[@]}"
+if [ ${#failed[@]} -gt 0 ]; then
+  names=""
+  for n in "${failed[@]}"; do names="${names:+$names, }$n"; done
+  echo "FAILED: $names"
+  exit 1
+fi
+echo "all stages passed"

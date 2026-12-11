@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Tests scripts/gate.sh against a fake swift and a fake test command. Never builds or launches the app.
 set -euo pipefail
+# The throwaway repo's commit must not pick up the owner's signing, hooks or identity.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+# Runs nested inside test.sh and gate.sh, which export these; gate.sh reads some of them.
+unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
+      BELLHOP_TEST_STAGE_DIR BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM \
+      BELLHOP_SWIFTPM_FLAGS BELLHOP_GATE_SWIFT BELLHOP_GATE_TEST
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/gate.sh"
 
@@ -28,11 +34,13 @@ case " $* " in
   *) echo "${FAKE_BUILD_OUTPUT:-Build complete!}"; [ -z "${FAKE_BUILD_FAILS:-}" ] ;;
 esac
 STUB
-# Fake test command: records the homes it was given and fails when FAKE_TEST_FAILS is set.
+# Fake test command: records the homes it was given, prints no count line when FAKE_TEST_NO_COUNT is
+# set, and fails when FAKE_TEST_FAILS is set.
 cat > "$fakes/test.sh" <<'STUB'
 #!/bin/bash
-echo "HOME=$HOME BELLHOP_HOME=$BELLHOP_HOME CODEX_HOME=$CODEX_HOME CFFIXED_USER_HOME=$CFFIXED_USER_HOME" >> "$FAKE_DIR/test.log"
-echo "Test run with 7 tests in 2 suites passed after 0.1 seconds."
+echo "HOME=$HOME BELLHOP_HOME=$BELLHOP_HOME CODEX_HOME=$CODEX_HOME CFFIXED_USER_HOME=$CFFIXED_USER_HOME PROVIDED=${BELLHOP_TEST_HOMES_PROVIDED:-} MIN=${BELLHOP_TEST_MIN_TESTS:-} SEAMS=${BELLHOP_TEST_SWIFT:-}${BELLHOP_TEST_STAGE_DIR:-}" >> "$FAKE_DIR/test.log"
+if [ -n "${FAKE_TEST_FAILED_COUNT:-}" ]; then echo "Test run with 7 tests in 2 suites failed after 0.1 seconds with 1 issue."
+elif [ -z "${FAKE_TEST_NO_COUNT:-}" ]; then echo "Test run with 7 tests in 2 suites passed after 0.1 seconds."; fi
 [ -z "${FAKE_TEST_FAILS:-}" ]
 STUB
 chmod +x "$fakes"/swift "$fakes"/test.sh "$fakes"/bin/Bellhop
@@ -87,6 +95,8 @@ check "all green prints PASS" has "PASS "
 check "release build uses a fresh build path" grep -q -- "build -c release --build-path $dir/out/release-build" "$dir/swift.log"
 check "tests run once" test "$(ran_tests)" -eq 1
 check "tests run under a temp home" grep -q "HOME=$dir/out/run-1/home BELLHOP_HOME=$dir/out/run-1/home/bellhop CODEX_HOME=$dir/out/run-1/home/codex" "$dir/test.log"
+check "the gate tells test.sh its homes are provided" grep -q "PROVIDED=1" "$dir/test.log"
+check "the test count line is shown" has "ok   Test run with 7 tests in 2 suites passed"
 check "app is launched only as --snapshot DIR" test "$(cat "$dir/bellhop.log")" = "Bellhop --snapshot $dir/out/snapshots"
 check "a shot with no committed PNG is NEW" has "NEW    zz-brand-new.png"
 check "a shot with a committed PNG is not NEW" lacks "NEW    0-idle-notch.png"
@@ -110,6 +120,25 @@ FAKE_TEST_FAILS=1 run
 check "a failing test run exits non-zero" test "$code" -ne 0
 check "a failing test run says so" has "run 1 (log: "
 check "no render after a failing test run" test ! -e "$dir/bellhop.log"
+
+# A test run that prints no count line fails the gate instead of passing quietly.
+FAKE_TEST_NO_COUNT=1 run
+check "a run with no test count exits non-zero" test "$code" -ne 0
+check "a run with no test count says so" has "printed no \"Test run with N tests"
+check "no render after a run with no test count" test ! -e "$dir/bellhop.log"
+check "a run with no test count prints no ok line for the test step" test "$(grep -c '^ok   ' <<<"$out")" -eq 1
+check "a run with no test count prints no ok line with a count" lacks "ok   Test run"
+
+# A count line that says failed fails the gate even when the test command exits 0.
+FAKE_TEST_FAILED_COUNT=1 run
+check "a failed count line exits non-zero" test "$code" -ne 0
+check "a failed count line prints no ok line for the test step" test "$(grep -c '^ok   ' <<<"$out")" -eq 1
+check "no render after a failed count line" test ! -e "$dir/bellhop.log"
+
+# A floor or seam inherited from the caller cannot weaken the gate's test run.
+BELLHOP_TEST_MIN_TESTS=0 BELLHOP_TEST_SWIFT=/bin/true BELLHOP_TEST_STAGE_DIR=/nowhere run
+check "an inherited test floor is not passed on" grep -q " MIN= " "$dir/test.log"
+check "inherited test seams are not passed on" grep -q "SEAMS=\$" "$dir/test.log"
 
 # --runs repeats the full test command, each in its own home.
 run --runs 2
