@@ -192,10 +192,6 @@ struct RequestDetail: Codable, Equatable {
         return Sealed(box: box, ct: contentDigest(plain))
     }
 
-    func seal(keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> String {
-        try sealed(keys: keys, nonce: nonce).box
-    }
-
     static func parse(_ data: Data) -> RequestDetail? {
         let keys: Set<String> = ["v", "t", "rid", "sid", "agent", "title", "where", "tool", "cat", "show",
                                  "digest", "exp"]
@@ -226,7 +222,7 @@ struct Hello: Codable, Equatable {
 
     private struct Inner: Codable { let pub: String; let n: String }
 
-    /// What the page sends; the Mac only builds one in tests, to stand in for a phone.
+    /// What the page sends. Only tests call this, to stand in for a phone; the Mac never builds a hello.
     static func make(pid: String, phonePublicKey: Data, pairingNonce: Data, keys: RelayKeys,
                      nonce: AES.GCM.Nonce? = nil) throws -> Hello {
         let inner = try StrictJSON.encode(Inner(pub: Base64URL.encode(phonePublicKey),

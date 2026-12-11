@@ -4,10 +4,6 @@ import SwiftUI
 
 /// Every duration, spring, delay and slop in the island, in one place. Seconds unless the name says points.
 enum Motion {
-    // Click
-    /// The time budget for the first commit after a click.
-    static let clickOpenBudget: TimeInterval = 0.016
-
     // Hover
     static let hoverAckOpacityFrom: Double = 0.8
     static let hoverAckOpacityTo: Double = 1.0
@@ -55,7 +51,6 @@ enum Motion {
     // Collapse
     static let collapseExpanded: TimeInterval = 0.3
     static let jumpRecoveryDwell: TimeInterval = 6
-    static let collapsePeek: TimeInterval = 1.5
     static let menuExitCollapse: TimeInterval = 0.3
     static let rowClickGuard: TimeInterval = 0.25
     /// Wait after a scroll wheel event before re-reading the pointer.
