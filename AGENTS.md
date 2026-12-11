@@ -55,6 +55,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   `homeDirectoryForCurrentUser` ignores it.
 - **Credentials:** never read `~/.codex/auth.json`, Keychain items or OAuth tokens. Never call usage
   or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+  Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,
@@ -96,6 +97,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   Include long-title and real notch fixtures.
 - **Keep `docs/screens/` in step.** Every shot in `Snapshot.swift` has a committed PNG. Re-render
   after any UI change and every merge from `main`, and commit the shots that changed.
+- **Comments explain a non-obvious why.** No plan, finding, review or PR IDs and no history ("used
+  to", "now", "after the fix") in comments: they go stale, and the git log already holds history.
 
 ## Git and PRs
 

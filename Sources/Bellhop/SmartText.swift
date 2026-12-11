@@ -1,12 +1,12 @@
 import CryptoKit
 import Foundation
 
-// Smart titles and summaries: the pure core (docs/plans/bellhop-smart-titles.md sections 7 to 9).
+// Smart titles and summaries: the pure core (docs/plans/bellhop-smart-titles.md).
 // It builds requests from session text, applies the privacy pipeline and validates replies. It
 // has no clock, no network and no files, so every rule here is tested without a provider.
 
 /// What a provider is asked to write. `turnSummary` condenses the last message an agent wrote
-/// when it stopped (plan decision D7); its own task so its prompt can lead with the question.
+/// when it stopped; its own task so its prompt can lead with the question.
 enum SmartTask: String, CaseIterable {
     case title
     case summary
@@ -50,7 +50,7 @@ struct SmartRequest: Equatable {
 }
 
 enum SmartText {
-    // MARK: Limits (plan section 7)
+    // MARK: Limits
 
     static let firstPromptLimit = 600
     static let latestPromptLimit = 300
@@ -289,7 +289,7 @@ enum SmartText {
         return String(decoding: data, as: UTF8.self)
     }
 
-    // MARK: Instructions (plan section 8.3, and D7)
+    // MARK: Instructions
 
     static func instructions(for task: SmartTask) -> String {
         switch task {

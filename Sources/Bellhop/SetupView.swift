@@ -1,6 +1,6 @@
 import SwiftUI
 
-// The first-run guide the island's empty list shows (docs/plans/bellhop-onboarding.md, 4.2). It draws
+// The first-run guide the island's empty list shows (docs/plans/bellhop-onboarding.md). It draws
 // `SetupGuide` and nothing else: every word, dot and button comes from the model, and every click is a
 // `.setup(...)` target the controller routes. Built from the settings kit, so "Connect" here and the
 // switch on Settings → Hooks look like the same thing, which they are.

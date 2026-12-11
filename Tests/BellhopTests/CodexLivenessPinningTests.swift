@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Regression tests for the review of the session-hygiene PR: a live Codex session must never be
+// A live Codex session must never be
 // removed because some other TUI showed up, and a dead one must still go.
 
 private final class Table { var procs: [CodexTerminals.Proc]? = [] }
@@ -34,7 +34,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
     agentEnvelope(name, session: id, agent: "codex", ts: ts, pid: 900, cwd: "/work/app")
 }
 
-// MARK: - The reviewer's repros
+// MARK: - Pinning cases
 
 @Suite struct ReviewRepro {
     init() { _ = TestEnv.support }
@@ -289,7 +289,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[old] != nil)
     }
 
-    // F1: X resumed `old` in /work/app; Y runs in /work/other, holds no rollout open and names
+    // X resumed `old` in /work/app; Y runs in /work/other, holds no rollout open and names
     // neither thread. Codex reports `new`'s original cwd after a resume from elsewhere, so Y may be
     // the TUI `new` is really in, and the live `old` row in X must stay.
     @Test(arguments: [["codex"], ["codex", "resume"], ["codex", "resume", "--last"]])
@@ -301,7 +301,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[new] != nil)
     }
 
-    // R27-2: X runs `/new` in /work/app while Y runs plain `codex` in /work/other. `new` is created
+    // X runs `/new` in /work/app while Y runs plain `codex` in /work/other. `new` is created
     // right then, and X is the only TUI that could have made it, so `old` goes whatever Y is.
     @Test func aNewThreadMadeInTheOnlyCandidateSupersedesDespiteATUIElsewhere() {
         let y = tui(501, start: at(500), cwd: "/work/other")
@@ -311,7 +311,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[new] != nil)
     }
 
-    // P1: B (cwd elsewhere) picker-resumed a thread in /work/app, chose "Use session directory" and
+    // B (cwd elsewhere) picker-resumed a thread in /work/app, chose "Use session directory" and
     // ran `/new`, so `new` is in /work/app but B made it. A is the only TUI in /work/app, yet it is
     // not the only one that could have made `new`, and B may hold `old`: the row stays.
     @Test(arguments: [["codex", "resume"], ["codex", "resume", "--last"], ["codex", "resume", "11111111-2222-7333-8444-555555555555"]])
@@ -357,7 +357,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(late.sessions[old] != nil)
     }
 
-    // F1 (restart): the spool replays only each thread's last event, so `new` replays with a first
+    // After a restart the spool replays only each thread's last event, so `new` replays with a first
     // event right after its creation although Y has been using it for hours. The sweep that sees it
     // for the first time is long after the creation: no creator, `old` stays live in X.
     @Test func aRestartThatReplaysALongAgoThreadDoesNotMakeItFresh() {
@@ -373,7 +373,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[new] != nil)
     }
 
-    // F2: Y picker-resumed `old` at 500 (no claim in its argv), then X ran `/new` at 600. X made
+    // Y picker-resumed `old` at 500 (no claim in its argv), then X ran `/new` at 600. X made
     // `new`, but Y may still hold `old`: it started before `old`'s last update.
     @Test func aTUIElsewhereThatMayHaveResumedTheOlderThreadKeepsItsRow() {
         let table = Table()
@@ -546,7 +546,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
 
     private let id = thread(at: t0)
 
-    // N3: two TUIs started 3 s apart, both in the thread's window. Taking the newest and pinning it
+    // Two TUIs started 3 s apart, both in the thread's window. Taking the newest and pinning it
     // forever removes a working session when the wrong one closes.
     @Test func twoTUIsInTheWindowPinNothingAndAWorkingSessionIsKept() {
         let table = Table()
@@ -572,7 +572,7 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         #expect(store.sessions[id] == nil)
     }
 
-    // N2: the lone-TUI guess says "alive now", nothing more.
+    // The lone-TUI guess says "alive now", nothing more.
     @Test func theLoneGuessRestartsTheGraceButDoesNotPin() {
         let table = Table()
         table.procs = [tui(500, start: at(-3600))]

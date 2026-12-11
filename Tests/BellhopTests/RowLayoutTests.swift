@@ -212,7 +212,7 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(frozenPlan.placement == frozen.placements[api.id])
     }
 
-    /// F1: three live sessions in long, similar folders. What is drawn is `plan.text` in the 11 pt
+    /// Three live sessions in long, similar folders. What is drawn is `plan.text` in the 11 pt
     /// meta font at the row's text column, so its measured width is the test.
     @Test func longSimilarFoldersDrawDistinctLabelsThatFitTheColumn() {
         let tails = ["customer-portal", "customer-admin", "tools"]
@@ -265,7 +265,7 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
     }
 }
 
-// MARK: - Git context (4.6's table)
+// MARK: - Git context
 
 /// A row with a branch or pull request protects them: the model goes first, then the branch is cut
 /// in its middle, then the folder compacts. Fake measures: 7 pt a title character, 5 a meta one.
