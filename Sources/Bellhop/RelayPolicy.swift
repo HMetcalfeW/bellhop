@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Eligibility (plan 3.8)
+// MARK: - Eligibility
 
 enum ApprovalCategory: String, Equatable {
     case edit, read, net
@@ -31,7 +31,7 @@ enum Eligibility: Equatable {
     case no(IneligibleReason)
 }
 
-/// The slice of the relay posture that the policy reads. R6 builds it from `RelayConfig`.
+/// The slice of the relay posture that the policy reads. `init(_: RelayConfig)` below builds it.
 struct ApprovalPolicyConfig: Equatable {
     var hasPhoneKey = false
     var paused = false
@@ -77,7 +77,7 @@ struct ApprovalRequest {
 
 enum ApprovalPolicy {
     static let allowedModes: Set<String> = ["default", "acceptEdits"]
-    /// Plaintext budget of the encrypted request detail (3.4).
+    /// Plaintext budget of the encrypted request detail.
     static let detailLimit = 2_600
 
     static let systemResolve: (String) -> String = { realPath($0, depth: 0) }
@@ -108,8 +108,8 @@ enum ApprovalPolicy {
         return String(cString: buffer)
     }
 
-    /// Pure: every outside fact is a parameter. Rule numbers are those of plan 3.8; rule 9
-    /// (rate limits) lives in `RateLimiter` because it needs state.
+    /// Pure: every outside fact is a parameter. Rate limits live in
+    /// `RateLimiter` because they need state.
     static func evaluate(
         request: ApprovalRequest, config: ApprovalPolicyConfig, away: Bool,
         home: String = NSHomeDirectory(),
@@ -133,7 +133,7 @@ enum ApprovalPolicy {
         return finish(category, target.show, request, paths)
     }
 
-    /// Rules 1 to 3.
+    /// Pairing, pause, per-agent switch, away and permission mode.
     private static func gate(_ r: ApprovalRequest, _ c: ApprovalPolicyConfig, _ away: Bool) -> IneligibleReason? {
         if !c.hasPhoneKey { return .notPaired }
         if c.paused { return .paused }
@@ -152,7 +152,7 @@ enum ApprovalPolicy {
         }
     }
 
-    /// Rule 7: a tool that runs a command is never approved from the phone. No static check of a
+    /// A tool that runs a command is never approved from the phone. No static check of a
     /// command line held up (globs, option abbreviation and combined flags each defeated one), so
     /// the user answers on the Mac. Matching is by name and errs wide: Claude `Bash`, `BashOutput`,
     /// `KillShell`; Codex `shell`, `shell_command`, `exec_command`, `local_shell`, `write_stdin`,
@@ -164,7 +164,7 @@ enum ApprovalPolicy {
         return ["bash", "shell", "exec", "command", "terminal", "stdin", "pty", "cmd"].contains { name.contains($0) }
     }
 
-    /// Rule 8: no redaction hit, and the detail must fit whole.
+    /// No redaction hit, and the detail must fit whole.
     private static func finish(_ category: ApprovalCategory, _ show: String,
                                _ request: ApprovalRequest, _ paths: ProjectPaths) -> Eligibility {
         let folder = (paths.root as NSString).lastPathComponent
@@ -177,7 +177,7 @@ enum ApprovalPolicy {
         return .eligible(category, show)
     }
 
-    /// Size of the plaintext in 3.4 with its fixed-width fields at their real widths: `rid`
+    /// Size of the encrypted request plaintext with its fixed-width fields at their real widths: `rid`
     /// is 22 base64url characters, `digest` 64 hex, `exp` ten digits, the title at most 40.
     static func detailBytes(_ category: ApprovalCategory, _ show: String,
                             _ request: ApprovalRequest, folder: String) -> Int {
@@ -194,7 +194,7 @@ enum ApprovalPolicy {
     }
 }
 
-// MARK: - Paths (rules 5 and 6)
+// MARK: - Paths
 
 /// The project directory and the tests every path must pass: inside it after symlinks are
 /// resolved, and not protected.
@@ -277,7 +277,7 @@ struct ProjectPaths {
         resolved == root || resolved.hasPrefix(root + "/")
     }
 
-    /// Resolves `raw` against the project and applies rules 5 and 6.
+    /// Resolves `raw` against the project and applies the containment and protected-path checks.
     func check(_ raw: String) -> Verdict {
         guard !raw.hasPrefix("~") || raw == "~" || raw.hasPrefix("~/") else { return .outside }
         let (path, leftSymlink) = ProjectPaths.lexical(raw, base: lexicalRoot, home: home, resolve: resolve)
@@ -327,8 +327,8 @@ enum ProtectedPaths {
     private static let globExamples: [String] =
         Array(directories) + Array(names) + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa"]
 
-    /// True when a Grep `glob` or Glob `pattern` could select a protected name without spelling it
-    /// (rule 6). A glob is refused when it
+    /// True when a Grep `glob` or Glob `pattern` could select a protected name without spelling it.
+    /// A glob is refused when it
     /// - uses `\`, `?` or `[`, or does not brace-expand to at most 64 variants;
     /// - has a segment that starts with `.` and holds `*`, `?`, `[` or `{`, since such a segment
     ///   chooses a hidden name by pattern;
@@ -593,7 +593,7 @@ struct ToolTarget {
     }
 }
 
-// MARK: - Rate limits (rule 9 and the alert limits of 3.8)
+// MARK: - Rate limits
 
 enum RateRefusal: String, Equatable {
     case tooManyPending = "too_many_pending"
@@ -669,7 +669,7 @@ final class RateLimiter: @unchecked Sendable {
         pending = max(0, pending - 1)
     }
 
-    /// The flood cut-out of 3.5: no approvals for `seconds`.
+    /// The flood cut-out: no approvals for `seconds`.
     func blockApprovals(for seconds: TimeInterval) {
         lock.lock(); defer { lock.unlock() }
         blockedUntil = clock.uptime + seconds
@@ -678,7 +678,7 @@ final class RateLimiter: @unchecked Sendable {
     // MARK: alerts
 
     /// Decides one alert. `.send` and `.coalesced` count as a publish. Approval traffic
-    /// skips the per-key and bucket limits (rule 9 bounds it) but counts against the daily cap.
+    /// skips the per-key and bucket limits (the approval limits bound it) but counts against the daily cap.
     func admitAlert(session: String, moment: String, approval: Bool = false) -> AlertDecision {
         lock.lock(); defer { lock.unlock() }
         let now = clock.uptime

@@ -18,7 +18,7 @@ enum KeyAction: Equatable {
     case left, right, space
 }
 
-/// Pure keyboard decisions (plan 3.2). The controller reads keys and rows; this decides.
+/// Pure keyboard decisions. The controller reads keys and rows; this decides.
 enum KeyPolicy {
     static let escape = 53
     static let up = 126

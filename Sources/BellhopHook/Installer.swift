@@ -127,7 +127,7 @@ enum Installer {
         let hooks = settings["hooks"] as? [String: Any] ?? [:]
         // 0.1.0's bare entries, every event of them, still work while this program is there: they
         // count as installed, with a second line saying they are outdated. Anything less than all of
-        // them, or a mix with current entries, is reported by what is current, as before.
+        // them, or a mix with current entries, is reported by what is current.
         let outdated = isOutdated(hooks, among: events)
         let installed = outdated ? events : installedEvents(in: hooks, among: events, exact: true)
         print("Bellhop hooks: \(installed.count)/\(events.count) events installed")

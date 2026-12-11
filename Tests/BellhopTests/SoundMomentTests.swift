@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 /// Hook events in, sounds out: a `SessionStore` feeding an `IslandController` whose player
 /// writes to a recording output. No panel, no audio.
@@ -368,7 +369,7 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
          "tool_input": ["subagent_type": "Explore", "description": "look", "run_in_background": background]]
     }
 
-    // F1: an interrupted foreground subagent
+    // An interrupted foreground subagent
 
     @Test func anInterruptDropsTheForegroundSubagentAndSoundsOnce() {
         var rig = Rig()
@@ -444,7 +445,7 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(rig.controller.ui.mode == .collapsed)
     }
 
-    // F2: only subagents seen through their own hooks hold the phase
+    // Only subagents seen through their own hooks hold the phase
 
     @Test func aSnapshotOnlyTaskShowsButDoesNotHoldOrCount() {
         var rig = Rig()

@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-// Presence and clock for the phone relay (docs/plans/bellhop-phone-relay.md section 3.8 rule 2).
+// Presence and clock for the phone relay (docs/plans/bellhop-phone-relay.md).
 // Public APIs only; no Accessibility or Input Monitoring permission is used.
 
 struct SystemPresence: PresenceSource {

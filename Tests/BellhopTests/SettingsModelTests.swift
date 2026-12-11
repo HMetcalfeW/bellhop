@@ -371,7 +371,7 @@ private final class Rig {
         #expect(rig.model.savedClips().map(\.id) == ["p"])             // found by its artist
         rig.model.setQuery("your file")
         #expect(rig.model.savedClips().map(\.id) == ["f"])
-        rig.model.setQuery("built-in clip")                            // the old tag is no longer shown
+        rig.model.setQuery("built-in clip")                            // the Built-in detail text is not searched
         #expect(rig.model.savedClips().isEmpty)
         rig.model.setQuery("clip t")                                   // the name still matches
         #expect(rig.model.savedClips().map(\.id) == ["t"])

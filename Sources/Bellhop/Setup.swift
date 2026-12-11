@@ -1,8 +1,9 @@
+import BellhopSupport
 import Foundation
 
 // The first-run guide's model: what the island's empty state says while an agent is not connected,
-// and the rules for when it shows. Pure values and functions (docs/plans/bellhop-onboarding.md,
-// section 4). Nothing here draws, runs a command or reads a file; `AgentDetection` reads only
+// and the rules for when it shows. Pure values and functions (docs/plans/bellhop-onboarding.md).
+// Nothing here draws, runs a command or reads a file; `AgentDetection` reads only
 // through closures. The controller feeds `SetupInputs` in, and the view draws the `SetupGuide`.
 
 // MARK: - Actions
@@ -19,7 +20,7 @@ enum SetupAction: Hashable {
     case toggleLogin
 }
 
-/// Why an install did not take, read from its output (4.3's footer table).
+/// Why an install did not take, read from its output.
 enum ConnectFailure: Equatable {
     /// `Could not parse ...`: the file is not valid JSON, so the installer left it alone.
     case invalidFile
@@ -42,7 +43,7 @@ enum ConnectFailure: Equatable {
 // MARK: - Shared hook state and inputs
 
 /// The controller's one copy of the hook state. Settings → Hooks, the right-click menu and the
-/// guide all read it, and one function changes it (section 5).
+/// guide all read it, and one function changes it.
 struct SharedHooks: Equatable {
     var claude: ClaudeHookStatus = .unknown
     var codex: CodexHookState = .unknown
@@ -80,13 +81,13 @@ struct SetupInputs: Equatable {
     var codex: CodexHookState = .unknown
     var running: [HookAgent: HookCommand] = [:]
     var claudeFailure: ConnectFailure?
-    /// The agents detection found on this Mac. A hint, never a gate (A4).
+    /// The agents detection found on this Mac. A hint, never a gate.
     var found: Set<HookAgent> = []
     /// The user has seen a session, or had hooks when Bellhop first launched.
     var setupDone = false
     /// `CodexHooks.defaultHooksURL()` with the home directory written as `~`.
     var codexPath = SetupInputs.defaultCodexPath
-    /// The agents that have sent a live hook event since they were last connected (#38's receipt).
+    /// The agents that have sent a live hook event since they were last connected.
     var received: Set<HookAgent> = []
     /// The Open at Login row; nil leaves it out (it shows only once an agent is connected).
     var login: SetupLogin?
@@ -184,7 +185,6 @@ struct SetupLink: Equatable {
     var action: SetupAction
 }
 
-/// 4.3's first table.
 enum SetupState: Equatable {
     case notConnected, connecting, connectedWaiting, failed
 }
@@ -319,7 +319,7 @@ struct SetupGuide: Equatable {
         }
     }
 
-    /// What a connected row says: the hooks are in and trusted, and #38's receipt says whether an event came.
+    /// What a connected row says: the hooks are in and trusted, and the receipt says whether an event came.
     private static func receipt(_ agent: HookAgent, _ i: SetupInputs) -> String {
         i.received.contains(agent) ? "Receiving events" : "Waiting for the first event…"
     }
@@ -391,26 +391,26 @@ struct SetupGuide: Equatable {
 
 // MARK: - When the guide shows
 
-/// 4.1's table. Each rule is one function, so each has its own test.
+/// Each rule is one function, so each has its own test.
 enum SetupPolicy {
     /// What `setupDone` is at launch. A stored value stands; with none, a hook already present or a
-    /// session restored from the spool means this is an upgrade, which never sees the guide (A8).
+    /// session restored from the spool means this is an upgrade, which never sees the guide.
     static func doneAtFirstLaunch(stored: Bool?, hookPresent: Bool, hasSessions: Bool) -> Bool {
         stored ?? (hookPresent || hasSessions)
     }
 
     /// An empty session list shows the guide until setup is done, and again whenever no hook is
-    /// present (H2).
+    /// present.
     static func showsGuide(done: Bool, hookPresent: Bool) -> Bool {
         !done || !hookPresent
     }
 
-    /// The island opens by itself at launch only while nothing is set up and nothing is happening (H1).
+    /// The island opens by itself at launch only while nothing is set up and nothing is happening.
     static func opensAtLaunch(done: Bool, hookPresent: Bool, hasSessions: Bool) -> Bool {
         !done && !hookPresent && !hasSessions
     }
 
-    /// The first session ever seen peeks once, and only when the island is collapsed (A7).
+    /// The first session ever seen peeks once, and only when the island is collapsed.
     static func peeksFirstSession(done: Bool, collapsed: Bool) -> Bool {
         !done && collapsed
     }
@@ -418,10 +418,10 @@ enum SetupPolicy {
 
 // MARK: - Detection
 
-/// Which agents look installed on this Mac. A hint for the buttons and the lead, never a gate (A4).
+/// Which agents look installed on this Mac. A hint for the buttons and the lead, never a gate.
 enum AgentDetection {
     /// Claude Code: `~/.claude/` or a `claude` executable in the directories `CodexLocator` searches.
-    /// Not `Marks`' icon order, which also matches the Claude desktop app and the editor extension (A5).
+    /// Not `Marks`' icon order, which also matches the Claude desktop app and the editor extension.
     /// Codex: `CodexLocator.resolve` or its home directory (`$CODEX_HOME`, else `~/.codex`).
     static func found(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -447,7 +447,7 @@ enum AgentDetection {
 // MARK: - Links
 
 /// The two README anchors the guide's links open: compile-time constants on `AboutInfo.repositoryURL`,
-/// never a URL from data, so the settings allow-list is not involved (A11).
+/// never a URL from data, so the settings allow-list is not involved.
 enum SetupLinks {
     static let details = URL(string: AboutInfo.repositoryURL.absoluteString + "#what-connect-changes")!
     static let troubleshooting = URL(string: AboutInfo.repositoryURL.absoluteString + "#nothing-showing")!
