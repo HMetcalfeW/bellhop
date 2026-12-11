@@ -250,6 +250,7 @@ struct AgentSession: Identifiable, Equatable {
     /// The end of the last assistant message, for the turn summary. In memory only.
     private(set) var lastMessageTail: LastMessageTail?
     private var summaryEntry: AttentionSummary?
+    private var turnSummaryEntry: TurnSummary?
     var branch: String?
     var checkout: Git.Checkout?
     /// The branch the transcript or Codex's database recorded; shown only when the checkout cannot be read.
@@ -1373,6 +1374,12 @@ private struct AttentionSummary: Equatable {
     let matching: Attention
 }
 
+/// A model's one-line summary of a finished turn's last message, tied to the tail it was written for.
+private struct TurnSummary: Equatable {
+    let text: String
+    let matching: LastMessageTail
+}
+
 extension AgentSession {
     /// The summary for the attention shown now; nil once the attention has changed or been answered.
     var attentionSummary: String? {
@@ -1388,9 +1395,24 @@ extension AgentSession {
         return true
     }
 
+    /// The summary of the last message, while the session is still waiting on it and that message stands.
+    var turnSummary: String? {
+        guard phase == .yourTurn, let entry = turnSummaryEntry, entry.matching == lastMessageTail else { return nil }
+        return entry.text
+    }
+
+    /// Applies only while the session is finished and its last message is still `matching`; true when kept.
+    @discardableResult
+    mutating func setTurnSummary(_ text: String, matching: LastMessageTail) -> Bool {
+        guard !text.isEmpty, phase == .yourTurn, lastMessageTail == matching else { return false }
+        turnSummaryEntry = TurnSummary(text: text, matching: matching)
+        return true
+    }
+
     mutating func clearSmartText() {
         smartTitle = nil
         summaryEntry = nil
+        turnSummaryEntry = nil
     }
 }
 
