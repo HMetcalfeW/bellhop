@@ -21,7 +21,7 @@ struct ClickInput {
 }
 
 enum InteractionPolicy {
-    /// Opening is idempotent and nothing inside the island closes it (plan 3.2).
+    /// Opening is idempotent and nothing inside the island closes it.
     static func click(_ i: ClickInput) -> ClickAction {
         if i.shown == .collapsed { return .expand }
         guard let target = i.target else { return .none }

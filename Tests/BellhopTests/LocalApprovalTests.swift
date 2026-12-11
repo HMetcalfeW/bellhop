@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// WP-A1 of docs/plans/bellhop-notch-approvals.md: what a request shows, which requests are offered,
+// Local approval cards (docs/plans/bellhop-notch-approvals.md): what a request shows, which requests are offered,
 // when a decision counts and how the queues sit. Pure: no files, no sockets, no clock, no real home.
 
 private typealias Run = ApprovalDetail.Run
@@ -327,7 +327,7 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
         #expect(read("e\u{301}a\u{302}").rows == [[.text("e\u{301}a\u{302}")]])
     }
 
-    // F4: only marks directly below (220) or above (230) their letter.
+    // Only marks directly below (220) or above (230) their letter.
     @Test("an enclosing, overlay or syllable-moving mark is an escape", arguments: [0x20DD, 0x0338, 0x0337, 0x0E33, 0x0EB3, 0x093E, 0x0489, 0x20E3])
     func oddMarksAreEscapes(_ v: Int) {
         #expect(read("e" + scalar(UInt32(v))).rows == [[.text("e"), .escape(UInt32(v))]])
@@ -955,7 +955,7 @@ private func scalar(_ value: UInt32) -> String { String(Unicode.Scalar(value)!) 
     }
 }
 
-// MARK: - Look-alikes (F1)
+// MARK: - Look-alikes
 
 /// ICU's confusable skeleton, asked for independently of the code under test.
 private enum Probe {
@@ -981,7 +981,7 @@ private enum Probe {
 }
 
 @Suite struct LocalApprovalLookAlikeTests {
-    /// The review's list: quotes, bars, colons, dots, slashes, a zero.
+    /// Quotes, bars, colons, dots, slashes, a zero.
     static let reviewed: [Int] = [0x2BC, 0x2EE, 0xA78C, 0xA78B, 0x1C0, 0x16C1, 0x2D4F, 0x1C3, 0x2D0, 0xA4FD,
                                   0xA4F8, 0x30FC, 0x30CE, 0x966]
 
@@ -1110,7 +1110,7 @@ private enum Probe {
     }
 }
 
-// MARK: - Wrapped is not a newline (F2)
+// MARK: - Wrapped is not a newline
 
 @Suite struct LocalApprovalContinuationTests {
     private let cell = ApprovalDetail.width(of: [.text("M")])
@@ -1160,7 +1160,7 @@ private enum Probe {
     }
 }
 
-// MARK: - Blank at the end of a line (F5)
+// MARK: - Blank at the end of a line
 
 @Suite struct LocalApprovalTrailingSpaceTests {
     @Test func aDirectoryEndingInASpaceShowsIt() {
@@ -1189,7 +1189,7 @@ private enum Probe {
     }
 }
 
-// MARK: - Only some scripts are drawn (R1)
+// MARK: - Only some scripts are drawn
 
 @Suite struct LocalApprovalScriptTests {
     /// Canadian Syllabics and the Ogham and Lisu signs that read as quotes, slashes, bars and plus.

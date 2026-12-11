@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Plan 6.5.1: the pending table, pure, with a test clock and a test phone.
+// The pending table, pure, with a test clock and a test phone.
 
 private let ridA = RelayVectors.rid
 private let ridB = "BBBBBBBBBBBBBBBBBBBBBB"

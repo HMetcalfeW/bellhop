@@ -3,9 +3,9 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// The hook end to end (docs/plans/bellhop-phone-relay.md 6.5.5). The real `bellhop-hook await`
+// The hook end to end (docs/plans/bellhop-phone-relay.md). The real `bellhop-hook await`
 // runs against a real `DecisionServer` built by the function the app uses (`makeApprovalPath`),
-// driven by the R6b fixtures: a fake relay transport and a fake phone. The hook's own peer checks
+// driven by the approval fixtures: a fake relay transport and a fake phone. The hook's own peer checks
 // all run for real (audit token, executable path, sole-holder scan), with `BELLHOP_APP_PATH`
 // naming this test process, which is the one holding the listener.
 //

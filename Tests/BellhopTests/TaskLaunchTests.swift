@@ -55,6 +55,8 @@ import Testing
         #expect(try String(contentsOf: receipt, encoding: .utf8) == "started")
         #expect(TaskLaunch.takeReceipt(for: id, in: launch) == .started)
         TaskLaunch.acknowledge(.started, for: id, in: launch)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path) == ["\(id.uuidString).exit"])
+        TaskLaunch.discard(id, in: launch)
         #expect(try FileManager.default.contentsOfDirectory(atPath: launch.path).isEmpty)
     }
 
@@ -88,13 +90,15 @@ import Testing
         let launch = dir.appendingPathComponent("launch")
         let spec = TaskLaunch(harness: .codex, cwd: dir.path, prompt: "hello")
         var finished = false
+        let clock = LaunchClock()
         let message: String? = await withCheckedContinuation { done in
-            start(spec, in: launch) { id, deliveryFinished in
+            start(spec, in: launch, clock: clock) { id, deliveryFinished in
                 deliveryFinished(0, "")
                 DispatchQueue.main.async {
                     #expect(!finished)
                     #expect((try? TaskLaunch.consume(id, in: launch)) == spec)
                     TaskLaunch.acknowledge(.started, for: id, in: launch)
+                    clock.passSettleWindow(for: id, in: launch)
                 }
             } completion: { message in
                 finished = true
@@ -146,7 +150,7 @@ import Testing
         let launch = dir.appendingPathComponent("launch")
         let spec = TaskLaunch(harness: .claude, cwd: dir.path, prompt: "hello")
         var request: UUID?
-        let clock = ManualClock()
+        let clock = LaunchClock()
         let message: String? = await withCheckedContinuation { done in
             start(spec, in: launch, clock: clock) { id, _ in
                 request = id
@@ -167,11 +171,13 @@ import Testing
         let launch = dir.appendingPathComponent("launch")
         let spec = TaskLaunch(harness: .claude, cwd: dir.path, prompt: "hello")
         // The clock stands still, so a 10 ms timeout cannot pass while the receipt is on its way.
+        let clock = LaunchClock()
         let message: String? = await withCheckedContinuation { done in
-            start(spec, in: launch, timeout: 0.01) { id, _ in
+            start(spec, in: launch, timeout: 0.01, clock: clock) { id, _ in
                 _ = try? TaskLaunch.consume(id, in: launch)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     TaskLaunch.acknowledge(.started, for: id, in: launch)
+                    clock.passSettleWindow(for: id, in: launch)
                 }
             } completion: { done.resume(returning: $0) }
         }
@@ -320,15 +326,8 @@ import Testing
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions]) as? Int
     }
 
-    /// A clock a test moves by hand. Frozen, a launch never times out however loaded the machine is.
-    private final class ManualClock: @unchecked Sendable {
-        private(set) var date = Date(timeIntervalSince1970: 1_000_000)
-        func advance(_ seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
-        var now: () -> Date { { [self] in date } }
-    }
-
     private func start(_ spec: TaskLaunch, in directory: URL, timeout: TimeInterval = 2,
-                       clock: ManualClock = ManualClock(),
+                       clock: LaunchClock = LaunchClock(),
                        deliver: (UUID, @escaping (Int32, String) -> Void) -> Void,
                        completion: @escaping (String?) -> Void) {
         TaskLauncher.start(spec, hook: URL(fileURLWithPath: "/usr/bin/true"), directory: directory, timeout: timeout,

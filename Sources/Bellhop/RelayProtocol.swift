@@ -1,19 +1,19 @@
 import CryptoKit
 import Foundation
 
-// Phone relay message types, strict parsers and the pure reply verifier
-// (plan sections 3.1, 3.4 and 3.5). Everything here treats relay bytes as hostile: sizes are
-// capped before parsing, objects must carry exactly the expected fields, and nothing is lenient.
+// Phone relay message types, strict parsers and the pure reply verifier. Everything here treats
+// relay bytes as hostile: sizes are capped before parsing, objects must carry exactly the expected
+// fields, and nothing is lenient.
 
 // MARK: - Config (the Keychain item's JSON)
 
-/// The pairing record plus every relay setting (plan 3.1). Missing keys decode to the defaults,
+/// The pairing record plus every relay setting. Missing keys decode to the defaults,
 /// so an older stored record keeps working after a new setting is added.
 struct RelayConfig: Codable, Equatable {
     static let defaultServer = "https://ntfy.sh"
     static let defaultPageURL = "https://hmetcalfew.github.io/bellhop/remote/"
     /// Categories that are on until the user switches them off; net is off. There is no shell
-    /// category: shell commands are never approved remotely (plan 3.8 rule 7). A stored record may
+    /// category: shell commands are never approved remotely. A stored record may
     /// still carry a `shell` key; it decodes, and nothing reads it.
     static let defaultCategories: [String: Bool] = ["edit": true, "read": true, "net": false]
 
@@ -106,7 +106,7 @@ enum NtfyLine {
     }
 }
 
-// MARK: - Alert (clear text; plan 3.4)
+// MARK: - Alert (clear text)
 
 struct AlertMessage: Equatable {
     enum Kind: Equatable { case needsYou, finished, error, needsYouAtMac, coalesced(Int) }
@@ -149,7 +149,7 @@ struct AlertMessage: Equatable {
     }
 }
 
-// MARK: - Request detail (encrypted; plan 3.4)
+// MARK: - Request detail (encrypted)
 
 struct RequestDetail: Codable, Equatable {
     static let maxPlaintext = 2600
@@ -210,7 +210,7 @@ struct RequestDetail: Codable, Equatable {
     }
 }
 
-// MARK: - Pairing messages (plan 3.3 steps 3 and 4)
+// MARK: - Pairing messages
 
 /// What the phone's hello carries: its public key and a fresh 32-byte nonce.
 struct HelloContents: Equatable {
@@ -226,7 +226,7 @@ struct Hello: Codable, Equatable {
 
     private struct Inner: Codable { let pub: String; let n: String }
 
-    /// What the page sends; used by tests and by the Mac when simulating a phone.
+    /// What the page sends; the Mac only builds one in tests, to stand in for a phone.
     static func make(pid: String, phonePublicKey: Data, pairingNonce: Data, keys: RelayKeys,
                      nonce: AES.GCM.Nonce? = nil) throws -> Hello {
         let inner = try StrictJSON.encode(Inner(pub: Base64URL.encode(phonePublicKey),
@@ -288,7 +288,7 @@ enum PairingHandshake {
     }
 }
 
-// MARK: - Ack (Mac to page; plan 3.5)
+// MARK: - Ack (Mac to page)
 
 struct Ack: Codable, Equatable {
     enum Outcome: String { case applied, late, rejected }
@@ -317,7 +317,7 @@ struct Ack: Codable, Equatable {
     }
 }
 
-// MARK: - Reply (page to Mac; plan 3.5)
+// MARK: - Reply (page to Mac)
 
 struct Reply: Codable, Equatable {
     var v = 1
@@ -343,7 +343,7 @@ struct Reply: Codable, Equatable {
     }
 }
 
-// MARK: - Verification (plan 3.5 steps 1-5)
+// MARK: - Verification
 
 enum ReplyDecision: String, Equatable { case allow, deny }
 
@@ -371,8 +371,8 @@ struct PendingRequest: Equatable {
 }
 
 enum ReplyVerifier {
-    /// Steps 1-5, in order; the first failure wins. Pure: it never changes `pending`. The caller
-    /// marks the entry `consumed` before answering the waiter and owns step 6 (`cancelled`).
+    /// The checks run in the order of the guards below; the first failure wins. Pure: it never changes
+    /// `pending`. The caller marks the entry `consumed` before answering the waiter and owns `cancelled`.
     /// `clock` is only read for `uptime`, because the phone's clock is never trusted.
     static func check(line: Data, pending: [String: PendingRequest], config: RelayConfig,
                       clock: RelayClock) -> ReplyCheck {

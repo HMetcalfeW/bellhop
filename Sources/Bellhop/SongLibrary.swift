@@ -4,7 +4,7 @@ struct LibrarySong: Identifiable, Equatable {
     let id: String; let title: String; let artist: String
     let album: String?; let durationMs: Int?; let isrc: String?
     /// A DRM-free audio file on this Mac, when the library has one. It is preferred over the
-    /// catalog preview (Hunter's decision); a remote library leaves it nil.
+    /// catalog preview; a remote library leaves it nil.
     var fileURL: URL? = nil
 }
 

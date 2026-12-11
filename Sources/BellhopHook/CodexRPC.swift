@@ -41,6 +41,7 @@ enum CodexRPCError: Error, CustomStringConvertible {
     case malformed(String)
     case backup
     case notTrusted
+    case tooLarge
 
     var description: String {
         switch self {
@@ -51,6 +52,7 @@ enum CodexRPCError: Error, CustomStringConvertible {
         case .malformed(let m): return "unexpected reply: \(m)"
         case .backup: return "could not back up config.toml"
         case .notTrusted: return "hooks are still untrusted after the trust write"
+        case .tooLarge: return "codex app-server reply is over \(CodexRPC.replyCap) bytes"
         }
     }
 }
@@ -61,11 +63,15 @@ enum CodexRPCError: Error, CustomStringConvertible {
 final class CodexRPC {
     static let perCall: TimeInterval = 10
     static let overall: TimeInterval = 20
+    /// The most one call may take in from the child, and the most an unfinished line may hold. A child
+    /// that floods stdout is stopped here instead of growing the buffer until the deadline.
+    static let replyCap = 2 * 1024 * 1024
 
     private let process = Process()
     private let toChild = Pipe()
     private let fromChild = Pipe()
     private var buffer = Data()
+    private var receivedThisCall = 0
     private var nextID = 0
     private let hardDeadline: Date
 
@@ -128,7 +134,9 @@ final class CodexRPC {
             let n = read(fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { throw CodexRPCError.closed }
+            receivedThisCall += n
             buffer.append(contentsOf: chunk[0..<n])
+            if receivedThisCall > Self.replyCap || buffer.count > Self.replyCap { throw CodexRPCError.tooLarge }
         }
     }
 
@@ -136,6 +144,7 @@ final class CodexRPC {
     func call(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
         let id = nextID
         nextID += 1
+        receivedThisCall = 0
         try send(["id": id, "method": method, "params": params])
         let deadline = min(Date().addingTimeInterval(Self.perCall), hardDeadline)
         while true {
@@ -175,7 +184,34 @@ final class CodexRPC {
         }
     }
 
+    /// Every model `model/list` returns for the signed-in account, following `nextCursor`. Hidden
+    /// models are not asked for. A server that keeps paging past `maxModelPages` is malformed.
+    static let maxModelPages = 10
+
+    func listModels() throws -> [[String: Any]] {
+        var models: [[String: Any]] = []
+        var cursor: String?
+        for _ in 0..<Self.maxModelPages {
+            var params: [String: Any] = ["limit": 100, "includeHidden": false]
+            if let cursor { params["cursor"] = cursor }
+            let result = try call("model/list", params)
+            guard let page = result["data"] as? [[String: Any]] else { throw CodexRPCError.malformed("model/list") }
+            models += page
+            guard let next = result["nextCursor"] as? String, !next.isEmpty else { return models }
+            cursor = next
+        }
+        throw CodexRPCError.malformed("model/list paged past \(Self.maxModelPages) pages")
+    }
+
     // MARK: Whole operations
+
+    /// The account's models, within `overall` seconds for the whole exchange.
+    static func modelList(codex: URL, home: URL, overall: TimeInterval) throws -> [[String: Any]] {
+        let rpc = try CodexRPC(codex: codex, home: home, overall: overall)
+        defer { rpc.close() }
+        try rpc.handshake()
+        return try rpc.listModels()
+    }
 
     /// Bellhop's hooks as Codex sees them, with their trust status (`bare`: the 0.1.0 form instead).
     static func ourHooks(codex: URL, home: URL, bare: Bool = false) throws -> [CodexHook] {

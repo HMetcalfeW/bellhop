@@ -3,7 +3,7 @@ import CoreText
 import Foundation
 
 // What a local approval card shows and when a decision counts
-// (docs/plans/bellhop-notch-approvals.md 5.3, 5.4 and 5.5 rules 2 to 5; WP-A1).
+// (docs/plans/bellhop-notch-approvals.md).
 //
 // Pure: no I/O, no `UserDefaults`, no view. The one system call is Core Text measuring text in
 // `ApprovalDetail.font`. The safety rule of the whole file: when anything is unsure, the request
@@ -12,7 +12,7 @@ import Foundation
 // MARK: - What a request shows
 
 /// Everything on the card that says what is being allowed, built from the waiter's own request
-/// line and nothing else (plan L5). Only an allowlist of characters is drawn as itself; every other
+/// line and nothing else. Only an allowlist of characters is drawn as itself; every other
 /// scalar is an escape that the view draws as a chip. Every row is wrapped by its measured width
 /// in `font` and is forced left to right, in the measurement and in the view.
 struct ApprovalDetail: Equatable {
@@ -223,10 +223,10 @@ struct ApprovalDetail: Equatable {
 
     // MARK: The allowlist
 
-    /// Drawn as itself: printable ASCII (rule 1), or a letter or decimal digit that is left to
-    /// right and not default-ignorable (rule 2). Rule 2 is narrower than the plan in one way: only
-    /// the Basic Multilingual Plane, so rare scripts and symbols in the other planes (cuneiform,
-    /// emoji, mathematical alphabets) are escapes and a request using them can be denied or
+    /// Drawn as itself: printable ASCII, or a letter or decimal digit that is left to
+    /// right and not default-ignorable. That second case is limited to the Basic Multilingual
+    /// Plane, so rare scripts and symbols in the other planes (cuneiform, emoji, mathematical
+    /// alphabets) are escapes and a request using them can be denied or
     /// answered in the terminal, not allowed from the island.
     static func isDrawnAsItself(_ s: Unicode.Scalar) -> Bool {
         if (0x20...0x7E).contains(s.value) { return true }
@@ -284,7 +284,7 @@ struct ApprovalDetail: Equatable {
         }
     }
 
-    /// Rule 3: a nonspacing mark that sits directly below or above its letter (combining class 220
+    /// A nonspacing mark that sits directly below or above its letter (combining class 220
     /// or 230). Enclosing and overlay marks, and marks that rearrange a syllable (U+0E33, U+0EB3),
     /// are escapes.
     private static func isDrawableMark(_ s: Unicode.Scalar) -> Bool {
@@ -670,15 +670,15 @@ struct LocalRequest: Identifiable, Equatable {
     var canAllow: Bool { detail.complete }
 }
 
-// MARK: - Which requests are offered (5.3 rules 2 to 4)
+// MARK: - Which requests are offered
 
 enum LocalApprovalRules {
     /// Tools the island never offers: their answer is not an allow or a deny.
     static let excludedTools: Set<String> = ["AskUserQuestion", "ExitPlanMode"]
     static let sessionCap = 4
 
-    /// The audit reason a request is not offered, or nil when it is. Rule 1 (the switch for the
-    /// agent) is the caller's.
+    /// The audit reason a request is not offered, or nil when it is. The per-agent switch is
+    /// the caller's check.
     static func refusal(tool: String, sessionKnown: Bool, waitingInSession: Int) -> String? {
         if !sessionKnown { return "local_unknown_session" }
         if excludedTools.contains(where: { $0.lowercased() == tool.lowercased() }) { return "local_interaction_tool" }
@@ -687,15 +687,15 @@ enum LocalApprovalRules {
     }
 }
 
-// MARK: - When a decision counts (5.5 rules 2 to 5)
+// MARK: - When a decision counts
 
 enum ApprovalInput: Equatable {
     case buttonClick, chord, accessibilityPress
 }
 
 /// Whether a decision for one request is allowed now. Pure: the controller feeds it events with
-/// the time, and never island coordinates. Rule 1 (the island is the user's) and the click count
-/// are the controller's checks; this answers rules 2 to 5.
+/// the time, and never island coordinates. Whether the island is the user's and the click count
+/// are the controller's checks; this answers the rest.
 struct ApprovalArming: Equatable {
     /// How long a request is on screen, with its buttons in the same place, before it can be answered.
     static let delay: TimeInterval = 1.0
@@ -776,7 +776,7 @@ struct ApprovalArming: Equatable {
     }
 }
 
-// MARK: - One queue per session (5.4)
+// MARK: - One queue per session
 
 /// One card is open at a time, the oldest request of one session. Every other session with a
 /// request waiting is a stub, shown oldest first.

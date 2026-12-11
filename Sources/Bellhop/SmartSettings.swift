@@ -1,6 +1,6 @@
 import Foundation
 
-// Smart Titles settings as data (docs/plans/bellhop-smart-titles.md section 5): the provider, the
+// Smart Titles settings as data (docs/plans/bellhop-smart-titles.md): the provider, the
 // model table and its cost line, the key and model-id checks, the stored preferences, the state
 // the pages draw and every string on them. No views, and no shared defaults object: the defaults
 // are injected, so a test never touches the owner's settings.
@@ -24,7 +24,7 @@ struct SmartBuiltInModel: Equatable {
 
 enum SmartModels {
     static let defaultID = ClaudeAPI.defaultModel
-    /// A typical title request: 650 tokens in, 80 out (plan section 11).
+    /// A typical title request: 650 tokens in, 80 out.
     static let typicalInputTokens = 650.0
     static let typicalOutputTokens = 80.0
 
