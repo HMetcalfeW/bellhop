@@ -418,9 +418,9 @@ protocol SongLibrary: AnyObject {
 
 The picker's tabs are `Built-in`, `My files`, one tab per registered `SongLibrary`, then
 `Search`. Libraries are registered in exactly one place, `SettingsServices.libraries()` (3.10).
-The protocol already carries what a remote library needs (a blocked state with an action that
-may take text, paging by cursor, a secondary action), because the lead requires that Spotify
-later adds files and one registration line and edits nothing else.
+The protocol keeps the page cursor, the ISRC field and the action shapes, but the UI and model
+paths for paging, text prompts, the secondary link and ISRC lookup were removed because no
+library used them; Spotify would rebuild them.
 
 **Apple Music** (`MusicLibrary`, id `appleMusic`, title "Apple Music"):
 
@@ -1026,10 +1026,10 @@ Nothing here is in a day-1 package or gate. The user's setup steps are in `docs/
 **What it is.** A second library tab. The user browses liked songs and playlists; picking a song
 runs the same match -> preview -> clip editor path as Apple Music. Spotify never supplies audio.
 
-**Fits day 1 through one line.** New files only, plus `SpotifyLibrary` appended in
-`SettingsServices.libraries()`. `SongLibrary` already has the blocked state with a text action
-(the client ID), paging by cursor ("Load more"), and a secondary action ("Disconnect");
-`LibrarySong.isrc` and `PreviewMatcher`'s ISRC path already exist.
+**Registration is one line.** `SpotifyLibrary` is appended in `SettingsServices.libraries()`.
+`SongLibrary` keeps the page cursor, `LibrarySong.isrc` and the action shapes, but the UI and
+model paths for the text action (the client ID), paging ("Load more"), the secondary action
+("Disconnect") and `PreviewMatcher`'s ISRC lookup were removed; Spotify rebuilds them.
 
 **Packages (two builders in parallel, then the one-line registration and README):**
 
