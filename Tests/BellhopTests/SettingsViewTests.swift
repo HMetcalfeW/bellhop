@@ -84,11 +84,11 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
     case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .librarySong,
-         .libraryAction, .searchResult:
+         .libraryAction, .searchResult, .smart(.chooseModel):
         true
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .submitSearch, .openStore, .playDraft, .saveDraft,
-         .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+         .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
          .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
         false
