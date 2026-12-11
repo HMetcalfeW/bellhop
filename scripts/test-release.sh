@@ -762,7 +762,7 @@ new_case early-notes-collision
 mkdir -p "$(dirname "$archive")"
 printf 'existing notes\n' > "$(dirname "$archive")/Bellhop-1.2.3-45-notes.md"
 expect_failure 'Release path already exists:' 1.2.3 45
-[ ! -s "$fixture/trace" ] || fail 'notes collision reached build or signing tools'
+[ ! -s "$case_dir/trace" ] || fail 'notes collision reached build or signing tools'
 assert_release_entries 1
 
 new_case late-file

@@ -15,15 +15,37 @@ scripts/assemble-app.sh "$BIN" "$APP"
 SIGN_NAME="Bellhop Local Signing"
 SIGN_KC="${BELLHOP_SIGN_KEYCHAIN:-$HOME/Library/Keychains/bellhop-signing.keychain-db}"
 [ -f "$SIGN_KC" ] && security unlock-keychain -p "${BELLHOP_SIGN_PW:-bellhop}" "$SIGN_KC" 2>/dev/null || true
-if security find-identity -v -p codesigning | grep -Fq "\"$SIGN_NAME\""; then
+ids="$(security find-identity -v -p codesigning || true)"
+if grep -Fq "\"$SIGN_NAME\"" <<<"$ids"; then
   SIGN="$SIGN_NAME"; echo "Signing with '$SIGN_NAME'"
 else
   SIGN="-"; echo "Signing ad-hoc (run scripts/make-signing-identity.sh for a stable identity)"
 fi
-# Only the hook and the app are signed here. SwiftPM put Sparkle.framework in the bin directory with
-# its own valid ad-hoc signature, and without the hardened runtime nothing requires a matching team.
-codesign --force --sign "$SIGN" --identifier dev.bellhop.hook "$APP/Contents/MacOS/bellhop-hook"
-codesign --force --sign "$SIGN" --identifier dev.bellhop.app "$APP"
+# The hardened runtime (as in scripts/release.sh, minus --timestamp, which needs Apple's server)
+# stops other processes from injecting code into the app and acting with its permissions. The
+# entitlement lets the app drive the terminal with Apple Events (tab focus, resume and launch scripts).
+#
+# Sparkle.framework came from SwiftPM with its own ad-hoc signature. Library validation, which the
+# hardened runtime turns on, loads it only if it is signed by the same identity as the app, so it is
+# re-signed here, inside out and never with --deep (Sparkle's documented order, as in scripts/release.sh).
+# Each part keeps its own identifier; Downloader.xpc keeps the entitlements it ships with.
+sparkle_dir="$APP/Contents/Frameworks/Sparkle.framework"
+sparkle_parts=(
+  "$sparkle_dir/Versions/B/XPCServices/Installer.xpc"
+  "$sparkle_dir/Versions/B/XPCServices/Downloader.xpc"
+  "$sparkle_dir/Versions/B/Autoupdate"
+  "$sparkle_dir/Versions/B/Updater.app"
+  "$sparkle_dir"
+)
+for part in "${sparkle_parts[@]}"; do
+  preserve=()
+  [ "$part" = "$sparkle_dir/Versions/B/XPCServices/Downloader.xpc" ] && preserve=(--preserve-metadata=entitlements)
+  codesign --force --sign "$SIGN" --options runtime ${preserve[@]+"${preserve[@]}"} "$part"
+done
+codesign --force --sign "$SIGN" --identifier dev.bellhop.hook --options runtime \
+  "$APP/Contents/MacOS/bellhop-hook"
+codesign --force --sign "$SIGN" --identifier dev.bellhop.app --options runtime \
+  --entitlements Resources/Release.entitlements "$APP"
 echo "Built $APP"
 
 if [ "${1:-}" = "install" ]; then

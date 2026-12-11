@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // 2026-12-05 13:51:06 local time, give or take: the creation time inside this id.
 private let threadB = "01a2478b-af54-78d1-930f-225066fef282"
