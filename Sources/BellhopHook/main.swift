@@ -110,6 +110,10 @@ if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = In
     agentPid = p  // used by scripts/demo.sh
 }
 
+// When that process started: a pid alone is reused, so Bellhop compares this before it trusts the
+// pid is still the same session. Read for the pid actually reported, override included.
+let agentStarted = agentPid > 0 ? ProcessTree.entry(of: agentPid)?.started : nil
+
 var tty = ""
 if let p = agent, p.tdev != -1, let name = devname(p.tdev, S_IFCHR) {
     let s = String(cString: name)
@@ -134,6 +138,7 @@ var envelope: [String: Any] = [
     "env": env,
     "event": payload,
 ]
+if let agentStarted { envelope["pid_started"] = agentStarted }
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
 guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
 

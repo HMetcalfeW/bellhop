@@ -82,6 +82,19 @@ final class SessionStore {
     @ObservationIgnored private var tuiSwept: Set<String> = []
     /// Per pinned session: consecutive sweeps that found its process gone.
     @ObservationIgnored private var tuiMisses: [String: Int] = [:]
+    /// Per unpinned Codex session, the one TUI that was alone in its directory the first time a
+    /// sweep looked. Only that TUI may later stand in for it by the lone-TUI guess (`jumpHints`).
+    @ObservationIgnored private var tuiLone: [String: CodexTerminals.Identity] = [:]
+    /// Per Codex thread, the TUI its own evidence named at the last sweep (`Sweep.supersessionTUI`).
+    @ObservationIgnored private var tuiEvidence: [String: CodexTerminals.Identity] = [:]
+    /// Per Claude session, when its pid's process started, as the hook reported it. A pid alone is
+    /// reused; a live pid with another start time is another process (`Liveness.isGone`).
+    @ObservationIgnored private var pidStarts: [String: Double] = [:]
+    /// Claude sessions the user removed whose process was still running at the time. Recent must not
+    /// offer them: resuming would start a second `claude --resume` on a session that is open.
+    /// Observed, because the history list reads it (`HistoryStore.hide`).
+    private(set) var runningDismissed: Set<String> = []
+    @ObservationIgnored private var dismissedProcess: [String: (pid: Int32, started: Double?)] = [:]
     @ObservationIgnored private var sweeping = false
     /// What the Codex TUI check reads; tests replace it.
     @ObservationIgnored var codexSources: CodexTerminals.Sources = .live
@@ -159,6 +172,8 @@ final class SessionStore {
             endedSessions[id] = EndedSession(at: ts, suspended: suspended,
                                             suspendedUntil: clock().addingTimeInterval(EndedSession.attentionLifetime))
             dismissed.remove(id)
+            runningDismissed.remove(id)
+            dismissedProcess[id] = nil
             remove(id)
             if !replay { recordHookReceipt(envelope) }
             return
@@ -170,6 +185,8 @@ final class SessionStore {
                 return
             }
             dismissed.remove(id)
+            runningDismissed.remove(id)
+            dismissedProcess[id] = nil
         }
 
         let isNew = sessions[id] == nil
@@ -197,7 +214,11 @@ final class SessionStore {
             if real || !s.tuiBound { s.tty = hookTTY }
             if real { s.tuiBound = false }
         }
-        if !s.tuiBound, let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 { s.pid = pid }
+        if !s.tuiBound, let pid = (envelope["pid"] as? NSNumber)?.int32Value, pid > 0 {
+            s.pid = pid
+            // Older hooks send no start time; such a pid is judged by existing alone, as before.
+            pidStarts[id] = (envelope["pid_started"] as? NSNumber)?.doubleValue
+        }
         if let env = envelope["env"] as? [String: String], !env.isEmpty { s.env = env }
         if let agent = envelope["agent"] as? String { s.agent = agent }
 
@@ -503,8 +524,13 @@ final class SessionStore {
 
     /// The user removes a session. It stays hidden, whatever else it reports, until it is used again.
     func dismiss(_ id: String) {
-        guard sessions[id] != nil else { return }
+        guard let session = sessions[id] else { return }
         dismissed.insert(id)
+        // Its process was alive when it was last pruned; `prune` lets it go once that ends.
+        if session.agent == "claude", session.pid > 0 {
+            runningDismissed.insert(id)
+            dismissedProcess[id] = (session.pid, pidStarts[id])
+        }
         remove(id)
     }
 
@@ -565,6 +591,14 @@ final class SessionStore {
             }
             tuiSwept.insert(id)
             if let creator = swept.creators[id] { tuiCreators[id] = creator }
+            // A TUI that started after the thread went quiet cannot be the thread's own, so it is
+            // never recorded as its lone TUI: after a restart the thread's own TUI may be gone and
+            // only a stranger left.
+            if tuiLone[id] == nil, let lone = swept.loneTUI[id],
+               lone.started <= s.updatedAt.addingTimeInterval(CodexTerminals.startSlack) {
+                tuiLone[id] = lone
+            }
+            tuiEvidence[id] = swept.supersessionTUI[id]
             switch verdict {
             case .matched(let identity, let exact):
                 tuiPins[id] = identity
@@ -698,13 +732,24 @@ final class SessionStore {
     /// shells whose process is gone, find ones no hook announced, then expire silent subagents
     /// and stale shell holds. `descendants` lists the processes under a pid.
     func prune(now: Date = Date(), alive: (Int32) -> Bool = Liveness.processExists,
-               descendants: (Int32) -> [ProcessTree.Descendant] = ProcessTree.descendantProcesses) {
+               descendants: (Int32) -> [ProcessTree.Descendant] = ProcessTree.descendantProcesses,
+               startOf: (Int32) -> Double? = Liveness.processStart) {
         endedSessions = endedSessions.filter { now.timeIntervalSince($0.value.at) <= Liveness.idleExpiry }
         for id in endedSessions.keys where endedSessions[id]?.suspended != nil {
             if let expires = endedSessions[id]?.suspendedUntil, now >= expires { endedSessions[id]?.suspended = nil }
         }
-        for (id, s) in sessions where Liveness.isGone(s, restored: restored.contains(id), now: now, alive: alive) {
+        for (id, s) in sessions where Liveness.isGone(s, restored: restored.contains(id), now: now, alive: alive,
+                                                       started: pidStarts[id], startOf: startOf) {
             remove(id)
+        }
+        // A dismissed session's process is gone: its transcript is history again.
+        let finished = runningDismissed.filter { id in
+            guard let process = dismissedProcess[id] else { return true }
+            return !Liveness.isSameProcess(pid: process.pid, started: process.started, alive: alive, startOf: startOf)
+        }
+        if !finished.isEmpty {
+            runningDismissed.subtract(finished)
+            for id in finished { dismissedProcess[id] = nil }
         }
         for (id, s) in sessions { checkShells(id, s, now: now, descendants: descendants) }
         expireSubagents(now: now)
@@ -773,6 +818,35 @@ final class SessionStore {
         }
     }
 
+    /// What routing a click to a Codex thread needs from the store beyond the process table: which
+    /// TUIs have moved on to a newer thread, and which one TUI could stand in for this thread by
+    /// the lone-TUI guess (see `CodexTerminals.JumpHints`). `activeAt` is the thread's last event,
+    /// which a row has and a Recent entry brings as its `lastActive`.
+    func jumpHints(forThread id: String, activeAt: Date) -> CodexTerminals.JumpHints {
+        let key = id.lowercased()
+        var hints = CodexTerminals.JumpHints()
+        for (otherID, other) in sessions where otherID.lowercased() != key {
+            if let pin = tuiPins[otherID] { hints.occupied.insert(pin) }
+            guard other.updatedAt > activeAt else { continue }
+            if let pin = tuiPins[otherID] { hints.movedOn.insert(pin) }
+            // A thread made in a TUI after that TUI started: its evidence names the TUI it was made in.
+            if let named = tuiEvidence[otherID], let made = CodexTerminals.creationTime(ofThread: otherID),
+               made > named.started, Liveness.isInteractiveCLIThread(other) {
+                hints.movedOn.insert(named)
+            }
+        }
+        // Only once a sweep has judged the thread: before that nothing says which TUI is its own.
+        if let row = sessions[id], Liveness.tracksTUI(row), tuiPins[id] == nil, tuiSwept.contains(id) {
+            hints.restrictLone = true
+            hints.loneTUI = tuiLone[id]
+        }
+        return hints
+    }
+
+    func jumpHints(for session: AgentSession) -> CodexTerminals.JumpHints {
+        jumpHints(forThread: session.id, activeAt: session.updatedAt)
+    }
+
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
     /// This is housekeeping, not a your-turn moment: it is late by up to the expiry, so it neither
     /// sounds nor peeks.
@@ -791,6 +865,9 @@ final class SessionStore {
         tuiMisses[id] = nil
         tuiSeenAt[id] = nil
         tuiCreators[id] = nil
+        tuiLone[id] = nil
+        tuiEvidence[id] = nil
+        pidStarts[id] = nil
         tuiSwept.remove(id)
         shellMisses[id] = nil
         branchRequests[id] = nil
@@ -817,12 +894,13 @@ enum Liveness {
     /// one the VS Code extension runs: it has no process of its own to watch, so silence is all
     /// there is to go on.
     static func isGone(_ s: AgentSession, restored: Bool, now: Date,
-                       alive: (Int32) -> Bool) -> Bool {
+                       alive: (Int32) -> Bool, started: Double? = nil,
+                       startOf: (Int32) -> Double? = Liveness.processStart) -> Bool {
         // A row bound to its TUI lives by the sweep, which watches that process.
         if s.tuiBound { return false }
         let idle = now.timeIntervalSince(s.updatedAt) > idleExpiry
         if s.pid <= 0 { return idle }
-        if !alive(s.pid) { return true }
+        if !isSameProcess(pid: s.pid, started: started, alive: alive, startOf: startOf) { return true }
         return s.agent == "codex" && idle && (restored || isExtensionHosted(s))
     }
 
@@ -862,6 +940,31 @@ enum Liveness {
 
     static func processExists(_ pid: Int32) -> Bool {
         !(kill(pid, 0) != 0 && errno == ESRCH)
+    }
+
+    /// How far apart two readings of one process's start time may be. They come from the same
+    /// kernel field through a JSON double, so only rounding separates them.
+    static let startTolerance: Double = 1
+
+    /// Whether the process the hook saw is still running under this pid. Without a recorded start
+    /// time (an older hook), or when the pid's start cannot be read now, existing is all there is to go on.
+    static func isSameProcess(pid: Int32, started: Double?, alive: (Int32) -> Bool,
+                              startOf: (Int32) -> Double?) -> Bool {
+        guard alive(pid) else { return false }
+        guard let started, let current = startOf(pid) else { return true }
+        return abs(current - started) <= startTolerance
+    }
+
+    /// When the process with this pid started, in seconds since 1970; nil when it cannot be read.
+    static func processStart(_ pid: Int32) -> Double? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0, info.kp_proc.p_pid == pid else {
+            return nil
+        }
+        let start = info.kp_proc.p_starttime
+        return Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000
     }
 }
 

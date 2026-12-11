@@ -18,6 +18,28 @@ struct ClickInput {
     /// Time since the settings page changed or, for Turn Off, since its question opened or moved.
     /// A click this soon is aimed at what was there before.
     var sinceSettingsChange: TimeInterval?
+    /// Time since the target under the pointer last changed while the pointer stood still: the
+    /// rows moved under it. A click this soon is aimed at what was there before. Nil: never moved.
+    var sinceTargetChange: TimeInterval?
+    /// The target the island highlighted when the click arrived, before it re-read the pointer.
+    /// Nil: nothing was highlighted.
+    var highlighted: IslandTarget?
+    /// The highlight follows the keyboard, not the pointer, so it says nothing about the aim.
+    var highlightFollowsKeyboard = false
+    /// The pointer moved since the highlight was last drawn (a click that arrived with no mouse-move
+    /// before it): the highlight is stale because the pointer just got there, not because it is wrong.
+    var pointerMoved = false
+}
+
+extension Motion {
+    /// After rows move under a resting pointer, a click on a session's row is dropped for this long:
+    /// the owner aimed at the row that was there.
+    static let targetSettle: TimeInterval = 0.4
+    /// How far the pointer must travel after rows moved for that to count as the owner aiming again.
+    static let reaimDistance: CGFloat = 2
+    /// Rows that change within this long of a scroll event moved because of the scroll: the highlight
+    /// follows them, and nothing is held back.
+    static let scrollWindow: TimeInterval = 0.3
 }
 
 enum InteractionPolicy {
@@ -37,8 +59,18 @@ enum InteractionPolicy {
         }
         if i.clickCount > 1 { return .none }
         if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
+        if target.namesSession, !aimedAtRow(target, i) { return .none }
         if target.isJumpRecoveryAction, let s = i.sinceSettingsChange, s < Motion.rowClickGuard { return .none }
         return .perform(target)
+    }
+
+    /// Whether a click on a session's row was aimed at it: the highlight the owner saw is this row
+    /// (or nothing was highlighted), and no row has moved under the pointer for `targetSettle`.
+    /// A click that fails this only refreshes the highlight.
+    private static func aimedAtRow(_ target: IslandTarget, _ i: ClickInput) -> Bool {
+        if let s = i.sinceTargetChange, s < Motion.targetSettle { return false }
+        guard !i.pointerMoved, !i.highlightFollowsKeyboard, let seen = i.highlighted else { return true }
+        return seen.isSameRow(as: target)
     }
 
     /// Right-click, or ctrl-left-click (which AppKit also treats as a context click).
