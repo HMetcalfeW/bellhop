@@ -9,7 +9,7 @@ SCRIPT="$PWD/scripts/test.sh"
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
       FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE \
-      BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_RM_FAILS
+      BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
@@ -34,7 +34,7 @@ STUB
 # Fake mount, detach and rm for test.sh's cleanup. mount lists FAKE_MOUNTS mounts, under the temp home
 # (HOME at cleanup) and not: 1 = two nested under it (outer listed first), a lookalike prefix and one
 # elsewhere; canon = one under the home spelled the other way (/private/var vs /var). detach logs its
-# args and whether the home still exists, and fails a plain detach when FAKE_DETACH_PLAIN_FAILS is set.
+# args and whether the home still exists, and fails a plain detach when FAKE_DETACH_PLAIN_FAILS is set, every detach when FAKE_DETACH_FAILS is.
 # rm fails with noise when FAKE_RM_FAILS is set, else is the real rm.
 cat > "$fakes/mount" <<'STUB'
 #!/bin/bash
@@ -53,6 +53,7 @@ STUB
 cat > "$fakes/detach" <<'STUB'
 #!/bin/bash
 echo "$* home=$([ -d "$HOME" ] && echo present || echo gone)" >> "$FAKE_DIR/detach.log"
+[ -z "${FAKE_DETACH_FAILS:-}" ] || exit 1
 [ -z "${FAKE_DETACH_PLAIN_FAILS:-}" ] || [ "$2" = -force ]
 STUB
 cat > "$fakes/rm" <<'STUB'
@@ -288,6 +289,15 @@ check "rm never crosses a mount point ($rm_flag)" grep -q "^$rm_flag $dir/tmp/be
 FAKE_MOUNTS=1 FAKE_DETACH_PLAIN_FAILS=1 run
 check "a failed plain detach is retried with -force" test "$(grep -c '^detach -force ' "$dir/detach.log")" -eq 2
 check "a forced detach lets the run exit 0" test "$code" -eq 0
+# A detach that fails both ways prints no note, leaves the removal to warn once, and keeps the status.
+FAKE_MOUNTS=1 FAKE_DETACH_FAILS=1 FAKE_RM_FAILS=1 run
+check "a detach that fails both ways is tried plain and forced for each mount" test "$(detach_count)" -eq 4
+check "a detach that fails both ways prints no detached note" lacks "note: detached"
+check "a detach that fails both ways leaves one removal warning" test "$(grep -c '^warning: could not remove the temp home ' <<<"$out")" -eq 1
+check "a detach that fails both ways does not change a passing run" test "$code" -eq 0
+FAKE_MOUNTS=1 FAKE_DETACH_FAILS=1 FAKE_RM_FAILS=1 FAKE_FAIL_STAGE=test-hook.sh run
+check "a detach that fails both ways does not change a failing run" test "$code" -eq 1
+check "a failing run with a failed detach prints no detached note" lacks "note: detached"
 case "$dir" in
   /var/*|/tmp/*|/private/*)
     case "$dir" in /private/*) other="${dir#/private}" ;; *) other="/private$dir" ;; esac
