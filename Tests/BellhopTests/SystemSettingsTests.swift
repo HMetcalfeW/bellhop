@@ -107,7 +107,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         SystemRows.hooksSummary(state(claude, codex))
     }
 
-    // One case per row of 8.1's Hooks table, in the table's order.
+    // One case per row of the Hooks summary table, in the table's order.
 
     @Test func checkingWhileEitherAgentIsUnknown() {
         let expected = HooksSummary(text: "Checking…", dot: nil)
@@ -196,7 +196,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         SystemRows.hookRow(agent: agent, state(claude, codex, running: running))
     }
 
-    // One case per row of 8.5's status table.
+    // One case per row of the Hooks status table.
 
     @Test func claudeAllEvents() {
         #expect(row(.claude, claudeAll, .active) == HookRowModel(

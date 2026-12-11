@@ -5,6 +5,7 @@
 // and hands it to the Bellhop app over a Unix socket. It never prints to
 // stdout and always exits 0, so it can't change what Claude does.
 
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -27,6 +28,7 @@ if args.count > 1 {
     case "codex-install": exit(CodexInstaller.install())
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
+    case "codex-models": exit(CodexModels.run())
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
     case "uninstall-all": exit(Installer.uninstallAll())
@@ -58,6 +60,9 @@ if args.count > 1 {
                                         3 trusted; restart Codex (VS Code or terminal sessions), 4 trust unknown,
                                         5 hooks.json unreadable. Entries in 0.1.0's bare form are judged
                                         by their own trust, and the line says ", outdated"
+          bellhop-hook codex-models     print the models Codex offers as one JSON line: the account's
+                                        list from `codex app-server`, else the catalog built into
+                                        Codex. Exit 4 and nothing on stdout when neither answers
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex.
@@ -98,24 +103,7 @@ for key in ["last_assistant_message", "prompt", "message", "error"] {
 
 // MARK: Which process and terminal is this?
 
-struct Proc { let pid: pid_t; let ppid: pid_t; let tdev: dev_t; let comm: String }
-
-func procInfo(_ pid: pid_t) -> Proc? {
-    var info = kinfo_proc()
-    var size = MemoryLayout<kinfo_proc>.stride
-    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-    guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-    var comm = info.kp_proc.p_comm
-    let name = withUnsafeBytes(of: &comm) { raw in
-        String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
-    }
-    return Proc(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name)
-}
-
-// Claude may run the hook through a shell; the agent is the first ancestor that isn't one.
-let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
-var agent = procInfo(getppid())
-while let p = agent, shells.contains(p.comm), p.ppid > 1 { agent = procInfo(p.ppid) }
+let agent = ProcessTree.firstNonShell(from: getppid())
 
 var agentPid = agent?.pid ?? 0
 if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = Int32(override) {

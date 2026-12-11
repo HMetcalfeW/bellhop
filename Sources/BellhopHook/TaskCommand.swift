@@ -19,7 +19,7 @@ enum TaskCommand {
             return report(.folder, "The selected folder is unavailable.")
         } catch TaskLaunch.Failure.prompt {
             return report(.prompt, "The prompt is invalid.")
-        } catch TaskLaunch.Failure.invalid, TaskLaunch.Failure.expired {
+        } catch TaskLaunch.Failure.invalid, TaskLaunch.Failure.expired, TaskLaunch.Failure.choice {
             return report(.request, "The launch request expired or could not be read.")
         } catch {
             return fail("The launch request expired, was already used, or could not be read.")
@@ -31,7 +31,10 @@ enum TaskCommand {
         do {
             let child = try spawn(binary, arguments: spec.arguments)
             TaskLaunch.acknowledge(.started, for: id, in: directory)
-            return wait(for: child)
+            let status = wait(for: child)
+            // The app decides on its own clock whether this was an exit right after the start.
+            if status != 0 { TaskLaunch.acknowledgeExit(status, for: id, in: directory) }
+            return status
         } catch {
             return report(.executable, "Could not start \(spec.harness.name): \(error.localizedDescription).")
         }
@@ -77,7 +80,7 @@ enum TaskCommand {
     private static func binary(for harness: TaskHarness) -> String? {
         let env = ProcessInfo.processInfo.environment
         let home = Installer.home
-        let system = (env["BELLHOP_HOME"] ?? "").isEmpty ? CodexInstaller.systemBinDirs : []
+        let system = CodexLocator.systemBinDirs(forHook: env)
         let path = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
         let fm = FileManager.default
         let executable: (String) -> Bool = { candidate in
@@ -93,8 +96,8 @@ enum TaskCommand {
                 .map { ($0 as NSString).appendingPathComponent("claude") }.first(where: executable)
         case .codex:
             let absolute = env.filter { $0.key != "BELLHOP_CODEX" || $0.value.hasPrefix("/") }
-            let located = CodexInstaller.locateCodex(environment: absolute, home: home, systemBinDirs: system,
-                                                    isExecutable: executable)?.url.path
+            let located = CodexLocator.resolve(environment: absolute, home: home, systemBinDirs: system,
+                                               isExecutable: executable)?.url.path
             return located.flatMap { executable($0) ? $0 : nil }
         }
     }

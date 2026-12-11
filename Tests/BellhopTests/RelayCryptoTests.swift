@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-/// The plan section 6.1 vectors, shared with the JavaScript page. Test input only, not secrets.
+/// Fixed vectors, shared with the JavaScript page. Test input only, not secrets.
 enum RelayVectors {
     static let secret = Data(0..<32)
     static let pid = "2f250188ab592766"

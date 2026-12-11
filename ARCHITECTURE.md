@@ -63,7 +63,7 @@ Not in the shipping code: the Codex `model/list` call. It is gated in
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
 | Distribution | GitHub Releases, and a Homebrew cask in the tap `HMetcalfeW/homebrew-bellhop` that `scripts/update-homebrew-cask.py` regenerates | `.github/workflows/release.yml`, `docs/releasing.md` |
 | CI | GitHub Actions, workflow "macOS tests", job "Swift and hook tests" on the `macos-26` runner: `scripts/test.sh`, then a release build that fails on any `warning:`. The release workflow has a tag-check job on `ubuntu-latest` and a "Sign, notarize and publish" job on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/release.yml` |
-| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator, the queue linter (`.agents/skills/bellhop-workstream/scripts/queue-check.py`) and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
+| Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
 | Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
 
 ## 3. Dependencies
@@ -117,7 +117,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | `wezterm`, `kitty`, `tmux` | Focus a pane or window (`wezterm cli activate-pane`, `kitty @ focus-window`, `tmux select-pane` and friends) | `Jumper.swift` |
 | `/bin/sh` | The relaunch command | `StatusNotices.swift` |
 
-The app reads the process table with `sysctl`, not with `ps` or `lsof`, and reads Git branches by
+The app and the hook read the process table with `sysctl` (shared `ProcessTree`), not with `ps` or `lsof`, and the app reads Git branches by
 parsing `.git/HEAD`, not by running `git`.
 
 Terminals Bellhop knows how to focus, by bundle id in `Jumper.swift`: Terminal, iTerm2, WezTerm,
@@ -174,7 +174,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 |---|---|
 | `Sources/Bellhop/` | The app. `App.swift` (entry point), `IslandController.swift` (panel, state, click routing), `IslandView.swift` (the island), `SessionStore.swift` and `Session.swift` (session model and event folding), `EventServer.swift` and `DecisionServer.swift` (the two sockets), `Jumper.swift` (jump to terminal), `Setup*.swift` (first-run guide), `Settings*.swift` (settings inside the island), `Relay*.swift`, `Phone*.swift` and `NtfyTransport.swift` (phone relay), `Codex*.swift` (Codex discovery, history, usage, terminals), `Theme.swift` (every colour), `Snapshot.swift` (every rendered state) |
 | `Sources/BellhopHook/` | `bellhop-hook`: the hook program (`main.swift`), `Installer.swift` and `CodexInstaller.swift` (hook install and removal), `CodexRPC.swift` (the app-server client), `Await.swift` (phone approval), `ClaudeStatusLine.swift` (usage capture), `TaskCommand.swift` (New Task launches) |
-| `Sources/BellhopSupport/` | Code shared by the app and the hook: `ChildEnvironment.swift` (the allowlisted environment for child processes), `TaskLaunch.swift`, `UsageReading.swift` |
+| `Sources/BellhopSupport/` | Code shared by the app and the hook: `ChildEnvironment.swift` (the allowlisted environment for child processes), `ProcessTree.swift` (the `sysctl` process table and named-key environment reads), `CodexLocator.swift` (finding the `codex` binary), `BackupNames.swift` (hook installer backup names), `TaskLaunch.swift`, `UsageReading.swift` |
 | `Tests/BellhopTests/` | Swift Testing suites and shared fixtures (`Support.swift`, `ApprovalFixtures.swift`, and others) |
 | `scripts/` | Build, test, gate, release, install, worktree and demo scripts, and their `test-*.sh` checks |
 | `Resources/` | `Info.plist`, `AppIcon.icns`, `Release.entitlements`; `ThirdPartyLicenses/` arrives with the first third-party package |

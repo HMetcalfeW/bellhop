@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Plan 6.5.1: the pending table, pure, with a test clock and a test phone.
+// The pending table, pure, with a test clock and a test phone.
 
 private let ridA = RelayVectors.rid
 private let ridB = "BBBBBBBBBBBBBBBBBBBBBB"
@@ -165,7 +165,7 @@ private final class Fixture {
         #expect(f.table.request(ridA)?.sid == "session-a")
         #expect(f.table.request(ridA)?.deadline == 1300)
         f.table.removeAll()
-        #expect(f.table.isEmpty && f.table.info(ridA) == nil)
+        #expect(f.table.request(ridA) == nil && f.table.info(ridA) == nil)
     }
 
     @Test func aRecordWithoutAPhoneKeyVerifiesNothing() {

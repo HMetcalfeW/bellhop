@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // A Claude session whose turn has ended but whose background agents or commands still run shows
 // as working, and turns to your turn once the last of them ends. Payloads follow Claude Code's
@@ -358,7 +359,7 @@ private final class Rig {
     }
 
     @Test func aStopWithoutAShellListDoesNotHoldTheRow() {
-        // An older Claude Code sends no list: the main thread's shells are dropped, as before.
+        // An older Claude Code sends no list: the main thread's shells are dropped.
         let rig = Rig()
         rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
         rig.send("PreToolUse", at: 2, backgroundBash(ciWatch, id: "toolu_w"))
@@ -546,7 +547,7 @@ private final class Rig {
 
     // MARK: An agent's foreground command is not background work
 
-    /// The review's repro: a background agent runs `go build` in the foreground after the main turn ended.
+    /// A background agent runs `go build` in the foreground after the main turn ended.
     @Test func anAgentsForegroundCommandIsNotAdoptedAndItsStopIsPrompt() {
         let rig = Rig()
         rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
@@ -635,7 +636,7 @@ private final class Rig {
         #expect(rig.session?.shells.first?.agentID == "a1")
         #expect(rig.session?.shells.first?.command == suite)
         #expect(rig.session?.shells.first?.startedAt == at(40))
-        // The review's repro: waiting on its own background work, with a stop that lists only the agent.
+        // Waiting on its own background work, with a stop that lists only the agent.
         rig.send("SubagentStop", at: 210, ["agent_id": "a1", "agent_type": "builder", "background_tasks": [agentTask("a1")]])
         #expect(rig.session?.shells.map(\.id) == ["pid:7100"])
         #expect(rig.phase == .working)
