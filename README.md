@@ -338,6 +338,17 @@ folder or choose another checkout, then enter a prompt and click **Launch in Cla
 An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
 and must start with something other than a dash. The usual harness permissions apply.
 
+The **Model** and **Effort** buttons sit under the Claude and Codex tiles. A click opens a ticked
+list in place of the folder rows; **↑**, **↓**, **Return** or **Space** choose from it while it is
+open, and **Esc** closes it. **Default** passes no flag, so the CLI uses what you have set. For
+Claude it reads "Default · Fable" when your settings (the folder's `.claude/settings.local.json`
+and `settings.json`, then your own) name a model, and Bellhop hides models that `availableModels`
+or `deniedModels` rule out. For Codex the list comes from your signed-in account when Codex
+answers, with its default marked; otherwise it is the built-in catalog of your installed Codex,
+and the list says so. **Custom…** takes any model ID you type. The last choice for each of Claude
+and Codex is remembered when a launch is confirmed, and a launch that exits right away keeps your
+draft, model and effort.
+
 The usage readings show remaining capacity, reset time when reported, and the age of the
 reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
 **Settings → General → Show Claude usage** and start a new interactive Claude session. Bellhop

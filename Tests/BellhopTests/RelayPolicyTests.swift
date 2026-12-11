@@ -68,7 +68,7 @@ struct ToolCase: CustomTestStringConvertible, Sendable {
     var testDescription: String { "\(tool) \(json)" }
 }
 
-// MARK: - Rules 1 to 4
+// MARK: - Gate
 
 struct ApprovalGateTests {
     @Test("an Edit inside the project, away, approval on, is eligible and shows the whole change")
@@ -489,7 +489,7 @@ struct ApprovalGateTests {
     }
 }
 
-// MARK: - Detail size and secrets (rule 8)
+// MARK: - Detail size and secrets
 
 struct ApprovalDetailTests {
     private func write(bytes: Int) -> Eligibility {
@@ -534,7 +534,7 @@ struct ApprovalDetailTests {
     }
 }
 
-// MARK: - Project containment and protected paths (rules 5 and 6)
+// MARK: - Project containment and protected paths
 
 struct ApprovalPathTests {
     @Test("paths inside the project are eligible", arguments: [
@@ -784,7 +784,7 @@ struct ApprovalPathTests {
     }
 }
 
-// MARK: - Shell is never remote (rule 7)
+// MARK: - Shell is never remote
 
 struct ShellNotRemoteTests {
     static let tools = [
@@ -917,7 +917,7 @@ struct ApprovalPolicyConfigMappingTests {
     }
 }
 
-// MARK: - Rate limits (rule 9 and the alert limits)
+// MARK: - Rate limits (approval and alert limits)
 
 private final class PolicyTestClock: RelayClock {
     var uptime: TimeInterval = 5_000

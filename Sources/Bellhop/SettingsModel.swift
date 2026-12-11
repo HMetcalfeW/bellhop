@@ -175,7 +175,7 @@ final class SettingsModel {
     private(set) var query = ""
     private(set) var notice: SettingsStatus?        // an error or a result, until the next navigation
 
-    // Holds (decision 8)
+    // Holds
     private(set) var textFocused = false
     private(set) var dragging = false
     private(set) var choosingFile = false
@@ -733,8 +733,7 @@ extension SettingsModel {
         }
     }
 
-    /// A click on a hook's switch. Off installs; on asks first and runs nothing; a second click on
-    /// a switch that is asking closes the question. A switch that is dimmed is not a target.
+    /// The Phone pages' actions.
     @MainActor
     private func performPhoneAction(_ action: PhoneSettingsAction) {
         switch action {
@@ -781,6 +780,8 @@ extension SettingsModel {
         spawn { [phone] in await phone.finishPairingTest(attempt, delivery: delivery) }
     }
 
+    /// A click on a hook's switch. Off installs; on asks first and runs nothing; a second click on
+    /// a switch that is asking closes the question. A switch that is dimmed is not a target.
     private func toggleHook(_ agent: HookAgent) {
         let row = SystemRows.hookRow(agent: agent, systemState)
         guard route == .hooks, row.switchEnabled else { return }
@@ -1409,7 +1410,7 @@ enum SettingsMetrics {
     static let rowHeight: CGFloat = 32
     /// The two master rows of Sounds: "Play sounds" and the volume.
     static let playRowHeight: CGFloat = 40
-    /// The segmented control: a 28 pt track around 24 pt segments.
+    /// The segmented control: its track is taller than its segments.
     static let tabRowHeight: CGFloat = 28
     static let fieldHeight: CGFloat = 28
     static let statusHeight: CGFloat = 28

@@ -85,7 +85,7 @@ import Testing
         #expect(InteractionPolicy.click(input(.expanded, target: row, count: 3, since: 5)) == .none)
     }
 
-    /// The P0 regression: hover opens the island, a click on the header must not close it.
+    /// Hover opens the island, a click on the header must not close it.
     @Test func hoverOpenThenHeaderClickLeavesItOpen() {
         for since in [0.05, 2.0] {
             let action = InteractionPolicy.click(input(.expanded, target: nil, since: since))
@@ -329,7 +329,7 @@ import Testing
 // MARK: - Motion
 
 @Suite struct MotionTests {
-    /// The values of plan 3.1, written out once more so a casual edit of `Motion` fails here.
+    /// The values written out once more so a casual edit of `Motion` fails here.
     @Test func constantsMatchTheTable() {
         #expect(Motion.clickOpenBudget == 0.016)
         #expect(Motion.hoverAckOpacityFrom == 0.8)

@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 // pure decisions the controller makes about holds, pass-through and keys. Every decision that
 // is more than a guard lives here as a static function so it is tested without a window.
 
-/// The three things that keep the island open while the pointer is away (decision 8).
+/// The three things that keep the island open while the pointer is away.
 struct SettingsHolds: Equatable {
     var textFocused = false
     var dragging = false

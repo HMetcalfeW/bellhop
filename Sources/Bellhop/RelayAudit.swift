@@ -1,6 +1,6 @@
 import Foundation
 
-/// The events of plan 3.11, and only those.
+/// The audit events, and only those.
 enum RelayAuditEvent: String, CaseIterable {
     case paired, unpaired, paused, resumed
     case approvalOn = "approval_on"
@@ -41,7 +41,7 @@ struct RelayAuditEntry {
     }
 }
 
-/// Append-only audit log (plan 3.11): `relay-audit.jsonl`, mode 0600, rotated at 1 MB.
+/// Append-only audit log: `relay-audit.jsonl`, mode 0600, rotated at 1 MB.
 /// It records what happened and to which request, never what the request said.
 final class RelayAudit: @unchecked Sendable {
     static let fileName = "relay-audit.jsonl"
@@ -126,9 +126,10 @@ final class RelayAudit: @unchecked Sendable {
     }
     private static let reasonChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_")
 
-    /// Keeps `value` only if it is non-empty and made of `allowed`. With `prefix` a longer value
-    /// is cut to `limit` (a session id keeps its first 8 characters); otherwise it is dropped,
-    /// because a value longer than any real id is not an id.
+    /// An empty or missing value is omitted. With `prefix` a longer value is first cut to `limit`
+    /// (a session id keeps its first 8 characters). The kept value is written as itself only if it
+    /// is within `limit` and made of `allowed`; anything else is written as `invalid`, because it
+    /// is not an id.
     private static func clean(_ value: String?, allowed: CharacterSet, limit: Int, prefix: Bool = false) -> String? {
         guard let value, !value.isEmpty else { return nil }
         let kept = prefix ? String(value.prefix(limit)) : value
