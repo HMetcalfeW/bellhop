@@ -133,7 +133,7 @@ private func list(_ id: String, _ name: String, primary: Bool = false, folder: B
 
     @Test func aThrowingReaderIsBlockedWithThePrivacyAction() async {
         let lib = library(.failure(Boom()))
-        let expected = LibraryAction(id: "openPrivacy", label: "Open Privacy Settings", textPrompt: nil)
+        let expected = LibraryAction(id: "openPrivacy", label: "Open Privacy Settings")
         #expect(await lib.access() == .blocked(
             "Bellhop can't read your Music library. Allow it in Privacy & Security > Media & Apple Music.", expected))
         await #expect(throws: Boom.self) { try await lib.songs(playlist: nil, cursor: nil) }
@@ -167,7 +167,7 @@ private func list(_ id: String, _ name: String, primary: Bool = false, folder: B
     @Test func anUnknownActionOpensNothing() async {
         let opened = OpenedURLs()
         let lib = library(.success(snapshot), opened: opened)
-        await lib.perform(LibraryAction(id: "other", label: "x", textPrompt: nil), text: "t")
+        await lib.perform(LibraryAction(id: "other", label: "x"), text: "t")
         #expect(opened.urls.isEmpty)
     }
 }
