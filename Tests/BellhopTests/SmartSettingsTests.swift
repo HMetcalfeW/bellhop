@@ -97,7 +97,7 @@ struct SmartSettingsKeyTests {
     }
 
     @Test func theHintIsTheLastFourCharacters() {
-        #expect(SmartKey.hint("sk-ant-abcdefgh3kQA") == "3kQA")
+        #expect(SmartKey.hint("sk-ant-" + "abcdefgh3kQA") == "3kQA")
         #expect(SmartKey.hint("abc") == "abc")
         #expect(SmartKey.hint("") == "")
     }

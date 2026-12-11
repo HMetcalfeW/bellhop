@@ -135,9 +135,7 @@ struct PhonePairingPage: View {
 
     static func subscriptionLink(server: String, topic: String) -> URL? {
         guard var components = URLComponents(string: server),
-              components.scheme == "https", components.host != nil, components.user == nil,
-              components.password == nil, components.query == nil, components.fragment == nil,
-              components.path == "" || components.path == "/" else { return nil }
+              NtfyServer.isPlain(components), components.path == "" || components.path == "/" else { return nil }
         components.scheme = "ntfy"
         components.path = "/" + topic
         return components.url
