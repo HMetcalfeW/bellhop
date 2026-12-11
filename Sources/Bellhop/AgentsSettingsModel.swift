@@ -3,8 +3,8 @@ import Foundation
 import Observation
 
 // The Agents settings page's model: routes, actions, the tab and folder, key rows, the text of every
-// row, and the demo states the snapshots draw (plan 8.1, 7.8, 8.2, 8.6, 8.7, 11). No view lives here.
-// PR 1 only reads: `AgentsRoute` and `AgentsAction` hold PR 1's cases.
+// row, and the demo states the snapshots draw. No view lives here.
+// The page only reads: `AgentsRoute` and `AgentsAction` hold just the cases a read-only page needs.
 
 struct HarnessRowID: Hashable {
     let setting: String
@@ -33,7 +33,7 @@ enum AgentsAction: Hashable {
         }
     }
 
-    /// A row the arrow keys reach (8.7). The segments are reached by the pointer and by accessibility.
+    /// A row the arrow keys reach. The segments are reached by the pointer and by accessibility.
     var isRow: Bool { inList }
 
     /// The row opens a page: Right performs it.
@@ -52,13 +52,13 @@ enum AgentWarning: Equatable {
 
 enum AgentsDot: Equatable { case red, amber }
 
-/// A read failure's status line: a dot, then the words (8.6).
+/// A read failure's status line: a dot, then the words.
 struct AgentsReadStatus: Equatable {
     let text: String
     let dot: AgentsDot
 }
 
-/// What the page under the Folder group shows (8.3).
+/// What the page under the Folder group shows.
 enum AgentsPageState: Equatable {
     case loading                          // nothing cached
     case loaded
@@ -115,9 +115,9 @@ struct AgentFolderRow: Equatable {
 
 // MARK: - Row text
 
-/// Turns a catalog row and its reading into text (plan 7.8 and 8.6). Pure.
+/// Turns a catalog row and its reading into text. Pure.
 enum AgentRows {
-    /// Characters of a raw value on a row (7.8).
+    /// Characters of a raw value on a row.
     static let rowLimit = 28
     static let defaultsName = "Your defaults"
 
@@ -275,7 +275,7 @@ enum AgentRows {
         return raw
     }
 
-    /// The fixed vocabularies of 7.8, by row, since `auto` means three things.
+    /// The fixed vocabularies, by row, since `auto` means three things.
     private static func namedValue(_ id: String, _ raw: String) -> String? {
         let table: [String: [String: String]] = [
             "claude.mode": ["plan": "Plan", "default": "Ask", "manual": "Ask", "acceptEdits": "Accept edits",
@@ -294,7 +294,7 @@ enum AgentRows {
         return table[id]?[raw]
     }
 
-    // MARK: Warnings (7.8)
+    // MARK: Warnings
 
     /// The amber dot a value in effect earns, if any.
     static func warning(_ id: String, _ value: HarnessValue?) -> AgentWarning? {
@@ -328,7 +328,7 @@ enum AgentRows {
         }
     }
 
-    /// The root row's value (8.2): empty with nothing to warn about.
+    /// The root row's value: empty with nothing to warn about.
     static func rootValue(claude: AgentWarning?, codex: AgentWarning?) -> String {
         let claudePhrase = claude.flatMap(phrase), codexPhrase = codex.flatMap(phrase)
         switch (claudePhrase, codexPhrase) {
@@ -347,7 +347,7 @@ enum AgentRows {
         snapshot.readings.first { $0.id == id && $0.instance == instance }
     }
 
-    /// The groups of one harness's page, in 8.2's order. A group with no row is left out.
+    /// The groups of one harness's page, in the order of `HarnessGroup`. A group with no row is left out.
     static func groups(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> [AgentGroup] {
         HarnessGroup.allCases.compactMap { group in
             var rows = HarnessCatalog.settings(harness, group).flatMap { settingRows($0, in: snapshot) }
@@ -361,7 +361,7 @@ enum AgentRows {
     }
 
     static func settingRows(_ setting: HarnessSetting, in snapshot: HarnessSnapshot) -> [AgentRow] {
-        // Claude's three rule lists are one summary row in PR 1 (7.8); PR 3 gives them pages.
+        // Claude's three rule lists are one summary row, not a page each.
         if setting.id == "claude.ask" || setting.id == "claude.deny" { return [] }
         if setting.id == "claude.allow" { return [rulesSummary(snapshot)] }
         if setting.path.contains(.each) { return eachRows(setting, in: snapshot) }
@@ -373,7 +373,7 @@ enum AgentRows {
     private static func eachRows(_ setting: HarnessSetting, in snapshot: HarnessSnapshot) -> [AgentRow] {
         let members = snapshot.readings.filter { $0.id == setting.id && $0.instance != nil }
         guard !members.isEmpty else {
-            // A9: with no per-model entry, Bellhop does not guess which ID an alias resolves to.
+            // With no per-model entry, Bellhop does not guess which ID an alias resolves to.
             guard setting.id == "claude.effort" else { return [] }
             return [AgentRow(id: HarnessRowID(setting.id), label: setting.label,
                              value: "Set per model with /effort in Claude Code",
@@ -418,7 +418,7 @@ enum AgentRows {
 
     // MARK: Lists
 
-    /// A list with items to show, or `effortAll`, which lists the layers that set it (8.4).
+    /// A list with items to show, or `effortAll`, which lists the layers that set it.
     private static func opensAPage(_ setting: HarnessSetting, _ reading: HarnessReading?) -> Bool {
         if setting.id == "claude.effortAll" { return reading?.value != nil }
         guard setting.kind == .list else { return false }
@@ -492,7 +492,7 @@ enum AgentRows {
         return "Set"
     }
 
-    // MARK: Failures (8.6)
+    // MARK: Failures
 
     static func failureStatus(_ failure: HarnessSettingsStore.Failure, _ harness: AgentHarness) -> AgentsReadStatus {
         switch (failure, harness) {
@@ -556,7 +556,7 @@ final class AgentsSettingsModel {
     /// unless a result under five minutes old exists, without `model/list`.
     ///
     /// `pageIsOpen`: settings reopen onto the Agents page, whose `pageDidOpen` reads the shown harness
-    /// again, forced. That harness's quiet read is skipped, so the page starts one read and not two (L3).
+    /// again, forced. That harness's quiet read is skipped, so the page starts one read and not two.
     func settingsDidOpen(pageIsOpen: Bool = false) {
         folder = nil
         for harness in AgentHarness.allCases where !(pageIsOpen && harness == tab) {
@@ -572,7 +572,7 @@ final class AgentsSettingsModel {
     // MARK: What the page shows
 
     /// The shown harness's last good snapshot for the folder on the page: a snapshot read for another
-    /// folder is never drawn under this one (L2).
+    /// folder is never drawn under this one.
     var snapshot: HarnessSnapshot? { store.snapshot(tab, cwd: folder) }
 
     var pageState: AgentsPageState {
@@ -641,7 +641,7 @@ final class AgentsSettingsModel {
 
     // MARK: Root row
 
-    /// The root row's value, empty until a snapshot says something to warn about (8.2). It reads only
+    /// The root row's value, empty until a snapshot says something to warn about. It reads only
     /// "Your defaults" snapshots: a folder's project files do not speak for the row.
     var rootValue: String {
         AgentRows.rootValue(claude: store.last[.claude].flatMap(AgentRows.rootWarning),
@@ -670,7 +670,7 @@ final class AgentsSettingsModel {
         return url
     }
 
-    // MARK: Keys (8.7)
+    // MARK: Keys
 
     /// Every row of the page in order, on screen or not, for Down and Up: on `home`, the Folder row,
     /// every row that is a target, then the reveal row. Information and locked rows are skipped.
@@ -726,12 +726,12 @@ final class AgentsSettingsModel {
 
 // MARK: - Demo states
 
-/// One case per PR 1 shot (plan 11). The raw value is the file name after `settings-`.
+/// One case per Agents page snapshot. The raw value is the file name after `settings-`.
 enum AgentsDemoState: String, CaseIterable {
     case rootWarning = "root-agents-warning"
     case claude = "agents-claude", codex = "agents-codex", project = "agents-project"
     case managed = "agents-managed", noPrompt = "agents-noprompt", long = "agents-long"
-    /// The `long` page scrolled to the permission profile row, which the first shot does not reach (8.8 F).
+    /// The `long` page scrolled to the permission profile row, which the `long` shot does not reach.
     case longProfile = "agents-long-profile"
     case loading = "agents-loading", failed = "agents-failed", failedStale = "agents-failed-stale"
     case invalid = "agents-invalid", noCodex = "agents-no-codex", end = "agents-end"
@@ -749,7 +749,7 @@ enum AgentsDemoState: String, CaseIterable {
         }
     }
 
-    /// The list is scrolled to its end (8.8 J).
+    /// The list is scrolled to its end.
     var scrollsToEnd: Bool { self == .end }
 }
 

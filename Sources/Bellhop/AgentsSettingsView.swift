@@ -1,10 +1,10 @@
 import SwiftUI
 
-// The Agents settings pages: home, Folder and the read-only lists (plan 8.3, 8.4, 8.6, 8.7, 8.8 A and
-// C to J). Everything shown comes from `AgentsSettingsModel`; every tap is an `AgentsAction` that the
-// controller routes, so this file holds layout and drawing only. It is built from the settings kit
-// (SettingsKit.swift) and follows the grid the other settings pages use: groups on `fillRaised` from
-// x 10 to 550, content from 20 to 540, a 16 pt foot under the last group.
+// The Agents settings pages: home, Folder and the read-only lists. Everything shown comes from
+// `AgentsSettingsModel`; every tap is an `AgentsAction` that the controller routes, so this file
+// holds layout and drawing only. It is built from the settings kit (SettingsKit.swift) and follows
+// the grid the other settings pages use: groups on `fillRaised` from x 10 to 550, content from 20
+// to 540, a 16 pt foot under the last group.
 //
 // The view does not know how an `AgentsAction` becomes a click target: `AgentsTargets` says. The
 // wiring supplies `{ .settings(.agents($0)) }`; the view only registers frames and reads
@@ -149,7 +149,7 @@ struct AgentsList<Content: View>: View {
 // MARK: - Home
 
 /// The segmented control (y 8 to 36), then the list from y 44: the Folder row, the headed groups of
-/// the shown agent, the row that shows its file in Finder, and the footer (8.3).
+/// the shown agent, the row that shows its file in Finder, and the footer.
 struct AgentsHomePage: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -233,7 +233,7 @@ struct AgentsTabs: View {
     }
 }
 
-/// A read failure's status line with "Try Again" under it (8.6, 8.8 H and I).
+/// A read failure's status line with "Try Again" under it.
 struct AgentsStatusBlock: View {
     let status: AgentsReadStatus
     let ui: IslandUI
@@ -293,7 +293,7 @@ struct AgentsRowView: View {
     }
 }
 
-/// The page's one row shape (8.3): the label at x 20 keeps 160 pt; at the right, ending at x 540 (8 pt
+/// The page's one row shape: the label at x 20 keeps 160 pt; at the right, ending at x 540 (8 pt
 /// before a chevron), an optional 6 pt dot, the value in secondary and the layer in 11 tertiary. The
 /// value is cut in the middle to fit. With an `action` the whole row is the target; without one the
 /// pointer does not light it and a click does nothing.
@@ -390,7 +390,7 @@ struct AgentsRevealRow: View {
 
 // MARK: - Folder
 
-/// One group: "Your defaults", then a row per folder of a live session, a tick on the current one (8.4).
+/// One group: "Your defaults", then a row per folder of a live session, a tick on the current one.
 struct AgentsFolderPage: View {
     let model: AgentsSettingsModel
     let ui: IslandUI
@@ -445,7 +445,7 @@ struct AgentsFolderRowView: View {
 // MARK: - List
 
 /// A read-only list: one group of 32 pt rows, the item at x 20 and `On`, `Off` or its origin at the
-/// right. Nothing in it is a target (8.4).
+/// right. Nothing in it is a target.
 struct AgentsListPageView: View {
     let model: AgentsSettingsModel
     let id: HarnessRowID

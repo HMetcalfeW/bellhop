@@ -1,6 +1,6 @@
 import Foundation
 
-// The contract between the app and `bellhop-hook harness-config` (plan section 6). Types and
+// The contract between the app and `bellhop-hook harness-config`. Types and
 // their JSON only: the hook fills them in, the app decodes them, and neither side shares more.
 // Nil optionals are omitted from the JSON, and `HarnessValue` and the request are Codable by hand.
 
@@ -13,7 +13,7 @@ public enum HarnessContract {
 
 public enum HarnessLayer: String, Codable, Sendable { case user, project, local, environment, managed, flags }
 
-/// The guard's refusal, by name (7.5). It is declared here because `HarnessWriteResult` carries it.
+/// The guard's refusal, by name. It is declared here because `HarnessWriteResult` carries it.
 public enum HarnessRefusal: String, Error, Codable, Sendable {
     case malformed, badCwd, unknownSetting, notWritable, badOperation, badInstance, staleOption, locked,
          requirement, forbidden, ruleSyntax, ruleTooBroad, ruleNotInUserFile
@@ -123,7 +123,7 @@ public struct HarnessReading: Codable, Equatable, Sendable {
 /// Each member: nil (absent in the JSON) means no restriction; an empty list allows nothing.
 public struct HarnessRequirements: Codable, Equatable, Sendable {
     public var allowedApprovalPolicies: [String]?        // string policies; a granular entry becomes "granular"
-    public var allowedSandboxModes: [String]?            // shown only: sandbox_mode is never written (H7)
+    public var allowedSandboxModes: [String]?            // shown only: sandbox_mode is never written
     public var allowedWebSearchModes: [String]?
     public var allowedPermissionProfiles: [String: Bool]? // a profile is allowed only when its entry is true
 
@@ -223,13 +223,13 @@ public struct HarnessSnapshot: Codable, Equatable, Sendable {
 /// Decoded strictly: a member that is not one of the eight below (`path`, `filePath` and `keyPath`
 /// included), a missing `v`, `harness`, `id`, `op` or `version`, a member of the wrong JSON type,
 /// and a `v` other than 1 each fail. The request carries no path: the guard builds it from the
-/// catalog row (7.5 step 8).
+/// catalog row.
 public struct HarnessWriteRequest: Codable, Equatable, Sendable {
     public var v: Int                        // 1
     public var harness: Harness
     public var id: String                    // a catalog id
     public var instance: String?
-    public var op: String                    // "set", "unset"; PR 4 adds "add" and "remove"
+    public var op: String                    // "set" or "unset"
     public var value: HarnessValue?
     public var version: String               // the snapshot's, as the user saw it
     public var cwd: String?                  // the folder the page was showing, so "overridden" can name it

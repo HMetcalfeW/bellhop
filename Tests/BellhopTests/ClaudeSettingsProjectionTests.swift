@@ -53,7 +53,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
     }
 
     @Test func aScalarIsReadAsWrittenWhateverItsKind() throws {
-        // The app shows an unknown raw value as it is (7.8), so a number under `model` is a number.
+        // The app shows an unknown raw value as it is, so a number under `model` is a number.
         let result = project(user: #"{"model":5,"fastMode":"yes","cleanupPeriodDays":true}"#)
         #expect(pick("claude.model", in: result)?.value == .int(5))
         #expect(pick("claude.fast", in: result)?.value == .string("yes"))
@@ -88,7 +88,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         for id in ["claude.keyHelper", "claude.startAgent", "claude.hooksOff", "claude.effortAll"] {
             #expect(pick(id, in: result) == nil, "\(id)")
         }
-        // The status line and the auto mode rules are shown with nothing set (5.2): a reading with no value.
+        // The status line and the auto mode rules are shown with nothing set: a reading with no value.
         for id in ["claude.statusLine", "claude.autoRules"] {
             let unset = try #require(pick(id, in: result), "\(id)")
             #expect(unset.value == nil && unset.layers == [], "\(id)")
@@ -112,7 +112,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         let efforts = result.readings.filter { $0.id == "claude.effort" }
         #expect(efforts.map(\.instance) == ["claude-fable-5-5", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"])
         #expect(efforts.map(\.value) == [nil, nil, .string("high"), .string("xhigh")])
-        // a member with no level is still a reading, so it counts as existing (A9)
+        // a member with no level is still a reading, so it counts as existing
         #expect(pick("claude.effort", "claude-fable-5-5", in: result)?.layers == [])
         #expect(pick("claude.effort", "not-a-table", in: result) == nil)
         #expect(pick("claude.effort", in: result) == nil)
@@ -349,7 +349,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         for mode in ["plan", "default", "manual", "acceptEdits", "dontAsk"] {
             let reading = try #require(pick("claude.mode", in: project(user: #"{"permissions":{"defaultMode":"auto"}}"#,
                                                                        project: #"{"permissions":{"defaultMode":"\#(mode)"}}"#)))
-            #expect(reading.value == .string(mode), "\(mode)")   // both spellings of ask are read as written (V4)
+            #expect(reading.value == .string(mode), "\(mode)")   // both spellings of ask are read as written
             #expect(reading.origin == .project, "\(mode)")
             #expect(reading.layers.allSatisfy { !$0.ignored }, "\(mode)")
         }

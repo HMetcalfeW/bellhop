@@ -5,11 +5,11 @@ import SwiftUI
 import Testing
 @testable import Bellhop
 
-// The Agents pages as drawn (plan 8.3, 8.4, 8.6, 8.8 A and C to J): the demo states render at the
-// island body's size, colour sits only in dots, the groups, tabs and rows are where the grid puts
-// them, and only the rows that should be targets are. Everything runs on the demo states and inert
+// The Agents pages as drawn: the demo states render at the island body's size, colour sits only
+// in dots, the groups, tabs and rows are where the grid puts them, and only the rows that should
+// be targets are. Everything runs on the demo states and inert
 // stores: no process starts and nothing reads a real home. Click targets are a stub (`stub`) because
-// wiring an `AgentsAction` into the shared settings types is not this package's.
+// these tests do not cover how an `AgentsAction` is wired into the shared settings types.
 
 private let notch = CGSize(width: 200, height: 37)
 private let bodyWidth = Metrics.expandedWidth
@@ -382,7 +382,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     @Test func theEndOfTheListShowsTheFooterAndTheSixteenPointFootAndNotTheStart() throws {
         let end = try shot(.end)
         let start = try shot(.claude)
-        // Most of "Your defaults", short of x 500: the Status line row's "None" now tops the scrolled list and starts at 507.
+        // Most of "Your defaults", short of x 500: the Status line row's "None" tops the scrolled list and starts at 507.
         let folderValue = CGRect(x: ear + 430, y: listTop + 8, width: 70, height: 16)
         #expect(start.brightest(in: folderValue) > 100, "from the top the Folder row's value is there")
         #expect(end.brightest(in: folderValue) < 60, "scrolled past the Folder row")

@@ -15,7 +15,7 @@ private func encoded<T: Encodable>(_ value: T) throws -> String {
     return String(decoding: try encoder.encode(value), as: UTF8.self)
 }
 
-/// Section 6's text as an object tree, serialised with sorted keys so that two documents with the
+/// The contract's text as an object tree, serialised with sorted keys so that two documents with the
 /// same members compare equal and `1` never equals `true`.
 private func canonical(_ json: Data) throws -> String {
     let object = try JSONSerialization.jsonObject(with: json)
@@ -42,7 +42,7 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
         (HarnessValue.list([]), #"{"list":[]}"#),
         (HarnessValue.count(3), #"{"count":3}"#),
         (HarnessValue.present, #"{"present":true}"#),
-    ]) func everyCaseEncodesExactlyAsSectionSixAndDecodesBack(value: HarnessValue, json: String) throws {
+    ]) func everyCaseEncodesExactlyAsTheContractSaysAndDecodesBack(value: HarnessValue, json: String) throws {
         #expect(try encoded(value) == json)
         #expect(decodeValue(json) == value)
     }
@@ -75,7 +75,7 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
 }
 
 @Suite struct HarnessContractSnapshotTests {
-    /// Section 6's example, member for member.
+    /// The contract's example, member for member.
     static let example = """
     {"v":1,"harness":"codex","version":"sha256:9f2c…","cwd":"/Users/you/work/site",
      "files":[{"layer":"project","path":"/Users/you/work/site/.codex/config.toml","state":"ok"},

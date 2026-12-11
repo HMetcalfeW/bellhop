@@ -5,7 +5,7 @@ import Testing
 // No `@testable import Bellhop` here: the app target has its own internal `Harness` enum.
 
 @Suite struct HarnessCatalogUnsetTextTests {
-    /// What a row says when nothing sets it (5.2, 5.3, mock-up A). A row not named here says "Default",
+    /// What a row says when nothing sets it. A row not named here says "Default",
     /// and a list "None".
     private static let unsetText: [String: String] = [
         "claude.effortCap": "None", "claude.fast": "Off", "claude.compactOn": "On", "claude.idleCompact": "On",

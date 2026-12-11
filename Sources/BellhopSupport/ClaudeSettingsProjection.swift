@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-// Reading Claude Code's settings (plan 7.1): the contents of its three settings files in, a list of
+// Reading Claude Code's settings: the contents of its three settings files in, a list of
 // readings out. Pure: no file or process I/O, and nothing here names a path on disk.
 //
 // These files hold secrets (an `env` block can hold API keys, hooks hold commands, `apiKeyHelper` a
@@ -53,7 +53,7 @@ public enum ClaudeSettingsProjection {
         return "sha256:" + SHA256.hash(data: userFile).map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - Limits (section 6)
+    // MARK: - Limits
 
     static let maxStringCharacters = 512
     static let maxListItems = 500
@@ -91,7 +91,7 @@ public enum ClaudeSettingsProjection {
     // MARK: - Assembling a reading
 
     private static let highestLayerOnly: Set<String> = ["claude.fallback"]   // an ordered chain: the whole value comes from one file
-    private static let projectIgnoredModes: Set<String> = ["auto", "bypassPermissions"]   // V4
+    private static let projectIgnoredModes: Set<String> = ["auto", "bypassPermissions"]
 
     private struct Entry {
         let layer: HarnessLayer
@@ -142,7 +142,7 @@ public enum ClaudeSettingsProjection {
         return reading
     }
 
-    /// Project and local files cannot turn on `auto` or `bypassPermissions` (V4).
+    /// Project and local files cannot turn on `auto` or `bypassPermissions`.
     private static func isIgnored(_ row: HarnessSetting, layer: HarnessLayer, value: HarnessValue) -> Bool {
         guard row.id == "claude.mode", layer == .project || layer == .local,
               case .string(let mode) = value else { return false }
