@@ -213,7 +213,7 @@ final class PhonePairing {
     private func receive(_ line: Data, id: UUID) {
         guard let browser = activeAttempt(id: id)?.browser else { return }
         if !browser.commitStarted {
-            guard Self.isStreamOpen(line) else { return }
+            guard NtfyLine.isOpen(line) else { return }
             attempt?.browser?.commitStarted = true
             let box = try? PairingHandshake.sealCommit(PairingCode.commitment(browser.nonce), keys: browser.keys)
             publish(box, step: .commit, browser: browser, id: id)
@@ -266,17 +266,12 @@ final class PhonePairing {
         }
     }
 
-    private static func isStreamOpen(_ line: Data) -> Bool {
-        struct Event: Decodable { let event: String }
-        return line.count <= NtfyLine.maxLine && (try? JSONDecoder().decode(Event.self, from: line))?.event == "open"
-    }
-
     private func makeConfig(_ options: Options, requiresPage: Bool) throws -> RelayConfig {
         guard let server = Self.httpsAddress(options.server, forServer: true) else { throw Failure.invalidServer }
         let page = Self.httpsAddress(options.pageURL, forServer: false)
         if requiresPage, page == nil { throw Failure.invalidPage }
         let token = options.token.flatMap { $0.isEmpty ? nil : $0 }
-        guard token?.utf8.allSatisfy({ (0x21...0x7e).contains($0) }) != false else { throw Failure.invalidToken }
+        guard NtfyServer.isValidToken(token) else { throw Failure.invalidToken }
         var config = RelayConfig(secret: randomBytes())
         config.server = server
         config.token = token
@@ -287,9 +282,8 @@ final class PhonePairing {
     private static func httpsAddress(_ value: String, forServer: Bool) -> String? {
         let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.contains("\\"), raw.rangeOfCharacter(from: .controlCharacters) == nil,
-              var parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https",
-              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
-              parts.query == nil, parts.fragment == nil else { return nil }
+              var parts = URLComponents(string: raw), NtfyServer.isPlain(parts), let host = parts.host
+        else { return nil }
         if let port = parts.port, !(0...65_535).contains(port) { return nil }
         parts.scheme = "https"
         parts.host = host.lowercased()

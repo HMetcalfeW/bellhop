@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -14,7 +15,7 @@ final class DecisionServer {
 
     struct Limits {
         /// The most bytes in one request line, newline excluded.
-        var lineCap = 128 * 1024
+        var lineCap = DecisionWire.requestLineCap
         /// The whole time a connection has to deliver its line.
         var readTimeout: TimeInterval = 2
         var maxConnections = 8
@@ -174,7 +175,7 @@ final class DecisionServer {
         /// short pause: either would otherwise turn a verified answer into no answer. Giving up
         /// closes the connection, and a hook takes a line without its newline as no answer.
         private func writeLine(_ decision: ReplyDecision) {
-            let bytes = Array((decision == .allow ? DecisionServer.allowLine : DecisionServer.denyLine).utf8)
+            let bytes = Array((decision == .allow ? DecisionWire.allowLine : DecisionWire.denyLine).utf8)
             let deadline = DispatchTime.now() + writeTimeout
             var offset = 0
             while offset < bytes.count {
@@ -222,10 +223,7 @@ final class DecisionServer {
         }
     }
 
-    static let allowLine = "{\"d\":\"allow\"}\n"
-    static let denyLine = "{\"d\":\"deny\"}\n"
-
-    static var socketPath: String { Paths.support.appendingPathComponent("decide.sock").path }
+    static var socketPath: String { Paths.support.appendingPathComponent(DecisionWire.socketName).path }
 
     private let path: String
     private let limits: Limits
@@ -271,16 +269,7 @@ final class DecisionServer {
         defer { lock.unlock() }
         guard listener == nil else { return }
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-            throw Failure(call: "path", code: ENAMETOOLONG)
-        }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.copyBytes(from: bytes)
-            raw[bytes.count] = 0
-        }
+        guard let addr = UnixSocketAddress(path: path) else { throw Failure(call: "path", code: ENAMETOOLONG) }
         do {
             try SocketSecurity.secureDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
         } catch let failure as SocketSecurity.Failure {
@@ -293,11 +282,7 @@ final class DecisionServer {
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw Self.fail("fcntl", closing: fd) }
 
         unlink(path)
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
-        }
-        guard rc == 0 else { throw Self.fail("bind", closing: fd) }
+        guard addr.bind(fd) == 0 else { throw Self.fail("bind", closing: fd) }
         afterBind?()
         // `bind` makes the file with the process umask, which this code never changes (it is shared
         // with every other thread). Nothing can connect before `listen`, so the brief wider mode is

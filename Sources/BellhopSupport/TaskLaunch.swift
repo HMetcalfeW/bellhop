@@ -54,8 +54,8 @@ public struct TaskLaunch: Codable, Equatable {
     /// A leading dash, whitespace, a quote or a control character can never reach a command line.
     public static func isModelID(_ value: String) -> Bool {
         let bytes = Array(value.utf8)
-        guard (1...modelLimit).contains(bytes.count), let first = bytes.first, isAlphanumeric(first) else { return false }
-        return bytes.allSatisfy { isAlphanumeric($0) || ".-_:/@[]".utf8.contains($0) }
+        guard (1...modelLimit).contains(bytes.count), let first = bytes.first, ASCIIName.isAlphanumeric(first) else { return false }
+        return bytes.allSatisfy { ASCIIName.isAlphanumeric($0) || ".-_:/@[]".utf8.contains($0) }
     }
 
     /// Claude takes one of its five named levels. Codex's values come from its own catalog and vary by
@@ -65,10 +65,6 @@ public struct TaskLaunch: Codable, Equatable {
         case .claude: claudeEfforts.contains(value)
         case .codex: (1...codexEffortLimit).contains(value.utf8.count) && value.utf8.allSatisfy { (0x61...0x7a).contains($0) }
         }
-    }
-
-    private static func isAlphanumeric(_ byte: UInt8) -> Bool {
-        (0x30...0x39).contains(byte) || (0x41...0x5a).contains(byte) || (0x61...0x7a).contains(byte)
     }
 
     public func validate(now: Date = Date()) throws {

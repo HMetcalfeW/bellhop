@@ -77,8 +77,6 @@ struct ApprovalRequest {
 
 enum ApprovalPolicy {
     static let allowedModes: Set<String> = ["default", "acceptEdits"]
-    /// Plaintext budget of the encrypted request detail.
-    static let detailLimit = 2_600
 
     static let systemResolve: (String) -> String = { realPath($0, depth: 0) }
 
@@ -171,26 +169,22 @@ enum ApprovalPolicy {
         for text in [show, request.title, folder] where Redactor.scrub(text).hits > 0 {
             return .no(.secret)
         }
-        guard detailBytes(category, show, request, folder: folder) <= detailLimit else {
+        guard detailBytes(category, show, request, folder: folder) <= RequestDetail.maxPlaintext else {
             return .no(.tooLarge)
         }
         return .eligible(category, show)
     }
 
     /// Size of the encrypted request plaintext with its fixed-width fields at their real widths: `rid`
-    /// is 22 base64url characters, `digest` 64 hex, `exp` ten digits, the title at most 40.
+    /// is 22 base64url characters, `digest` 64 hex, `exp` ten digits, the title at most 40. `.max`
+    /// when it is over `RequestDetail.maxPlaintext`.
     static func detailBytes(_ category: ApprovalCategory, _ show: String,
                             _ request: ApprovalRequest, folder: String) -> Int {
-        let plaintext: [String: Any] = [
-            "v": 1, "t": "req", "rid": String(repeating: "A", count: 22),
-            "sid": request.sessionId, "agent": request.agent,
-            "title": String(request.title.prefix(40)), "where": folder,
-            "tool": request.toolName, "cat": category.rawValue, "show": show,
-            "digest": String(repeating: "0", count: 64), "exp": 1_796_472_000,
-        ]
-        let data = try? JSONSerialization.data(
-            withJSONObject: plaintext, options: [.sortedKeys, .withoutEscapingSlashes])
-        return data?.count ?? .max
+        let detail = RequestDetail(
+            rid: String(repeating: "A", count: 22), sid: request.sessionId, agent: request.agent,
+            title: String(request.title.prefix(40)), place: folder, tool: request.toolName,
+            cat: category.rawValue, show: show, digest: String(repeating: "0", count: 64), exp: 1_796_472_000)
+        return (try? detail.plaintext().count) ?? .max
     }
 }
 
