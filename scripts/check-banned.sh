@@ -36,6 +36,15 @@ SINGLE_LINE_RE="$FLAG_RE|$APPROVAL_RE|$ASK_RE|$POLICY_RE"
 ARGV_RE='["'"'"'`](-a|--ask-for-approval)["'"'"'`]\s*,\s*["'"'"'`]never["'"'"'`]'
 
 failed=0
+allowed=0
+
+# A flag match is exempt only when the SAME line ends in a comment of exactly this form, with a
+# non-empty reason, after the match: `// check-banned: allow <reason>` (or `#` in shell and Python).
+# For an argv pair split over lines, the marker goes on the line where the pair ends. The marker
+# covers the flag checks only: attribution strings and vendor-icon paths can never be allowed. Every
+# allowed line is counted in the final message, so exemptions stay visible in CI logs.
+PERL_MARKER_RE='(?://|#) check-banned: allow \S'
+MARKER_RE='(//|#) check-banned: allow [^[:space:]]'
 
 # Prints the matches and records a failure. git grep exits 1 for "no match" and above 1 for an error.
 scan() { # label, then git grep arguments
@@ -52,10 +61,40 @@ scan() { # label, then git grep arguments
   fi
 }
 
+# Like scan, for the flag check: a git grep hit whose line carries a valid marker after the match is
+# counted in $allowed instead of failing. Hit lines look like path:line:text.
+scan_flags() { # label, then git grep arguments
+  local label="$1" out rc=0 line text before kept=""
+  shift
+  out="$(git -C "$ROOT" grep -n -I "$@")" || rc=$?
+  if [ "$rc" -eq 1 ]; then return 0; fi
+  if [ "$rc" -ne 0 ]; then
+    echo "check-banned: git grep failed (exit $rc) while checking: $label" >&2
+    exit 2
+  fi
+  while IFS= read -r line; do
+    text="${line#*:}"
+    text="${text#*:}"
+    if [[ "$text" =~ $MARKER_RE ]]; then
+      before="${text%%check-banned: allow*}"
+      if grep -Eq -e "$SINGLE_LINE_RE" <<<"$before"; then
+        allowed=$((allowed + 1))
+        continue
+      fi
+    fi
+    kept="$kept$line"$'\n'
+  done <<<"$out"
+  if [ -n "$kept" ]; then
+    echo "check-banned: $label" >&2
+    printf '%s' "$kept" >&2
+    failed=1
+  fi
+}
+
 # The scope of the flag checks: the app's sources and the scripts, minus tests and this script.
 FLAG_SCOPE=(Sources 'scripts/*.sh' 'scripts/*.py' ':(exclude)scripts/test-*' ':(exclude)scripts/check-banned.sh')
 
-scan "permission-skipping flag in Sources/ or a command-building script (AGENTS.md: Safety)" \
+scan_flags "permission-skipping flag in Sources/ or a command-building script (AGENTS.md: Safety)" \
   -E -e "$SINGLE_LINE_RE" -- "${FLAG_SCOPE[@]}"
 
 # Multi-line argv pairs.
@@ -70,18 +109,25 @@ done < <(git -C "$ROOT" ls-files -z -- "${FLAG_SCOPE[@]}")
 if [ "${#scope_files[@]}" -gt 0 ]; then
   rc=0
   hits="$(cd "$ROOT" && perl -e '
-    my $re = shift @ARGV; my $found = 0;
+    my ($re, $marker) = (shift @ARGV, shift @ARGV); my $found = 0;
     for my $f (@ARGV) {
       open(my $fh, "<", $f) or die "check-banned: cannot open $f: $!\n";
       local $/; my $text = <$fh>; close $fh;
       next if !defined $text || index($text, "\0") >= 0;
       while ($text =~ /$re/g) {
-        my $line = 1 + (substr($text, 0, $-[0]) =~ tr/\n//);
-        print "$f:$line: $&\n"; $found = 1;
+        my ($start, $end) = ($-[0], $+[0]);
+        my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);
+        # The marker must sit on the line where the match ends, after the match.
+        my $eol = index($text, "\n", $end); $eol = length($text) if $eol < 0;
+        my $tail = substr($text, $end, $eol - $end);
+        if ($tail =~ /$marker/) { print "ALLOW\t$f:$line\n"; next; }
+        print "HIT\t$f:$line: $&\n"; $found = 1;
       }
     }
     exit($found ? 1 : 0);
-  ' "$ARGV_RE" "${scope_files[@]}")" || rc=$?
+  ' "$ARGV_RE" "$PERL_MARKER_RE" "${scope_files[@]}")" || rc=$?
+  allowed=$((allowed + $(grep -c $'^ALLOW\t' <<<"$hits" || true)))
+  hits="$(grep -v $'^ALLOW\t' <<<"$hits" | sed $'s/^HIT\t//' || true)"
   if [ "$rc" -eq 1 ]; then
     echo "check-banned: banned approval argv elements in Sources/ or a command-building script (AGENTS.md: Safety)" >&2
     echo "$hits" >&2
@@ -123,4 +169,10 @@ if [ "$failed" -ne 0 ]; then
   echo "check-banned: FAILED" >&2
   exit 1
 fi
-echo "check-banned: ok"
+if [ "$allowed" -eq 0 ]; then
+  echo "check-banned: ok"
+elif [ "$allowed" -eq 1 ]; then
+  echo "check-banned: ok (1 line allowed by marker)"
+else
+  echo "check-banned: ok ($allowed lines allowed by marker)"
+fi

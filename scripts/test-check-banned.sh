@@ -209,6 +209,49 @@ expect fail "a copied ChatGPT desktop app icon (com.openai.chat only) is flagged
 expect pass "a screenshot named after an agent is not a vendor icon" "$(fresh_repo v8)" docs/screens/13-new-task-claude-off.png "x"
 expect pass "a doc that mentions the extension ids in its text only" "$(fresh_repo v9)" docs/notes.md "reads anthropic.claude-code- and openai.chatgpt- icons at run time"
 
+# The per-line allow marker: a trailing `// check-banned: allow <reason>` (or `#`) after the match.
+OK_C="// check-banned: allow fixture for a refused value"
+expect pass "marker with a reason exempts a flag in Swift" "$(fresh_repo m1)" Sources/App/Fixture.swift "let draft = \"$MODE\"  $OK_C"
+expect pass "marker with '#' exempts a flag in a shell script" "$(fresh_repo m2)" scripts/launch.sh "codex $MODE # check-banned: allow documents the refusal"
+expect pass "marker with '#' exempts a flag in a Python script" "$(fresh_repo m3)" scripts/launch.py "args = ['$SKIP']  # check-banned: allow fixture"
+expect pass "marker exempts '-a never' and the config spelling too" "$(fresh_repo m4)" Sources/App/Fixture.swift "let s = \"-c $POLICY=never\" $OK_C"
+expect fail "marker without a reason does not exempt" "$(fresh_repo m5)" Sources/App/Fixture.swift "let draft = \"$MODE\"  // check-banned: allow"
+expect fail "marker with only spaces after it does not exempt" "$(fresh_repo m6)" Sources/App/Fixture.swift "let draft = \"$MODE\"  // check-banned: allow   "
+expect fail "marker on the previous line does not exempt" "$(fresh_repo m7)" Sources/App/Fixture.swift "$OK_C
+let draft = \"$MODE\""
+expect fail "marker on the next line does not exempt" "$(fresh_repo m8)" Sources/App/Fixture.swift "let draft = \"$MODE\"
+$OK_C"
+expect fail "a flag that sits inside the marker's own reason does not exempt" "$(fresh_repo m9)" Sources/App/Fixture.swift "let ok = 1 // check-banned: allow $MODE"
+expect fail "marker without the colon is not a marker" "$(fresh_repo m10)" Sources/App/Fixture.swift "let draft = \"$MODE\" // check-banned allow fixture"
+expect fail "marker with no space after // is not a marker" "$(fresh_repo m11)" Sources/App/Fixture.swift "let draft = \"$MODE\" //check-banned: allow fixture"
+expect fail "a marked line does not exempt an unmarked flag elsewhere in the file" "$(fresh_repo m12)" Sources/App/Fixture.swift "let a = \"$MODE\" $OK_C
+let b = \"$SKIP\""
+expect pass "marker at the end of a split argv pair exempts it" "$(fresh_repo m13)" Sources/App/Fixture.swift "let argv = [\"codex\", \"-a\",
+    \"never\"] $OK_C"
+expect fail "marker on the line before a split argv pair does not exempt it" "$(fresh_repo m14)" Sources/App/Fixture.swift "$OK_C
+let argv = [\"codex\", \"-a\",
+    \"never\"]"
+expect fail "marker without a reason on a split argv pair does not exempt it" "$(fresh_repo m15)" Sources/App/Fixture.swift "let argv = [\"codex\", \"-a\",
+    \"never\"] // check-banned: allow"
+expect fail "marker never exempts a Co-Authored-By trailer" "$(fresh_repo m16)" docs/notes.md "$TRAILER: Someone $OK_C"
+expect fail "marker never exempts a 'Generated with' line" "$(fresh_repo m17)" docs/notes.md "$GEN a tool $OK_C"
+expect fail "marker never exempts a vendor extension path" "$(fresh_repo m18)" "assets/openai.chatgpt-0.4.1/icon.png" "x $OK_C"
+expect fail "marker never exempts an extra .icns" "$(fresh_repo m19)" Resources/Vendor.icns "x $OK_C"
+
+# Allowed lines are counted in the ok message.
+repo_m="$(fresh_repo m20)"
+expect pass "(setup) one marked line" "$repo_m" Sources/App/A.swift "let a = \"$MODE\" $OK_C"
+n=$((n + 1))
+run_check "$repo_m" "$TMP/out.$n" || true
+if grep -qx 'check-banned: ok (1 line allowed by marker)' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the ok message counts one allowed line"; else FAIL=$((FAIL + 1)); echo "FAIL - ok message for one allowed line: $(cat "$TMP/out.$n")"; fi
+expect pass "(setup) a second marked line" "$repo_m" scripts/b.sh "codex $MODE # check-banned: allow fixture"
+n=$((n + 1))
+run_check "$repo_m" "$TMP/out.$n" || true
+if grep -qx 'check-banned: ok (2 lines allowed by marker)' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the ok message counts two allowed lines"; else FAIL=$((FAIL + 1)); echo "FAIL - ok message for two allowed lines: $(cat "$TMP/out.$n")"; fi
+n=$((n + 1))
+run_check "$(fresh_repo m21)" "$TMP/out.$n" || true
+if grep -qx 'check-banned: ok' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - with nothing allowed the message stays plain"; else FAIL=$((FAIL + 1)); echo "FAIL - plain ok message: $(cat "$TMP/out.$n")"; fi
+
 expect pass "ordinary '-a' flags do not trip it" "$(fresh_repo n1)" Sources/App/Git.swift 'let argv = ["git", "branch", "-a"]'
 expect pass "'-a' followed by another flag does not trip it" "$(fresh_repo n2)" scripts/ls.sh 'ls -a --color'
 expect pass "array '-a' then an unrelated element" "$(fresh_repo n3)" Sources/App/Git.swift 'let argv = ["ls", "-a", "nevermind"]'
