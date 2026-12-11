@@ -386,7 +386,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #"{"model":"opus",}"#, #"{"model":"opus"} x"#, "// c\n{}", "/* c */ {}", #"{"a":-}"#, #"{"a":01}"#, #"{"a":1.}"#,
         #"{"a":.5}"#, #"{"a":+1}"#, #"{"a":1e}"#, #"{"a":NaN}"#, #"{"a":Infinity}"#, #"{'a':1}"#, #"{a:1}"#,
         #"{"a":tru}"#, #"{"a":nul}"#, #"{"a":"\q"}"#, #"{"a":"\u12G4"}"#, #"{"a":"x"#, #"{"a":1"#, #"{"a" 1}"#,
-        #"{"a":1 "b":2}"#, #"[1,]"#, "", "   ", "{", #"{"a":[}"#, "{\"a\":\"tab\there\"}", "{\"a\":\"line\nbreak\"}",
+        #"{"a":1 "b":2}"#, #"[1,]"#, "\u{0B}", "\u{A0}", "\u{FEFF}", " x ", "{", #"{"a":[}"#, "{\"a\":\"tab\there\"}", "{\"a\":\"line\nbreak\"}",
         #"{"model":"opus"}{"model":"sonnet"}"#,
         // valid JSON that is not an object has no settings in it
         "[]", #""text""#, "3", "true", "null",
@@ -403,6 +403,25 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #"{"a":1e400,"b":12345678901234567890123}"#,
     ]) func validTextIsOk(text: String) {
         #expect(project(user: text).states == ["missing", "missing", "ok"], "\(text)")
+    }
+
+    /// A zero-byte or whitespace-only file is `{}`, in every layer, and never hides a lower layer.
+    @Test(arguments: ["", " ", "\n", " \t\r\n \n"])
+    func aBlankFileIsOkAndSetsNothingInEveryLayer(text: String) throws {
+        let user = project(user: text)
+        #expect(user.states == ["missing", "missing", "ok"], "user \(text.debugDescription)")
+        #expect(user.readings.allSatisfy { $0.value == nil })
+
+        let lower = #"{"model":"user"}"#
+        let projectOnly = project(user: lower, project: text)
+        #expect(projectOnly.states == ["missing", "ok", "ok"], "project \(text.debugDescription)")
+        let localOnly = project(user: lower, local: text)
+        #expect(localOnly.states == ["ok", "missing", "ok"], "local \(text.debugDescription)")
+        for result in [projectOnly, localOnly] {
+            let model = try #require(pick("claude.model", in: result))
+            #expect(model.value == .string("user"))
+            #expect(model.layers.map(\.layer) == [.user])
+        }
     }
 
     @Test func aByteOrderMarkDoesNotHideTheValues() throws {

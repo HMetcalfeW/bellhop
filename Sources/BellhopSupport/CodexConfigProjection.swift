@@ -24,7 +24,7 @@ public enum CodexConfigProjection {
     /// `tui.notifications` set to a list of events reads `.list`.
     public static func snapshot(configRead: [String: Any], models: [[String: Any]], profiles: [[String: Any]],
                                 requirements: [String: Any]?, fileNames: [String: [String]],
-                                cwd: String?) -> HarnessSnapshot? {
+                                cwd: String?, fileExists: (String) -> Bool = { _ in true }) -> HarnessSnapshot? {
         guard let reply = try? Reply(configRead) else { return nil }
         let rows = HarnessCatalog.all.filter { $0.harness == .codex }
         guard let readings = try? rows.flatMap({ try reply.readings(for: $0, fileNames: fileNames) }) else { return nil }
@@ -32,12 +32,23 @@ public enum CodexConfigProjection {
             harness: .codex,
             version: reply.userVersion,
             cwd: cwd,
-            files: reply.files,
+            files: reply.files(fileExists: fileExists),
             readings: readings,
             models: models.compactMap(model),
             profiles: profiles.compactMap(profile),
             requirements: requirements.flatMap(self.requirements),
             blind: [])
+    }
+
+    /// What a Codex home that does not exist reads as: its `config.toml` is missing and nothing is
+    /// set. Starting `codex app-server` would create the home and its databases, so the hook builds
+    /// this instead when it finds no home folder.
+    public static func notSetUp(userFile: String, cwd: String?) -> HarnessSnapshot {
+        let empty: [String: Any] = ["config": [String: Any](), "origins": [String: Any]()]
+        var result = snapshot(configRead: empty, models: [], profiles: [], requirements: nil,
+                              fileNames: [:], cwd: cwd) ?? HarnessSnapshot(harness: .codex, cwd: cwd)
+        result.files = [HarnessFile(layer: .user, path: clean(userFile), state: "missing")]
+        return result
     }
 
     // MARK: - Limits
@@ -194,11 +205,13 @@ private struct Reply {
         return user?.version.map(CodexConfigProjection.clean) ?? ""
     }
 
-    /// The layers that have a file, as `files`. A layer with a `disabledReason` is listed as disabled.
-    var files: [HarnessFile] {
+    /// The layers that have a file, as `files`. A layer with a `disabledReason` is listed as disabled;
+    /// otherwise a file that is not there is "missing".
+    func files(fileExists: (String) -> Bool) -> [HarnessFile] {
         layers.compactMap { layer in
             guard let kind = layer.source.layer, let path = layer.source.file, path.hasPrefix("/") else { return nil }
-            return HarnessFile(layer: kind, path: CodexConfigProjection.clean(path), state: layer.enabled ? "ok" : "disabled")
+            let state = !layer.enabled ? "disabled" : fileExists(path) ? "ok" : "missing"
+            return HarnessFile(layer: kind, path: CodexConfigProjection.clean(path), state: state)
         }
     }
 

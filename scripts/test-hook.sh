@@ -544,6 +544,12 @@ for line in sys.stdin:
     open(os.environ["FAKE_METHODS"], "a").write("%s\t%s\n" % (method, json.dumps(params, sort_keys=True)))
     if "id" not in msg:
         continue
+    # A "delay" file makes every answer late by that many seconds, so a run can pass each call's own limit
+    # and still exceed the whole exchange's.
+    delay = hs_text("delay")
+    if delay:
+        open(os.environ["FAKE_APPPID"], "w").write(str(os.getpid()))
+        time.sleep(float(delay))
     res = {}
     if method not in KNOWN:
         bad("unknown method %s" % method)
@@ -883,7 +889,7 @@ hsmode() { printf '%s' "$2" > "$HS/$1.mode"; }
 # appended to hc.all for the secrecy search. A 40 s guard turns a hang into rc 999; a healthy run is far inside it.
 runhc() {
   rm -f "$T/hc.out" "$T/hc.err" "$T/fake-calls.log" "$T/fake-methods.log" "$T/fake-bad.log" "$T/fake-app-pid" "$T/modellist.log" "$T/fake-env.txt"
-  BELLHOP_HOME="$HCH" CODEX_HOME="$HCX" BELLHOP_CODEX="${HC_CODEX-$FC}" "$HOOK" harness-config "$@" >"$T/hc.out" 2>"$T/hc.err" & local hp=$!
+  BELLHOP_HOME="$HCH" CODEX_HOME="${HC_CODEX_HOME-$HCX}" BELLHOP_CODEX="${HC_CODEX-$FC}" "$HOOK" harness-config "$@" >"$T/hc.out" 2>"$T/hc.err" & local hp=$!
   for _ in $(seq 400); do kill -0 "$hp" 2>/dev/null || break; sleep 0.1; done
   if kill -0 "$hp" 2>/dev/null; then kill -9 "$hp"; wait "$hp" 2>/dev/null; rc=999; else wait "$hp"; rc=$?; fi
   cat "$T/hc.out" "$T/hc.err" >> "$T/hc.all"
@@ -905,7 +911,8 @@ hsfixtures() {
            {"name":{"type":"user","file":"$HCX/config.toml","profile":null},"version":"sha256:user0001",
             "config":{"model":"gpt-6.2-sol","approval_policy":"on-request","developer_instructions":"SECRET-INSTR-CODEX",
               "mcp_servers":{"github":{"command":"npx","enabled":true,"env":{"GITHUB_TOKEN":"SECRET-MCP-ENV-CODEX"},
-                "http_headers":{"Authorization":"SECRET-MCP-HEADER-CODEX"}}}}}]}
+                "http_headers":{"Authorization":"SECRET-MCP-HEADER-CODEX"}}}}},
+           {"name":{"type":"system","file":"$T/hc-no-system/config.toml"},"version":"sha256:sys0001","config":{}}]}
 JSON
   cat > "$HS/profiles-1.json" <<'JSON'
 {"data":[{"id":":workspace","allowed":true,"description":"Workspace"},{"id":":read-only","allowed":false}],"nextCursor":"page2"}
@@ -967,6 +974,41 @@ runhc read claude --cwd "$T/hc-link"
 check "harness-config/claude --cwd through a symlink to a folder: accepted, read at its real path, the caller's text repeated" hjq "d['cwd']=='$T/hc-link' and d['files'][0]['path']=='$HPR/.claude/settings.local.json' and d['files'][0]['state']=='ok'"
 rm -f "$T/hc-link"
 
+# The home folder as --cwd: its .claude/settings.json is the user's file, so it is one layer, not also a project's.
+runhc read claude --cwd "$HCH"
+check "harness-config/claude --cwd home: exit 0" test $rc -eq 0
+check "harness-config/claude --cwd home: the user file is listed once; local stays, project is not repeated" hjq "[(f['layer'],f['state']) for f in d['files']]==[('local','missing'),('user','ok')]"
+check "harness-config/claude --cwd home: a user value is the user's, never Project" hjq "R[('claude.model',None)]['origin']=='user' and [l['layer'] for l in R[('claude.model',None)]['layers']]==['user']"
+check "harness-config/claude --cwd home: custom agents are the user's, listed once" hjq "[l['layer'] for l in R[('claude.agentFiles',None)]['layers']]==['user']"
+ln -s "$HCH" "$T/hc-homelink"; mv "$HCSET" "$HCH/real-settings.json"; ln -s "$HCH/real-settings.json" "$HCSET"
+runhc read claude --cwd "$T/hc-homelink"
+check "harness-config/claude --cwd home through links to the folder and the file: still one user layer" hjq "[(f['layer'],f['state']) for f in d['files']]==[('local','missing'),('user','ok')] and [l['layer'] for l in R[('claude.model',None)]['layers']]==['user']"
+printf '{"model":"project-local"}' > "$HCH/.claude/settings.local.json"
+runhc read claude --cwd "$HCH"
+check "harness-config/claude --cwd home: the home's settings.local.json is a different file and stays a local layer" hjq "[(f['layer'],f['state']) for f in d['files']]==[('local','ok'),('user','ok')] and R[('claude.model',None)]['origin']=='local'"
+rm -f "$HCSET" "$HCH/.claude/settings.local.json" "$T/hc-homelink"; mv "$HCH/real-settings.json" "$HCSET"
+
+# A blank project, local or user file is {} and no failure; it never hides the user's values.
+: > "$HP/.claude/settings.json"; printf ' \n\t\r\n' > "$HP/.claude/settings.local.json"
+runhc read claude --cwd "$HP"
+check "harness-config/claude: blank project and local files: exit 0" test $rc -eq 0
+check "harness-config/claude: blank project and local files are ok and set nothing; the user's value stands" hjq "[(f['layer'],f['state']) for f in d['files']]==[('local','ok'),('project','ok'),('user','ok')] and R[('claude.model',None)]['origin']=='user' and [l['layer'] for l in R[('claude.model',None)]['layers']]==['user']"
+rm -f "$HP/.claude/settings.local.json" "$HP/.claude/settings.json"
+
+# A folder with far more entries than the cap, a few of them agent files: the walk stops at the cap, so it
+# lists fewer than all 500 of them. (How many it finds depends on the order the file system returns.)
+rm -rf "$HCH/.claude/agents"; mkdir -p "$HCH/.claude/agents"
+python3 -I - "$HCH/.claude/agents" <<'PY'
+import os, sys
+d = sys.argv[1]
+for i in range(20000):
+    open(os.path.join(d, "a%05d.md" % i if i % 40 == 0 else "f%05d.txt" % i), "w").close()
+PY
+check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(ls "$HCH/.claude/agents" | grep -c '\.md$')" = 500 -a "$(ls "$HCH/.claude/agents" | wc -l | tr -d ' ')" = 20000
+runhc read claude
+check "harness-config/claude: a folder of 20000 entries is cut at the cap, not walked to its end (fewer than the 500 agent files listed)" hjq "len(R[('claude.agentFiles',None)]['value']['list'])<500"
+rm -rf "$HCH/.claude/agents"
+
 # A project file that is broken, a FIFO or too large costs only its own layer.
 printf '{"model":' > "$HP/.claude/settings.json"
 rm -f "$HP/.claude/settings.local.json"; mkfifo "$HP/.claude/settings.local.json"
@@ -986,10 +1028,16 @@ ln -s "$HCH/nowhere.json" "$HCSET"
 runhc read claude
 check "harness-config/claude: a dangling symlink is a missing file" hjq "d['version']=='' and d['files'][0]['state']=='missing'"
 rm -f "$HCSET"
-for badjson in '{"model":' '{"a":1,}' '[]' ''; do
+for badjson in '{"model":' '{"a":1,}' '[]' $'\v' 'x'; do
   printf '%s' "$badjson" > "$HCSET"
   runhc read claude
   hfail "harness-config/claude: user file '$badjson' is not an object of valid JSON" 3
+done
+for blank in '' ' ' $'\n' $' \t\r\n '; do
+  printf '%s' "$blank" > "$HCSET"
+  runhc read claude
+  check "harness-config/claude: a blank user file ($(printf '%s' "$blank" | wc -c | tr -d ' ') bytes): exit 0, state ok, nothing read from it" test $rc -eq 0
+  check "harness-config/claude: a blank user file ($(printf '%s' "$blank" | wc -c | tr -d ' ') bytes): the file is ok and sets no model" hjq "d['files']==[{'layer':'user','path':'$HCH/.claude/settings.json','state':'ok'}] and R[('claude.model',None)].get('value') is None"
 done
 rm -f "$HCSET"; mkfifo "$HCSET"
 runhc read claude
@@ -998,6 +1046,17 @@ hfail "harness-config/claude: a FIFO as the user file" 6
 rm -f "$HCSET"; head -c 2097152 /dev/zero | tr '\0' ' ' > "$HCSET"
 runhc read claude
 hfail "harness-config/claude: a 2 MB user file" 6
+# Under the 1 MB read limit, but each list is printed twice (its value and its layer's), so the snapshot is over 1 MB.
+rm -f "$HCSET"
+python3 -I - "$HCSET" <<'PY'
+import json, sys
+big = ["x" * 400 + str(i) for i in range(500)]
+json.dump({"permissions": {"allow": big, "ask": big, "deny": big, "additionalDirectories": big}}, open(sys.argv[1], "w"))
+PY
+check "harness-config/claude: the large file is under 1 MB itself" test "$(wc -c < "$HCSET" | tr -d ' ')" -lt 1048576
+runhc read claude
+hfail "harness-config/claude: a snapshot over 1 MB" 6
+check "harness-config/claude: a snapshot over 1 MB says so" grep -q 'over 1 MB' "$T/hc.err"
 rm -f "$HCSET"; mkdir "$HCSET"
 runhc read claude
 hfail "harness-config/claude: a folder as the user file" 6
@@ -1034,6 +1093,7 @@ done
 mkdir -p "$HCX/agents" "$HCX/rules"
 check "harness-config/fixtures: the Codex home holds nothing but the folders the test made" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$')"
 printf 'x' > "$HCX/agents/reviewer.toml"; printf 'x' > "$HCX/agents/notes.md"; printf 'x' > "$HCX/rules/default.rules"
+printf 'model = "gpt-6.2-sol"\n' > "$HCX/config.toml"
 export BELLHOP_TEST_SECRET_TOKEN=x
 runhc read codex --cwd "$HP" --models
 unset BELLHOP_TEST_SECRET_TOKEN
@@ -1050,13 +1110,14 @@ check "harness-config/codex --models: model/list is asked with limit 100, no hid
 check "harness-config/codex --models: the child was started with app-server and nothing else" test "$(cat "$T/fake-calls.log")" = "app-server"
 check "harness-config/codex --models: the child saw an allowlisted environment (secret dropped, CODEX_HOME passed)" bash -c "
   [ -s '$T/fake-env.txt' ] && ! grep -qx BELLHOP_TEST_SECRET_TOKEN '$T/fake-env.txt' && grep -qx CODEX_HOME '$T/fake-env.txt'"
-check "harness-config/codex --models: version, the folder as given, the layers" hjq "d['v']==1 and d['harness']=='codex' and d['version']=='sha256:user0001' and d['cwd']=='$HP' and [(f['layer'],f['path'],f['state']) for f in d['files']]==[('project','/Users/you/work/site/.codex/config.toml','ok'),('user','$HCX/config.toml','ok')] and d['blind']==[]"
+check "harness-config/codex --models: version, the folder as given, the layers" hjq "d['v']==1 and d['harness']=='codex' and d['version']=='sha256:user0001' and d['cwd']=='$HP' and [(f['layer'],f['path'],f['state']) for f in d['files']]==[('project','/Users/you/work/site/.codex/config.toml','missing'),('user','$HCX/config.toml','ok'),('managed','$T/hc-no-system/config.toml','missing')] and d['blind']==[]"
 check "harness-config/codex --models: a value with its origin and each layer, highest first" hjq "R[('codex.model',None)]['value']=={'string':'gpt-6.2-astra'} and R[('codex.model',None)]['origin']=='project' and [(l['layer'],l['value']['string']) for l in R[('codex.model',None)]['layers']]==[('project','gpt-6.2-astra'),('user','gpt-6.2-sol')]"
 check "harness-config/codex --models: the models, the hidden one dropped, the default marked" hjq "[(m['id'],m['isDefault']) for m in d['models']]==[('acct-pro',True),('acct-mini',False)]"
 check "harness-config/codex --models: the profiles of both pages with their allowed flag" hjq "[(p['id'],p['allowed']) for p in d['profiles']]==[(':workspace',True),(':read-only',False),('corp',True)]"
 check "harness-config/codex --models: requirements hold the four allow-lists and nothing else, a granular policy by name" hjq "d['requirements']=={'allowedApprovalPolicies':['on-request','granular'],'allowedWebSearchModes':['disabled','cached'],'allowedPermissionProfiles':{':workspace':True}}"
 check "harness-config/codex --models: agent and rule file names, by their own suffix" bash -c "grep -q reviewer.toml '$T/hc.out' && grep -q default.rules '$T/hc.out' && ! grep -q notes.md '$T/hc.out'"
-check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$')"
+check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$' -e '^config.toml$')"
+check "harness-config/codex --models: a layer's file that is not there is missing, one that is there is ok" hjq "[f['state'] for f in d['files']]==['missing','ok','missing']"
 
 # Without --models model/list is never sent; without --cwd no folder is sent anywhere.
 runhc read codex
@@ -1134,6 +1195,35 @@ runhc read codex
 hfail "harness-config/codex: an app-server that never answers is stopped at its limit" 5
 check "harness-config/codex: the silent app-server was killed" dead "$T/fake-app-pid"
 rm -f "$HS/config.mode"
+# Each answer comes after 7 s, inside the 10 s a call may take, so only the 12 s limit on the whole exchange
+# can stop the second call; it does, with the handshake done and config/read waiting. This run takes 12 s.
+printf '7' > "$HS/delay"
+runhc read codex
+hfail "harness-config/codex: slow answers that together pass the 12 s overall limit are stopped by it" 5
+check "harness-config/codex: the overall limit is a timeout, reached during config/read" bash -c "grep -q 'did not answer in time' '$T/hc.err' && [ \"\$(cut -f1 '$T/fake-methods.log' | paste -sd' ' -)\" = 'initialize initialized config/read' ]"
+check "harness-config/codex: the slow app-server was killed" dead "$T/fake-app-pid"
+rm -f "$HS/delay"
+
+# A Codex home that does not exist is not set up: a snapshot with no config file, and Codex is not started
+# (it would create the folder and its databases because a page was opened).
+NOHOME="$T/hc-no-codex-home"
+HC_CODEX_HOME="$NOHOME" runhc read codex --cwd "$HP" --models
+check "harness-config/codex: no Codex home: exit 0, stderr empty" bash -c "[ $rc -eq 0 ] && [ ! -s '$T/hc.err' ]"
+check "harness-config/codex: no Codex home: Codex was never started" test ! -e "$T/fake-calls.log" -a ! -e "$T/fake-methods.log"
+check "harness-config/codex: no Codex home: the folder was not created" test ! -e "$NOHOME"
+check "harness-config/codex: no Codex home: the user file is missing, nothing is read, the folder is repeated" hjq "d['harness']=='codex' and d['version']=='' and d['cwd']=='$HP' and d['files']==[{'layer':'user','path':'$NOHOME/config.toml','state':'missing'}] and all(x.get('value') is None for x in d['readings']) and d['models']==[] and d['profiles']==[] and 'requirements' not in d"
+ln -s "$T/hc-nowhere" "$T/hc-dangling-home"
+HC_CODEX_HOME="$T/hc-dangling-home" runhc read codex
+check "harness-config/codex: a Codex home that is a dangling link is not set up either, and nothing is created through it" bash -c "[ $rc -eq 0 ] && [ ! -e '$T/fake-calls.log' ] && [ ! -e '$T/hc-nowhere' ]"
+rm -f "$T/hc-dangling-home"
+HC_CODEX="" HC_CODEX_HOME="$NOHOME" runhc read codex
+hfail "harness-config/codex: no Codex program is still exit 4 when there is no home" 4
+# A program that is executable but cannot be started (its interpreter is not there) is a failure to start.
+printf '#!/nonexistent/bellhop-interpreter\n' > "$T/hc-bad-codex"; chmod +x "$T/hc-bad-codex"
+HC_CODEX="$T/hc-bad-codex" runhc read codex
+hfail "harness-config/codex: a Codex that cannot be started, with its home there" 5
+check "harness-config/codex: a Codex that cannot be started is named as such" grep -q 'could not start codex app-server' "$T/hc.err"
+rm -f "$T/hc-bad-codex"
 
 # --- Everything the hook printed, in every run above, holds no secret.
 check "harness-config/secrets: the runs printed something to search" test -s "$T/hc.all"

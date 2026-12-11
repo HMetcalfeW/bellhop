@@ -339,6 +339,30 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(subject.revealTitle == "Show config.toml in Finder")
     }
 
+    @Test(arguments: [AgentHarness.claude, .codex])
+    func aMissingUserFileHasNoFinderRow(_ harness: AgentHarness) {
+        let name = harness == .claude ? "settings.json" : "config.toml"
+        let missing = HarnessFile(layer: .user, path: "/Users/you/.\(harness.rawValue)/\(name)", state: "missing")
+        let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [harness: .loaded(snap(harness, files: [missing]))]))
+        subject.perform(.tab(harness))
+        #expect(subject.revealTitle == nil)
+        #expect(subject.keyRows(for: .home) == [.openFolder] + subject.groups.flatMap(\.rows).compactMap(\.action))
+        #expect(subject.revealTarget(harness) == nil)
+    }
+
+    /// Codex's home folder does not exist: the hook answers with a snapshot and no error, and the page shows
+    /// Codex's rows with no value from any file, rather than a failure.
+    @Test func aCodexThatIsNotSetUpShowsItsRowsFromNoFileAndNoFailure() {
+        let snapshot = CodexConfigProjection.notSetUp(userFile: "/Users/you/.codex/config.toml", cwd: nil)
+        let subject = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.codex: .loaded(snapshot)]))
+        subject.perform(.tab(.codex))
+        #expect(subject.pageState == .loaded)
+        #expect(!subject.groups.isEmpty)
+        #expect(subject.groups.flatMap(\.rows).allSatisfy { $0.origin == nil && !$0.locked && $0.warning == nil })
+        #expect(subject.revealTitle == nil)
+        #expect(subject.rootValue == "")
+    }
+
     @Test(arguments: [
         ("settings.json", "ok", false, false),                          // missing on disk
         ("relative/settings.json", "ok", true, false),                  // not absolute

@@ -83,6 +83,26 @@ import Testing
         return json + String(repeating: " ", count: bytes - json.utf8.count)
     }
 
+    /// The runner the app uses, run against a stand-in hook. Without its output limit the process exits 0 and
+    /// the whole text is held in memory, and only the decoder's own size check would reject it later.
+    @Test func theLiveRunnerRefusesMoreThanTheContractsLimitAtTheSource() async throws {
+        let limit = HarnessContract.maxSnapshotBytes
+        for (bytes, refused) in [(limit, false), (limit + 1, true)] {
+            let (url, dir) = try hook("head -c \(bytes) /dev/zero | tr '\\0' a")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let (code, text): (Int32, String) = await withCheckedContinuation { cont in
+                HarnessSettingsStore.liveRunner(url.path, []) { cont.resume(returning: ($0, $1)) }
+            }
+            if refused {
+                #expect(code == Run.outputTooLarge)
+                #expect(text.isEmpty, "never a truncated parse")
+            } else {
+                #expect(code == 0)
+                #expect(text.utf8.count == limit)
+            }
+        }
+    }
+
     @Test func aSnapshotAtTheContractsLimitLoadsAndOneByteMoreFails() async throws {
         let limit = HarnessContract.maxSnapshotBytes
         for (bytes, loads) in [(limit, true), (limit + 1, false)] {

@@ -40,9 +40,10 @@ private func read(config: String, origins: String = "{}", layers: String? = "[]"
 
 private func project(_ read: [String: Any], models: [[String: Any]] = [], profiles: [[String: Any]] = [],
                      requirements: [String: Any]? = nil, fileNames: [String: [String]] = [:],
-                     cwd: String? = nil) -> HarnessSnapshot? {
+                     cwd: String? = nil, fileExists: (String) -> Bool = { _ in true }) -> HarnessSnapshot? {
     CodexConfigProjection.snapshot(configRead: read, models: models, profiles: profiles,
-                                   requirements: requirements, fileNames: fileNames, cwd: cwd)
+                                   requirements: requirements, fileNames: fileNames, cwd: cwd,
+                                   fileExists: fileExists)
 }
 
 private func reading(_ snapshot: HarnessSnapshot?, _ id: String, instance: String? = nil) -> HarnessReading? {
@@ -107,6 +108,36 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
             HarnessFile(layer: .user, path: userFile, state: "ok"),
             HarnessFile(layer: .managed, path: "/etc/codex/config.toml", state: "ok"),
         ])
+    }
+
+    @Test func aLayerFileThatIsNotThereIsMissingAndTheOthersStayOk() throws {
+        let there: Set<String> = [userFile]
+        let snapshot = try #require(project(twoLayers(), fileExists: { there.contains($0) }))
+        #expect(snapshot.files == [
+            HarnessFile(layer: .project, path: "/Users/you/work/site/.codex/config.toml", state: "missing"),
+            HarnessFile(layer: .user, path: userFile, state: "ok"),
+            HarnessFile(layer: .managed, path: "/etc/codex/config.toml", state: "missing"),
+        ])
+        #expect(reading(snapshot, "codex.model")?.value != nil, "a missing file changes no reading")
+    }
+
+    @Test func aDisabledLayerStaysDisabledWhetherOrNotItsFileIsThere() throws {
+        let off = #"{"name":{"type":"system","file":"/etc/codex/config.toml"},"version":"sha256:x","config":{},"disabledReason":"untrusted"}"#
+        for exists in [true, false] {
+            let snapshot = try #require(project(read(config: "{}", layers: "[\(off)]"), fileExists: { _ in exists }))
+            #expect(snapshot.files.map(\.state) == ["disabled"])
+        }
+    }
+
+    @Test func aHomeThatDoesNotExistReadsAsNotSetUp() throws {
+        let snapshot = CodexConfigProjection.notSetUp(userFile: userFile, cwd: "/Users/you/work/site")
+        #expect(snapshot.harness == .codex)
+        #expect(snapshot.cwd == "/Users/you/work/site")
+        #expect(snapshot.files == [HarnessFile(layer: .user, path: userFile, state: "missing")])
+        #expect(snapshot.version == "")
+        #expect(snapshot.readings.allSatisfy { $0.value == nil && $0.layers.isEmpty })
+        #expect(snapshot.models.isEmpty && snapshot.profiles.isEmpty && snapshot.requirements == nil)
+        #expect(HarnessSnapshot.decode(try JSONEncoder().encode(snapshot), expecting: .codex) == snapshot)
     }
 
     @Test func aRowNobodySetsIsAlwaysShownOnlyWhenTheCatalogSaysSo() throws {

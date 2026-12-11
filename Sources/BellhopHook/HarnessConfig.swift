@@ -12,10 +12,11 @@ import Foundation
 ///
 ///   stdout  the snapshot (exit 0); nothing otherwise
 ///   stderr  one line when the exit is not 0
-///   exit    0 printed; 2 bad arguments or `--cwd`; 3 Claude's settings.json is not JSON; 4 no Codex
-///           program; 5 Codex did not start, answer in time or answer in a shape the projection
-///           knows (or the snapshot is over 1 MB); 6 Claude's settings.json cannot be read (or the
-///           snapshot is over 1 MB)
+///   exit    0 printed (a Codex home folder that does not exist is a snapshot with no config file,
+///           and Codex is not started); 2 bad arguments or `--cwd`; 3 Claude's settings.json is not JSON;
+///           4 no Codex program; 5 Codex did not start, answer in time or answer in a shape the
+///           projection knows (or the snapshot is over 1 MB); 6 Claude's settings.json cannot be read
+///           (or the snapshot is over 1 MB)
 enum HarnessConfig {
     static let badArguments: Int32 = 2
     static let notJSON: Int32 = 3
@@ -101,17 +102,23 @@ enum HarnessConfig {
         let claudeDir = Installer.home.appendingPathComponent(".claude", isDirectory: true)
         // Highest precedence first; the user's file is always last. `shown` is the path the app is told.
         var paths: [(layer: HarnessLayer, url: URL, shown: String)] = []
-        var fileNames: [String: [String]] = ["user": names(in: claudeDir.appendingPathComponent("agents"), suffix: ".md")]
+        let userAgents = claudeDir.appendingPathComponent("agents")
+        var fileNames: [String: [String]] = ["user": names(in: userAgents, suffix: ".md")]
+        let userShown = claudeDir.appendingPathComponent("settings.json")
+        let userFile = Installer.resolvedTarget(userShown)
         if let folder = request.folder {
             let project = URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent(".claude", isDirectory: true)
             for (layer, name) in [(HarnessLayer.local, "settings.local.json"), (.project, "settings.json")] {
                 let file = project.appendingPathComponent(name)
-                paths.append((layer, file, file.path))
+                // With the home folder as `--cwd`, the project's file is the user's own: one file is one layer.
+                if identity(of: file) != identity(of: userFile) { paths.append((layer, file, file.path)) }
             }
-            fileNames["project"] = names(in: project.appendingPathComponent("agents"), suffix: ".md")
+            let projectAgents = project.appendingPathComponent("agents")
+            if identity(of: projectAgents) != identity(of: userAgents) {
+                fileNames["project"] = names(in: projectAgents, suffix: ".md")
+            }
         }
-        let userShown = claudeDir.appendingPathComponent("settings.json")
-        paths.append((.user, Installer.resolvedTarget(userShown), userShown.path))
+        paths.append((.user, userFile, userShown.path))
         let userIndex = paths.count - 1
 
         var layers: [(layer: HarnessLayer, data: Data?)] = []
@@ -161,12 +168,29 @@ enum HarnessConfig {
         return .unreadable
     }
 
+    /// What a path names once links are followed, to tell whether two paths are one file. A path that
+    /// is not there is its folder's real path and its own name, so two missing paths can still match.
+    private static func identity(of url: URL) -> String {
+        if let real = realpath(url.path, nil) {
+            defer { free(real) }
+            return String(cString: real)
+        }
+        let parent = url.deletingLastPathComponent().path
+        guard let real = realpath(parent, nil) else { return url.path }
+        defer { free(real) }
+        return String(cString: real) + "/" + url.lastPathComponent
+    }
+
     /// File names in `directory` ending in `suffix`. Only the directory is listed; no file is opened.
+    /// At most `maxFileNames` entries are looked at, matching or not, so a folder with millions of
+    /// other files is not walked to its end.
     private static func names(in directory: URL, suffix: String) -> [String] {
         guard let dir = opendir(directory.path) else { return [] }
         defer { closedir(dir) }
         var found: [String] = []
-        while let entry = readdir(dir), found.count < maxFileNames {
+        var looked = 0
+        while looked < maxFileNames, let entry = readdir(dir) {
+            looked += 1
             let name = withUnsafePointer(to: entry.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
             }
@@ -180,6 +204,11 @@ enum HarnessConfig {
     static func readCodex(_ request: Request) -> Int32 {
         guard let codex = locateCodex() else { return fail(noCodex, "no codex program found") }
         let home = CodexInstaller.codexHome
+        // Starting the app-server makes the home and its databases, and the user only opened a page.
+        if isMissing(home.path) {
+            return emit(CodexConfigProjection.notSetUp(userFile: home.appendingPathComponent("config.toml").path, cwd: request.cwd),
+                        tooLargeExit: noAnswer)
+        }
         let rpc: CodexRPC
         do { rpc = try CodexRPC(codex: codex, home: home, overall: codexLimit) } catch { return fail(noAnswer, "could not start codex app-server") }
         defer { rpc.close() }
@@ -203,9 +232,16 @@ enum HarnessConfig {
         let fileNames = codexFileNames(home: home)
         guard let snapshot = CodexConfigProjection.snapshot(
             configRead: config, models: models, profiles: profiles, requirements: requirements,
-            fileNames: fileNames, cwd: request.cwd)
+            fileNames: fileNames, cwd: request.cwd, fileExists: { !isMissing($0) })
         else { return fail(noAnswer, "codex app-server answered in a shape this version does not read") }
         return emit(snapshot, tooLargeExit: noAnswer)
+    }
+
+    /// True only when the path is known not to exist (a dangling link included). A path that cannot
+    /// be checked for another reason, such as a folder with no search permission, is not missing.
+    private static func isMissing(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 
     /// The names the catalog's `fileNames` rows ask for, from the Codex home.
