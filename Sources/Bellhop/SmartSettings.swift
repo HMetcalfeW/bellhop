@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 // Smart Titles settings as data (docs/plans/bellhop-smart-titles.md): the provider, the
@@ -63,12 +64,8 @@ enum SmartModels {
     /// `^[A-Za-z0-9][A-Za-z0-9._:@-]{0,79}$`, checked by hand because `$` in a regex also matches before a final newline.
     static func isValidID(_ id: String) -> Bool {
         let bytes = Array(id.utf8)
-        guard (1...80).contains(bytes.count), isAlphanumeric(bytes[0]) else { return false }
-        return bytes.dropFirst().allSatisfy { isAlphanumeric($0) || ".:_@-".utf8.contains($0) }
-    }
-
-    private static func isAlphanumeric(_ byte: UInt8) -> Bool {
-        (0x30...0x39).contains(byte) || (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte)
+        guard (1...80).contains(bytes.count), ASCIIName.isAlphanumeric(bytes[0]) else { return false }
+        return bytes.dropFirst().allSatisfy { ASCIIName.isAlphanumeric($0) || ".:_@-".utf8.contains($0) }
     }
 
     static func builtIn(id: String) -> SmartBuiltInModel? { builtIn.first { $0.id == id } }

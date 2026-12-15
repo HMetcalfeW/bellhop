@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 import Testing
@@ -249,8 +250,8 @@ private func drainMain() {
         connection.finish(second)
         let (bytes, eof) = client.readToEnd()
         let expected: Data = switch first {
-        case .allow?: Data(DecisionServer.allowLine.utf8)
-        case .deny?: Data(DecisionServer.denyLine.utf8)
+        case .allow?: Data(DecisionWire.allowLine.utf8)
+        case .deny?: Data(DecisionWire.denyLine.utf8)
         case nil: Data()
         }
         #expect(bytes == expected)
@@ -270,7 +271,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         #expect(r.seen.line(0).count == 120 * 1024)
         r.seen.connection(0).finish(.deny)
-        #expect(client.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
+        #expect(client.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
 
     @Test(arguments: [128 * 1024 + 1, 300 * 1024])
@@ -395,7 +396,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         usleep(1_300_000)
         r.seen.connection(0).finish(.allow)
-        #expect(client.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(client.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
     }
 
     // MARK: Two clients, peers that leave
@@ -412,8 +413,8 @@ private func drainMain() {
             let wanted: ReplyDecision = r.seen.line(i) == Data("{\"n\":1}".utf8) ? .allow : .deny
             r.seen.connection(i).finish(wanted)
         }
-        #expect(first.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
-        #expect(second.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
+        #expect(first.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
+        #expect(second.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
 
     @Test func aPeerThatClosesBeforeFinishFiresGoneOnceOnMain() throws {
@@ -475,7 +476,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 9))
         #expect(r.seen.line(8) == Data("{\"n\":10}".utf8))
         r.seen.connection(8).finish(.allow)
-        #expect(tenth.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(tenth.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
     }
 
     @Test func aPeerThatIsNotAllowedIsClosedUnanswered() throws {
@@ -537,7 +538,7 @@ private func drainMain() {
 
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
-        #expect(bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
         #expect(eof)
         #expect(kill(pid, 0) == 0)
     }
@@ -614,7 +615,7 @@ private func drainMain() {
         again.send(line("{\"n\":2}"))
         try #require(r.seen.wait(lines: 2))
         r.seen.connection(1).finish(.deny)
-        #expect(again.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
+        #expect(again.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
 
     @Test func stopWhileAClientIsStillSendingClosesIt() throws {
@@ -910,7 +911,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
-        #expect(bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
         #expect(eof)
         #expect(flaky.calls >= errors.count + 1)
     }
@@ -990,7 +991,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
-        #expect(bytes == Data(DecisionServer.allowLine.utf8.prefix(5)))
+        #expect(bytes == Data(DecisionWire.allowLine.utf8.prefix(5)))
         #expect(bytes.last != 0x0A)
         #expect(eof)
         #expect(client.hookReply() == nil)
