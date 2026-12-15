@@ -785,11 +785,10 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         }
         // One read of the process table can miss a live child: the kernel refuses `KERN_PROCARGS2` now
         // and then while many processes start and exit. A miss is a missed read, not a verdict, so the
-        // read is repeated until the child shows. The bound only catches a child that never does.
+        // read is repeated until the child shows.
         var processes: [ProcessTree.Descendant] = []
         var commands: [String] { processes.map(\.command) }
-        let end = ContinuousClock.now + .seconds(60)
-        while !commands.contains(where: { $0.contains(marker) }), ContinuousClock.now < end {
+        while !commands.contains(where: { $0.contains(marker) }) {
             processes = ProcessTree.descendantProcesses(of: getpid())
             if !commands.contains(where: { $0.contains(marker) }) { try await Task.sleep(for: .milliseconds(5)) }
         }

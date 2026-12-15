@@ -88,26 +88,59 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(r.1.contains("out") && r.1.contains("err"))
     }
 
-    @Test func returnsBeforeTheProcessEnds() async {
-        final class Flag: @unchecked Sendable { var done = false }
-        let flag = Flag()
-        let started = Date()
-        var elapsed = 0.0
-        var launched = false
-        var doneAtReturn = true
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            launched = Run.detached("/bin/sleep", ["3"], queue: queue) { _, _ in
-                flag.done = true
-                cont.resume()
-            }
-            elapsed = Date().timeIntervalSince(started)
-            doneAtReturn = flag.done
+    /// A named pipe in a temp directory. A child that reads it cannot exit until `release()` opens and
+    /// closes the write end, so the test, not a clock, decides when the child ends.
+    private struct Fifo {
+        let directory: URL
+        let path: String
+
+        init() throws {
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-fifo-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            path = directory.appendingPathComponent("gate").path
+            guard mkfifo(path, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
+
+        /// Opening for writing waits for a reader, so this returns once the child has the pipe; closing
+        /// it gives the child end-of-file.
+        func release() async {
+            let target = path
+            await Task.detached {
+                let descriptor = open(target, O_WRONLY)
+                if descriptor >= 0 { close(descriptor) }
+            }.value
+        }
+
+        func remove() { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    private final class Arrival: @unchecked Sendable {
+        private let lock = NSLock()
+        private var arrived = false
+        var hasArrived: Bool { lock.withLock { arrived } }
+        func mark() { lock.withLock { arrived = true } }
+    }
+
+    @Test func returnsBeforeTheProcessEnds() async throws {
+        let fifo = try Fifo()
+        defer { fifo.remove() }
+        let arrival = Arrival()
+        let (statuses, sink) = AsyncStream.makeStream(of: Int32.self)
+        let launched = Run.detached("/bin/cat", [fifo.path], queue: queue) { status, _ in
+            arrival.mark()
+            sink.yield(status)
+        }
+        let atReturn = arrival.hasArrived
+        // The completion is delivered with `queue.async`, so after this barrier it has run if it was ever going to.
+        queue.sync {}
+        let afterDrain = arrival.hasArrived
         #expect(launched)
-        // The process takes 3 s, so a return that waited for it would take at least that; the slack is for a slow machine.
-        #expect(elapsed < 2.5)
-        #expect(!doneAtReturn)
-        #expect(Date().timeIntervalSince(started) >= 2.9)  // the completion did wait for the process
+        #expect(!atReturn, "not run when detached returned")
+        #expect(!afterDrain, "not run after the queue drained")
+        await fifo.release()
+        var status: Int32?
+        for await value in statuses { status = value; break }
+        #expect(status == 0, "the completion arrives once the child ends")
     }
 
     @Test func missingExecutableCompletesWithFailure() async {
@@ -123,10 +156,14 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(r.1.utf8.count == 300_000)
     }
 
-    @Test func capturesParentOutputWhenAChildKeepsStdoutOpen() async {
-        let r = await result("/bin/sh", ["-c", "printf parent; /bin/sleep 3 &"])
+    @Test func capturesParentOutputWhenAChildKeepsStdoutOpen() async throws {
+        let fifo = try Fifo()
+        defer { fifo.remove() }
+        // The background `cat` inherits the captured stdout and cannot end until the test releases it.
+        let r = await result("/bin/sh", ["-c", "printf parent; /bin/cat \"$1\" &", "sh", fifo.path])
         #expect(r.0 == 0)
         #expect(r.1 == "parent")
+        await fifo.release()
     }
 
     @Test func nilCompletionIsFine() {

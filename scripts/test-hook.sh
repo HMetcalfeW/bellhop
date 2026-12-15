@@ -25,7 +25,6 @@ pass=0; fail=0; skip=0
 ok()   { pass=$((pass+1)); echo "  ok   $1"; }
 bad()  { fail=$((fail+1)); echo "  FAIL $1"; }
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
-now_ms() { python3 -I -c 'import time;print(int(time.time()*1000))'; }
 
 # A tiny listener: accepts connections, appends each received message as one line.
 cat > "$T/listener.py" <<'PY'
@@ -51,11 +50,20 @@ start_listener() {
   rm -f "$OUT" "$OUT.ready" "$SOCK"
   python3 -I "$T/listener.py" "$SOCK" "$OUT" &
   LISTENER_PID=$!
-  for _ in $(seq 100); do [ -e "$OUT.ready" ] && return; sleep 0.05; done
-  echo "listener failed to start"; exit 2
+  # The listener's own exit is the only other end of this wait, so a slow start is never a failure.
+  until [ -e "$OUT.ready" ]; do
+    kill -0 "$LISTENER_PID" 2>/dev/null || { echo "listener failed to start"; exit 2; }
+    sleep 0.05
+  done
 }
 stop_listener() { kill "$LISTENER_PID" 2>/dev/null; wait "$LISTENER_PID" 2>/dev/null; LISTENER_PID=""; rm -f "$SOCK"; }
-wait_lines() { for _ in $(seq 100); do [ "$(wc -l < "$OUT" 2>/dev/null || echo 0)" -ge "$1" ] && return 0; sleep 0.05; done; return 1; }
+# Waits for the line count, however long the hook takes; a dead listener can write no more lines.
+wait_lines() {
+  until [ "$(wc -l < "$OUT" 2>/dev/null || echo 0)" -ge "$1" ]; do
+    kill -0 "$LISTENER_PID" 2>/dev/null || return 1
+    sleep 0.05
+  done
+}
 # q N "expr": evaluate a python expression over d = the Nth received envelope.
 q() { python3 -I -c "import json;d=json.loads(open('$OUT').read().splitlines()[$1-1]);print($2)"; }
 
@@ -171,21 +179,39 @@ rm -rf "${SPOOL:?}"
 
 echo "== speed"
 SMALL='{"session_id":"speed","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/a/b"}}'
-N=20
-timeit() {
-  "$HOOK" <<<"$SMALL" >/dev/null  # warm up
-  local s e; s=$(now_ms)
-  for _ in $(seq $N); do "$HOOK" <<<"$SMALL" >/dev/null; done
-  e=$(now_ms); echo $(( (e - s) / N ))
+# An absolute millisecond limit measures how busy the machine is. The fastest run of a no-op start
+# (empty stdin: the process starts, finds nothing and exits) is the floor for starting the binary on
+# this machine right now, and the fastest event run is the same start plus the event's work. Both
+# are minimums, so a stall in one run cannot move them, and the two kinds alternate so a slow
+# stretch affects both. A hook that blocks, or does real work per event, is slow on every run and
+# raises the ratio. Prints "<fastest no-op> <fastest event>" in microseconds.
+cat > "$T/speed.py" <<'PY'
+import subprocess, sys, time
+noop_cmd, event_cmd, payload, n = sys.argv[1], sys.argv[2], sys.argv[3].encode(), int(sys.argv[4])
+def run(cmd, data):
+    t = time.perf_counter()
+    subprocess.run([cmd], input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return int((time.perf_counter() - t) * 1e6)
+run(event_cmd, payload)  # warm up
+noop, event = [], []
+for _ in range(n):
+    noop.append(run(noop_cmd, b""))
+    event.append(run(event_cmd, payload))
+print(min(noop), min(event))
+PY
+SPEED_EVENT_CMD="$HOOK"
+SPEED_RUNS=20
+speed_check() {
+  local label="$1" fastest noop event
+  fastest=$(python3 -I "$T/speed.py" "$HOOK" "$SPEED_EVENT_CMD" "$SMALL" "$SPEED_RUNS")
+  read -r noop event <<<"$fastest"
+  echo "  note: $label: fastest no-op start $noop us, fastest event run $event us, ratio $(python3 -I -c "print(round($event/$noop, 2))")"
+  check "fastest event run is within 4x the fastest no-op start, $label" test "$event" -le $(( 4 * noop ))
 }
 start_listener
-avg=$(timeit)
-echo "  note: average ${avg}ms per invocation over $N runs with a listener (limit 50)"
-check "avg under 50ms with listener" test "$avg" -lt 50
+speed_check "with a listener"
 stop_listener
-avg=$(timeit)
-echo "  note: average ${avg}ms per invocation with no listener"
-check "avg under 50ms without listener" test "$avg" -lt 50
+speed_check "without a listener"
 rm -rf "${SPOOL:?}"
 
 echo "== install / status / uninstall"
@@ -698,12 +724,10 @@ echo "== codex-models: the account's list, the bundled fallback, and every way t
 # into the wrapper because the child gets only an allowlisted environment.
 FC="$T/fake-codex"; MH="$T/models-home"; mkdir -p "$MH"
 setmode() { printf '%s' "$2" > "$T/$1-mode"; }
-# A 40 s guard turns a hung helper into rc 999 instead of a hung script; a healthy run is far inside it.
 runmodels() {
   rm -f "$T/fake-calls.log" "$T/modellist.log" "$T/fake-pid" "$T/fake-app-pid" "$T/m.out" "$T/m.err"
   CODEX_HOME="$MH" BELLHOP_CODEX="${1-$FC}" "$HOOK" codex-models >"$T/m.out" 2>"$T/m.err" & local mp=$!
-  for _ in $(seq 400); do kill -0 "$mp" 2>/dev/null || break; sleep 0.1; done
-  if kill -0 "$mp" 2>/dev/null; then kill -9 "$mp"; wait "$mp" 2>/dev/null; rc=999; else wait "$mp"; rc=$?; fi
+  wait "$mp"; rc=$?
 }
 mjq() { python3 -I -c "import json;d=json.load(open('$T/m.out'));assert $1"; }
 dead() { test -s "$1" && ! kill -0 "$(cat "$1")" 2>/dev/null; }
@@ -852,8 +876,11 @@ start_fakeapp() {
   rm -f "$DOUT" "$DOUT.ready" "$DCONN" "$DSOCK"; : > "$DOUT"; : > "$DCONN"; echo none > "$DMODE"
   python3 -I "$T/fakeapp.py" "$DSOCK" "$DOUT" "$DCONN" "$DMODE" "$DPATH" &
   FAKEAPP_PID=$!
-  for _ in $(seq 100); do [ -e "$DOUT.ready" ] && return; sleep 0.05; done
-  echo "fake app failed to start"; exit 2
+  # The fake's own exit is the only other end of this wait, so a slow start is never a failure.
+  until [ -e "$DOUT.ready" ]; do
+    kill -0 "$FAKEAPP_PID" 2>/dev/null || { echo "fake app failed to start"; exit 2; }
+    sleep 0.05
+  done
 }
 stop_fakeapp() { kill "$FAKEAPP_PID" 2>/dev/null; wait "$FAKEAPP_PID" 2>/dev/null; FAKEAPP_PID=""; rm -f "$DSOCK"; }
 conns() { wc -l < "$DCONN" | tr -d ' '; }
@@ -889,10 +916,6 @@ for mode in none garbage extra twice close spaced upper noeol huge allowdeny all
 done
 # The reply counts only as one line followed by EOF. 'allowlate' sends its byte 500 ms in, past
 # the old 100 ms drain; 'allowhold' never closes, so the waiter must give up at its EOF window.
-echo allow > "$DMODE"
-out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
-set -- $out_ms
-check "await, fake answers allow and closes: the answer does not wait for the EOF window (took $1 ms)" test "$2" = "0" -a "$(cat "$T/o")" = "$ALLOW_JSON" -a "$1" -lt 1500
 await_as allowlate await
 check "await, fake answers 'allowlate' (byte after 500 ms): stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
 await_as allowlate codex-await
@@ -901,14 +924,32 @@ await_as allowshut await
 check "await, fake answers allow then shutdown(SHUT_WR): exact allow JSON" test "$AOUT" = "$ALLOW_JSON" -a $ARC -eq 0
 await_as allowshut codex-await
 check "codex-await, fake answers allow then shutdown(SHUT_WR): exact allow JSON" test "$AOUT" = "$ALLOW_JSON" -a $ARC -eq 0
+# Timed back to back with the 'allowhold' run, so both see the same machine load: three runs
+# where the fake answers and closes, then one where it answers and never closes.
+echo allow > "$DMODE"
+CLOSED_MS=""
+for _ in 1 2 3; do
+  out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
+  read -r closed_ms closed_code <<<"$out_ms"
+  check "await, fake answers allow and closes: exact allow JSON, exit 0" test "$closed_code" = "0" -a "$(cat "$T/o")" = "$ALLOW_JSON"
+  CLOSED_MS="$CLOSED_MS $closed_ms"
+done
 echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
-check "await, fake answers 'allowhold' (never closes): no answer at the 2 s EOF window, not the alarm (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 8000
+# The upper bound is far below the hook's own self-alarm (130 s at the least), the only other way
+# this run could end, and far above the 2 s window, which a loaded machine stretches by seconds.
+check "await, fake answers 'allowhold' (never closes): no answer at the 2 s EOF window, not the alarm (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 60000
+# The same machine, the same moment: the fastest of the answer-and-close runs plus 1 s must still
+# be quicker than the run that waited out the EOF window. A hook that waited for EOF before
+# answering would take the window on every run, so the fastest closed run could not leave a
+# second of room. The difference is measured, so a slow machine moves both sides together.
+fastest_closed=$(printf '%s\n' $CLOSED_MS | sort -n | head -n 1)
+check "await, answer and close: fastest answer ($fastest_closed ms) + 1000 ms is quicker than the EOF-window run ($1 ms)" test $(( fastest_closed + 1000 )) -lt "$1"
 echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" codex-await)
 set -- $out_ms
-check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 8000
+check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 60000
 
 echo "== await: the request on the wire"
 : > "$DOUT"
@@ -1018,12 +1059,15 @@ for inherit in 0 1; do
   # Without a listener the hook exits 0 just as it does for a refused peer, so wait until the
   # socket is listening and the parent has exec'd the expected binary.
   execed() { [ -e "$T/exec.ready" ] && [ "$(ps -o comm= -p $EXECPEER | sed 's|.*/||')" = "expected-app" ]; }
-  for _ in $(seq 600); do execed && break; sleep 0.05; done
+  # The peer's own exit is the only other end of this wait, so a slow start is never a failure.
+  until execed; do kill -0 $EXECPEER 2>/dev/null || break; sleep 0.05; done
   execed || { echo "exec peer failed to start"; exit 2; }
   out="$(BELLHOP_APP_PATH="$T/expected-app" "$HOOK" await <<<"$PERM" 2>&1)"; rc=$?
   check "exec after listen (listener inherited by the exec: $inherit): stdout empty, exit 0" test $rc -eq 0 -a -z "$out"
   # The peer logs each accept, after the hook has left; the hook connects before it checks the peer.
-  for _ in $(seq 600); do [ -s "$T/exec.conns" ] && break; sleep 0.05; done
+  # If either peer process is gone it will never log, and the check below reports that.
+  peer_alive() { local p; while read -r p; do kill -0 "$p" 2>/dev/null || return 1; done < "$T/exec.pids"; }
+  until [ -s "$T/exec.conns" ]; do peer_alive || break; sleep 0.05; done
   check "exec after listen (inherited $inherit): the hook connected and sent nothing (refused after the connect)" test "$(cat "$T/exec.conns")" = "accepted, 0 bytes received"
   check "exec after listen (inherited $inherit): the answerer never saw the request" bash -c "! grep -q s-await '$T/exec.out'"
   check "exec after listen (inherited $inherit): the parent really is the expected executable now" test "$(ps -o comm= -p $EXECPEER | sed 's|.*/||')" = "expected-app"
@@ -1050,16 +1094,18 @@ echo silent > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=1 run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
 check "fake never answers: exit 0 and stdout empty at the self-alarm" test "$2" = "0" -a ! -s "$T/o"
-check "fake never answers: it ended at the alarm, 1 s (took $1 ms)" test "$1" -ge 900 -a "$1" -lt 2500
+# The upper bound is far below the self-alarm (130 s at the least) that a hook ignoring the 1 s
+# override would wait for, and far above what a loaded machine adds to a 1 s alarm.
+check "fake never answers: it ended at the alarm, 1 s (took $1 ms)" test "$1" -ge 900 -a "$1" -lt 60000
 check "fake never answers: the request had been sent" test "$(wc -l < "$DOUT" | tr -d ' ')" -ge 1
 echo silent > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=1 run_timed "$T/o" "$HOOK" codex-await)
 set -- $out_ms
-check "codex-await never answered: exit 0 and stdout empty at the alarm" test "$2" = "0" -a ! -s "$T/o" -a "$1" -lt 2500
+check "codex-await never answered: exit 0 and stdout empty at the alarm" test "$2" = "0" -a ! -s "$T/o" -a "$1" -lt 60000
 echo none > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=100000 run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
-check "the alarm override can only shorten the wait" test "$2" = "0" -a "$1" -lt 2500
+check "the alarm override can only shorten the wait" test "$2" = "0" -a "$1" -lt 60000
 # A killed waiter (the agent answered locally) leaves the fake's connection; it must not hang the hook's death.
 echo silent > "$DMODE"
 BELLHOP_APP_PATH="$APP_PATH" "$HOOK" await <<<"$PERM" >"$T/o" 2>&1 & KILLME=$!

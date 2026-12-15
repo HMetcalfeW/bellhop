@@ -5,15 +5,48 @@ import Testing
 // URLProtocol stub keyed by host, so tests running in parallel never share a handler.
 // Nothing here touches the network.
 
+/// A one-way flag a test can await: `wait()` returns once `fire()` has run, or at once if it already did.
+private final class Latch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    var fired: Bool { lock.withLock { done } }
+
+    func fire() {
+        let resume: [CheckedContinuation<Void, Never>] = lock.withLock {
+            done = true
+            defer { waiters = [] }
+            return waiters
+        }
+        for waiter in resume { waiter.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+            let alreadyFired = lock.withLock { () -> Bool in
+                if done { return true }
+                waiters.append(waiter)
+                return false
+            }
+            if alreadyFired { waiter.resume() }
+        }
+    }
+}
+
 /// Lets a test see whether the transport stopped reading an endless body.
 private final class StubProbe: @unchecked Sendable {
     private let lock = NSLock()
+    private let stoppedLatch = Latch()
     private var pushed = 0
-    private var halted = false
+    private var ended = false
     var bytesPushed: Int { lock.withLock { pushed } }
-    var stopped: Bool { lock.withLock { halted } }
+    var stopped: Bool { stoppedLatch.fired }
+    /// True when the stub ended its own body, so the transport never cut it off.
+    var ranOut: Bool { lock.withLock { ended } }
     func push(_ n: Int) { lock.withLock { pushed += n } }
-    func stop() { lock.withLock { halted = true } }
+    func stop() { stoppedLatch.fire() }
+    func finishOnItsOwn() { lock.withLock { ended = true } }
+    func waitUntilStopped() async { await stoppedLatch.wait() }
 }
 
 private enum StubReply {
@@ -23,6 +56,8 @@ private enum StubReply {
     /// Sends the headers and exactly `bytes` bytes, then holds the connection open without ever ending the body.
     case held(status: Int, bytes: Int, probe: StubProbe)
     case redirect(to: URL)
+    /// Delivers `body`, ends the body, then fires `delivered`.
+    case flood(status: Int, body: Data, delivered: Latch)
     case fail(URLError.Code)
 }
 
@@ -68,6 +103,12 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(repeating: 0x61, count: bytes))
             probe.push(bytes)
+        case .flood(let status, let body, let delivered):
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+            delivered.fire()
         case .response(let status, let chunks):
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -79,8 +120,8 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
     private var probe: StubProbe?
     override func stopLoading() { probe?.stop() }
 
-    /// The body ends by itself after `StubProtocol.endlessLimit`, so a transport that never cancels
-    /// fails its test by taking too long instead of hanging the run.
+    /// The body ends by itself after `StubProtocol.endlessLimit` and sets `probe.ranOut`, so a transport
+    /// that never cancels fails its expectation instead of hanging the run.
     static let endlessLimit: TimeInterval = 40
 
     private func runEndless(chunk: Data, interval: TimeInterval, probe: StubProbe) {
@@ -89,6 +130,7 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         DispatchQueue.global().async { [weak self] in
             while !probe.stopped, let self {
                 if Date() > giveUp {
+                    probe.finishOnItsOwn()
                     self.client?.urlProtocolDidFinishLoading(self)
                     return
                 }
@@ -125,17 +167,6 @@ private func stubbedConfig() -> URLSessionConfiguration {
 /// beyond anything a slow or stalled CI runner can cause: a stubbed publish that is merely late must
 /// not read as a timeout. Only the deliberate-deadline test uses a short one.
 private let patientPublishTimeout: TimeInterval = 30
-
-/// How long a "this must happen" wait may take before the test calls it a failure. It returns the
-/// moment the condition holds, so a generous ceiling costs nothing when things work.
-private func eventually(_ ceiling: TimeInterval = 20, _ done: () -> Bool) async throws -> Bool {
-    let end = Date().addingTimeInterval(ceiling)
-    while Date() < end {
-        if done() { return true }
-        try await Task.sleep(for: .milliseconds(20))
-    }
-    return done()
-}
 
 private func transport(host: String, token: String? = nil, scheme: String = "https",
                        publishTimeout: TimeInterval = patientPublishTimeout,
@@ -349,18 +380,16 @@ struct NtfyTransportTests {
 
     @Test func publishWithATricklingBodyEndsAtTheTotalDeadline() async throws {
         let probe = StubProbe()
-        let deadline: TimeInterval = 2
         // Chunks arrive well inside the idle timeout, so only the overall deadline can end this.
-        let (t, _) = try transport(host: "publish-trickle.test", publishTimeout: deadline) { _, _ in
+        let (t, _) = try transport(host: "publish-trickle.test", publishTimeout: 2) { _, _ in
             .endless(status: 200, chunk: Data("x".utf8), interval: 0.1, probe: probe)
         }
-        let start = Date()
+        // A body that ends by itself makes `publish` return normally, so the throw already shows the
+        // deadline cut a body that was still open.
         await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
-        // With no deadline the body would trickle until StubProtocol.endlessLimit (40 s), so this
-        // only holds if the deadline cut it off. The slack is for a slow runner, not for a late cut.
-        #expect(Date().timeIntervalSince(start) < deadline + 20)
-        let cancelled = try await eventually { probe.stopped }
-        #expect(cancelled, "the transport cancelled the load, so the stub was told to stop")
+        await probe.waitUntilStopped()
+        #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
+        #expect(!probe.ranOut, "the deadline cut the body while it was still open")
     }
 
     @Test func publishStopsReadingAtTheCapInsteadOfWaitingForTheBodyToEnd() async throws {
@@ -373,8 +402,8 @@ struct NtfyTransportTests {
             .held(status: 200, bytes: 4_096, probe: probe)
         }
         try await t.publish(topic: "t1", json: [:])
-        let cancelled = try await eventually { probe.stopped }
-        #expect(cancelled, "the transport cancelled the load, so the stub was told to stop")
+        await probe.waitUntilStopped()
+        #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
     }
 
     @Test func publishStopsReadingAnOversizeEndlessBody() async throws {
@@ -387,8 +416,8 @@ struct NtfyTransportTests {
             .held(status: 200, bytes: oversize, probe: probe)
         }
         try await t.publish(topic: "t1", json: [:])
-        let cancelled = try await eventually { probe.stopped }
-        #expect(cancelled, "the transport cancelled the load, so the stub was told to stop")
+        await probe.waitUntilStopped()
+        #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
     }
 
     @Test func theDefaultPublishDeadlineIsFiveSeconds() async throws {
@@ -437,22 +466,29 @@ struct NtfyTransportTests {
     }
 
     @Test func aFloodWithASlowConsumerKeepsOnlyTheNewest() async throws {
-        let total = 2_000
-        let flood = (0..<total).map { #"{"event":"message","n":\#($0)}"# }
-        let (t, rec) = try transport(host: "stream-flood.test") { _, _ in
-            .response(status: 200, chunks: lines(flood.joined(separator: "\n")) + [Data("\n".utf8)])
+        let flood = (0..<2_000).map { #"{"event":"message","n":\#($0)}"# }
+        let body = Data((flood.joined(separator: "\n") + "\n").utf8)
+        let newest = Array(flood.suffix(NtfyTransport.streamBuffer))
+        // The stub cannot tell when the transport has read the body: URLSession reports it finished
+        // as soon as it is delivered, whatever the reader has done. So the consumer starts a little
+        // after delivery, and an attempt that started too early (the producer still running, so
+        // lines were taken before the buffer filled) is repeated with a longer pause. The newest
+        // line survives any interleaving, so that is checked every time; the exact newest lines
+        // are checked once an attempt was slow enough to be conclusive.
+        var attempt = 0
+        while true {
+            let delivered = Latch()
+            let (t, _) = try transport(host: "stream-flood-\(attempt).test") { _, _ in
+                .flood(status: 200, body: body, delivered: delivered)
+            }
+            let stream = t.stream(topic: "bhreply", since: "30s")
+            await delivered.wait()
+            try await Task.sleep(for: .milliseconds(10 << min(attempt, 7)))
+            let got = try await collect(stream)
+            try #require(got.last == flood.last, "the newest line is always kept")
+            if got == newest { return }
+            attempt += 1
         }
-        let stream = t.stream(topic: "bhreply", since: "30s")
-        // The consumer has not started; wait until the producer has read the whole body.
-        let requested = try await eventually { !rec.requests.isEmpty }
-        try #require(requested)
-        // The producer reads about 50 KB, a few tens of milliseconds of work; this leaves it orders
-        // of magnitude more on a slow runner. The consumer must not start before it is done.
-        try await Task.sleep(for: .seconds(3))
-        let got = try await collect(stream)
-        #expect(got.count <= NtfyTransport.streamBuffer)
-        #expect(got.last == flood.last)
-        #expect(!got.contains(flood[0]))
     }
 
     // MARK: line splitter and errors

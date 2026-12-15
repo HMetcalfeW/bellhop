@@ -18,30 +18,11 @@ private func realPath(_ url: URL) -> String {
     return String(cString: resolved)
 }
 
-/// Waits for the callback `start` arranges. The 60 s ceiling is a hang guard only: if it is ever hit
-/// the test records a failure and gets `fallback`. Nothing here asserts how long the event takes.
-private func awaitEvent<T>(fallback: T, _ what: String,
-                           _ start: (@escaping (T) -> Void) -> Void) async -> T {
+/// Waits for the callback `start` arranges, however long the event takes: a time bound would count
+/// the time the test spent queued behind other suites.
+private func awaitEvent<T>(_ start: (@escaping (T) -> Void) -> Void) async -> T {
     await withCheckedContinuation { continuation in
-        let lock = NSLock()
-        var settled = false
-        func claim() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            defer { settled = true }
-            return !settled
-        }
-        let guardItem = DispatchWorkItem {
-            guard claim() else { return }
-            Issue.record("hung waiting for \(what)")
-            continuation.resume(returning: fallback)
-        }
-        start { value in
-            guard claim() else { return }
-            guardItem.cancel()
-            continuation.resume(returning: value)
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: guardItem)
+        start { continuation.resume(returning: $0) }
     }
 }
 
@@ -215,7 +196,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     }
 
     private func list(_ cli: GitHubCLI, in directory: String) async -> Data? {
-        await awaitEvent(fallback: nil, "gh to answer") { done in cli.list(directory, done) }
+        await awaitEvent { done in cli.list(directory, done) }
     }
 
     @Test func receivesTheExactArgumentsInTheRepositoryWithOnlyHomeAndPath() async throws {
@@ -306,7 +287,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
 @Suite struct RunDetachedOptionTests {
     private func run(_ exe: String, _ args: [String], environment: [String: String]? = nil, directory: URL? = nil,
                      timeout: TimeInterval? = nil, discardStderr: Bool = false) async -> (Int32, String) {
-        await awaitEvent(fallback: (Int32(-99), ""), "\(exe) to finish") { done in
+        await awaitEvent { done in
             Run.detached(exe, args, queue: .main, environment: environment, directory: directory, timeout: timeout,
                          discardStderr: discardStderr) { done(($0, $1)) }
         }
@@ -352,7 +333,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     @Test func aChildThatIgnoresSigtermIsKilledAfterTheGrace() async throws {
         let f = GitFixture()
         let script = try trapScript(f)
-        let result = await awaitEvent(fallback: (Int32(-99), ""), "the child to be ended") { done in
+        let result = await awaitEvent { done in
             Run.detached(script, [], queue: .main, timeout: 0.3, killGrace: 0.3) { done(($0, $1)) }
         }
         // The script writes `ready` only after its trap is set. If it did, the SIGTERM was ignored and only
@@ -375,7 +356,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         let handle = Run.Handle()
         let script = try trapScript(f)
         let ready = f.base.appendingPathComponent("ready")
-        let result = await awaitEvent(fallback: (Int32(-99), ""), "the child to be ended") { done in
+        let result = await awaitEvent { done in
             Run.detached(script, [], queue: .main, killGrace: 0.3, handle: handle) { done(($0, $1)) }
             // The trap is set once the script says so; only then does a SIGTERM prove the escalation.
             func whenReady() {
@@ -651,7 +632,7 @@ private final class FakeGH {
 }
 
 /// The watcher with the real `GitHubCLI.live` and a fake `gh` that ignores SIGTERM. The real gh is never run.
-@Suite(.timeLimit(.minutes(2))) @MainActor struct PullRequestWatcherProcessTests {
+@Suite @MainActor struct PullRequestWatcherProcessTests {
     private let f = GitFixture()
     private let store: SessionStore
     private let repo: URL
@@ -677,13 +658,13 @@ private final class FakeGH {
         return script.path
     }
 
-    private func waitUntil(_ seconds: TimeInterval = 20, _ condition: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(seconds)
-        while Date() < end {
-            if condition() { return true }
+    /// Returns true once the condition holds, and false only when the task is cancelled.
+    private func waitUntil(_ condition: () -> Bool) async -> Bool {
+        while !condition() {
+            if Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        return condition()
+        return true
     }
 
     private func pids() -> [Int32] {

@@ -29,11 +29,17 @@ private func notchUI() -> IslandUI {
 
 private final class RegionBox { var regions: [NativeRegion] = [] }
 
+/// The 1 x 1 region the probe adds beside the view. `NativeRegionsKey` reduces the whole tree into
+/// one array, so an array that carries the sentinel carries every region of the same update.
+private let sentinel = CGRect(x: 0, y: 0, width: 1, height: 1)
+
 /// The native regions a view publishes when it is drawn live (AppKit strips and the text field included).
-@MainActor private func nativeRegions(of view: some View, size: CGSize) -> [NativeRegion] {
+/// It returns once the sentinel has arrived, so an empty result means the view drew none.
+@MainActor private func nativeRegions(of view: some View, size: CGSize) async -> [NativeRegion] {
     let box = RegionBox()
     let probe = view
         .frame(width: size.width, height: size.height, alignment: .top)
+        .overlay(alignment: .topLeading) { Color.clear.frame(width: sentinel.width, height: sentinel.height).nativeRegion(.drag) }
         .coordinateSpace(name: IslandSpace.name)
         .onPreferenceChange(NativeRegionsKey.self) { box.regions = $0 }
     let host = NSHostingView(rootView: probe)
@@ -41,8 +47,9 @@ private final class RegionBox { var regions: [NativeRegion] = [] }
     let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.contentView = host
     host.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-    return box.regions
+    await mainActorSettled { box.regions.contains { $0.rect == sentinel } }
+    withExtendedLifetime((window, host)) {}
+    return box.regions.filter { $0.rect != sentinel }
 }
 
 // MARK: - Fakes for the states the demo model does not show
@@ -291,21 +298,21 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         SettingsView(ui: notchUI()).environment(\.settingsModel, model)
     }
 
-    @Test func theMainPageHasOneDragRegionForTheVolume() {
-        let regions = nativeRegions(of: live(SettingsModel.demo(route: .main)), size: panel)
+    @Test func theMainPageHasOneDragRegionForTheVolume() async {
+        let regions = await nativeRegions(of: live(SettingsModel.demo(route: .main)), size: panel)
         #expect(regions.map(\.kind) == [.drag])
         #expect(regions.allSatisfy { panel.width >= $0.rect.maxX && $0.rect.width > 0 })
     }
 
-    @Test func thePickerHasOneTextRegionForTheField() {
+    @Test func thePickerHasOneTextRegionForTheField() async {
         for tab in [PickerTab.builtin, .files, .search] {
-            let regions = nativeRegions(of: live(SettingsModel.demo(route: .picker(slot), tab: tab)), size: panel)
+            let regions = await nativeRegions(of: live(SettingsModel.demo(route: .picker(slot), tab: tab)), size: panel)
             #expect(regions.map(\.kind) == [.text], "\(tab)")
         }
     }
 
-    @Test func theClipEditorHasTheWindowLengthAndFadeStrips() {
-        let regions = nativeRegions(of: live(SettingsModel.demo(route: .clip(slot))), size: panel)
+    @Test func theClipEditorHasTheWindowLengthAndFadeStrips() async {
+        let regions = await nativeRegions(of: live(SettingsModel.demo(route: .clip(slot))), size: panel)
         // The 30 s demo source has no overview strip: waveform, length and fade.
         #expect(regions.map(\.kind) == [.drag, .drag, .drag])
         let waveform = regions.map(\.rect.height).max() ?? 0
@@ -318,25 +325,27 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         drm.perform(.editSlot(slot))
         drm.perform(.clipTone("system/Glass"))
         await drm.settled()
-        #expect(nativeRegions(of: live(drm), size: panel).isEmpty)
+        #expect(await nativeRegions(of: live(drm), size: panel).isEmpty)
     }
 
-    @Test func snapshotsDrawNoNativeRegions() {
+    @Test func snapshotsDrawNoNativeRegions() async {
         let view = live(SettingsModel.demo(route: .picker(slot), tab: .search)).environment(\.bellhopSnapshot, true)
-        #expect(nativeRegions(of: view, size: panel).isEmpty)
+        #expect(await nativeRegions(of: view, size: panel).isEmpty)
     }
 }
 
 // MARK: - The island's bottom edge (the list reaches it)
 
-// Each case hosts one live window. Layout is settled by polling for what the island publishes, not
-// by a fixed spin, so the main actor is held for as short a time as it needs.
+// Each case hosts one live window and waits, awaited, for what the island publishes: the main
+// actor is free while it waits.
 @MainActor @Suite struct SettingsListReachTests {
     init() { _ = TestEnv.support }
 
     private let bottom = SettingsView.bodySize(notch: pxNotch).height
 
-    private func controller(for model: SettingsModel) -> IslandController {
+    /// The island hosted live with `model`, returned once it has published targets and `ready` holds.
+    /// A test that reads a list region or a native region passes the one it reads.
+    private func controller(for model: SettingsModel, ready: (IslandUI) -> Bool = { _ in true }) async -> IslandController {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []))
         c.set(.expanded, opener: .click)
@@ -352,15 +361,18 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        let deadline = Date().addingTimeInterval(2)
-        while ui.targets.isEmpty, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-        // One more turn so the list region, published in the same pass, has arrived.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        await mainActorSettled { !ui.targets.isEmpty && ready(ui) }
+        withExtendedLifetime((window, host)) {}
         return c
     }
 
-    @Test func aPointInTheLast4PointsResolvesToTheRowUnderIt() throws {
-        let c = controller(for: SettingsModel.demo(route: .picker(slot), tab: .builtin))
+    private static func hasList(_ ui: IslandUI) -> Bool { ui.listRegion != nil }
+    private static func hasVolume(_ ui: IslandUI) -> Bool { ui.nativeRegions.contains { $0.kind == .drag } }
+    private static func hasField(_ ui: IslandUI) -> Bool { ui.nativeRegions.contains { $0.kind == .text } }
+    private static func hasBack(_ ui: IslandUI) -> Bool { ui.targets.contains { $0.target == .settings(.back) } }
+
+    @Test func aPointInTheLast4PointsResolvesToTheRowUnderIt() async throws {
+        let c = await controller(for: SettingsModel.demo(route: .picker(slot), tab: .builtin), ready: Self.hasList)
         let region = try #require(c.ui.listRegion)
         #expect(abs(region.maxY - bottom) < 0.5, "the list ends at \(region.maxY), the island at \(bottom)")
         let x = region.minX + 120
@@ -374,9 +386,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         }
     }
 
-    @Test func aShortListLeavesItsEmptyFootToNothingUnderneath() throws {
+    @Test func aShortListLeavesItsEmptyFootToNothingUnderneath() async throws {
         // My files with no saved clips: two short rows, then empty list. The region still reaches the edge.
-        let c = controller(for: SettingsModel.demo(.filesEmpty))
+        let c = await controller(for: SettingsModel.demo(.filesEmpty), ready: Self.hasList)
         let region = try #require(c.ui.listRegion)
         #expect(abs(region.maxY - bottom) < 0.5)
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - 2)) == nil)
@@ -387,8 +399,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         c.ui.targets.first { $0.target == .settings(action) }?.rect
     }
 
-    @Test func theMarkColumnPlaysAndTheRestOfTheRowEdits() throws {
-        let c = controller(for: SettingsModel.demo(route: .main))
+    @Test func theMarkColumnPlaysAndTheRestOfTheRowEdits() async throws {
+        let c = await controller(for: SettingsModel.demo(route: .main), ready: Self.hasVolume)
         let playable = SoundSlot(bucket: "codex", moment: .finished)
         let row = try #require(frame(of: .editSlot(playable), in: c))
         #expect(row.width == 540 && row.height == 32)
@@ -400,16 +412,16 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(play.width == 34 && play.minX == row.minX && play.height == row.height)
     }
 
-    @Test func aSilentSlotsMarkColumnEditsBecauseThereIsNothingToPlay() throws {
-        let c = controller(for: SettingsModel.demo(route: .main))
+    @Test func aSilentSlotsMarkColumnEditsBecauseThereIsNothingToPlay() async throws {
+        let c = await controller(for: SettingsModel.demo(route: .main), ready: Self.hasVolume)
         let silent = SoundSlot(bucket: "other", moment: .error)
         let row = try #require(frame(of: .editSlot(silent), in: c))
         #expect(frame(of: .playSlot(silent), in: c) == nil)
         #expect(c.hit(CGPoint(x: row.minX + 17, y: row.midY)) == .settings(.editSlot(silent)))
     }
 
-    @Test func theLibraryPageHasAPlaylistsRowAtY80AndNoSongsSwitchAndFourSegments() throws {
-        let c = controller(for: SettingsModel.demo(.library))
+    @Test func theLibraryPageHasAPlaylistsRowAtY80AndNoSongsSwitchAndFourSegments() async throws {
+        let c = await controller(for: SettingsModel.demo(.library), ready: Self.hasList)
         let playlists = try #require(frame(of: .libraryPlaylists, in: c))
         #expect(playlists.minY == 37 + 80 && playlists.height == 32, "\(playlists)")
         #expect(frame(of: .librarySongs, in: c) == nil, "the text switch is gone")
@@ -420,9 +432,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(back.midX == playlists.minX - SettingsGrid.inset + 32, "the disc is centred on x 32 of the body, \(back)")
     }
 
-    @Test func playlistsAndAnOpenPlaylistHaveNoSegmentsAndTheirFieldIsAtY8To36() throws {
+    @Test func playlistsAndAnOpenPlaylistHaveNoSegmentsAndTheirFieldIsAtY8To36() async throws {
         for state in [SettingsDemoState.libraryPlaylists, .libraryOpen] {
-            let c = controller(for: SettingsModel.demo(state))
+            let c = await controller(for: SettingsModel.demo(state), ready: Self.hasField)
             #expect(!c.ui.targets.contains { if case .settings(.tab) = $0.target { true } else { false } }, "\(state)")
             let field = try #require(c.ui.nativeRegions.first { $0.kind == .text }?.rect)
             #expect(field.minY >= 37 + 8 && field.maxY <= 37 + 36, "\(state): \(field)")
@@ -434,25 +446,25 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     /// a click on the disc's centre reaches the model, which takes the page's own step.
     @Test(arguments: [SettingsDemoState.main, .builtin, .files, .library, .libraryPlaylists, .libraryOpen,
                       .libraryBlocked, .search, .clip])
-    func theBackDiscIsHittableOnEveryPage(state: SettingsDemoState) throws {
-        try expectBackDiscHittable(SettingsModel.demo(state), "\(state)")
+    func theBackDiscIsHittableOnEveryPage(state: SettingsDemoState) async throws {
+        try await expectBackDiscHittable(SettingsModel.demo(state), "\(state)")
     }
 
     @Test(arguments: SettingsMenuDemoState.allCases)
-    func theBackDiscIsHittableOnTheRootHooksGeneralAndAboutPages(state: SettingsMenuDemoState) throws {
-        try expectBackDiscHittable(SettingsModel.demo(state), "\(state)")
+    func theBackDiscIsHittableOnTheRootHooksGeneralAndAboutPages(state: SettingsMenuDemoState) async throws {
+        try await expectBackDiscHittable(SettingsModel.demo(state), "\(state)")
     }
 
-    private func expectBackDiscHittable(_ model: SettingsModel, _ label: String) throws {
-        let c = controller(for: model)
+    private func expectBackDiscHittable(_ model: SettingsModel, _ label: String) async throws {
+        let c = await controller(for: model, ready: Self.hasBack)
         let disc = try #require(frame(of: .back, in: c), "\(label)")
         #expect(c.ui.listRegion.map { !$0.contains(CGPoint(x: disc.midX, y: disc.midY)) } ?? true, "the disc is outside the list")
         #expect(c.hit(CGPoint(x: disc.midX, y: disc.midY)) == .settings(.back), "\(label)")
     }
 
-    @Test func aClickOnTheDiscInAnOpenPlaylistGoesUpToPlaylists() throws {
+    @Test func aClickOnTheDiscInAnOpenPlaylistGoesUpToPlaylists() async throws {
         let model = SettingsModel.demo(.libraryOpen)
-        let c = controller(for: model)
+        let c = await controller(for: model, ready: Self.hasBack)
         let disc = try #require(frame(of: .back, in: c))
         c.settingsAction = { model.perform($0) }
         let target = try #require(c.hit(CGPoint(x: disc.midX, y: disc.midY)))
@@ -466,7 +478,7 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         model.perform(.editSlot(slot))
         model.perform(.tab(.library("ready")))
         await model.settled()
-        let c = controller(for: model)
+        let c = await controller(for: model, ready: Self.hasList)
         let region = try #require(c.ui.listRegion)
         let link = try #require(frame(of: .libraryAction("disconnect"), in: c))
         #expect(c.hit(CGPoint(x: link.midX, y: link.midY)) == .settings(.libraryAction("disconnect")))
@@ -477,21 +489,21 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(c.hit(CGPoint(x: above.midX, y: above.midY)) == nil, "scrolled above the list it cannot be clicked")
     }
 
-    @Test func thePlaylistsRowIsAbsentWhileTheFieldHoldsTextAndWhileTheLibraryIsNotReady() throws {
+    @Test func thePlaylistsRowIsAbsentWhileTheFieldHoldsTextAndWhileTheLibraryIsNotReady() async throws {
         let typed = SettingsModel.demo(.library)
         typed.setQuery("blue")
-        let c = controller(for: typed)
+        let c = await controller(for: typed, ready: Self.hasList)
         #expect(frame(of: .libraryPlaylists, in: c) == nil, "a filter narrows the songs only")
         #expect(c.ui.targets.contains { $0.target == .settings(.librarySong("demo-0")) })
 
         for state in [SettingsDemoState.libraryLoading, .libraryBlocked] {
-            let c = controller(for: SettingsModel.demo(state))
+            let c = await controller(for: SettingsModel.demo(state), ready: Self.hasList)
             #expect(frame(of: .libraryPlaylists, in: c) == nil, "\(state)")
         }
     }
 
-    @Test func aPlaylistsRowScrolledOutOfViewCannotBeClicked() throws {
-        let c = controller(for: SettingsModel.demo(.library))
+    @Test func aPlaylistsRowScrolledOutOfViewCannotBeClicked() async throws {
+        let c = await controller(for: SettingsModel.demo(.library), ready: Self.hasList)
         let region = try #require(c.ui.listRegion)
         let row = try #require(frame(of: .libraryPlaylists, in: c))
         #expect(c.hit(CGPoint(x: row.midX, y: row.midY)) == .settings(.libraryPlaylists), "in view it is a target")
@@ -504,8 +516,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(c.hit(CGPoint(x: scrolled.midX, y: scrolled.midY)) == .settings(.librarySongs))
     }
 
-    @Test func aNoticeTakesTheFootBackFromTheListAndTheMainPageHasNoList() throws {
-        let c = controller(for: SettingsModel.demo(.searchError))       // a picker holding a notice
+    @Test func aNoticeTakesTheFootBackFromTheListAndTheMainPageHasNoList() async throws {
+        let c = await controller(for: SettingsModel.demo(.searchError), ready: Self.hasList)       // a picker holding a notice
         let region = try #require(c.ui.listRegion)
         let foot = SettingsMetrics.statusHeight + SettingsMetrics.pageFoot
         #expect(abs(region.maxY - (bottom - foot)) < 0.5, "the list ends at \(region.maxY)")
@@ -513,7 +525,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - 2)) == nil)
         #expect(c.hit(CGPoint(x: region.minX + 120, y: bottom - foot + 4)) == nil)
 
-        let main = controller(for: SettingsModel.demo(route: .main))
+        // The volume strip is the control: it is published by the same update, so the absence of a list is read from it.
+        let main = await controller(for: SettingsModel.demo(route: .main), ready: Self.hasVolume)
         #expect(main.ui.listRegion == nil)
         #expect(main.hit(CGPoint(x: 300, y: bottom - 2)) == nil)
     }

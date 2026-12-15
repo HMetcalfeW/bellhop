@@ -253,8 +253,7 @@ extension CodexFixture {
 
         let store = HistoryStore(claudeRoot: claudeRoot, codexDB: f.db)
         store.refresh()
-        // Generous ceiling for a slow machine; it returns as soon as the entries land.
-        for _ in 0..<600 where store.entries.count < 3 { try await Task.sleep(nanoseconds: 50_000_000) }
+        while store.entries.count < 3 { try await Task.sleep(nanoseconds: 50_000_000) }
         #expect(store.entries.map(\.title) == ["Codex newer", "Claude one", "Codex older"])
         #expect(store.entries.map(\.agent) == ["codex", "claude", "codex"])
     }
@@ -267,7 +266,7 @@ extension CodexFixture {
                                 to: proj.appendingPathComponent("c1.jsonl"))
         let store = HistoryStore(claudeRoot: claudeRoot, codexDB: nil)
         store.refresh()
-        for _ in 0..<600 where store.entries.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+        while store.entries.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
         #expect(store.entries.map(\.id) == ["c1"])
     }
 }

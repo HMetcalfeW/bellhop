@@ -11,9 +11,10 @@ import Testing
 //
 // Nothing here touches the real ~/.claude, ~/.codex, the Keychain or the real support directory:
 // the hook gets a temp `BELLHOP_HOME` and the server listens under it. The app is never launched.
-// Waits are on events or on state polled from the main actor; the 60 s bound in `eventually` is
-// reached only by a failing test. The server answers on the main queue, which the full parallel run
-// keeps busy for seconds at a time, so no passing run may depend on a short wait.
+// Waits are on events or on state polled from the main actor, and none has a clock bound. The
+// server answers on the main queue, which the full parallel run keeps busy for seconds at a time,
+// so no passing run may depend on a short wait. A hook that exits without answering prints
+// nothing, so a failing check carries `Harness.fallbackReport`: it shows how far the hook got.
 
 private let allowOutput =
     #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"# + "\n"
@@ -43,19 +44,6 @@ private func ownExecutablePath() -> String {
     return proc_pidpath(getpid(), &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
 }
 
-/// Polls on the main actor. The bound is a hang guard, not a deadline any passing run comes near:
-/// a hook process has to start first, and every turn of the loop queues behind whatever else the
-/// parallel run has on the main actor.
-@MainActor
-private func eventually(_ predicate: () -> Bool) async -> Bool {
-    let start = ContinuousClock.now
-    while !predicate() {
-        if ContinuousClock.now - start > .seconds(60) { return false }
-        try? await Task.sleep(for: .milliseconds(1))
-    }
-    return true
-}
-
 /// One run of the hook. The result is read off the main actor so the server, which answers on the
 /// main queue, is never starved by the wait.
 private final class HookRun: @unchecked Sendable {
@@ -67,9 +55,16 @@ private final class HookRun: @unchecked Sendable {
     private var task: Task<Result, Never>!
     private let lock = NSLock()
     private var finished: Result?
+    private var finishedAt: ContinuousClock.Instant?
+
+    /// When the hook was started. Instants are for the failure report only, never asserted.
+    let startedAt = ContinuousClock.now
 
     /// Set once the hook has exited. A hook that exits before a request arrives has fallen back.
     var exited: Result? { lock.withLock { finished } }
+
+    /// When the hook exited, or nil while it runs.
+    var exitedAt: ContinuousClock.Instant? { lock.withLock { finishedAt } }
 
     init(binary: URL, arguments: [String], environment: [String: String], stdin: Data) throws {
         let process = Process()
@@ -88,12 +83,33 @@ private final class HookRun: @unchecked Sendable {
             let data = (try? output.fileHandleForReading.readToEnd()) ?? Data()
             process.waitUntilExit()
             let result = Result(stdout: String(decoding: data, as: UTF8.self), status: process.terminationStatus)
-            self?.lock.withLock { self?.finished = result }
+            self?.lock.withLock {
+                self?.finished = result
+                self?.finishedAt = ContinuousClock.now
+            }
             return result
         }
     }
 
     func result() async -> Result { await task.value }
+}
+
+/// The connections the server admitted. `beforeStart` runs on the server's queue, so the state is
+/// locked.
+private final class Admissions: @unchecked Sendable {
+    private let lock = NSLock()
+    private var total = 0
+    private var latest: ContinuousClock.Instant?
+
+    var count: Int { lock.withLock { total } }
+    var lastAt: ContinuousClock.Instant? { lock.withLock { latest } }
+
+    func note() {
+        lock.withLock {
+            total += 1
+            latest = ContinuousClock.now
+        }
+    }
 }
 
 @MainActor
@@ -102,6 +118,7 @@ private final class Harness {
     let home: String
     let socket: String
     let path: ApprovalPath
+    let admissions = Admissions()
 
     /// `sun_path` holds about 100 bytes, so the home is short (not `TMPDIR`).
     init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true]) throws {
@@ -116,6 +133,8 @@ private final class Harness {
             notifications: rig.notifications, presence: rig.presence, clock: scheduler, socketPath: socket,
             sleep: { try await scheduler.sleep($0) }, title: { log.titles[$0] ?? "" },
             audit: { log.audit.append($0) })
+        let admissions = self.admissions
+        path.server.beforeStart = { _ in admissions.note() }
     }
 
     private var helper: Process?
@@ -143,7 +162,11 @@ private final class Harness {
         process.standardError = FileHandle.nullDevice
         try process.run()
         helper = process
-        try #require(await eventually { FileManager.default.fileExists(atPath: ready) }, "the holder never listened")
+        // A holder that died is the other way this wait ends.
+        try #require(
+            await approvalEventually { FileManager.default.fileExists(atPath: ready) || !process.isRunning },
+            "the holder never listened")
+        try #require(FileManager.default.fileExists(atPath: ready), "the holder exited before it listened")
     }
 
     func close() {
@@ -167,22 +190,53 @@ private final class Harness {
         let binary = try #require(HookBinary.url, "bellhop-hook is not built: run `swift build --product bellhop-hook`")
         // An explicit environment: the hook gets only what it reads, never the caller's.
         let environment = [
-            "BELLHOP_HOME": home, "BELLHOP_APP_PATH": appPath ?? ownExecutablePath(),
-            "BELLHOP_AWAIT_ALARM": "120", "PATH": "/usr/bin:/bin"]
+            "BELLHOP_HOME": home, "BELLHOP_APP_PATH": appPath ?? ownExecutablePath(), "PATH": "/usr/bin:/bin"]
         return try HookRun(binary: binary, arguments: arguments, environment: environment, stdin: stdin)
     }
 
+    /// What the test saw of one hook run, for the message of a failed check. A hook that exits
+    /// without an answer prints nothing, so this is how a failure says where it left: never
+    /// connected, left after the peer check, closed by the server's read deadline, refused by the
+    /// coordinator, or ended by its own alarm.
+    func fallbackReport(_ run: HookRun) -> String {
+        func seconds(_ duration: Duration) -> String {
+            let parts = duration.components
+            return String(format: "%.2f s", Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+        }
+        let hook: String
+        if let result = run.exited {
+            hook = "exited with status \(result.status), \(result.stdout.utf8.count) bytes of stdout"
+        } else {
+            hook = "still running"
+        }
+        var parts = ["hook \(hook)"]
+        if let exitedAt = run.exitedAt { parts.append("start to exit \(seconds(exitedAt - run.startedAt))") }
+        if let exitedAt = run.exitedAt, let admittedAt = admissions.lastAt {
+            parts.append("admission to exit \(seconds(exitedAt - admittedAt))")
+        }
+        let audit = rig.log.audit.map { entry in "\(entry.event)" + (entry.reason.map { "(\($0))" } ?? "") }
+        parts.append("connections admitted \(admissions.count)")
+        parts.append("audit [\(audit.joined(separator: ", "))]")
+        parts.append("streams opened \(rig.transport.streamCalls.count)")
+        parts.append("publishes \(rig.transport.published.count)")
+        parts.append("listening \(path.server.isListening)")
+        parts.append("socket file \(socketExists)")
+        return parts.joined(separator: "; ")
+    }
+
     /// Plays the relay up to the point where the phone has the request: stream opened, detail and
-    /// alert published.
+    /// alert published. Each wait also ends when the hook exits, which is then reported.
     func phoneHasRequest(from run: HookRun) async throws -> FakePhone.Opened {
-        try #require(await eventually { !rig.transport.streamCalls.isEmpty || run.exited != nil },
-                     "the hook's request never arrived")
+        _ = await approvalEventually { !rig.transport.streamCalls.isEmpty || run.exited != nil }
         try #require(!rig.transport.streamCalls.isEmpty,
-                     "the hook exited before sending a request: \(String(describing: run.exited))")
+                     "the hook exited before sending a request: \(fallbackReport(run))")
         rig.transport.emitOpen()
-        try #require(await eventually {
-            rig.details().count == 1 && !rig.transport.publishes(on: rig.keys.alertTopic).isEmpty
-        }, "the request was never published")
+        _ = await approvalEventually {
+            (rig.details().count == 1 && !rig.transport.publishes(on: rig.keys.alertTopic).isEmpty)
+                || run.exited != nil
+        }
+        try #require(rig.details().count == 1 && !rig.transport.publishes(on: rig.keys.alertTopic).isEmpty,
+                     "the request was never published: \(fallbackReport(run))")
         return try #require(rig.details().last)
     }
 
@@ -214,7 +268,7 @@ private final class Harness {
     func ack(_ rid: String) -> String? { rig.acks().first { $0.rid == rid }?.result }
 }
 
-@Suite(.serialized, .timeLimit(.minutes(3))) @MainActor
+@Suite(.serialized) @MainActor
 struct ApprovalEndToEndTests {
     // MARK: The phone answers
 
@@ -226,9 +280,10 @@ struct ApprovalEndToEndTests {
         let opened = try await h.phoneHasRequest(from: run)
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
         let result = await run.result()
-        #expect(result.stdout == allowOutput)
-        #expect(result.status == 0)
-        #expect(await eventually { h.ack(opened.detail.rid) == "applied" })
+        #expect(result.stdout == allowOutput, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.admissions.count == 1, "\(h.fallbackReport(run))")
+        #expect(await approvalEventually { h.ack(opened.detail.rid) == "applied" })
         #expect(h.rig.log.events(.decisionDelivered).count == 1)
     }
 
@@ -239,8 +294,8 @@ struct ApprovalEndToEndTests {
         let opened = try await h.phoneHasRequest(from: run)
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "deny"))
         let result = await run.result()
-        #expect(result.stdout == denyOutput)
-        #expect(result.status == 0)
+        #expect(result.stdout == denyOutput, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
     }
 
     @Test func aReplySignedByAnotherPhoneIsNoAnswerAndTheRealOneStillWorks() async throws {
@@ -249,10 +304,10 @@ struct ApprovalEndToEndTests {
         let run = try h.runHook(stdin: h.payload())
         let opened = try await h.phoneHasRequest(from: run)
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow", signer: RelayTestPhone()))
-        #expect(await eventually { h.rig.log.reasons(.replyRejected).contains("bad_sig") })
+        #expect(await approvalEventually { h.rig.log.reasons(.replyRejected).contains("bad_sig") })
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "deny"))
         let result = await run.result()
-        #expect(result.stdout == denyOutput)
+        #expect(result.stdout == denyOutput, "\(h.fallbackReport(run))")
     }
 
     // MARK: No answer
@@ -264,12 +319,12 @@ struct ApprovalEndToEndTests {
         let opened = try await h.phoneHasRequest(from: run)
         h.rig.scheduler.advance(by: 301)
         let result = await run.result()
-        #expect(result.stdout.isEmpty)
-        #expect(result.status == 0)
-        #expect(await eventually { !h.rig.log.events(.expired).isEmpty })
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(await approvalEventually { !h.rig.log.events(.expired).isEmpty })
 
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
-        #expect(await eventually { h.ack(opened.detail.rid) == "late" })
+        #expect(await approvalEventually { h.ack(opened.detail.rid) == "late" })
         #expect(h.rig.log.events(.decisionDelivered).isEmpty)
         #expect(h.rig.log.reasons(.replyRejected).contains("replay"))
     }
@@ -281,9 +336,9 @@ struct ApprovalEndToEndTests {
         let opened = try await h.phoneHasRequest(from: run)
         try h.rig.notifications.setApprovalEnabled(false, bucket: "claude")
         let result = await run.result()
-        #expect(result.stdout.isEmpty)
-        #expect(result.status == 0)
-        #expect(await eventually { !h.path.server.isListening })
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(await approvalEventually { !h.path.server.isListening })
         #expect(!h.socketExists)
 
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
@@ -296,8 +351,8 @@ struct ApprovalEndToEndTests {
         defer { h.close() }
         let run = try h.runHook(stdin: h.payload(tool: "Bash", input: ["command": "ls"]))
         let result = await run.result()
-        #expect(result.stdout.isEmpty)
-        #expect(result.status == 0)
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
         #expect(h.rig.transport.published.isEmpty)
         #expect(h.rig.log.reasons(.approvalSkipped).count == 1)
     }
@@ -309,9 +364,11 @@ struct ApprovalEndToEndTests {
         defer { h.close() }
         #expect(!h.path.server.isListening)
         #expect(!h.socketExists)
-        let result = await (try h.runHook(stdin: h.payload())).result()
-        #expect(result.stdout.isEmpty)
-        #expect(result.status == 0)
+        let run = try h.runHook(stdin: h.payload())
+        let result = await run.result()
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.admissions.count == 0, "\(h.fallbackReport(run))")
         #expect(h.rig.transport.streamCalls.isEmpty)
         #expect(h.rig.log.audit.isEmpty)
     }
@@ -323,9 +380,10 @@ struct ApprovalEndToEndTests {
         defer { h.close() }
         #expect(!h.path.server.isListening)
         #expect(!h.socketExists)
-        let result = await (try h.runHook(stdin: h.payload())).result()
-        #expect(result.stdout.isEmpty)
-        #expect(result.status == 0)
+        let run = try h.runHook(stdin: h.payload())
+        let result = await run.result()
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
     }
 
     @Test func aPausedPairingNeverListens() async throws {
@@ -342,22 +400,26 @@ struct ApprovalEndToEndTests {
         defer { h.close() }
         #expect(!h.path.server.isListening)
         try h.rig.notifications.setApprovalEnabled(true, bucket: "claude")
-        #expect(await eventually { h.path.server.isListening })
+        #expect(await approvalEventually { h.path.server.isListening })
         #expect(h.socketExists)
         try h.rig.notifications.setApprovalEnabled(false, bucket: "claude")
-        #expect(await eventually { !h.path.server.isListening })
+        #expect(await approvalEventually { !h.path.server.isListening })
         #expect(!h.socketExists)
     }
 
     @Test func aHookWhoseAppIsAnotherProgramNeverReachesTheCoordinator() async throws {
         let h = try Harness()
         defer { h.close() }
-        let result = await (try h.runHook(appPath: "/bin/ls", stdin: h.payload())).result()
-        #expect(result.stdout.isEmpty)
-        #expect(result.status == 0)
+        let run = try h.runHook(appPath: "/bin/ls", stdin: h.payload())
+        let result = await run.result()
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        // The accept can follow the hook's exit, so wait for the connection before reading the audit.
+        #expect(await approvalEventually { h.admissions.count >= 1 })
         await approvalSettle()
-        #expect(h.rig.transport.streamCalls.isEmpty)
-        #expect(h.rig.log.audit.isEmpty)
+        #expect(h.admissions.count == 1, "\(h.fallbackReport(run))")
+        #expect(h.rig.transport.streamCalls.isEmpty, "\(h.fallbackReport(run))")
+        #expect(h.rig.log.audit.filter { $0.event != .approvalOn }.isEmpty, "\(h.fallbackReport(run))")
     }
 
     // MARK: Peer check, second holder and live children
@@ -369,13 +431,16 @@ struct ApprovalEndToEndTests {
         // The server starts after the helper and replaces the file, but the helper still holds a
         // listening socket bound to the same name.
         try h.rig.notifications.setApprovalEnabled(true, bucket: "claude")
-        #expect(await eventually { h.path.server.isListening })
-        let result = await (try h.runHook(stdin: h.payload())).result()
-        #expect(result.stdout.isEmpty)
-        #expect(result.status == 0)
+        #expect(await approvalEventually { h.path.server.isListening })
+        let run = try h.runHook(stdin: h.payload())
+        let result = await run.result()
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(await approvalEventually { h.admissions.count >= 1 })
         await approvalSettle()
-        #expect(h.rig.transport.streamCalls.isEmpty)
-        #expect(h.rig.log.audit.filter { $0.event != .approvalOn }.isEmpty)
+        #expect(h.admissions.count == 1, "\(h.fallbackReport(run))")
+        #expect(h.rig.transport.streamCalls.isEmpty, "\(h.fallbackReport(run))")
+        #expect(h.rig.log.audit.filter { $0.event != .approvalOn }.isEmpty, "\(h.fallbackReport(run))")
     }
 
     @Test func aLiveChildStartedByTheAppDoesNotHoldTheListenerOrTheConnection() async throws {
@@ -393,8 +458,8 @@ struct ApprovalEndToEndTests {
         let result = await run.result()
         #expect(!before.exited)
         #expect(!during.exited)
-        #expect(result.stdout == allowOutput)
-        #expect(result.status == 0)
+        #expect(result.stdout == allowOutput, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
         await before.end()
         await during.end()
     }
@@ -410,7 +475,7 @@ struct ApprovalEndToEndTests {
         #expect(opened.detail.agent == "Codex")
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
         let result = await run.result()
-        #expect(result.stdout == allowOutput)
-        #expect(result.status == 0)
+        #expect(result.stdout == allowOutput, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
     }
 }

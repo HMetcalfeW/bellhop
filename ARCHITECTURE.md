@@ -191,6 +191,9 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - `scripts/test.sh`: the test gate. Adds the Command Line Tools flags that make Swift Testing run,
   then runs the Swift tests and the script checks.
+- `scripts/hang-guard.sh`: runs a command in its own process group and stops it, naming the unfinished
+  tests, when it prints nothing for `BELLHOP_TEST_HANG_SECONDS` (default 300). `scripts/test.sh` wraps
+  `swift test` and `scripts/test-hook.sh` in it.
 - `scripts/gate.sh`: the merge gate. A fresh zero-warning release build, the full tests, a snapshot render.
 - `scripts/build.sh`: builds `Bellhop.app` and, with `install`, installs it to `~/Applications`.
 - `scripts/release.sh`: builds the universal app, signs, notarizes, staples and zips it. Owner only.

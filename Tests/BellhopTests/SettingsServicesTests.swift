@@ -462,8 +462,17 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
 @MainActor
 @Suite struct SettingsMountTests {
-    /// `IslandView` drawn live in an off-screen window, as the controller hosts it.
-    private func mounted(settingsOpen: Bool, model: SettingsModel?, recovery: JumpIssue? = nil) -> IslandUI {
+    /// An island mounted in a window; the window and the hosting view live as long as this does.
+    private struct Mount {
+        let ui: IslandUI
+        let window: NSWindow
+        let host: NSView
+    }
+
+    /// `IslandView` drawn live in an off-screen window, as the controller hosts it. It returns once
+    /// `ready` holds for what the island has published, so a test passes the state it asserts first.
+    private func mounted(settingsOpen: Bool, model: SettingsModel?, recovery: JumpIssue? = nil,
+                         ready: (IslandUI) -> Bool) async -> Mount {
         _ = TestEnv.support
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
@@ -483,12 +492,17 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-        return ui
+        await mainActorSettled { ready(ui) }
+        return Mount(ui: ui, window: window, host: host)
     }
 
-    @Test func settingsReplaceTheListWhenOpen() {
-        let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .main))
+    private func has(_ ui: IslandUI, _ action: SettingsAction) -> Bool {
+        ui.targets.contains { $0.target == .settings(action) }
+    }
+
+    @Test func settingsReplaceTheListWhenOpen() async {
+        let ui = await mounted(settingsOpen: true, model: SettingsModel.demo(route: .main),
+                               ready: { ui in self.has(ui, .back) && !ui.nativeRegions.isEmpty }).ui
         let targets = ui.targets.map(\.target)
         #expect(targets.contains(.settings(.back)))
         #expect(targets.contains(.settings(.toggleEnabled)))
@@ -497,9 +511,10 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(ui.nativeRegions.map(\.kind) == [.drag], "the volume strip")
     }
 
-    @Test func activeRecoveryDrawsItsActionsBelowTheSettingsPage() {
+    @Test func activeRecoveryDrawsItsActionsBelowTheSettingsPage() async {
         let model = SettingsModel.demo(route: .general)
-        let ui = mounted(settingsOpen: true, model: model, recovery: .codexTerminalClosed)
+        let ui = await mounted(settingsOpen: true, model: model, recovery: .codexTerminalClosed,
+                               ready: { ui in ui.targets.contains { $0.target.isJumpRecoveryAction } }).ui
         let actions = ui.targets.filter { $0.target.isJumpRecoveryAction }
         let pageBottom = ui.notch.height + model.pageHeight
         #expect(Set(actions.map(\.target)) == [.resumeClosedSession, .retryJump, .dismissJumpRecovery])
@@ -508,34 +523,46 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         })
     }
 
-    @Test func aSilentSlotOffersNoPlayButton() {
-        let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .main))
+    @Test func aSilentSlotOffersNoPlayButton() async {
+        let playable = SoundSlot(bucket: "claude", moment: .attention)
+        let ui = await mounted(settingsOpen: true, model: SettingsModel.demo(route: .main),
+                               ready: { ui in self.has(ui, .playSlot(playable)) }).ui
         let targets = ui.targets.map(\.target)
         let silent = SoundSlot(bucket: "other", moment: .error)
         #expect(targets.contains(.settings(.editSlot(silent))), "the row still opens its picker")
         #expect(!targets.contains(.settings(.playSlot(silent))))
-        #expect(targets.contains(.settings(.playSlot(SoundSlot(bucket: "claude", moment: .attention)))))
+        #expect(targets.contains(.settings(.playSlot(playable))))
     }
 
-    @Test func thePickerPublishesItsFieldAndListRegion() {
+    @Test func thePickerPublishesItsFieldAndListRegion() async {
         let slot = SoundSlot(bucket: "codex", moment: .finished)
-        let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .picker(slot), tab: .builtin))
+        let ui = await mounted(settingsOpen: true, model: SettingsModel.demo(route: .picker(slot), tab: .builtin),
+                               ready: { ui in !ui.nativeRegions.isEmpty && ui.listRegion != nil }).ui
         #expect(ui.nativeRegions.map(\.kind) == [.text])
         #expect(ui.targets.map(\.target).contains(.settings(.tab(.search))))
         #expect(ui.listRegion != nil, "settings publish the list's visible region so scrolled-out rows are not hittable")
     }
 
-    @Test func theListShowsTheGearAndNoNativeRegionsWhenSettingsAreClosed() {
-        let ui = mounted(settingsOpen: false, model: SettingsModel.demo(route: .main))
+    // The gear is the control for the absence of regions: the island delivers targets and native
+    // regions from one update, so regions that were going to arrive have arrived with it.
+    @Test func theListShowsTheGearAndNoNativeRegionsWhenSettingsAreClosed() async {
+        let ui = await mounted(settingsOpen: false, model: SettingsModel.demo(route: .main),
+                               ready: { ui in self.has(ui, .open) }).ui
         let targets = ui.targets.map(\.target)
         #expect(targets.contains(.settings(.open)))
         #expect(!targets.contains(.settings(.back)))
         #expect(ui.nativeRegions.isEmpty)
     }
 
-    @Test func withoutAModelOpenSettingsDrawNothingAndNoControls() {
-        let ui = mounted(settingsOpen: true, model: nil)
-        #expect(ui.targets.isEmpty)
+    // A fresh mount of this state publishes nothing, so there is nothing to wait for. The mount starts
+    // with settings closed and the gear showing; once the gear is gone, the update that removed it
+    // is the one read, because `targets` is set in one assignment.
+    @Test func withoutAModelOpenSettingsDrawNothingAndNoControls() async {
+        let mount = await mounted(settingsOpen: false, model: nil, ready: { ui in self.has(ui, .open) })
+        mount.ui.settingsOpen = true
+        await mainActorSettled { !self.has(mount.ui, .open) }
+        #expect(mount.ui.targets.isEmpty)
+        withExtendedLifetime(mount) {}
     }
 
     @Test func theHoveredTargetLightsItsControl() {
@@ -614,16 +641,6 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         }
     }
 
-    // Generous: other main-actor suites in the same run can hold the main queue for seconds.
-    private func eventually(_ timeout: TimeInterval = 10, _ done: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(timeout)
-        while Date() < end {
-            if done() { return true }
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-        return done()
-    }
-
     // The model is built on the first gear press.
 
     @Test func theModelIsBuiltOnTheFirstGearPressNotAtLaunch() {
@@ -646,11 +663,11 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         rig.controller.perform(.settings(.open))
         #expect(rig.ui.settingsModel === rig.controller.settingsModel)
         let host = rig.panel.contentView!
-        let drew = await eventually {
+        await mainActorSettled {
             host.layoutSubtreeIfNeeded()
             return rig.ui.targets.map(\.target).contains(.settings(.back))
         }
-        #expect(drew, "the mounted page received its model and published its controls")
+        #expect(rig.ui.targets.map(\.target).contains(.settings(.back)), "the mounted page received its model and published its controls")
         #expect(!rig.ui.targets.map(\.target).contains(.settings(.open)), "the list's gear is gone")
     }
 

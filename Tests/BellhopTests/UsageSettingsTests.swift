@@ -78,56 +78,29 @@ private func reading(_ used: Double = 40, at seen: Date = Date()) -> UsageReadin
     UsageReading(windows: [LimitWindow(minutes: 300, used: used, reset: nil)!], seenAt: seen)
 }
 
-/// How long a callback may take before the test gives up on it. It only has to catch a callback that
-/// is never made, so it is longer than any stall of a busy runner (a hosted one has held the main queue
-/// for 30 s at a time) and still shorter than the suite's time limit.
-private let hangGuard: TimeInterval = 90
-
-/// Resumes a continuation once, from whichever of the callback and the ceiling comes first.
-private final class Once<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<T, Never>?
-    init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
-
-    /// Whether this call was the one that resumed it.
-    @discardableResult
-    func finish(_ value: T) -> Bool {
-        lock.lock()
-        let waiting = continuation
-        continuation = nil
-        lock.unlock()
-        waiting?.resume(returning: value)
-        return waiting != nil
-    }
-}
-
-/// The answer a callback-style call gives. If none comes within `hangGuard` the test records a failure
-/// and goes on with `fallback`, so a callback that is never made fails one test and cannot hang the run.
-private func answer<T>(_ what: String, fallback: T, _ start: (@escaping @Sendable (T) -> Void) -> Void) async -> T {
+/// The answer a callback-style call gives. It waits on the callback alone: a time bound would count
+/// the time the test spent queued behind other suites.
+private func answer<T>(_ start: (@escaping @Sendable (T) -> Void) -> Void) async -> T {
     await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
-        let once = Once(continuation)
-        start { once.finish($0) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + hangGuard) {
-            if once.finish(fallback) { Issue.record("no answer from \(what) within \(Int(hangGuard)) s") }
-        }
+        start { continuation.resume(returning: $0) }
     }
 }
 
 private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsage.ClaudeStatus, succeeded: Bool) {
-    await answer("the status line change", fallback: (status: .unavailable, succeeded: false)) { done in
+    await answer { done in
         usage.setClaudeStatusLine(install: install) { done(($0, $1)) }
     }
 }
 
 private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.ClaudeStatus {
-    await answer("the status line read", fallback: .unavailable) { done in
+    await answer { done in
         usage.refreshClaudeStatus(force: force) { done($0) }
     }
 }
 
 // MARK: - The switch's work: install, remove, fail
 
-@MainActor @Suite(.serialized, .timeLimit(.minutes(2))) struct UsageHookProcessTests {
+@MainActor @Suite(.serialized) struct UsageHookProcessTests {
     init() { _ = TestEnv.support }
 
     private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil) -> TaskUsage {
@@ -189,7 +162,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let fake = FakeStatusLineHook.using(state: "absent")
         let usage = usage(fake, status: .absent)
         var ignored = false
-        let succeeded = await answer("the status line change", fallback: false) { done in
+        let succeeded = await answer { done in
             usage.setClaudeStatusLine(install: true) { done($1) }
             #expect(usage.changingClaude)
             usage.setClaudeStatusLine(install: false) { _, _ in ignored = true }
@@ -522,14 +495,13 @@ extension UsageHookProcessTests {
         }
     }
 
-    /// Hook processes answer on the main queue; waits on the state, with a ceiling only so a hang fails.
+    /// Hook processes answer on the main queue. True once the state holds, false only when cancelled.
     private func eventually(_ done: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(hangGuard)
-        while Date() < end {
-            if done() { return true }
+        while !done() {
+            if Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        return done()
+        return true
     }
 
     @Test func openingSettingsReadsTheRealStatusAndTheStoredCodexChoice() async {

@@ -10,7 +10,7 @@ private let notch = CGSize(width: 200, height: 37)
 private let canvas = CGSize(width: 760, height: 700)
 private let scale = 2.0
 
-private struct Pixels {
+private struct Pixels: Sendable {
     let width: Int, height: Int
     private let bytes: [UInt8]
 
@@ -74,6 +74,12 @@ private struct Pixels {
         }
         return bad
     }
+}
+
+/// Runs a scan of the pixels off the main actor. A scan visits a million or more pixels, and on the
+/// main actor it would hold up every other suite's main-actor work for as long as it runs.
+private func scan<T: Sendable>(_ pixels: Pixels, _ work: @escaping @Sendable (Pixels) -> T) async -> T {
+    await Task.detached { work(pixels) }.value
 }
 
 @MainActor
@@ -146,14 +152,14 @@ private let notchBody = [
 @MainActor
 @Suite struct NotchBlendTests {
     @Test(arguments: Phase.allCases, [IslandMode.collapsed, .peek, .expanded])
-    func theNotchRectIsOpaquePureBlack(phase: Phase, mode: IslandMode) throws {
+    func theNotchRectIsOpaquePureBlack(phase: Phase, mode: IslandMode) async throws {
         let px = try render(store(phase), mode: mode)
         #expect(px.rgba(4, 300) == (255, 0, 0, 255), "the backdrop is drawn, so a hole in the island would show red")
-        let bad = notchBody.flatMap { px.notBlack(in: $0) }
+        let bad = await scan(px) { px in notchBody.flatMap { px.notBlack(in: $0) } }
         #expect(bad.isEmpty, "\(phase) \(mode): \(bad.count) pixels in the notch are not #000, first \(bad.prefix(3))")
     }
 
-    @Test func theCollapsedIslandIsAtLeastAsTallAsTheNotchAndFlushWithTheTop() throws {
+    @Test func theCollapsedIslandIsAtLeastAsTallAsTheNotchAndFlushWithTheTop() async throws {
         for phase in Phase.allCases {
             let ui = IslandUI()
             ui.notch = notch
@@ -163,19 +169,22 @@ private let notchBody = [
         }
         let px = try render(store(.working), mode: .collapsed)
         let span = notch.width + 2 * Metrics.wing - 2 * notchCorner
+        let firstRow = CGRect(x: notchRect.minX - Metrics.wing + notchCorner, y: 0, width: span, height: 0.5)
+        let lastRow = CGRect(x: notchRect.minX - Metrics.wing + notchCorner, y: notch.height - 0.5, width: span, height: 0.5)
+        let (top, bottom) = await scan(px) { ($0.notBlack(in: firstRow), $0.notBlack(in: lastRow)) }
         // The first row of the screen, across the notch and the wings, is island black.
-        #expect(px.notBlack(in: CGRect(x: notchRect.minX - Metrics.wing + notchCorner, y: 0, width: span, height: 0.5)).isEmpty)
+        #expect(top.isEmpty)
         // And the island's last row reaches the notch's last row.
-        #expect(px.notBlack(in: CGRect(x: notchRect.minX - Metrics.wing + notchCorner, y: notch.height - 0.5, width: span, height: 0.5)).isEmpty)
+        #expect(bottom.isEmpty)
     }
 
     @Test(arguments: [Phase.attention, .working, .yourTurn, .error])
-    func theCollapsedIslandHasNoRimOrGlowAlongItsBottomEdge(phase: Phase) throws {
+    func theCollapsedIslandHasNoRimOrGlowAlongItsBottomEdge(phase: Phase) async throws {
         let px = try render(store(phase), mode: .collapsed)
         let left = notchRect.minX - Metrics.wing, right = notchRect.maxX + Metrics.wing
         let inset: CGFloat = 12  // clear of the rounded bottom corners
         let bottom = CGRect(x: left + inset, y: notch.height - 5, width: right - left - 2 * inset, height: 5)
-        let bad = px.notBlack(in: bottom)
+        let bad = await scan(px) { $0.notBlack(in: bottom) }
         #expect(bad.isEmpty, "\(phase): \(bad.count) lit pixels along the bottom edge, first \(bad.prefix(3))")
         // The corners are the shape's own rounding: red backdrop beyond the curve, never a stroke.
         let corner = px.rgba(Int(left * scale) + 1, Int(notch.height * scale) - 2)
@@ -233,17 +242,19 @@ private let notchBody = [
     }
 
     @Test(arguments: Phase.allCases, [IslandMode.peek, .expanded])
-    func theOpenSurfaceIsFlatBlack(phase: Phase, mode: IslandMode) throws {
+    func theOpenSurfaceIsFlatBlack(phase: Phase, mode: IslandMode) async throws {
         let s = store(phase)
         let px = try render(s, mode: mode)
         let (left, size) = body(mode, s.ordered)
         // The strip just inside the body's left edge, clear of the rows, from the notch down.
         let strip = CGRect(x: left + 2, y: notch.height, width: 6, height: size.height - notch.height - 22)
-        #expect(px.notBlack(in: strip).isEmpty, "\(phase) \(mode): \(px.notBlack(in: strip).count) pixels in the strip")
+        let inStrip = await scan(px) { $0.notBlack(in: strip) }
+        #expect(inStrip.isEmpty, "\(phase) \(mode): \(inStrip.count) pixels in the strip")
         if mode == .expanded {
             // The footer, between the bottom corners, which must stay flat black.
             let footer = CGRect(x: left + 22, y: size.height - 17, width: size.width - 44, height: 16)
-            #expect(px.notBlack(in: footer).isEmpty, "\(phase): \(px.notBlack(in: footer).count) pixels in the footer")
+            let inFooter = await scan(px) { $0.notBlack(in: footer) }
+            #expect(inFooter.isEmpty, "\(phase): \(inFooter.count) pixels in the footer")
         }
     }
 
@@ -264,7 +275,7 @@ private let notchBody = [
         return centres
     }
 
-    @Test func hueAppearsOnlyInsideStateDots() throws {
+    @Test func hueAppearsOnlyInsideStateDots() async throws {
         let phases: [Phase] = [.attention, .error, .yourTurn, .working, .idle]
         let s = store(phases)
         let sessions = s.ordered
@@ -275,10 +286,10 @@ private let notchBody = [
         #expect(rows.count == 5)
         let header = CGRect(x: left, y: 0, width: size.width, height: notch.height)
         let listAndFooter = CGRect(x: left, y: notch.height, width: size.width, height: size.height - notch.height - 22)
-        let strays = px.chroma(in: listAndFooter, over: 24, awayFrom: rows, radius: 5)
+        let strays = await scan(px) { $0.chroma(in: listAndFooter, over: 24, awayFrom: rows, radius: 5) }
         #expect(strays.isEmpty, "expanded: \(strays.count) coloured pixels outside a dot, first \(strays.prefix(3))")
         // The header's only colour is one 6 pt dot: every coloured pixel sits within a small box.
-        let inHeader = px.chroma(in: header, over: 24, awayFrom: [], radius: 0)
+        let inHeader = await scan(px) { $0.chroma(in: header, over: 24, awayFrom: [], radius: 0) }
         #expect(!inHeader.isEmpty, "the header carries a dot")
         let xs = inHeader.map(\.x), ys = inHeader.map(\.y)
         let spread = max((xs.max() ?? 0) - (xs.min() ?? 0), (ys.max() ?? 0) - (ys.min() ?? 0))
@@ -289,27 +300,32 @@ private let notchBody = [
         let ppx = try render(one, mode: .peek)
         let (pleft, psize) = body(.peek, one.ordered)
         let peekDot = [CGPoint(x: pleft + 20 + 29, y: notch.height + 11 + 2 + 29)]
-        let peekStrays = ppx.chroma(in: CGRect(x: pleft, y: 0, width: psize.width, height: psize.height - 22),
-                                    over: 24, awayFrom: peekDot, radius: 5)
+        let peekBand = CGRect(x: pleft, y: 0, width: psize.width, height: psize.height - 22)
+        let peekStrays = await scan(ppx) { $0.chroma(in: peekBand, over: 24, awayFrom: peekDot, radius: 5) }
         #expect(peekStrays.isEmpty, "peek: \(peekStrays.count) coloured pixels outside the dot, first \(peekStrays.prefix(3))")
     }
 
     /// Git context is plain text in the meta's grey: a row with a pull request draws exactly as many
     /// coloured pixels (the state dots) as the same rows without one, expanded and in a peek.
-    @Test func aPullRequestAddsNoColour() throws {
-        func hued(_ px: Pixels) -> Int {
-            px.chroma(in: CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height), over: 24, awayFrom: [], radius: 0).count
+    @Test func aPullRequestAddsNoColour() async throws {
+        func hued(_ px: Pixels) async -> Int {
+            await scan(px) {
+                $0.chroma(in: CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height), over: 24, awayFrom: [], radius: 0)
+                    .count
+            }
         }
-        func renders(withPullRequests: Bool) throws -> (expanded: Int, peek: Int) {
+        func renders(withPullRequests: Bool) async throws -> (expanded: Int, peek: Int) {
             let s = Snapshot.demoGitContextStore()
             if !withPullRequests, let repository = s.sessions["g1"]?.checkout?.repository {
                 s.setPullRequests(nil, forRepository: repository)
             }
             #expect((s.sessions["g1"]?.pullRequest != nil) == withPullRequests)
             #expect((s.sessions["g4"]?.pullRequest != nil) == withPullRequests)
-            return (hued(try render(s, mode: .expanded)), hued(try render(s, mode: .peek, peek: "g4")))
+            let expanded = try render(s, mode: .expanded)
+            let peek = try render(s, mode: .peek, peek: "g4")
+            return (await hued(expanded), await hued(peek))
         }
-        let with = try renders(withPullRequests: true), without = try renders(withPullRequests: false)
+        let with = try await renders(withPullRequests: true), without = try await renders(withPullRequests: false)
         #expect(with.expanded > 0, "the rows' state dots are coloured")
         #expect(with.expanded == without.expanded, "expanded: \(with.expanded) hued pixels with pull requests, \(without.expanded) without")
         #expect(with.peek == without.peek, "peek: \(with.peek) hued pixels with a pull request, \(without.peek) without")
@@ -317,7 +333,7 @@ private let notchBody = [
 
     /// With an installed icon the rule widens by exactly one thing: the icon's own tile.
     @Test(arguments: [true, false])
-    func hueAppearsOnlyInsideStateDotsAndInstalledIconTiles(fullBleed: Bool) throws {
+    func hueAppearsOnlyInsideStateDotsAndInstalledIconTiles(fullBleed: Bool) async throws {
         let phases: [Phase] = [.attention, .error, .yourTurn, .working, .idle]
         let s = store(phases)
         let sessions = s.ordered
@@ -327,23 +343,24 @@ private let notchBody = [
         // The dot sits 29 pt into a 32 pt tile; an app icon overdraws its tile by 1.6 pt a side.
         let tiles = dots.map { CGRect(x: $0.x - 29 - 2, y: $0.y - 29 - 2, width: 36, height: 36) }
         let listAndFooter = CGRect(x: left, y: notch.height, width: size.width, height: size.height - notch.height - 22)
-        let outside = px.chroma(in: listAndFooter, over: 24, awayFrom: dots, radius: 5)
+        let outside = await scan(px) { $0.chroma(in: listAndFooter, over: 24, awayFrom: dots, radius: 5) }
             .filter { p in !tiles.contains { $0.contains(p) } }
         #expect(outside.isEmpty, "\(outside.count) coloured pixels outside a dot or icon tile, first \(outside.prefix(3))")
         // The icons really are drawn in colour: every tile holds some.
         for tile in tiles {
-            #expect(!px.chroma(in: tile, over: 24, awayFrom: [], radius: 0).isEmpty, "no colour in the tile at \(tile)")
+            let inTile = await scan(px) { $0.chroma(in: tile, over: 24, awayFrom: [], radius: 0) }
+            #expect(!inTile.isEmpty, "no colour in the tile at \(tile)")
         }
         // The header still carries only its one dot.
         let header = CGRect(x: left, y: 0, width: size.width, height: notch.height)
-        let inHeader = px.chroma(in: header, over: 24, awayFrom: [], radius: 0)
+        let inHeader = await scan(px) { $0.chroma(in: header, over: 24, awayFrom: [], radius: 0) }
         let xs = inHeader.map(\.x), ys = inHeader.map(\.y)
         #expect(max((xs.max() ?? 0) - (xs.min() ?? 0), (ys.max() ?? 0) - (ys.min() ?? 0)) <= 8)
     }
 
     /// `--snapshot` (without `--local-icons`) must never pick up an installed icon, so committed
     /// screenshots carry no third-party logo. Uses the same setup `Snapshot.run` calls.
-    @Test func theSnapshotPathUsesFallbackGlyphsNeverAnInstalledIcon() throws {
+    @Test func theSnapshotPathUsesFallbackGlyphsNeverAnInstalledIcon() async throws {
         let icons = AgentIcons()
         icons.enabled = true
         icons.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: false), agent: "claude")
@@ -355,10 +372,11 @@ private let notchBody = [
         #expect(icons.found(agent: "claude") == nil, "icons are off in snapshots")
         // And the mark really is the neutral fallback tile, not the cached icon.
         let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: icons))
-        #expect(px.chroma(in: CGRect(x: 0, y: 0, width: 48, height: 48), over: 24, awayFrom: [], radius: 0).isEmpty)
+        let tinted = await scan(px) { $0.chroma(in: CGRect(x: 0, y: 0, width: 48, height: 48), over: 24, awayFrom: [], radius: 0) }
+        #expect(tinted.isEmpty)
     }
 
-    @Test func aHistoryRowHasNoStateColour() throws {
+    @Test func aHistoryRowHasNoStateColour() async throws {
         let entries = Array(Snapshot.demoHistory().prefix(5))
         let px = try render(SessionStore(), mode: .expanded, history: entries, historyOpen: true)
         let ui = IslandUI()
@@ -369,7 +387,8 @@ private let notchBody = [
         let left = (canvas.width - size.width) / 2
         // The whole list, header band included: there are no sessions, so no dot anywhere.
         let all = CGRect(x: left, y: 0, width: size.width, height: size.height - 22)
-        #expect(px.chroma(in: all, over: 6, awayFrom: [], radius: 0).isEmpty)
+        let tinted = await scan(px) { $0.chroma(in: all, over: 6, awayFrom: [], radius: 0) }
+        #expect(tinted.isEmpty)
         #expect(Metrics.historyRow == 30)
     }
 
@@ -388,13 +407,14 @@ private let notchBody = [
     }
 
     @Test(arguments: [true, false])
-    func anInstalledIconKeepsItsOwnColour(fullBleed: Bool) throws {
+    func anInstalledIconKeepsItsOwnColour(fullBleed: Bool) async throws {
         let icons = AgentIcons()
         icons.enabled = true
         icons.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: fullBleed), agent: "claude")
         let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: icons))
         let all = CGRect(x: 0, y: 0, width: 48, height: 48)
-        #expect(!px.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "the icon was drawn grey")
+        let tinted = await scan(px) { $0.chroma(in: all, over: 24, awayFrom: [], radius: 0) }
+        #expect(!tinted.isEmpty, "the icon was drawn grey")
         // The centre is the stand-in's orange (217, 115, 51), not dimmed, tinted or desaturated.
         let mid = px.rgba(48, 48)
         #expect(abs(Int(mid.r) - 217) <= 4 && abs(Int(mid.g) - 115) <= 4 && abs(Int(mid.b) - 51) <= 4, "centre is \(mid)")
@@ -405,23 +425,25 @@ private let notchBody = [
         #expect(abs(Int(mid.r) - Int(ref.r)) <= 2 && abs(Int(mid.g) - Int(ref.g)) <= 2 && abs(Int(mid.b) - Int(ref.b)) <= 2)
     }
 
-    @Test func theFallbackTileIsNeutralWithNoIconInstalled() throws {
+    @Test func theFallbackTileIsNeutralWithNoIconInstalled() async throws {
         let all = CGRect(x: 0, y: 0, width: 48, height: 48)
         for agent in ["claude", "codex", "other"] {
             let bare = try renderIcon(HarnessIcon(agent: agent, size: 32, icons: AgentIcons()))
-            #expect(bare.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "\(agent) fallback carries colour")
+            let tinted = await scan(bare) { $0.chroma(in: all, over: 24, awayFrom: [], radius: 0) }
+            #expect(tinted.isEmpty, "\(agent) fallback carries colour")
         }
         // Disabled icons (snapshots) fall back too, even with one cached.
         let off = AgentIcons()
         off.inject(AgentIcon.Found(image: orangeIcon(), fullBleed: true), agent: "claude")
         off.enabled = false
         let px = try renderIcon(HarnessIcon(agent: "claude", size: 32, icons: off))
-        #expect(px.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty)
+        let offTinted = await scan(px) { $0.chroma(in: all, over: 24, awayFrom: [], radius: 0) }
+        #expect(offTinted.isEmpty)
     }
 
     @Test(arguments: [(SettingsRoute.main, PickerTab.builtin), (.picker(SoundSlot(bucket: "codex", moment: .finished)), .builtin),
                       (.clip(SoundSlot(bucket: "codex", moment: .finished)), .builtin)])
-    func theSettingsSurfaceIsFlatBlack(route: SettingsRoute, tab: PickerTab) throws {
+    func theSettingsSurfaceIsFlatBlack(route: SettingsRoute, tab: PickerTab) async throws {
         let ui = IslandUI()
         ui.notch = notch
         ui.mode = .expanded
@@ -445,13 +467,15 @@ private let notchBody = [
         var regions = [("left", leftStrip), ("right", rightStrip)]
         if case .picker = route {} else { regions.append(("foot", foot)) }
         for (name, rect) in regions {
-            #expect(px.notBlack(in: rect).isEmpty, "\(route) \(name): \(px.notBlack(in: rect).count) pixels")
+            let lit = await scan(px) { $0.notBlack(in: rect) }
+            #expect(lit.isEmpty, "\(route) \(name): \(lit.count) pixels")
         }
         // The picker's list runs to the island's edge, so its foot is rows: flat group fill, a row's
         // hairline, or black. Anything between them is a fade or a gradient.
         if case .picker = route {
             let flat: [(r: Int, g: Int, b: Int)] = [(0, 0, 0), (28, 28, 30), (51, 51, 52)]
-            #expect(px.outside(flat, in: foot).isEmpty, "\(route) foot: \(px.outside(flat, in: foot).prefix(3))")
+            let off = await scan(px) { $0.outside(flat, in: foot) }
+            #expect(off.isEmpty, "\(route) foot: \(off.prefix(3))")
         }
     }
 }

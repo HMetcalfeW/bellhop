@@ -15,6 +15,7 @@ import Testing
         let codexRuns = Box<[String]>([])
         let codexDone = Box<((Int32, String) -> Void)?>(nil)
         var host: AnyObject?
+        var window: NSWindow?
 
         init(codexExit: Int32 = 1, hosted: Bool = false, holdCodex: Bool = false,
              phonePairing: PhonePairing? = nil, phoneNotifications: PhoneNotifications? = nil) {
@@ -47,13 +48,10 @@ import Testing
             window.contentView = h
             h.layoutSubtreeIfNeeded()
             host = h
+            self.window = window
         }
 
-        func settle(_ until: () -> Bool) {
-            let deadline = Date().addingTimeInterval(2)
-            while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
+        func settle(_ until: () -> Bool) async { await mainActorSettled(until: until) }
         func rect(_ a: SettingsAction) -> CGRect? { c.ui.targets.first { $0.target == .settings(a) }?.rect }
         /// What `click(inWindow:)` does for a point already in island coordinates.
         func click(_ p: CGPoint, count: Int) {
@@ -63,7 +61,7 @@ import Testing
     }
 
     @Test(arguments: [false, true])
-    func theEmptyHooksRowOpensHooksFromItsFullHitAreaAndKeyboard(useKeyboard: Bool) throws {
+    func theEmptyHooksRowOpensHooksFromItsFullHitAreaAndKeyboard(useKeyboard: Bool) async throws {
         let rig = Rig(hosted: true)
         let model = try #require(rig.c.settingsModel)
         model.updateSystem {
@@ -72,7 +70,7 @@ import Testing
         }
         let target = IslandTarget.settings(.openHooks)
         #expect(rig.c.keyRows() == [target], "the other harness can still be set up")
-        rig.settle { rig.rect(.openHooks) != nil }
+        await rig.settle { rig.rect(.openHooks) != nil }
         let row = try #require(rig.rect(.openHooks))
         #expect(row.height == Metrics.hooksRow)
         let point = CGPoint(x: row.maxX - 2, y: row.midY)
@@ -142,7 +140,7 @@ import Testing
         case pointer, keyboard, manual
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: PairingConfirmation.allCases)
+    @Test(arguments: PairingConfirmation.allCases)
     func phoneComparisonArrivingOnAnOpenPageGuardsOnlyItsPointerConfirmation(
         confirmation: PairingConfirmation
     ) async throws {
@@ -234,49 +232,49 @@ import Testing
         func delete() throws { saved = nil }
     }
 
-    @Test func doubleClickOnTheRootsAboutRowQuits() throws {
+    @Test func doubleClickOnTheRootsAboutRowQuits() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
-        rig.settle { rig.rect(.openPage(.about)) != nil }
+        await rig.settle { rig.rect(.openPage(.about)) != nil }
         let about = try #require(rig.rect(.openPage(.about)))
         let p = CGPoint(x: about.midX, y: about.minY + 6)
         rig.click(p, count: 1)
         #expect(rig.c.settingsModel?.route == .about)
-        rig.settle { rig.rect(.quit) != nil }
+        await rig.settle { rig.rect(.quit) != nil }
         rig.click(p, count: 2)
         #expect(rig.quits.value == 0, "a double-click on About must not quit")
     }
 
-    @Test func doubleClickOnCodexSwitchWhileClaudeAsksUninstallsCodex() throws {
+    @Test func doubleClickOnCodexSwitchWhileClaudeAsksUninstallsCodex() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .active }
         rig.c.perform(.settings(.openPage(.hooks)))
-        rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
         rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
         #expect(rig.c.settingsModel?.confirmingHookOff == .claude)
-        rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
         let codex = try #require(rig.rect(.toggleHook(.codex)))
         let p = CGPoint(x: codex.midX, y: codex.midY)
         rig.click(p, count: 1)
         #expect(rig.c.settingsModel?.confirmingHookOff == .codex)
-        rig.settle { rig.rect(.confirmHookOff(.codex)) != nil }
+        await rig.settle { rig.rect(.confirmHookOff(.codex)) != nil }
         rig.click(p, count: 2)
         #expect(!rig.runs.value.contains("codex-uninstall") && !rig.codexRuns.value.contains("codex-uninstall"), "a double-click on a switch must not confirm Turn Off")
     }
 
-    @Test func doubleClickOnTheRootsHooksChevronInstallsCodex() throws {
+    @Test func doubleClickOnTheRootsHooksChevronInstallsCodex() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
-        rig.settle { rig.rect(.openPage(.hooks)) != nil }
+        await rig.settle { rig.rect(.openPage(.hooks)) != nil }
         let row = try #require(rig.rect(.openPage(.hooks)))
         let p = CGPoint(x: row.maxX - 12, y: row.midY - 4)
         rig.click(p, count: 1)
-        rig.settle { rig.rect(.toggleHook(.codex)) != nil }
+        await rig.settle { rig.rect(.toggleHook(.codex)) != nil }
         rig.click(p, count: 2)
         #expect(!rig.runs.value.contains("codex-install") && !rig.codexRuns.value.contains("codex-install"), "a double-click on the root row must not install")
     }
@@ -335,15 +333,15 @@ import Testing
         #expect(rig.c.settingsModel?.route == .root)
     }
 
-    @Test func aDeliberateLaterClickOnTurnOffConfirms() throws {
+    @Test func aDeliberateLaterClickOnTurnOffConfirms() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.perform(.settings(.openPage(.hooks)))
-        rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
         rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
-        rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
         let turnOff = try #require(rig.rect(.confirmHookOff(.claude)))
         rig.click(CGPoint(x: turnOff.midX, y: turnOff.midY), count: 1)
         #expect(rig.runs.value.contains("uninstall"))

@@ -4,7 +4,7 @@ import Testing
 @testable import Bellhop
 
 @MainActor
-@Suite(.timeLimit(.minutes(1))) struct PhonePairingTests {
+@Suite struct PhonePairingTests {
     private let keys = try! RelayKeys(secret: RelayVectors.secret)
 
     @Test func opensStreamAndCommitsBeforeShowingQRThenConfirmsAfterReveal() async throws {

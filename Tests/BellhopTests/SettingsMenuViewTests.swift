@@ -1324,7 +1324,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @MainActor @Suite struct SettingsMenuMountTests {
     init() { _ = TestEnv.support }
 
-    private func hosted(_ c: IslandController) -> NSHostingView<some View> {
+    private func hosted(_ c: IslandController) -> (host: NSHostingView<some View>, window: NSWindow) {
         let ui = c.ui
         ui.notch = notch
         let size = Metrics.panelSize(notch: ui.notch)
@@ -1334,18 +1334,13 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        return host
-    }
-
-    private func settle(_ until: () -> Bool) {
-        let deadline = Date().addingTimeInterval(3)
-        while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        return (host, window)
     }
 
     // A headless hosting view runs layout but no scroll animation or display pass, so the scroll
     // itself is checked by eye on the running app. What this pins is the mount: rows below the fold
     // are not laid out (the list is lazy), yet a key reaches them and asks the list to reveal them.
-    @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() throws {
+    @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() async throws {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
         c.runHooks = { _, _ in }
@@ -1361,9 +1356,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.perform(.settings(.open))
         c.perform(.settings(.openPage(.sounds)))
         c.perform(.settings(.editSlot(SoundSlot(bucket: "codex", moment: .finished))))
-        let host = hosted(c)
-        settle { c.ui.listRegion != nil && !c.ui.targets.isEmpty }
-        _ = host
+        let (host, window) = hosted(c)
+        await mainActorSettled { c.ui.listRegion != nil && !c.ui.targets.isEmpty }
+        withExtendedLifetime((host, window)) {}
         let rows = c.settingsModel!.keyRows
         let target = rows[29]
         #expect(rows.count == 42)
@@ -1373,15 +1368,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(c.settingsModel?.reveal == target)
     }
 
-    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() {
+    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() async {
         // The island's shadow is drawn on the flattened island; the picker's AppKit field must survive it.
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []))
         c.set(.expanded, opener: .click)
         c.ui.settingsOpen = true
         c.ui.settingsModel = SettingsModel.demo(route: .picker(slot), tab: .builtin)
-        let host = hosted(c)
-        settle { !c.ui.nativeRegions.isEmpty }
+        let (host, window) = hosted(c)
+        await mainActorSettled { !c.ui.nativeRegions.isEmpty }
+        withExtendedLifetime(window) {}
         #expect(c.ui.nativeRegions.map(\.kind) == [.text])
         func fields(_ v: NSView) -> Int { (v is NSTextField ? 1 : 0) + v.subviews.map(fields).reduce(0, +) }
         #expect(fields(host) >= 1, "the text field is in the hierarchy")

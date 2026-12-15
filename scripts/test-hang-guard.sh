@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# Tests scripts/hang-guard.sh against fake commands, and that scripts/test.sh runs through it.
+# Never builds anything. The guard's limits are in real seconds because time is what it measures.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+GUARD="$PWD/scripts/hang-guard.sh"
+TEST_SH="$PWD/scripts/test.sh"
+
+dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-hang-guard-tests.XXXXXXXX")"
+fakes="$dir/fakes"
+mkdir -p "$fakes"
+# Fakes that outlive a failed guard must not outlive the test.
+# shellcheck disable=SC2329  # invoked through the EXIT trap
+cleanup() {
+  local f
+  for f in "$dir"/*.pid; do
+    [ -e "$f" ] || continue
+    kill -KILL "$(cat "$f")" 2>/dev/null || true
+  done
+  rm -rf "$dir"
+}
+trap cleanup EXIT
+
+fail=0
+code=0
+out=""
+err=""
+
+# run LIMIT GUARD_ARGS... : runs the guard with BELLHOP_TEST_HANG_SECONDS=LIMIT, output into files so
+# a process that outlives the guard cannot hold the capture open.
+run() {
+  local limit="$1"; shift
+  code=0
+  BELLHOP_TEST_HANG_SECONDS="$limit" FAKE_DIR="$dir" "$GUARD" "$@" >"$dir/out" 2>"$dir/err" </dev/null || code=$?
+  out="$(cat "$dir/out")"
+  err="$(cat "$dir/err")"
+}
+
+check() { # NAME CONDITION...
+  local name="$1"; shift
+  if "$@"; then echo "ok   $name"; else
+    echo "FAIL $name (exit $code)"
+    echo "  stdout: $(head -n 8 <<<"$out")"
+    echo "  stderr: $(head -n 8 <<<"$err")"
+    fail=1
+  fi
+}
+# shellcheck disable=SC2329  # these are invoked through check
+code_is() { [ "$code" -eq "$1" ]; }
+# shellcheck disable=SC2329
+out_has() { case "$out" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
+# shellcheck disable=SC2329
+err_has() { case "$err" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
+# shellcheck disable=SC2329
+err_lacks() { ! err_has "$1"; }
+# shellcheck disable=SC2329
+err_empty() { [ -z "$err" ]; }
+# shellcheck disable=SC2329
+gone() { ! kill -0 "$(cat "$dir/$1.pid")" 2>/dev/null; }
+
+# A fake whose output is the Swift Testing shape and which then goes quiet with a grandchild.
+cat > "$fakes/hang" <<'STUB'
+#!/bin/bash
+echo $$ > "$FAKE_DIR/fake.pid"
+sleep 300 &
+echo $! > "$FAKE_DIR/grandchild.pid"
+echo "◇ Test run started."
+echo "◇ Suite Stuck started."
+echo "◇ Test a() started."
+echo "✔ Test a() passed after 0.001 seconds."
+echo "◇ Test b() started."
+echo "◇ Test c(_:) started."
+echo "✔ Test c(_:) with 2 test cases passed after 0.002 seconds."
+sleep 300
+STUB
+cat > "$fakes/talk" <<'STUB'
+#!/bin/bash
+echo "to stdout"
+echo "to stderr" >&2
+STUB
+cat > "$fakes/exit3" <<'STUB'
+#!/bin/bash
+echo "about to fail"
+exit 3
+STUB
+# Silent for three limits, then prints the marker and finishes.
+cat > "$fakes/slow-build" <<'STUB'
+#!/bin/bash
+sleep "$FAKE_SILENCE"
+echo "Test run started."
+STUB
+# Prints a line every 0.2 s for 4 s: a run that keeps making progress.
+cat > "$fakes/steady" <<'STUB'
+#!/bin/bash
+for i in $(seq 20); do echo "progress $i"; sleep 0.2; done
+STUB
+cat > "$fakes/plain-hang" <<'STUB'
+#!/bin/bash
+for i in $(seq 25); do printf 'fakeline-%02d\n' "$i"; done
+sleep 300
+STUB
+chmod +x "$fakes"/*
+
+# 1. A command that passes: status 0, both streams relayed to stdout, nothing of the guard's own.
+run 5 -- "$fakes/talk"
+check "a passing command exits 0" code_is 0
+check "its stdout is relayed" out_has "to stdout"
+check "its stderr is relayed to stdout" out_has "to stderr"
+check "the guard prints nothing of its own" err_empty
+check "the guard prints no FAIL line" err_lacks "FAIL"
+
+# 2. A failing command's status passes through.
+run 5 -- "$fakes/exit3"
+check "a failing command's status passes through" code_is 3
+check "a failing command's output is relayed" out_has "about to fail"
+
+# 3. A hang: exit 124, the unfinished tests named, the whole group gone.
+run 2 --after "Test run started" -- "$fakes/hang"
+check "a hang exits 124" code_is 124
+check "a hang says how long it was silent" err_has "FAIL: no output for 2 s"
+check "the unfinished suite is named" err_has "Suite Stuck"
+check "the unfinished test is named" err_has "b()"
+check "a finished test is not named" err_lacks "a()"
+check "a finished parameterized test is not named" err_lacks "c(_:)"
+check "the command is gone when the guard returns" gone fake
+check "its grandchild is gone when the guard returns" gone grandchild
+check "the output before the hang was relayed" out_has "Test b() started."
+
+# 4. Silence before the marker does not count.
+FAKE_SILENCE=3 run 1 --after "Test run started" -- "$fakes/slow-build"
+check "silence before the marker is not a hang" code_is 0
+check "the marker was relayed" out_has "Test run started."
+FAKE_SILENCE=3 run 1 -- "$fakes/slow-build"
+check "without --after the same silence is a hang" code_is 124
+
+# 5. A line every 0.2 s outlasts a 3 s limit.
+run 3 -- "$fakes/steady"
+check "steady output for longer than the limit is not a hang" code_is 0
+check "steady output is relayed to the end" out_has "progress 20"
+
+# 6. No Swift Testing lines: the last 20 lines are the report.
+run 1 -- "$fakes/plain-hang"
+check "a hang without Swift Testing lines exits 124" code_is 124
+check "the last line is in the report" err_has "fakeline-25"
+check "the twentieth line from the end is in the report" err_has "fakeline-06"
+check "older lines are not in the report" err_lacks "fakeline-05"
+
+# 7. Usage errors.
+run 5
+check "no command is a usage error" code_is 2
+run 5 --
+check "an empty command is a usage error" code_is 2
+run 5 --after
+check "--after without a value is a usage error" code_is 2
+run 5 "$fakes/talk"
+check "a command without -- is a usage error" code_is 2
+run abc -- "$fakes/talk"
+check "a non-numeric limit is a usage error" code_is 2
+run 0 -- "$fakes/talk"
+check "a zero limit is a usage error" code_is 2
+run "" -- "$fakes/talk"
+check "an empty limit is a usage error" code_is 2
+check "a usage error says what to pass" err_has "BELLHOP_TEST_HANG_SECONDS"
+
+# 8. Wiring: scripts/test.sh runs swift through the guard, and test-hook.sh too.
+mkdir -p "$fakes/bin"
+cat > "$fakes/bin/swift" <<'STUB'
+#!/bin/bash
+echo $$ > "$FAKE_DIR/swift.pid"
+echo "$*" > "$FAKE_DIR/swift.args"
+while [ $# -gt 0 ]; do
+  [ "$1" = --event-stream-output-path ] && events="$2"
+  shift
+done
+echo '{"kind":"test","payload":{"id":"M.S/wiredThrough()/F.swift:1:1","kind":"function","name":"wiredThrough()"},"version":0}' >> "$events"
+echo '{"kind":"event","payload":{"kind":"runStarted","messages":[{"symbol":"default","text":"Test run started."}]},"version":0}' >> "$events"
+echo '{"kind":"event","payload":{"kind":"testStarted","testID":"M.S/wiredThrough()/F.swift:1:1"},"version":0}' >> "$events"
+# Bounded so an unguarded run ends, with status 0, instead of hanging this test.
+sleep 15
+STUB
+chmod +x "$fakes/bin/swift"
+code=0
+PATH="$fakes/bin:$PATH" FAKE_DIR="$dir" BELLHOP_TEST_HANG_SECONDS=1 "$TEST_SH" unit >"$dir/out" 2>"$dir/err" </dev/null || code=$?
+out="$(cat "$dir/out")"
+err="$(cat "$dir/err")"
+check "test.sh stops a hung swift test with 124" code_is 124
+check "test.sh names the test that did not finish" err_has "wiredThrough()"
+check "test.sh leaves no swift process behind" gone swift
+check "test.sh gives swift test an event file" grep -q -- '--event-stream-output-path .* --event-stream-version 0' "$dir/swift.args"
+check "test.sh runs test-hook.sh through the guard" grep -q 'hang-guard.sh -- scripts/test-hook.sh' "$TEST_SH"
+check "test.sh runs this test in the full run" grep -q 'test-hang-guard.sh' "$TEST_SH"
+
+# 9. A signal to the guard stops the group the same way.
+for sig in TERM HUP; do
+  rm -f "$dir/fake.pid" "$dir/grandchild.pid"
+  code=0
+  BELLHOP_TEST_HANG_SECONDS=60 FAKE_DIR="$dir" "$GUARD" -- "$fakes/hang" >"$dir/out" 2>"$dir/err" </dev/null &
+  guard_pid=$!
+  # The fake writes its grandchild's pid first, so waiting on that file waits for the whole tree.
+  until [ -s "$dir/grandchild.pid" ] || ! kill -0 "$guard_pid" 2>/dev/null; do sleep 0.1; done
+  kill "-$sig" "$guard_pid" 2>/dev/null || true
+  wait "$guard_pid" || code=$?
+  out="$(cat "$dir/out")"
+  err="$(cat "$dir/err")"
+  case "$sig" in TERM) want=143 ;; HUP) want=129 ;; esac
+  check "SIG$sig stops the guard with $want" code_is "$want"
+  check "SIG$sig stops the command" gone fake
+  check "SIG$sig stops its grandchild" gone grandchild
+done
+
+# 10. swift test holds its console output back when stdout is a pipe; the event file is the live
+# signal. The fake buffers its console output the same way (python, no flush) and writes events as
+# they happen. It also starts a child in its own session, as swiftpm-testing-helper does.
+cat > "$fakes/buffered" <<'STUB'
+#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+events = open(os.environ["FAKE_EVENTS"], "a")
+
+
+def emit(kind, test_id=None, **extra):
+    if kind in ("suite", "function"):
+        record = {"kind": "test", "payload": {"id": test_id, "kind": kind, "name": extra["name"]}}
+    else:
+        record = {"kind": "event", "payload": {"kind": kind}}
+        if kind == "runStarted":
+            record["payload"]["messages"] = [{"symbol": "default", "text": "Test run started."}]
+        if test_id:
+            record["payload"]["testID"] = test_id
+    events.write(json.dumps(record) + "\n")
+    events.flush()
+
+
+print("Test run started.")  # block-buffered: stdout is a pipe, and nothing flushes it
+if os.environ.get("FAKE_ESCAPE") and os.fork() == 0:
+    os.setsid()
+    with open(os.environ["FAKE_DIR"] + "/escaped.pid", "w") as pid_file:
+        pid_file.write(str(os.getpid()))
+    time.sleep(300)
+    sys.exit(0)
+emit("suite", "M.Stuck", name="Stuck")
+for name in ("a()", "b()", "c()"):
+    emit("function", "M.Stuck/" + name, name=name)
+emit("runStarted")
+for test_id in ("M.Stuck", "M.Stuck/a()", "M.Stuck/b()", "M.Stuck/c()"):
+    emit("testStarted", test_id)
+emit("testEnded", "M.Stuck/a()")
+emit("testSkipped", "M.Stuck/c()")
+if os.environ.get("FAKE_STEADY"):
+    for i in range(20):
+        emit("testStarted", "M.Stuck/steady%d" % i)
+        time.sleep(0.2)
+    sys.exit(0)
+time.sleep(20)  # bounded so a guard that never fires ends the run with status 0
+STUB
+chmod +x "$fakes/buffered"
+
+: > "$dir/events.jsonl"
+FAKE_EVENTS="$dir/events.jsonl" FAKE_ESCAPE=1 run 2 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/buffered"
+check "a hang is found from the event file while the console is silent" code_is 124
+check "the console really was held back" test -z "$out"
+check "an unfinished test is named from the events" err_has "Test b()"
+check "the unfinished suite is named from the events" err_has "Suite Stuck"
+check "a finished test is not named from the events" err_lacks "a()"
+check "a skipped test is not named from the events" err_lacks "c()"
+check "a child in its own session is gone when the guard returns" gone escaped
+
+: > "$dir/events.jsonl"
+FAKE_EVENTS="$dir/events.jsonl" FAKE_STEADY=1 run 3 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/buffered"
+check "events keep a run alive while the console is silent" code_is 0
+
+run 5 --events
+check "--events without a file is a usage error" code_is 2
+
+[ "$fail" -eq 0 ] && echo "hang-guard tests passed"
+exit "$fail"

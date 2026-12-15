@@ -201,7 +201,7 @@ import Testing
 
     // MARK: Header
 
-    @Test func theMagnifierPlusAndGearAreSeparateDiscTargetsWithTheGearEndingAtX540() throws {
+    @Test func theMagnifierPlusAndGearAreSeparateDiscTargetsWithTheGearEndingAtX540() async throws {
         let rig = Rig()
         rig.c.ui.notch = CGSize(width: 200, height: 37)
         let size = Metrics.panelSize(notch: rig.c.ui.notch)
@@ -211,11 +211,8 @@ import Testing
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        let deadline = Date().addingTimeInterval(3)
         func rect(_ t: IslandTarget) -> CGRect? { rig.c.ui.targets.first { $0.target == t }?.rect }
-        while [rect(.find), rect(.newTask(.open)), rect(.settings(.open))].contains(where: { $0 == nil }), Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        }
+        await mainActorSettled { ![rect(.find), rect(.newTask(.open)), rect(.settings(.open))].contains { $0 == nil } }
         let find = try #require(rect(.find))
         let plus = try #require(rect(.newTask(.open)))
         let gear = try #require(rect(.settings(.open)))

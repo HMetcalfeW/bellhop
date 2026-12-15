@@ -229,14 +229,14 @@ enum ApprovalLines {
 
 // MARK: - Waiting on events
 
-/// Polls on the main actor in 1 ms steps and returns the moment the predicate holds. The 60 s
-/// deadline is only a hang guard: it elapses only when the test fails, however loaded the runner
-/// (a hosted runner has stalled the main actor for 30 s at a time).
+/// Polls on the main actor in 1 ms steps and returns true the moment the predicate holds. It has
+/// no clock bound, because the main actor's backlog under load counts against any bound. It
+/// returns false only when the task is cancelled: a cancelled sleep returns at once, so without
+/// that exit the loop would spin.
 @MainActor
 func approvalEventually(_ predicate: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(60)
     while !predicate() {
-        if ContinuousClock.now >= deadline { return false }
+        if Task.isCancelled { return false }
         try? await Task.sleep(for: .milliseconds(1))
     }
     return true
