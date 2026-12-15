@@ -35,7 +35,9 @@ enum RowText {
         case .working:
             return working(s)
         case .yourTurn:
-            return Activity(text: s.lastMessage.map(firstSentence) ?? "Finished. Your turn.")
+            let agentText = s.lastMessage.map(firstSentence) ?? "Finished. Your turn."
+            if let summary = s.turnSummary { return Activity(text: summary, summarized: true, original: agentText) }
+            return Activity(text: agentText)
         case .idle:
             return Activity(text: "Waiting for your first prompt", style: .dim)
         case .error:

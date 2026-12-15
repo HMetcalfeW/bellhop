@@ -413,15 +413,15 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 }
 
 @Suite struct RootRowTests {
-    @Test func theRowsAreSoundsPhoneHooksGeneralAbout() {
+    @Test func theRowsAreSoundsPhoneHooksSmartTitlesGeneralAbout() {
         let rows = SystemRows.rootRows(.healthy)
-        #expect(rows.map(\.title) == ["Sounds", "Phone", "Hooks", "General", "About"])
-        #expect(rows.map(\.kind) == [.sounds, .phone, .hooks, .general, .about])
-        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "link", "gearshape.fill", "info"])
+        #expect(rows.map(\.title) == ["Sounds", "Phone", "Hooks", "Smart Titles", "General", "About"])
+        #expect(rows.map(\.kind) == [.sounds, .phone, .hooks, .smart, .general, .about])
+        #expect(rows.map(\.symbol) == ["speaker.wave.2.fill", "iphone", "link", "textformat", "gearshape.fill", "info"])
     }
 
-    @Test func theTilesArePinkGreenIndigoAndTwoNeutral() {
-        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .neutral, .neutral])
+    @Test func theTilesArePinkTealIndigoPurpleAndTwoNeutral() {
+        #expect(SystemRows.rootRows(.healthy).map(\.tile) == [.sounds, .phone, .hooks, .smart, .neutral, .neutral])
     }
 
     @Test func soundsShowsOnOrOff() {

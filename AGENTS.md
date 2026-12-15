@@ -38,6 +38,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   ("fork failed: resource temporarily unavailable"), and that breaks every session on the Mac. Run
   at most two `scripts/test.sh` or release builds at once across all sessions. Give builders
   focused runs; one session runs the full gate. If a shell says "fork failed", wait 30 s and retry.
+- **The first build in a fresh worktree or build path downloads Sparkle's binary** (about 10 MB, from
+  GitHub). A session with no network cannot do it, so build in a worktree that has `.build` or hand it on.
 - **Sandboxed sessions** (Codex sets `CODEX_SANDBOX`). Set `BELLHOP_SWIFTPM_FLAGS=--disable-sandbox`;
   `scripts/test.sh` and `scripts/gate.sh` pass it to SwiftPM. A sandbox may still be unable to bind
   the hook test's Unix socket, reach DNS or `gh`, remove worktrees (EPERM) or launch the app bundle
@@ -53,8 +55,11 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it.
-- **Credentials:** never read `~/.codex/auth.json`, Keychain items or OAuth tokens. Never call usage
-  or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+- **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
+  Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
+  With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
+  source is on. Never use Claude Code's login, an `ant` profile or any other credential, and never
+  call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
