@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -56,19 +57,8 @@ final class EventServer {
         guard listener >= 0 else { throw Failure(call: "socket", code: errno) }
         fd = listener
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { throw closeListener("path", ENAMETOOLONG) }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.copyBytes(from: bytes)
-            raw[bytes.count] = 0
-        }
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, len) }
-        }
-        guard rc == 0 else { throw closeListener("bind", errno) }
+        guard let addr = UnixSocketAddress(path: path) else { throw closeListener("path", ENAMETOOLONG) }
+        guard addr.bind(listener) == 0 else { throw closeListener("bind", errno) }
         afterBind?()
         // Narrowed by name without following a link, and checked, before anything listens: a socket
         // that is not the one just bound, or is still wider than owner-only, is never listened on.

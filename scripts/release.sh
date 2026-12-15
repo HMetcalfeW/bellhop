@@ -25,6 +25,16 @@ notary_profile="${BELLHOP_NOTARY_PROFILE:-}"
 
 cd "$(dirname "$0")/.."
 [ -f Resources/AppIcon.icns ] || fail 'The release requires Resources/AppIcon.icns.'
+
+# The update-signing public key ships in the app, so a release without it could never be updated
+# in place. The feed URL is stamped below, and a source build must never carry it.
+update_key="$(plutil -extract SUPublicEDKey raw -expect string Resources/Info.plist 2>/dev/null)" || update_key=
+[[ "$update_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] ||
+  fail 'Resources/Info.plist needs SUPublicEDKey: the 44-character base64 public update key.'
+if plutil -extract SUFeedURL raw Resources/Info.plist > /dev/null 2>&1; then
+  fail 'Resources/Info.plist must not contain SUFeedURL: this script stamps it into the release.'
+fi
+feed_url=https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml
 output=build/releases
 archive="Bellhop-$version-$build.zip"
 checksum="$archive.sha256"
@@ -68,24 +78,71 @@ for binary in Bellhop bellhop-hook; do
   chmod +x "$stage/universal/$binary"
 done
 
+# One universal copy of Sparkle serves both architectures, so the arm64 build products supply it.
+[ -d "$arm_bin/Sparkle.framework" ] || fail "Sparkle.framework is missing from the build products: $arm_bin"
+ditto "$arm_bin/Sparkle.framework" "$stage/universal/Sparkle.framework"
+sparkle_version_dir="$stage/universal/Sparkle.framework/Versions/B"
+sparkle_executables=(
+  "$sparkle_version_dir/Sparkle"
+  "$sparkle_version_dir/Autoupdate"
+  "$sparkle_version_dir/Updater.app/Contents/MacOS/Updater"
+  "$sparkle_version_dir/XPCServices/Installer.xpc/Contents/MacOS/Installer"
+  "$sparkle_version_dir/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"
+)
+for executable in "${sparkle_executables[@]}"; do
+  [ -f "$executable" ] || fail "Sparkle.framework is incomplete: missing ${executable#"$stage/universal/"}"
+  xcrun lipo "$executable" -verify_arch arm64 x86_64
+done
+
 app="$stage/Bellhop.app"
 scripts/assemble-app.sh "$stage/universal" "$app"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$build" "$app/Contents/Info.plist"
+plutil -insert SUFeedURL -string "$feed_url" "$app/Contents/Info.plist"
 
 hook_id=dev.bellhop.hook
 app_id=dev.bellhop.app
+# Sparkle's documented order, inside out, and never --deep. Each part keeps its own identifier, and
+# only the app gets the entitlements file. Downloader.xpc keeps the entitlements it ships with.
+sparkle_dir="$app/Contents/Frameworks/Sparkle.framework"
+sparkle_parts=(
+  "$sparkle_dir/Versions/B/XPCServices/Installer.xpc"
+  "$sparkle_dir/Versions/B/XPCServices/Downloader.xpc"
+  "$sparkle_dir/Versions/B/Autoupdate"
+  "$sparkle_dir/Versions/B/Updater.app"
+  "$sparkle_dir"
+)
+for part in "${sparkle_parts[@]}"; do
+  preserve=()
+  [ "$part" = "$sparkle_dir/Versions/B/XPCServices/Downloader.xpc" ] && preserve=(--preserve-metadata=entitlements)
+  codesign --force --sign "$identity" --options runtime --timestamp ${preserve[@]+"${preserve[@]}"} "$part"
+done
 codesign --force --sign "$identity" --identifier "$hook_id" --options runtime --timestamp \
   "$app/Contents/MacOS/bellhop-hook"
 codesign --force --sign "$identity" --identifier "$app_id" --options runtime --timestamp \
   --entitlements Resources/Release.entitlements "$app"
 
 verify_signatures() {
-  local bundle="$1"
+  local bundle="$1" part
   local developer_id="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team_id\""
   codesign --verify --strict -R "=identifier \"$hook_id\" and $developer_id" \
     "$bundle/Contents/MacOS/bellhop-hook"
+  # Library validation loads Sparkle only if its code is signed by the app's own team. Launching is
+  # the only other way to see that, and a release script must not launch the app.
+  for part in "${sparkle_parts[@]}"; do
+    codesign --verify --strict -R "=$developer_id" "$bundle/${part#"$app/"}"
+  done
   codesign --verify --deep --strict -R "=identifier \"$app_id\" and $developer_id" "$bundle"
+}
+
+check_update_contents() {
+  local bundle="$1" feed
+  feed="$(plutil -extract SUFeedURL raw -expect string "$bundle/Contents/Info.plist")" || feed=
+  [ "$feed" = "$feed_url" ] || fail 'The archived app lacks the update feed URL.'
+  [ "$(readlink "$bundle/Contents/Frameworks/Sparkle.framework/Versions/Current")" = B ] ||
+    fail 'The archive lost the Sparkle.framework/Versions/Current symlink.'
+  cmp -s Resources/ThirdPartyLicenses/Sparkle.txt "$bundle/Contents/Resources/Sparkle-LICENSE.txt" ||
+    fail "The archived app lacks Sparkle's licence."
 }
 
 fail_notarization() {
@@ -129,13 +186,15 @@ ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$archive"
 ditto -x -k "$stage/$archive" "$stage/extracted"
 extracted="$stage/extracted/Bellhop.app"
 verify_signatures "$extracted"
+check_update_contents "$extracted"
 xcrun stapler validate "$extracted"
 spctl --assess --type execute --verbose "$extracted"
 
 # The GitHub release's notes: how to install and what to do first, for the owner to publish with
 # `gh release create ... --notes-file`. This script never publishes anything itself.
 printf '%s\n' '## Install' '' '```sh' 'brew install --cask hmetcalfew/bellhop/bellhop' '```' '' \
-  'Open Bellhop, then click Connect in the island at the top of your screen.' > "$stage/$notes"
+  'Open Bellhop, then click Connect in the island at the top of your screen.' '' \
+  'Bellhop 0.3.0 and later update themselves (Settings, About). From an earlier version: `brew upgrade --cask hmetcalfew/bellhop/bellhop`, or download the ZIP below and replace the app. A plain `brew upgrade` skips apps that update themselves.' > "$stage/$notes"
 
 # The checksum covers the archive that passed every check above, with a bare file name so
 # `shasum -a 256 -c` works from the directory the two files are downloaded to.

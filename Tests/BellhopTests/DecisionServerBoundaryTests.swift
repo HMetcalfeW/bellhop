@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 import Testing
@@ -150,7 +151,7 @@ private func drainMain() {
         let seen = try #require(r.lines.first)
         #expect(seen.line.count == cap)
         seen.connection.finish(.deny)
-        #expect(peer.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
+        #expect(peer.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
 
     /// The one-over pair at a small cap is `DecisionServerTests.aTerminatedLineOverTheCapIsClosedUnanswered`. Here it
