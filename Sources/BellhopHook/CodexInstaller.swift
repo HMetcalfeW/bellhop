@@ -17,7 +17,6 @@ enum CodexInstaller {
 
     /// The phone-approval entry (3.7): its own PermissionRequest hook, kept apart from the fast path.
     static let awaitArgument = "codex-await"
-    static let awaitTimeout = 140
 
     // MARK: Paths
 
@@ -44,11 +43,7 @@ enum CodexInstaller {
     // MARK: hooks.json
 
     /// nil when the file exists but is not a JSON object; an absent or empty file is `[:]`.
-    static func load() -> [String: Any]? {
-        guard let data = try? Data(contentsOf: hooksURL) else { return [:] }
-        if data.isEmpty { return [:] }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    }
+    static func load() -> [String: Any]? { ConfigFile.loadObject(at: hooksURL) }
 
     static func installedCount(_ doc: [String: Any]) -> Int {
         Installer.installedEvents(in: doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex", exact: true).count
@@ -58,24 +53,11 @@ enum CodexInstaller {
     /// Returns false (after printing why) when the write could not be done.
     private static func write(_ doc: [String: Any], over existing: [String: Any]) -> Bool {
         if NSDictionary(dictionary: doc).isEqual(to: existing) { return true }
-        let fm = FileManager.default
-        let target = Installer.resolvedTarget(hooksURL)
-        if fm.fileExists(atPath: target.path) {
-            guard Installer.backUp(target) else {
-                print("Could not back up \(target.path); not touching it.")
-                return false
-            }
-        }
-        do {
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(
-                withJSONObject: doc, options: [.prettyPrinted, .withoutEscapingSlashes, .sortedKeys])
-            try data.write(to: target, options: .atomic)
-            return true
-        } catch {
-            print("Could not write \(hooksURL.path): \(error)")
-            return false
-        }
+        guard let failure = ConfigFile.writeObject(
+            doc, to: hooksURL, options: [.prettyPrinted, .withoutEscapingSlashes, .sortedKeys], backup: .required)
+        else { return true }
+        print(failure.message(for: hooksURL))
+        return false
     }
 
     // MARK: Commands
@@ -89,7 +71,7 @@ enum CodexInstaller {
             in: existing["hooks"] as? [String: Any] ?? [:], events: events, command: Installer.command(arguments: "codex"),
             arguments: "codex")
         // An existing phone-approval entry stays where it is, last in an event that just got a group.
-        let refreshed = Installer.refreshingApproval(set.hooks, argument: awaitArgument, timeout: awaitTimeout)
+        let refreshed = Installer.refreshingApproval(set.hooks, argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout)
         doc["hooks"] = Installer.movingAwaitLast(refreshed, argument: awaitArgument, in: set.appended)
         // A duplicate entry of ours that is dropped, or an await group moved last, can still move a
         // hook of the user's: its trust is carried to the new position (see `settleTrust`).
@@ -112,25 +94,16 @@ enum CodexInstaller {
         }
     }
 
-    static func uninstall() -> Int32 {
-        guard let existing = load() else { return unparseable() }
-        let hooks = existing["hooks"] as? [String: Any] ?? [:]
-        let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
-        if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
-            print("No Bellhop hooks in \(hooksURL.path)")
-            return 0
-        }
-        return writeRemoval(existing, stripped, forgetRemoved: false, done: "Removed Bellhop hooks from \(hooksURL.path)",
-                            removing: { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) },
-                            isRemoved: \.isOursToRemove)
-    }
+    static func uninstall() -> Int32 { removeOurs(forgetRemoved: false) }
 
     /// The Codex part of `bellhop-hook uninstall-all`: takes Bellhop's entries out of hooks.json
     /// (the phone-approval entry too, whatever app path wrote them), then asks Codex to forget its
     /// trust of them. The keys are read before the file changes, because afterwards the hooks are
     /// gone from Codex's list. Without a codex to ask, the hooks still go and the trust entries stay
     /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not.
-    static func uninstallAll() -> Int32 {
+    static func uninstallAll() -> Int32 { removeOurs(forgetRemoved: true) }
+
+    private static func removeOurs(forgetRemoved: Bool) -> Int32 {
         guard let existing = load() else { return unparseable() }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
         let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
@@ -138,7 +111,8 @@ enum CodexInstaller {
             print("No Bellhop hooks in \(hooksURL.path)")
             return 0
         }
-        return writeRemoval(existing, stripped, forgetRemoved: true, done: "Removed Bellhop hooks from \(hooksURL.path)",
+        return writeRemoval(existing, stripped, forgetRemoved: forgetRemoved,
+                            done: "Removed Bellhop hooks from \(hooksURL.path)",
                             removing: { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) },
                             isRemoved: \.isOursToRemove)
     }
@@ -204,13 +178,13 @@ enum CodexInstaller {
         if hooks.count > 5 { print("  and \(hooks.count - 5) more") }
     }
 
-    /// `bellhop-hook approve-install codex`: adds the `codex-await` entry (timeout 140), then has
+    /// `bellhop-hook approve-install codex`: adds the `codex-await` entry, then has
     /// Codex trust it (`CodexRPC.trustOurs` covers it and the fast-path hooks). Exit codes as for `codex-install`.
     static func approveInstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         var doc = existing
         doc["hooks"] = Installer.approvalHooks(
-            existing["hooks"] as? [String: Any] ?? [:], argument: awaitArgument, timeout: awaitTimeout, install: true)
+            existing["hooks"] as? [String: Any] ?? [:], argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: true)
         guard write(doc, over: existing) else { return 5 }
         print("Installed the phone approval hook for Codex → \(Installer.hookPath)")
 
@@ -226,7 +200,7 @@ enum CodexInstaller {
     static func approveUninstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
-        let stripped = Installer.approvalHooks(hooks, argument: awaitArgument, timeout: awaitTimeout, install: false)
+        let stripped = Installer.approvalHooks(hooks, argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: false)
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
             print("No phone approval hook in \(hooksURL.path)")
             return 0
