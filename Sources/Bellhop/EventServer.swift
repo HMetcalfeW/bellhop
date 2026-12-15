@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -8,8 +9,6 @@ final class EventServer {
     private let path: String
     private let handler: ([String: Any]) -> Void
     private var fd: Int32 = -1
-    /// The socket's descriptor while one is held, else -1. A failed start holds none.
-    var heldDescriptor: Int32 { fd }
     private var source: DispatchSourceRead?
     private let acceptQueue = DispatchQueue(label: "bellhop.accept")
     private let readQueue = DispatchQueue(label: "bellhop.read")  // serial: keeps events in order
@@ -44,7 +43,7 @@ final class EventServer {
     /// Where the one note about a socket left wider than owner-only goes. Never the environment.
     var log: (String) -> Void = { NSLog("Bellhop: %@", $0) }
 
-    /// The listening descriptor, or -1 once closed. For tests only.
+    /// The listening descriptor, or -1 once closed or after a failed start. For tests only.
     var listenerDescriptor: Int32 { fd }
 
     func start() throws {
@@ -58,19 +57,8 @@ final class EventServer {
         guard listener >= 0 else { throw Failure(call: "socket", code: errno) }
         fd = listener
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { throw closeListener("path", ENAMETOOLONG) }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.copyBytes(from: bytes)
-            raw[bytes.count] = 0
-        }
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, len) }
-        }
-        guard rc == 0 else { throw closeListener("bind", errno) }
+        guard let addr = UnixSocketAddress(path: path) else { throw closeListener("path", ENAMETOOLONG) }
+        guard addr.bind(listener) == 0 else { throw closeListener("bind", errno) }
         afterBind?()
         // Narrowed by name without following a link, and checked, before anything listens: a socket
         // that is not the one just bound, or is still wider than owner-only, is never listened on.

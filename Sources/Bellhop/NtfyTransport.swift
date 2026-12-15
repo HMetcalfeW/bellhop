@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 // The real AlertTransport: ntfy over HTTPS (docs/plans/bellhop-phone-relay.md).
@@ -15,8 +16,6 @@ enum NtfyError: Error, Equatable {
 }
 
 final class NtfyTransport: AlertTransport {
-    /// Longest line the stream will hand on; a longer one is dropped whole.
-    static let maxLineBytes = 4_096
     static let publishTimeout: TimeInterval = 5
     /// A publish answer is read only to see it end; ntfy's is small, so anything past this is cut off.
     static let maxPublishResponseBytes = 4_096
@@ -32,9 +31,7 @@ final class NtfyTransport: AlertTransport {
 
     init(server: URL, token: String? = nil, configuration: URLSessionConfiguration = .ephemeral,
          publishTimeout: TimeInterval = NtfyTransport.publishTimeout) throws {
-        guard server.scheme?.lowercased() == "https", let host = server.host, !host.isEmpty else {
-            throw NtfyError.insecureURL
-        }
+        guard NtfyServer.isSecure(scheme: server.scheme, host: server.host) else { throw NtfyError.insecureURL }
         self.server = server
         self.token = (token?.isEmpty ?? true) ? nil : token
         self.configuration = configuration
@@ -92,7 +89,7 @@ final class NtfyTransport: AlertTransport {
                 do {
                     let (bytes, response) = try await session.bytes(for: request)
                     try Self.check(response, guardrail: guardrail)
-                    var splitter = LineSplitter(maxBytes: Self.maxLineBytes)
+                    var splitter = LineSplitter(maxBytes: NtfyLine.maxLine)
                     for try await byte in bytes {
                         guard let line = splitter.feed(byte), !Self.isHousekeeping(line) else { continue }
                         continuation.yield(line)
@@ -139,9 +136,7 @@ final class NtfyTransport: AlertTransport {
     // MARK: - Helpers
 
     private static func isName(_ s: String) -> Bool {
-        !s.isEmpty && s.utf8.count <= 64 && s.utf8.allSatisfy {
-            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x5F || $0 == 0x2D
-        }
+        ASCIIName.isURLSafe(s, lengths: 1...64)
     }
 
     private static func failed(_ error: NtfyError) -> AsyncThrowingStream<Data, Error> {

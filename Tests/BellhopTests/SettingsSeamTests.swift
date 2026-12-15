@@ -9,7 +9,7 @@ private let slot = SoundSlot(bucket: "codex", moment: .finished)
 private let sampleActions: [SettingsAction] = [
     .open, .back, .toggleEnabled, .editSlot(slot), .playSlot(slot), .resetSlot(slot),
     .tab(.builtin), .choose(.none), .clipTone("system/Hero"), .chooseFile, .deleteClip("a"),
-    .libraryPlaylist("p"), .libraryMore, .librarySong("s"), .searchResult(0),
+    .libraryPlaylist("p"), .librarySong("s"), .searchResult(0),
     .librarySongs, .libraryPlaylists, .libraryAction("x"), .submitSearch, .openStore("u"),
     .playDraft, .saveDraft,
 ]
@@ -77,7 +77,7 @@ private let sampleActions: [SettingsAction] = [
         for a in [SettingsAction.open, .back, .toggleEnabled, .tab(.search), .submitSearch, .playDraft, .saveDraft] {
             #expect(!IslandTarget.settings(a).inList)
         }
-        for a in [SettingsAction.choose(.none), .chooseFile, .librarySong("s"), .searchResult(1), .libraryMore] {
+        for a in [SettingsAction.choose(.none), .chooseFile, .librarySong("s"), .searchResult(1), .libraryPlaylist("p")] {
             #expect(IslandTarget.settings(a).inList)
         }
     }

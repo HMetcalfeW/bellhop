@@ -12,10 +12,10 @@ struct LibraryPlaylist: Identifiable, Equatable { let id: String; let name: Stri
 
 struct LibraryPage: Equatable { var songs: [LibrarySong]; var next: String? }
 
-struct LibraryAction: Hashable { let id: String; let label: String; let textPrompt: String? }
+struct LibraryAction: Hashable { let id: String; let label: String }
 
 enum LibraryAccess: Equatable {
-    case ready(LibraryAction?)            // optional secondary action, e.g. "Disconnect"
+    case ready(LibraryAction?)            // the payload is not read
     case blocked(String, LibraryAction?)  // why, and what the user can do about it
 }
 

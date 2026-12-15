@@ -15,8 +15,6 @@ enum Await {
 
     /// `tool_input` goes whole up to this many bytes of JSON; past it `"oversize":true` replaces it.
     static let inputLimit = 64 * 1024
-    /// The app reads at most 128 KB of request; stay clear of that.
-    static let lineLimit = 120 * 1024
     /// The longest `session_id`, `cwd` and the like that is sent; a longer one is never eligible.
     static let fieldLimit = 4096
     static let replyLimit = 1024
@@ -24,7 +22,6 @@ enum Await {
     /// only bounds a stalled or misbehaving peer.
     static let replyEOFWindowMs: Int32 = 2000
 
-    static let selfAlarm: [String: Int] = ["claude": 310, "codex": 130]
     static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
 
     static func run(agent: String) -> Never {
@@ -39,7 +36,7 @@ enum Await {
         else { exit(0) }
 
         let supportDir = Installer.home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
-        let socketPath = supportDir.appendingPathComponent("decide.sock").path
+        let socketPath = supportDir.appendingPathComponent(DecisionWire.socketName).path
         guard let fd = connect(to: socketPath) else { exit(0) }
         let expected = expectedAppPath(environment: env)
         guard let peer = verifiedPeer(fd, expected: expected, socketPath: socketPath) else { exit(0) }
@@ -62,7 +59,7 @@ enum Await {
     /// The self-alarm in seconds. `BELLHOP_AWAIT_ALARM` can only shorten it, and is honoured only
     /// when `BELLHOP_HOME` is set (a sandboxed test run).
     static func alarmSeconds(agent: String, environment: [String: String]) -> Int {
-        let limit = selfAlarm[agent] ?? 130
+        let limit = DecisionWire.timing(agent: agent).selfAlarm
         guard let home = environment["BELLHOP_HOME"], !home.isEmpty,
               let text = environment["BELLHOP_AWAIT_ALARM"], let seconds = Int(text), seconds > 0
         else { return limit }
@@ -102,10 +99,10 @@ enum Await {
         }
         if oversize { event["tool_input"] = nil; event["oversize"] = true }
         guard var data = line(event) else { return nil }
-        if data.count > lineLimit {
+        if data.count > DecisionWire.hookLineLimit {
             event["tool_input"] = nil
             event["oversize"] = true
-            guard let smaller = line(event), smaller.count <= lineLimit else { return nil }
+            guard let smaller = line(event), smaller.count <= DecisionWire.hookLineLimit else { return nil }
             data = smaller
         }
         return data
@@ -115,8 +112,8 @@ enum Await {
     /// values, whitespace, garbage) is no answer.
     static func output(forReply line: Data) -> String? {
         switch String(decoding: line, as: UTF8.self) {
-        case #"{"d":"allow"}"#: return allowOutput
-        case #"{"d":"deny"}"#: return denyOutput
+        case DecisionWire.allowReply: return allowOutput
+        case DecisionWire.denyReply: return denyOutput
         default: return nil
         }
     }
@@ -142,19 +139,7 @@ enum Await {
         guard fd >= 0 else { return nil }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); return nil }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.copyBytes(from: bytes)
-            raw[bytes.count] = 0
-        }
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, len) }
-        }
-        guard ok == 0 else { close(fd); return nil }
+        guard let addr = UnixSocketAddress(path: path), addr.connect(fd) == 0 else { close(fd); return nil }
         return fd
     }
 

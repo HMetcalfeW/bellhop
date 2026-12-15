@@ -106,6 +106,15 @@ enum SettingsServices {
         choose(chooser, above: island, completion: completion)
     }
 
+    /// Presents a chooser for the program that writes smart titles: any one file. The caller checks that it runs.
+    static func chooseCommand(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
+        let chooser = NSOpenPanel()
+        chooser.allowsMultipleSelection = false
+        chooser.canChooseDirectories = false
+        chooser.message = "Choose the program that writes titles"
+        choose(chooser, above: island, completion: completion)
+    }
+
     static func chooseFolder(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
         let chooser = NSOpenPanel()
         chooser.allowsMultipleSelection = false

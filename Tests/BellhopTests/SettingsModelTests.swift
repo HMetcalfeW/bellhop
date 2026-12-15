@@ -538,7 +538,7 @@ private final class Rig {
 
     @Test func blockedShowsTheMessageAndItsAction() async {
         let rig = Rig()
-        let action = LibraryAction(id: "openPrivacy", label: "Open Privacy Settings", textPrompt: nil)
+        let action = LibraryAction(id: "openPrivacy", label: "Open Privacy Settings")
         rig.library.access = .blocked("Allow it in Privacy", action)
         rig.openPicker()
         rig.model.perform(.tab(.library("fake")))
@@ -546,31 +546,19 @@ private final class Rig {
         #expect(rig.model.libraryState("fake").phase == .blocked("Allow it in Privacy", action))
         #expect(rig.library.songCalls.isEmpty)
 
+        rig.model.setQuery("typed before the action")
         rig.model.perform(.libraryAction("openPrivacy"))
         await rig.settle()
+        #expect(rig.model.query.isEmpty, "the filter field is cleared when the action runs")
         #expect(rig.library.performed.count == 1)
         #expect(rig.library.performed[0].0 == action)
         #expect(rig.library.performed[0].1 == nil)
         #expect(rig.library.accessCalls == 2)               // asked again after the action
     }
 
-    @Test func aTextActionTakesTheFieldsText() async {
-        let rig = Rig()
-        let action = LibraryAction(id: "connect", label: "Connect", textPrompt: "Client ID")
-        rig.library.access = .blocked("Needs a client ID", action)
-        rig.openPicker()
-        rig.model.perform(.tab(.library("fake")))
-        await rig.settle()
-        rig.model.setQuery("abc123")
-        rig.model.perform(.libraryAction("connect"))
-        await rig.settle()
-        #expect(rig.library.performed.first?.1 == "abc123")
-        #expect(rig.model.query.isEmpty)
-    }
-
     @Test func anUnknownActionIsIgnored() async {
         let rig = Rig()
-        rig.library.access = .blocked("no", LibraryAction(id: "a", label: "A", textPrompt: nil))
+        rig.library.access = .blocked("no", LibraryAction(id: "a", label: "A"))
         rig.openPicker()
         rig.model.perform(.tab(.library("fake")))
         await rig.settle()
@@ -579,15 +567,12 @@ private final class Rig {
         #expect(rig.library.performed.isEmpty)
     }
 
-    @Test func songsLoadAndTheSecondaryActionIsKept() async {
+    @Test func songsLoadOnceTheLibraryIsReady() async {
         let rig = Rig()
-        let disconnect = LibraryAction(id: "disconnect", label: "Disconnect", textPrompt: nil)
-        rig.library.access = .ready(disconnect)
         await rig.openLibrary(songs: [rig.song("A"), rig.song("B")])
         let state = rig.model.libraryState("fake")
         #expect(state.phase == .ready)
         #expect(state.songs.map(\.title) == ["A", "B"])
-        #expect(state.secondary == disconnect)
     }
 
     @Test func songsFilterLocally() async {
@@ -597,25 +582,6 @@ private final class Rig {
         #expect(rig.model.visibleSongs("fake").map(\.title) == ["Halo"])
         #expect(rig.library.songCalls == ["-/-"])
         #expect(rig.fetch.requests.isEmpty)
-    }
-
-    @Test func loadMoreAppendsUsingTheCursor() async {
-        let rig = Rig()
-        rig.library.pages["-/-"] = LibraryPage(songs: [rig.song("A")], next: "c2")
-        rig.library.pages["-/c2"] = LibraryPage(songs: [rig.song("B")], next: nil)
-        rig.openPicker()
-        rig.model.perform(.tab(.library("fake")))
-        await rig.settle()
-        #expect(rig.model.libraryState("fake").next == "c2")
-        rig.model.perform(.libraryMore)
-        await rig.settle()
-        let state = rig.model.libraryState("fake")
-        #expect(state.songs.map(\.title) == ["A", "B"])
-        #expect(state.next == nil)
-        #expect(rig.library.songCalls == ["-/-", "-/c2"])
-        rig.model.perform(.libraryMore)                    // nothing left to load
-        await rig.settle()
-        #expect(rig.library.songCalls.count == 2)
     }
 
     @Test func playlistsLoadAndOpen() async {

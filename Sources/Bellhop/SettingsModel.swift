@@ -87,12 +87,10 @@ struct LibraryState: Equatable {
     enum Phase: Equatable { case idle, loading, blocked(String, LibraryAction?), ready }
 
     var phase: Phase = .idle
-    var secondary: LibraryAction?
     var showsPlaylists = false
     var playlists: [LibraryPlaylist] = []
     var openPlaylist: LibraryPlaylist?
     var songs: [LibrarySong] = []
-    var next: String?
     var loading = false             // a songs or playlists page is being read
     var findingSong: String?
     var noPreview: Set<String> = []
@@ -194,6 +192,7 @@ final class SettingsModel {
     private(set) var shrinking = false               // the last page change made the island shorter
     @ObservationIgnored let direction = PageDirection()
     let phone: PhoneSettingsModel
+    let smart: SmartSettingsModel
     var phoneNotifications: PhoneNotifications? {
         get { phone.notifications }
         set { phone.notifications = newValue }
@@ -227,6 +226,7 @@ final class SettingsModel {
          makeID: @escaping () -> String = { UUID().uuidString },
          now: @escaping () -> Date = Date.init,
          phone: PhoneSettingsModel = PhoneSettingsModel(),
+         smart: SmartSettingsModel = SmartSettingsModel(),
          liveHookAgents: @escaping () -> Set<HookAgent> = { [] },
          effect: @escaping (SettingsEffect) -> Void) {
         self.store = store
@@ -239,6 +239,7 @@ final class SettingsModel {
         self.makeID = makeID
         self.now = now
         self.phone = phone
+        self.smart = smart
         self.liveHookAgents = liveHookAgents
         self.effect = effect
     }
@@ -277,7 +278,8 @@ final class SettingsModel {
     var currentSlot: SoundSlot? {
         switch route {
         case .picker(let s), .clip(let s): s
-        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut, .about, nil: nil
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
+             .general, .waitingShortcut, .about, nil: nil
         }
     }
 
@@ -344,13 +346,14 @@ final class SettingsModel {
         switch a {
         case .open, .openHooks, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab: navigate(a)
         case .choose, .clipTone, .chooseFile, .deleteClip: pick(a)
-        case .librarySongs, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction:
+        case .librarySongs, .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction:
             browse(a)
         case .submitSearch, .searchResult, .openStore: lookup(a)
         case .playDraft, .saveDraft: edit(a)
         case .phone(let action):
             guard isShown, phone.keyActions(for: route).contains(action) else { return }
             MainActor.assumeIsolated { performPhoneAction(action) }
+        case .smart(let action): performSmart(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
@@ -370,6 +373,7 @@ final class SettingsModel {
             switch route {
             case .clip(let slot): go(.picker(slot))
             case .phonePairing, .phoneSubscription, .phoneAlerts: go(.phone)
+            case .smartModel, .smartSent: go(.smart)
             case .phone:
                 if phone.confirmingDisconnect { phone.dismissDisconnect() } else { go(.root) }
             case .picker:
@@ -377,7 +381,7 @@ final class SettingsModel {
                 let step = backAction
                 if step == .back { go(.main) } else { perform(step) }
             case .waitingShortcut: go(.general)
-            case .main, .hooks, .general, .about: go(.root)
+            case .main, .hooks, .smart, .general, .about: go(.root)
             case .root:
                 go(nil)
                 isShown = false
@@ -434,18 +438,14 @@ final class SettingsModel {
         switch a {
         case .librarySongs:
             update(id) { $0.showsPlaylists = false; $0.openPlaylist = nil }
-            loadSongs(id, playlist: nil, cursor: nil)
+            loadSongs(id, playlist: nil)
         case .libraryPlaylists:
             update(id) { $0.showsPlaylists = true; $0.openPlaylist = nil }
             loadPlaylists(id)
         case .libraryPlaylist(let pid):
             guard let list = libraryState(id).playlists.first(where: { $0.id == pid }) else { return }
             update(id) { $0.showsPlaylists = false; $0.openPlaylist = list }
-            loadSongs(id, playlist: pid, cursor: nil)
-        case .libraryMore:
-            let s = libraryState(id)
-            guard let next = s.next, !s.loading else { return }
-            loadSongs(id, playlist: s.openPlaylist?.id, cursor: next)
+            loadSongs(id, playlist: pid)
         case .librarySong(let songID):
             guard let song = libraryState(id).songs.first(where: { $0.id == songID }) else { return }
             pickSong(song, library: id)
@@ -488,11 +488,15 @@ final class SettingsModel {
     func setTextFocused(_ on: Bool) {
         guard on != textFocused else { return }
         changeHolds { textFocused = on }
+        // Leaving a Smart Titles field is what commits what was typed in it.
+        if !on { smart.commitDrafts() }
     }
 
     /// The island closed: preserve the sound editor draft, discard any unfinished phone setup.
     func islandClosed() {
         player.stopPreview()
+        smart.commitDrafts()
+        smart.discardDrafts()
         textFocused = false
         dragging = false
         volumeDraft = nil
@@ -502,6 +506,12 @@ final class SettingsModel {
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
         phone.clearPageFeedback()
         isShown = false
+    }
+
+    /// The command chooser came back, with its choice already handed to the service, or a cancel.
+    func commandChosen() {
+        guard choosingFile else { return }
+        changeHolds { choosingFile = false }
     }
 
     /// The file chooser came back. Nil is a cancel: nothing else changes.
@@ -575,6 +585,8 @@ final class SettingsModel {
         if case .clip = route {
             if case .clip = r {} else { discardDraft() }
         }
+        smart.commitDrafts()
+        smart.discardDrafts()
         let wasPrivate = route?.showsPrivatePhoneDetails == true
         let isPrivate = r?.showsPrivatePhoneDetails == true
         if isPrivate && !wasPrivate { effect(.protectPhonePairing(true)) }
@@ -582,6 +594,8 @@ final class SettingsModel {
         if r == .root || r == nil { phone.clearPageFeedback() }
         direction.forward = (r?.depth ?? 0) >= (route?.depth ?? 0)
         route = r
+        if r == .smart { smart.pageOpened() }
+        if r == .smartModel { smart.controls.loadModels() }
         shrinking = pageHeight < before
         if wasPrivate && !isPrivate { effect(.protectPhonePairing(false)) }
         opToken &+= 1
@@ -796,9 +810,56 @@ extension SettingsModel {
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage, .openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about: [.openRepository, .quit]
+        case .smart: smartKeyRows
+        case .smartModel: smart.modelKeyRows
+        case .smartSent: []
         case .phone, .phonePairing, .phoneSubscription, .phoneAlerts:
             phone.keyActions(for: route).map(SettingsAction.phone)
         case .picker(let slot): pickerKeyRows(slot)
+        }
+    }
+
+    /// The three provider rows, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
+    private var smartKeyRows: [SettingsAction] {
+        let state = smart.state
+        var rows = SmartProvider.allCases.map { SettingsAction.smart(.select($0)) }
+        if state.provider == .claudeAPI { rows.append(.smart(.openModel)) }
+        if SmartCopy.sendTestRow(state).enabled { rows.append(.smart(.sendTest)) }
+        rows.append(.smart(.openSent))
+        return rows
+    }
+
+    /// What a key does on the Smart Titles pages. The trailing buttons are reached by pointer and by
+    /// accessibility actions, as on the Phone page.
+    private func performSmart(_ action: SmartAction) {
+        guard isShown else { return }
+        let state = smart.state
+        switch action {
+        case .select(let provider):
+            guard route == .smart else { return }
+            smart.controls.select(provider)
+        case .pasteKey:
+            guard route == .smart else { return }
+            smart.controls.pasteKey()
+        case .removeKey:
+            guard route == .smart, state.hasKey else { return }
+            smart.controls.removeKey()
+        case .chooseCommand:
+            guard route == .smart, !choosingFile else { return }
+            changeHolds { choosingFile = true }
+            smart.controls.chooseCommand()
+        case .sendTest:
+            guard route == .smart, SmartCopy.sendTestRow(state).enabled else { return }
+            smart.controls.sendTest()
+        case .openModel:
+            guard route == .smart, state.provider == .claudeAPI else { return }
+            go(.smartModel)
+        case .openSent:
+            guard route == .smart else { return }
+            go(.smartSent)
+        case .chooseModel(let id):
+            guard route == .smartModel, smart.modelKeyRows.contains(.smart(.chooseModel(id))) else { return }
+            smart.controls.setModel(id)
         }
     }
 
@@ -815,8 +876,7 @@ extension SettingsModel {
             if state.showsPlaylists { return visiblePlaylists(id).map { .libraryPlaylist($0.id) } }
             let entry: [SettingsAction] = state.openPlaylist == nil && showsFixedRows && !state.playlists.isEmpty
                 ? [.libraryPlaylists] : []
-            let more: [SettingsAction] = state.next != nil ? [.libraryMore] : []
-            return entry + visibleSongs(id).map { .librarySong($0.id) } + more
+            return entry + visibleSongs(id).map { .librarySong($0.id) }
         case .search:
             return search.phase == .done ? search.results.map { .searchResult($0.id) } : []
         }
@@ -886,9 +946,9 @@ extension SettingsModel {
             switch access {
             case .blocked(let why, let action):
                 update(id) { $0.phase = .blocked(why, action) }
-            case .ready(let secondary):
-                update(id) { $0.phase = .ready; $0.secondary = secondary }
-                await fetchSongs(id, lib, playlist: nil, cursor: nil, epoch: epoch)
+            case .ready:
+                update(id) { $0.phase = .ready }
+                await fetchSongs(id, lib, playlist: nil, epoch: epoch)
                 // The "Playlists" row only exists for a library that has some, so they are counted with it.
                 guard libraryEpochs[id] == epoch, let lists = try? await lib.playlists(),
                       libraryEpochs[id] == epoch else { return }
@@ -897,22 +957,19 @@ extension SettingsModel {
         }
     }
 
-    private func loadSongs(_ id: String, playlist: String?, cursor: String?) {
+    private func loadSongs(_ id: String, playlist: String?) {
         guard let lib = library(id) else { return }
         let epoch = bumpEpoch(id)
-        spawn { [self] in await fetchSongs(id, lib, playlist: playlist, cursor: cursor, epoch: epoch) }
+        spawn { [self] in await fetchSongs(id, lib, playlist: playlist, epoch: epoch) }
     }
 
-    private func fetchSongs(_ id: String, _ lib: SongLibrary, playlist: String?, cursor: String?, epoch: Int) async {
+    private func fetchSongs(_ id: String, _ lib: SongLibrary, playlist: String?, epoch: Int) async {
         update(id) { $0.loading = true }
         defer { if libraryEpochs[id] == epoch { update(id) { $0.loading = false } } }
         do {
-            let page = try await lib.songs(playlist: playlist, cursor: cursor)
+            let page = try await lib.songs(playlist: playlist, cursor: nil)
             guard libraryEpochs[id] == epoch else { return }
-            update(id) {
-                $0.songs = cursor == nil ? page.songs : $0.songs + page.songs
-                $0.next = page.next
-            }
+            update(id) { $0.songs = page.songs }
         } catch {
             guard libraryEpochs[id] == epoch else { return }
             fail(error)
@@ -936,18 +993,12 @@ extension SettingsModel {
         }
     }
 
-    /// Runs a blocked-state or secondary action (the field's text goes with it when it asks for
-    /// one), then asks for access again.
+    /// Runs the blocked state's action, then asks for access again.
     private func runLibraryAction(_ actionID: String, on lib: SongLibrary) {
-        let s = libraryState(lib.id)
-        var action: LibraryAction?
-        if case .blocked(_, let a) = s.phase, a?.id == actionID { action = a }
-        if action == nil, s.secondary?.id == actionID { action = s.secondary }
-        guard let action else { return }
-        let text = action.textPrompt == nil ? nil : query
+        guard case .blocked(_, let a) = libraryState(lib.id).phase, let action = a, action.id == actionID else { return }
         query = ""
         spawn { [self] in
-            await lib.perform(action, text: text)
+            await lib.perform(action, text: nil)
             if case .library(lib.id) = tab, case .picker = route { openLibrary(lib.id) }
         }
     }
@@ -1169,7 +1220,8 @@ enum SettingsRows {
     static func headerContext(_ route: SettingsRoute?) -> String {
         switch route {
         case .picker(let s), .clip(let s): context(s)
-        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .general, .waitingShortcut, .about, nil: ""
+        case .root, .main, .phone, .phonePairing, .phoneSubscription, .phoneAlerts, .hooks, .smart, .smartModel, .smartSent,
+             .general, .waitingShortcut, .about, nil: ""
         }
     }
 
@@ -1262,6 +1314,79 @@ enum SettingsRows {
     }
 }
 
+// MARK: - Smart Titles
+
+/// What the Smart Titles pages draw and call: the state the service last reported, the closures that
+/// reach it, and the text two fields are being edited to. It knows nothing about providers or keys.
+@Observable
+final class SmartSettingsModel {
+    var state = SmartSettingsState()
+    @ObservationIgnored var controls = SmartControls()
+    /// The Smart Titles page opened: the service looks at the command file again.
+    @ObservationIgnored var onPageOpened: () -> Void = {}
+
+    private(set) var modelIDDraft: String?
+    private(set) var commandModelDraft: String?
+    /// What was typed in Model ID is not an id. Shown beside the field until it is edited.
+    private(set) var modelIDInvalid = false
+
+    init(state: SmartSettingsState = SmartSettingsState()) { self.state = state }
+
+    func pageOpened() { onPageOpened() }
+
+    // MARK: Fields
+
+    var modelIDText: String { modelIDDraft ?? SmartCopy.modelIDRow(state).text }
+    var commandModelText: String { commandModelDraft ?? state.commandModel }
+
+    /// Model ID's status: the id that was typed and is not valid, or the service's own word on a typed one.
+    var modelIDStatus: SmartLine? {
+        modelIDInvalid ? SmartLine("Not a valid ID", .error) : SmartCopy.modelIDRow(state).status
+    }
+
+    func setModelIDText(_ text: String) {
+        modelIDDraft = text
+        modelIDInvalid = false
+    }
+
+    func setCommandModelText(_ text: String) { commandModelDraft = text }
+
+    /// Return, or the field losing focus. An empty Model ID changes nothing; an id that is not one stays on screen.
+    func commitDrafts() {
+        if let text = modelIDDraft {
+            let id = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if id.isEmpty {
+                modelIDDraft = nil
+            } else if SmartModels.isValidID(id) {
+                modelIDDraft = nil
+                if id != state.model { controls.setModel(id) }
+            } else {
+                modelIDInvalid = true
+            }
+        }
+        if let text = commandModelDraft {
+            commandModelDraft = nil
+            if text != state.commandModel { controls.setCommandModel(text) }
+        }
+    }
+
+    /// Leaving the page: what is still a draft (an id that was never valid) is dropped.
+    func discardDrafts() {
+        modelIDDraft = nil
+        commandModelDraft = nil
+        modelIDInvalid = false
+    }
+
+    // MARK: Keys
+
+    /// The Model page's rows the arrow keys reach: the built-in models that are available, then the
+    /// models the key lists. The Model ID field is reached by the pointer.
+    var modelKeyRows: [SettingsAction] {
+        (SmartCopy.builtInModelRows(state).filter { !$0.dimmed } + SmartCopy.otherModelRows(state))
+            .map { .smart(.chooseModel($0.id)) }
+    }
+}
+
 // MARK: - Layout numbers
 
 /// Heights the views and their tests share. The body is `SettingsLayout.full` tall.
@@ -1348,6 +1473,7 @@ extension SettingsModel {
     /// file, a computed waveform. Nothing is read from this Mac and nothing is ever played.
     static func demo(route: SettingsRoute = .main, tab: PickerTab = .builtin,
                      phone: PhoneSettingsModel = PhoneSettingsModel(),
+                     smart: SmartSettingsModel = SmartSettingsModel(),
                      liveHookAgents: @escaping () -> Set<HookAgent> = { [] }) -> SettingsModel {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("bellhop-settings-demo-\(UUID().uuidString)", isDirectory: true)
@@ -1361,7 +1487,7 @@ extension SettingsModel {
             store: store, tones: tones, player: SilentPreview(),
             search: MusicPreviewSearch(fetch: { _ in throw PreviewError.offline }),
             libraries: [DemoLibrary()], previewsDir: dir.appendingPathComponent("previews"),
-            phone: phone, liveHookAgents: liveHookAgents, effect: { _ in })
+            phone: phone, smart: smart, liveHookAgents: liveHookAgents, effect: { _ in })
         model.isShown = true
         model.route = route
         model.tab = tab

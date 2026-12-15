@@ -165,7 +165,7 @@ private final class Fixture {
         #expect(f.table.request(ridA)?.sid == "session-a")
         #expect(f.table.request(ridA)?.deadline == 1300)
         f.table.removeAll()
-        #expect(f.table.isEmpty && f.table.info(ridA) == nil)
+        #expect(f.table.request(ridA) == nil && f.table.info(ridA) == nil)
     }
 
     @Test func aRecordWithoutAPhoneKeyVerifiesNothing() {
