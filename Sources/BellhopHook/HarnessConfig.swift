@@ -105,7 +105,7 @@ enum HarnessConfig {
         let userAgents = claudeDir.appendingPathComponent("agents")
         var fileNames: [String: [String]] = ["user": names(in: userAgents, suffix: ".md")]
         let userShown = claudeDir.appendingPathComponent("settings.json")
-        let userFile = Installer.resolvedTarget(userShown)
+        let userFile = ConfigFile.resolvedTarget(userShown)
         if let folder = request.folder {
             let project = URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent(".claude", isDirectory: true)
             for (layer, name) in [(HarnessLayer.local, "settings.local.json"), (.project, "settings.json")] {
