@@ -154,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let island = IslandController(store: store, history: history, taskUsage: usage,
                                       phoneNotifications: phoneNotifications)
+        island.harnessStore = .live()
         island.smartText = smartText
         let pullRequests = PullRequestWatcher(store: store)
         pullRequests.enabled = Prefs.showPullRequests
@@ -225,5 +226,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         approval?.server.stop()
+    }
+}
+
+extension HarnessSettingsStore {
+    /// The app's runner: `bellhop-hook harness-config read` runs detached, with a 25 s timeout, and its stderr
+    /// never reaches the output the store decodes. The reader accepts a snapshot of at most 1 MB, so more output
+    /// than that ends as `Run.outputTooLarge` at the source and is never held in memory. The child inherits
+    /// the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude and Codex
+    /// through HOME, PATH and CODEX_HOME, and reads nothing else from it.
+    static let liveRunner: Runner = { executable, args, completion in
+        Run.detached(executable, args, timeout: 25, discardStderr: true,
+                     outputLimit: HarnessContract.maxSnapshotBytes, completion: completion)
+    }
+
+    /// The app's store. A hook that is missing, too old to know the subcommand or slow ends as a failed
+    /// read, which the Agents page shows with Try Again; nothing here can crash.
+    static func live(binary: String = Paths.hookBinary.path) -> HarnessSettingsStore {
+        HarnessSettingsStore(binary: binary, runner: liveRunner)
     }
 }
