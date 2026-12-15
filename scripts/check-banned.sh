@@ -9,7 +9,9 @@
 # (b) AI-attribution strings must not appear in any tracked file except the documents that state
 #     the rule (AGENTS.md) and this check and its test.
 #
-# Reads tracked files only (git grep), so build output and untracked scratch never trip it.
+# Reads tracked files only (git grep), so build output and untracked scratch never trip it. Every
+# search is `--text`: a `-diff` or `binary` line in .gitattributes would otherwise make git grep skip
+# the file as binary, and a banned flag could be hidden that way.
 set -euo pipefail
 
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -58,10 +60,12 @@ PERL_MARKER_RE='(?://|#) check-banned: allow \S'
 MARKER_RE='(//|#) check-banned: allow [^[:space:]]'
 not_pinned_hint="exemptions need the owner and an edit to ALLOWLIST in scripts/check-banned.sh"
 
+# Trims only space, tab and CR, named explicitly: [[:space:]] also covers characters such as U+00A0
+# in a UTF-8 locale, which would make the answer depend on the locale.
 trim() {
-  local v="$1"
-  v="${v#"${v%%[![:space:]]*}"}"
-  v="${v%"${v##*[![:space:]]}"}"
+  local v="$1" sp=$' \t\r'
+  v="${v#"${v%%[!"$sp"]*}"}"
+  v="${v%"${v##*[!"$sp"]}"}"
   printf '%s' "$v"
 }
 
@@ -101,7 +105,7 @@ judge() {
 scan() { # label, then git grep arguments
   local label="$1" out rc=0
   shift
-  out="$(git -C "$ROOT" grep -n -I "$@")" || rc=$?
+  out="$(git -C "$ROOT" grep -n --text "$@")" || rc=$?
   if [ "$rc" -eq 0 ]; then
     echo "check-banned: $label" >&2
     echo "$out" >&2
@@ -118,7 +122,7 @@ FLAG_SCOPE=(Sources 'scripts/*.sh' 'scripts/*.py' ':(exclude)scripts/test-*' ':(
 # The flag check. `git grep -z` prints path NUL line NUL text NEWLINE, so a path may hold colons
 # (or newlines) without confusing the split. Every hit goes through judge.
 rc=0
-git -C "$ROOT" grep -z -n -I -E -e "$SINGLE_LINE_RE" -- "${FLAG_SCOPE[@]}" >"$work/grep.out" || rc=$?
+git -C "$ROOT" grep -z -n --text -E -e "$SINGLE_LINE_RE" -- "${FLAG_SCOPE[@]}" >"$work/grep.out" || rc=$?
 if [ "$rc" -gt 1 ]; then
   echo "check-banned: git grep failed (exit $rc) while checking the flag patterns" >&2
   exit 2
@@ -147,7 +151,7 @@ if [ "${#scope_files[@]}" -gt 0 ]; then
     for my $f (@ARGV) {
       open(my $fh, "<", $f) or die "check-banned: cannot open $f: $!\n";
       local $/; my $text = <$fh>; close $fh;
-      next if !defined $text || index($text, "\0") >= 0;
+      next if !defined $text;
       while ($text =~ /$re/g) {
         my ($start, $end) = ($-[0], $+[0]);
         my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);

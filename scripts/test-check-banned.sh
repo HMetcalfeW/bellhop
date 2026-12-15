@@ -305,6 +305,32 @@ n=$((n + 1))
 run_check "$(fresh_repo m21)" "$TMP/out.$n" || true
 if grep -qx 'check-banned: ok' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - with nothing allowed the message stays plain"; else FAIL=$((FAIL + 1)); echo "FAIL - plain ok message: $(cat "$TMP/out.$n")"; fi
 
+# --- .gitattributes cannot hide a file: `-diff` and `binary` make git grep skip a file unless --text ---
+repo_a="$(fresh_repo g1)"
+expect pass "(setup) a .gitattributes marking files -diff and binary" "$repo_a" .gitattributes "Sources/App/Run.swift -diff
+Sources/App/Bin.swift binary
+docs/hidden.md -diff
+docs/hidden2.md binary
+Resources/Hidden.icns binary"
+expect fail "a flag in a -diff file is still found" "$repo_a" Sources/App/Run.swift "args.append(\"$MODE\")"
+expect fail "a flag in a binary-attributed file is still found" "$repo_a" Sources/App/Bin.swift "args.append(\"$MODE\")"
+repo_a2="$(fresh_repo g2)"
+printf '%s\n' "Sources/App/Run.swift -diff" "Sources/App/Bin.swift binary" > "$repo_a2/.gitattributes"
+git -C "$repo_a2" add .gitattributes
+expect fail "a split argv pair in a -diff file is still found" "$repo_a2" Sources/App/Run.swift "let argv = [\"codex\", \"-a\",
+    \"never\"]"
+expect fail "a split argv pair in a binary-attributed file is still found" "$repo_a2" Sources/App/Bin.swift "let argv = [\"codex\", \"-a\",
+    \"never\"]"
+expect fail "an attribution trailer in a -diff file is still found" "$repo_a" docs/hidden.md "$TRAILER: Someone"
+expect fail "an attribution line in a binary-attributed file is still found" "$repo_a" docs/hidden2.md "$GEN a tool"
+expect fail "an extra .icns marked binary is still flagged" "$repo_a" Resources/Hidden.icns "x"
+
+# --- the trim of the pinned line is the same in every locale: only space, tab and CR ---
+NBSP=$'\xc2\xa0'
+expect pass "the pinned line with a trailing tab and CR passes" "$(fresh_repo t1)" "$PIN_PATH" "$PIN_TEXT"$'\t\r'
+expect fail "the pinned line with a leading no-break space fails" "$(fresh_repo t2)" "$PIN_PATH" "${NBSP}${PIN_TEXT}"
+expect fail "the pinned line with a trailing no-break space fails" "$(fresh_repo t3)" "$PIN_PATH" "${PIN_TEXT}${NBSP}"
+
 expect pass "ordinary '-a' flags do not trip it" "$(fresh_repo n1)" Sources/App/Git.swift 'let argv = ["git", "branch", "-a"]'
 expect pass "'-a' followed by another flag does not trip it" "$(fresh_repo n2)" scripts/ls.sh 'ls -a --color'
 expect pass "array '-a' then an unrelated element" "$(fresh_repo n3)" Sources/App/Git.swift 'let argv = ["ls", "-a", "nevermind"]'
