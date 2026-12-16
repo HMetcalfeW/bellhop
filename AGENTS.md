@@ -38,6 +38,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   ("fork failed: resource temporarily unavailable"), and that breaks every session on the Mac. Run
   at most two `scripts/test.sh` or release builds at once across all sessions. Give builders
   focused runs; one session runs the full gate. If a shell says "fork failed", wait 30 s and retry.
+- **The first build in a fresh worktree or build path downloads Sparkle's binary** (about 10 MB, from
+  GitHub). A session with no network cannot do it, so build in a worktree that has `.build` or hand it on.
 - **Sandboxed sessions** (Codex sets `CODEX_SANDBOX`). Set `BELLHOP_SWIFTPM_FLAGS=--disable-sandbox`;
   `scripts/test.sh` and `scripts/gate.sh` pass it to SwiftPM. A sandbox may still be unable to bind
   the hook test's Unix socket, reach DNS or `gh`, remove worktrees (EPERM) or launch the app bundle
@@ -59,6 +61,11 @@ swift build -c release                # must finish with zero warnings (CI fails
   source is on. Never use Claude Code's login, an `ant` profile or any other credential, and never
   call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
+  Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
+  and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook
+  keeps only the keys named in `HarnessCatalog` and the four requirement allow-lists; the rest of a
+  reply (MCP `env`, headers, instructions, provider definitions) is never printed, logged or passed
+  to the app.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,
@@ -106,14 +113,22 @@ swift build -c release                # must finish with zero warnings (CI fails
 ## Git and PRs
 
 - **This repo overrides the global "never commit or push" rule.** Agents commit with
-  `git commit --signoff`, push their own branches and open **draft** PRs (`gh pr create --draft`).
-  A sandbox that cannot push or reach `gh` hands those steps to a host session.
+  `git commit -S --signoff`, push their own branches and open **draft** PRs (`gh pr create --draft`).
+  Commits must be signed (`main` rejects unsigned ones; the sign-off is the DCO). A session that
+  cannot sign, push or reach `gh` hands the commit, push or PR to a host session.
 - Branch from a fresh `origin/main` (`git fetch origin` first). Sync with `main` by merge, never by rebase.
   Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
   Conventional commits: `fix(scope): …`, under 72 characters.
-- **`main` is branch-protected:** a PR is required, the "Swift and hook tests" check must pass, and
-  admins have no bypass. Never rename that CI job, and never use `gh pr merge --admin`. A red check
-  is fixed, not bypassed.
+- **`main` is branch-protected:** a PR is required, commits must be signed, the branch must be up to
+  date with `main`, every conversation must be resolved, the "Swift and hook tests" check must pass,
+  and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner approval
+  will be enforced). Admins have no bypass.
+  Never rename that CI job, and never use `gh pr merge --admin`. A red check is fixed, not bypassed.
+- **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
+  a rebase. Resolve review conversations before merge.
+- **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
+  after @HMetcalfeW approves; until then the grade-and-merge flow below applies. Agents never approve
+  or dismiss reviews.
 - **"Ready for review" means safe to merge.** Only `gh pr ready <n>` after the PR passes the grade,
   and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
   could not release.
@@ -125,6 +140,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   head (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR
   comments that start with the reviewer's tool and role, because `gh` comments show the owner's
   account, and link the review from the queue item.
+- **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.
 - **The everyday app is the source build in `~/Applications`**, installed after each merge that
   changes `Sources/`, `Resources/` or `Package.swift` by running `scripts/install-main.sh` on the
   owner's Mac. The Homebrew cask copy is not used on the dev Mac. Never install from a feature worktree.
@@ -138,7 +154,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 Repo skills live in `.agents/skills/<name>/` (Codex reads that path; `.claude/skills/<name>` links
 to it for Claude Code). Use them instead of improvising the steps:
 
-- `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge, install.
+- `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge (after the owner's approval once the bot account is in place), install.
 - `bellhop-snapshots`: render the UI, open the changed images, keep `docs/screens` in step.
 - `bellhop-workstream`: Bellhop's states and close-out for queue items, and worktrees.
 

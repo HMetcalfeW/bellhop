@@ -29,6 +29,7 @@ if args.count > 1 {
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
     case "codex-models": exit(CodexModels.run())
+    case "harness-config": exit(HarnessConfig.run(args.dropFirst(2)))
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
     case "uninstall-all": exit(Installer.uninstallAll())
@@ -63,6 +64,12 @@ if args.count > 1 {
           bellhop-hook codex-models     print the models Codex offers as one JSON line: the account's
                                         list from `codex app-server`, else the catalog built into
                                         Codex. Exit 4 and nothing on stdout when neither answers
+          bellhop-hook harness-config read <claude|codex> [--cwd <folder>] [--models]
+                                        print one JSON snapshot of the settings the Agents page shows:
+                                        Claude's settings files, or Codex's config through its app-server
+                                        (--models adds Codex's model list). Only the catalog's keys are
+                                        printed. Exit 2 bad arguments, 3 settings.json is not JSON, 4 no
+                                        Codex, 5 Codex gave no usable answer, 6 settings.json unreadable
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex.
