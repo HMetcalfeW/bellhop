@@ -25,10 +25,15 @@ fi
 # stops other processes from injecting code into the app and acting with its permissions. The
 # entitlement lets the app drive the terminal with Apple Events (tab focus, resume and launch scripts).
 #
-# Sparkle.framework came from SwiftPM with its own ad-hoc signature. Library validation, which the
-# hardened runtime turns on, loads it only if it is signed by the same identity as the app, so it is
-# re-signed here, inside out and never with --deep (Sparkle's documented order, as in scripts/release.sh).
-# Each part keeps its own identifier; Downloader.xpc keeps the entitlements it ships with.
+# Sparkle.framework came from SwiftPM with its own ad-hoc signature, so it is re-signed here, inside
+# out and never with --deep (Sparkle's documented order, as in scripts/release.sh). Each part keeps
+# its own identifier; Downloader.xpc keeps the entitlements it ships with.
+#
+# Library validation, which the hardened runtime turns on, loads a non-system library only if it has
+# the same Team ID as the app. A self-signed or ad-hoc signature has no Team ID, so a local build can
+# never pass that check, however the framework is signed. The app therefore gets the release
+# entitlements plus disable-library-validation, generated here so the two sets cannot drift. Release
+# builds sign with a Developer ID that has a Team ID and keep Resources/Release.entitlements alone.
 sparkle_dir="$APP/Contents/Frameworks/Sparkle.framework"
 sparkle_parts=(
   "$sparkle_dir/Versions/B/XPCServices/Installer.xpc"
@@ -44,8 +49,21 @@ for part in "${sparkle_parts[@]}"; do
 done
 codesign --force --sign "$SIGN" --identifier dev.bellhop.hook --options runtime \
   "$APP/Contents/MacOS/bellhop-hook"
+DEV_ENTITLEMENTS=build/Bellhop.dev.entitlements
+cp Resources/Release.entitlements "$DEV_ENTITLEMENTS"
+plutil -insert 'com\.apple\.security\.cs\.disable-library-validation' -bool true "$DEV_ENTITLEMENTS"
 codesign --force --sign "$SIGN" --identifier dev.bellhop.app --options runtime \
-  --entitlements Resources/Release.entitlements "$APP"
+  --entitlements "$DEV_ENTITLEMENTS" "$APP"
+
+# dyld rejects a bundle whose libraries fail validation, and only at launch. Rendering the snapshots
+# (the one safe way to run the app: it exits and starts no island) proves the bundle loads.
+launch_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-launch-check.XXXXXXXX")"
+trap 'rm -rf "$launch_dir"' EXIT
+if ! launch_out="$("$APP/Contents/MacOS/Bellhop" --snapshot "$launch_dir" 2>&1)"; then
+  echo "$launch_out" >&2
+  echo "error: the signed $APP does not launch (see above); not installing it" >&2
+  exit 1
+fi
 echo "Built $APP"
 
 if [ "${1:-}" = "install" ]; then
