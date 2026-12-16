@@ -4,7 +4,7 @@ import SwiftUI
 // from. It draws and nothing else; the pages (SettingsView.swift, ClipEditorView.swift) decide
 // what goes in a row and what a tap does.
 //
-// A group is a run of rows on `fillRaised`, 10 pt in from the island's sides, with a 12 pt radius.
+// A group is a run of rows on `fillRaised`, inset from the island's sides, with rounded ends.
 // Each row draws its own slice of it: the group's fill (rounded only at the group's ends), its
 // hover fill and its bottom hairline. That keeps a long list lazy, because no container has to
 // know every row, and keeps every row height whole.
@@ -22,9 +22,9 @@ enum SettingsGrid {
     static let radius: CGFloat = 12
     /// The text edge of a row that has no mark, measured from the island body's left edge.
     static let marginEdge: CGFloat = inset + pad
-    /// The text edge of a row with a 16 pt mark column.
+    /// The text edge of a row with a mark column.
     static let markEdge: CGFloat = marginEdge + mark + gap
-    /// The text edge of a row that opens with a 24 pt tile.
+    /// The text edge of a row that opens with a tile.
     static let tileEdge: CGFloat = marginEdge + 24 + 12
     /// The Back disc's hit target; the disc itself is 24.
     static let discTarget: CGFloat = 28
@@ -92,7 +92,7 @@ struct SettingsRow<Content: View>: View {
     }
 }
 
-/// A group's header: 11 semibold tertiary at x 20, in a 24 pt block 8 pt under the group above.
+/// A group's header: on the row text edge (x 20), in a block under the group above.
 struct SettingsGroupHeader: View {
     let title: String
 
@@ -109,7 +109,7 @@ struct SettingsGroupHeader: View {
     }
 }
 
-/// A group's footer: 11 regular tertiary at x 20, 6 pt under the group.
+/// A group's footer: on the row text edge (x 20), just under the group.
 struct SettingsGroupFooter: View {
     let text: String
 
@@ -127,7 +127,7 @@ struct SettingsGroupFooter: View {
 
 // MARK: - Marks
 
-/// A 24 pt tile with a white glyph: the root's categories, and a fallback glyph in a group.
+/// A tile with a white glyph: the root's categories, and a fallback glyph in a group.
 struct SettingsTile: View {
     let symbol: String
     var fill: Color = Theme.tileNeutral
@@ -139,7 +139,7 @@ struct SettingsTile: View {
     }
 }
 
-/// The disclosure chevron: 10 semibold, tertiary.
+/// The disclosure chevron.
 struct SettingsChevron: View {
     var body: some View {
         Image(systemName: "chevron.right")
@@ -148,14 +148,14 @@ struct SettingsChevron: View {
     }
 }
 
-/// A 6 pt state dot. Always followed by words that say the same thing.
+/// A state dot. Always followed by words that say the same thing.
 struct SettingsDot: View {
     let color: Color
 
     var body: some View { Circle().fill(color).frame(width: 6, height: 6) }
 }
 
-/// A switch with a graphite track when on and a white knob always (32 x 20, knob 16).
+/// A switch with a graphite track when on and a white knob always.
 struct SettingsSwitch: View {
     let on: Bool
     var dim = false
@@ -173,7 +173,7 @@ struct SettingsSwitch: View {
     }
 }
 
-/// The Back disc in the header band: 24 pt, in a 28 pt target.
+/// The Back disc in the header band; its hit target is larger than the disc.
 struct SettingsBackDisc: View {
     let hot: Bool
 
@@ -193,7 +193,7 @@ struct SettingsBackDisc: View {
     }
 }
 
-/// A key on the hot key's row: 22 pt at least, 12 medium.
+/// A key on the hot key's row.
 struct SettingsKeyCap: View {
     let key: String
 
@@ -210,7 +210,7 @@ struct SettingsKeyCap: View {
 
 // MARK: - Menu and switch rows
 
-/// A top-level menu row: tile, title, an optional dot and value, a chevron. 40 pt.
+/// A top-level menu row: tile, title, an optional dot and value, a chevron.
 struct SettingsMenuRow: View {
     let symbol: String
     let tile: Color
@@ -255,7 +255,7 @@ struct SettingsSwitchRow: View {
 
 // MARK: - Buttons
 
-/// A button inside a group: 24 pt, radius 6, `fillControl`.
+/// A button inside a group, on `fillControl`.
 struct SettingsGroupButton: View {
     let label: String
     var hot = false
@@ -274,7 +274,7 @@ struct SettingsGroupButton: View {
     }
 }
 
-/// The primary button's small form, for inside a group: 24 pt, radius 6.
+/// The primary button's small form, for inside a group.
 struct SettingsSmallPrimaryButton: View {
     let label: String
     var hot = false
@@ -292,7 +292,7 @@ struct SettingsSmallPrimaryButton: View {
     }
 }
 
-/// The question a Hooks switch asks before it turns off, in a 48 pt line under its row.
+/// The question a Hooks switch asks before it turns off, in a line under its row.
 struct SettingsConfirmLine: View {
     let question: String
     let consequence: String
@@ -318,8 +318,8 @@ struct SettingsConfirmLine: View {
 
 // MARK: - Segmented control
 
-/// The track of a segmented control: x 10 to 550, 28 pt, `fillRaised`. Its segments are
-/// `SettingsSegment`s; each is its own target and is 28 pt tall.
+/// The track of a segmented control, spanning the group width (x 10 to 550). Its segments are
+/// `SettingsSegment`s; each is its own target and is as tall as the track.
 struct SettingsSegmentedTrack<Content: View>: View {
     @ViewBuilder let content: Content
 
@@ -331,8 +331,8 @@ struct SettingsSegmentedTrack<Content: View>: View {
     }
 }
 
-/// One segment: 24 pt inside the 28 pt track. Selected: `fillControl`, 12 semibold primary.
-/// Others: 12 medium secondary, and the highlight under the pointer.
+/// One segment, inset in the track. Selected: `fillControl` and primary text.
+/// Others: secondary text, and the highlight under the pointer.
 struct SettingsSegment: View {
     let title: String
     let selected: Bool

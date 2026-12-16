@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -16,7 +17,6 @@ enum CodexInstaller {
 
     /// The phone-approval entry (3.7): its own PermissionRequest hook, kept apart from the fast path.
     static let awaitArgument = "codex-await"
-    static let awaitTimeout = 140
 
     // MARK: Paths
 
@@ -30,78 +30,20 @@ enum CodexInstaller {
     static var hooksURL: URL { codexHome.appendingPathComponent("hooks.json") }
     static var configURL: URL { codexHome.appendingPathComponent("config.toml") }
 
-    /// Where a CLI install lands. A GUI-launched app has no shell PATH, so these are explicit.
-    static let systemBinDirs = ["/opt/homebrew/bin", "/usr/local/bin"]
-
-    /// The first executable codex: `$BELLHOP_CODEX`, the system and home bin directories, then the
-    /// newest bundled codex of the VS Code and Cursor extensions. A copy of
-    /// `CodexLocator.resolve` in the Bellhop target (this one is a separate executable and
-    /// cannot import it); keep the two in step. The source is logged to stderr.
+    /// The first executable codex, by `CodexLocator`'s order, without the machine's own installs
+    /// when `BELLHOP_HOME` redirects the home. The source is logged to stderr.
     static func findCodex() -> URL? {
         let env = ProcessInfo.processInfo.environment
-        // A redirected BELLHOP_HOME is a sandboxed run: keep the machine's own installs out of it.
-        let system = (env["BELLHOP_HOME"] ?? "").isEmpty ? systemBinDirs : []
-        guard let found = locateCodex(environment: env, home: Installer.home, systemBinDirs: system) else { return nil }
+        guard let found = CodexLocator.resolve(environment: env, home: Installer.home,
+                                               systemBinDirs: CodexLocator.systemBinDirs(forHook: env)) else { return nil }
         FileHandle.standardError.write(Data("bellhop-hook: using codex \(found.url.path) (\(found.source))\n".utf8))
         return found.url
-    }
-
-    static func locateCodex(
-        environment: [String: String], home: URL, systemBinDirs: [String],
-        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
-    ) -> (url: URL, source: String)? {
-        if let custom = environment["BELLHOP_CODEX"], !custom.isEmpty, isExecutable(custom) {
-            return (URL(fileURLWithPath: custom), "BELLHOP_CODEX")
-        }
-        let dirs = systemBinDirs + [".local/bin", ".npm-global/bin", ".bun/bin"].map { home.appendingPathComponent($0).path }
-        for dir in dirs {
-            let path = (dir as NSString).appendingPathComponent("codex")
-            if isExecutable(path) { return (URL(fileURLWithPath: path), dir) }
-        }
-        for (name, path) in [("VS Code extension", ".vscode/extensions"), ("Cursor extension", ".cursor/extensions")] {
-            if let url = bundledCodex(in: home.appendingPathComponent(path, isDirectory: true)) { return (url, name) }
-        }
-        return nil
-    }
-
-    /// The newest `openai.chatgpt-*` extension's bundled codex, if it is executable.
-    static func bundledCodex(in extensions: URL) -> URL? {
-        let fm = FileManager.default
-        let prefix = "openai.chatgpt-"
-        let dirs = ((try? fm.contentsOfDirectory(atPath: extensions.path)) ?? [])
-            .filter { $0.hasPrefix(prefix) }
-            .sorted { versionLess(String($0.dropFirst(prefix.count)), String($1.dropFirst(prefix.count))) }
-        for dir in dirs.reversed() {
-            let bin = extensions.appendingPathComponent(dir).appendingPathComponent("bin", isDirectory: true)
-            for arch in ((try? fm.contentsOfDirectory(atPath: bin.path)) ?? []).sorted() {
-                let candidate = bin.appendingPathComponent(arch).appendingPathComponent("codex")
-                if fm.isExecutableFile(atPath: candidate.path) { return candidate }
-            }
-        }
-        return nil
-    }
-
-    /// Numeric comparison of the leading dotted number ("26.1201.41126-darwin-arm64"), name order as tiebreak.
-    static func versionLess(_ a: String, _ b: String) -> Bool {
-        func numbers(_ s: String) -> [Int] {
-            s.prefix { $0.isNumber || $0 == "." }.split(separator: ".").compactMap { Int($0) }
-        }
-        let (x, y) = (numbers(a), numbers(b))
-        for i in 0..<max(x.count, y.count) {
-            let (p, q) = (i < x.count ? x[i] : 0, i < y.count ? y[i] : 0)
-            if p != q { return p < q }
-        }
-        return a < b
     }
 
     // MARK: hooks.json
 
     /// nil when the file exists but is not a JSON object; an absent or empty file is `[:]`.
-    static func load() -> [String: Any]? {
-        guard let data = try? Data(contentsOf: hooksURL) else { return [:] }
-        if data.isEmpty { return [:] }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    }
+    static func load() -> [String: Any]? { ConfigFile.loadObject(at: hooksURL) }
 
     static func installedCount(_ doc: [String: Any]) -> Int {
         Installer.installedEvents(in: doc["hooks"] as? [String: Any] ?? [:], among: events.map(\.name), arguments: "codex", exact: true).count
@@ -111,24 +53,11 @@ enum CodexInstaller {
     /// Returns false (after printing why) when the write could not be done.
     private static func write(_ doc: [String: Any], over existing: [String: Any]) -> Bool {
         if NSDictionary(dictionary: doc).isEqual(to: existing) { return true }
-        let fm = FileManager.default
-        let target = Installer.resolvedTarget(hooksURL)
-        if fm.fileExists(atPath: target.path) {
-            guard Installer.backUp(target) else {
-                print("Could not back up \(target.path); not touching it.")
-                return false
-            }
-        }
-        do {
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(
-                withJSONObject: doc, options: [.prettyPrinted, .withoutEscapingSlashes, .sortedKeys])
-            try data.write(to: target, options: .atomic)
-            return true
-        } catch {
-            print("Could not write \(hooksURL.path): \(error)")
-            return false
-        }
+        guard let failure = ConfigFile.writeObject(
+            doc, to: hooksURL, options: [.prettyPrinted, .withoutEscapingSlashes, .sortedKeys], backup: .required)
+        else { return true }
+        print(failure.message(for: hooksURL))
+        return false
     }
 
     // MARK: Commands
@@ -142,7 +71,7 @@ enum CodexInstaller {
             in: existing["hooks"] as? [String: Any] ?? [:], events: events, command: Installer.command(arguments: "codex"),
             arguments: "codex")
         // An existing phone-approval entry stays where it is, last in an event that just got a group.
-        let refreshed = Installer.refreshingApproval(set.hooks, argument: awaitArgument, timeout: awaitTimeout)
+        let refreshed = Installer.refreshingApproval(set.hooks, argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout)
         doc["hooks"] = Installer.movingAwaitLast(refreshed, argument: awaitArgument, in: set.appended)
         // A duplicate entry of ours that is dropped, or an await group moved last, can still move a
         // hook of the user's: its trust is carried to the new position (see `settleTrust`).
@@ -165,25 +94,16 @@ enum CodexInstaller {
         }
     }
 
-    static func uninstall() -> Int32 {
-        guard let existing = load() else { return unparseable() }
-        let hooks = existing["hooks"] as? [String: Any] ?? [:]
-        let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
-        if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
-            print("No Bellhop hooks in \(hooksURL.path)")
-            return 0
-        }
-        return writeRemoval(existing, stripped, forgetRemoved: false, done: "Removed Bellhop hooks from \(hooksURL.path)",
-                            removing: { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) },
-                            isRemoved: \.isOursToRemove)
-    }
+    static func uninstall() -> Int32 { removeOurs(forgetRemoved: false) }
 
     /// The Codex part of `bellhop-hook uninstall-all`: takes Bellhop's entries out of hooks.json
     /// (the phone-approval entry too, whatever app path wrote them), then asks Codex to forget its
     /// trust of them. The keys are read before the file changes, because afterwards the hooks are
     /// gone from Codex's list. Without a codex to ask, the hooks still go and the trust entries stay
     /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not.
-    static func uninstallAll() -> Int32 {
+    static func uninstallAll() -> Int32 { removeOurs(forgetRemoved: true) }
+
+    private static func removeOurs(forgetRemoved: Bool) -> Int32 {
         guard let existing = load() else { return unparseable() }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
         let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
@@ -191,7 +111,8 @@ enum CodexInstaller {
             print("No Bellhop hooks in \(hooksURL.path)")
             return 0
         }
-        return writeRemoval(existing, stripped, forgetRemoved: true, done: "Removed Bellhop hooks from \(hooksURL.path)",
+        return writeRemoval(existing, stripped, forgetRemoved: forgetRemoved,
+                            done: "Removed Bellhop hooks from \(hooksURL.path)",
                             removing: { Installer.isOurs($0, arguments: "codex", awaitArgument: awaitArgument) },
                             isRemoved: \.isOursToRemove)
     }
@@ -257,13 +178,13 @@ enum CodexInstaller {
         if hooks.count > 5 { print("  and \(hooks.count - 5) more") }
     }
 
-    /// `bellhop-hook approve-install codex`: adds the `codex-await` entry (timeout 140), then has
+    /// `bellhop-hook approve-install codex`: adds the `codex-await` entry, then has
     /// Codex trust it (`CodexRPC.trustOurs` covers it and the fast-path hooks). Exit codes as for `codex-install`.
     static func approveInstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         var doc = existing
         doc["hooks"] = Installer.approvalHooks(
-            existing["hooks"] as? [String: Any] ?? [:], argument: awaitArgument, timeout: awaitTimeout, install: true)
+            existing["hooks"] as? [String: Any] ?? [:], argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: true)
         guard write(doc, over: existing) else { return 5 }
         print("Installed the phone approval hook for Codex → \(Installer.hookPath)")
 
@@ -279,7 +200,7 @@ enum CodexInstaller {
     static func approveUninstall() -> Int32 {
         guard let existing = load() else { return unparseable() }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
-        let stripped = Installer.approvalHooks(hooks, argument: awaitArgument, timeout: awaitTimeout, install: false)
+        let stripped = Installer.approvalHooks(hooks, argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: false)
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
             print("No phone approval hook in \(hooksURL.path)")
             return 0
@@ -378,8 +299,7 @@ enum CodexInstaller {
         let realDefault = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path
         return codexProcesses().contains { proc in
             guard proc.started < mtime else { return false }
-            let env = processEnvironment(pid: proc.pid)
-            guard let env else { return false }
+            guard let env = ProcessTree.environment(of: proc.pid, keys: ["CODEX_HOME"]) else { return false }
             let theirs = (env["CODEX_HOME"]).flatMap { $0.isEmpty ? nil : $0 } ?? realDefault
             return resolved(theirs) == ours
         }
@@ -392,44 +312,10 @@ enum CodexInstaller {
     struct HostProcess { let pid: pid_t; let started: Date }
 
     static func codexProcesses() -> [HostProcess] {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
-        var size = 0
-        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return [] }
-        let count = size / MemoryLayout<kinfo_proc>.stride + 16
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-        size = count * MemoryLayout<kinfo_proc>.stride
-        guard sysctl(&mib, u_int(mib.count), &procs, &size, nil, 0) == 0 else { return [] }
-        return procs.prefix(size / MemoryLayout<kinfo_proc>.stride).compactMap { p in
-            var comm = p.kp_proc.p_comm
-            let name = withUnsafeBytes(of: &comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            guard name == "codex" else { return nil }
-            let t = p.kp_proc.p_un.__p_starttime
+        ProcessTree.kernelProcesses(uid: getuid()).compactMap { p in
+            guard ProcessTree.name(of: p) == "codex" else { return nil }
+            let t = p.kp_proc.p_starttime
             return HostProcess(pid: p.kp_proc.p_pid, started: Date(timeIntervalSince1970: Double(t.tv_sec) + Double(t.tv_usec) / 1e6))
         }
-    }
-
-    /// The environment of another same-user process, from KERN_PROCARGS2: argc, exec path,
-    /// NUL padding, argv, then the environment strings.
-    static func processEnvironment(pid: pid_t) -> [String: String]? {
-        var maxArgs: Int32 = 0
-        var len = MemoryLayout<Int32>.size
-        guard sysctlbyname("kern.argmax", &maxArgs, &len, nil, 0) == 0, maxArgs > 0 else { return nil }
-        var buf = [UInt8](repeating: 0, count: Int(maxArgs))
-        var size = buf.count
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        guard sysctl(&mib, u_int(mib.count), &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
-        let argc = Int(buf.withUnsafeBytes { $0.load(as: Int32.self) })
-        var strings = buf[MemoryLayout<Int32>.size..<size].split(separator: 0, omittingEmptySubsequences: false)
-            .map { String(decoding: $0, as: UTF8.self) }
-        // strings[0] is the exec path; blanks are the padding after it.
-        strings.removeFirst()
-        while strings.first == "" { strings.removeFirst() }
-        guard strings.count > argc else { return [:] }
-        var env: [String: String] = [:]
-        for s in strings.dropFirst(argc) {
-            guard let eq = s.firstIndex(of: "=") else { continue }
-            env[String(s[s.startIndex..<eq])] = String(s[s.index(after: eq)...])
-        }
-        return env
     }
 }

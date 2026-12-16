@@ -111,6 +111,10 @@ struct NewTaskButton: View {
 
 struct NewTaskView: View {
     static let height: CGFloat = 363
+    static let lineHeight: CGFloat = 24
+    /// Six lines: the folder section, or the list that opens in its place.
+    static let regionHeight: CGFloat = 6 * lineHeight
+    static let modelButtonWidth: CGFloat = 232
     let ui: IslandUI
     @Bindable var model: NewTaskModel
     let usage: TaskUsage
@@ -133,7 +137,12 @@ struct NewTaskView: View {
                 ForEach(TaskHarness.allCases, id: \.self) { tile($0) }
             }
             .padding(.top, 6)
-            folderPicker.padding(.top, 10)
+            choiceRow.padding(.top, 10)
+            Group {
+                if let layout = model.listLayout { choiceList(layout) } else { folderPicker }
+            }
+            .frame(height: Self.regionHeight, alignment: .top)
+            .padding(.top, 10)
             Spacer(minLength: 4)
             promptField
             HStack(spacing: 10) {
@@ -190,6 +199,111 @@ struct NewTaskView: View {
         .islandTarget(target)
     }
 
+    // MARK: Model and effort
+
+    private var choiceRow: some View {
+        HStack(spacing: 8) {
+            Text("Model").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text2)
+            if model.customEditing {
+                customField
+            } else {
+                popup(model.modelTitle, .modelList, name: "Model", open: model.openList == .model)
+            }
+            Text("Effort").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text2).padding(.leading, 8)
+            popup(model.effortTitle, .effortList, name: "Effort", open: model.openList == .effort,
+                  enabled: model.effortEnabled)
+            Spacer(minLength: 0)
+        }
+        .frame(height: Self.lineHeight)
+    }
+
+    /// A pop-up button in System Settings' style: the value and the up-down glyph.
+    private func popup(_ value: String, _ action: NewTaskAction, name: String, open: Bool, enabled: Bool = true) -> some View {
+        let target = IslandTarget.newTask(action)
+        let hot = (ui.hovered == target && enabled) || open
+        let label = HStack(spacing: 6) {
+            Text(RowText.truncateMiddle(value, limit: 28)).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+            Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(Theme.text3)
+        }
+        .foregroundStyle(enabled ? Theme.text1 : Theme.text3)
+        .padding(.horizontal, 10)
+        .frame(height: Self.lineHeight)
+        .fixedSize()
+        .background(hot ? Theme.fillStrong : Theme.fillRaised, in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityLabel("\(name), \(value)")
+        return Group {
+            if enabled { label.islandTarget(target) } else { label }
+        }
+    }
+
+    /// The text field that takes the model button's place for Custom….
+    private var customField: some View {
+        Group {
+            if snapshot {
+                HStack(spacing: 0) {
+                    Text(model.customDraft).font(.system(size: 12)).foregroundStyle(Theme.text1)
+                    Rectangle().fill(Theme.text1).frame(width: 1, height: 14)
+                    Spacer(minLength: 0)
+                }
+            } else {
+                SearchField(text: $model.customDraft, placeholder: "Model ID", onSubmit: {
+                    perform?(.newTask(.commitCustom))
+                }, onFocus: { model.focus($0, in: .custom) }, focusOnMount: { model.customEditing })
+                .accessibilityLabel("Model ID")
+                .nativeRegion(.text)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(width: Self.modelButtonWidth, height: Self.lineHeight, alignment: .leading)
+        .background(Theme.fillHover, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    /// The open list, in the folder section's place: ticked rows in up to three columns, and a status line.
+    private func choiceList(_ layout: NewTaskListLayout) -> some View {
+        let isModel = model.openList == .model
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(0..<layout.columns, id: \.self) { column in
+                    VStack(spacing: 0) {
+                        ForEach(layout.column(column), id: \.index) { index, row in
+                            listRow(row, target: .newTask(isModel ? .pickModel(index) : .pickEffort(index)))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+            }
+            .frame(height: CGFloat(layout.rowsPerColumn) * Self.lineHeight, alignment: .top)
+            if let status = layout.status {
+                HStack(spacing: 10) {
+                    Text(status.text).font(.system(size: 11)).foregroundStyle(Theme.text3).lineLimit(1)
+                        .accessibilityAddTraits(.updatesFrequently)
+                    if status.retry { control("Try Again", .retryModels) }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: Self.lineHeight)
+            }
+        }
+    }
+
+    private func listRow(_ row: NewTaskListLayout.Row, target: IslandTarget) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark").font(.system(size: 9, weight: .semibold))
+                .frame(width: 12).opacity(row.selected ? 1 : 0)
+            Text(row.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(row.selected ? Theme.text1 : Theme.text2)
+        .padding(.horizontal, 8)
+        .frame(height: Self.lineHeight)
+        .background(HoverFill(hot: ui.hovered == target, radius: 5))
+        .islandTarget(target)
+        .accessibilityLabel(row.name)
+        .accessibilityAddTraits(row.selected ? .isSelected : [])
+    }
+
     private var folderPicker: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
@@ -223,7 +337,7 @@ struct NewTaskView: View {
                 } else {
                     SearchField(text: $model.prompt, placeholder: "What should it do?", onSubmit: {
                         perform?(.newTask(.launch))
-                    }, onFocus: { model.focus($0) })
+                    }, onFocus: { model.focus($0, in: .prompt) })
                     .accessibilityLabel("Task prompt")
                     .nativeRegion(.text)
                 }

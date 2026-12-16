@@ -69,14 +69,17 @@ package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
     package var attention: Content
     package var at: Date = .distantPast
     package var possibleToolIDs: Set<String>?
+    /// The confirmed Codex thread that raised the request.
+    package var thread: String?
 
     package init(agentID: String?, tool: AttentionTool? = nil, attention: Content, at: Date = .distantPast,
-                 possibleToolIDs: Set<String>? = nil) {
+                 possibleToolIDs: Set<String>? = nil, thread: String? = nil) {
         self.agentID = agentID
         self.tool = tool
         self.attention = attention
         self.at = at
         self.possibleToolIDs = possibleToolIDs
+        self.thread = thread
     }
 }
 
@@ -95,13 +98,19 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     package private(set) var finished: [AttentionToolEvent] = []
     package var resetAt: Date = .distantPast
     private var resetByOrigin: [String?: Date] = [:]
+    // Keep only the latest start per thread and origin. Older worker snapshots have no proof.
+    private var threadStarts: [String: [AttentionToolEvent]]?
 
     package init() {}
 
     package mutating func apply(_ name: String, tool: AttentionTool, attention: Content?,
-                                from agentID: String?, at ts: Date) -> Bool {
+                                from agentID: String?, thread: String? = nil, at ts: Date) -> Bool {
         // Hooks can share a timestamp. Within a tie, apply state changes in delivery order.
         guard ts >= resetTime(for: agentID) else { return false }
+        if name == "PreToolUse", let thread {
+            observeThreadStart(AttentionToolEvent(agentID: agentID, tool: tool, at: ts), in: thread)
+        }
+        if name != "PermissionRequest" { clearMainPermissionNotification(at: ts) }
         if name == "PostToolUse" || name == "PostToolUseFailure" {
             finishRequest(tool, from: agentID, at: ts)
             return true
@@ -109,15 +118,17 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         if name == "PreToolUse" {
             guard !wasFinished(tool, from: agentID, after: ts) else { return false }
             noteToolStart(tool, from: agentID, at: ts)
-            // A request without an ID clears only on its matching completion, Stop or UserPromptSubmit.
             clearNotificationAttention(from: agentID, at: ts)
-            if let attention { raise(attention, for: tool, from: agentID, at: ts) }
+            if let attention { raise(attention, for: tool, from: agentID, thread: thread, at: ts) }
         } else if let attention {
             if tool.id == nil, attention.isPermission {
-                noteAnonymousPermission(attention, for: tool, from: agentID, at: ts)
+                noteAnonymousPermission(attention, for: tool, from: agentID, thread: thread, at: ts)
             } else {
                 guard !wasFinished(tool, from: agentID, after: ts) else { return false }
-                raise(attention, for: tool, from: agentID, at: ts)
+                raise(attention, for: tool, from: agentID, thread: thread, at: ts)
+            }
+            if let thread, let start = threadStarts?[thread]?.first(where: { $0.agentID == agentID }) {
+                clearAnsweredRequests(movedOnBy: start.tool, from: agentID, thread: thread, at: start.at)
             }
         }
         return true
@@ -147,7 +158,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     }
 
     private mutating func noteAnonymousPermission(_ a: Content, for tool: AttentionTool, from agentID: String?,
-                                                 at ts: Date) {
+                                                 thread: String?, at ts: Date) {
         let possibleIDs = Set(active.compactMap { active -> String? in
             guard active.agentID == agentID, active.at <= ts, !tool.name.isEmpty,
                   tool.matchesInput(of: active.tool) else { return nil }
@@ -155,14 +166,17 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             return pending.contains { $0.agentID == agentID && $0.tool?.id == id } ? nil : id
         })
         if possibleIDs.isEmpty {
-            if !wasFinished(tool, from: agentID, after: ts) { raise(a, for: tool, from: agentID, at: ts) }
+            if !wasFinished(tool, from: agentID, after: ts) {
+                raise(a, for: tool, from: agentID, thread: thread, at: ts)
+            }
             return
         }
         let existing = pending.filter { $0.agentID == agentID && $0.tool == tool }
         let allPossibleIDs = existing.reduce(possibleIDs) { $0.union($1.possibleToolIDs ?? []) }
         guard existing.count < allPossibleIDs.count else { return }
         removePermissionNotification(from: agentID, at: ts)
-        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs))
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs,
+                                    thread: thread))
     }
 
     package mutating func addRequest(_ request: PendingAttention<Content>) {
@@ -192,7 +206,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         return matches.count == 1 ? matches.first : nil
     }
 
-    private mutating func raise(_ a: Content, for tool: AttentionTool, from agentID: String?, at ts: Date) {
+    private mutating func raise(_ a: Content, for tool: AttentionTool, from agentID: String?,
+                                thread: String?, at ts: Date) {
         removePermissionNotification(from: agentID, at: ts)
         if let index = matchingRequest(tool, from: agentID, through: .distantFuture) {
             if tool.id != nil { pending[index].tool?.id = tool.id }
@@ -203,7 +218,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         if tool.id == nil, pending.contains(where: {
                $0.agentID == agentID && $0.tool.map { tool.matchesInput(of: $0) } == true
            }) { return }
-        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts))
+        addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, thread: thread))
     }
 
     package mutating func finishRequest(_ eventTool: AttentionTool, from agentID: String?, at ts: Date) {
@@ -259,6 +274,55 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         pending.removeAll { $0.agentID == agentID && $0.at <= ts && $0.tool == nil }
     }
 
+    /// Claude's permission notification can omit the subagent ID. Later tool activity clears it
+    /// even when it came from a different agent.
+    private mutating func clearMainPermissionNotification(at ts: Date) {
+        pending.removeAll { $0.agentID == nil && $0.tool == nil && $0.attention.isPermission && $0.at < ts }
+    }
+
+    /// A later start on the same Codex thread proves it moved past its prior permission.
+    private mutating func clearAnsweredRequests(movedOnBy tool: AttentionTool, from agentID: String?,
+                                                thread: String, at ts: Date) {
+        pending.removeAll { request in
+            request.agentID == agentID && request.thread == thread && request.at < ts
+                && request.attention.isPermission && !Self.isSameCall(request, as: tool)
+        }
+    }
+
+    /// Missing call identity is ambiguous. Keep the request if the new tool could still be its call.
+    private static func isSameCall(_ request: PendingAttention<Content>, as tool: AttentionTool) -> Bool {
+        guard let asked = request.tool else { return true }
+        if let id = tool.id {
+            if asked.id == id || request.possibleToolIDs?.contains(id) == true { return true }
+            if asked.id != nil || request.possibleToolIDs != nil { return false }
+        }
+        return tool.matchesInput(of: asked)
+    }
+
+    private mutating func observeThreadStart(_ event: AttentionToolEvent, in thread: String) {
+        guard event.at >= resetTime(for: event.agentID) else { return }
+        var starts = threadStarts?[thread] ?? []
+        if let index = starts.firstIndex(where: { $0.agentID == event.agentID }) {
+            if starts[index].at <= event.at { starts[index] = event }
+        } else {
+            starts.append(event)
+        }
+        if threadStarts == nil { threadStarts = [:] }
+        threadStarts?[thread] = starts
+        clearAnsweredRequests(movedOnBy: event.tool, from: event.agentID, thread: thread, at: event.at)
+    }
+
+    private mutating func mergeThreadStarts(_ starts: [String: [AttentionToolEvent]]?) {
+        for (thread, events) in starts ?? [:] {
+            for event in events { observeThreadStart(event, in: thread) }
+        }
+    }
+
+    private mutating func removeThreadStarts(where shouldRemove: (AttentionToolEvent) -> Bool) {
+        let kept = threadStarts?.mapValues { $0.filter { !shouldRemove($0) } }.filter { !$0.value.isEmpty }
+        threadStarts = kept?.isEmpty == false ? kept : nil
+    }
+
     package func resetTime(for agentID: String?) -> Date {
         max(resetAt, resetByOrigin[agentID] ?? .distantPast)
     }
@@ -269,6 +333,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         pending.removeAll { $0.at <= ts }
         active.removeAll { $0.at <= ts }
         finished.removeAll { $0.at <= ts }
+        removeThreadStarts { $0.at <= ts }
     }
 
     package mutating func clearRequests(from agentID: String?, at ts: Date) {
@@ -277,19 +342,44 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         pending.removeAll { $0.agentID == agentID && $0.at <= ts }
         active.removeAll { $0.agentID == agentID && $0.at <= ts }
         finished.removeAll { $0.agentID == agentID && $0.at <= ts }
+        removeThreadStarts { $0.agentID == agentID && $0.at <= ts }
+    }
+
+    /// Move fallback state to the dedicated worker once its rollout becomes verifiable.
+    package mutating func extractRequests(from agentID: String, thread: String?) -> Self {
+        var moved = Self()
+        moved.resetAt = resetAt
+        moved.resetByOrigin[nil] = resetByOrigin.removeValue(forKey: agentID)
+        moved.pending = pending.filter { $0.agentID == agentID }.map { request in
+            PendingAttention(agentID: nil, tool: request.tool, attention: request.attention, at: request.at,
+                             possibleToolIDs: request.possibleToolIDs, thread: request.thread == agentID ? thread : nil)
+        }
+        func takeEvents(_ events: [AttentionToolEvent]) -> [AttentionToolEvent] {
+            events.filter { $0.agentID == agentID }.map { AttentionToolEvent(agentID: nil, tool: $0.tool, at: $0.at) }
+        }
+        moved.active = takeEvents(active)
+        moved.finished = takeEvents(finished)
+        if let thread, let starts = threadStarts?[agentID] { moved.threadStarts = [thread: takeEvents(starts)] }
+        pending.removeAll { $0.agentID == agentID }
+        active.removeAll { $0.agentID == agentID }
+        finished.removeAll { $0.agentID == agentID }
+        removeThreadStarts { $0.agentID == agentID }
+        return moved
     }
 
     package mutating func restoreWorker<Stored>(_ saved: ToolAttentionRequests<Stored>, after cutoff: Date,
-                                                present: (AttentionTool) -> Content) {
+                                                present: (AttentionTool, Stored) -> Content) {
         var recovered = saved
         recovered.resetAttention(at: cutoff)
         let liveReset = resetTime(for: nil)
         if liveReset > recovered.resetTime(for: nil) { recovered.clearRequests(from: nil, at: liveReset) }
         recovered.mergeWorkerCompletions(finished)
+        recovered.mergeThreadStarts(threadStarts)
 
         let savedReset = saved.resetTime(for: nil)
         if savedReset > max(liveReset, cutoff) { clearRequests(from: nil, at: savedReset) }
         mergeWorkerCompletions(recovered.finished)
+        mergeThreadStarts(recovered.threadStarts)
         for event in recovered.active where event.at >= resetTime(for: nil) {
             guard !wasFinished(event.tool, from: nil, after: event.at) else { continue }
             noteToolStart(event.tool, from: nil, at: event.at)
@@ -298,7 +388,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         var unmatched = pending
         for request in recovered.pending {
             guard let tool = request.tool else { continue }
-            let attention = present(tool)
+            let attention = present(tool, request.attention)
             if let index = unmatched.firstIndex(where: { $0.tool == tool && $0.at == request.at }) {
                 let existing = unmatched.remove(at: index)
                 if attention.hasDetail, !existing.attention.hasDetail, let index = pending.firstIndex(of: existing) {
@@ -310,7 +400,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             if request.possibleToolIDs == nil,
                matchingRequest(tool, from: nil, through: .distantFuture) != nil { continue }
             addRequest(PendingAttention(agentID: nil, tool: tool, attention: attention, at: request.at,
-                                        possibleToolIDs: request.possibleToolIDs))
+                                        possibleToolIDs: request.possibleToolIDs, thread: request.thread))
         }
     }
 
@@ -332,6 +422,9 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             && pending.allSatisfy { $0.agentID == nil && $0.tool != nil && $0.at <= time }
             && active.allSatisfy { $0.agentID == nil && $0.at <= time }
             && finished.allSatisfy { $0.agentID == nil && $0.at <= time }
+            && (threadStarts?.values.allSatisfy { starts in
+                starts.allSatisfy { $0.agentID == nil && $0.at <= time }
+            } ?? true)
     }
 }
 

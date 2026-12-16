@@ -14,14 +14,41 @@ public enum CodexRollout {
     // Session metadata can embed the launch instructions in the same JSON record.
     public static let subagentHeaderLimit = 256 * 1024
 
+    /// What a rollout's first record says its thread is. `unknown` covers a file that cannot be read,
+    /// lies outside the home's sessions directory or names another thread.
+    package enum Classification {
+        case subagent(SubagentMeta)
+        case mainThread
+        case unknown
+
+        package var subagent: SubagentMeta? {
+            if case .subagent(let meta) = self { return meta }
+            return nil
+        }
+
+        package var isMainThread: Bool {
+            if case .mainThread = self { return true }
+            return false
+        }
+    }
+
     public static func subagentMeta(path: String?, id: String, home: URL) -> SubagentMeta? {
-        guard let path, path.hasPrefix("/") else { return nil }
-        let file = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
-        let directory = home.appendingPathComponent("sessions").resolvingSymlinksInPath()
+        classify(path: path, id: id, home: home).subagent
+    }
+
+    package static func classify(path: String?, id: String, home: URL) -> Classification {
+        guard let path, path.hasPrefix("/") else { return .unknown }
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL
+        let sessions = home.appendingPathComponent("sessions")
+        // Compare spellings before resolving anything, so a path outside this home never makes the
+        // reader look inside the home (or any other directory) for symlinks.
+        guard standardized.path.hasPrefix(sessions.standardizedFileURL.path + "/") else { return .unknown }
+        let file = standardized.resolvingSymlinksInPath()
+        let directory = sessions.resolvingSymlinksInPath()
         guard file.path.hasPrefix(directory.path + "/"), file.lastPathComponent.hasPrefix("rollout-"),
-              file.pathExtension == "jsonl" else { return nil }
+              file.pathExtension == "jsonl" else { return .unknown }
         let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return .unknown }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
@@ -30,20 +57,22 @@ public enum CodexRollout {
               let value = try? JSONSerialization.jsonObject(with: line),
               let record = value as? [String: Any], record["type"] as? String == "session_meta",
               let meta = record["payload"] as? [String: Any], meta["id"] as? String == id
-        else { return nil }
+        else { return .unknown }
         let source = meta["source"] as? [String: Any]
         let subagent = source?["subagent"] as? [String: Any]
         let spawn = subagent?["thread_spawn"] as? [String: Any]
         let rootID = (meta["session_id"] as? String).flatMap { $0.isEmpty || $0 == id ? nil : $0 }
+        // Its own thread with no spawn and no host: a main thread, such as a resumed or forked one.
+        if subagent == nil, rootID == nil, meta["parent_thread_id"] == nil { return .mainThread }
         let hostedParent = rootID == nil ? nil : meta["parent_thread_id"] as? String
         guard let parentID = spawn?["parent_thread_id"] as? String ?? hostedParent,
-              !parentID.isEmpty, parentID != id else { return nil }
+              !parentID.isEmpty, parentID != id else { return .unknown }
         let agentPath = meta["agent_path"] as? String ?? spawn?["agent_path"] as? String
         let nickname = meta["agent_nickname"] as? String ?? spawn?["agent_nickname"] as? String
         let role = meta["agent_role"] as? String ?? spawn?["agent_role"] as? String ?? spawn?["agent_type"] as? String
-        return SubagentMeta(id: id, parentID: parentID, rootID: rootID,
-                            taskName: taskName(in: agentPath),
-                            nickname: nickname, role: role)
+        return .subagent(SubagentMeta(id: id, parentID: parentID, rootID: rootID,
+                                      taskName: taskName(in: agentPath),
+                                      nickname: nickname, role: role))
     }
 
     private static func taskName(in path: String?) -> String? {
@@ -71,14 +100,13 @@ public enum CodexRollout {
         return nil
     }
 
-    public static func inferredSubagent(path: String?, sessionID: String, home: URL) -> SubagentMeta? {
-        guard let meta = subagentMeta(path: path, home: home), meta.belongs(to: sessionID) else { return nil }
-        return meta
+    package static func subagentMeta(path: String?, home: URL) -> SubagentMeta? {
+        classify(path: path, home: home).subagent
     }
 
-    static func subagentMeta(path: String?, home: URL) -> SubagentMeta? {
-        guard let id = rolloutThreadID(path) else { return nil }
-        return subagentMeta(path: path, id: id, home: home)
+    package static func classify(path: String?, home: URL) -> Classification {
+        guard let id = rolloutThreadID(path) else { return .unknown }
+        return classify(path: path, id: id, home: home)
     }
 
     public static func blocksUnclassifiedRootEvent(_ event: [String: Any], sessionID: String,
@@ -106,7 +134,7 @@ public enum CodexRollout {
 }
 
 extension CodexRollout.SubagentMeta {
-    func belongs(to sessionID: String) -> Bool {
+    package func belongs(to sessionID: String) -> Bool {
         id == sessionID || (rootID ?? parentID) == sessionID
     }
 }

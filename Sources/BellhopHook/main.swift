@@ -28,6 +28,7 @@ if args.count > 1 {
     case "codex-install": exit(CodexInstaller.install())
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
+    case "codex-models": exit(CodexModels.run())
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
     case "uninstall-all": exit(Installer.uninstallAll())
@@ -59,6 +60,9 @@ if args.count > 1 {
                                         3 trusted; restart Codex (VS Code or terminal sessions), 4 trust unknown,
                                         5 hooks.json unreadable. Entries in 0.1.0's bare form are judged
                                         by their own trust, and the line says ", outdated"
+          bellhop-hook codex-models     print the models Codex offers as one JSON line: the account's
+                                        list from `codex app-server`, else the catalog built into
+                                        Codex. Exit 4 and nothing on stdout when neither answers
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex.
@@ -99,24 +103,7 @@ for key in ["last_assistant_message", "prompt", "message", "error"] {
 
 // MARK: Which process and terminal is this?
 
-struct Proc { let pid: pid_t; let ppid: pid_t; let tdev: dev_t; let comm: String }
-
-func procInfo(_ pid: pid_t) -> Proc? {
-    var info = kinfo_proc()
-    var size = MemoryLayout<kinfo_proc>.stride
-    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-    guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-    var comm = info.kp_proc.p_comm
-    let name = withUnsafeBytes(of: &comm) { raw in
-        String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
-    }
-    return Proc(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name)
-}
-
-// Claude may run the hook through a shell; the agent is the first ancestor that isn't one.
-let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
-var agent = procInfo(getppid())
-while let p = agent, shells.contains(p.comm), p.ppid > 1 { agent = procInfo(p.ppid) }
+let agent = ProcessTree.firstNonShell(from: getppid())
 
 var agentPid = agent?.pid ?? 0
 if let override = ProcessInfo.processInfo.environment["BELLHOP_PID"], let p = Int32(override) {
@@ -177,19 +164,8 @@ func send(_ data: Data) {
     var tv = timeval(tv_sec: 1, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let bytes = Array(socketPath.utf8)
-    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return }
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-        raw.copyBytes(from: bytes)
-        raw[bytes.count] = 0
-    }
-    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let ok = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
-    }
-    guard ok == 0 else { return }  // Bellhop isn't running: fine.
+    guard let addr = UnixSocketAddress(path: socketPath) else { return }
+    guard addr.connect(fd) == 0 else { return }  // Bellhop isn't running: fine.
     data.withUnsafeBytes { raw in
         var off = 0
         while off < raw.count {

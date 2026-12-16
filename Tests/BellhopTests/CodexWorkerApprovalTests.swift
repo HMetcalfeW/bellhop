@@ -79,6 +79,18 @@ import Testing
             store.loadSpool(at: spool)
             return store
         }
+
+        func rollout(for worker: String, filenamePrefix: String = "rollout") throws -> URL {
+            let sessions = home.appendingPathComponent("sessions")
+            try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+            let file = sessions.appendingPathComponent("\(filenamePrefix)-\(worker).jsonl")
+            let header: [String: Any] = ["type": "session_meta",
+                                         "payload": ["id": worker, "session_id": "root", "parent_thread_id": "root"]]
+            var bytes = try JSONSerialization.data(withJSONObject: header)
+            bytes.append(UInt8(ascii: "\n"))
+            try bytes.write(to: file)
+            return file
+        }
     }
 
     @Test(arguments: [false, true])
@@ -114,6 +126,100 @@ import Testing
         try h.save(h.event("PreToolUse", 6, tool: third))
         try h.save(events[0])
         #expect(h.restart().sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    @Test func legacyThreadProgressAndTaggedWorkerCompletionsStayIndependent() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        func send(_ name: String, _ offset: Double, _ fields: [String: Any], worker: String? = nil) {
+            var payload = fields
+            payload["agent_id"] = worker
+            store.ingest(agentEnvelope(name, session: codexSessionID, agent: "codex", ts: h.time + offset, extra: payload))
+        }
+
+        send("SessionStart", 0, ["transcript_path": codexMainThread])
+        send("PermissionRequest", 1, codexRequest("make root"))
+        send("PermissionRequest", 2, codexRequest("make legacy", thread: codexWorkerThread))
+        let tagged = codexTool("make tagged", id: "tagged-call", thread: codexOtherWorker)
+        send("PermissionRequest", 3, tagged, worker: "tagged")
+        #expect(store.sessions[codexSessionID]?.attention?.detail == "make legacy")
+        #expect(store.sessions[codexSessionID]?.waitingSubagentIDs.contains("tagged") == true)
+
+        send("PreToolUse", 4, codexTool("make next-root", id: "next-root"))
+        send("PreToolUse", 5, codexTool("make next-tagged", id: "next-tagged", thread: codexOtherWorker),
+             worker: "tagged")
+        #expect(store.sessions[codexSessionID]?.attention?.detail == "make legacy")
+
+        send("PreToolUse", 6, codexTool("make next-legacy", id: "next-legacy", thread: codexWorkerThread))
+        #expect(store.sessions[codexSessionID]?.attentionFrom == "tagged")
+        #expect(store.sessions[codexSessionID]?.attention?.detail == "make tagged")
+        send("PostToolUse", 7, tagged, worker: "tagged")
+        #expect(store.sessions[codexSessionID]?.attention == nil)
+    }
+
+    enum LegacyProgress: CaseIterable {
+        case sameThread, sameCall, sameTimestamp, otherPath, missingPath, tagged
+    }
+
+    @Test(arguments: LegacyProgress.allCases, [false, true])
+    func verifiedLegacyWorkerProgressNeedsLaterSameThreadEvidence(progress: LegacyProgress, reverse: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let worker = "11111111-1111-1111-1111-111111111111"
+        let path = try h.rollout(for: worker).path
+        let request = h.event("PermissionRequest", 1, worker: nil,
+                              tool: ["tool_name": "Bash", "tool_use_id": "asked", "transcript_path": path])
+        var next: [String: Any] = ["tool_name": "Read", "tool_use_id": "later", "transcript_path": path]
+        if progress == .sameCall {
+            next["tool_name"] = "Bash"
+            next["tool_use_id"] = "asked"
+        }
+        if progress == .otherPath { next["transcript_path"] = try h.rollout(for: worker, filenamePrefix: "rollout-other").path }
+        if progress == .missingPath { next["transcript_path"] = nil }
+        let advance = h.event("PreToolUse", progress == .sameTimestamp ? 1 : 2,
+                              worker: progress == .tagged ? worker : nil, tool: next)
+        let live = h.restart()
+        let clears = progress == .sameThread
+        let expected: Set<String> = clears ? [] : [worker]
+        if reverse {
+            live.ingest(advance)
+            live.ingest(request)
+            try h.save(advance)
+            try h.save(request)
+        } else {
+            live.ingest(request)
+            try h.save(request)
+            #expect(live.sessions["root"]?.waitingSubagentIDs == [worker])
+            let warm = h.restart()
+            live.ingest(advance)
+            live.loadSpool(at: h.spool)
+            #expect(live.sessions["root"]?.waitingSubagentIDs == expected)
+            try h.save(advance)
+            warm.loadSpool(at: h.spool)
+            #expect(warm.sessions["root"]?.waitingSubagentIDs == expected)
+        }
+        #expect(live.sessions["root"]?.waitingSubagentIDs == expected)
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs == expected)
+    }
+
+    @Test func oldCanonicalWorkerApprovalIsKeptWithoutOriginalThreadProvenance() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let worker = "11111111-1111-1111-1111-111111111111"
+        let path = try h.rollout(for: worker).path
+        var old = h.event("PermissionRequest", 1, worker: worker,
+                          tool: ["tool_name": "Bash", "tool_use_id": "asked", "transcript_path": path])
+        old["codex_spooled_worker"] = worker
+        try CodexSpool.write(old, to: h.spool.appendingPathComponent("\(worker).json"))
+
+        let live = h.restart()
+        let advance = h.event("PreToolUse", 2, worker: nil, tool: ["tool_name": "Read", "transcript_path": path])
+        live.ingest(advance)
+        try h.save(advance)
+        #expect(live.sessions["root"]?.waitingSubagentIDs == [worker])
+        #expect(h.restart().sessions["root"]?.waitingSubagentIDs == [worker])
     }
 
     @Test(arguments: Approval.allCases)
@@ -358,7 +464,7 @@ import Testing
         #expect(h.restart().sessions["root"]?.attention == nil)
     }
 
-    @Test(arguments: ["UserPromptSubmit", "Interrupt"])
+    @Test(arguments: ["UserPromptSubmit", "Interrupt", "StopFailure"])
     func rootCutoffsKeepOnlyFreshApprovalsWhenWritesAreReordered(barrier: String) throws {
         let h = try Harness()
         defer { h.clean() }
@@ -374,6 +480,18 @@ import Testing
         #expect(store.sessions["root"]?.attention?.title == "Allow Read?")
         store.ingest(h.event("PostToolUse", 5, tool: new))
         #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    @Test func aWorkerShapedRootStopFailureCannotWriteAHostCutoff() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let failure = h.event("StopFailure", 2, worker: nil, tool: ["transcript_path": codexWorkerThread])
+        #expect(CodexRootSpool.interruptCutoff(in: failure) == nil)
+        try h.save(failure)
+        let file = h.spool.appendingPathComponent("root.json")
+        let root = try #require(CodexSpool.read(file))
+        #expect(CodexSpool.timestamp(root) == at(h.time))
+        #expect(CodexRootSpool.interruptCutoff(in: root) == nil)
     }
 
     @Test(arguments: ["SubagentStop", "SessionEnd", "UserPromptSubmit"])
@@ -409,5 +527,93 @@ import Testing
         #expect(store.sessions["root"]?.attention?.title == "Allow Read?")
         store.ingest(h.event("PostToolUse", 3, turn: "next", tool: new))
         #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+    }
+
+    private final class Jobs {
+        private var pending: [() -> Void] = []
+        var count: Int { pending.count }
+        func add(_ task: @escaping () -> Void) { pending.append(task) }
+        func drain() { while !pending.isEmpty { pending.removeFirst()() } }
+    }
+
+    private func spawnedRollout(_ home: URL, _ worker: String) throws -> URL {
+        let file = home.appendingPathComponent("sessions/rollout-\(worker).jsonl")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var bytes = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": [
+            "id": worker, "source": ["subagent": ["thread_spawn": ["parent_thread_id": "root"]]]]])
+        bytes.append(UInt8(ascii: "\n"))
+        try bytes.write(to: file)
+        return file
+    }
+
+    @Test(arguments: [false, true])
+    func aVerifiedWorkersApprovalFiledByItsPathFollowsItAndClears(nextTurn: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.codexHome = h.home
+        let file = try spawnedRollout(h.home, "30303030-3030-3030-3030-303030303030")
+        let request: [String: Any] = ["transcript_path": file.path, "tool_name": "Bash", "tool_use_id": "b",
+                                      "tool_input": ["command": "make"]]
+        func send(_ name: String, _ offset: Double, _ fields: [String: Any]) {
+            store.ingest(agentEnvelope(name, session: "root", agent: "codex", ts: h.time + offset, extra: fields))
+        }
+        send("SessionStart", 0, [:])
+        send("PreToolUse", 1, ["transcript_path": file.path, "tool_name": "Read", "tool_use_id": "r"])
+        #expect(store.sessions["root"]?.subagents.map(\.id) == ["30303030-3030-3030-3030-303030303030"])
+
+        // One read fails, so the request is filed under the path.
+        let header = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: file)
+        send("PermissionRequest", 2, request)
+        store.prune(now: Date(timeIntervalSince1970: h.time + 3), alive: { _ in true }, descendants: { _ in [] })
+        #expect(store.sessions["root"]?.attention?.title == "Allow Bash?")
+        #expect(store.sessions["root"]?.subagents.map(\.id) == ["30303030-3030-3030-3030-303030303030"])
+
+        try header.write(to: file)
+        if nextTurn {
+            send("UserPromptSubmit", 4, ["prompt": "next"])
+            send("Stop", 5, [:])
+        } else {
+            send("PostToolUse", 4, request)
+        }
+        #expect(store.sessions["root"]?.attention == nil)
+        #expect(store.sessions["root"]?.phase != .attention)
+    }
+
+    @Test(arguments: [false, true])
+    func aWorkerApprovalHeldBehindAStalledReadShowsWhenTheReadLands(readable: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let store = SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                 scheduleRolloutFallback: deadlines.add)
+        store.codexHome = h.home
+        let worker = "20202020-2020-2020-2020-202020202020"
+        let file = try spawnedRollout(h.home, worker)
+        if !readable { try FileManager.default.removeItem(at: file) }
+        func send(_ name: String, _ offset: Double, _ fields: [String: Any]) {
+            store.ingest(agentEnvelope(name, session: "root", agent: "codex", ts: h.time + offset, extra: fields))
+        }
+        send("SessionStart", 0, [:])
+        work.drain()
+        deliveries.drain()
+
+        send("PermissionRequest", 1, ["transcript_path": file.path, "tool_name": "Bash", "tool_use_id": "b",
+                                      "tool_input": ["command": "make"]])
+        try #require(deadlines.count == 1)
+        deadlines.drain()
+        // Held while the read is stalled: the root is not changed by another thread's event.
+        #expect(store.sessions["root"]?.attention == nil)
+        send("PreToolUse", 2, ["tool_name": "Read", "tool_use_id": "root-read",
+                               "tool_input": ["file_path": "/project/notes.txt"]])
+        #expect(store.sessions["root"]?.tool?.name == "Read")
+
+        work.drain()
+        deliveries.drain()
+        #expect(store.sessions["root"]?.attention?.title == "Allow Bash?")
+        #expect(store.sessions["root"]?.attention?.detail == "make")
+        #expect(store.sessions["root"]?.waitingSubagentIDs.count == 1)
+        #expect(store.sessions["root"]?.tool?.name == "Read")
     }
 }

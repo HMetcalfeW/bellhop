@@ -57,25 +57,11 @@ private final class BlockedLibrary: SongLibrary {
     let id = "blocked"
     let title = "Apple Music"
     func access() async -> LibraryAccess {
-        .blocked("Bellhop can't read your Music library.", LibraryAction(id: "privacy", label: "Open Privacy Settings", textPrompt: nil))
+        .blocked("Bellhop can't read your Music library.", LibraryAction(id: "privacy", label: "Open Privacy Settings"))
     }
     func perform(_ action: LibraryAction, text: String?) async {}
     func playlists() async throws -> [LibraryPlaylist] { [] }
     func songs(playlist: String?, cursor: String?) async throws -> LibraryPage { LibraryPage(songs: [], next: nil) }
-}
-
-/// A ready library with a second action, which the demo states never show.
-private final class DisconnectLibrary: SongLibrary {
-    let id = "ready"
-    let title = "Apple Music"
-    func access() async -> LibraryAccess { .ready(LibraryAction(id: "disconnect", label: "Disconnect", textPrompt: nil)) }
-    func perform(_ action: LibraryAction, text: String?) async {}
-    func playlists() async throws -> [LibraryPlaylist] { [] }
-    func songs(playlist: String?, cursor: String?) async throws -> LibraryPage {
-        LibraryPage(songs: (0..<12).map {
-            LibrarySong(id: "s\($0)", title: "Song \($0)", artist: "Artist", album: nil, durationMs: 1000, isrc: nil)
-        }, next: nil)
-    }
 }
 
 private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
@@ -97,12 +83,12 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
 /// exhaustive on purpose: a new `SettingsAction` will not compile until someone decides.
 private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     switch a {
-    case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong,
-         .libraryAction, .searchResult:
+    case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .librarySong,
+         .libraryAction, .searchResult, .smart(.chooseModel):
         true
     case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab, .librarySongs,
          .submitSearch, .openStore, .playDraft, .saveDraft,
-         .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+         .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
          .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
          .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
         false
@@ -223,12 +209,12 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
             .tab(.builtin), .tab(.library("appleMusic")),
             .choose(.none), .choose(.builtin("system/Glass")), .choose(.clip("c")), .clipTone("system/Glass"),
             .chooseFile, .deleteClip("c"),
-            .librarySongs, .libraryPlaylists, .libraryPlaylist("p"), .libraryMore, .librarySong("s"),
+            .librarySongs, .libraryPlaylists, .libraryPlaylist("p"), .librarySong("s"),
             .libraryAction("privacy"), .submitSearch, .searchResult(1), .openStore("https://music.apple.com/x"),
             .playDraft, .saveDraft,
         ]
         for action in samples { #expect(action.inList == drawnAsListRow(action), "\(action)") }
-        #expect(samples.filter(\.inList).count == 12)
+        #expect(samples.filter(\.inList).count == 11)
     }
 
     // MARK: Pages and Back
@@ -458,23 +444,6 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let target = try #require(c.hit(CGPoint(x: disc.midX, y: disc.midY)))
         c.perform(target)
         #expect(model.pageTitle == "Playlists")
-    }
-
-    @Test func theLibrarysSecondLinkScrollsWithTheSongsSoItIsClippedToTheList() async throws {
-        let model = rigModel(libraries: [DisconnectLibrary()])
-        model.perform(.open)
-        model.perform(.editSlot(slot))
-        model.perform(.tab(.library("ready")))
-        await model.settled()
-        let c = controller(for: model)
-        let region = try #require(c.ui.listRegion)
-        let link = try #require(frame(of: .libraryAction("disconnect"), in: c))
-        #expect(c.hit(CGPoint(x: link.midX, y: link.midY)) == .settings(.libraryAction("disconnect")))
-        let above = CGRect(x: link.minX, y: region.minY - 40, width: link.width, height: link.height)
-        c.ui.targets = c.ui.targets.map {
-            $0.target == .settings(.libraryAction("disconnect")) ? TargetFrame(target: $0.target, rect: above) : $0
-        }
-        #expect(c.hit(CGPoint(x: above.midX, y: above.midY)) == nil, "scrolled above the list it cannot be clicked")
     }
 
     @Test func thePlaylistsRowIsAbsentWhileTheFieldHoldsTextAndWhileTheLibraryIsNotReady() throws {

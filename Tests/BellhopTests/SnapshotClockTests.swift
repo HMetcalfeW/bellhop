@@ -32,8 +32,10 @@ import Testing
 
     @Test func everyNewTaskShotUsesTheUsageFixtureClock() {
         let shots = Snapshot.newTaskShots(store: SessionStore(), history: HistoryStore(preview: []))
-        #expect(shots.map(\.name) == ["13-new-task", "13-new-task-recovery", "13-new-task-claude-off"])
-        #expect(shots.map(\.recovery) == [nil, .tabUnavailable, nil])
+        let pickerShots = NewTaskDemo.allCases.filter { $0 != .codexDefault }.map(\.fileName)
+        #expect(shots.map(\.name) == ["13-new-task", "13-new-task-recovery", "13-new-task-claude-off"] + pickerShots)
+        #expect(shots.map(\.recovery) == [nil, .tabUnavailable] + Array(repeating: nil, count: 1 + pickerShots.count))
+        #expect(shots.dropFirst(3).map(\.newTaskState) == NewTaskDemo.allCases.filter { $0 != .codexDefault })
         let clock = Date(timeIntervalSince1970: 1_800_000_000)
         for shot in shots {
             #expect(shot.island(ui: IslandUI()).referenceDate == clock)

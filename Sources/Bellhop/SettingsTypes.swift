@@ -19,6 +19,9 @@ enum SettingsRoute: Equatable {
     case phoneSubscription
     case phoneAlerts(PhoneAlertAgent)
     case hooks
+    case smart
+    case smartModel
+    case smartSent
     case general
     case waitingShortcut
     case about
@@ -29,8 +32,8 @@ enum SettingsRoute: Equatable {
     var depth: Int {
         switch self {
         case .root: 1
-        case .main, .phone, .hooks, .general, .about: 2
-        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut: 3
+        case .main, .phone, .hooks, .smart, .general, .about: 2
+        case .picker, .phonePairing, .phoneSubscription, .phoneAlerts, .waitingShortcut, .smartModel, .smartSent: 3
         case .clip: 4
         }
     }
@@ -47,10 +50,20 @@ extension RootRowKind {
         case .sounds: .main
         case .phone: .phone
         case .hooks: .hooks
+        case .smart: .smart
         case .general: .general
         case .about: .about
         }
     }
+}
+
+/// What the Smart Titles pages can ask for. The text fields are not actions: they edit drafts the model commits.
+enum SmartAction: Hashable {
+    case select(SmartProvider)
+    case pasteKey, removeKey, chooseCommand
+    case openModel, openSent
+    case sendTest
+    case chooseModel(String)
 }
 
 enum SettingsAction: Hashable {
@@ -58,13 +71,14 @@ enum SettingsAction: Hashable {
     case editSlot(SoundSlot), playSlot(SoundSlot), resetSlot(SoundSlot)
     case tab(PickerTab)
     case choose(SoundChoice), clipTone(String), chooseFile, deleteClip(String)
-    case librarySongs, libraryPlaylists, libraryPlaylist(String), libraryMore
+    case librarySongs, libraryPlaylists, libraryPlaylist(String)
     case librarySong(String), libraryAction(String)
     case submitSearch, searchResult(Int), openStore(String)
     case playDraft, saveDraft
     // The menu.
     case openPage(RootRowKind)
     case phone(PhoneSettingsAction)
+    case smart(SmartAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage
@@ -73,17 +87,18 @@ enum SettingsAction: Hashable {
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
-    /// and its second link (Disconnect, say) scroll with the songs, so `.libraryPlaylists` and
-    /// `.libraryAction` are rows.
+    /// scrolls with the songs, so `.libraryPlaylists` is a row. `.libraryAction` is a row too: its
+    /// blocked-state button sits inside the clipped list region (`PickerList`).
     var inList: Bool {
         switch self {
         case .openHooks, .choose, .clipTone, .chooseFile, .deleteClip,
-             .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .libraryAction, .searchResult:
+             .libraryPlaylists, .libraryPlaylist, .librarySong, .libraryAction, .searchResult,
+             .smart(.chooseModel):
             true
         case .open, .back, .toggleEnabled, .editSlot, .playSlot, .resetSlot, .tab,
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
-             .openPage, .phone, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             false
@@ -104,10 +119,13 @@ enum SettingsAction: Hashable {
     var isRow: Bool {
         switch self {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
-             .libraryPlaylists, .libraryPlaylist, .libraryMore, .librarySong, .searchResult,
-             .phone, .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
+             .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
+             .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             true
+        case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
+            false
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .confirmHookOff, .cancelHookOff, .repairHook:
@@ -119,6 +137,7 @@ enum SettingsAction: Hashable {
     var hasChevron: Bool {
         switch self {
         case .openPage, .editSlot, .libraryPlaylists, .libraryPlaylist, .openWaitingShortcut: true
+        case .smart(.openModel), .smart(.openSent): true
         case .phone(.setup), .phone(.subscription), .phone(.moments): true
         default: false
         }
@@ -128,7 +147,10 @@ enum SettingsAction: Hashable {
 enum SettingsLayout {
     /// The settings body under the notch for the short pages.
     static let compact: CGFloat = 216
-    static let root: CGFloat = compact + SettingsMetrics.playRowHeight
+    /// Six rows in three groups: the Smart Titles row made the root 40 pt taller.
+    static let root: CGFloat = compact + 2 * SettingsMetrics.playRowHeight
+    /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
+    static let smart: CGFloat = 384
     static let phonePairing: CGFloat = 256
     /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
@@ -146,6 +168,7 @@ enum SettingsLayout {
         case .root, nil: root
         case .hooks, .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
+        case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? Self.phoneConfigured : compact
         case .phonePairing, .phoneSubscription: phonePairing
         case .main, .picker, .clip: full

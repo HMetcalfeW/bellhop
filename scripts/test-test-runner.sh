@@ -22,7 +22,7 @@ cat > "$dir/scripts/test-hook.sh" <<'STUB'
 printf '%s\n' "${0##*/}" >> "$SCRIPT_CALLS"
 STUB
 chmod +x "$dir/bin/swift" "$dir/bin/python3" "$dir/scripts/test-hook.sh"
-for gate in release homebrew-cask relaunch gate worktree install-main queue-check test-runner; do
+for gate in release release-workflow homebrew-cask relaunch build gate worktree install-main test-runner; do
   cp "$dir/scripts/test-hook.sh" "$dir/scripts/test-$gate.sh"
 done
 
@@ -57,7 +57,7 @@ hook_calls() {
 
 run
 diff -u <(test_call; build_call) "$dir/swift.calls"
-diff -u <(hook_calls; printf 'test-%s.sh\n' release homebrew-cask relaunch gate worktree install-main queue-check test-runner) "$dir/script.calls"
+diff -u <(hook_calls; printf 'test-%s.sh\n' release release-workflow homebrew-cask relaunch build gate worktree install-main test-runner) "$dir/script.calls"
 
 run unit
 diff -u <(test_call) "$dir/swift.calls"

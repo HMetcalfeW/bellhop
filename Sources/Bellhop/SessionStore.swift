@@ -47,6 +47,9 @@ final class SessionStore {
 
     /// Called after a live event moves a session to a new phase.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
+    /// Called at the end of a live event (never during replay) with the session as it now stands and the
+    /// hook event's name. Smart text is the only user.
+    @ObservationIgnored var onLiveEvent: ((AgentSession, _ hookEvent: String) -> Void)?
     /// Called when a live (not replayed) event stores a session the store did not have. The first-run
     /// guide uses it to know a first session arrived.
     @ObservationIgnored var onAdd: ((AgentSession) -> Void)?
@@ -179,6 +182,14 @@ final class SessionStore {
         var started = false
         // Nil after fallback. Own-ID activity is then recorded on the provisional worker.
         var pending: [QueuedCodexEvent]?
+        /// Worker events that arrived after the fallback and could not be placed without the read.
+        /// They are applied when the read lands; the oldest go first when the list is full.
+        var deferred: [QueuedCodexEvent] = []
+
+        mutating func hold(_ event: QueuedCodexEvent) {
+            if deferred.count == Self.eventLimit { deferred.removeFirst() }
+            deferred.append(event)
+        }
     }
 
     private struct ProvisionalCodexWorker {
@@ -288,14 +299,14 @@ final class SessionStore {
         let home = codexHome
         let deliver = metadataDelivery
         metadataWork { [weak self] in
-            let meta = CodexRollout.inferredSubagent(path: path, sessionID: id, home: home)
+            let found = CodexRollout.classify(path: path, home: home)
             deliver { [weak self] in
-                self?.finishCodexRollout(id, token: token, inferred: meta)
+                self?.finishCodexRollout(id, token: token, observed: found)
             }
         }
     }
 
-    private func finishCodexRollout(_ id: String, token: UUID, inferred: CodexRollout.SubagentMeta?) {
+    private func finishCodexRollout(_ id: String, token: UUID, observed: CodexRollout.Classification) {
         codexRolloutJobs[id]?.remove(token)
         if codexRolloutJobs[id]?.isEmpty == true { codexRolloutJobs[id] = nil }
         defer {
@@ -304,6 +315,7 @@ final class SessionStore {
             finishSpoolReplayIfReady()
         }
         guard let batch = codexRolloutBatches[id], batch.token == token else { return }
+        let inferred = observed.subagent.flatMap { $0.belongs(to: id) ? $0 : nil }
         guard let first = batch.pending?.first else {
             codexRolloutBatches[id] = nil
             let provisional = codexProvisionalWorkers[id]
@@ -312,16 +324,51 @@ final class SessionStore {
             } else {
                 announceProvisionalCodexSession(id)
             }
+            replayDeferredCodexEvents(batch, id: id, observed: observed, inferred: inferred)
             return
         }
-        if let inferred {
-            applyEnvelope(first.envelope, source: first.source, inferred: inferred)
-        } else {
-            applyProvisionalCodexEvent(first, id: id, beginOwnID: batch.ownID)
-        }
+        applyClassifiedCodexEvent(first, id: id, observed: observed, inferred: inferred, ownID: batch.ownID)
         guard codexRolloutBatches[id]?.token == token,
               let pending = codexRolloutBatches.removeValue(forKey: id)?.pending else { return }
         for event in pending.dropFirst() { ingest(event.envelope, source: event.source) }
+    }
+
+    /// Applies an event from the batch's rollout once the read has said what that thread is.
+    private func applyClassifiedCodexEvent(_ event: QueuedCodexEvent, id: String, observed: CodexRollout.Classification,
+                                           inferred: CodexRollout.SubagentMeta?, ownID: Bool) {
+        if let inferred {
+            applyEnvelope(event.envelope, source: event.source, inferred: inferred)
+            return
+        }
+        let mainThread = !ownID && observed.isMainThread
+        guard observed.subagent != nil || mainThread, var fields = event.envelope["event"] as? [String: Any] else {
+            applyProvisionalCodexEvent(event, id: id, beginOwnID: ownID)
+            return
+        }
+        // Another host's worker never ends this one. A main thread under another UUID (a resumed or
+        // forked thread) is this session's own, so its end and interrupt apply.
+        if !mainThread, CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id) { return }
+        fields["transcript_path"] = nil
+        fields["agent_transcript_path"] = nil
+        var envelope = event.envelope
+        envelope["event"] = fields
+        applyEnvelope(envelope, source: event.source)
+    }
+
+    /// The read landed after the fallback: place the worker events held back meanwhile. Events from
+    /// another thread take their own read.
+    private func replayDeferredCodexEvents(_ batch: CodexRolloutBatch, id: String,
+                                           observed: CodexRollout.Classification, inferred: CodexRollout.SubagentMeta?) {
+        let thread = CodexRollout.rolloutThreadID(batch.path)
+        for event in batch.deferred {
+            let fields = event.envelope["event"] as? [String: Any] ?? [:]
+            let eventThread = CodexRollout.rolloutThreadID(CodexRollout.transcriptPath(in: fields))
+            if let thread, eventThread?.caseInsensitiveCompare(thread) == .orderedSame {
+                applyClassifiedCodexEvent(event, id: id, observed: observed, inferred: inferred, ownID: false)
+            } else {
+                ingest(event.envelope, source: event.source)
+            }
+        }
     }
 
     private func fallBackCodexRollout(_ id: String, token: UUID) {
@@ -344,6 +391,14 @@ final class SessionStore {
                                             fallbackToken: UUID? = nil) {
         let rolloutUnclassified = fallbackToken != nil
         let provisionalRoot = rolloutUnclassified && codexRolloutBatches[id]?.ownID == true
+        if let fallbackToken, codexRolloutBatches[id]?.token == fallbackToken,
+           let fields = event.envelope["event"] as? [String: Any], AgentSession.agentID(fields) == nil,
+           !codexSubagents.knows(id), codexProvisionalWorkers[id]?.detached != true,
+           CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id, lookupPending: true) {
+            // Another thread's event, unplaceable until the read lands (and dropped if it never does).
+            codexRolloutBatches[id]?.hold(event)
+            return
+        }
         guard beginOwnID || codexProvisionalWorkers[id] != nil else {
             applyEnvelope(event.envelope, source: event.source, rolloutUnclassified: rolloutUnclassified)
             return
@@ -418,6 +473,9 @@ final class SessionStore {
             }
             return
         }
+        if let legacy = host.takeLegacyCodexWorker(id) {
+            codexSubagents.adoptLegacyWorker(legacy, id: id, host: root, after: boundary)
+        }
         let replayRoot = inferred?.rootID ?? root
         let replayEnd = liveEndsDuringSpoolRecovery["codex"]?[replayRoot] ?? .distantPast
         // Build worker state from the bounded history against its real root's cutoff. Only the initial
@@ -476,6 +534,17 @@ final class SessionStore {
             if let accepted = ingestCodexSubagent(name, id: id, ev, at: ts, replay: replay,
                                                   inferred: inferred, snapshot: workerRun, envelope: envelope) {
                 if !replay, accepted { recordHookReceipt(envelope, fromWorker: true) }
+                return
+            }
+            if !rolloutUnclassified, var session = sessions[id],
+               let accepted = session.applyLegacyCodexWorker(name, ev, at: ts) {
+                guard ts > (codexWorkerCutoffs[id] ?? .distantPast) else { return }
+                let old = sessions[id]?.phase ?? .idle
+                sessions[id] = session
+                if !replay, accepted {
+                    recordHookReceipt(envelope, fromWorker: true)
+                    if old != session.phase, !restored.contains(id) { onTransition?(session, old) }
+                }
                 return
             }
             if CodexRollout.blocksUnclassifiedRootEvent(ev, sessionID: id, lookupPending: rolloutUnclassified) { return }
@@ -551,6 +620,7 @@ final class SessionStore {
 
         Self.applyHookIdentity(envelope, to: &s)
         s.apply(name, ev, at: ts)
+        if replay, name == "Stop", AgentSession.agentID(ev) == nil { s.holdRestoredMainShells(stoppedAt: ts, now: clock()) }
         let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
         if s.agent == "codex" {
             updateCodexSubagents(&s, among: codexRoots.union([id]), at: ts)
@@ -596,6 +666,38 @@ final class SessionStore {
         if !replay, !recoveredAttention, old != s.phase { onTransition?(s, old) }
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
+        if !replay { onLiveEvent?(s, name) }
+    }
+
+    // MARK: Smart text
+
+    /// An empty title means none. Ignored for a session that is gone.
+    func setSmartTitle(_ title: String?, for id: String) {
+        guard var s = sessions[id] else { return }
+        let new = title.flatMap { $0.isEmpty ? nil : $0 }
+        guard s.smartTitle != new else { return }
+        s.smartTitle = new
+        sessions[id] = s
+    }
+
+    /// Applies only while the session's attention still equals `matching`.
+    func setAttentionSummary(_ text: String, for id: String, matching: Attention) {
+        guard var s = sessions[id], s.setAttentionSummary(text, matching: matching) else { return }
+        sessions[id] = s
+    }
+
+    /// Applies only while the session is finished and its last message still equals `matching`.
+    func setTurnSummary(_ text: String, for id: String, matching: LastMessageTail) {
+        guard var s = sessions[id], s.setTurnSummary(text, matching: matching) else { return }
+        sessions[id] = s
+    }
+
+    /// Every session goes back to the agent's own text.
+    func clearSmartText() {
+        for (id, var s) in sessions {
+            s.clearSmartText()
+            sessions[id] = s
+        }
     }
 
     private static func applyHookIdentity(_ envelope: [String: Any], to session: inout AgentSession,
@@ -719,6 +821,7 @@ final class SessionStore {
                                provisional: provisional)
         }
         guard time > boundary else { return false }
+        if let root { adoptLegacyCodexWorker(childID, under: root, after: boundary) }
         // A legacy hook may have surfaced this worker as a session before its first child event.
         if sessions[childID]?.agent == "codex", meta != nil || explicitID == childID {
             removeSession(childID, deleteSpool: false)
@@ -731,6 +834,12 @@ final class SessionStore {
             readCodexChildMetadata(childID, path: path, at: time, retry: name == "SubagentStart" && !replay)
         }
         return accepted
+    }
+
+    private func adoptLegacyCodexWorker(_ id: String, under root: String, after cutoff: Date) {
+        guard var host = sessions[root], let legacy = host.takeLegacyCodexWorker(id) else { return }
+        sessions[root] = host
+        codexSubagents.adoptLegacyWorker(legacy, id: id, host: root, after: cutoff)
     }
 
     private func recordDetachedCodexWorker(_ provisional: ProvisionalCodexWorker, activity: ProvisionalCodexWorker.Activity,
@@ -874,6 +983,13 @@ final class SessionStore {
     private func updateCodexSubagents(_ session: inout AgentSession, among roots: Set<String>, at time: Date) {
         let boundary = codexWorkerCutoffs[session.id] ?? .distantPast
         let children = codexSubagents.children(of: session.id, among: roots, after: boundary)
+        // A verified worker whose later read failed was filed by its path. Its requests follow it
+        // into the verified model; the path-only row is dropped below.
+        for child in children {
+            guard let legacy = session.takeLegacyCodexWorker(child.id) else { continue }
+            codexSubagents.adoptLegacyWorker(legacy, id: child.id, host: session.id,
+                                             after: max(boundary, codexWorkerCutoffs[child.id] ?? .distantPast))
+        }
         let requests = codexSubagents.requests(for: children,
                                               since: codexRequestCutoffs[session.id] ?? .distantPast,
                                               after: boundary, asOf: approvalObservedAt)
@@ -1377,9 +1493,10 @@ final class SessionStore {
     }
 
     /// Forget sessions whose process has gone away without a SessionEnd, drop background
-    /// shells whose process is gone, then expire silent subagents. `descendants` lists the command lines under a pid.
+    /// shells whose process is gone, find ones no hook announced, then expire silent subagents
+    /// and stale shell holds. `descendants` lists the processes under a pid.
     func prune(now: Date = Date(), alive: (Int32) -> Bool = Liveness.processExists,
-               descendants: (Int32) -> [String] = ProcessTree.descendantCommands) {
+               descendants: (Int32) -> [ProcessTree.Descendant] = ProcessTree.descendantProcesses) {
         approvalObservedAt = now
         endedSessions = endedSessions.filter { now.timeIntervalSince($0.value.at) <= Liveness.idleExpiry }
         codexProvisionalWorkers = codexProvisionalWorkers.filter {
@@ -1396,21 +1513,7 @@ final class SessionStore {
             && Liveness.isGone(s, restored: restored.contains(id), now: now, alive: alive) {
             remove(id)
         }
-        for (id, s) in sessions {
-            guard s.agent == "claude", s.pid > 0, !s.shells.isEmpty else {
-                shellMisses[id] = nil
-                continue
-            }
-            // A command queued behind a permission prompt has no process yet: hold every shell
-            // while the session waits on the human.
-            if s.phase == .attention {
-                shellMisses[id] = nil
-                continue
-            }
-            let result = ShellLiveness.step(shells: s.shells, misses: shellMisses[id] ?? [:], commands: descendants(s.pid))
-            shellMisses[id] = result.misses.isEmpty ? nil : result.misses
-            if result.shells != s.shells { sessions[id]?.shells = result.shells }
-        }
+        for (id, s) in sessions { checkShells(id, s, now: now, descendants: descendants) }
         expireSubagents(now: now)
         let waiting = sessions.values.lazy.filter { $0.agent == "codex" }.reduce(into: Set<String>()) { waiting, root in
             let start = codexRequestCutoffs[root.id] ?? .distantPast
@@ -1427,13 +1530,76 @@ final class SessionStore {
             if row.possiblyStaleApproval != inactive { sessions[id]?.possiblyStaleDetachedApproval = inactive }
         }
         syncCodexSubagents(at: now)
+        expireShellHolds(now: now)
+    }
+
+    /// Drops shells whose process is gone and, once the main thread's turn has ended, adds Claude
+    /// command shells still running under the session that no hook announced (Bellhop restarted,
+    /// or missed the launch). Such a shell is the subagent's when exactly one could own it, else the
+    /// main thread's (it is listed, never holds). A stopped subagent's held shell that ends is kept
+    /// as ended for `AgentSession.resumeGrace`: the subagent usually resumes on the news. The last
+    /// hold ending is a finished moment, like `SubagentStop`; finding a shell is silent.
+    private func checkShells(_ id: String, _ s: AgentSession, now: Date,
+                             descendants: (Int32) -> [ProcessTree.Descendant]) {
+        // The main turn ended, or a restart left only a subagent's events to go on.
+        let discovering = s.basePhase == .yourTurn || (s.basePhase == .idle && s.runningSubagentCount > 0)
+        let live = s.shells.filter { $0.endedAt == nil }
+        // A command queued behind a permission prompt has no process yet: hold every shell
+        // while the session waits on the human.
+        guard s.agent == "claude", s.pid > 0, !live.isEmpty || discovering, s.phase != .attention else {
+            shellMisses[id] = nil
+            return
+        }
+        let processes = descendants(s.pid)
+        let result = ShellLiveness.step(shells: live, misses: shellMisses[id] ?? [:], commands: processes.map(\.command))
+        shellMisses[id] = result.misses.isEmpty ? nil : result.misses
+        let kept = Set(result.shells.map(\.id))
+        let running = Set(s.subagents.filter(\.holds).map(\.id))
+        // Only announced background work makes its subagent resume; a found shell may have been foreground.
+        let ended = live.filter { shell in
+            guard !kept.contains(shell.id), shell.holds, !shell.discovered else { return false }
+            // The main thread's own shell: Claude Code wakes the model when it exits. A restored
+            // session has no turn to wait for.
+            guard let agent = shell.agentID else { return !restored.contains(id) }
+            return !running.contains(agent)
+        }.map { shell -> BackgroundShell in
+            var shell = shell
+            shell.endedAt = now
+            return shell
+        }
+        let found = discovering ? ShellLiveness.discover(processes, known: result.shells, owners: s.shellOwners,
+                                                         foreground: s.foregroundCommands, now: now,
+                                                         within: AgentSession.shellHoldLimit) : []
+        guard result.shells.count != live.count || !found.isEmpty, var next = sessions[id] else { return }
+        next.setShells(s.shells.filter { $0.endedAt != nil } + ended + result.shells + found, at: now)
+        sessions[id] = next
+        if found.isEmpty { finished(id, from: s.phase, to: next) }
+    }
+
+    /// A live phase change that the housekeeping tick made: the last hold ended, so it is a your-turn
+    /// moment like `SubagentStop`. A restored session never sounds.
+    private func finished(_ id: String, from old: Phase, to session: AgentSession) {
+        guard old == .working, session.phase != .working, !restored.contains(id) else { return }
+        onTransition?(session, old)
+    }
+
+    /// A shell that has held a session for `shellHoldLimit` stops holding it, and an ended shell whose
+    /// subagent did not resume within `resumeGrace` is forgotten. When that ends the last hold it is
+    /// the turn's finished moment, once.
+    private func expireShellHolds(now: Date) {
+        for (id, s) in sessions where s.shells.contains(where: \.holds) {
+            var next = s
+            guard next.expireShellHolds(now: now) else { continue }
+            sessions[id] = next
+            finished(id, from: s.phase, to: next)
+        }
     }
 
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
     /// This is housekeeping, not a your-turn moment: it is late by up to the expiry, so it neither
     /// sounds nor peeks.
     private func expireSubagents(now: Date) {
-        for (id, s) in sessions where s.agent != "codex" && !s.subagents.isEmpty {
+        for (id, s) in sessions where !s.subagents.isEmpty {
             var next = s
             guard next.expireSubagents(now: now) else { continue }
             sessions[id] = next

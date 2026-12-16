@@ -15,13 +15,24 @@ package struct CodexWorkerAttention {
 
     init() {}
 
+    package static func legacyThreadKey(for path: String?) -> String? {
+        guard let path, CodexRollout.rolloutThreadID(path) != nil else { return nil }
+        return AttentionTool.digest(["transcript_path": path])
+    }
+
+    package static func legacyThread(in event: [String: Any]) -> String? {
+        guard (event["agent_id"] as? String ?? "").isEmpty else { return nil }
+        return legacyThreadKey(for: CodexRollout.transcriptPath(in: event))
+    }
+
     mutating func record(_ name: String, event: [String: Any], at time: Date) {
         switch name {
         case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
             let tool = AttentionTool(event, isRequest: name == "PermissionRequest")
             let blocking = tool.name == "AskUserQuestion" || tool.name == "ExitPlanMode"
             let attention: WorkerAttentionKind? = blocking ? .blocking : (tool.isRequest ? .permission : nil)
-            _ = requests.apply(name, tool: tool, attention: attention, from: nil, at: time)
+            _ = requests.apply(name, tool: tool, attention: attention, from: nil,
+                               thread: Self.legacyThread(in: event), at: time)
         case "UserPromptSubmit":
             requests.clearRequests(from: nil, at: time)
         default:
@@ -32,7 +43,7 @@ package struct CodexWorkerAttention {
     package func restore<Content>(into requests: inout ToolAttentionRequests<Content>, after cutoff: Date,
                                   latestTool: AttentionTool?, present: (AttentionTool, Bool) -> Content) {
         let visibleTool = latestTool.flatMap { toolWithDetails(from: $0, after: cutoff) }
-        requests.restoreWorker(self.requests, after: cutoff) { tool in
+        requests.restoreWorker(self.requests, after: cutoff) { tool, _ in
             present(tool, tool == visibleTool)
         }
     }

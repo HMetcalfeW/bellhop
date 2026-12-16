@@ -14,22 +14,32 @@ enum RowText {
         /// `text` is a machine string (a file, a command): mono 11.
         var mono = false
         var style: Style = .normal
+        /// `text` is a model's summary of what the agent asked; the agent's own words stay in the tooltip.
+        var summarized = false
+        /// The agent's own words for a summarized line: the tooltip and VoiceOver keep them.
+        var original: String?
     }
 
     static func activity(_ s: AgentSession) -> Activity {
         switch s.phase {
         case .attention:
             let a = s.attention ?? Attention(kind: .input, title: "Waiting for you")
-            var text = a.kind == .question ? (a.detail ?? a.title) : a.title
+            let agentText = a.kind == .question ? (a.detail ?? a.title) : a.title
+            // Only a question or an input request is ever paraphrased: never a permission or a plan.
+            let summary = a.kind == .question || a.kind == .input ? s.attentionSummary : nil
+            var prefix = ""
             if let id = s.attentionFrom, let sub = s.subagents.first(where: { $0.id == id }) {
                 let label = s.agent == CodexHistory.agent ? sub.displayLabel : sub.type
-                if !label.isEmpty { text = "\(label) asks: \(text)" }
+                if !label.isEmpty { prefix = "\(label) asks: " }
             }
-            return Activity(text: text, style: .strong)
+            return Activity(text: prefix + (summary ?? agentText), style: .strong, summarized: summary != nil,
+                            original: summary == nil ? nil : prefix + agentText)
         case .working:
             return working(s)
         case .yourTurn:
-            return Activity(text: s.lastMessage.map(firstSentence) ?? "Finished. Your turn.")
+            let agentText = s.lastMessage.map(firstSentence) ?? "Finished. Your turn."
+            if let summary = s.turnSummary { return Activity(text: summary, summarized: true, original: agentText) }
+            return Activity(text: agentText)
         case .idle:
             return Activity(text: "Waiting for your first prompt", style: .dim)
         case .error:
@@ -102,7 +112,8 @@ enum RowText {
         let agents = newestFirst(listed, since: \.startedAt).map {
             ChildItem(id: "a:" + $0.id, kind: .agent, label: agentLabel($0), since: $0.startedAt)
         }
-        let shells = newestFirst(s.shells, since: \.startedAt).map {
+        // An ended shell only waits for its subagent to resume (`BackgroundShell.endedAt`); it is not running.
+        let shells = newestFirst(s.shells.filter { $0.endedAt == nil }, since: \.startedAt).map {
             ChildItem(id: "s:" + $0.id, kind: .shell, label: truncateMiddle($0.command, limit: shellLimit), since: $0.startedAt)
         }
         let all = agents + shells

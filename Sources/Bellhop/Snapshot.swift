@@ -26,6 +26,7 @@ enum Snapshot {
         fileprivate var usage: UsageDemo? = nil
         var setup: SetupDemo? = nil
         fileprivate var newTaskUsage: UsageDemo = .fresh
+        var newTaskState: NewTaskDemo = .codexDefault
         var tree: AgentTreeDisclosure? = nil
         var referenceDate: Date? = nil
         var notices: [StatusNotice] = []
@@ -57,6 +58,7 @@ enum Snapshot {
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
+            let smart = demoSmartStore()
             var shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
                 Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
@@ -74,6 +76,7 @@ enum Snapshot {
                 Shot(name: "6-collapsed-quiet", store: demoQuietStore(), history: history, mode: .collapsed),
                 Shot(name: "3-expanded-frozen-question", store: full, history: recent, mode: .expanded, hover: .jump("d2"), freezeBeforeQuestion: true),
                 Shot(name: "7-expanded-working-only", store: working, history: noHistory, mode: .expanded),
+                Shot(name: "7-expanded-background-work", store: demoBackgroundWork(), history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
                 Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
@@ -107,6 +110,9 @@ enum Snapshot {
                      notices: [.restartAfterDifferentVersion]),
                 Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
                      notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
+                Shot(name: "17-expanded-smart-titles", store: smart, history: noHistory, mode: .expanded),
+                Shot(name: "17-peek-smart-summary", store: smart, history: noHistory, mode: .peek, peek: "m2"),
+                Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
             ]
             shots += newTaskShots(store: full, history: history)
             shots += agentTreeShots(store: agentTree, waitingStore: waitingTree,
@@ -136,7 +142,7 @@ enum Snapshot {
                 }
                 if shot.newTask {
                     ui.newTaskOpen = true
-                    ui.newTaskModel = .demo()
+                    ui.newTaskModel = .demo(shot.newTaskState)
                     ui.taskUsage = demoUsage(shot.newTaskUsage, now: referenceDate)
                 }
                 if let settings = shot.settings {
@@ -294,7 +300,10 @@ enum Snapshot {
                  recovery: .tabUnavailable, newTask: true),
             Shot(name: "13-new-task-claude-off", store: store, history: history, mode: .expanded, newTask: true,
                  newTaskUsage: .codexOnly),
-        ]
+        ] + NewTaskDemo.allCases.filter { $0 != .codexDefault }.map {
+            Shot(name: $0.fileName, store: store, history: history, mode: .expanded, hover: $0.hover, newTask: true,
+                 newTaskState: $0)
+        }
     }
 
     static func agentTreeShots(store: SessionStore, waitingStore: SessionStore,
@@ -439,6 +448,69 @@ enum Snapshot {
         return store
     }
 
+    /// Background work after the turn ended: a subagent's own test run and a main-thread CI watch hold
+    /// their rows at working; a main-thread dev server held for `AgentSession.mainShellHold` and then
+    /// only lists its command.
+    static func demoBackgroundWork() -> SessionStore {
+        let store = inlineStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let now = Date().timeIntervalSince1970
+        let pids = ["b1": 41001, "b2": 41002, "b3": 41003]
+        let folders = ["b1": "drydock", "b2": "site", "b3": "docs"]
+        func send(_ id: String, _ event: [String: Any], ago: Double) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = "\(projects)/\(folders[id] ?? "site")"
+            // A pid: the process check can see these shells end, so they may hold the row.
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "pid": pids[id] ?? 0], replay: true)
+        }
+        send("b1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Strip the PR scripts",
+                    "model": "claude-opus-5-5"], ago: 50 * 60)
+        send("b1", ["hook_event_name": "UserPromptSubmit", "prompt": "build WP1 in the background"], ago: 45 * 60)
+        send("b1", ["hook_event_name": "PreToolUse", "tool_name": "Agent",
+                    "tool_input": ["subagent_type": "builder", "description": "WP1: strip scripts", "run_in_background": true]],
+             ago: 44 * 60 + 1)
+        send("b1", ["hook_event_name": "SubagentStart", "agent_id": "w1", "agent_type": "builder"], ago: 44 * 60)
+        send("b1", ["hook_event_name": "Stop", "last_assistant_message": "WP1 is running in the background.",
+                    "background_tasks": [["id": "w1", "type": "subagent", "agent_type": "builder", "description": "WP1: strip scripts"]]],
+             ago: 44 * 60 - 5)
+        send("b1", ["hook_event_name": "PreToolUse", "agent_id": "w1", "agent_type": "builder", "tool_name": "Bash",
+                    "tool_use_id": "g1", "tool_input": ["command": "go test -race ./hack/...", "run_in_background": true]], ago: 6 * 60)
+        send("b1", ["hook_event_name": "SubagentStop", "agent_id": "w1", "agent_type": "builder"], ago: 6 * 60 - 3)
+
+        send("b2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Landing page hero animation",
+                    "model": "claude-sonnet-5-5"], ago: 15 * 60)
+        send("b2", ["hook_event_name": "UserPromptSubmit", "prompt": "push it and watch CI"], ago: 14 * 60)
+        send("b2", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "ci1",
+                    "tool_input": ["command": "gh run watch 4821 --exit-status", "run_in_background": true]], ago: 3 * 60)
+        send("b2", ["hook_event_name": "Stop", "last_assistant_message": "Pushed. Watching the CI run.",
+                    "background_tasks": [["id": "bx1", "type": "shell", "command": "gh run watch 4821 --exit-status"]]], ago: 2 * 60)
+
+        send("b3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Docs site preview",
+                    "model": "claude-sonnet-5-5"], ago: 40 * 60)
+        send("b3", ["hook_event_name": "UserPromptSubmit", "prompt": "serve the docs"], ago: 35 * 60)
+        send("b3", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "dev1",
+                    "tool_input": ["command": "npm run dev", "run_in_background": true]], ago: 34 * 60)
+        send("b3", ["hook_event_name": "Stop", "last_assistant_message": "The dev server is running on :5173.",
+                    "background_tasks": [["id": "bx2", "type": "shell", "command": "npm run dev"]]], ago: 20 * 60)
+        // The dev server still runs but outlasted its hold; the tick that sees that is the housekeeping one.
+        let commands = [41001: "go test -race ./hack/...", 41002: "gh run watch 4821 --exit-status", 41003: "npm run dev"]
+        // Checked the second after its hold ran out, so its row dates "your turn" from then.
+        let ran = Date(timeIntervalSince1970: now - 20 * 60).addingTimeInterval(AgentSession.mainShellHold + 1)
+        store.prune(now: ran, alive: { _ in true }, descendants: { pid in
+            commands[Int(pid)].map {
+                [ProcessTree.Descendant(pid: pid + 100, command: demoShellWrapper($0),
+                                        started: ran.addingTimeInterval(-40 * 60))]
+            } ?? []
+        })
+        return store
+    }
+
+    /// The argv Claude Code runs a Bash command under, as `ShellLiveness.claudeScript` reads it.
+    private static func demoShellWrapper(_ command: String) -> String {
+        "/bin/zsh -c source /Users/demo/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && eval '\(command)' < /dev/null"
+    }
+
     /// Three sessions in long, similar folders: the label keeps each one's first component and the basename.
     static func demoLongFolders() -> SessionStore {
         let store = inlineStore()
@@ -555,6 +627,50 @@ enum Snapshot {
         return store
     }
 
+    /// Smart titles and a summary, as the classifier would have set them. `m1` and `m3` have no
+    /// title from the agent; `m2` has a two-question ask with a summary over the agent's own words;
+    /// `m4` has a smart title that fills the column.
+    static func demoSmartStore() -> SessionStore {
+        let store = inlineStore()
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = projects
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv], replay: true)
+        }
+        send("m1", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 14 * 60)
+        send("m1", ["hook_event_name": "UserPromptSubmit",
+                    "prompt": "the island takes a moment to open when I hover, make it feel native"], ago: 12 * 60)
+        send("m1", ["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                    "tool_input": ["file_path": "\(projects)/bellhop/Sources/Bellhop/IslandController.swift"]], ago: 20)
+        send("m2", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-sonnet-5-5"], ago: 11 * 60)
+        send("m2", ["hook_event_name": "UserPromptSubmit", "prompt": "set up the Codex hooks for the installer"], ago: 10 * 60)
+        send("m2", ["hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+                    "tool_input": ["questions": [
+                        ["question": "Before I touch the installer: should the Codex hooks be installed globally in the home folder or only for this project, and should I back up the existing hooks file first?",
+                         "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]],
+                        ["question": "Keep the existing user hooks when the file already has some?"],
+                    ]]], ago: 75)
+        send("m3", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 13 * 60)
+        send("m3", ["hook_event_name": "UserPromptSubmit", "prompt": "the history parser test fails every few runs"], ago: 12 * 60)
+        send("m3", ["hook_event_name": "Stop", "last_assistant_message": "Fixed: the parser now skips the line cut at a chunk edge. All 42 tests pass."],
+             ago: 240)
+        send("m4", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-sonnet-5-5"], ago: 9 * 60)
+        send("m4", ["hook_event_name": "UserPromptSubmit", "prompt": "make the Codex hook installer keep my hooks"], ago: 8 * 60)
+        send("m4", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": ["command": "swift test"]], ago: 15)
+        store.setSmartTitle("Speed up the island opening on hover", for: "m1")
+        store.setSmartTitle("Codex hook installer setup", for: "m2")
+        if let attention = store.sessions["m2"]?.attention {
+            store.setAttentionSummary("Install Codex hooks globally or per project, back up first, and keep existing hooks?",
+                                      for: "m2", matching: attention)
+        }
+        store.setSmartTitle("Fix flaky history parser test", for: "m3")
+        store.setSmartTitle(longTitle, for: "m4")
+        return store
+    }
+
     static func demoLongHistory() -> [HistoryEntry] {
         let projects = demoRoot.appendingPathComponent("Projects").path
         func e(_ n: Int, _ proj: String, _ title: String, ago: TimeInterval) -> HistoryEntry {
@@ -617,6 +733,9 @@ extension Snapshot {
         for shot in PhoneSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
+        for shot in SmartSettingsDemoState.allCases {
+            writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
+        }
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
     }
 
@@ -638,6 +757,85 @@ extension Snapshot {
         .environment(\.colorScheme, .dark)
         .environment(\.bellhopSnapshot, true)
         write(view, url)
+    }
+}
+
+/// The Smart Titles pages and the root row, with fixed state: nothing is read from this Mac and nothing is sent.
+enum SmartSettingsDemoState: String, CaseIterable {
+    case off, needsKey = "needs-key", ready, tested, rejected, command, commandMissing = "command-missing"
+    case commandTestFailed = "command-test-failed"
+    case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
+    case modelNotFound = "model-not-found"
+    case rootReady = "root-ready", rootRejected = "root-rejected"
+
+    var fileName: String {
+        switch self {
+        case .rootReady, .rootRejected: "settings-\(rawValue.replacingOccurrences(of: "root-", with: "root-smart-"))"
+        default: "settings-smart-\(rawValue)"
+        }
+    }
+
+    var route: SettingsRoute {
+        switch self {
+        case .model, .modelList, .modelListFailed, .modelBadID, .modelNotFound: .smartModel
+        case .sent: .smartSent
+        case .rootReady, .rootRejected: .root
+        default: .smart
+        }
+    }
+
+    var hover: SettingsAction? {
+        switch self {
+        case .ready: .smart(.select(.claudeAPI))
+        case .modelList: .smart(.chooseModel("claude-opus-4-1-20250805"))
+        case .rootReady: .openPage(.smart)
+        default: nil
+        }
+    }
+
+    var state: SmartSettingsState {
+        var s = SmartSettingsState()
+        let key = SmartKeyStatus.stored(hint: "4Fq9")
+        switch self {
+        case .off: break
+        case .needsKey: s.provider = .claudeAPI
+        case .ready, .rootReady, .model, .modelList, .modelListFailed, .modelBadID:
+            s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 37
+        case .tested:
+            s.provider = .claudeAPI; s.keyStatus = key; s.requestsToday = 38
+            s.test = .passed(title: "Speed up island hover", seconds: 0.8)
+        case .rejected, .rootRejected:
+            s.provider = .claudeAPI; s.keyStatus = key; s.problem = .keyRejected; s.requestsToday = 12
+        case .command:
+            s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer"); s.commandModel = "haiku"
+            s.requestsToday = 9
+        case .commandMissing:
+            s.provider = .command; s.commandStatus = .notFound(fileName: "title-writer")
+        case .commandTestFailed:
+            s.provider = .command; s.commandStatus = .chosen(fileName: "title-writer"); s.requestsToday = 3
+            s.test = .failed(reason: SmartCopy.reason(for: .commandFailed, timeout: 20))
+        case .modelNotFound:
+            s.provider = .claudeAPI; s.keyStatus = key; s.model = "claude-opus-9-9"; s.problem = .modelNotFound
+            s.requestsToday = 4
+        case .sent: break
+        }
+        switch self {
+        case .modelList:
+            s.modelList = .loaded([
+                ClaudeModel(id: "claude-opus-4-1-20250805", name: "Claude Opus 4.1", created: Date(timeIntervalSince1970: 1_754_000_000)),
+                ClaudeModel(id: "claude-3-7-sonnet-20250219", name: "Claude Sonnet 3.7", created: Date(timeIntervalSince1970: 1_740_000_000)),
+            ] + SmartModels.builtIn.map { ClaudeModel(id: $0.id, name: $0.name, created: Date(timeIntervalSince1970: 1_760_000_000)) })
+        case .modelListFailed: s.modelList = .failed
+        default: break
+        }
+        return s
+    }
+
+    @MainActor
+    func makeModel() -> SettingsModel {
+        let smart = SmartSettingsModel(state: state)
+        if self == .modelBadID { smart.setModelIDText("opus 4"); smart.commitDrafts() }
+        return SettingsModel.demo(route: route, smart: smart)
     }
 }
 

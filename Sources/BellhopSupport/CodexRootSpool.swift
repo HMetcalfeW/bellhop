@@ -19,8 +19,16 @@ public enum CodexRootSpool {
         guard envelope["agent"] as? String == "codex",
               let event = envelope["event"] as? [String: Any],
               let time = CodexSpool.timestamp(envelope) else { return nil }
-        if event["hook_event_name"] as? String == "Interrupt" { return time }
+        let name = event["hook_event_name"] as? String
+        if name == "Interrupt" || (name == "StopFailure" && !isOtherThreadFailure(event)) { return time }
         return persistedCutoff(in: envelope, key: interruptKey, at: time)
+    }
+
+    private static func isOtherThreadFailure(_ event: [String: Any]) -> Bool {
+        guard event["hook_event_name"] as? String == "StopFailure",
+              let session = event["session_id"] as? String,
+              let thread = CodexRollout.rolloutThreadID(CodexRollout.transcriptPath(in: event)) else { return false }
+        return thread.caseInsensitiveCompare(session) != .orderedSame
     }
 
     private static func persistedCutoff(in envelope: [String: Any], key: String, at time: Date) -> Date? {
@@ -34,7 +42,8 @@ public enum CodexRootSpool {
     public static func save(_ envelope: [String: Any], at file: URL, wait: Duration = .milliseconds(25)) throws {
         guard let time = CodexSpool.timestamp(envelope), let event = envelope["event"] as? [String: Any],
               let session = event["session_id"] as? String,
-              !CodexRollout.blocksUnclassifiedRootEvent(event, sessionID: session) else { return }
+              !CodexRollout.blocksUnclassifiedRootEvent(event, sessionID: session),
+              !isOtherThreadFailure(event) else { return }
         try CodexSpool.withLock(for: file, wait: wait) {
             let id = file.deletingPathExtension().lastPathComponent
             let ends = CodexSpoolEnds(in: file.deletingLastPathComponent(), id: id, worker: false)

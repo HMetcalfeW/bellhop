@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 // 2026-12-05 13:51:06 local time, give or take: the creation time inside this id.
 private let threadB = "01a2478b-af54-78d1-930f-225066fef282"
@@ -140,7 +141,7 @@ private func uuid7(at date: Date) -> String {
     }
 
     @Test func aClosedThreadNeverFocusesAnotherThreadsTUI() {
-        // The reviewer's case: a Recent thread that is closed, and a live TUI in the same directory
+        // A Recent thread that is closed, and a live TUI in the same directory
         // that started before the thread (it is on a different thread). Resume, do not focus.
         let other = tui(40, start: -3600)
         #expect(proofTerminal(threadID: threadB, from: [other]) == nil)

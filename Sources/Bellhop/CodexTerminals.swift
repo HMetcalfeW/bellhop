@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Darwin
 import Foundation
 
@@ -410,7 +411,7 @@ enum CodexTerminals {
         let table = ProcessTree.kernelProcesses()
         guard !table.isEmpty else { return nil }
         return table.compactMap { info in
-            guard commName(info) == "codex" else { return nil }
+            guard ProcessTree.name(of: info) == "codex" else { return nil }
             let pid = info.kp_proc.p_pid
             let start = info.kp_proc.p_starttime
             let started = Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000)
@@ -419,13 +420,6 @@ enum CodexTerminals {
             }
             return Proc(pid: pid, tty: tty, started: started, argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
                         openFiles: ProcessTree.openFilePaths(of: pid))
-        }
-    }
-
-    private static func commName(_ info: kinfo_proc) -> String {
-        var comm = info.kp_proc.p_comm
-        return withUnsafePointer(to: &comm) {
-            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { String(cString: $0) }
         }
     }
 

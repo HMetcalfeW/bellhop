@@ -68,7 +68,7 @@ struct ToolCase: CustomTestStringConvertible, Sendable {
     var testDescription: String { "\(tool) \(json)" }
 }
 
-// MARK: - Rules 1 to 4
+// MARK: - Gate
 
 struct ApprovalGateTests {
     @Test("an Edit inside the project, away, approval on, is eligible and shows the whole change")
@@ -489,7 +489,7 @@ struct ApprovalGateTests {
     }
 }
 
-// MARK: - Detail size and secrets (rule 8)
+// MARK: - Detail size and secrets
 
 struct ApprovalDetailTests {
     private func write(bytes: Int) -> Eligibility {
@@ -519,6 +519,22 @@ struct ApprovalDetailTests {
         #expect(big - small == 40 - "Fix the build".count)  // the title is cut to 40
     }
 
+    @Test("the size check is the length of the request detail that would really be sealed")
+    func sizeIsTheRealPlaintext() throws {
+        let req = request("Write", ["file_path": "a.txt", "content": "x"], title: "Fix the build")
+        let detail = RequestDetail(
+            rid: Base64URL.encode(Data(repeating: 7, count: 16)), sid: req.sessionId, agent: req.agent,
+            title: req.title, place: "proj", tool: req.toolName, cat: ApprovalCategory.edit.rawValue, show: "x",
+            digest: String(repeating: "f", count: 64), exp: 1_800_000_000)
+        #expect(ApprovalPolicy.detailBytes(.edit, "x", req, folder: "proj") == (try detail.plaintext()).count)
+    }
+
+    @Test("a request whose detail cannot be sealed has no size, so it is never eligible")
+    func overTheLimitHasNoSize() {
+        let huge = String(repeating: "x", count: RequestDetail.maxPlaintext)
+        #expect(ApprovalPolicy.detailBytes(.edit, huge, request("Write", nil), folder: "proj") == .max)
+    }
+
     @Test("a redaction hit in what would be sent makes the request Mac-only")
     func secretInShow() {
         let key = "sk-" + String(repeating: "a1b2", count: 6)
@@ -534,7 +550,7 @@ struct ApprovalDetailTests {
     }
 }
 
-// MARK: - Project containment and protected paths (rules 5 and 6)
+// MARK: - Project containment and protected paths
 
 struct ApprovalPathTests {
     @Test("paths inside the project are eligible", arguments: [
@@ -784,7 +800,7 @@ struct ApprovalPathTests {
     }
 }
 
-// MARK: - Shell is never remote (rule 7)
+// MARK: - Shell is never remote
 
 struct ShellNotRemoteTests {
     static let tools = [
@@ -917,7 +933,7 @@ struct ApprovalPolicyConfigMappingTests {
     }
 }
 
-// MARK: - Rate limits (rule 9 and the alert limits)
+// MARK: - Rate limits (approval and alert limits)
 
 private final class PolicyTestClock: RelayClock {
     var uptime: TimeInterval = 5_000

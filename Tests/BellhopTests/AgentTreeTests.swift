@@ -715,6 +715,24 @@ import Testing
         return store
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func smartWorkerPeekKeepsTheOriginalQuestionInAccessibility(stale: Bool) async throws {
+        let store = try retainedApprovalFixture(restored: false)
+        let question = try #require(store.sessions["tree"]?.attention)
+        store.setAttentionSummary("Choose a database", for: "tree", matching: question)
+        if stale {
+            store.prune(now: Self.referenceDate.addingTimeInterval(AgentSession.subagentExpiry + 4), alive: { _ in true })
+        }
+
+        let rig = try Rig(hosted: true, accessibilityFixture: true, fixture: store, peekID: "tree")
+        try await rig.waitForUpdate { rig.frame(.jump("tree")) != nil }
+        let hosted = try #require(rig.window?.contentView)
+        hosted.layoutSubtreeIfNeeded()
+        let values = accessibilityElements(in: hosted).compactMap(\.value)
+        let original = try #require(values.first { $0.contains("Which database?") })
+        #expect(original.contains("Possibly stale") == stale)
+    }
+
     private func longOutline() async throws -> (Rig, IslandTarget, CGRect) {
         let rig = try Rig(hosted: true, depth: 30)
         let c = rig.controller

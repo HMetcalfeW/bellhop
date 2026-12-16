@@ -66,6 +66,23 @@ struct CodexSubagents {
         entries[id] = entry
     }
 
+    mutating func adoptLegacyWorker(_ legacy: AgentSession.LegacyCodexWorker, id: String, host: String,
+                                    after cutoff: Date) {
+        guard legacy.child.lastSeenAt > cutoff else { return }
+        let start = legacy.child.startedAt > cutoff ? legacy.child.startedAt : legacy.child.lastSeenAt
+        var entry = entries[id] ?? Entry(id: id, at: start)
+        if entries[id] == nil {
+            entry.sessionHint = host
+            entry.child.holds = legacy.child.holds
+            entry.child.lastSeenAt = legacy.child.lastSeenAt
+            entry.child.tool = legacy.child.tool
+            _ = entry.run.record("PreToolUse", turn: legacy.child.codexThreadTurn, at: start)
+            _ = entry.run.record("PreToolUse", turn: legacy.child.codexThreadTurn, at: legacy.child.lastSeenAt)
+        }
+        entry.attention.restoreLegacyCodexWorker(legacy.requests, after: cutoff)
+        entries[id] = entry
+    }
+
     mutating func record(_ name: String, id: String, sessionID: String, event: [String: Any],
                          meta: CodexRollout.SubagentMeta?, at time: Date,
                          snapshot: CodexWorkerRun.Snapshot?, after cutoff: Date) -> Bool {

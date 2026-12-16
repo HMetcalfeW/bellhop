@@ -1053,8 +1053,10 @@ import Testing
         deadlines.drain()
         work.drain()
         deliveries.drain()
-        #expect(h.store.hookReceiptRevision(for: .codex) == 65)
-        #expect(h.tree.isEmpty)
+        // The worker's event, held while its read was stalled, lands with the read.
+        #expect(h.store.hookReceiptRevision(for: .codex) == 66)
+        #expect(h.tree.map(\.id) == [id])
+        #expect(h.store.sessions["root"]?.lastPrompt == "prompt 65")
 
         h.event("UserPromptSubmit", "root", 66, extra: ["transcript_path": h.file(id).path, "prompt": "child prompt"])
         work.drain()
@@ -2114,6 +2116,56 @@ import Testing
         #expect(h.store.sessions["root"]?.tool?.name == "Write")
     }
 
+    @Test(arguments: [false, true], ["PostToolUse", "SessionEnd"])
+    func verifiedWorkerTakesItsFallbackApprovalBeforeApplyingTheNextEvent(unrelatedFirst: Bool, completion: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let id = "12121212-3434-5656-7878-909090909090"
+        let transcript = h.file(id).path
+        h.event("SessionStart", "root", 0)
+        h.event("PreToolUse", "root", 1, extra: ["transcript_path": transcript, "tool_name": "Read", "tool_use_id": "read"])
+        h.event("PermissionRequest", "root", 2,
+                extra: ["transcript_path": transcript, "tool_name": "Read", "tool_use_id": "read"])
+        #expect(h.tree.map(\.id) == [transcript])
+        #expect(h.store.sessions["root"]?.attention?.title == "Allow Read?")
+
+        try h.rollout(id, parent: "root", nickname: "Ada")
+        if unrelatedFirst {
+            h.event("PostToolUse", "root", 3,
+                    extra: ["transcript_path": transcript, "tool_name": "Write", "tool_use_id": "other"])
+            #expect(h.tree.map(\.id) == [id])
+            #expect(h.tree.first?.agent.startedAt == at(h.time + 1))
+            #expect(h.store.sessions["root"]?.waitingSubagentIDs == [id])
+            #expect(h.store.sessions["root"]?.attention?.title == "Allow Read?")
+        }
+        h.event(completion, "root", 4, extra: ["transcript_path": transcript, "tool_name": "Read", "tool_use_id": "read"])
+        #expect(h.store.sessions["root"]?.attention == nil)
+        #expect(h.tree.map(\.id) == (completion == "SessionEnd" ? [] : [id]))
+    }
+
+    @Test(arguments: [false, true], ["Stop", "StopFailure"])
+    func rootFailureClearsOnlyOlderVerifiedWorkerApprovals(replay: Bool, boundary: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let spool = h.home.appendingPathComponent("spool")
+        var events = [agentEnvelope("SessionStart", session: "root", agent: "codex", ts: h.time)]
+        events.append(agentEnvelope("PermissionRequest", session: "root", agent: "codex", ts: h.time + 1,
+                                    extra: ["agent_id": "old", "tool_name": "Read"]))
+        events.append(agentEnvelope("PermissionRequest", session: "root", agent: "codex", ts: h.time + 3,
+                                    extra: ["agent_id": "new", "tool_name": "Write"]))
+        events.append(agentEnvelope(boundary, session: "root", agent: "codex", ts: h.time + 2))
+        if replay {
+            for event in events { try CodexSpool.save(event, in: spool, home: h.home) }
+            h.store.loadSpool(at: spool)
+        } else {
+            for event in events { h.store.ingest(event) }
+        }
+        let expected: Set<String> = boundary == "StopFailure" ? ["new"] : ["old", "new"]
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs == expected)
+        #expect(Set(h.tree.map(\.id)) == expected)
+        #expect(h.store.sessions["root"]?.attention?.title == "Allow Write?")
+    }
+
     @Test func unknownAndUnrelatedRolloutsRemainOrdinaryRootSessions() throws {
         let h = try Harness()
         defer { h.clean() }
@@ -2138,6 +2190,38 @@ import Testing
         try FileManager.default.copyItem(at: h.file("worker"), to: outside)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: outside)
         #expect(CodexRollout.subagentMeta(path: alias.path, id: "worker", home: h.home) == nil)
+    }
+
+    @Test func rolloutPathsMatchTheHomeAsSpelledBeforeAnyLinkIsResolved() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        try h.rollout("worker", parent: "root")
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: h.home)
+        defer { try? FileManager.default.removeItem(at: link) }
+        let viaLink = link.appendingPathComponent("sessions/rollout-worker.jsonl").path
+        #expect(CodexRollout.subagentMeta(path: viaLink, id: "worker", home: link)?.parentID == "root")
+        // Refused on its spelling alone, so a store left on the default home never looks inside it.
+        #expect(CodexRollout.subagentMeta(path: h.file("worker").path, id: "worker", home: link) == nil)
+        #expect(CodexRollout.subagentMeta(path: viaLink, id: "worker", home: h.home) == nil)
+    }
+
+    @Test(arguments: ["SessionEnd", "Interrupt"], [true, false])
+    func aMainRolloutUnderAnotherUUIDEndsItsRootButAWorkersDoesNot(_ boundary: String, mainThread: Bool) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let thread = "01a24dd4-cccc-7e70-9908-b12799ef1a07"
+        try h.rollout(thread, parent: mainThread ? nil : "root")
+        h.event("SessionStart", "root", 0)
+        h.event("UserPromptSubmit", "root", 1, extra: ["prompt": "go"])
+        h.event(boundary, "root", 2, extra: ["transcript_path": h.file(thread).path])
+        switch (mainThread, boundary) {
+        case (true, "SessionEnd"): #expect(h.store.sessions["root"] == nil)
+        case (true, _): #expect(h.store.sessions["root"]?.phase == .yourTurn)
+        default:
+            #expect(h.store.sessions["root"] != nil)
+            #expect(h.store.sessions["root"]?.basePhase == .working)
+        }
     }
 
     @Test(arguments: [false, true])

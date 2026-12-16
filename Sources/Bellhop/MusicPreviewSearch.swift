@@ -37,13 +37,6 @@ struct MusicPreviewSearch {
         ])
     }
 
-    static func lookupRequest(isrc: String) -> URLRequest? {
-        let code = isrc.replacingOccurrences(of: "-", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard code.count == 12, code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
-        return request(path: "/lookup", items: [("isrc", code), ("entity", "song")])
-    }
-
     /// `URLComponents` leaves `&`, `+` and `=` alone in a query value, so values are encoded here.
     private static let queryAllowed = CharacterSet(
         charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -107,11 +100,6 @@ struct MusicPreviewSearch {
     /// An unusable term sends nothing and finds nothing.
     func search(_ term: String) async throws -> [PreviewTrack] {
         guard let request = Self.searchRequest(term: term) else { return [] }
-        return try Self.parse(try await send(request))
-    }
-
-    func lookup(isrc: String) async throws -> [PreviewTrack] {
-        guard let request = Self.lookupRequest(isrc: isrc) else { return [] }
         return try Self.parse(try await send(request))
     }
 

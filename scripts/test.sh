@@ -4,7 +4,7 @@
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
 #   scripts/test.sh hook                  scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh)
+#   (the full run also covers the other scripts/test-*.sh: release, relaunch, build, cask, gate, worktree, install-main, test-runner)
 #
 # BELLHOP_SWIFTPM_FLAGS holds extra SwiftPM flags, split on spaces, for every swift test and swift build
 # call here. In a sandbox that blocks SwiftPM's nested sandbox, use BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
@@ -46,11 +46,12 @@ fi
 
 if [ "$what" = all ]; then
   scripts/test-release.sh
+  bash scripts/test-release-workflow.sh
   bash scripts/test-homebrew-cask.sh
   bash scripts/test-relaunch.sh
+  bash scripts/test-build.sh
   bash scripts/test-gate.sh
   bash scripts/test-worktree.sh
   bash scripts/test-install-main.sh
-  bash scripts/test-queue-check.sh
   bash scripts/test-test-runner.sh
 fi

@@ -58,13 +58,13 @@ private func whiteContrast(on hex: String) -> Double {
     @Test func theColouredTilesAreNoStatesHue() {
         let states: Set<String> = [Theme.needsYouHex, Theme.yourTurnHex, Theme.workingHex, Theme.errorHex]
         #expect(!states.contains(Theme.tileSoundsHex) && !states.contains(Theme.tileHooksHex))
-        #expect(!states.contains(Theme.tilePhoneHex))
+        #expect(!states.contains(Theme.tilePhoneHex) && !states.contains(Theme.tileSmartHex))
         #expect(Theme.tileSoundsHex != Theme.tileHooksHex)
     }
 
     @Test func aWhiteGlyphKeepsItsContrastOnEveryTileAndOnTheOnTrack() {
-        // The 3:1 floor for glyphs: Apple's own pairings (plan R8).
-        for hex in [Theme.tileSoundsHex, Theme.tileHooksHex, Theme.tileNeutralHex, Theme.fillSwitchOnHex] {
+        // The 3:1 floor for glyphs: Apple's own pairings.
+        for hex in [Theme.tileSoundsHex, Theme.tileHooksHex, Theme.tileSmartHex, Theme.tileNeutralHex, Theme.fillSwitchOnHex] {
             #expect(whiteContrast(on: hex) >= 3.0, "white on #\(hex): \(whiteContrast(on: hex))")
         }
         #expect(whiteContrast(on: Theme.fillTileHex) >= 4.5, "the fallback tile")
@@ -171,7 +171,7 @@ private func whiteContrast(on hex: String) -> Double {
         #expect(hue.isEmpty, "\(hue.count) coloured pixels outside the tiles")
     }
 
-    /// S15: a white 40 pt square under a black glyph inside the island stays white, because the
+    /// A white 40 pt square under a black glyph inside the island stays white, because the
     /// island's shadow is drawn on the flattened island and not under every element.
     @Test func aWhiteSquareUnderABlackGlyphInTheIslandIsWhiteAtItsCentre() throws {
         let ui = IslandUI()

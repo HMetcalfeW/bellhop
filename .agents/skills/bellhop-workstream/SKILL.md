@@ -1,48 +1,30 @@
 ---
 name: bellhop-workstream
-description: Pick up, claim, hand over or close a Bellhop workstream in the local .workstreams/ queue, and create or clean up its git worktrees. Use at the start of any Bellhop task, when handing a PR, review or fix to another session (Claude or Codex), after a merge or install, and when asked to tidy the board, claims or worktrees.
+description: Bellhop specifics for the local workstream queue and for git worktrees. Use at the start of any Bellhop task, when handing a PR, review or fix to another session (Claude or Codex), after a merge or install, and when creating, closing out or cleaning up an item's worktrees. The queue commands themselves are in the user-level workstream skill.
 ---
 
 # Bellhop workstreams and worktrees
 
-The queue is `.workstreams/` in the **main checkout**. It is local and never committed. Linked
-worktrees do not have it, so always reach it through `$Q`:
+The queue is `.workstreams/` in the **main checkout**. It is local and never committed, and the
+queue and the `ws` command that manages it are the owner's setup: neither is in this repo, and
+outside contributors do not need them. Linked worktrees do not have the folder, but `ws` finds it
+from any of them. The user-level `workstream` skill has every command (`ws claim`, `ws state`,
+`ws handover`, `ws release`, `ws takeover`); this skill adds only what is specific to Bellhop.
+`$(ws where)/README.md` is the protocol and wins over this skill. Change the queue only through
+`ws`, and run `ws check` after a state change if anything looks off.
 
-```sh
-Q="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.workstreams"
-python3 -I "$(git rev-parse --show-toplevel)/.agents/skills/bellhop-workstream/scripts/queue-check.py" "$Q"
-```
+## States here
 
-`$Q/README.md` is the protocol and wins over this skill. Run `queue-check.py` before you pick an
-item and again after every state change. It must print `Queue consistent`.
+`claimed → building → review → fixing → ci → merged → installed → done`, set with
+`ws state <id> <state>`. Each change gets a log line and a Next step that a stranger could act on:
+put links (PR, review comment, artifact) in it. Artifacts go in `$(ws where)/artifacts/<id>/`.
 
-## Claim
-
-```sh
-id=<item id>; me="<session name> (claude|codex)"
-mkdir "$Q/claims/$id" || echo "taken: pick another item"
-printf '%s | %s\n' "$me" "$(date '+%Y-%m-%d %H:%M %Z')" > "$Q/claims/$id/owner.txt"
-```
-
-Then make one edit in each place:
-- In `items/<id>.md`, set `state:`, `owner:`, `updated:` and add the log line
-  `- <YYYY-MM-DD HH:MM> <me>: claimed`.
-- Update the item's row in `BOARD.md`. Rows stay inside the one table, and notes go below it.
-
-## Every state change
-
-`claimed → building → review → fixing → ci → merged → installed → done`. Each change gets one
-log line, an `updated:` stamp, a matching board row, and a Next step that a stranger could act on.
-Put links (PR, review comment, artifact) in the Next step. Artifacts go in `$Q/artifacts/<id>/`.
-
-## Hand over (a review back to the author, a fix to another tool)
-
-A leftover claim blocks the other session. Hand over everything in one step:
-
-1. Rewrite `owner.txt` as `<new owner> | handed over by <me> at <time>`.
-2. Set `owner:` in the item and in the board row.
-3. Add a log line that says what the new owner must do and links the review.
-4. Tell the user which session now owns the item.
+- `merged` keeps the claim. The PR is in `main`, but the session that holds the item stays on it
+  until a host session runs `scripts/install-main.sh` on the owner's Mac.
+- `ws state <id> installed -m <sha>` records the installed SHA and releases the claim.
+- To pass a review back to the author or a fix to another tool, use `ws handover <id> --to <name>`
+  with a `--next` that says what the new owner must do and links the review. Then tell the user
+  which session now owns the item. A leftover claim blocks the other session.
 
 ## Worktrees
 
@@ -53,7 +35,7 @@ scripts/worktree.sh list                         # dirty, ACTIVE (a process is i
 scripts/worktree.sh clean <name>... [--save-dirty]   # dry run; add --apply to remove
 ```
 
-- Record the worktree path in the item's `worktree:` field.
+- Record the worktree path in the item with `ws set <id> worktree=<path>`.
 - Role checkouts (scout, check, review, grade) are short-lived. Clean each one when its role
   returns, not when the item closes.
 - `clean` refuses in these cases: the main checkout, the `install-main` worktree, a locked
@@ -67,12 +49,30 @@ scripts/worktree.sh clean <name>... [--save-dirty]   # dry run; add --apply to r
 
 ## Close
 
-After `installed` (`scripts/install-main.sh`, host only; it installs the source build into
-`~/Applications` and appends to `$Q/installed.log`):
+After `merged`, a host session installs (`scripts/install-main.sh`, host only; it installs the
+source build into `~/Applications` and appends to `$(ws where)/installed.log`):
 
 1. Clean the item's worktrees.
-2. Delete `$Q/claims/<id>/`.
-3. Set `state: installed` or `done` with the installed SHA.
-4. After one day, move the item to `archive/` and drop its board row.
+2. Run `ws state <id> installed -m <sha>` (or `done` if nothing was installed). This releases the claim.
+3. After one day, run `ws archive <id>`.
 
-To release an item without finishing it, delete the claim, set `state: queued`, and log why.
+Only the claim's holder may change an item, and the host that grades, merges and installs is
+usually not the builder that holds the claim, so step 2 fails with exit 3 unless the claim has
+moved. Move it **before** the merge, not after:
+
+```sh
+# the author, when it hands the PR over to be graded (claim and owner move in one step)
+ws handover <id> --to <grader> -m "<PR link>" --next "<what the grader does>"
+# the grader, after merging and again after installing
+ws state <id> merged -m "<squash sha>"
+ws state <id> installed -m "<sha>"
+```
+
+If the author is gone and its claim is STALE, the host runs `ws takeover <id>` first. If the claim
+is still LIVE but the owner confirms the work is merged, the host runs
+`ws takeover <id> --force --reason "merged and installed <sha>"` (logged with the previous holder).
+A session that only has to drop a dead claim, with no state change, runs
+`ws release <id> --force --reason "<why>"`. Never edit the board, `claims/` or the item's front
+matter by hand to get around the holder check.
+
+To stop without finishing, run `ws release <id> -m "<why>"`; an active item goes back to `queued`.

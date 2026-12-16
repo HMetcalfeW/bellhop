@@ -1192,7 +1192,8 @@ struct SessionRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .frame(height: Metrics.metaLine, alignment: .topLeading)
                 }
-                ActivityLine(activity: RowText.activity(s))
+                ActivityLine(activity: RowText.activity(s),
+                             accessibilityStatus: inPeek && s.possiblyStaleApproval ? RowText.possiblyStale : nil)
                     .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
                     ActionLine(attention: a).frame(height: 16).padding(.top, compact ? 1 : 6)
@@ -1237,7 +1238,6 @@ struct SessionRow: View {
         .background(HoverFill(hot: hot).padding(.vertical, 1.5))
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.jump(s.id))
-        .accessibilityValue(inPeek && s.possiblyStaleApproval ? RowText.possiblyStale : "")
         .modifier(Stagger(index: animateIn ? order : -1000))
     }
 }
@@ -1325,11 +1325,33 @@ struct MetaText: View {
 /// Line two of a live row.
 struct ActivityLine: View {
     let activity: RowText.Activity
+    var accessibilityStatus: String? = nil
 
+    @ViewBuilder
     var body: some View {
+        if let original = activity.original {
+            // A summary: the tooltip and VoiceOver keep the agent's own words, and a stale approval says so after them.
+            // Combined, VoiceOver reads "Summary" (the glyph), then the summary, then the agent's words as the value.
+            let value = accessibilityStatus.map { "\(original), \($0)" } ?? original
+            line.accessibilityElement(children: .combine).help(original).accessibilityValue(value)
+        } else if let accessibilityStatus {
+            line.accessibilityElement(children: .combine).accessibilityValue(accessibilityStatus)
+        } else {
+            line
+        }
+    }
+
+    private var line: some View {
         HStack(spacing: 6) {
             if let verb = activity.verb {
                 Text(verb).font(.system(size: 12)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize()
+            }
+            if activity.summarized {
+                // A paraphrase is tellable from the agent's words (plan D6): a small grey mark, no colour.
+                Image(systemName: "text.alignleft")
+                    .font(.system(size: 9))
+                    .foregroundStyle(Theme.text3)
+                    .accessibilityLabel("Summary")
             }
             if !activity.text.isEmpty {
                 Text(activity.text)
