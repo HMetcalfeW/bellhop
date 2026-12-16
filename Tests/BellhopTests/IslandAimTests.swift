@@ -227,6 +227,16 @@ import Testing
         func turn() async {
             await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
         }
+
+        /// The highlight and the targets, read by the next block on the main queue: right behind
+        /// whatever was queued before this call, such as the controller's re-read of the pointer.
+        func readBehindQueuedWork() async -> (hovered: IslandTarget?, targets: [TargetFrame]) {
+            await withCheckedContinuation { c in
+                DispatchQueue.main.async { [ui] in
+                    MainActor.assumeIsolated { c.resume(returning: (ui.hovered, ui.targets)) }
+                }
+            }
+        }
     }
 
     // MARK: The highlight and the click follow the rows
@@ -254,11 +264,20 @@ import Testing
         let a = rig.ui.targets.first { $0.target == .jump("a") }!.rect
         rig.point(a.midX, a.midY)
         #expect(rig.ui.hovered == .jump("a"))
-        await rig.settleStable()  // the hovered row has drawn its ×, a target of its own
+        await rig.settleHops { rig.ui.targets.contains { $0.target == .dismiss("a") } }  // the hovered row has drawn its ×
         // The same height, so no frame report: only the targets say a row moved.
-        rig.ui.targets = [TargetFrame(target: .jump("n"), rect: a), TargetFrame(target: .jump("a"), rect: a.offsetBy(dx: 0, dy: a.height))]
-        await rig.turn()
-        #expect(rig.ui.hovered == .jump("n"))
+        let moved = [TargetFrame(target: .jump("n"), rect: a), TargetFrame(target: .jump("a"), rect: a.offsetBy(dx: 0, dy: a.height))]
+        // The live view keeps reporting its own rows while its animations run out, and a report that lands
+        // between the swap and the reading puts the real rows back, so that reading says nothing. A reading
+        // that still has the swapped rows is the one the controller's re-read must have answered.
+        var hovered: IslandTarget?
+        let deadline = Date().addingTimeInterval(5)
+        while hovered == nil, Date() < deadline {
+            rig.ui.targets = moved
+            let reading = await rig.readBehindQueuedWork()
+            if reading.targets == moved { hovered = reading.hovered }
+        }
+        #expect(hovered == .jump("n"))
     }
 
     @Test func aClickRightAfterRowsMovedIsDroppedAndALaterOneLandsOnTheRowUnderThePointer() async {
