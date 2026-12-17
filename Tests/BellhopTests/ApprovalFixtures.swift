@@ -263,6 +263,8 @@ final class ApprovalLog {
     var localOn: Set<String> = []
     var unknownSessions: Set<String> = []
     var localLists: [[LocalRequest]] = []
+    /// Runs inside `onLocalChange`, after the list is recorded.
+    var onLocalList: (([LocalRequest]) -> Void)?
     var localDecisions: [(request: LocalRequest, decision: ReplyDecision)] = []
 
     func events(_ event: RelayAuditEvent) -> [RelayAuditEntry] { audit.filter { $0.event == event } }
@@ -316,7 +318,7 @@ final class ApprovalRig {
             title: { log.titles[$0] ?? "" }, audit: { log.audit.append($0) },
             setListening: { log.listening.append($0) },
             local: { log.localOn.contains($0) }, sessionKnown: { _, sid in !log.unknownSessions.contains(sid) },
-            onLocalChange: { log.localLists.append($0) },
+            onLocalChange: { log.localLists.append($0); log.onLocalList?($0) },
             onLocalDecision: { log.localDecisions.append(($0, $1)) }, check: check)
         if start { coordinator.start() }
     }

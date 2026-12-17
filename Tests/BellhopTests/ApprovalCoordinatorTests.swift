@@ -1538,3 +1538,85 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
         #expect(offered.contains("\"digest\":\"") && offered.contains("\"tool\":\"Bash\""))
     }
 }
+
+// MARK: - The phone channel closing while the island holds the waiter
+
+extension ApprovalCoordinatorLocalTests {
+    @Test func aRecordChangeDuringTheCheckOfAnIslandHeldWaiterNeverReachesThePhone() async throws {
+        let gate = CheckGate()
+        defer { gate.reportTimeouts() }
+        let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
+        let probe = rig.send(rig.editLine())
+        try #require(await gate.waitUntilEntered())
+        let local = try #require(rig.coordinator.localRequests.first)
+        try rig.notifications.setApprovalEnabled(false, bucket: "claude")
+        #expect(rig.coordinator.checkingCount == 0, "the phone channel closed with the record")
+        gate.open()
+        await approvalSettle()
+        await approvalSettle()
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty,
+                "a request checked under the old record is not sent")
+        #expect(rig.coordinator.waitingCount == 1 && probe.finishes.isEmpty && rig.coordinator.localRequests == [local])
+        #expect(rig.coordinator.decideLocally(local.id, .allow))
+        #expect(probe.finishes == [.allow])
+    }
+
+    @Test func aStrikeOutClosesOnlyThePhoneChannelAndALaterLocalAnswerFreesExactlyOneSlot() async throws {
+        let rig = try ApprovalRig(approval: ["claude": true, "codex": true], localOn: ["claude"])
+        let (held, opened) = try await rig.request(sid: "session-a")
+        for i in 0..<3 { _ = try await rig.request(sid: "session-\(i)", agent: "codex", newText: "n\(i)") }
+        for _ in 0..<5 { rig.transport.emit(rig.phone.reply(opened, decision: "allow", signedDecision: "deny")) }
+        try #require(await approvalEventually { rig.acks().map(\.result) == ["rejected"] })
+        let local = try #require(rig.coordinator.localRequests.first)
+        #expect(held.finishes.isEmpty, "a strike-out closes only the phone channel")
+
+        // The entry is spent: even a correctly signed allow decides nothing and is not acknowledged again.
+        rig.transport.emit(rig.phone.reply(opened))
+        await approvalSettle()
+        #expect(held.finishes.isEmpty && rig.coordinator.localRequests == [local] && rig.acks().count == 1)
+
+        #expect(rig.coordinator.decideLocally(local.id, .deny))
+        #expect(held.finishes == [.deny])
+        _ = try await rig.request(sid: "session-x", agent: "codex", newText: "x")
+        let sixth = rig.send(rig.editLine(sid: "session-y", agent: "codex", newText: "y"))
+        try #require(await settled(sixth))
+        #expect(rig.log.reasons(.approvalSkipped).filter { $0 == "too_many_pending" }.count == 1,
+                "one slot was freed, not two")
+    }
+
+    @Test func aRequestWhoseDeadlinePassedDuringTheCheckEndsWithoutReachingThePhone() async throws {
+        let gate = CheckGate()
+        defer { gate.reportTimeouts() }
+        let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
+        let probe = rig.send(rig.editLine())
+        try #require(await gate.waitUntilEntered())
+        // The island lets go while the check runs, so only the phone's check holds the waiter. The
+        // expiry timer was armed for the island and fires with nothing to expire.
+        rig.setLocal("claude", false)
+        #expect(probe.finishes.isEmpty)
+        try await awaitTimer(rig, 300)
+        rig.scheduler.advance(by: 301)
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty, "the check still holds it")
+        gate.open()
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.coordinator.waitingCount == 0 && rig.coordinator.checkingCount == 0)
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty)
+        #expect(rig.log.events(.expired).count == 1)
+    }
+
+    @Test func anIslandCallbackThatAnswersTheRequestAtOnceLeavesNoCheckBehind() async throws {
+        let rig = try bothChannels()
+        rig.log.onLocalList = { [unowned rig] list in
+            guard let first = list.first else { return }
+            MainActor.assumeIsolated { _ = rig.coordinator.decideLocally(first.id, .deny) }
+        }
+        let probe = rig.send(rig.editLine())
+        #expect(probe.finishes == [.deny])
+        #expect(rig.coordinator.checkingCount == 0, "no check was started for a waiter that already ended")
+        await approvalSettle()
+        #expect(probe.finishes == [.deny] && rig.coordinator.waitingCount == 0)
+        #expect(rig.log.events(.approvalSkipped).isEmpty)
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty)
+    }
+}

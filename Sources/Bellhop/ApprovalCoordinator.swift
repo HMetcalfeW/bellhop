@@ -218,6 +218,9 @@ final class ApprovalCoordinator {
     /// Requests registered and not yet ended. For tests.
     var waitingCount: Int { waiters.count }
 
+    /// Eligibility checks that have not returned or been abandoned. For tests.
+    var checkingCount: Int { checking.count }
+
     /// Whether the presence poll for Codex requests on the phone channel is running. For tests.
     var presencePolling: Bool { presenceTask != nil }
 
@@ -233,6 +236,8 @@ final class ApprovalCoordinator {
         waiter.facts = makeFacts(parsed)
         live.append(waiter)
         let local = offerLocally(parsed, waiter)
+        // The island's callback may already have answered it.
+        guard !waiter.done else { return }
         let phone = offerToPhone(parsed, waiter)
         if !local && !phone { conclude(waiter, nil) }
     }
@@ -286,6 +291,12 @@ final class ApprovalCoordinator {
         // Concluded meanwhile (the waiter left, or the record changed): nothing is left to do.
         guard checking[ObjectIdentifier(waiter)] != nil, !waiter.done else { return }
         checking[ObjectIdentifier(waiter)] = nil
+        // The expiry timer is armed once, by whichever channel registered first. If it fired while
+        // the check ran (the island let go meanwhile), nothing would expire an entry added now.
+        guard clock.uptime < waiter.facts.deadline else {
+            if waiter.local == nil { log(.expired, rid: waiter.facts.rid, waiter: waiter) }
+            return phoneDeclined(waiter)
+        }
         let request = pending.parsed
         let bucket = pending.bucket
         guard let link = notifications.approvalLink else { return phoneDeclined(waiter) }
