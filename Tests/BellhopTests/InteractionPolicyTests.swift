@@ -522,3 +522,71 @@ import Testing
         #expect(layer.opacity == 1)
     }
 }
+
+// MARK: - Approval card clicks
+
+extension ClickPolicyTests {
+    private static let cardTargets: [IslandTarget] = [
+        .approval(.allow("r1")), .approval(.deny("r1")), .approval(.claim), .approval(.terminal("s1")),
+        .approval(.show("s2")), .approvalCard,
+    ]
+
+    private func approval(_ target: IslandTarget, count: Int = 1, since: TimeInterval? = 5,
+                          change: TimeInterval? = nil) -> ClickInput {
+        ClickInput(shown: .expanded, target: target, clickCount: count, sinceOpen: since, sinceApprovalChange: change)
+    }
+
+    @Test(arguments: ClickPolicyTests.cardTargets)
+    func aCardControlPerformsOnASingleSettledClick(target: IslandTarget) {
+        #expect(InteractionPolicy.click(approval(target)) == .perform(target))
+    }
+
+    @Test(arguments: ClickPolicyTests.cardTargets)
+    func aSecondClickNeverActsOnACardControl(target: IslandTarget) {
+        #expect(InteractionPolicy.click(approval(target, count: 2)) == .none)
+        #expect(InteractionPolicy.click(approval(target, count: 3)) == .none)
+    }
+
+    @Test(arguments: ClickPolicyTests.cardTargets)
+    func aCardControlIsHeldBackInsideTheOpenGuard(target: IslandTarget) {
+        #expect(InteractionPolicy.click(approval(target, since: 0.1)) == .none)
+        #expect(InteractionPolicy.click(approval(target, since: 0.26)) == .perform(target))
+    }
+
+    @Test(arguments: ClickPolicyTests.cardTargets)
+    func aCardControlIsHeldBackWhileTheCardMovesTheList(target: IslandTarget) {
+        #expect(InteractionPolicy.click(approval(target, change: 0.1)) == .none)
+        #expect(InteractionPolicy.click(approval(target, change: Motion.rowClickGuard)) == .perform(target))
+        #expect(InteractionPolicy.click(approval(target, change: nil)) == .perform(target))
+    }
+
+    /// The list has just moved under the pointer when the card or a stub appears, disappears or changes
+    /// height: a click aimed at what was there before is dropped for the guard window.
+    @Test(arguments: [IslandTarget.jump("a"), .resume("h"), .dismiss("a"), .historyToggle, .showMore])
+    func aListRowIsHeldBackJustAfterTheCardChangedHeight(target: IslandTarget) {
+        #expect(InteractionPolicy.click(approval(target, change: 0.0)) == .none)
+        #expect(InteractionPolicy.click(approval(target, change: 0.24)) == .none)
+        #expect(InteractionPolicy.click(approval(target, change: 0.26)) == .perform(target))
+        #expect(InteractionPolicy.click(approval(target, change: nil)) == .perform(target))
+    }
+
+    @Test(arguments: [IslandTarget.find, .notice(.restart), .settings(.open), .newTask(.open)])
+    func controlsOutsideTheListAreNotHeldBackByTheCard(target: IslandTarget) {
+        #expect(InteractionPolicy.click(approval(target, change: 0.0)) == .perform(target))
+    }
+
+    @Test func noCardTargetIsAListRowOrNamesASession() {
+        for target in Self.cardTargets {
+            #expect(!target.inList)
+            #expect(!target.namesSession)
+            #expect(target.sessionID == nil, "Delete and the right-click menu cannot reach a session through the card")
+            #expect(target.isApprovalSurface)
+        }
+        #expect(!IslandTarget.jump("a").isApprovalSurface)
+    }
+
+    @Test func collapsedStillJustExpands() {
+        let click = ClickInput(shown: .collapsed, target: .approval(.allow("r1")), clickCount: 1, sinceOpen: 5)
+        #expect(InteractionPolicy.click(click) == .expand)
+    }
+}

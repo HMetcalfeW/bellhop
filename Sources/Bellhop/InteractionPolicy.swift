@@ -29,6 +29,9 @@ struct ClickInput {
     /// The pointer moved since the highlight was last drawn (a click that arrived with no mouse-move
     /// before it): the highlight is stale because the pointer just got there, not because it is wrong.
     var pointerMoved = false
+    /// Time since the approval card or its stubs appeared, disappeared or changed height: the list
+    /// moved under the pointer, so a click this soon is aimed at what was there before. Nil: never.
+    var sinceApprovalChange: TimeInterval?
 }
 
 extension Motion {
@@ -59,6 +62,7 @@ enum InteractionPolicy {
         }
         if i.clickCount > 1 { return .none }
         if let s = i.sinceOpen, s < Motion.rowClickGuard { return .none }
+        if target.inList || target.isApprovalSurface, let s = i.sinceApprovalChange, s < Motion.rowClickGuard { return .none }
         if target.namesSession, !aimedAtRow(target, i) { return .none }
         if target.isJumpRecoveryAction, let s = i.sinceSettingsChange, s < Motion.rowClickGuard { return .none }
         return .perform(target)

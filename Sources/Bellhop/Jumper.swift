@@ -30,6 +30,8 @@ enum JumpLog {
         case .automationSettings?: "automationSettings"
         case .dismissJumpRecovery?: "dismissJumpRecovery"
         case .notice?: "notice"
+        case .approval?: "approval"
+        case .approvalCard?: "approvalCard"
         }
     }
 

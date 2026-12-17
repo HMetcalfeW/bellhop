@@ -237,6 +237,16 @@ final class IslandController: NSObject {
     /// Shows a settings file in Finder. The Agents model has checked the path; tests replace this.
     var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 
+    /// The local approval requests and the only ways to answer them. The default has no requests and
+    /// refuses every decision.
+    var approvals = LocalApprovals.none
+    /// Runs the redraw that arms the open card. Tests replace it to fire the redraw without waiting.
+    var scheduleArm: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    /// The wall clock for the time a card shows. Tests replace it.
+    var wallClock: () -> Date = { Date() }
+
     /// Sound settings, the tone list and the player. Built on first use; `show()` touches them
     /// off the first frame's path. Tests replace them to keep audio out.
     lazy var soundStore = SoundSettingsStore()
@@ -296,6 +306,20 @@ final class IslandController: NSObject {
     private var shown: IslandMode = .collapsed
 
     private var hover = HoverPolicy()
+    /// Whether the island is the user's: a click or the hot key opened it, or a click claimed it. The
+    /// same condition under which the panel may take the keyboard, and the only one in which the
+    /// approval card draws buttons.
+    private(set) var userOpened = false
+    private var arming = ApprovalArming()
+    /// The request id the user opened by clicking a stub, until it ends.
+    private var chosenCard: String?
+    private var armWork: DispatchWorkItem?
+    /// When the card or its stubs last appeared, disappeared or changed height.
+    private var approvalLayoutChangedAt: TimeInterval?
+    /// The VoiceOver cursor is on the card now.
+    private var voiceOverOnCard = false
+    /// When each waiting request first showed.
+    private var approvalSeen: [String: Date] = [:]
     private(set) var peekClock = PeekClock()
     /// `systemUptime` of the last open, or of a peek appearing. The row click guard counts from it.
     private var openedAt: TimeInterval?
@@ -414,7 +438,13 @@ final class IslandController: NSObject {
         // Rows moving under a resting pointer must move the highlight with them. Hopped out of the
         // SwiftUI update that reported the frames, like the frame report above.
         ui.onTargetsChanged = { [weak self] in
-            DispatchQueue.main.async { self?.refreshPointer() }
+            DispatchQueue.main.async {
+                self?.refreshPointer()
+                self?.syncArming()
+            }
+        }
+        ui.onApprovalVoiceOver = { [weak self] onCard, byUser in
+            DispatchQueue.main.async { self?.voiceOverMoved(onCard: onCard, byUser: byUser) }
         }
         panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
@@ -719,6 +749,8 @@ final class IslandController: NSObject {
         }
         // Any click that is not on the field or a strip takes typing focus away from the field.
         if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
+        // A click that lands in an open island is the user acting in it. The click that opens one is not.
+        if shown != .collapsed { arming.touched(at: now) }
         triggerTime = timestamp
         defer { triggerTime = nil }
         // What the owner saw highlighted, before the pointer is re-read: a layout pass may have
@@ -736,14 +768,17 @@ final class IslandController: NSObject {
             sinceTargetChange: targetChangedAt.map { timestamp - $0 },
             highlighted: highlighted,
             highlightFollowsKeyboard: followsKeyboard,
-            pointerMoved: pointerReaimed
+            pointerMoved: pointerReaimed,
+            sinceApprovalChange: approvalLayoutChangedAt.map { timestamp - $0 }
         )
         let action = InteractionPolicy.click(input)
         JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
         switch action {
         case .none: break
         case .expand: set(.expanded, opener: .click)
-        case .perform(let t): perform(t)
+        case .perform(let t):
+            // A click on a card button is its own input kind for the arming check; everything else is a plain perform.
+            if case .approval(let action) = t { performApproval(action, input: .buttonClick) } else { perform(t) }
         }
     }
 
@@ -778,6 +813,16 @@ final class IslandController: NSObject {
                 return
             }
             JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
+            if hasWaitingRequest(id) {
+                // A peek's click opens the island so the request can be read; the click never jumps past it.
+                if ui.mode == .peek {
+                    set(.expanded, opener: .click)
+                    return
+                }
+                // The terminal is where this session's request goes now, so the agent's own prompt takes it back.
+                approvals.handBack(id)
+                approvalsChanged()
+            }
             jump(s)
         case .resume(let id):
             resumeRecent(id: id)
@@ -828,6 +873,11 @@ final class IslandController: NSObject {
             if ui.editorOpen { clearJumpRecovery() } else { set(.collapsed) }
         case .notice(let action):
             performNotice(action)
+        case .approval(let action):
+            // Reached by an accessibility press (clicks go through `click`, keys never reach it).
+            performApproval(action, input: .accessibilityPress)
+        case .approvalCard:
+            break  // the card is a stop for the highlight; Return, Space and Delete on it do nothing
         case .dismissJumpRecovery:
             clearJumpRecovery()
             if recoveryPresentation == .passive { set(.collapsed) }
@@ -837,8 +887,9 @@ final class IslandController: NSObject {
     /// Reads the pointer from the system, not from an event: it works from any source.
     func refreshPointer() {
         guard panel != nil, host != nil else { return }
-        let p = host.islandPoint(fromWindow: panel.convertPoint(fromScreen: pointerLocation()))
-        pointer(host.bounds.contains(p) ? p : nil)
+        let screen = pointerLocation()
+        let p = host.islandPoint(fromWindow: panel.convertPoint(fromScreen: screen))
+        pointer(host.bounds.contains(p) ? p : nil, onScreen: screen)
     }
 
     private static func sameRow(_ a: IslandTarget?, _ b: IslandTarget?) -> Bool {
@@ -846,7 +897,7 @@ final class IslandController: NSObject {
         return a.isSameRow(as: b)
     }
 
-    private func pointer(_ p: CGPoint?) {
+    private func pointer(_ p: CGPoint?, onScreen screen: CGPoint) {
         let t = now
         // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
         let hidden = presentation == .statusItem && shown == .collapsed
@@ -889,6 +940,10 @@ final class IslandController: NSObject {
             changeAnchor = nil
         }
         targetUnderPointer = target
+        // Whether the pointer moved is judged on screen: the island opening, growing or moving under a
+        // resting pointer changes its island coordinates and is not the user acting.
+        if ui.mode == .expanded { arming.pointer(onScreen: screen, insideIsland: inside) }
+        syncApprovalFocus()
         // Outside the body the panel is click-through: clicks go to the app underneath.
         let ignores = SettingsServices.panelIgnoresMouse(pointerInside: inside, holds: SettingsHolds(settingsModel))
         if panel.ignoresMouseEvents != ignores { panel.ignoresMouseEvents = ignores }
@@ -1031,14 +1086,32 @@ final class IslandController: NSObject {
         }
         updatePanelVisibility(for: mode)
         statusItem?.setHighlighted(mode != .collapsed)
+        updateUserOpened(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
         updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
+        // Opening is not the user acting: the clock restarts and the touch and the focus clear, and the
+        // pointer's screen position is kept to tell a later move from the island moving under it.
+        if mode == .expanded, previous != .expanded {
+            arming.opened(at: now, pointerOnScreen: pointerLocation())
+            voiceOverOnCard = false
+        }
         withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
+        approvalsChanged()
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
             scheduleCollapse(after: Motion.jumpRecoveryDwell, byLeave: false)
         }
         if mode != .collapsed, mode != previous || opener == .peek { logOpen(opener) }
+    }
+
+    /// Mirrors the condition under which the panel may take the keyboard, so the card draws buttons
+    /// only where keys are accepted, and with no panel at all.
+    private func updateUserOpened(mode: IslandMode, previous: IslandMode, opener: Opener, wasPassive: Bool) {
+        if mode == .collapsed {
+            userOpened = false
+        } else if mode != previous || wasPassive {
+            userOpened = KeyPolicy.canBeKey(opener: opener, mode: mode)
+        }
     }
 
     /// Takes key focus when a click or the hot key opens the island, and hands it back on close.
@@ -1083,6 +1156,9 @@ final class IslandController: NSObject {
         ui.historyOpen = false
         ui.peekGeneration = 0
         ui.jumpRecovery = nil
+        chosenCard = nil
+        voiceOverOnCard = false
+        arming.hidden()
     }
 
     /// Milliseconds from the triggering event to the first main-queue turn after the mode flip.
@@ -1428,6 +1504,7 @@ final class IslandController: NSObject {
         withAnimation(Motion.open) { ui.settingsOpen = on }
         panel?.makeFirstResponder(nil)
         frameChanged(from: height)
+        syncArming()
     }
 
     // MARK: Hooks and General
@@ -1727,6 +1804,7 @@ final class IslandController: NSObject {
         }
         syncFrame(for: ui.mode)
         refreshPointer()
+        syncArming()
     }
 
     private func performNewTask(_ action: NewTaskAction) {
@@ -1773,6 +1851,7 @@ final class IslandController: NSObject {
         guard let panel, !panel.keyAllowed, KeyPolicy.canBeKey(opener: .click, mode: ui.mode) else { return }
         if recoveryPresentation == .passive { recoveryPresentation = nil }
         panel.keyAllowed = true
+        userOpened = true
         panel.makeKey()
     }
 
@@ -1851,7 +1930,7 @@ final class IslandController: NSObject {
             switch action ?? KeyPolicy.action(keyCode: keyCode, characters: nil) {
             case .find: return false
             case .close, .move, .activate: return composing
-            case .none, .jumpIndex, .remove, .left, .right, .space: return true
+            case .none, .jumpIndex, .remove, .left, .right, .space, .allow, .deny, .tab: return true
             }
         }
         if ui.newTaskOpen {
@@ -1898,6 +1977,7 @@ final class IslandController: NSObject {
         ui.scrollRequest = nil
         withAnimation(Motion.open) { ui.finderOpen = open }
         syncFrame(for: ui.mode)
+        syncArming()
         if !open { holdsChanged() }
     }
 
@@ -1909,6 +1989,9 @@ final class IslandController: NSObject {
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = ui.notices.targets  // above the list, so first
+        // The card is one stop, after the notices and before the sessions, where it sits on screen. Its
+        // buttons, its link and the stubs are never stops: Return acts on a stop, and none of them may be.
+        if cardShowsButtons { rows.append(.approvalCard) }
         rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { $0.sessions.map { IslandTarget.jump($0.id) } }
         // The guide's live buttons come before the history toggle; without a guide the Set Up Hooks row does.
         if sessions.isEmpty { rows += ui.setup?.liveTargets ?? [] }
@@ -1933,8 +2016,9 @@ final class IslandController: NSObject {
         // An island that never took key (a hover open) takes no keys, in settings or out of them.
         if let panel, !panel.keyAllowed { return }
         let action = KeyPolicy.action(keyCode: keyCode, characters: characters, modifiers: modifiers)
-        // Holding Return must not open a row and then press what appears under it.
-        if isRepeat, action == .activate || action == .space || action == .right { return }
+        // Holding Return must not open a row and then press what appears under it, and a held chord
+        // answers once at most.
+        if isRepeat, action == .activate || action == .space || action == .right || action == .allow || action == .deny { return }
         handle(action)
     }
 
@@ -1958,8 +2042,19 @@ final class IslandController: NSObject {
             if ui.finderOpen { setFinderOpen(false) } else { set(.collapsed) }
         case .find:
             setFinderOpen(true)
-        case .move(let delta):
-            if let next = KeyPolicy.next(current: current, order: rows, delta: delta) { selectWithKeyboard(next) }
+        case .move(let delta), .tab(let delta):
+            // Tab is Down and Up in the list view; the finder's field keeps it.
+            if case .tab = action, ui.finderOpen { break }
+            if let next = KeyPolicy.next(current: current, order: rows, delta: delta) {
+                selectWithKeyboard(next)
+                // The keyboard moving the highlight is the user acting in this open.
+                arming.touched(at: now)
+                syncApprovalFocus()
+            }
+        case .allow:
+            if !ui.finderOpen { decideOpenCard(.allow) }
+        case .deny:
+            if !ui.finderOpen { decideOpenCard(.deny) }
         case .activate:
             if let current { perform(current) }
         case .jumpIndex(let i):
@@ -2017,7 +2112,7 @@ final class IslandController: NSObject {
             return
         }
         switch action {
-        case .none, .jumpIndex, .remove, .find:
+        case .none, .jumpIndex, .remove, .find, .allow, .deny, .tab:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
@@ -2085,6 +2180,152 @@ final class IslandController: NSObject {
         guard store.sessions[id] != nil else { return }
         if ui.hovered?.sessionID == id { ui.hovered = nil }
         store.dismiss(id)
+    }
+
+    // MARK: Approvals
+
+    /// The card shows its buttons: a user-opened island, in the list view, with a request open. The
+    /// card is the only one of its parts in the keyboard order.
+    private var cardShowsButtons: Bool {
+        ui.mode == .expanded && userOpened && listViewShowing && ui.approval.open != nil
+    }
+
+    private var listViewShowing: Bool {
+        ui.mode == .expanded && !ui.settingsOpen && !ui.newTaskOpen && !ui.finderOpen
+    }
+
+    private func hasWaitingRequest(_ sessionID: String) -> Bool {
+        approvals.requests().contains { $0.sessionID == sessionID }
+    }
+
+    /// The set of waiting requests changed (a request arrived or ended, or the user opened another
+    /// card): the card, its stubs and the time they show are read again, and the arming clock with them.
+    func approvalsChanged() {
+        let requests = approvals.requests()
+        let queues = ApprovalQueues(requests: requests, chosen: chosenCard)
+        if chosenCard != nil, queues.open?.id != chosenCard { chosenCard = nil }
+        let ids = Set(requests.map(\.id))
+        approvalSeen = approvalSeen.filter { ids.contains($0.key) }
+        for id in ids where approvalSeen[id] == nil { approvalSeen[id] = wallClock() }
+
+        var display = ui.approval
+        if display.open?.id != queues.open?.id { display.armed = false }
+        display.open = queues.open
+        display.position = queues.position
+        display.stubs = queues.stubs
+        display.userOpened = userOpened
+        display.waiting = Set(requests.map(\.sessionID))
+        display.since = approvalSeen
+        guard display != ui.approval else { return syncArming() }
+
+        let before = Metrics.approvalHeight(ui)
+        let height = frameSize.height
+        ui.approval = display
+        if Metrics.approvalHeight(ui) != before {
+            // The list moved under the pointer, so a click aimed at a row is held back for a moment.
+            approvalLayoutChangedAt = now
+            if ui.mode == .expanded { frameChanged(from: height) }
+        }
+        syncArming()
+    }
+
+    /// Feeds the arming rules what is on screen. The card counts as shown only with its buttons drawn,
+    /// in the list view, at the frame the view reported; anything else starts the second afresh.
+    private func syncArming() {
+        armWork?.cancel()
+        armWork = nil
+        guard cardShowsButtons, let open = ui.approval.open,
+              let frame = ui.targets.first(where: { $0.target == .approvalCard })?.rect else {
+            arming.hidden()
+            setArmed(false)
+            return
+        }
+        let t = now
+        arming.shown(id: open.id, frame: frame, at: t)
+        let armed = arming.isArmed(id: open.id, at: t)
+        setArmed(armed)
+        guard !armed, let at = arming.armsAt else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.armWork = nil
+            self?.syncArming()
+        }
+        armWork = work
+        scheduleArm(max(0, at - t), work)
+    }
+
+    private func setArmed(_ on: Bool) {
+        if ui.approval.armed != on { ui.approval.armed = on }
+    }
+
+    /// Whether the island's one highlight, or the VoiceOver cursor, is on the open card or a control in it.
+    private func syncApprovalFocus() {
+        guard let open = ui.approval.open else { return arming.focus(onCard: false) }
+        arming.focus(onCard: voiceOverOnCard || ApprovalCardView.isHighlighted(ui.hovered, request: open))
+    }
+
+    /// The card view reports where VoiceOver's cursor went. A move Bellhop asked for is not the user
+    /// acting; any other arrival on the card is.
+    func voiceOverMoved(onCard: Bool, byUser: Bool) {
+        voiceOverOnCard = onCard
+        if onCard, byUser { arming.touched(at: now) }
+        syncApprovalFocus()
+    }
+
+    private func decideOpenCard(_ decision: ReplyDecision) {
+        guard let open = ui.approval.open else { return }
+        decide(open.id, decision, input: .chord)
+    }
+
+    /// A control of the card or a stub. Allow and Deny are the only ones that decide, and only
+    /// through `decide`.
+    func performApproval(_ action: ApprovalAction, input: ApprovalInput) {
+        guard listViewShowing else { return }
+        switch action {
+        case .allow(let id): decide(id, .allow, input: input)
+        case .deny(let id): decide(id, .deny, input: input)
+        case .claim: claimIsland()
+        case .show(let sessionID): showCard(of: sessionID)
+        case .terminal(let sessionID): answerInTerminal(sessionID)
+        }
+    }
+
+    /// The one caller of `approvals.decide`. The island is the user's, the id is the open card's, a
+    /// request that was not shown whole is never allowed, and `ApprovalArming.permits` is asked with
+    /// the kind of input that arrived.
+    private func decide(_ id: String, _ decision: ReplyDecision, input: ApprovalInput) {
+        guard userOpened, let open = ui.approval.open, open.id == id else { return }
+        if decision == .allow, !open.canAllow { return }
+        // The chord needs the card to have focus now, and the highlight may have moved since it last changed.
+        syncApprovalFocus()
+        guard arming.permits(id: id, input: input, at: now) else { return }
+        _ = approvals.decide(id, decision)
+        approvalsChanged()
+    }
+
+    /// "Click to answer": the island becomes the user's and the card starts its second again. The
+    /// click is not a decision, and it is not counted as the user acting in this open.
+    private func claimIsland() {
+        guard ui.mode == .expanded, !userOpened else { return }
+        promoteToClickOpened()
+        guard userOpened else { return }
+        arming.opened(at: now, pointerOnScreen: pointerLocation())
+        voiceOverOnCard = false
+        approvalsChanged()
+    }
+
+    /// A stub: its session's oldest request becomes the open card, and arms afresh.
+    private func showCard(of sessionID: String) {
+        let head = approvals.requests().filter { $0.sessionID == sessionID }.min { $0.offeredAt < $1.offeredAt }
+        guard let head else { return }
+        chosenCard = head.id
+        approvalsChanged()
+    }
+
+    /// "Answer in Terminal": the session's requests go back to the agent's own prompt, then the jump.
+    private func answerInTerminal(_ sessionID: String) {
+        approvals.handBack(sessionID)
+        approvalsChanged()
+        if let session = store.sessions[sessionID] { jump(session) }
     }
 
     // MARK: Menu

@@ -81,7 +81,44 @@ import Testing
     @Test func otherEditingKeysDoNotRemove() {
         #expect(KeyPolicy.action(keyCode: 115, characters: "\u{1}") == .none)  // home
         #expect(KeyPolicy.action(keyCode: 71, characters: "\u{1B}") == .none)  // keypad clear
-        #expect(KeyPolicy.action(keyCode: 48, characters: "\t") == .none)
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t", modifiers: .command) == .none)
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t", modifiers: .option) == .none)
+    }
+
+    @Test func tabAndShiftTabMoveTheHighlightLikeDownAndUp() {
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t") == .tab(1))
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\u{19}", modifiers: .shift) == .tab(-1))
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t", modifiers: [.shift, .capsLock]) == .tab(-1))
+    }
+
+    @Test func commandReturnAllowsAndCommandDDenies() {
+        #expect(KeyPolicy.action(keyCode: 36, characters: "\r", modifiers: .command) == .allow)
+        #expect(KeyPolicy.action(keyCode: 36, characters: "\r", modifiers: [.command, .capsLock]) == .allow)
+        #expect(KeyPolicy.action(keyCode: 2, characters: "d", modifiers: .command) == .deny)
+        #expect(KeyPolicy.action(keyCode: 2, characters: "D", modifiers: [.command, .capsLock]) == .deny)
+    }
+
+    /// Plain Return, the keypad's Enter, Command-Delete (beside Return), every other modifier mix and
+    /// the digits and letters never answer.
+    @Test func nothingElseAllowsOrDenies() {
+        let answers: [KeyAction] = [.allow, .deny]
+        let attempts: [(Int, String?, NSEvent.ModifierFlags)] = [
+            (36, "\r", []), (76, "\u{3}", []), (76, "\u{3}", .command), (51, "\u{7F}", .command),
+            (117, nil, .command), (36, "\r", .option), (36, "\r", .control), (36, "\r", .shift),
+            (36, "\r", [.command, .shift]), (36, "\r", [.command, .option]), (36, "\r", [.command, .control]),
+            (2, "d", []), (2, "d", .option), (2, "d", .control), (2, "d", [.command, .shift]),
+            (2, "d", [.command, .option]), (49, " ", .command), (18, "1", []), (0, "a", []), (0, "a", .command),
+        ]
+        for (code, characters, modifiers) in attempts {
+            #expect(!answers.contains(KeyPolicy.action(keyCode: code, characters: characters, modifiers: modifiers)),
+                    "key \(code) \(characters ?? "nil") \(modifiers)")
+        }
+        #expect(KeyPolicy.action(keyCode: 36, characters: "\r") == .activate)
+    }
+
+    @Test func theChordsAreNotRowsAndCommandFStillFinds() {
+        #expect(KeyPolicy.action(keyCode: 3, characters: "f", modifiers: .command) == .find)
+        #expect(KeyPolicy.action(keyCode: 53, characters: "\u{1B}", modifiers: .command) == .close)
     }
 
     @Test func theNumberKeysNeverTargetHistoryOrItsToggle() {
