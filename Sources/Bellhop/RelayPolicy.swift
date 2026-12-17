@@ -642,12 +642,12 @@ enum ProtectedPaths {
         return false
     }
 
-    /// An extended-glob group, `@(a|b)` or `+(a)`, which an engine that honours them reads as a
-    /// choice of names. fnmatch here does not, so such a segment is treated as matching anything.
-    /// `?(` and `*(` hold a plain wildcard already, `!(` holds `!`, and a bare `(` (a route group such
-    /// as `(auth)`) or an `@` not followed by `(` (`@types`) is a literal name.
+    /// An extended-glob group (`@(`, `+(`, `*(`, `?(` or `!(`), which an engine that honours them
+    /// reads as a choice of names. fnmatch here reads the `(` literally, so such a segment is treated
+    /// as matching anything. A bare `(` (a route group such as `(auth)`) or an `@` not followed by
+    /// `(` (`@types`) is a literal name.
     private static func hasExtglob(_ segment: String) -> Bool {
-        segment.scalarContains("@(") || segment.scalarContains("+(")
+        ["@(", "+(", "*(", "?(", "!("].contains(where: segment.scalarContains)
     }
 
     /// A glob name that picks names by pattern.
@@ -934,7 +934,9 @@ struct ToolTarget {
 
     /// A glob whose literal directory goes through a `node_modules` below the search path only once
     /// resolved (a link inside the project can point at one) and then picks names by pattern: the
-    /// pattern could name `.bin`. A prefix that cannot be settled is refused.
+    /// pattern could name `.bin`. A prefix that cannot be settled is refused. A `node_modules` written
+    /// in the prefix is left to the pattern rules, and only the prefix before the first wildcard
+    /// name is resolved: a link met after it is not followed.
     private static func prefixLeadsIntoNodeModules(_ glob: String, grep: Bool, base: String,
                                                    _ paths: ProjectPaths) -> Bool {
         guard let prefixes = ProtectedPaths.wildcardPrefixes(glob) else { return true }

@@ -1336,7 +1336,7 @@ struct ApprovalPathTests {
         #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"]))), "\(glob)")
     }
 
-    @Test("a Glob, which lists names, may still use a bare wildcard pair or an .md file", arguments: [
+    @Test("a Glob, which lists names, may use a bare wildcard pair or an .md file", arguments: [
         "**/*", "*", "*/*", "**/**/*", "docs/*.md",
     ])
     func globBareWildcards(_ glob: String) {
@@ -1415,7 +1415,8 @@ struct ApprovalPathTests {
 
     @Test("an extended-glob group could spell node_modules or .bin, so a glob using one there is refused", arguments: [
         ("", "node_modules/@(.bin)/tool"), ("", "**/node_modules/+(.bin)/x"), ("", "@(node_modules)/.bin/x"),
-        ("", "**/@(node_modules|x)/**/@(.bin|.y)/z"), ("node_modules", "@(*)/tool"), ("node_modules", "+(a|b)/tool"),
+        ("", "**/@(node_modules|x)/**/@(.bin|.y)/z"), ("", "node_modules/*(.bin)/tool"), ("", "*(node_modules)/.bin/x"),
+        ("", "node_modules/?(.bin)/tool"), ("node_modules", "*(a|b)/tool"), ("node_modules", "?(a)/tool"), ("node_modules", "@(*)/tool"), ("node_modules", "+(a|b)/tool"),
         ("node_modules", "@(.bin)/tool"),
     ])
     func extglobNodeModulesBin(_ path: String, _ glob: String) {
@@ -1465,7 +1466,7 @@ struct ApprovalPathTests {
         for glob in ["link/pkg/index.js", "link/pkg/.bin/x"] {
             #expect(isEligible(evaluate(request("Glob", ["pattern": glob]), links: modules)), "\(glob)")
         }
-        // Searching from inside node_modules is judged by the search path, as before.
+        // A search from inside node_modules is judged by its search path, and a literal first name passes.
         #expect(isEligible(evaluate(request("Glob", ["pattern": "pkg/**/*.js", "path": "node_modules"]))))
     }
 
