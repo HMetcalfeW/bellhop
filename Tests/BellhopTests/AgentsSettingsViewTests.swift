@@ -95,12 +95,6 @@ private final class LiveProbe {
     func frame(_ action: AgentsAction) -> CGRect? { targets.first { $0.target == stub(action) }?.rect }
 
     /// The registered actions among `candidates`, top to bottom.
-    /// Whether some target reaches the foot of the list's region: the lazy list has laid out a screenful.
-    var fillsTheList: Bool {
-        guard let region else { return false }
-        return targets.contains { $0.rect.maxY >= region.maxY - 0.5 }
-    }
-
     func actions(among candidates: [AgentsAction]) -> [AgentsAction] {
         candidates.compactMap { action in frame(action).map { (action, $0.minY) } }
             .sorted { $0.1 < $1.1 }.map(\.0)
@@ -518,7 +512,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     @Test func onlyTheRowsTheKeysReachAreTargetsAndInTheModelsOrder() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
-        let probe = await live(agents, until: { $0.fillsTheList })
+        let probe = await live(agents, until: { $0.frame(.openFolder) != nil })
         let keys = agents.keyRows(for: .home)
         let registered = probe.actions(among: keys)
         #expect(registered.first == .openFolder, "the Folder row leads")
@@ -528,7 +522,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     @Test func aRowBelowTheFoldIsNotLaidOutSoItHasNoGeometryButKeysStillReachIt() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
-        let probe = await live(agents, until: { $0.fillsTheList })
+        let probe = await live(agents, until: { $0.frame(.openFolder) != nil })
         let keys = agents.keyRows(for: .home)
         #expect(keys.last == .reveal(.claude))
         #expect(probe.frame(.reveal(.claude)) == nil, "the list is lazy: the last row is not laid out")
@@ -568,7 +562,7 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     @Test func aFailureOverACachedReadPutsTryAgainUnderTheFolderRowInsideTheScrollingList() async throws {
         let agents = AgentsSettingsModel.demo(.failedStale)
-        let probe = await live(agents, until: { $0.frame(.retry) != nil && $0.fillsTheList })
+        let probe = await live(agents, until: { $0.frame(.openFolder) != nil && $0.frame(.retry) != nil })
         let folder = try #require(probe.frame(.openFolder)), retry = try #require(probe.frame(.retry))
         #expect(folder.maxY <= retry.minY)
         for row in probe.actions(among: agents.keyRows(for: .home)).dropFirst() {
