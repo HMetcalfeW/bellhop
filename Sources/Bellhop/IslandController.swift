@@ -311,6 +311,8 @@ final class IslandController: NSObject {
     /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
     /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
     private var claudeStatusEndsRunning = false
+    /// The same for the Antigravity row.
+    private var agyStatusEndsRunning = false
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
     private var triggerTime: TimeInterval?
     private var hasOpened = false
@@ -337,6 +339,8 @@ final class IslandController: NSObject {
     private(set) var leaveHeld = false
     /// Bumped by each Claude `status` request, so only the latest answer is applied.
     private var claudeEpoch = 0
+    /// The same for Antigravity's `agy-status`.
+    private var agyEpoch = 0
     /// The one copy of the hook state. Settings → Hooks, the right-click menu and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
@@ -385,6 +389,7 @@ final class IslandController: NSObject {
 
     func show() {
         readClaudeStatus(thenEnd: false)
+        readAgyStatus(thenEnd: false)
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
         warmUsage()
@@ -465,6 +470,7 @@ final class IslandController: NSObject {
         model.updateSystem {
             $0.claude = sharedHooks.claude
             $0.codex = sharedHooks.codex
+            $0.agy = sharedHooks.agy
             $0.claudeOutdated = sharedHooks.claudeOutdated
             $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
@@ -754,7 +760,7 @@ final class IslandController: NSObject {
         if target?.isJumpRecoveryAction == true {
             changed = [changed, recoveryLayoutChangedAt].compactMap { $0 }.max()
         }
-        if target == .settings(.confirmHookOff(.claude)) || target == .settings(.confirmHookOff(.codex)) {
+        if case .settings(.confirmHookOff) = target {
             changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmDisconnect)) {
@@ -1507,11 +1513,29 @@ final class IslandController: NSObject {
         rebuildSetup()
     }
 
-    /// Settings became visible: both agents' hook status is read again, so the root's Hooks value
+    /// Settings became visible: every agent's hook status is read again, so the root's Hooks value
     /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
     private func refreshHookStatus() {
         readClaudeStatus(thenEnd: false)
+        readAgyStatus(thenEnd: false)
         codexHooks.refresh(force: true)
+    }
+
+    /// Asks Antigravity's `agy-status`. Only the latest request's answer counts. `thenEnd` also ends
+    /// the install or removal that asked, whatever the answer, even when a later read supersedes it.
+    private func readAgyStatus(thenEnd: Bool) {
+        agyEpoch += 1
+        let epoch = agyEpoch
+        if thenEnd { agyStatusEndsRunning = true }
+        runHooks("agy-status") { [weak self] code, _ in
+            guard let self, self.agyEpoch == epoch else { return }
+            let ends = self.agyStatusEndsRunning
+            self.agyStatusEndsRunning = false
+            self.changeHooks {
+                $0.agy = AgyHookState(exitCode: code)
+                if ends { $0.running[.agy] = nil }
+            }
+        }
     }
 
     /// Asks Claude's `status`. Only the latest request's answer counts.
@@ -1543,6 +1567,27 @@ final class IslandController: NSObject {
         case (.claude, .installing): runClaudeHook("install", command)
         case (.claude, .removing): runClaudeHook("uninstall", command)
         case (.codex, _): runCodexHook(command)
+        case (.agy, .installing): runAgyHook("agy-install", command)
+        case (.agy, .removing): runAgyHook("agy-uninstall", command)
+        }
+    }
+
+    private func runAgyHook(_ name: String, _ command: HookCommand) {
+        let revision = store.hookReceiptRevision(for: .agy)
+        runHooks(name) { [weak self] code, _ in
+            guard let self else { return }
+            guard code == 0 else {
+                // Exit 5: hooks.json is unreadable, or the name "bellhop" is somebody else's.
+                self.agyEpoch += 1
+                self.agyStatusEndsRunning = false
+                self.changeHooks {
+                    $0.agy = .error
+                    $0.running[.agy] = nil
+                }
+                return
+            }
+            self.store.resetHookReceipt(for: .agy, ifUnchangedSince: revision)
+            self.readAgyStatus(thenEnd: true)
         }
     }
 
@@ -1582,6 +1627,7 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             if now.claude != before.claude { $0.claude = now.claude }
             if now.codex != before.codex { $0.codex = now.codex }
+            if now.agy != before.agy { $0.agy = now.agy }
             if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
             if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
             if now.running != before.running { $0.running = now.running }
@@ -2312,13 +2358,23 @@ enum Hooks {
         return text.contains("bellhop-hook")
     }
 
+    /// Whether a failed run is worth a log line. The status reads answer 1 and 2 as ordinary
+    /// results ("not installed", "needs repair"), so only an unexpected code from them is logged.
+    static func logsFailure(_ command: String, code: Int32) -> Bool {
+        switch command {
+        case "status": return false
+        case "agy-status": return ![0, 1, 2].contains(code)
+        default: return code != 0
+        }
+    }
+
     /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
     /// when it ends (whatever its exit status) with the exit code and the output.
     static func run(_ command: String, completion: @escaping (Int32, String) -> Void = { _, _ in }) {
         // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
         // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(Paths.hookBinary.path, [command]) { code, output in
-            if code != 0, command != "status" { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
+            if Hooks.logsFailure(command, code: code) { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
             completion(code, output)
         }
     }

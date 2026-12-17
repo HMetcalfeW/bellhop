@@ -50,7 +50,7 @@ enum SettingsEffect: Equatable {
     case chooseFile
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
-    case refreshHookStatus   // settings became visible: read both agents' hook status again
+    case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
@@ -1787,7 +1787,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
-    case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving"
+    case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
@@ -1799,7 +1799,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
-             .hooksReceiving: .hooks
+             .hooksReceiving, .hooksAntigravity: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
@@ -1814,6 +1814,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksRunning: .running
         case .hooksNone: .nothingInstalled
         case .hooksUpdate: .outdated
+        case .hooksAntigravity: .allInstalled
         case .general:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed; return s }()
         case .generalUsageOff:
