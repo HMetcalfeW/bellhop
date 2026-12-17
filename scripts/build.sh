@@ -4,6 +4,110 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Install state. The exit trap owns every clean-up, so no path leaves a stray directory, a held
+# lock or a missing app behind (see install_app).
+launch_dir="" lock_dir="" stage_root="" old_root="" keep_old="" install_state="" swapped="" had_old=""
+APPS_DIR="$HOME/Applications"
+DEST="$APPS_DIR/Bellhop.app"
+LOCK="$APPS_DIR/.bellhop-install.lock"
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  set +e
+  [ -z "$launch_dir" ] || rm -rf "$launch_dir"
+  [ "$install_state" != stopped ] || restore_old_app
+  [ -z "$stage_root" ] || rm -rf "$stage_root"
+  [ -z "$old_root" ] || [ -n "$keep_old" ] || rm -rf "$old_root"
+  [ -z "$lock_dir" ] || rm -rf "$lock_dir"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Runs from the exit trap when the install failed after the running app was stopped: puts the old
+# bundle back and starts it, so the owner is never left without a working Bellhop. If the failed
+# copy cannot be cleared from $DEST, or the old bundle cannot be moved back, the old bundle stays in
+# $old_root (moving it into a surviving $DEST would nest it inside the broken bundle) and the error
+# says where.
+restore_old_app() {
+  echo "error: the install failed after Bellhop was stopped; restoring the previous app" >&2
+  if [ -n "$old_root" ] && [ -d "$old_root/Bellhop.app" ]; then
+    if [ -e "$DEST" ]; then
+      mv "$DEST" "$stage_root/failed.app" || rm -rf "$DEST" || true
+    fi
+    if [ -e "$DEST" ] || ! mv "$old_root/Bellhop.app" "$DEST"; then
+      keep_old=1
+      echo "error: could not restore the previous app; it is kept at $old_root/Bellhop.app" >&2
+      return 0
+    fi
+  elif [ -n "$swapped" ]; then
+    mv "$DEST" "$stage_root/failed.app" || rm -rf "$DEST" || true
+  fi
+  [ -n "$had_old" ] || { echo "error: there was no previous app to restore" >&2; return 0; }
+  # A half-started new copy would make the start below a no-op, so stop it first.
+  scripts/relaunch.sh stop || true
+  scripts/relaunch.sh start "$DEST" || echo "error: the previous app is back at $DEST but did not start" >&2
+}
+
+# lock_holder_alive PID: true only while PID is a running build.sh. A bare liveness check would
+# take a pid that the system reused after a crash or reboot for a live install.
+lock_holder_alive() {
+  local pid="$1" cmd
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  # If ps itself fails, assume the holder is live: refusing an install is safer than a double one.
+  cmd="$(ps -p "$pid" -o command= 2>/dev/null)" || return 0
+  case "$cmd" in *build.sh*) return 0 ;; *) return 1 ;; esac
+}
+
+# One install at a time, from before the build to the swap: the build writes the shared build/
+# directory, and two runs would also stop and swap the same bundle under each other. A plain build
+# takes no lock, and the checkout scripts/install-main.sh does first is not covered. The lock holds
+# its owner's pid, so a lock left by a killed run is told apart from a live one.
+acquire_install_lock() {
+  local holder moved
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    holder="$(cat "$LOCK/pid" 2>/dev/null || true)"
+    if lock_holder_alive "$holder" \
+       || { [ -z "$holder" ] && [ -z "$(find "$LOCK" -maxdepth 0 -mmin +5 2>/dev/null)" ]; }; then
+      echo "error: another install is running (lock $LOCK, pid ${holder:-unknown}); not installing. If none is, remove that directory." >&2
+      exit 1
+    fi
+    echo "Removing the install lock left by a finished run (pid ${holder:-none})" >&2
+    # Renaming the stale lock away succeeds for one run only, so two runs cannot both take it over.
+    moved="$APPS_DIR/.bellhop-install.lock.stale.$$"
+    mv "$LOCK" "$moved" 2>/dev/null || {
+      echo "error: another install took over the stale lock first; not installing" >&2; exit 1; }
+    if [ "$(cat "$moved/pid" 2>/dev/null || true)" != "$holder" ]; then
+      mv "$moved" "$LOCK" 2>/dev/null || true
+      echo "error: another install took over the stale lock first; not installing" >&2
+      exit 1
+    fi
+    rm -rf "$moved"
+    mkdir "$LOCK" || { echo "error: could not take the install lock $LOCK" >&2; exit 1; }
+  fi
+  lock_dir="$LOCK"
+  echo $$ > "$LOCK/pid"
+}
+
+# Takes the lock, then reports and sweeps what earlier runs left. Under the lock no other install is
+# staging, so staging directories are debris. A kept previous app (see restore_old_app) is only
+# reported: it may be the sole copy of a working app.
+begin_install() {
+  mkdir -p "$APPS_DIR"
+  acquire_install_lock
+  rm -rf "$APPS_DIR"/.Bellhop.app.install.*
+  local kept
+  for kept in "$APPS_DIR"/.Bellhop.app.old.*; do
+    [ -e "$kept" ] || continue
+    echo "warning: a previous app kept by an earlier failed install is at $kept; delete it once the installed app works" >&2
+  done
+}
+
+[ "${1:-}" != install ] || begin_install
+
+
 swift build -c release
 BIN="$(swift build -c release --show-bin-path)"
 
@@ -56,76 +160,12 @@ plutil -insert 'com\.apple\.security\.cs\.disable-library-validation' -bool true
 codesign --force --sign "$SIGN" --identifier dev.bellhop.app --options runtime \
   --entitlements "$DEV_ENTITLEMENTS" "$APP"
 
-# State for the exit trap, which owns every clean-up so no path leaves a stray directory, a held
-# lock or a missing app behind (see install_app).
-launch_dir="" lock_dir="" stage_root="" old_root="" keep_old="" install_state="" swapped="" had_old=""
-APPS_DIR="$HOME/Applications"
-DEST="$APPS_DIR/Bellhop.app"
-
-cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM
-  set +e
-  [ -z "$launch_dir" ] || rm -rf "$launch_dir"
-  [ "$install_state" != stopped ] || restore_old_app
-  [ -z "$stage_root" ] || rm -rf "$stage_root"
-  [ -z "$old_root" ] || [ -n "$keep_old" ] || rm -rf "$old_root"
-  [ -z "$lock_dir" ] || rm -rf "$lock_dir"
-  exit "$rc"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# Runs from the exit trap when the install failed after the running app was stopped: puts the old
-# bundle back and starts it, so the owner is never left without a working Bellhop. A bundle that
-# cannot be restored stays in $old_root for recovery, and the error says where.
-restore_old_app() {
-  echo "error: the install failed after Bellhop was stopped; restoring the previous app" >&2
-  if [ -n "$swapped" ]; then
-    mv "$DEST" "$stage_root/failed.app" || rm -rf "$DEST" || true
-  fi
-  if [ -n "$old_root" ] && [ -d "$old_root/Bellhop.app" ]; then
-    if ! mv "$old_root/Bellhop.app" "$DEST"; then
-      keep_old=1
-      echo "error: could not restore the previous app; it is still at $old_root/Bellhop.app" >&2
-      return 0
-    fi
-  fi
-  [ -n "$had_old" ] || { echo "error: there was no previous app to restore" >&2; return 0; }
-  # A half-started new copy would make the start below a no-op, so stop it first.
-  scripts/relaunch.sh stop || true
-  scripts/relaunch.sh start "$DEST" || echo "error: the previous app is back at $DEST but did not start" >&2
-}
-
-# One install at a time: two runs would stop and swap the same bundle under each other. The lock
-# records its owner's pid so a lock left by a killed run is told apart from a live one.
-acquire_install_lock() {
-  local lock="$APPS_DIR/.bellhop-install.lock" holder
-  if ! mkdir "$lock" 2>/dev/null; then
-    holder="$(cat "$lock/pid" 2>/dev/null || true)"
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-      echo "Removing the install lock left by a finished run (pid $holder)" >&2
-      rm -rf "$lock"
-      mkdir "$lock" || { echo "error: could not take the install lock $lock" >&2; exit 1; }
-    else
-      echo "error: another install is running (lock $lock, pid ${holder:-unknown}); not installing. If none is, remove that directory." >&2
-      exit 1
-    fi
-  fi
-  lock_dir="$lock"
-  echo $$ > "$lock/pid"
-}
-
-# Copies the built bundle next to the destination, proves the copy is whole and signed, and only
-# then stops the app and swaps it in with renames on one volume. Any failure before the stop leaves
-# the running app alone; any failure after it restores the old bundle (see restore_old_app).
+# Under the lock begin_install took, copies the built bundle next to the destination, proves the
+# copy is whole and signed, and only then stops the app and swaps it in with renames on one volume.
+# Any failure before the stop leaves the running app alone; any failure after it restores the old
+# bundle (see restore_old_app). The Info.plist test is cheap and independent of codesign's rules,
+# and a missing one is exactly how a partial copy shows up.
 install_app() {
-  mkdir -p "$APPS_DIR"
-  acquire_install_lock
-  # Under the lock nothing else is staging, so earlier staging directories are leftovers of a killed run.
-  rm -rf "$APPS_DIR"/.Bellhop.app.install.*
-
   stage_root="$(mktemp -d "$APPS_DIR/.Bellhop.app.install.XXXXXX")"
   local staged="$stage_root/Bellhop.app"
   ditto "$APP" "$staged" || {
