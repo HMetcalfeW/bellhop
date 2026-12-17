@@ -93,6 +93,21 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(s.displayTitle == nil)
     }
 
+    @Test func theSmartAndGeneratedTitlesSitBetweenTheFoundTitleAndTheHeadline() {
+        var s = full()
+        s.smartTitle = "Smart"
+        s.generatedTitle = "Generated"
+        #expect(s.displayTitle == "Session")
+        s.title = nil
+        #expect(s.displayTitle == "Found", "the agent's own name beats Bellhop's")
+        s.foundTitle = nil
+        #expect(s.displayTitle == "Smart")
+        s.smartTitle = " "
+        #expect(s.displayTitle == "Generated")
+        s.generatedTitle = nil
+        #expect(s.displayTitle == "Do the thing")
+    }
+
     @Test func lastPromptAndFolderNeverTitleARow() {
         var s = row("a", cwd: "/Users/h/Projects/atlas")
         s.lastPrompt = "something"
@@ -127,6 +142,43 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         store.ingest(agentEnvelope("UserPromptSubmit", session: "a", ts: 3, extra: ["prompt": "go"]))
         #expect(calls.count == 1)
         #expect(store.sessions["a"]?.foundTitle == "Found")
+    }
+
+    @Test func theGeneratedLookupRunsBesideTheTitleLookupAndFillsItsOwnField() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var calls: [String] = []
+        store.titleLookup = { _, _, _ in nil }
+        store.generatedTitleLookup = { agent, id, _ in calls.append("\(agent) \(id)"); return "Generated" }
+        store.ingest(agentEnvelope("PreToolUse", session: "a", agent: "codex", ts: 1))
+        #expect(calls.isEmpty)
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "a", agent: "codex", ts: 2, extra: ["prompt": "go"]))
+        #expect(calls == ["codex a"])
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+        #expect(store.sessions["a"]?.foundTitle == nil)
+        // A later empty or missing answer leaves what was found.
+        store.generatedTitleLookup = { _, _, _ in nil }
+        store.ingest(agentEnvelope("Stop", session: "a", agent: "codex", ts: 3))
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+    }
+
+    @Test func aGeneratedTitleAloneStillAppliesWhenThereIsNoTitleLookup() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.generatedTitleLookup = { _, _, _ in "Generated" }
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "a", agent: "codex", ts: 1, extra: ["prompt": "go"]))
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+    }
+
+    @Test func theTwoLookupsAnswerTogetherAndNeitherHidesTheOther() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.titleLookup = { _, _, _ in "Found" }
+        store.generatedTitleLookup = { _, _, _ in "Generated" }
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "a", agent: "codex", ts: 1, extra: ["prompt": "go"]))
+        #expect(store.sessions["a"]?.foundTitle == "Found")
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+        #expect(store.sessions["a"]?.displayTitle == "Found")
     }
 }
 

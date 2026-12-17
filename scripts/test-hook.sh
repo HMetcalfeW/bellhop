@@ -14,7 +14,7 @@ HOOK="$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")"
 # Unix socket paths max out near 104 bytes, so keep this short (not $TMPDIR).
 T="$(mktemp -d /tmp/bh.XXXXXX)"
 export BELLHOP_HOME="$T"
-unset BELLHOP_PID BELLHOP_DEMO CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
+unset BELLHOP_PID BELLHOP_DEMO BELLHOP_CLASSIFIER CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
 SUPPORT="$T/Library/Application Support/Bellhop"
 SOCK="$SUPPORT/bellhop.sock"
 SPOOL="$SUPPORT/sessions"
@@ -73,10 +73,13 @@ start_listener
 PAYLOAD=$(python3 -I -c '
 import json
 big="y"*5000
+# 5,000 characters: the first 1,500 carry HEAD-MARK, the 1,000 that must be dropped MIDDLE-MARK, the last 2,500 TAIL-MARK.
+message="HEAD-MARK"+"h"*1491+"MIDDLE-MARK"+"m"*989+"t"*2491+"TAIL-MARK"
+assert len(message)==5000
 print(json.dumps({"session_id":"sess-1","hook_event_name":"PostToolUse","cwd":"/tmp/p",
  "tool_name":"Bash","tool_input":{"command":big,"nested":{"a":{"b":{"c":{"d":{"e":"deep"}}}}},"list":list(range(50))},
  "tool_response":{"stdout":"HUGE"*1000},
- "last_assistant_message":big,"prompt":"short"}))')
+ "last_assistant_message":message,"prompt":"short"}))')
 out="$(BELLHOP_PID=4242 TERM_PROGRAM=TestTerm BELLHOP_TEST_UNLISTED=fixture \
   "$HOOK" <<<"$PAYLOAD" 2>"$T/stderr")"; rc=$?
 wait_lines 1 || bad "envelope received"
@@ -86,6 +89,7 @@ check "stderr empty" test ! -s "$T/stderr"
 check "envelope: v/agent" test "$(q 1 "d['v'],d['agent']")" = "1 claude"
 check "envelope: pid (BELLHOP_PID override)" test "$(q 1 "d['pid']")" = "4242"
 check "envelope: pid override alone is not synthetic" test "$(q 1 "'synthetic' in d")" = "False"
+check "envelope: no classifier flag by default" test "$(q 1 "'classifier' in d")" = "False"
 check "envelope: tty key present" test "$(q 1 "'tty' in d")" = "True"
 check "envelope: ts is recent" python3 -I -c "import json,time;d=json.loads(open('$OUT').read().splitlines()[0]);assert abs(time.time()-d['ts'])<30"
 check "envelope: env forwarded" test "$(q 1 "d['env'].get('TERM_PROGRAM')")" = "TestTerm"
@@ -96,7 +100,11 @@ check "envelope: event preserved" test "$(q 1 "d['event']['session_id'],d['event
 check "tool_response stripped" test "$(q 1 "'tool_response' in d['event']")" = "False"
 check "no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
 check "tool_input string clipped to 1500 + ellipsis" test "$(q 1 "len(d['event']['tool_input']['command'])")" = "1501"
-check "last_assistant_message clipped to 4000 + ellipsis" test "$(q 1 "len(d['event']['last_assistant_message'])")" = "4001"
+check "last_assistant_message over 4000 keeps head + join + tail (4003 characters)" test "$(q 1 "len(d['event']['last_assistant_message'])")" = "4003"
+check "last_assistant_message: the join sits at offset 1500" test "$(q 1 "d['event']['last_assistant_message'][1500:1503] == ' … '")" = "True"
+check "last_assistant_message: first 1500 and last 2500 kept, middle gone" test "$(q 1 "d['event']['last_assistant_message'] == 'HEAD-MARK'+'h'*1491+' … '+'t'*2491+'TAIL-MARK'")" = "True"
+check "last_assistant_message: head and tail markers kept" test "$(q 1 "'HEAD-MARK' in d['event']['last_assistant_message'] and 'TAIL-MARK' in d['event']['last_assistant_message']")" = "True"
+check "last_assistant_message: middle marker gone" test "$(q 1 "'MIDDLE-MARK' in d['event']['last_assistant_message']")" = "False"
 check "short fields untouched" test "$(q 1 "d['event']['prompt']")" = "short"
 check "tool_input list capped at 20" test "$(q 1 "len(d['event']['tool_input']['list'])")" = "20"
 check "tool_input depth capped" test "$(q 1 "d['event']['tool_input']['nested']['a']['b']['c']['d']")" = "…"
@@ -111,6 +119,7 @@ check "SessionEnd still forwarded" test "$(q 2 "d['event']['hook_event_name']")"
 BELLHOP_DEMO=1 "$HOOK" <<<'{"session_id":"demo","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 3
 check "demo events are marked synthetic" test "$(q 3 "d.get('synthetic')")" = "True"
+check "demo events are not marked as classifier runs" test "$(q 3 "'classifier' in d")" = "False"
 # The start time lets Bellhop tell a reused pid from the session's own process (SessionEnd: nothing is spooled).
 BELLHOP_PID=$$ "$HOOK" <<<'{"session_id":"started","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 4
@@ -122,6 +131,38 @@ print(time.mktime(time.strptime(out, '%a %b %d %H:%M:%S %Y')))
 BELLHOP_PID=2147483000 "$HOOK" <<<'{"session_id":"nopid","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 5
 check "envelope: no pid_started for a pid that does not exist" test "$(q 5 "'pid_started' in d")" = "False"
+
+echo "== long fields"
+# Only the final message keeps its end; a prompt, a message and an error are still cut at 4000 + ellipsis.
+for n in 3000 4000 4001; do
+  python3 -I -c "
+import json
+print(json.dumps({'session_id':'len-$n','hook_event_name':'Stop','last_assistant_message':'a'*1000+'b'*($n-2000)+'c'*1000}))" | "$HOOK" >/dev/null
+done
+wait_lines 8
+check "last_assistant_message of 3000 characters is untouched" test "$(q 6 "d['event']['last_assistant_message'] == 'a'*1000+'b'*1000+'c'*1000")" = "True"
+check "last_assistant_message of exactly 4000 characters is untouched" test "$(q 7 "d['event']['last_assistant_message'] == 'a'*1000+'b'*2000+'c'*1000")" = "True"
+check "last_assistant_message of 4001 characters is cut to head + join + tail" test "$(q 8 "d['event']['last_assistant_message'] == 'a'*1000+'b'*500+' … '+'b'*1500+'c'*1000")" = "True"
+python3 -I -c "
+import json
+print(json.dumps({'session_id':'others','hook_event_name':'UserPromptSubmit','prompt':'p'*5000,'message':'m'*5000,'error':'e'*5000}))" | "$HOOK" >/dev/null
+wait_lines 9
+check "prompt, message and error are cut to 4000 + ellipsis" test "$(q 9 "[len(d['event'][k]) for k in ('prompt','message','error')]")" = "[4001, 4001, 4001]"
+check "prompt, message and error keep their start and have no join" test "$(q 9 "[d['event'][k] == c*4000+'…' for k, c in (('prompt','p'),('message','m'),('error','e'))]")" = "[True, True, True]"
+
+echo "== classifier flag"
+BELLHOP_CLASSIFIER=1 "$HOOK" <<<'{"session_id":"cls-on","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 10
+check "BELLHOP_CLASSIFIER=1 marks the envelope" test "$(q 10 "d.get('classifier')")" = "True"
+BELLHOP_CLASSIFIER=0 "$HOOK" <<<'{"session_id":"cls-zero","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 11
+check "BELLHOP_CLASSIFIER=0 does not mark it" test "$(q 11 "'classifier' in d")" = "False"
+"$HOOK" <<<'{"session_id":"cls-unset","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 12
+check "no BELLHOP_CLASSIFIER does not mark it" test "$(q 12 "'classifier' in d")" = "False"
+check "the classifier flag is not the demo flag" test "$(q 10 "'synthetic' in d")" = "False"
+# The sessions above are not what the spool checks below look at.
+rm -f "$SPOOL"/len-*.json "$SPOOL"/others.json "$SPOOL"/cls-*.json
 "$HOOK" <<<'{"session_id":"../evil","hook_event_name":"Stop"}' >/dev/null
 check "unsafe session id is not spooled" bash -c "[ ! -e '$SUPPORT/evil.json' ] && [ ! -e '$T/Library/Application Support/evil.json' ] && [ -z \"\$(ls '$SPOOL')\" ]"
 "$HOOK" <<<'{"hook_event_name":"Stop"}' >/dev/null
