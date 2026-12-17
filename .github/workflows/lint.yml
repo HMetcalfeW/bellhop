@@ -58,12 +58,18 @@ jobs:
           shellcheck --version
           shellcheck --severity=warning scripts/*.sh
       - name: actionlint
+        # Runs even if an earlier check failed, so each reports on its own; the job still fails if any does.
+        if: ${{ !cancelled() }}
         shell: bash
         run: actionlint
       - name: Banned content
+        # Runs even if an earlier check failed, so each reports on its own; the job still fails if any does.
+        if: ${{ !cancelled() }}
         shell: bash
         run: scripts/check-banned.sh
       - name: Tests of the checks
+        # Runs even if an earlier check failed, so each reports on its own; the job still fails if any does.
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           scripts/test-check-banned.sh

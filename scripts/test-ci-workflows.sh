@@ -521,6 +521,11 @@ check "lint pins checkout to the same SHA as the macOS workflow" bash -c "[ -n '
 check "lint checkout does not persist credentials" grep -qx '          persist-credentials: false' "$LINT"
 check "lint downloads are verified with sha256sum -c" bash -c "[ \"\$(grep -c 'sha256sum -c' '$LINT')\" -eq 2 ]"
 check "lint runs actionlint, check-banned and the new tests" bash -c "grep -qx '        run: actionlint' '$LINT' && grep -q 'scripts/check-banned.sh' '$LINT' && grep -q 'scripts/test-check-banned.sh' '$LINT' && grep -q 'scripts/test-ci-workflows.sh' '$LINT'"
+for lint_step in actionlint "Banned content" "Tests of the checks"; do
+  check "lint step '$lint_step' runs even if an earlier step failed (so each reports on its own)" bash -c "
+    step_block() { awk -v want=\"- name: \$1\" 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$LINT'; }
+    step_block \"\$1\" | grep -qxF '        if: \${{ !cancelled() }}'" _ "$lint_step"
+done
 check "dependabot watches github-actions weekly" bash -c "grep -q 'package-ecosystem: github-actions' '$ROOT/.github/dependabot.yml' && grep -q 'interval: weekly' '$ROOT/.github/dependabot.yml'"
 
 # The lint job shellchecks every script, with no exemptions, and that step is run for real when the

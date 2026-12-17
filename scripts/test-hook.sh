@@ -1015,7 +1015,7 @@ d = sys.argv[1]
 for i in range(20000):
     open(os.path.join(d, "a%05d.md" % i if i % 40 == 0 else "f%05d.txt" % i), "w").close()
 PY
-check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(ls "$HCH/.claude/agents" | grep -c '\.md$')" = 500 -a "$(ls "$HCH/.claude/agents" | wc -l | tr -d ' ')" = 20000
+check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' -name '*.md' | wc -l | tr -d ' ')" = 500 -a "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l | tr -d ' ')" = 20000
 runhc read claude
 check "harness-config/claude: a folder of 20000 entries is cut at the cap, not walked to its end (fewer than the 500 agent files listed)" hjq "len(R[('claude.agentFiles',None)]['value']['list'])<500"
 rm -rf "$HCH/.claude/agents"
@@ -1103,7 +1103,7 @@ done
 
 # --- Codex
 mkdir -p "$HCX/agents" "$HCX/rules"
-check "harness-config/fixtures: the Codex home holds nothing but the folders the test made" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$')"
+check "harness-config/fixtures: the Codex home holds nothing but the folders the test made" test -z "$(find "$HCX" -mindepth 1 -maxdepth 1 ! -name agents ! -name rules)"
 printf 'x' > "$HCX/agents/reviewer.toml"; printf 'x' > "$HCX/agents/notes.md"; printf 'x' > "$HCX/rules/default.rules"
 printf 'model = "gpt-6.2-sol"\n' > "$HCX/config.toml"
 export BELLHOP_TEST_SECRET_TOKEN=x
@@ -1128,7 +1128,7 @@ check "harness-config/codex --models: the models, the hidden one dropped, the de
 check "harness-config/codex --models: the profiles of both pages with their allowed flag" hjq "[(p['id'],p['allowed']) for p in d['profiles']]==[(':workspace',True),(':read-only',False),('corp',True)]"
 check "harness-config/codex --models: requirements hold the four allow-lists and nothing else, a granular policy by name" hjq "d['requirements']=={'allowedApprovalPolicies':['on-request','granular'],'allowedWebSearchModes':['disabled','cached'],'allowedPermissionProfiles':{':workspace':True}}"
 check "harness-config/codex --models: agent and rule file names, by their own suffix" bash -c "grep -q reviewer.toml '$T/hc.out' && grep -q default.rules '$T/hc.out' && ! grep -q notes.md '$T/hc.out'"
-check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$' -e '^config.toml$')"
+check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(find "$HCX" -mindepth 1 -maxdepth 1 ! -name agents ! -name rules ! -name config.toml)"
 check "harness-config/codex --models: a layer's file that is not there is missing, one that is there is ok" hjq "[f['state'] for f in d['files']]==['missing','ok','missing']"
 
 # Without --models model/list is never sent; without --cwd no folder is sent anywhere.

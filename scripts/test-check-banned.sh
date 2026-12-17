@@ -264,7 +264,7 @@ let argv = [\"codex\", \"-a\",
 expect fail "marker without a reason on a split argv pair does not exempt it" "$(fresh_repo m15)" Sources/App/Fixture.swift "let argv = [\"codex\", \"-a\",
     \"never\"] // check-banned: allow"
 expect fail "marker never exempts a Co-Authored-By trailer" "$(fresh_repo m16)" docs/notes.md "$TRAILER: Someone $OK_C"
-expect fail "marker never exempts a 'Generated with' line" "$(fresh_repo m17)" docs/notes.md "$GEN a tool $OK_C"
+expect fail "marker never exempts a 'Generated with' line" "$(fresh_repo m17)" docs/notes.md "$GEN Tool $OK_C"
 expect fail "marker never exempts a vendor extension path" "$(fresh_repo m18)" "assets/openai.chatgpt-0.4.1/icon.png" "x $OK_C"
 expect fail "marker never exempts an extra .icns" "$(fresh_repo m19)" Resources/Vendor.icns "x $OK_C"
 
@@ -322,7 +322,7 @@ expect fail "a split argv pair in a -diff file is still found" "$repo_a2" Source
 expect fail "a split argv pair in a binary-attributed file is still found" "$repo_a2" Sources/App/Bin.swift "let argv = [\"codex\", \"-a\",
     \"never\"]"
 expect fail "an attribution trailer in a -diff file is still found" "$repo_a" docs/hidden.md "$TRAILER: Someone"
-expect fail "an attribution line in a binary-attributed file is still found" "$repo_a" docs/hidden2.md "$GEN a tool"
+expect fail "an attribution line in a binary-attributed file is still found" "$repo_a" docs/hidden2.md "$GEN Tool"
 expect fail "an extra .icns marked binary is still flagged" "$repo_a" Resources/Hidden.icns "x"
 
 # --- the trim of the pinned line is the same in every locale: only space, tab and CR ---
@@ -330,6 +330,54 @@ NBSP=$'\xc2\xa0'
 expect pass "the pinned line with a trailing tab and CR passes" "$(fresh_repo t1)" "$PIN_PATH" "$PIN_TEXT"$'\t\r'
 expect fail "the pinned line with a leading no-break space fails" "$(fresh_repo t2)" "$PIN_PATH" "${NBSP}${PIN_TEXT}"
 expect fail "the pinned line with a trailing no-break space fails" "$(fresh_repo t3)" "$PIN_PATH" "${PIN_TEXT}${NBSP}"
+
+# --- symlinks, submodules and case variants in the flag scope ---
+# expect_repo <pass|fail> <description> <dir>: runs the check on a repo that was set up by hand.
+expect_repo() { expect "$1" "$2" "$3"; }
+repo_s1="$(fresh_repo s1)"
+echo 'let x = 1' > "$repo_s1/Sources/App/Real.swift"
+ln -s Real.swift "$repo_s1/Sources/App/Link.swift"
+git -C "$repo_s1" add -A
+expect_repo fail "a file symlink under Sources fails" "$repo_s1"
+repo_s2="$(fresh_repo s2)"
+mkdir -p "$repo_s2/elsewhere" && echo 'let y = 1' > "$repo_s2/elsewhere/A.swift"
+ln -s ../../elsewhere "$repo_s2/Sources/App/Linked"
+git -C "$repo_s2" add -A
+expect_repo fail "a directory symlink under Sources fails" "$repo_s2"
+repo_s3="$(fresh_repo s3)"
+ln -s ../docs/readme.md "$repo_s3/scripts/tool.sh"
+git -C "$repo_s3" add -A
+expect_repo fail "a symlinked script under scripts/ fails" "$repo_s3"
+repo_s4="$(fresh_repo s4)"
+git -C "$repo_s4" update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,Sources/Vendor
+expect_repo fail "a submodule (gitlink) under Sources fails" "$repo_s4"
+repo_s5="$(fresh_repo s5)"
+ln -s ../docs/readme.md "$repo_s5/docs/link.md"
+git -C "$repo_s5" add docs/link.md
+expect_repo pass "a symlink outside the flag scope is not a problem" "$repo_s5"
+repo_s6="$(fresh_repo s6)"
+ln -s real-test.sh "$repo_s6/scripts/test-link.sh"
+git -C "$repo_s6" add -A
+expect_repo pass "a symlink among the exempt test scripts is not a problem" "$repo_s6"
+# Built by hand: fresh_repo creates a Sources/ directory, and on a case-insensitive file system
+# `sources/` would then be the same directory. core.ignorecase=false stops git folding the case itself.
+repo_s7="$TMP/s7"
+mkdir -p "$repo_s7/sources/App"
+git -C "$repo_s7" init -q
+git -C "$repo_s7" config core.ignorecase false
+echo "args.append(\"$MODE\")" > "$repo_s7/sources/App/Run.swift"
+git -C "$repo_s7" add -A
+expect_repo fail "a flag under a lower-case 'sources/' directory fails (case-insensitive file systems)" "$repo_s7"
+repo_s8="$(fresh_repo s8)"
+mkdir -p "$repo_s8/Scripts"
+echo "codex $MODE" > "$repo_s8/Scripts/Run.SH"
+git -C "$repo_s8" add -A
+expect_repo fail "a flag in 'Scripts/Run.SH' fails" "$repo_s8"
+repo_s9="$(fresh_repo s9)"
+echo "codex $MODE" > "$repo_s9/scripts/TEST-evil.sh"
+git -C "$repo_s9" add -A
+expect_repo fail "a case variant of an exempt test-script name is scanned" "$repo_s9"
+expect pass "a flag under Tests/ is still out of scope with the case-insensitive scope" "$(fresh_repo s10)" Tests/App/Argv.swift "let bad = \"$SKIP\""
 
 expect pass "ordinary '-a' flags do not trip it" "$(fresh_repo n1)" Sources/App/Git.swift 'let argv = ["git", "branch", "-a"]'
 expect pass "'-a' followed by another flag does not trip it" "$(fresh_repo n2)" scripts/ls.sh 'ls -a --color'
@@ -354,9 +402,26 @@ expect pass "an untracked file with the flag is ignored" "$repo_a12"
 expect fail "attribution trailer in a doc" "$(fresh_repo b1)" docs/notes.md "$TRAILER: Someone <a@b.c>"
 expect fail "attribution trailer, lower case" "$(fresh_repo b2)" docs/notes.md "co-authored-by: Someone"
 expect fail "attribution trailer in Sources" "$(fresh_repo b3)" Sources/App/Note.swift "// $TRAILER: x"
-expect fail "'Generated with' line in a doc" "$(fresh_repo b4)" docs/notes.md "$GEN a tool"
-expect fail "'Generated with' line in a script" "$(fresh_repo b5)" scripts/x.sh "# $GEN a tool"
+expect fail "'Generated with' line in a doc" "$(fresh_repo b4)" docs/notes.md "$GEN Tool"
+expect fail "'Generated with' line in a script" "$(fresh_repo b5)" scripts/x.sh "# $GEN Tool"
 expect pass "lower-case 'generated with' prose is fine" "$(fresh_repo b6)" docs/notes.md "snapshots are generated with scripts/snapshot.sh"
+# What is and is not attribution. The three real lines from the tree pass; real trailers fail.
+expect pass "prose that names the trailer rule is not a trailer (CONTRIBUTING.md:148)" "$(fresh_repo r1)" CONTRIBUTING.md "Do not add \`$TRAILER\` trailers or \"generated with\" lines to commits, pull requests or files."
+expect pass "a settings key and its label are not a trailer (HarnessSetting.swift:488)" "$(fresh_repo r2)" Sources/BellhopSupport/HarnessSetting.swift "            r(\"coAuthored\", \"Co-authored-by (old key)\", .git, keys(\"includeCoAuthoredBy\"), .info, .view, .scalar,"
+expect pass "a catalog row naming the old key is not a trailer (HarnessCatalogTests.swift:98)" "$(fresh_repo r3)" Tests/BellhopTests/HarnessCatalogTests.swift "        claude.coAuthored|Co-authored-by (old key)|includeCoAuthoredBy|info|view"
+expect pass "the token with no colon is prose" "$(fresh_repo r4)" docs/notes.md "Commits never carry a $TRAILER line."
+expect fail "a real trailer in a commit-message-like .md file fails" "$(fresh_repo r5)" docs/commit-msg.md "feat: add a thing
+
+$TRAILER: Name <a@b.example>"
+expect fail "a real trailer inside a Swift string fails" "$(fresh_repo r6)" Sources/App/Msg.swift "let message = \"fix: x\\n\\n$TRAILER: Name <a@b.example>\""
+expect fail "a trailer with the colon spaced out fails" "$(fresh_repo r7)" docs/notes.md "  $TRAILER :Name"
+expect fail "a trailer in backticks fails" "$(fresh_repo r8)" docs/notes.md "\`$TRAILER: Name <a@b.example>\`"
+expect fail "a trailer in upper case fails" "$(fresh_repo r9)" docs/notes.md "CO-AUTHORED-BY: Name <a@b.example>"
+expect fail "an emoji 'Generated with' link line fails" "$(fresh_repo r10)" docs/pr.md "🤖 $GEN [Tool](https://tool.example)"
+expect fail "a plain 'Generated with <Tool>' line fails" "$(fresh_repo r11)" docs/pr.md "$GEN Tool"
+expect fail "'Generated with' followed by a link fails" "$(fresh_repo r12)" Sources/App/Msg.swift "// $GEN [X]"
+expect pass "lower-case 'generated with' prose passes" "$(fresh_repo r13)" docs/notes.md "the picture was generated with a script"
+expect pass "'Generated with' followed by a lower-case word passes" "$(fresh_repo r14)" docs/notes.md "$GEN care by the team"
 expect pass "AGENTS.md may state the rule" "$(fresh_repo b7)" AGENTS.md "Never add $TRAILER or \"$GEN\"."
 expect pass "check script itself is exempt" "$(fresh_repo b8)" scripts/check-banned.sh "# $TRAILER"
 expect pass "check's own test is exempt" "$(fresh_repo b9)" scripts/test-check-banned.sh "# $TRAILER"

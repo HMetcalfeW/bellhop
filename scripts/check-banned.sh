@@ -117,7 +117,23 @@ scan() { # label, then git grep arguments
 }
 
 # The scope of the flag checks: the app's sources and the scripts, minus tests and this script.
-FLAG_SCOPE=(Sources 'scripts/*.sh' 'scripts/*.py' ':(exclude)scripts/test-*' ':(exclude)scripts/check-banned.sh')
+# The includes are case-insensitive, because APFS is: `sources/App/Run.swift` is the same file there.
+# The excludes stay case-sensitive, so a case variant of an exempt name is scanned, not skipped.
+FLAG_SCOPE=(':(icase)Sources' ':(icase)scripts/*.sh' ':(icase)scripts/*.py' ':(exclude)scripts/test-*' ':(exclude)scripts/check-banned.sh')
+
+# git grep reads a symlink as its target path and does not enter a submodule, so a flag could sit
+# behind either. Neither belongs in the scope: fail on any entry of mode 120000 or 160000.
+# The files the multi-line pass reads are the regular ones from the same listing.
+scope_files=()
+while IFS= read -r -d '' entry; do
+  mode="${entry%% *}"
+  if [ "$mode" = 120000 ] || [ "$mode" = 160000 ]; then
+    echo "check-banned: a symlink or submodule in the flag scope cannot be scanned (AGENTS.md: Safety): ${entry#*$'\t'}" >&2
+    failed=1
+  else
+    scope_files+=("${entry#*$'\t'}")
+  fi
+done < <(git -C "$ROOT" ls-files -s -z -- "${FLAG_SCOPE[@]}")
 
 # The flag check. `git grep -z` prints path NUL line NUL text NEWLINE, so a path may hold colons
 # (or newlines) without confusing the split. Every hit goes through judge.
@@ -138,10 +154,6 @@ if ! command -v perl >/dev/null 2>&1; then
   echo "check-banned: perl is required for the multi-line argv check" >&2
   exit 2
 fi
-scope_files=()
-while IFS= read -r -d '' file; do
-  scope_files+=("$file")
-done < <(git -C "$ROOT" ls-files -z -- "${FLAG_SCOPE[@]}")
 if [ "${#scope_files[@]}" -gt 0 ]; then
   rc=0
   # Records on stdout, NUL separated: kind, path, line, text. MARKED means the line where the pair
@@ -210,10 +222,15 @@ fi
 
 EXEMPT=(':(exclude)AGENTS.md' ':(exclude)scripts/check-banned.sh' ':(exclude)scripts/test-check-banned.sh')
 
+# What AGENTS.md bans is the trailer and the attribution line, not every mention of the words. A
+# trailer is the token, a colon and a name or an address, in any case ("Co-Authored-By: Name <a@b>").
+# An attribution line is "Generated with" followed by a tool, written as a link or a capitalised name
+# ("Generated with [Tool](url)", "Generated with Tool"). Prose that names the rule, and a settings key
+# such as includeCoAuthoredBy, do not match.
 scan "Co-Authored-By trailer (AGENTS.md: Git and PRs)" \
-  -i -F -e 'Co-Authored-By' -- . "${EXEMPT[@]}"
+  -i -E -e 'Co-Authored-By[[:space:]]*:[[:space:]]*[[:alnum:]<]' -- . "${EXEMPT[@]}"
 scan "'Generated with' attribution (AGENTS.md: Git and PRs)" \
-  -F -e 'Generated with' -- . "${EXEMPT[@]}"
+  -E -e 'Generated with[[:space:]]+(\[|[[:upper:]])' -- . "${EXEMPT[@]}"
 
 if [ "$failed" -ne 0 ]; then
   echo "check-banned: FAILED" >&2
