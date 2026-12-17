@@ -531,7 +531,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         let url: URL
 
         init(_ files: [String] = [], executables: [String] = []) throws {
-            url = FileManager.default.temporaryDirectory
+            url = TestEnv.temporaryDirectory
                 .appendingPathComponent("bellhop-detect-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             for name in files + executables {
@@ -704,7 +704,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func theFreeCheckReadsAMentionInAFile() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-mention-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-mention-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("settings.json")
         #expect(!Hooks.mentionsHook(at: file), "no file")

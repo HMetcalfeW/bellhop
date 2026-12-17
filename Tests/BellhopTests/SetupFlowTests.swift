@@ -45,7 +45,7 @@ private final class Rig {
         claudeAtStart = (status == 13 ? 0 : 1, Rig.status(status))
         self.loginOffered = Box(loginOffered)
         self.loginOn.value = loginOn
-        let codexFile = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-codex-\(UUID().uuidString).json")
+        let codexFile = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-codex-\(UUID().uuidString).json")
         if presence.codex { try? "bellhop-hook".write(to: codexFile, atomically: true, encoding: .utf8) }
         self.codexFile = codexFile
         let codexRuns = codexRuns, codexPending = codexPending

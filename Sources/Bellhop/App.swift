@@ -29,19 +29,21 @@ struct ApprovalPath {
 /// Builds the server and the coordinator from their edges and starts the coordinator. The socket
 /// listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
 /// agent), so a default install never listens. A failed `start()` is logged and leaves approval
-/// unavailable; the hook then falls back to the normal prompt.
+/// unavailable; the hook then falls back to the normal prompt. `limits` is for tests of the flow,
+/// which give the hook more than the product's 2 s to write its request on a loaded machine.
 @MainActor
 func makeApprovalPath(
     notifications: PhoneNotifications, presence: PresenceSource, clock: RelayClock, socketPath: String,
     sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
     randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
+    limits: DecisionServer.Limits = DecisionServer.Limits(),
     title: @escaping (String) -> String, audit: @escaping (RelayAuditEntry) -> Void
 ) -> ApprovalPath {
     // The handler needs the coordinator and the coordinator needs the server. Both references
     // are weak so that `ApprovalPath` is the only owner.
     final class Link { weak var coordinator: ApprovalCoordinator? }
     let link = Link()
-    let server = DecisionServer(path: socketPath) { line, connection in
+    let server = DecisionServer(path: socketPath, limits: limits) { line, connection in
         MainActor.assumeIsolated {
             guard let coordinator = link.coordinator else { return connection.finish(nil) }
             connection.onGone = coordinator.receive(line, finish: connection.finish)
@@ -236,14 +238,20 @@ extension HarnessSettingsStore {
     /// than that ends as `Run.outputTooLarge` at the source and is never held in memory. The child inherits
     /// the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude and Codex
     /// through HOME, PATH and CODEX_HOME, and reads nothing else from it.
-    static let liveRunner: Runner = { executable, args, completion in
-        Run.detached(executable, args, timeout: 25, discardStderr: true,
-                     outputLimit: HarnessContract.maxSnapshotBytes, completion: completion)
+    static let liveRunner: Runner = runner(schedule: nil)
+
+    /// The app's runner with the deadline armed by `schedule`; nil arms the real timer. A test passes its own
+    /// to decide when the 25 s deadline fires.
+    static func runner(schedule: Run.Schedule?) -> Runner {
+        { executable, args, completion in
+            Run.detached(executable, args, timeout: 25, discardStderr: true,
+                         outputLimit: HarnessContract.maxSnapshotBytes, schedule: schedule, completion: completion)
+        }
     }
 
     /// The app's store. A hook that is missing, too old to know the subcommand or slow ends as a failed
     /// read, which the Agents page shows with Try Again; nothing here can crash.
-    static func live(binary: String = Paths.hookBinary.path) -> HarnessSettingsStore {
-        HarnessSettingsStore(binary: binary, runner: liveRunner)
+    static func live(binary: String = Paths.hookBinary.path, schedule: Run.Schedule? = nil) -> HarnessSettingsStore {
+        HarnessSettingsStore(binary: binary, runner: runner(schedule: schedule))
     }
 }

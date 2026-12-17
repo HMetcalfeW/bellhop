@@ -3,8 +3,11 @@
 #   scripts/test.sh                       everything
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
-#   scripts/test.sh hook                  scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, test-entry)
+#   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
+#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, test-entry, hang-guard)
+#
+# Every script stage, and swift test, runs under scripts/hang-guard.sh as a background job whose
+# output goes through a fifo to tee, so that a signal sent to this script alone is acted on at once.
 #
 # Every stage runs even when an earlier one fails. Each stage ends with one "== name: PASS|FAIL (Ns)"
 # line, a summary table closes the run, and the exit status is non-zero if any stage failed or was
@@ -25,6 +28,12 @@
 #
 # BELLHOP_SWIFTPM_FLAGS holds extra SwiftPM flags, split on spaces, for every swift test and swift build
 # call here. In a sandbox that blocks SwiftPM's nested sandbox, use BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
+#
+# BELLHOP_TEST_HANG_SECONDS (default 300) is how long swift test and each script stage may print nothing
+# before scripts/hang-guard.sh stops it, names the tests that did not finish and exits 124. For swift
+# test, silence is counted from "Test run started", not from the start of the build; for a script
+# stage, from its start. The hook build is guarded only for signals: silence before its "Build complete"
+# is not counted, on purpose, because a quiet cold build is healthy.
 #
 # With only the Command Line Tools (no Xcode), Swift Testing lives in a private
 # Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
@@ -57,6 +66,11 @@ case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number 
 [ ${#filter[@]} -eq 0 ] || min_tests=1
 
 swift_log=""
+events_file=""
+fifo_dir=""
+guard_pid=""
+tee_pid=""
+pending_sig=""
 tmp_home=""
 mount_cmd="${BELLHOP_TEST_MOUNT:-mount}"
 detach_cmd="${BELLHOP_TEST_DETACH:-hdiutil}"
@@ -108,17 +122,58 @@ remove_tmp_home() {
   echo "warning: could not remove the temp home $tmp_home ($n error lines from rm); the run's result is unchanged" >&2
 }
 
+# Passes SIGNAL to the guard and waits for it, then ends tee, so that nothing is still writing to the
+# temp files when they are removed. The guard stops its command before it exits.
+stop_guard() { # SIGNAL
+  if [ -n "$guard_pid" ]; then
+    kill "-$1" "$guard_pid" 2>/dev/null || true
+    wait "$guard_pid" 2>/dev/null || true
+    guard_pid=""
+  fi
+  if [ -n "$tee_pid" ]; then
+    kill -TERM "$tee_pid" 2>/dev/null || true
+    wait "$tee_pid" 2>/dev/null || true
+    tee_pid=""
+  fi
+}
+
 cleanup() {
   local status=$?
+  stop_guard TERM
+  [ -z "$fifo_dir" ] || rm -rf "$fifo_dir"
   [ -z "$swift_log" ] || rm -f "$swift_log"
+  [ -z "$events_file" ] || rm -f "$events_file"
   [ -z "$tmp_home" ] || remove_tmp_home || true
   exit "$status"
 }
-# Signals exit through the EXIT trap so the temp files are removed on Ctrl-C and kill too.
+# Signals exit through the EXIT trap so the temp files are removed on Ctrl-C and kill too. The guard
+# runs in the background and is waited for, because bash holds a trap back while a foreground
+# command runs: a signal sent to this script alone would wait for the whole Swift run. `wait`
+# returns at once for a trapped signal.
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+install_traps() {
+  trap 'stop_guard HUP; exit 129' HUP
+  trap 'stop_guard INT; exit 130' INT
+  trap 'stop_guard TERM; exit 143' TERM
+}
+# While tee and the guard are being started their pids are not known yet, so a signal is only noted.
+hold_traps() {
+  pending_sig=""
+  trap 'pending_sig=HUP' HUP
+  trap 'pending_sig=INT' INT
+  trap 'pending_sig=TERM' TERM
+}
+# Acts on a signal noted while tee and the guard were being started. Every exit from that interval
+# comes through here, the failure branches included, so that a signal is never lost.
+settle_signal() {
+  install_traps
+  case "$pending_sig" in
+    HUP) stop_guard HUP; exit 129 ;;
+    INT) stop_guard INT; exit 130 ;;
+    TERM) stop_guard TERM; exit 143 ;;
+  esac
+}
+install_traps
 
 if [ "${BELLHOP_TEST_HOMES_PROVIDED:-}" = 1 ]; then
   for var in HOME CFFIXED_USER_HOME BELLHOP_HOME CODEX_HOME; do
@@ -157,6 +212,35 @@ skip_stage() { # NAME REASON
 # A message on its own line even when swift's last output had no trailing newline.
 note() { printf '\n%s\n' "$*"; }
 
+# guarded LOG GUARD_ARGS...: runs scripts/hang-guard.sh GUARD_ARGS... and sets guard_code to its
+# status; the output goes to the terminal and a copy to LOG. The guard's output goes through a fifo
+# to tee so that the guard itself is the background job: its pid is what a signal is passed to, and
+# its status is the command's. Job control (set -m) gives it a process group of its own and a
+# SIGINT that is not ignored. Returns non-zero when the job could not be set up.
+guarded() {
+  local log="$1"
+  shift
+  guard_code=0
+  hold_traps
+  fifo_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-fifo.XXXXXX")" || { settle_signal; return 1; }
+  mkfifo "$fifo_dir/out" || { settle_signal; rm -rf "$fifo_dir"; fifo_dir=""; return 1; }
+  tee "$log" <"$fifo_dir/out" &
+  tee_pid=$!
+  set -m
+  scripts/hang-guard.sh "$@" >"$fifo_dir/out" 2>&1 </dev/null &
+  guard_pid=$!
+  set +m
+  settle_signal
+  wait "$guard_pid" || guard_code=$?
+  guard_pid=""
+  wait "$tee_pid" || true
+  tee_pid=""
+  rm -rf "$fifo_dir"; fifo_dir=""
+}
+# A script stage: the same job, fifo and trap path as swift test, so every stage can be stopped by
+# a signal and by the guard.
+guarded_stage() { guarded /dev/null -- "$@" || return 1; return "$guard_code"; }
+
 # Swift tests, streamed to the terminal and kept in a temp file to read the count from.
 unit_stage() {
   local code count last
@@ -168,8 +252,14 @@ unit_stage() {
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
   swift_log="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || return 1
-  "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} 2>&1 | tee "$swift_log"
-  code="${PIPESTATUS[0]}"
+  # swift test prints in large blocks when stdout is a pipe, so the guard watches Swift Testing's
+  # event file, which is written as the events happen. A hang exits 124 and names the tests.
+  events_file="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-events.XXXXXX")" || return 1
+  guarded "$swift_log" --after 'Test run started' --events "$events_file" -- \
+    "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} \
+    --event-stream-output-path "$events_file" --event-stream-version 0 || return 1
+  code=$guard_code
+  rm -f "$events_file"; events_file=""
   # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
   # it carries no colour codes) and drop thousands separators.
   last="$(grep -Eo 'Test run with [0-9,]+ tests?[^.]*' "$swift_log" | tail -n 1 || true)"
@@ -194,7 +284,13 @@ unit_stage() {
   note "swift test ran $count tests (floor $min_tests)"
 }
 
-hook_build_stage() { "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook; }
+# Run through the guard so that a signal reaches the build at once; the marker is the build's last
+# line, so the guard never counts its silence.
+hook_build_stage() {
+  guarded /dev/null --after 'Build complete' -- \
+    "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook || return 1
+  return "$guard_code"
+}
 
 if [ "$what" != hook ]; then
   stage "swift tests" unit_stage
@@ -205,8 +301,8 @@ if [ "$what" != unit ]; then
   hook_started=$SECONDS
   if hook_build_stage; then
     record "hook build" PASS "$((SECONDS - hook_started))"
-    stage "task-hook" python3 -I "$stages/test-task-hook.py" .build/debug/bellhop-hook
-    stage "hook" bash "$stages/test-hook.sh"
+    stage "task-hook" guarded_stage python3 -I "$stages/test-task-hook.py" .build/debug/bellhop-hook
+    stage "hook" guarded_stage bash "$stages/test-hook.sh"
   else
     record "hook build" FAIL "$((SECONDS - hook_started))"
     skip_stage "task-hook" "hook build failed"
@@ -215,17 +311,18 @@ if [ "$what" != unit ]; then
 fi
 
 if [ "$what" = all ]; then
-  stage "release" bash "$stages/test-release.sh"
-  stage "release-workflow" bash "$stages/test-release-workflow.sh"
-  stage "cask" bash "$stages/test-homebrew-cask.sh"
-  stage "relaunch" bash "$stages/test-relaunch.sh"
-  stage "build" bash "$stages/test-build.sh"
-  stage "gate" bash "$stages/test-gate.sh"
-  stage "worktree" bash "$stages/test-worktree.sh"
-  stage "install-main" bash "$stages/test-install-main.sh"
-  stage "check-banned" bash "$stages/test-check-banned.sh"
-  stage "ci-workflows" bash "$stages/test-ci-workflows.sh"
-  stage "test-entry" bash "$stages/test-test-entry.sh"
+  stage "release" guarded_stage bash "$stages/test-release.sh"
+  stage "release-workflow" guarded_stage bash "$stages/test-release-workflow.sh"
+  stage "cask" guarded_stage bash "$stages/test-homebrew-cask.sh"
+  stage "relaunch" guarded_stage bash "$stages/test-relaunch.sh"
+  stage "build" guarded_stage bash "$stages/test-build.sh"
+  stage "gate" guarded_stage bash "$stages/test-gate.sh"
+  stage "worktree" guarded_stage bash "$stages/test-worktree.sh"
+  stage "install-main" guarded_stage bash "$stages/test-install-main.sh"
+  stage "check-banned" guarded_stage bash "$stages/test-check-banned.sh"
+  stage "ci-workflows" guarded_stage bash "$stages/test-ci-workflows.sh"
+  stage "test-entry" guarded_stage bash "$stages/test-test-entry.sh"
+  stage "hang-guard" guarded_stage bash "$stages/test-hang-guard.sh"
 fi
 
 echo

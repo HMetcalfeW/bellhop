@@ -17,48 +17,34 @@ private func awaitTimer(_ rig: ApprovalRig, _ seconds: TimeInterval) async throw
 }
 
 /// A check the test holds shut until `open()`, so a request can be left mid-check. It runs on a
-/// background queue, so blocking it never blocks the main actor.
+/// background queue, so blocking it never blocks the main actor. A test opens the gate in a
+/// `defer`, so a failed expectation cannot leave a check blocked.
 private final class CheckGate: @unchecked Sendable {
     private let entered = DispatchSemaphore(value: 0)
     private let released = DispatchSemaphore(value: 0)
     private let lock = NSLock()
-    private let holdLimit: DispatchTimeInterval
     private var threads: [Bool] = []
-    private var timedOut = 0
-
-    /// `holdLimit` is only a guard against a test that never opens the gate.
-    init(holdLimit: DispatchTimeInterval = .seconds(120)) { self.holdLimit = holdLimit }
 
     /// Whether each check ran on the main thread.
     var ranOnMain: [Bool] { lock.withLock { threads } }
-
-    /// How many checks gave up waiting to be released.
-    var timeouts: Int { lock.withLock { timedOut } }
 
     var check: ApprovalCoordinator.Check {
         { [self] request, config, away in
             lock.withLock { threads.append(Thread.isMainThread) }
             entered.signal()
-            // After a timeout nothing is passed on, so one stuck gate cannot release later checks.
-            if released.wait(timeout: .now() + holdLimit) == .success {
-                released.signal()
-            } else {
-                lock.withLock { timedOut += 1 }
-            }
+            released.wait()
+            // Passing the release on lets every held check through once the test opens the gate.
+            released.signal()
             return ApprovalCoordinator.systemCheck(request, config, away)
         }
     }
 
-    /// Records, on the calling test, a check that gave up. Call it from the test, not the check's thread.
-    func reportTimeouts() {
-        if timeouts > 0 { Issue.record("\(timeouts) held eligibility check(s) were never released") }
-    }
-
     /// Returns once a check has started; the test thread is not the main actor's, so it may block.
-    func waitUntilEntered() async -> Bool {
-        await withCheckedContinuation { continuation in
+    func waitUntilEntered() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global().async { [entered] in
-                continuation.resume(returning: entered.wait(timeout: .now() + 60) == .success)
+                entered.wait()
+                continuation.resume()
             }
         }
     }
@@ -103,12 +89,11 @@ private final class ChangingResolver: @unchecked Sendable {
 }
 
 @MainActor
-@Suite(.timeLimit(.minutes(2))) struct ApprovalCoordinatorTests {
+@Suite struct ApprovalCoordinatorTests {
     // MARK: the policy check runs off the main queue
 
     @Test func theEligibilityCheckRunsOffTheMainThreadAndTheRequestStillGoesOut() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
         gate.open()
         let rig = try ApprovalRig(check: gate.check)
         let (probe, opened) = try await rig.request()
@@ -158,10 +143,10 @@ private final class ChangingResolver: @unchecked Sendable {
 
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         #expect(probe.finishes.isEmpty)  // the main actor was free while the check was held
         probe.gone?()
         #expect(probe.unanswered)
@@ -176,10 +161,10 @@ private final class ChangingResolver: @unchecked Sendable {
 
     @Test func approvalSwitchedOffDuringTheCheckEndsTheWaiterOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         try rig.notifications.setApprovalEnabled(false, bucket: "claude")
         try #require(await settled(probe))
         gate.open()
@@ -191,10 +176,10 @@ private final class ChangingResolver: @unchecked Sendable {
 
     @Test func aResultThatArrivesAfterTheWaiterLeftDoesNotConsumeARateLimitSlot() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         probe.gone?()
         gate.open()
         await approvalSettle()
@@ -207,12 +192,12 @@ private final class ChangingResolver: @unchecked Sendable {
 
     @Test func checksPastTheCapAreUnansweredAtOnceAndASlotFreesOnlyWhenItsCheckReturns() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         var stuck: [WaiterProbe] = []
         for i in 0..<ApprovalCoordinator.maxChecks {
             stuck.append(rig.send(rig.editLine(sid: "session-\(i)")))
-            try #require(await gate.waitUntilEntered())
+            await gate.waitUntilEntered()
         }
         let over = rig.send(rig.editLine(sid: "session-over"))
         #expect(over.unanswered)  // concluded inside `receive`, with no check started
@@ -233,17 +218,6 @@ private final class ChangingResolver: @unchecked Sendable {
         try #require(await approvalEventually { gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1 })
         #expect(next.finishes.isEmpty)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
-    }
-
-    @Test func aHeldCheckThatGivesUpIsReportedAndDoesNotReleaseTheNextOne() async throws {
-        // A short hold limit is the thing under test here; nothing else in the suite sets one.
-        let gate = CheckGate(holdLimit: .milliseconds(100))
-        let rig = try ApprovalRig(check: gate.check)
-        _ = rig.send(rig.editLine(sid: "session-a"))
-        _ = rig.send(rig.editLine(sid: "session-b"))
-        // Both give up. Passing the semaphore on after a timeout would let the second one through.
-        try #require(await approvalEventually { gate.timeouts == 2 })
-        #expect(gate.ranOnMain.count == 2)
     }
 
     // MARK: happy paths
@@ -971,7 +945,7 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
 }
 
 @MainActor
-@Suite(.timeLimit(.minutes(2))) struct ApprovalCoordinatorLocalTests {
+@Suite struct ApprovalCoordinatorLocalTests {
     // MARK: local only, no pairing
 
     @Test(arguments: [ReplyDecision.allow, .deny])
@@ -1468,10 +1442,10 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
 
     @Test func goingFromPresentToAwayEndsNothingAndOnlyTheNextReturnDoes() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(approval: ["codex": true], check: gate.check)
         let probe = rig.send(rig.editLine(agent: "codex"))
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         // The user comes back while the request is still being checked: it registers with them present.
         rig.presence.away = false
         gate.open()
@@ -1607,10 +1581,10 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
 extension ApprovalCoordinatorLocalTests {
     @Test func aRecordChangeDuringTheCheckOfAnIslandHeldWaiterNeverReachesThePhone() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         let local = try #require(rig.coordinator.localRequests.first)
         try rig.notifications.setApprovalEnabled(false, bucket: "claude")
         #expect(rig.coordinator.checkingCount == 0, "the phone channel closed with the record")
@@ -1649,10 +1623,10 @@ extension ApprovalCoordinatorLocalTests {
 
     @Test func aRequestWhoseDeadlinePassedDuringTheCheckEndsWithoutReachingThePhone() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         // The island lets go while the check runs, so only the phone's check holds the waiter. The
         // expiry timer was armed for the island and fires with nothing to expire.
         rig.setLocal("claude", false)

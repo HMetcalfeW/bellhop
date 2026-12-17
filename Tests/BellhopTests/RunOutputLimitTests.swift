@@ -57,8 +57,12 @@ import Testing
 
 /// The app's store runs the hook through `Run.detached` with the contract's 1 MB limit.
 @Suite struct HarnessSettingsStoreLiveLimitTests {
+    /// The app's 25 s deadline is armed and never fires, so a stalled fake on a starved machine cannot
+    /// turn a passing run into a failure.
+    private let neverFires = Run.Schedule { _, _ in }
+
     private func hook(_ body: String) throws -> (url: URL, dir: URL) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-limit-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-limit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("bellhop-hook")
         try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
@@ -91,7 +95,7 @@ import Testing
             let (url, dir) = try hook("head -c \(bytes) /dev/zero | tr '\\0' a")
             defer { try? FileManager.default.removeItem(at: dir) }
             let (code, text): (Int32, String) = await withCheckedContinuation { cont in
-                HarnessSettingsStore.liveRunner(url.path, []) { cont.resume(returning: ($0, $1)) }
+                HarnessSettingsStore.runner(schedule: neverFires)(url.path, []) { cont.resume(returning: ($0, $1)) }
             }
             if refused {
                 #expect(code == Run.outputTooLarge)
@@ -109,7 +113,7 @@ import Testing
             let (url, dir) = try hook("head -c \(bytes) \"$0.out\"")
             defer { try? FileManager.default.removeItem(at: dir) }
             try Data(padded(to: bytes).utf8).write(to: URL(fileURLWithPath: url.path + ".out"))
-            let store = HarnessSettingsStore.live(binary: url.path)
+            let store = HarnessSettingsStore.live(binary: url.path, schedule: neverFires)
             await finish(store)
             if loads {
                 #expect(store.load(.claude) == .loaded(HarnessSnapshot(harness: .claude, version: "sha256:live")))
@@ -119,4 +123,43 @@ import Testing
             }
         }
     }
+
+    /// The deadline the app arms is 25 s, and when its schedule fires it, it ends a hook that never answers.
+    @Test func theAppsDeadlineIsTwentyFiveSecondsAndEndsAHookThatNeverAnswers() async throws {
+        let (url, dir) = try hook("exec sleep 600")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let armed = ArmedDeadline()
+        let schedule = Run.Schedule { seconds, work in armed.set(seconds, work) }
+        let code: Int32 = await withCheckedContinuation { cont in
+            HarnessSettingsStore.runner(schedule: schedule)(url.path, []) { status, _ in cont.resume(returning: status) }
+            // The runner arms the deadline before it returns, so it is held here and the hook is still running.
+            let (seconds, work) = armed.get()
+            #expect(seconds == 25)
+            guard let work else { return cont.resume(returning: -999) }
+            work.perform()
+        }
+        #expect(code == SIGTERM, "the fired deadline stops the hook")
+    }
+
+    @Test func aDeadlineThatIsNeverFiredLeavesAFinishedHookItsOwnStatus() async throws {
+        let (url, dir) = try hook("echo ok; exit 7")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (code, text): (Int32, String) = await withCheckedContinuation { cont in
+            HarnessSettingsStore.runner(schedule: neverFires)(url.path, []) { cont.resume(returning: ($0, $1)) }
+        }
+        #expect(code == 7 && text == "ok\n")
+    }
+}
+
+/// The deadline a stand-in schedule was asked to arm, read back by the test thread.
+private final class ArmedDeadline: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seconds: TimeInterval?
+    private var work: DispatchWorkItem?
+
+    func set(_ seconds: TimeInterval, _ work: DispatchWorkItem) {
+        lock.withLock { self.seconds = seconds; self.work = work }
+    }
+
+    func get() -> (TimeInterval?, DispatchWorkItem?) { lock.withLock { (seconds, work) } }
 }

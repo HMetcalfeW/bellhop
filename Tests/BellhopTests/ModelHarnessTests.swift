@@ -597,12 +597,12 @@ private enum Files {
 
 @Suite struct ClaudeRecordedBranchTests {
     private func transcript(_ text: String) -> String {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-rec-\(UUID().uuidString).jsonl")
+        let url = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-rec-\(UUID().uuidString).jsonl")
         try? text.write(to: url, atomically: true, encoding: .utf8)
         return url.path
     }
 
-    private let none = FileManager.default.temporaryDirectory.appendingPathComponent("none-\(UUID().uuidString).sqlite")
+    private let none = TestEnv.temporaryDirectory.appendingPathComponent("none-\(UUID().uuidString).sqlite")
 
     @Test func detailsCarryTheTranscriptsRecordedBranchWithOrWithoutAModel() {
         let user = #"{"type":"user","cwd":"/w","gitBranch":"feature/old","message":{"role":"user","content":"hi"}}"#

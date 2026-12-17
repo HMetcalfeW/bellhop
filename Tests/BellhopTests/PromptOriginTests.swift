@@ -323,6 +323,329 @@ private struct PromptRecord: Equatable {
         #expect(PromptOrigin.userText(#"<channel source="a<b" note='x < y'>peer words</channel> mine"#) == "mine")
     }
 
+    // MARK: Elements that follow one another
+
+    @Test(arguments: RelayedForm.allCases)
+    func anUnclosedElementAfterAClosedOneAtTheStartTakesTheRest(form: RelayedForm) {
+        let closed = form.message("one")
+        #expect(PromptOrigin.userText(closed + "\n" + form.unclosed("two")) == nil)
+        #expect(PromptOrigin.userText(closed + "\n\n  " + form.unclosed("two")) == nil)
+        #expect(PromptOrigin.userText(closed + "\n" + closed + "\n" + form.unclosed("two")) == nil)
+        let cut = hookCut(closed + "\n" + form.unclosed(String(repeating: "peer words ", count: 450)))
+        #expect(cut.count == PromptOrigin.hookCutLength && PromptOrigin.userText(cut) == nil)
+    }
+
+    @Test func anUnclosedElementOfAnotherFormAfterAClosedOneAtTheStartTakesTheRest() {
+        let closed = RelayedForm.channel.message("one")
+        #expect(PromptOrigin.userText(closed + "\n" + RelayedForm.queuedAgentMessage.unclosed("two")) == nil)
+        #expect(PromptOrigin.userText(RelayedForm.crossSession.message("one") + "\n" + RelayedForm.channel.unclosed("two")) == nil)
+        #expect(PromptOrigin.userText(#"<agent-message from="a">one</agent-message>"# + "\n" + #"<agent-message from="b">two"#) == nil)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func anUnclosedElementAfterTheUsersWordsKeepsTheRest(form: RelayedForm) {
+        let closed = form.message("one")
+        #expect(PromptOrigin.userText(closed + "\nuser words\n" + form.unclosed("two")) == "user words\n" + form.unclosed("two"))
+        #expect(PromptOrigin.userText(closed + "\n" + closed) == nil)
+        #expect(PromptOrigin.userText(form.unclosed("two")) == nil)
+        #expect(PromptOrigin.userText(closed) == nil)
+        #expect(PromptOrigin.userText("user words\n" + closed + "\n" + form.unclosed("two")) == "user words " + form.unclosed("two"))
+        let plain = #"<agent-message from="a">one</agent-message>"# + "\nuser words\n" + #"<agent-message from="b">two"#
+        #expect(PromptOrigin.userText(plain) == "user words\n" + #"<agent-message from="b">two"#)
+    }
+
+    // MARK: A closer quoted in a tag
+
+    @Test func aCloserQuotedInAnotherFormsTagDoesNotEndTheElementAroundIt() {
+        let quoted = #"<channel source="a">See <cross-session-message from="uds:/x" from-name="fix </channel> bug" "#
+            + #"from-mode="prompting">hi</cross-session-message> tail</channel>"#
+        #expect(PromptOrigin.userText(quoted) == nil)
+        #expect(PromptOrigin.userText(quoted + " mine") == "mine")
+        #expect(PromptOrigin.userText("Fix it.\n" + quoted) == "Fix it.")
+        let angle = #"<channel source="r">peer <agent-message from="a" t="<channel source='q'>">b</agent-message> more</channel>"#
+        // The `<channel>` in the agent message's attribute opens nothing, so the channel ends at its own closer
+        // and the words after it are the user's.
+        #expect(PromptOrigin.userText(angle) == nil)
+        #expect(PromptOrigin.userText(angle + "\nPlease do Y") == "Please do Y")
+    }
+
+    @Test func aCloserQuotedInATagOfTheSameFormStillDoesNotEndItsElement() {
+        #expect(PromptOrigin.userText(#"<channel source="a </channel> b">peer</channel> mine"#) == "mine")
+        #expect(PromptOrigin.userText(#"<agent-message from="a </agent-message> b">peer</agent-message> mine"#) == "mine")
+    }
+
+    @Test func theTextOfATagIsOnlyQuotedUpToItsOwnEnd() {
+        // The closer straight after the inner tag's `>` is outside the tag, so it ends the channel as usual.
+        let tight = #"<channel source="a"><cross-session-message from="b">peer</cross-session-message></channel> mine"#
+        #expect(PromptOrigin.userText(tight) == "mine")
+        let after = #"<channel source="a">x</channel> mine <cross-session-message from="b">y</cross-session-message> end"#
+        #expect(PromptOrigin.userText(after) == "mine end")
+    }
+
+    @Test func aCloserRightAtTheEndOfATagEndsTheElement() {
+        #expect(PromptOrigin.userText(#"<channel source="a"><cross-session-message from="b"></channel> mine"#) == "mine")
+        #expect(PromptOrigin.userText(#"<channel source="a"></channel> mine"#) == "mine")
+        #expect(PromptOrigin.userText(#"<channel source="a"><channel source="b"></channel></channel> mine"#) == "mine")
+    }
+
+    // MARK: A tag the text stops inside
+
+    @Test func aStrayQuoteInAnUncutPromptIsNotAValueThatSwallowsTheCloser() {
+        // Nothing was cut, so the quote that never closes is the user's or the peer's prose, and the closer
+        // after it is the element's own.
+        let open = #"<channel source="a">hi <cross-session-message from="b" from-name="fix </channel> leaked"#
+        #expect(PromptOrigin.userText(open) == "leaked")
+        let plain = #"<channel source="a">hi <cross-session-message from-name="fix </channel> mine"#
+        #expect(PromptOrigin.userText(plain) == "mine")
+        let sourceless = #"<channel source="r">the `<channel source=` attribute isn't set</channel>"#
+        #expect(PromptOrigin.userText(sourceless + "\nPlease do Y") == "Please do Y")
+        #expect(PromptOrigin.userText("Fix it.\n" + sourceless + "\nPlease do Y") == "Fix it. Please do Y")
+        let unquoted = #"<channel source="r">the <agent-message from=x isn't closed</channel>"#
+        #expect(PromptOrigin.userText(unquoted + "\nPlease do Y") == "Please do Y")
+        #expect(PromptOrigin.userText("Fix it.\n" + unquoted + "\nPlease do Y") == "Fix it. Please do Y")
+    }
+
+    @Test func aCutPromptStoppingInsideAQuotedValueLosesTheRestOfItsElement() {
+        let tag = #"<cross-session-message from="b" from-name="fix </channel> leaked"#
+        let channel = #"<channel source="a">"#
+        let body = String(repeating: "peer words ", count: 330)
+        let cut = hookCut("Fix it.\n" + channel + body + tag + String(repeating: "x", count: 600))
+        #expect(cut.count == PromptOrigin.hookCutLength && cut.hasSuffix("…") && cut.contains(tag))
+        #expect(PromptOrigin.userText(cut) == "Fix it.")
+        let alone = hookCut(channel + body + tag + String(repeating: "x", count: 600))
+        #expect(alone.count == PromptOrigin.hookCutLength && PromptOrigin.userText(alone) == nil)
+    }
+
+    // MARK: Where a quote opens a value
+
+    @Test func anApostropheInProseAfterATagFragmentOpensNoValue() {
+        let contraction = #"<channel source="r">the `<agent-message from="a"` doesn't work</channel> It's > 0"#
+        #expect(PromptOrigin.userText(contraction) == "It's > 0")
+        #expect(PromptOrigin.userText("Fix it.\n" + contraction) == "Fix it. It's > 0")
+        let head = #"<channel source="r">the `<agent-message from="a"` doesn't work "#
+        let cut = hookCut(head + String(repeating: "y", count: 4_000))
+        #expect(cut.count == PromptOrigin.hookCutLength)
+        // With no closer in a cut prompt the channel takes the rest; the apostrophe changes nothing.
+        #expect(PromptOrigin.userText(cut) == nil)
+        let closing = "</channel> "
+        let cutAfter = hookCut(head + closing + "It's > 0 " + String(repeating: "y", count: 4_000))
+        #expect(cutAfter.count == PromptOrigin.hookCutLength)
+        #expect(PromptOrigin.userText(cutAfter) == String(cutAfter.dropFirst(head.count + closing.count)))
+    }
+
+    @Test func aQuoteAfterTheEqualsSignOpensAValueWhateverItsShape() {
+        #expect(PromptOrigin.userText("<agent-message from='a </agent-message> b'>x</agent-message> mine") == "mine")
+        #expect(PromptOrigin.userText(#"<agent-message from = "a </agent-message> b" >x</agent-message> mine"#) == "mine")
+        #expect(PromptOrigin.userText("<channel\tsource =\n'a>b'>x</channel> mine") == "mine")
+        // A quote anywhere else is an ordinary scalar of the tag.
+        #expect(PromptOrigin.userText(#"<channel source="a" it's>x</channel> mine"#) == "mine")
+    }
+
+    @Test func aQuoteWithNoEqualsSignEndsTheCandidateOnlyAfterAValueThatHeldABracket() {
+        // The value before the stray quote held no `<`, so it was a value, and the quote is part of the tag.
+        #expect(PromptOrigin.userText(#"<channel source="a b" x"y">m</channel> Please"#) == "Please")
+        // The value held a `<`, so it was an open quote in prose that ran on into the next tag.
+        let raw = #"<channel source="a <b" x"y">m</channel> Please"#
+        #expect(PromptOrigin.userText(raw) == raw)
+    }
+
+    /// Opening and closing tags whose attribute values hold a quote mark of the kind that ends them: raw, escaped
+    /// with a backslash, or doubled. A relay can carry a display name like this.
+    private static let quotedValues: [(opening: String, closing: String)] = [
+        (#"<channel source="plugin:telegram:telegram" user="Bob "Bobby" Smith" chat_id="1">"#, "</channel>"),
+        (#"<channel source="plugin:telegram:telegram" user="say \"hi\"" chat_id="1">"#, "</channel>"),
+        (#"<channel source="a""b">"#, "</channel>"),
+        (#"<agent-message from="a" name="Bob "Bobby" Smith">"#, "</agent-message>"),
+        (#"<cross-session-message from="uds:/x" from-name="say \"hi\"" from-mode="prompting">"#, "</cross-session-message>"),
+        ("<channel source='o'brien' user='it''s'>", "</channel>"),
+    ]
+
+    @Test(arguments: quotedValues)
+    func aQuoteMarkInsideAnAttributeValueDoesNotHideTheElement(tag: (opening: String, closing: String)) {
+        let element = tag.opening + "msg" + tag.closing
+        #expect(PromptOrigin.userText(element) == nil)
+        #expect(PromptOrigin.userText(element + "\nPlease do Y") == "Please do Y")
+        #expect(PromptOrigin.userText("Fix it.\n" + element + "\nPlease do Y") == "Fix it. Please do Y")
+        #expect(PromptOrigin.userText(RelayedForm.introduction + "\n" + element + "\nPlease do Y") == "Please do Y")
+        let head = tag.opening + "msg" + tag.closing + "\n"
+        let cut = hookCut(head + "Please do Y " + String(repeating: "y", count: 4_000))
+        #expect(cut.count == PromptOrigin.hookCutLength)
+        #expect(PromptOrigin.userText(cut) == String(cut.dropFirst(head.count)))
+        // Cut inside the body, with no closer: the element takes the rest.
+        let open = hookCut("Fix it.\n" + tag.opening + String(repeating: "peer words ", count: 450))
+        #expect(PromptOrigin.userText(open) == "Fix it.")
+    }
+
+    @Test func aQuoteMarkInProseAfterATagFragmentEndsTheCandidateTag() {
+        // The first quote opens a value that the next one closes, and the quote before `foo` is no value, so
+        // the fragment is not a tag and the element around it ends at its own closer.
+        let fragment = #"<channel source="r">see `<channel source="a`</channel> Use "foo" -> bar"#
+        #expect(PromptOrigin.userText(fragment) == #"Use "foo" -> bar"#)
+        #expect(PromptOrigin.userText("Fix it.\n" + fragment) == #"Fix it. Use "foo" -> bar"#)
+        let head = #"<channel source="r">see `<channel source="a`</channel> "#
+        let cut = hookCut(head + #"Use "foo" -> bar "# + String(repeating: "y", count: 4_000))
+        #expect(cut.count == PromptOrigin.hookCutLength)
+        #expect(PromptOrigin.userText(cut) == String(cut.dropFirst(head.count)))
+    }
+
+    @Test func aFragmentWhoseValueRunsOnIntoProseEndsAtTheNextQuoteMark() {
+        // No value has closed before the quote, so it is no part of a tag.
+        let noValue = #"<channel source="r"> <channel source=x"> </channel>"#
+        #expect(PromptOrigin.userText(noValue + "\nPlease do Y") == "Please do Y")
+        #expect(PromptOrigin.userText("Fix it.\n" + noValue + "\nPlease do Y") == "Fix it. Please do Y")
+        // The value that closed ran past a `>`, so it was a quote in prose, and the next quote ends the candidate.
+        let past = #"<channel source="r">see <channel source="a b> "foo" -></channel>"#
+        #expect(PromptOrigin.userText(past + "\nPlease do Y") == "Please do Y")
+        #expect(PromptOrigin.userText("Fix it.\n" + past + "\nPlease do Y") == "Fix it. Please do Y")
+        let sameTag = #"<channel source="a>b" x"y">m</channel> Please"#
+        #expect(PromptOrigin.userText(sameTag) == sameTag)
+    }
+
+    @Test func anElementAfterAStrayQuoteInTheUsersProseIsNotSwallowed() {
+        let raw = #"Fix it. Why does <channel source="a fail?"# + "\n" + #"<agent-message from="peer">SECRET</agent-message>"#
+        let tail = String(repeating: "tail words ", count: 50)
+        #expect(PromptOrigin.userText(raw + " " + tail) == #"Fix it. Why does <channel source="a fail?"# + " " + tail.trimmingCharacters(in: .whitespaces))
+        #expect(PromptOrigin.userText(raw) == #"Fix it. Why does <channel source="a fail?"#)
+        let cut = hookCut(raw + " " + String(repeating: "tail words ", count: 400))
+        #expect(cut.count == PromptOrigin.hookCutLength)
+        #expect(PromptOrigin.userText(cut)?.contains("SECRET") == false)
+    }
+
+    // MARK: A tag the text stops inside, in the middle of a prompt
+
+    @Test func anElementAfterAnUnterminatedTagInTheMiddleOfAPromptStillGoes() {
+        let element = #"<agent-message from="peer">SECRET</agent-message>"#
+        let open = "<channel source='oops\n" + element
+        #expect(PromptOrigin.userText("Fix it. " + open) == "Fix it. <channel source='oops")
+        #expect(PromptOrigin.userText("Fix it. " + open + " mine") == "Fix it. <channel source='oops mine")
+        let introduced = "Fix it. " + RelayedForm.introduction + "\n<channel source='oops\n" + RelayedForm.agentMessage.message("SECRET")
+        #expect(PromptOrigin.userText(introduced)?.contains("SECRET") == false)
+        // At the start of the prompt the unterminated tag takes everything after it.
+        #expect(PromptOrigin.userText(open) == nil)
+        #expect(PromptOrigin.userText(open + " mine") == nil)
+    }
+
+    // MARK: A body that mentions a tag
+
+    /// A relayed body that mentions a tag of the element's own name, with no closer or none of its own, and
+    /// the words that follow the element.
+    private static let mentions = [
+        #"<channel source="r">the `<channel>` element has `source`</channel>"#,
+        #"<channel source="r">use the <channel> tag</channel>"#,
+        #"<channel source="r">a <channel /> b</channel>"#,
+        #"<channel source="r">a <channel id="1"/> b</channel>"#,
+        #"<agent-message from="a">the <agent-message> element</agent-message>"#,
+        #"<cross-session-message from="a">the <cross-session-message /> element</cross-session-message>"#,
+    ]
+
+    @Test(arguments: mentions)
+    func aRelayedBodyThatMentionsATagOfItsOwnNameStillEndsAtItsOwnCloser(element: String) {
+        #expect(PromptOrigin.userText(element + "\nPlease do Y") == "Please do Y")
+        #expect(PromptOrigin.userText("Fix it.\n" + element + "\nPlease do Y") == "Fix it. Please do Y")
+        #expect(PromptOrigin.userText(element) == nil)
+    }
+
+    @Test func aMentionThatQuotesTheCloserStillEndsAtThatCloser() {
+        let raw = #"<channel source="r">the <channel doesn't work</channel> It's > 0"#
+        #expect(PromptOrigin.userText(raw) == "It's > 0")
+        #expect(PromptOrigin.userText("Fix it.\n" + raw) == "Fix it. It's > 0")
+    }
+
+    @Test(arguments: mentions)
+    func aCutPromptKeepsTheUsersWordsAfterAnElementThatMentionsATag(element: String) {
+        let head = element + "\n"
+        let cut = hookCut(head + "Please do Y " + String(repeating: "y", count: 5_000))
+        #expect(cut.count == PromptOrigin.hookCutLength && cut.hasSuffix("…"))
+        #expect(PromptOrigin.userText(cut) == String(cut.dropFirst(head.count)))
+    }
+
+    @Test func aTagOfTheSameNameWithNoElementOpenStaysTheUsers() {
+        let feed = #"<channel id="1">RSS</channel>"#
+        #expect(PromptOrigin.userText(feed) == feed)
+        #expect(PromptOrigin.userText("Why does " + feed + " fail?") == "Why does " + feed + " fail?")
+        #expect(PromptOrigin.userText("<channel>RSS</channel>") == "<channel>RSS</channel>")
+        // After a relayed element has closed, a later look-alike is the user's.
+        let after = #"<channel source="a">x</channel> mine "# + feed + " more"
+        #expect(PromptOrigin.userText(after) == "mine " + feed + " more")
+    }
+
+    @Test func aTagOfAnotherNameWithoutTheAttributeDoesNotStandInForTheElement() {
+        let raw = #"<channel source="peer">a <agent-message>x</agent-message> b</channel> mine"#
+        #expect(PromptOrigin.userText(raw) == "mine")
+        let other = #"<channel source="peer">a <channels>x</channels> b</channel> mine"#
+        #expect(PromptOrigin.userText(other) == "mine")
+    }
+
+    // MARK: Marks next to the delimiters
+
+    /// Scalars that join the ASCII character before them into one `Character`, and an empty one for plain ASCII.
+    private static let marks = ["", "\u{0301}", "\u{FE0F}", "\u{200D}", "\u{200C}", "\u{093E}"]
+
+    @Test(arguments: marks, RelayedForm.allCases)
+    func aMarkNextToATagDelimiterDoesNotHideTheElement(mark: String, form: RelayedForm) {
+        let afterOpening = "Fix it.\n" + form.openingTag + mark + "body" + form.closingTag + " mine"
+        #expect(PromptOrigin.userText(afterOpening) == "Fix it. mine")
+        let afterClosing = "Fix it.\n" + form.openingTag + "body" + form.closingTag + mark + " mine"
+        #expect(PromptOrigin.userText(afterClosing) == "Fix it. mine")
+        let both = form.openingTag + mark + "body" + form.closingTag + mark
+        #expect(PromptOrigin.userText(both) == nil)
+        #expect(PromptOrigin.userText(form.openingTag + mark + "body that never closes") == nil)
+    }
+
+    @Test(arguments: marks)
+    func aMarkNextToAQuoteDoesNotBreakTheTag(mark: String) {
+        let afterClosingQuote = #"<agent-message from="a""# + mark + #">body</agent-message> mine"#
+        #expect(PromptOrigin.userText(afterClosingQuote) == "mine")
+        let afterOpeningQuote = #"<agent-message from=""# + mark + #"a">body</agent-message> mine"#
+        #expect(PromptOrigin.userText(afterOpeningQuote) == "mine")
+        let single = "<channel source='a'" + mark + " id='1'" + mark + ">body</channel> mine"
+        #expect(PromptOrigin.userText(single) == "mine")
+        let quoted = #"<channel source="a </channel>"# + mark + #" b">peer</channel> mine"#
+        #expect(PromptOrigin.userText(quoted) == "mine")
+    }
+
+    @Test(arguments: ["", "\u{0600}"])
+    func aPrependedScalarBeforeABracketDoesNotHideTheTag(prefix: String) {
+        let opening = "mine " + prefix + #"<agent-message from="a">x</agent-message> tail"#
+        #expect(PromptOrigin.userText(opening) == ("mine " + prefix).trimmingCharacters(in: .whitespaces) + " tail")
+        let closing = #"<agent-message from="a">x"# + prefix + "</agent-message> mine"
+        #expect(PromptOrigin.userText(closing) == "mine")
+    }
+
+    @Test func aMarkAfterTheClosingTagGoesWithItAndLeavesNothingBehind() {
+        let element = RelayedForm.agentMessage.element("peer words")
+        #expect(PromptOrigin.userText(element + "\u{0301}\u{FE0F}") == nil)
+        #expect(PromptOrigin.userText(element + "\u{0301}\u{FE0F} mine") == "mine")
+    }
+
+    @Test func theTextAfterAClosingTagIsIntactWhateverItStartsWith() {
+        let element = RelayedForm.agentMessage.element("peer words")
+        #expect(PromptOrigin.userText(element + "\u{0301}mine") == "mine")
+        #expect(PromptOrigin.userText(element + "\u{200D}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}")
+                == "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}")
+        #expect(PromptOrigin.userText(element + "é\u{0301}x") == "é\u{0301}x")
+    }
+
+    @Test func theUsersOwnTextComesBackByteForByte() {
+        let words = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b\r\nc\u{2028}d\u{FEFF}e\u{0301}f"
+        let element = RelayedForm.crossSession.message("peer words")
+        let kept = PromptOrigin.userText(words + " " + element + " tail")
+        #expect(kept.map { Array($0.utf8) } == Array((words + " tail").utf8))
+        #expect(PromptOrigin.userText(words).map { Array($0.utf8) } == Array(words.utf8))
+    }
+
+    @Test func theCutIsToldInCharactersNotScalars() {
+        let head = "Fix it. " + RelayedForm.channel.openingTag + "\u{0301}"
+        // 4,001 characters ending in an ellipsis but 4,002 scalars: the hook cut it, so the unclosed tag takes the rest.
+        let cut = head + String(repeating: "x", count: PromptOrigin.hookCutLength - 1 - head.count) + "…"
+        #expect(cut.count == PromptOrigin.hookCutLength && cut.unicodeScalars.count == PromptOrigin.hookCutLength + 1)
+        #expect(PromptOrigin.userText(cut) == "Fix it.")
+        // 4,001 scalars but 4,000 characters: the hook did not cut it, so the unclosed tag is the user's own.
+        let whole = head + String(repeating: "x", count: PromptOrigin.hookCutLength - 2 - head.count) + "…"
+        #expect(whole.count == PromptOrigin.hookCutLength - 1 && whole.unicodeScalars.count == PromptOrigin.hookCutLength)
+        #expect(PromptOrigin.userText(whole) == whole)
+    }
+
     // MARK: A look-alike the user typed
 
     @Test func aWholeLookAlikeInBackticksComesOutLikeAnyOther() {
@@ -347,10 +670,15 @@ enum SlowPrompt: CaseIterable, Sendable {
     case blankThenOpeningTags
     /// Quote marks that open a value in one tag and close another's.
     case quoted
-    /// Nothing but opening brackets: the most steps a single character can cost.
+    /// Nothing but opening brackets: the most steps a scalar costs when no tag can open.
     case brackets
+    /// A quote mark with no `=` before it, quote marks right after an `=` that open and close values in turn, and
+    /// values that run on into the next tag, so a tag start reads on as far as the length limit allows.
+    case strayQuote, quotedEquals, valuesRunOn
     /// Balanced nesting, which one element swallows whole.
     case nested
+    /// Opening tags that never close, each with a combining mark after its `>`.
+    case marked
 
     /// About `size` characters of it, with no closed element in it but the nested one.
     func text(about size: Int) -> String {
@@ -374,8 +702,16 @@ enum SlowPrompt: CaseIterable, Sendable {
             return "x" + repeated(#"<channel a="<channel a='"#, size / 25)
         case .brackets:
             return "x" + repeated("<", size)
+        case .strayQuote:
+            return "x" + repeated("<channel ' ='", size / 13)
+        case .quotedEquals:
+            return "x" + repeated(#"<channel ="x" ="#, size / 16)
+        case .valuesRunOn:
+            return "x" + repeated(#"' ='<channel a="""#, size / 17)
         case .nested:
             return "x " + repeated(#"<channel source="a">"#, size / 30) + repeated("</channel>", size / 30) + " tail"
+        case .marked:
+            return "x" + repeated(#"<channel source="a">"# + "\u{0301}", size / 21)
         }
     }
 
@@ -386,8 +722,10 @@ enum SlowPrompt: CaseIterable, Sendable {
 }
 
 @Suite struct PromptOriginCostTests {
-    /// The most steps a character costs in any of the shapes above is 8, from a prompt of nothing but `<`.
-    private let stepsPerCharacter = 16
+    /// The most steps a scalar costs in any of the shapes above is about 30, from values that run on into the next
+    /// tag: every tag start reads up to `maxTagLength` scalars. It is the same at every size, so the cost stays
+    /// linear.
+    private let stepsPerCharacter = 40
 
     @Test(arguments: SlowPrompt.allCases, [4_000, 40_000])
     func aPromptBuiltToBeSlowToReadCostsAFewStepsForEachCharacter(shape: SlowPrompt, size: Int) {

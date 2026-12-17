@@ -439,7 +439,20 @@ check "first step prints swift and Xcode versions" bash -c "
 check "checkout still does not persist credentials" grep -qx '          persist-credentials: false' "$MACOS"
 
 run_block="$(step_block "$MACOS" "Run tests")"
-check "'Run tests' still has its 15 minute limit" grep -qx '        timeout-minutes: 15' <<<"$run_block"
+check "'Run tests' has its 25 minute limit" grep -qx '        timeout-minutes: 25' <<<"$run_block"
+# A late hang must meet the run guard before the step limit, or the guard's report never reaches the
+# log: the limit leaves 20 minutes of run plus the guard's default silence limit.
+# outlasts_guard STEP_BLOCK GUARD_SCRIPT
+outlasts_guard() {
+  local step_min guard_s
+  step_min="$(sed -n 's/^        timeout-minutes: \([0-9][0-9]*\)$/\1/p' <<<"$1")"
+  guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$2")"
+  [ -n "$step_min" ] && [ -n "$guard_s" ] && [ $((step_min * 60)) -ge $((20 * 60 + guard_s)) ]
+}
+check "'Run tests' outlasts a 20 minute run plus the run guard's silence limit" \
+  outlasts_guard "$run_block" "$ROOT/scripts/hang-guard.sh"
+check_not "a 15 minute 'Run tests' limit would cut off the run guard's report" \
+  outlasts_guard "$(sed 's/^        timeout-minutes: 25$/        timeout-minutes: 15/' <<<"$run_block")" "$ROOT/scripts/hang-guard.sh"
 check "'Run tests' runs under bash (pipefail), so tee does not hide a failure" grep -qx '        shell: bash' <<<"$run_block"
 check "'Release build has no warnings' keeps its limit and command" bash -c "
   step_block() { awk -v want='- name: Release build has no warnings' 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$MACOS'; }

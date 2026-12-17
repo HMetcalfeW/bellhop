@@ -16,13 +16,14 @@ import Testing
         let codexRuns = Box<[String]>([])
         let codexDone = Box<((Int32, String) -> Void)?>(nil)
         var host: AnyObject?
+        var window: NSWindow?
 
         init(codexExit: Int32 = 1, hosted: Bool = false, holdCodex: Bool = false,
              phonePairing: PhonePairing? = nil, phoneNotifications: PhoneNotifications? = nil) {
             _ = TestEnv.support
             let codexRuns = codexRuns, codexDone = codexDone
             let codex = CodexHooks(binary: "/x/bellhop-hook",
-                                   hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+                                   hooksURL: { TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
                                    runner: { _, args, completion in codexRuns.value.append(args.joined(separator: " "))
                                        if holdCodex { codexDone.value = completion } else { completion(codexExit, "") } })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
@@ -53,13 +54,10 @@ import Testing
             window.contentView = h
             h.layoutSubtreeIfNeeded()
             host = h
+            self.window = window
         }
 
-        func settle(_ until: () -> Bool) {
-            let deadline = Date().addingTimeInterval(2)
-            while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
+        func settle(_ until: () -> Bool) async throws { try await mainActorWait(until: until) }
         func rect(_ a: SettingsAction) -> CGRect? { c.ui.targets.first { $0.target == .settings(a) }?.rect }
         /// What `click(inWindow:)` does for a point already in island coordinates.
         func click(_ p: CGPoint, count: Int) {
@@ -69,7 +67,7 @@ import Testing
     }
 
     @Test(arguments: [false, true])
-    func theEmptyHooksRowOpensHooksFromItsFullHitAreaAndKeyboard(useKeyboard: Bool) throws {
+    func theEmptyHooksRowOpensHooksFromItsFullHitAreaAndKeyboard(useKeyboard: Bool) async throws {
         let rig = Rig(hosted: true)
         let model = try #require(rig.c.settingsModel)
         model.updateSystem {
@@ -78,7 +76,7 @@ import Testing
         }
         let target = IslandTarget.settings(.openHooks)
         #expect(rig.c.keyRows() == [target], "the other harness can still be set up")
-        rig.settle { rig.rect(.openHooks) != nil }
+        try await rig.settle { rig.rect(.openHooks) != nil }
         let row = try #require(rig.rect(.openHooks))
         #expect(row.height == Metrics.hooksRow)
         let point = CGPoint(x: row.maxX - 2, y: row.midY)
@@ -148,14 +146,17 @@ import Testing
         case pointer, keyboard, manual
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: PairingConfirmation.allCases)
+    @Test(arguments: PairingConfirmation.allCases)
     func phoneComparisonArrivingOnAnOpenPageGuardsOnlyItsPointerConfirmation(
         confirmation: PairingConfirmation
     ) async throws {
         let transport = ComparisonTransport()
         let secrets = ComparisonSecrets()
         var random = [RelayVectors.secret, RelayVectors.nMac, RelayVectors.secret].makeIterator()
-        let pairing = PhonePairing(randomBytes: { random.next() ?? Data() }, makeTransport: { _, _ in transport })
+        // The pairing's 120 s expiry must not run on wall time while this test queues for the main actor.
+        let scheduler = ManualScheduler()
+        let pairing = PhonePairing(clock: scheduler, randomBytes: { random.next() ?? Data() },
+                                   sleep: { try await scheduler.sleep($0) }, makeTransport: { _, _ in transport })
         defer { pairing.cancel() }
         let notifications = PhoneNotifications(secrets: secrets, presence: SystemPresence(),
                                                clock: SystemRelayClock(), makeTransport: { _, _ in transport })
@@ -267,49 +268,49 @@ import Testing
         #expect(click(clock.value + Motion.rowClickGuard + 0.01) == .perform(confirm))
     }
 
-    @Test func doubleClickOnTheRootsAboutRowQuits() throws {
+    @Test func doubleClickOnTheRootsAboutRowQuits() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
-        rig.settle { rig.rect(.openPage(.about)) != nil }
+        try await rig.settle { rig.rect(.openPage(.about)) != nil }
         let about = try #require(rig.rect(.openPage(.about)))
         let p = CGPoint(x: about.midX, y: about.minY + 6)
         rig.click(p, count: 1)
         #expect(rig.c.settingsModel?.route == .about)
-        rig.settle { rig.rect(.quit) != nil }
+        try await rig.settle { rig.rect(.quit) != nil }
         rig.click(p, count: 2)
         #expect(rig.quits.value == 0, "a double-click on About must not quit")
     }
 
-    @Test func doubleClickOnCodexSwitchWhileClaudeAsksUninstallsCodex() throws {
+    @Test func doubleClickOnCodexSwitchWhileClaudeAsksUninstallsCodex() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .active }
         rig.c.perform(.settings(.openPage(.hooks)))
-        rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        try await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
         rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
         #expect(rig.c.settingsModel?.confirmingHookOff == .claude)
-        rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        try await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
         let codex = try #require(rig.rect(.toggleHook(.codex)))
         let p = CGPoint(x: codex.midX, y: codex.midY)
         rig.click(p, count: 1)
         #expect(rig.c.settingsModel?.confirmingHookOff == .codex)
-        rig.settle { rig.rect(.confirmHookOff(.codex)) != nil }
+        try await rig.settle { rig.rect(.confirmHookOff(.codex)) != nil }
         rig.click(p, count: 2)
         #expect(!rig.runs.value.contains("codex-uninstall") && !rig.codexRuns.value.contains("codex-uninstall"), "a double-click on a switch must not confirm Turn Off")
     }
 
-    @Test func doubleClickOnTheRootsHooksChevronInstallsCodex() throws {
+    @Test func doubleClickOnTheRootsHooksChevronInstallsCodex() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
-        rig.settle { rig.rect(.openPage(.hooks)) != nil }
+        try await rig.settle { rig.rect(.openPage(.hooks)) != nil }
         let row = try #require(rig.rect(.openPage(.hooks)))
         let p = CGPoint(x: row.maxX - 12, y: row.midY - 4)
         rig.click(p, count: 1)
-        rig.settle { rig.rect(.toggleHook(.codex)) != nil }
+        try await rig.settle { rig.rect(.toggleHook(.codex)) != nil }
         rig.click(p, count: 2)
         #expect(!rig.runs.value.contains("codex-install") && !rig.codexRuns.value.contains("codex-install"), "a double-click on the root row must not install")
     }
@@ -368,15 +369,15 @@ import Testing
         #expect(rig.c.settingsModel?.route == .root)
     }
 
-    @Test func aDeliberateLaterClickOnTurnOffConfirms() throws {
+    @Test func aDeliberateLaterClickOnTurnOffConfirms() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.perform(.settings(.openPage(.hooks)))
-        rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        try await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
         rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
-        rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        try await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
         let turnOff = try #require(rig.rect(.confirmHookOff(.claude)))
         rig.click(CGPoint(x: turnOff.midX, y: turnOff.midY), count: 1)
         #expect(rig.runs.value.contains("uninstall"))
@@ -550,7 +551,7 @@ import Testing
 
     @Test(arguments: [(0 as Int32, true), (1, true), (2, true), (0, false), (5, false)])
     func installAndUninstallEachFinishOnceWhateverTheOutcome(code: Int32, install: Bool) {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
         let h = hooks(exit: code, file: file)
         var finished = 0
         h.onFinish = { finished += 1 }
@@ -559,7 +560,7 @@ import Testing
     }
 
     @Test func aStatusRefreshDoesNotFinishAnything() {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
         let h = hooks(exit: 0, file: file)
         var finished = 0
         h.onFinish = { finished += 1 }
@@ -568,7 +569,7 @@ import Testing
     }
 
     @Test func theMenuPathIsUnchangedWithNoCallbackSet() {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
         let h = hooks(exit: 0, file: file)
         var changes = 0
         h.onChange = { changes += 1 }
@@ -591,8 +592,8 @@ import Testing
 
         func writes() -> [[String]] { fake.calls.map(\.args).filter { $0.count > 1 && $0[1] == "write" } }
 
-        func click(_ action: AgentsAction) throws {
-            rig.settle { rig.rect(.agents(action)) != nil }
+        func click(_ action: AgentsAction) async throws {
+            try await rig.settle { rig.rect(.agents(action)) != nil }
             let rect = try #require(rig.rect(.agents(action)), "\(action) is not laid out")
             rig.click(CGPoint(x: rect.midX, y: rect.midY), count: 1)
         }
@@ -617,10 +618,10 @@ import Testing
 
         /// Scrolls the hosted page down through its scroll view, as a wheel would, until the row is laid
         /// out and inside the list's visible region, so it can be hit-tested. False when it never gets there.
-        func scroll(to action: AgentsAction) -> Bool {
+        func scroll(to action: AgentsAction) async throws -> Bool {
             guard let host = rig.host as? NSView, let scroller = Self.scrollView(in: host) else { return false }
             for _ in 0..<60 {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                try await Task.sleep(nanoseconds: 10_000_000)
                 if let rect = rig.rect(.agents(action)), let region = rig.c.ui.listRegion,
                    region.contains(CGPoint(x: rect.midX, y: rect.midY)) { return true }
                 let clip = scroller.contentView
@@ -670,34 +671,34 @@ import Testing
             .firstIndex { $0.value == .string("opus") } ?? -1
     }
 
-    @Test func aClickOnAChoiceThenItsConfirmButtonReachesTheStoresWrite() throws {
+    @Test func aClickOnAChoiceThenItsConfirmButtonReachesTheStoresWrite() async throws {
         let s = setup()
-        try s.click(.open(modelRow))
+        try await s.click(.open(modelRow))
         #expect(s.rig.c.settingsModel?.route == .agents(.list(modelRow)))
-        try s.click(.pick(opus(s.agents)))
+        try await s.click(.pick(opus(s.agents)))
         #expect(s.agents.question != nil)
         #expect(s.writes().isEmpty, "the pick asked and wrote nothing")
-        try s.click(.confirm)
+        try await s.click(.confirm)
         let sent = try #require(s.writes().last)
         let request = try #require(HarnessWriteRequest.decode(sent[2]))
         #expect(request.id == "claude.model" && request.value == .string("opus"))
         #expect(s.agents.saving != nil)
     }
 
-    @Test func aClickOnASwitchAsksUnderItsRowAndTheConfirmButtonWrites() throws {
+    @Test func aClickOnASwitchAsksUnderItsRowAndTheConfirmButtonWrites() async throws {
         let s = setup()
-        try s.click(.toggle(fast))
+        try await s.click(.toggle(fast))
         #expect(s.agents.question?.row == fast)
         #expect(s.writes().isEmpty)
-        try s.click(.confirm)
+        try await s.click(.confirm)
         let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
         #expect(request.id == "claude.fast" && request.value == .bool(true))
     }
 
     /// The same island on the Codex tab, with a web search value and one MCP server in the user's file.
-    private func setupCodex(web: String, server on: Bool) throws -> Setup {
+    private func setupCodex(web: String, server on: Bool) async throws -> Setup {
         let s = setup()
-        try s.click(.tab(.codex))
+        try await s.click(.tab(.codex))
         s.clock.value += Motion.rowClickGuard + 0.05  // a tab change restarts the click guard
         let read = s.fake.calls.lastIndex { $0.args.prefix(3) == ["harness-config", "read", "codex"] } ?? 0
         var github = HarnessReading(id: "codex.mcp", instance: "github", value: .bool(on), origin: .user,
@@ -717,12 +718,12 @@ import Testing
             .firstIndex { $0.value == .string(value) } ?? -1
     }
 
-    @Test func aClickConfirmsWebSearchToLiveAndReturnAndSpaceDoNot() throws {
-        let s = try setupCodex(web: "cached", server: false)
+    @Test func aClickConfirmsWebSearchToLiveAndReturnAndSpaceDoNot() async throws {
+        let s = try await setupCodex(web: "cached", server: false)
         let web = HarnessRowID("codex.web")
         s.perform(.open(web))
         let live = webIndex(s, "live")
-        try s.click(.pick(live))
+        try await s.click(.pick(live))
         #expect(s.agents.question?.pointerOnly == true)
         s.rig.c.settingsModel?.highlight(.agents(.pick(live)))
         s.rig.c.handle(.activate)
@@ -730,15 +731,15 @@ import Testing
         #expect(s.agents.question != nil && s.agents.saving == nil, "no key confirmed it")
         #expect(s.writes().isEmpty)
         s.clock.value += Motion.rowClickGuard + 0.05
-        try s.click(.confirm)
+        try await s.click(.confirm)
         let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
         #expect(request.id == "codex.web" && request.value == .string("live"))
     }
 
-    @Test func aClickConfirmsTurningAServerOnAndReturnAndSpaceDoNot() throws {
-        let s = try setupCodex(web: "cached", server: false)
+    @Test func aClickConfirmsTurningAServerOnAndReturnAndSpaceDoNot() async throws {
+        let s = try await setupCodex(web: "cached", server: false)
         let server = HarnessRowID("codex.mcp", "github")
-        #expect(s.scroll(to: .toggle(server)), "the MCP row scrolls into view")
+        #expect(try await s.scroll(to: .toggle(server)), "the MCP row scrolls into view")
         try s.guardedClick(.toggle(server))
         #expect(s.agents.question?.pointerOnly == true)
         s.rig.c.settingsModel?.highlight(.agents(.toggle(server)))
@@ -748,7 +749,7 @@ import Testing
             #expect(s.agents.saving == nil)
             #expect(s.writes().isEmpty)
         }
-        #expect(s.scroll(to: .confirm), "the question's button scrolls into view")
+        #expect(try await s.scroll(to: .confirm), "the question's button scrolls into view")
         #expect(try s.guardedClick(.confirm) == .none, "a click inside the guard window is dropped")
         #expect(s.writes().isEmpty)
         s.clock.value += Motion.rowClickGuard + 0.05
@@ -760,12 +761,12 @@ import Testing
     /// An accessibility press is the one non-pointer way to confirm a loosening change: the modifier calls the
     /// controller's perform directly, so the click guard (which only the pointer path applies) never sees it.
     /// The guard window has not passed here, and a guarded click would be dropped.
-    @Test func anAccessibilityPressOnConfirmWritesALooseningChange() throws {
-        let s = try setupCodex(web: "cached", server: false)
+    @Test func anAccessibilityPressOnConfirmWritesALooseningChange() async throws {
+        let s = try await setupCodex(web: "cached", server: false)
         let web = HarnessRowID("codex.web")
         s.perform(.open(web))
         let live = webIndex(s, "live")
-        try s.click(.pick(live))
+        try await s.click(.pick(live))
         #expect(s.agents.question?.pointerOnly == true)
         #expect(s.writes().isEmpty)
         s.perform(.confirm)
@@ -774,12 +775,12 @@ import Testing
         #expect(s.agents.saving != nil)
     }
 
-    @Test func spaceConfirmsMovingWebSearchAwayFromLive() throws {
-        let s = try setupCodex(web: "live", server: false)
+    @Test func spaceConfirmsMovingWebSearchAwayFromLive() async throws {
+        let s = try await setupCodex(web: "live", server: false)
         let web = HarnessRowID("codex.web")
         s.perform(.open(web))
         let cached = webIndex(s, "cached")
-        try s.click(.pick(cached))
+        try await s.click(.pick(cached))
         #expect(s.agents.question?.pointerOnly == false)
         s.rig.c.settingsModel?.highlight(.agents(.pick(cached)))
         s.rig.c.handle(.space)
@@ -787,8 +788,8 @@ import Testing
         #expect(request.id == "codex.web" && request.value == .string("cached"))
     }
 
-    @Test func returnConfirmsTurningAServerOff() throws {
-        let s = try setupCodex(web: "cached", server: true)
+    @Test func returnConfirmsTurningAServerOff() async throws {
+        let s = try await setupCodex(web: "cached", server: true)
         let server = HarnessRowID("codex.mcp", "github")
         s.perform(.toggle(server))
         #expect(s.agents.question?.pointerOnly == false)
@@ -798,17 +799,17 @@ import Testing
         #expect(request.id == "codex.mcp" && request.value == .bool(false))
     }
 
-    @Test func aSecondClickOnTheSwitchClosesTheQuestionAndWritesNothing() throws {
+    @Test func aSecondClickOnTheSwitchClosesTheQuestionAndWritesNothing() async throws {
         let s = setup()
-        try s.click(.toggle(fast))
-        try s.click(.toggle(fast))
+        try await s.click(.toggle(fast))
+        try await s.click(.toggle(fast))
         #expect(s.agents.question == nil)
         #expect(s.writes().isEmpty)
     }
 
-    @Test func aQuestionOpeningStartsTheGuardForTheConfirmButtonOnly() throws {
+    @Test func aQuestionOpeningStartsTheGuardForTheConfirmButtonOnly() async throws {
         let s = setup()
-        try s.click(.toggle(fast))
+        try await s.click(.toggle(fast))
         let confirm = IslandTarget.settings(.agents(.confirm)), quit = IslandTarget.settings(.quit)
         #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! < Motion.rowClickGuard)
         s.clock.value += Motion.rowClickGuard + 0.05
@@ -816,9 +817,9 @@ import Testing
         #expect(s.rig.c.settingsChangeSince(s.clock.value, for: quit)! >= 0)
     }
 
-    @Test func aQuestionThatClosesRestartsTheGuardAndAStepThatLeavesItAloneDoesNot() throws {
+    @Test func aQuestionThatClosesRestartsTheGuardAndAStepThatLeavesItAloneDoesNot() async throws {
         let s = setup()
-        try s.click(.toggle(fast))
+        try await s.click(.toggle(fast))
         s.clock.value += 5
         let confirm = IslandTarget.settings(.agents(.confirm))
         s.rig.c.perform(.settings(.agents(.tab(.claude))))  // the shown tab again: a no-op

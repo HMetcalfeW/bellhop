@@ -5,7 +5,7 @@ import Testing
 /// Builds throwaway transcripts under the system temp dir; never reads ~/.claude.
 enum TranscriptFixture {
     static func tempDir() -> URL {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-transcript-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir

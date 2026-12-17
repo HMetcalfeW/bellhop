@@ -5,10 +5,7 @@ import Testing
 @testable import Bellhop
 
 // The request line's size limit, at and one byte past it. Real sockets under a short temp directory.
-// Every wait is on an event; the guard only elapses when a test fails.
-
-/// Seconds. Not a deadline any passing run comes near.
-private let hangGuard: TimeInterval = 60
+// Every wait is on an event and none has a deadline.
 
 /// The lines the handler saw, readable from the test thread.
 private final class Lines: @unchecked Sendable {
@@ -29,12 +26,9 @@ private final class Lines: @unchecked Sendable {
         cond.withLock { lines.first.flatMap { line in connections.first.map { (line, $0) } } }
     }
 
-    func wait(lines n: Int) -> Bool {
-        cond.lock()
-        defer { cond.unlock() }
-        let deadline = Date(timeIntervalSinceNow: hangGuard)
-        while lines.count < n { if !cond.wait(until: deadline) { return lines.count >= n } }
-        return true
+    /// Returns once `n` lines have arrived; throws if one of `peers` is closed first.
+    func wait(lines n: Int, from peers: [Peer]) throws {
+        try waitForDelivery(cond, peers: peers.map(\.fd)) { lines.count >= n }
     }
 }
 
@@ -65,30 +59,30 @@ private final class Peer {
 
     deinit { close(fd) }
 
-    func send(_ data: Data) {
+    /// False when the whole of `data` could not be written.
+    @discardableResult
+    func send(_ data: Data) -> Bool {
         data.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {
                 let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
                 if n < 0 && errno == EINTR { continue }
-                if n <= 0 { return }
+                if n <= 0 { return false }
                 offset += n
             }
+            return true
         }
     }
 
-    /// Reads until EOF (a reset counts as one), or until `hangGuard`.
+    /// Reads until EOF (a reset counts as one) or a read error.
     func readToEnd() -> (bytes: Data, eof: Bool) {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 256)
-        let deadline = Date(timeIntervalSinceNow: hangGuard)
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         while true {
-            let remaining = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
-            if remaining == 0 { return (data, false) }
-            let ready = poll(&pfd, 1, remaining)
+            let ready = poll(&pfd, 1, -1)
             if ready < 0 && errno == EINTR { continue }
-            if ready <= 0 { return (data, false) }
+            if ready < 0 { return (data, false) }
             let n = read(fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
             if n < 0 { return (data, errno == ECONNRESET) }
@@ -98,12 +92,7 @@ private final class Peer {
     }
 }
 
-private func makeTempDirectory() throws -> String {
-    // `/tmp`, not `TMPDIR`: a socket path must fit `sun_path` (about 100 bytes).
-    var template = Array("/tmp/db-XXXXXX".utf8CString)
-    guard mkdtemp(&template) != nil else { throw DecisionServer.Failure(call: "mkdtemp", code: errno) }
-    return String(cString: template)
-}
+private func makeTempDirectory() throws -> String { try makeSocketDirectory(prefix: "db", socket: "d.sock") }
 
 private func drainMain() {
     let done = DispatchSemaphore(value: 0)
@@ -111,7 +100,7 @@ private func drainMain() {
     done.wait()
 }
 
-@Suite(.serialized, .timeLimit(.minutes(2))) struct DecisionServerBoundaryTests {
+@Suite(.serialized) struct DecisionServerBoundaryTests {
     private struct Rig {
         let directory: String
         let path: String
@@ -125,8 +114,8 @@ private func drainMain() {
         let lines = Lines()
         var limits = DecisionServer.Limits()
         limits.lineCap = lineCap
-        // The whole-request read timeout is not what these tests check, so it never gets in the way.
-        limits.readTimeout = hangGuard
+        // The whole-request read deadline is not what these tests check, so it never fires.
+        limits.deadline = { _, _, _ in {} }
         let server = DecisionServer(path: path, limits: limits) { line, connection in lines.record(line, connection) }
         try server.start()
         return Rig(directory: directory, path: path, lines: lines, server: server)
@@ -146,8 +135,8 @@ private func drainMain() {
         let r = try rig(lineCap: cap)
         defer { cleanUp(r) }
         let peer = try #require(Peer(path: r.path))
-        peer.send(Data(repeating: 0x61, count: cap) + Data("\n".utf8))
-        try #require(r.lines.wait(lines: 1))
+        try #require(peer.send(Data(repeating: 0x61, count: cap) + Data("\n".utf8)))
+        try r.lines.wait(lines: 1, from: [peer])
         let seen = try #require(r.lines.first)
         #expect(seen.line.count == cap)
         seen.connection.finish(.deny)

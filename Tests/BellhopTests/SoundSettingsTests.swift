@@ -4,7 +4,7 @@ import Testing
 
 /// A throwaway directory for one test; nothing here touches ~/Library.
 func soundTempDir(_ tag: String = "sound") -> URL {
-    let dir = FileManager.default.temporaryDirectory
+    let dir = TestEnv.temporaryDirectory
         .appendingPathComponent("bellhop-\(tag)-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir

@@ -122,7 +122,7 @@ public struct AgentDescriptor: Equatable, Sendable {
         case .question:
             .unsupported("agy has no question event")
         case .subagent:
-            .unsupported("subagent hooks are unverified; their events are dropped")
+            .unsupported("a subagent conversation sends its own events with the parent as rootConversationId; they are dropped so only the parent gets a row")
         case .phoneAlerts, .launch, .resume, .harnessSettings:
             .unsupported("not offered for Antigravity yet")
         case .phoneApprovals:
