@@ -11,7 +11,7 @@ enum Await {
     static let allowOutput =
         #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
     static let denyOutput =
-        #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}"#
+        #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied in Bellhop"}}}"#
 
     /// `tool_input` goes whole up to this many bytes of JSON; past it `"oversize":true` replaces it.
     static let inputLimit = 64 * 1024

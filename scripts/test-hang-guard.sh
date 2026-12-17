@@ -162,7 +162,7 @@ run "" -- "$fakes/talk"
 check "an empty limit is a usage error" code_is 2
 check "a usage error says what to pass" err_has "BELLHOP_TEST_HANG_SECONDS"
 
-# 8. Wiring: scripts/test.sh runs swift through the guard, and test-hook.sh too.
+# 8. Wiring: scripts/test.sh runs swift through the guard, and both hook stages too.
 mkdir -p "$fakes/bin"
 cat > "$fakes/bin/swift" <<'STUB'
 #!/bin/bash
@@ -183,13 +183,18 @@ code=0
 PATH="$fakes/bin:$PATH" FAKE_DIR="$dir" BELLHOP_TEST_HANG_SECONDS=1 "$TEST_SH" unit >"$dir/out" 2>"$dir/err" </dev/null || code=$?
 out="$(cat "$dir/out")"
 err="$(cat "$dir/err")"
-check "test.sh stops a hung swift test with 124" code_is 124
-check "test.sh names the test that did not finish" err_has "wiredThrough()"
+# test.sh records the stage as failed and exits 1; the guard's 124 shows in the stage's note.
+check "test.sh fails a run whose swift test hangs" code_is 1
+check "test.sh says the guard stopped swift test" out_has "swift test exited 124"
+check "test.sh names the test that did not finish" out_has "wiredThrough()"
 check "test.sh leaves no swift process behind" gone swift
 check "test.sh gives swift test an event file" grep -q -- '--event-stream-output-path .* --event-stream-version 0' "$dir/swift.args"
-check "test.sh runs test-hook.sh through the guard" grep -q 'hang-guard.sh -- scripts/test-hook.sh' "$TEST_SH"
-check "test.sh runs test-task-hook.py through the guard" grep -q 'hang-guard.sh -- python3 -I scripts/test-task-hook.py' "$TEST_SH"
-check "test.sh runs this test in the full run" grep -q 'test-hang-guard.sh' "$TEST_SH"
+# shellcheck disable=SC2016  # the $stages in each pattern is text in test.sh, not an expansion
+check "test.sh runs test-hook.sh through the guard" grep -qF 'hang-guard.sh -- bash "$stages/test-hook.sh"' "$TEST_SH"
+# shellcheck disable=SC2016
+check "test.sh runs test-task-hook.py through the guard" grep -qF 'hang-guard.sh -- python3 -I "$stages/test-task-hook.py"' "$TEST_SH"
+# shellcheck disable=SC2016
+check "test.sh runs this test in the full run" grep -qF 'bash "$stages/test-hang-guard.sh"' "$TEST_SH"
 
 # 9. A signal to the guard stops the group the same way. The guard is started with job control so it
 # has its own process group, as a shell job has, and does not inherit an ignored SIGINT. INT-GROUP

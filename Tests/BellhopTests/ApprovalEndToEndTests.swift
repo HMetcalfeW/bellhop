@@ -19,7 +19,7 @@ import Testing
 private let allowOutput =
     #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"# + "\n"
 private let denyOutput =
-    #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}"#
+    #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied in Bellhop"}}}"#
     + "\n"
 
 /// `bellhop-hook`, built by SwiftPM beside the test bundle (`swift test` builds every product).
