@@ -188,6 +188,7 @@ check "test.sh names the test that did not finish" err_has "wiredThrough()"
 check "test.sh leaves no swift process behind" gone swift
 check "test.sh gives swift test an event file" grep -q -- '--event-stream-output-path .* --event-stream-version 0' "$dir/swift.args"
 check "test.sh runs test-hook.sh through the guard" grep -q 'hang-guard.sh -- scripts/test-hook.sh' "$TEST_SH"
+check "test.sh runs test-task-hook.py through the guard" grep -q 'hang-guard.sh -- python3 -I scripts/test-task-hook.py' "$TEST_SH"
 check "test.sh runs this test in the full run" grep -q 'test-hang-guard.sh' "$TEST_SH"
 
 # 9. A signal to the guard stops the group the same way. The guard is started with job control so it

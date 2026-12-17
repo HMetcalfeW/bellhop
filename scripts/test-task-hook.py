@@ -18,6 +18,10 @@ import uuid
 
 HOOK = Path(sys.argv.pop(1)).resolve()
 
+# Nothing here waits against a clock: a fixed bound passed alone and failed on a loaded machine.
+# Every wait is on a state change, and scripts/hang-guard.sh, which scripts/test.sh runs this
+# under, stops a real hang and names the test that never finished.
+
 
 class TaskHookTests(unittest.TestCase):
     def setUp(self):
@@ -36,7 +40,7 @@ class TaskHookTests(unittest.TestCase):
 
     def invoke(self, *arguments, input=b"", env=None):
         return subprocess.run([HOOK, *arguments], input=input, capture_output=True,
-                              env=env if env is not None else self.env, cwd=self.workspace, timeout=10)
+                              env=env if env is not None else self.env, cwd=self.workspace)
 
     def spec(self, **changes):
         fields = dict(v=1, harness="claude", cwd=str(self.workspace), prompt="", created=time.time())
@@ -245,8 +249,10 @@ import sys
 assert all(os.isatty(fd) for fd in (0, 1, 2))
 assert os.tcgetpgrp(0) == os.getpgrp()
 assert os.environ["BELLHOP_TEST_INTERACTIVE"] == "fixture"
-signal.signal(signal.SIGINT, lambda *_: print("cli-interrupt", flush=True))
-signal.signal(signal.SIGCONT, lambda *_: print("cli-continued", flush=True))
+# os.write is unbuffered and takes no lock, so a signal landing inside another handler's
+# output cannot hit print's "reentrant call" error on the buffered stdout.
+signal.signal(signal.SIGINT, lambda *_: os.write(1, b"cli-interrupt\\n"))
+signal.signal(signal.SIGCONT, lambda *_: os.write(1, b"cli-continued\\n"))
 print("cli-ready", flush=True)
 assert sys.stdin.readline() == "preserved input\\n"
 sys.exit(23)
@@ -259,11 +265,9 @@ sys.exit(23)
                       {**self.env, "TERM": "dumb", "BELLHOP_TEST_INTERACTIVE": "fixture"})
 
         def read_until(marker):
-            deadline = time.monotonic() + 10
             seen = b""
             while marker not in seen:
-                ready, _, _ = select.select([terminal], [], [], max(0, deadline - time.monotonic()))
-                self.assertTrue(ready, (marker, seen))
+                select.select([terminal], [], [])
                 data = os.read(terminal, 8192)
                 self.assertTrue(data, (marker, seen))
                 seen += data
@@ -272,8 +276,7 @@ sys.exit(23)
             command = f"{shlex.quote(str(HOOK))} launch {token}\n"
             os.write(terminal, command.encode())
             read_until(b"cli-ready\r\n")
-            deadline = time.monotonic() + 5
-            while not self.receipt(token).stat().st_size and time.monotonic() < deadline:
+            while not self.receipt(token).stat().st_size:
                 time.sleep(0.01)
             self.assert_receipt(token, "started")
             os.write(terminal, b"\x1a")

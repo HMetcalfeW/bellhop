@@ -113,6 +113,9 @@ private func render(_ store: SessionStore, mode: IslandMode, hovering: Bool = fa
                     history entries: [HistoryEntry] = [], historyOpen: Bool = false,
                     installedIcon: AgentIcon.Found? = nil, peek: String = "n1") throws -> Pixels {
     // The rows draw `AgentIcons.shared`: pin it so a real Claude install never leaks into a render.
+    // `TestEnv.support` turns icons off when first evaluated; evaluate it before saving, or a first
+    // evaluation landing mid-render would be undone by the restore below.
+    _ = TestEnv.support
     let priorEnabled = AgentIcons.shared.enabled
     let priorIcon = AgentIcons.shared.cached(agent: "claude")
     AgentIcons.shared.enabled = installedIcon != nil

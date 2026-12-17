@@ -129,10 +129,11 @@ private final class Harness {
         rig = try ApprovalRig(config: config, approval: approval, start: false)
         let scheduler = rig.scheduler
         let log = rig.log
-        // These tests are about the hook, the coordinator and the phone, not the read deadline: a hook
-        // starved of CPU can need longer than the product's 2 s to write its request line.
+        // These tests are about the hook, the coordinator and the phone, not the read deadline, so it
+        // never fires: a hook starved of CPU can need longer than the product's 2 s to write its request
+        // line. A hook that dies still closes its end, and a hook that hangs is caught by the run guard.
         var limits = DecisionServer.Limits()
-        limits.readTimeout = 60
+        limits.deadline = { _, _, _ in {} }
         path = makeApprovalPath(
             notifications: rig.notifications, presence: rig.presence, clock: scheduler, socketPath: socket,
             sleep: { try await scheduler.sleep($0) }, limits: limits, title: { log.titles[$0] ?? "" },
