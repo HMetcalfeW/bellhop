@@ -8,11 +8,12 @@ private let home = "/Users/tester"
 private let project = "/Users/tester/work/proj"
 
 /// A resolver over a made-up filesystem: `links` maps a path to what it really is, and
-/// applies to that path and everything below it. Nothing touches the disk.
-private func fakeResolve(_ links: [String: String] = [:]) -> (String) -> String {
+/// applies to that path and everything below it. An empty target stands for a path that cannot
+/// be resolved (a link loop). Nothing touches the disk.
+private func fakeResolve(_ links: [String: String] = [:]) -> (String) -> String? {
     { path in
         for (from, to) in links where path == from || path.hasPrefix(from + "/") {
-            return to + path.dropFirst(from.count)
+            return to.isEmpty ? nil : to + path.dropFirst(from.count)
         }
         return path
     }
@@ -36,9 +37,19 @@ private func request(
 
 private func evaluate(
     _ req: ApprovalRequest, _ cfg: ApprovalPolicyConfig = config(), away: Bool = true,
-    links: [String: String] = [:]
+    links: [String: String] = [:], home: String = home
 ) -> Eligibility {
     ApprovalPolicy.evaluate(request: req, config: cfg, away: away, home: home, resolve: fakeResolve(links))
+}
+
+/// A fresh directory under the temporary folder, spelled as it resolves, so a test can compare
+/// resolved paths with the ones it built.
+private func realTempDirectory() throws -> URL {
+    let fm = FileManager.default
+    let base = try #require(ApprovalPolicy.resolvePath(fm.temporaryDirectory.path))
+    let dir = URL(fileURLWithPath: base).appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
 }
 
 private func edit(_ path: String, cwd: String = project, links: [String: String] = [:]) -> Eligibility {
@@ -901,12 +912,14 @@ struct ApprovalPathTests {
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("dangling").path, withDestinationPath: missing)
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("rel").path, withDestinationPath: "../elsewhere/x")
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("loop").path, withDestinationPath: "loop")
-        let resolve = ApprovalPolicy.systemResolve
-        let root = resolve(proj.path)
+        let resolve = ApprovalPolicy.resolvePath
+        let root = try #require(resolve(proj.path))
+        let realBase = try #require(resolve(base.path))
         #expect(resolve(proj.appendingPathComponent("new/deeper/file.txt").path) == root + "/new/deeper/file.txt")
-        #expect(resolve(proj.appendingPathComponent("dangling").path) == resolve(base.path) + "/not-there/file")
-        #expect(resolve(proj.appendingPathComponent("rel").path) == resolve(base.path) + "/elsewhere/x")
-        #expect(resolve(proj.appendingPathComponent("loop").path) == "/.symlink-loop")
+        #expect(resolve(proj.appendingPathComponent("dangling").path) == realBase + "/not-there/file")
+        #expect(resolve(proj.appendingPathComponent("rel").path) == realBase + "/elsewhere/x")
+        #expect(resolve(proj.appendingPathComponent("loop").path) == nil)
+        #expect(resolve(proj.appendingPathComponent("loop/below").path) == nil)
         #expect(resolve("/") == "/")
         #expect(resolve("/definitely-not-a-real-top-level-dir/x") == "/definitely-not-a-real-top-level-dir/x")
     }
@@ -951,9 +964,9 @@ struct ApprovalPathTests {
     func combiningMarkAfterWildcard() {
         #expect(evaluate(request("Glob", ["pattern": ".e*\u{301}"])) == .no(.protectedPath))
         #expect(evaluate(request("Glob", ["pattern": "{.env\u{301},x}"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "{\u{301}.env,x}/y"])) == .no(.protectedPath))
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": "src/?\u{301}.swift"])) == .no(.protectedPath))
-        #expect(evaluate(request("Glob", ["pattern": "/etc/*\u{301}"])) == .no(.outsideProject))
-    }
+        #expect(evaluate(request("Glob", ["pattern": "/etc/*\u{301}"])) == .no(.outsideProject))    }
 
     @Test("a path that begins with a slash and a combining mark is not the project's, and `~` likewise")
     func slashThenMarkIsNotRelative() {
@@ -1024,7 +1037,7 @@ struct ApprovalPathTests {
         #expect(edit("a.swift", cwd: proj.path + "/link/..") == .no(.badCwd))
         #expect(isEligible(edit("a.swift", cwd: proj.path + "/sub/..")))
         #expect(edit("dang", cwd: proj.path) == .no(.outsideProject))
-        #expect(ApprovalPolicy.systemResolve(proj.appendingPathComponent("dang").path) == "/.symlink-dotdot")
+        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("dang").path) == nil)
         #expect(isEligible(edit("plain", cwd: proj.path)))
         let patch = "*** Begin Patch\n*** Update File: sub/a.swift\n*** End Patch"
         #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": "link/.."], cwd: proj.path,
@@ -1105,17 +1118,70 @@ struct ApprovalPathTests {
         #expect(isEligible(edit("src/a.swift", cwd: "\(Self.repo)/.Claude/Worktrees/feature")))
     }
 
-    @Test("only the exact worktree layout is exempt", arguments: [
+    @Test("only the worktree layout is exempt", arguments: [
         "/Users/tester/work/repo/.claude/worktrees", "/Users/tester/work/repo/.claude/other/x",
-        "/Users/tester/work/repo/.claude/worktrees/feature/sub", "/Users/tester/work/repo/.claude/x/worktrees/feature",
+        "/Users/tester/work/repo/.claude/x/worktrees/feature",
         "/Users/tester/work/repo/.claude/worktrees/.git", "/Users/tester/work/.git/.claude/worktrees/feature",
         "/Users/tester/work/.agents/repo/.claude/worktrees/feature", "/Users/tester/work/repo/.claude",
         "/Users/tester/.claude/worktrees/feature", "/Users/tester/.codex/worktrees/feature",
         "/Users/tester/work/repo/.codex/worktrees/feature", "/Users/tester/work/repo/.claude/.claude/feature",
+        // No repository before `.claude`, or a package's `.claude`, is not a worktree.
+        "/.claude/worktrees/feature", "/.claude/worktrees/feature/sub",
+        "/Users/tester/work/repo/node_modules/.claude/worktrees/feature",
+        "/Users/tester/work/repo/node_modules/.claude/worktrees/.bin",
+        "/Users/tester/work/repo/.claude/worktrees/feature/.claude/worktrees/inner",
+        "/Users/tester/.claude/worktrees/feature/sub",
     ])
     func otherClaudeLayouts(_ cwd: String) {
         #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath), "\(cwd)")
         #expect(evaluate(request("Grep", ["pattern": "x"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+    }
+
+    @Test("a session in a folder inside a Claude Code worktree is eligible, and still checked there")
+    func claudeWorktreeSubfolder() {
+        let sub = "\(Self.worktree)/Sources/App"
+        #expect(isEligible(edit("a.swift", cwd: sub)))
+        #expect(isEligible(edit("\(sub)/a.swift", cwd: sub)))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x"], cwd: sub))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "*.swift"], cwd: sub))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "\(sub)/*.swift"], cwd: sub))))
+        for path in [".git/config", ".claude/settings.json", "CLAUDE.md", ".env", "node_modules/.bin/x"] {
+            #expect(edit(path, cwd: sub) == .no(.protectedPath), "\(path)")
+        }
+        #expect(edit("a.swift", cwd: "\(Self.worktree)/sub/.git/hooks") == .no(.protectedPath))
+        #expect(edit("../../CLAUDE.md", cwd: sub) == .no(.outsideProject))
+    }
+
+    @Test("a worktree reached through a link gives the same answer whichever spelling a path uses")
+    func claudeWorktreeSpellings() {
+        let alias = "/Users/tester/work/quick"
+        let links = [alias: Self.worktree]
+        func check(_ req: ApprovalRequest) -> Eligibility { evaluate(req, links: links) }
+        #expect(isEligible(edit("src/a.swift", cwd: alias, links: links)))
+        #expect(isEligible(edit("\(Self.worktree)/src/a.swift", cwd: alias, links: links)))
+        #expect(isEligible(edit("\(alias)/src/a.swift", cwd: alias, links: links)))
+        #expect(isEligible(check(request("Grep", ["pattern": "x"], cwd: alias))))
+        #expect(isEligible(check(request("Glob", ["pattern": "*.md"], cwd: alias))))
+        #expect(isEligible(check(request("Glob", ["pattern": "\(Self.worktree)/src/*.swift"], cwd: alias))))
+        #expect(isEligible(check(request("Read", ["file_path": "\(Self.worktree)/a.swift"], cwd: alias))))
+        #expect(edit("\(Self.worktree)/.claude/settings.json", cwd: alias, links: links) == .no(.protectedPath))
+        #expect(edit("\(Self.worktree)/.git/config", cwd: alias, links: links) == .no(.protectedPath))
+        // The worktree's own spelling, with a link elsewhere into it.
+        #expect(isEligible(edit("\(alias)/src/a.swift", cwd: Self.worktree, links: links)))
+    }
+
+    @Test("an absolute Glob inside a worktree is eligible, and what follows the root is still checked")
+    func claudeWorktreeAbsoluteGlob() {
+        let wt = Self.worktree
+        func glob(_ pattern: String) -> Eligibility { evaluate(request("Glob", ["pattern": pattern], cwd: wt)) }
+        #expect(isEligible(glob("\(wt)/src/*.swift")))
+        #expect(isEligible(glob("\(wt)/**/*.swift")))
+        #expect(isEligible(glob("~/work/repo/.claude/worktrees/feature/{src,lib}/*.swift")))
+        #expect(isEligible(glob(wt)))
+        for pattern in ["\(wt)/.claude/*", "\(wt)/**/.env", "\(wt)/CLAUDE.md", "\(wt)/.git/**", "\(wt)/src/.e*",
+                        "\(wt)/**/id_*", "\(Self.repo)/.claude/*", "\(Self.repo)/.claude/worktrees/other/*"] {
+            #expect(!isEligible(glob(pattern)), "\(pattern)")
+        }
     }
 
     @Test("a worktree cannot reach the repository's own .claude through a link or `..`")
@@ -1136,6 +1202,216 @@ struct ApprovalPathTests {
         let links = ["/Users/tester/work/quick": Self.worktree]
         #expect(isEligible(edit("src/a.swift", cwd: "/Users/tester/work/quick", links: links)))
         #expect(edit(".claude/settings.json", cwd: "/Users/tester/work/quick", links: links) == .no(.protectedPath))
+    }
+
+    // MARK: Search patterns are checked below the search path
+
+    @Test("a Glob pattern's or Grep glob's directories are checked below the search path")
+    func patternDirectoriesBelowSearchPath() {
+        let out = ["\(project)/src/link": "/etc/outside"]
+        #expect(evaluate(request("Glob", ["pattern": "link/*.swift", "path": "src"]), links: out) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "{x,link}/**", "path": "src"]), links: out) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "link/a.swift", "path": "\(project)/src"]), links: out)
+                == .no(.outsideProject))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "link/*.swift", "path": "src"]), links: out)
+                == .no(.outsideProject))
+        // ripgrep anchors a leading `/` at the search path, not at the filesystem root.
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "/link/*.swift", "path": "src"]), links: out)
+                == .no(.outsideProject))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "/lib/*.swift", "path": "src"]), links: out)))
+        let hooks = ["\(project)/src/hooks": "\(project)/.git/hooks"]
+        #expect(evaluate(request("Glob", ["pattern": "hooks/*", "path": "src"]), links: hooks) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "hooks/*.sample", "path": "src"]), links: hooks)
+                == .no(.protectedPath))
+    }
+
+    @Test("a search in node_modules cannot reach .bin by naming it in the pattern")
+    func patternJoinsNodeModulesBin() {
+        #expect(evaluate(request("Glob", ["pattern": ".bin/tool", "path": "node_modules"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": ".bin/*", "path": "node_modules"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": ".bin/tsc", "path": "node_modules"])) == .no(.protectedPath))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "pkg/*.js", "path": "node_modules"]))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": ".bin/tool", "path": "src"]))))
+    }
+
+    @Test("a link at the project root does not concern a search below another folder")
+    func unrelatedRootLink() {
+        let out = ["\(project)/link": "/etc/outside"]
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "link/*.swift", "path": "src"]), links: out)))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "link/*.swift", "path": "src"]), links: out)))
+        #expect(evaluate(request("Glob", ["pattern": "link/*.swift"]), links: out) == .no(.outsideProject))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "link/*.swift"]), links: out) == .no(.outsideProject))
+    }
+
+    // MARK: A path that cannot be resolved is never approved
+
+    @Test("a cwd, target, search path or patch workdir the resolver cannot settle is refused")
+    func unresolvable() {
+        let broken = "/Users/tester/work/broken"
+        #expect(edit("a.swift", cwd: broken, links: [broken: ""]) == .no(.badCwd))
+        #expect(evaluate(request("Grep", ["pattern": "x"], cwd: broken), links: [broken: ""]) == .no(.badCwd))
+        let gone = ["\(project)/gone": ""]
+        #expect(edit("gone/a.swift", links: gone) == .no(.outsideProject))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "gone"]), links: gone) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "gone/*.swift"]), links: gone) == .no(.outsideProject))
+        #expect(edit("gone/../a.swift", links: gone) == .no(.outsideProject))
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch, "workdir": "gone"], agent: "codex"), links: gone)
+                == .no(.outsideProject))
+        // Two unresolvable directories are not the same directory.
+        let both = [broken: "", "/Users/tester/work/other": ""]
+        #expect(evaluate(request("apply_patch", ["command": patch, "workdir": "/Users/tester/work/other"],
+                                 cwd: broken, agent: "codex"), links: both) == .no(.badCwd))
+        // A home whose real location is unknown leaves its protected folders unplaced.
+        #expect(edit("a.swift", cwd: "/opt/code/proj", links: [home: ""]) == .no(.badCwd))
+        #expect(isEligible(edit("a.swift", cwd: "/opt/code/proj")))
+        #expect(isEligible(edit("ok/a.swift", links: gone)))
+    }
+
+    @Test("on disk: a cwd that is a link loop is not a project, and nothing below it is approved")
+    func loopCwdOnDisk() throws {
+        let base = try realTempDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try FileManager.default.createDirectory(at: proj, withIntermediateDirectories: true)
+        let loop = proj.appendingPathComponent("loop").path
+        try FileManager.default.createSymbolicLink(atPath: loop, withDestinationPath: "loop")
+        let fakeHome = base.appendingPathComponent("home").path
+        let req = request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b"], cwd: loop)
+        #expect(ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome) == .no(.badCwd))
+        let inside = request("Edit", ["file_path": "loop/a.swift", "old_string": "a", "new_string": "b"], cwd: proj.path)
+        #expect(ApprovalPolicy.evaluate(request: inside, config: config(), away: true, home: fakeHome) == .no(.outsideProject))
+        #expect(ApprovalPolicy.resolvePath(loop + "/a.swift") == nil)
+    }
+
+    @Test("on disk: a link whose target steps `..` out of a dangling link is not followed")
+    func nestedDanglingOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        // inner dangles; outer's `inner/..` is the parent of wherever inner comes to point, not proj.
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("inner").path,
+                                  withDestinationPath: base.appendingPathComponent("elsewhere/missing").path)
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("outer").path, withDestinationPath: "inner/../new")
+        // The same shape through a real directory lands where the text says.
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("plain").path, withDestinationPath: "sub/../new")
+        let fakeHome = base.appendingPathComponent("home").path
+        func edit(_ path: String) -> Eligibility {
+            let req = request("Edit", ["file_path": path, "old_string": "a", "new_string": "b"], cwd: proj.path)
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("outer").path) == nil)
+        #expect(edit("outer") == .no(.outsideProject))
+        #expect(edit("outer/x") == .no(.outsideProject))
+        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("plain").path) == proj.path + "/new")
+        #expect(isEligible(edit("plain")))
+    }
+
+    // MARK: Glob syntax around `~`, `..` and braces
+
+    @Test("a Glob that starts with `~` must name the home folder exactly", arguments: [
+        "~*/x", "~user?/*.swift", "~*", "~root/*", "~?", "{~root,src}/x", "!~*/x", "~[a-z]*/x",
+    ])
+    func globTildeForms(_ pattern: String) {
+        #expect(evaluate(request("Glob", ["pattern": pattern])) == .no(.outsideProject), "\(pattern)")
+    }
+
+    @Test("`..` in any brace alternative is refused, for Glob and for a Grep glob", arguments: [
+        "**/{..,src}/x", "*/{..}/{..}/x", "src/{a,..}/**", "{src,lib/..}/*.swift", "{**/..,x}/y",
+    ])
+    func dotDotInBraces(_ pattern: String) {
+        #expect(!isEligible(evaluate(request("Glob", ["pattern": pattern]))), "\(pattern)")
+        #expect(!isEligible(evaluate(request("Grep", ["pattern": "x", "glob": pattern, "path": "src"]))), "\(pattern)")
+    }
+
+    @Test("a Glob whose brace alternatives each stay inside the project is eligible", arguments: [
+        "/Users/tester/work/proj{/,/src/}*.swift", "/Users/tester/work/proj{/src,/lib}/*.swift",
+        "~/work/proj{/src,/lib}/**",
+    ])
+    func bracesInsideTheProject(_ pattern: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": pattern]))), "\(pattern)")
+    }
+
+    @Test("a Glob with any brace alternative outside the project, or a brace that is not a list, is refused", arguments: [
+        "/Users/tester/work/proj{/,2/}*.swift", "/Users/tester/work/pro{j}/x.swift", "/Users/tester/work/proj{1..3}/x",
+        "/Users/tester/work/{proj/src,other}/*.swift",
+    ])
+    func bracesLeavingTheProject(_ pattern: String) {
+        #expect(!isEligible(evaluate(request("Glob", ["pattern": pattern]))), "\(pattern)")
+    }
+
+    // MARK: Names compare by scalar and by the volume's case folding
+
+    @Test("a home whose name starts with a combining mark still has its ancestors refused as a project")
+    func homeAncestorByComponents() {
+        let odd = "/Users/\u{301}alice"
+        func check(cwd: String) -> Eligibility {
+            evaluate(request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b"], cwd: cwd), home: odd)
+        }
+        #expect(check(cwd: "/Users") == .no(.badCwd))
+        #expect(check(cwd: "/users") == .no(.badCwd))
+        #expect(check(cwd: odd) == .no(.badCwd))
+        #expect(check(cwd: "\(odd)/proj") == .no(.badCwd))
+        #expect(isEligible(check(cwd: "\(odd)/work/proj")))
+        #expect(isEligible(check(cwd: "/Users/other/proj")))
+    }
+
+    @Test("a protected extension after a prepended mark is still protected", arguments: [
+        "certs/server\u{600}.pem", "a\u{600}.key", "x/\u{600}.pem", "keys/b\u{600}.KEY",
+    ])
+    func protectedExtensionByScalars(_ path: String) {
+        #expect(edit(path) == .no(.protectedPath), "\(path.debugDescription)")
+        #expect(evaluate(request("Read", ["file_path": path])) == .no(.protectedPath), "\(path.debugDescription)")
+    }
+
+    @Test("a Grep glob that spells a protected name with a combining mark after it is refused", arguments: [
+        ".env\u{301}.prod", "**/.env\u{301}", "src/.npmrc\u{301}",
+    ])
+    func globMentionsByScalars(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"])) == .no(.protectedPath),
+                "\(glob.debugDescription)")
+    }
+
+    @Test("protected names compare as the volume folds them, long s included", arguments: [
+        ".agent\u{17F}/x", ".\u{17F}sh/config", ".git/x", ".GIT/x", "a/.ba\u{17F}hrc", "build.r\u{17F}",
+        "src/.hu\u{17F}ky/pre-commit", "a.\u{212A}ey",
+    ])
+    func protectedByCaseFolding(_ path: String) {
+        #expect(edit(path) == .no(.protectedPath), "\(path)")
+        let patch = "*** Begin Patch\n*** Update File: \(path)\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.protectedPath), "\(path)")
+    }
+
+    @Test("searches and session folders fold names the same way")
+    func searchesFoldNames() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": ".agent\u{17F}/**", "path": "src"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "**/.\u{17F}sh/*", "path": "src"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": ".agent\u{17F}/*"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": ".agent\u{17F}"])) == .no(.protectedPath))
+        #expect(edit("a.swift", cwd: "\(project)/.agent\u{17F}/skills/x") == .no(.protectedPath))
+        #expect(edit("a.swift", cwd: "\(home)/.\u{17F}sh/x") == .no(.protectedPath))
+        #expect(isEligible(edit("src/agent\u{17F}.swift")))
+    }
+
+    // MARK: Wildcards and braces next to combining marks
+
+    @Test("a brace followed by a combining mark is still a brace")
+    func braceThenCombiningMark() {
+        // Only the expansion spells `.git`; read as literal text, the pattern names nothing protected.
+        #expect(evaluate(request("Glob", ["pattern": "x/{\u{301}a,.gi}t"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "x/{\u{301}a,.gi}t", "path": "src"])) == .no(.protectedPath))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "x/{\u{301}a,b}t"]))))
+    }
+
+    @Test("a wildcard followed by a combining mark is still a wildcard, even in the project's own name")
+    func wildcardThenCombiningMark() {
+        // The project's folder is really named `proj*` plus a mark; as a pattern the `*` reaches its siblings.
+        let odd = "/Users/tester/work/proj*\u{301}"
+        #expect(evaluate(request("Glob", ["pattern": "\(odd)/x.swift"], cwd: odd)) == .no(.outsideProject))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "x.swift"], cwd: odd))))
+        #expect(isEligible(edit("\(odd)/x.swift", cwd: odd)))
     }
 }
 

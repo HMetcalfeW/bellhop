@@ -78,34 +78,51 @@ struct ApprovalRequest {
 enum ApprovalPolicy {
     static let allowedModes: Set<String> = ["default", "acceptEdits"]
 
-    static let systemResolve: (String) -> String = { realPath($0, depth: 0) }
+    /// The real location of a path, or nil when it cannot be settled. Eligibility uses only this.
+    static let resolvePath: (String) -> String? = { realPath($0) }
+
+    /// `resolvePath` for labels, where the path as written is a fair stand-in when it cannot be
+    /// resolved. Never used to decide eligibility.
+    static let systemResolve: (String) -> String = { resolvePath($0) ?? $0 }
 
     /// `realpath(3)` for a path that may not exist yet (a `Write` creates its file). Foundation's
     /// `resolvingSymlinksInPath` leaves a missing leaf's symlinked parent unresolved, which would
     /// let `link/new.txt` through, so this resolves the deepest ancestor that exists and appends
     /// the rest. A dangling symlink is followed to where it points: writing through it would
-    /// create the target, wherever that is. A target whose `..` steps out of a symlinked directory
-    /// lands somewhere the text does not say, so it resolves to a path no project contains.
-    static func realPath(_ path: String, depth: Int) -> String {
-        guard depth < 16 else { return "/.symlink-loop" }
+    /// create the target, wherever that is. Nil whenever the answer is uncertain: a link loop, a
+    /// link target whose `..` steps out of anything but a real directory (a link's `..` is its
+    /// target's parent, not the text's), or a name that exists but cannot be examined.
+    static func realPath(_ path: String, depth: Int = 0) -> String? {
+        guard depth < 16 else { return nil }
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         if realpath(path, &buffer) != nil { return String(cString: buffer) }
-        if let target = linkTarget(path) {
-            let absolute = target.scalarStarts(with: "/") ? target : ProjectPaths.parent(of: path) + "/" + target
-            // `realpath(3)` alone, not `realPath`: following links while testing for them could
-            // recurse without bound through a link that points back through itself.
-            let (next, leftSymlink) = ProjectPaths.lexical(absolute, base: "/", home: "/", resolve: existingRealPath)
-            guard !leftSymlink else { return "/.symlink-dotdot" }
+        var info = stat()
+        guard lstat(path, &info) != 0 else {
+            // It exists, yet realpath failed: a dangling link explains that, and nothing else is trusted.
+            guard info.st_mode & S_IFMT == S_IFLNK, let target = linkTarget(path) else { return nil }
+            // A relative target is read from the link's real directory, as the kernel reads it.
+            guard let directory = realPath(ProjectPaths.parent(of: path), depth: depth + 1) else { return nil }
+            let absolute = target.scalarStarts(with: "/") ? target : directory + "/" + target
+            // `..` is tested with lstat, not by resolving: following links while testing for them
+            // could recurse without bound through a link that points back through itself.
+            guard let next = ProjectPaths.lexical(absolute, base: "/", home: "/", canStepOut: isRealDirectory) else {
+                return nil
+            }
             return realPath(next, depth: depth + 1)
         }
-        guard path != "/" else { return path }
-        let parent = realPath(ProjectPaths.parent(of: path), depth: depth)
-        return (parent == "/" ? "" : parent) + "/" + (path as NSString).lastPathComponent
+        // A missing name is appended to its resolved parent. Below a file nothing can exist, so the
+        // same holds; any other failure (a loop, no permission) leaves the path unknown.
+        let failure = errno
+        guard failure == ENOENT || failure == ENOTDIR, path != "/",
+              let name = ProjectPaths.components(of: path).last,
+              let parent = realPath(ProjectPaths.parent(of: path), depth: depth) else { return nil }
+        return (parent == "/" ? "" : parent) + "/" + name
     }
 
-    private static func existingRealPath(_ path: String) -> String {
-        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
-        return realpath(path, &buffer) != nil ? String(cString: buffer) : path
+    /// True when `path` is a directory and not a link to one, so `..` below it lands where the text says.
+    private static func isRealDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
     }
 
     private static func linkTarget(_ path: String) -> String? {
@@ -121,7 +138,7 @@ enum ApprovalPolicy {
     static func evaluate(
         request: ApprovalRequest, config: ApprovalPolicyConfig, away: Bool,
         home: String = NSHomeDirectory(),
-        resolve: @escaping (String) -> String = systemResolve
+        resolve: @escaping (String) -> String? = resolvePath
     ) -> Eligibility {
         if let reason = gate(request, config, away) { return .no(reason) }
         if isShellTool(request.toolName) { return .no(.shellNotRemote) }
@@ -210,55 +227,66 @@ struct ProjectPaths {
     }
 
     let home: String
-    let resolve: (String) -> String
+    /// Nil when a path cannot be settled; every such path is ineligible.
+    let resolve: (String) -> String?
     /// `cwd` with symlinks resolved: the real project root.
     let root: String
+    /// `cwd` as written, with `.` and `..` removed.
     private let lexicalRoot: String
     /// The home directory as written and as it resolves; the protected locations sit below both.
     private let homes: Set<String>
 
     /// Nil when `cwd` is not absolute, steps `..` out of a symlinked directory (the shell would
-    /// start somewhere other than the path written), or is the home directory, any ancestor of it
-    /// (`/`, `/Users`), or a direct child of home.
-    init?(cwd: String, home: String, resolve: @escaping (String) -> String) {
-        guard cwd.scalarStarts(with: "/") else { return nil }
-        self.home = ProjectPaths.lexical(home, base: "/", home: home).path
+    /// start somewhere other than the path written), cannot be resolved, or is the home directory,
+    /// any ancestor of it (`/`, `/Users`), or a direct child of home. Nil too when home cannot be
+    /// resolved, since its protected locations could not be placed.
+    init?(cwd: String, home: String, resolve: @escaping (String) -> String?) {
+        guard cwd.scalarStarts(with: "/"),
+              let home = ProjectPaths.lexical(home, base: "/", home: home),
+              let lexicalRoot = ProjectPaths.lexical(cwd, base: "/", home: home,
+                                                     canStepOut: ProjectPaths.stepOutTest(resolve)),
+              let root = resolve(lexicalRoot), let realHome = resolve(home) else { return nil }
+        self.home = home
         self.resolve = resolve
-        let (normalized, leftSymlink) = ProjectPaths.lexical(cwd, base: "/", home: home, resolve: resolve)
-        guard !leftSymlink else { return nil }
-        lexicalRoot = normalized
-        root = resolve(normalized)
-        homes = [self.home, resolve(self.home)]
-        for dir in [normalized, root] {
-            if dir == "/" || homes.contains(dir) { return nil }
-            if homes.contains(where: { $0.hasPrefix(dir + "/") }) { return nil }
-            if homes.contains(ProjectPaths.parent(of: dir)) { return nil }
+        self.lexicalRoot = lexicalRoot
+        self.root = root
+        homes = [home, realHome]
+        // By folded name, as the volume compares them, and by whole name: a character-level prefix
+        // test misses a home whose name starts with a combining mark.
+        let homeNames = homes.map { ProjectPaths.components(of: $0).map(ProtectedPaths.fold) }
+        for dir in [lexicalRoot, root] {
+            let names = ProjectPaths.components(of: dir).map(ProtectedPaths.fold)
+            let tooBroad = homeNames.contains { home in home.starts(with: names) || Array(names.dropLast()) == home }
+            if tooBroad { return nil }
         }
     }
 
     static func parent(of path: String) -> String {
-        let p = (path as NSString).deletingLastPathComponent
-        return p.isEmpty ? "/" : p
+        "/" + components(of: path).dropLast().joined(separator: "/")
     }
 
     /// Makes `raw` absolute against `base` and removes `.` and `..` without touching the disk.
-    /// `leftSymlink` is true when a `..` stepped out of a directory that is itself a symlink:
-    /// lexically that lands somewhere other than the real parent, so nothing can be trusted.
+    /// Nil when a `..` steps out of a directory that `canStepOut` rejects: a symlinked directory's
+    /// `..` is its target's parent, somewhere other than the text says.
     static func lexical(_ raw: String, base: String, home: String,
-                        resolve: ((String) -> String)? = nil) -> (path: String, leftSymlink: Bool) {
+                        canStepOut: ((String) -> Bool)? = nil) -> String? {
         var text = raw
         if text == "~" || text.scalarStarts(with: "~/") { text = home + String(text.unicodeScalars.dropFirst()) }
         if !text.scalarStarts(with: "/") { text = base + "/" + text }
         var stack: [String] = []
-        var leftSymlink = false
         for part in components(of: text) {
             if part == "." { continue }
             guard part == ".." else { stack.append(part); continue }
-            guard let last = stack.last else { continue }
-            if let resolve, isSymlink(stack, last, resolve) { leftSymlink = true }
+            guard !stack.isEmpty else { continue }
+            if let canStepOut, !canStepOut("/" + stack.joined(separator: "/")) { return nil }
             stack.removeLast()
         }
-        return ("/" + stack.joined(separator: "/"), leftSymlink)
+        return "/" + stack.joined(separator: "/")
+    }
+
+    /// `raw` made absolute against `base`, with this project's home and `..` test.
+    func normalize(_ raw: String, base: String) -> String? {
+        ProjectPaths.lexical(raw, base: base, home: home, canStepOut: ProjectPaths.stepOutTest(resolve))
     }
 
     /// The names in a path, split on the `/` scalar. `String.split(separator:)` works on grapheme
@@ -269,20 +297,22 @@ struct ProjectPaths {
             .map { String(String.UnicodeScalarView($0)) }
     }
 
-    private static func isSymlink(_ stack: [String], _ last: String, _ resolve: (String) -> String) -> Bool {
-        let here = "/" + stack.joined(separator: "/")
-        let above = stack.count > 1 ? "/" + stack.dropLast().joined(separator: "/") : "/"
-        let expected = resolve(above) == "/" ? "/" + last : resolve(above) + "/" + last
-        return resolve(here) != expected
+    /// The `..` test for a resolver: `..` out of `dir` lands on its textual parent when `dir`
+    /// resolves to its resolved parent plus its own name. A name that does not resolve fails.
+    static func stepOutTest(_ resolve: @escaping (String) -> String?) -> (String) -> Bool {
+        { dir in
+            guard let name = components(of: dir).last, let real = resolve(dir),
+                  let above = resolve(parent(of: dir)) else { return false }
+            return real == (above == "/" ? "" : above) + "/" + name
+        }
     }
 
     /// The `ProtectedPaths.homeLocations` and everything below them, whatever the project.
     private func inProtectedLocation(_ path: String) -> Bool {
-        let parts = ProjectPaths.components(of: path.lowercased())
+        let names = ProjectPaths.components(of: path).map(ProtectedPaths.fold)
         return homes.contains { home in
-            ProtectedPaths.homeLocations.contains { location in
-                parts.starts(with: ProjectPaths.components(of: (home + "/" + location).lowercased()))
-            }
+            let homeNames = ProjectPaths.components(of: home).map(ProtectedPaths.fold)
+            return ProtectedPaths.homeLocations.contains { names.starts(with: homeNames + [ProtectedPaths.fold($0)]) }
         }
     }
 
@@ -290,44 +320,73 @@ struct ProjectPaths {
         ProjectPaths.components(of: resolved).starts(with: ProjectPaths.components(of: root))
     }
 
-    /// A project that Claude Code made as a worktree, `<repo>/.claude/worktrees/<name>`, sits below
-    /// a protected `.claude` through no choice of the user. Those two names of the root's own
-    /// prefix are the only ones that do not count; `<name>` and everything else still do.
-    private static func worktreeMarker(_ rootParts: [String]) -> Range<Int>? {
-        guard rootParts.count >= 3 else { return nil }
-        let at = rootParts.count - 3
-        guard rootParts[at].lowercased() == ".claude", rootParts[at + 1].lowercased() == "worktrees" else { return nil }
-        return at..<(at + 2)
+    /// The root as resolved and as written. A path below either is checked against that spelling.
+    private var rootSpellings: [String] { [root, lexicalRoot] }
+
+    /// Where `.claude` sits when the root is a Claude Code worktree, `<repo>/.claude/worktrees/<name>`,
+    /// or any folder inside one. A repository name must come before it (a worktree at `/` is no
+    /// repository's), and not `node_modules`, whose `.claude` belongs to a package, not to the user.
+    static func worktreeMarker(_ rootParts: [String]) -> Int? {
+        let names = rootParts.map(ProtectedPaths.fold)
+        guard names.count >= 4 else { return nil }
+        for at in stride(from: names.count - 3, through: 1, by: -1)
+        where names[at] == ".claude" && names[at + 1] == "worktrees" {
+            return names[at - 1] == "node_modules" ? nil : at
+        }
+        return nil
     }
 
-    /// True when a protected directory sits anywhere in `full`, above the root or below it.
-    private func hasProtectedDirectory(_ full: String, under base: String) -> Bool {
-        var parts = ProjectPaths.components(of: full)
-        let baseParts = ProjectPaths.components(of: base)
-        if parts.starts(with: baseParts), let marker = ProjectPaths.worktreeMarker(baseParts) {
-            parts.removeSubrange(marker)
+    /// True when a protected directory sits anywhere in `full`, above the root or below it. A
+    /// Claude Code worktree sits below a protected `.claude` through no choice of the user, so
+    /// for a path under a worktree root, in either spelling, `.claude/worktrees` does not count.
+    /// The names on each side of it are checked apart, so dropping it cannot join two names into
+    /// a protected pair such as `node_modules/.bin`.
+    private func hasProtectedDirectory(_ full: String) -> Bool {
+        let parts = ProjectPaths.components(of: full)
+        for base in rootSpellings {
+            let baseParts = ProjectPaths.components(of: base)
+            guard parts.starts(with: baseParts), let at = ProjectPaths.worktreeMarker(baseParts) else { continue }
+            return ProtectedPaths.hasProtectedDirectory(components: Array(parts[..<at]))
+                || ProtectedPaths.hasProtectedDirectory(components: Array(parts[(at + 2)...]))
         }
         return ProtectedPaths.hasProtectedDirectory(components: parts)
+    }
+
+    /// `pattern` without the project root it begins with, so a protected name in the root's own
+    /// path (a worktree's `.claude`) is not taken for the pattern's target. A root spelled with
+    /// glob syntax is never removed, because the pattern could then match more than the root.
+    func belowRoot(_ pattern: String) -> String {
+        var text = pattern
+        if text.scalarStarts(with: "~/") { text = home + String(text.unicodeScalars.dropFirst()) }
+        for spelling in rootSpellings where !spelling.hasScalar(in: ProtectedPaths.globSyntax) {
+            guard text.scalarStarts(with: spelling) else { continue }
+            let rest = text.unicodeScalars.dropFirst(spelling.unicodeScalars.count)
+            guard rest.isEmpty || rest.first == "/" else { continue }
+            var below = ""
+            below.unicodeScalars.append(contentsOf: rest.dropFirst())
+            return below
+        }
+        return pattern
     }
 
     /// Resolves `raw` against the project and applies the containment and protected-path checks.
     func check(_ raw: String) -> Verdict {
         guard !raw.scalarStarts(with: "~") || raw == "~" || raw.scalarStarts(with: "~/") else { return .outside }
-        let (path, leftSymlink) = ProjectPaths.lexical(raw, base: lexicalRoot, home: home, resolve: resolve)
-        guard !leftSymlink else { return .outside }
-        let resolved = resolve(path)
+        // A path whose `..` or links cannot be settled is never approved.
+        guard let path = normalize(raw, base: lexicalRoot), let resolved = resolve(path) else { return .outside }
         guard isInside(resolved) else { return .outside }
-        let candidates = [(resolved, root), (path, lexicalRoot)]
-        for (full, base) in candidates {
+        for full in [resolved, path] {
             let parts = ProjectPaths.components(of: full)
-            let baseParts = ProjectPaths.components(of: base)
-            guard parts.starts(with: baseParts) else { continue }
-            if ProtectedPaths.contains(Array(parts.dropFirst(baseParts.count))) { return .protected }
+            for base in rootSpellings {
+                let baseParts = ProjectPaths.components(of: base)
+                guard parts.starts(with: baseParts) else { continue }
+                if ProtectedPaths.contains(Array(parts.dropFirst(baseParts.count))) { return .protected }
+            }
         }
         if [resolved, path].contains(where: inProtectedLocation) { return .protected }
         // The project root can itself sit inside a protected directory (a session started in
         // `.agents/skills/x`), which the checks below the root never see, so the whole path counts.
-        if candidates.contains(where: { hasProtectedDirectory($0.0, under: $0.1) }) { return .protected }
+        if [resolved, path].contains(where: hasProtectedDirectory) { return .protected }
         return .ok(resolved)
     }
 }
@@ -337,6 +396,24 @@ extension String {
     /// prefix `/`. A path's syntax is made of scalars.
     func scalarStarts(with prefix: String) -> Bool {
         unicodeScalars.starts(with: prefix.unicodeScalars)
+    }
+
+    /// The scalar counterpart of `hasSuffix`: a prepended mark (`\u{600}`) joins the `.` after it
+    /// into one Character, so `hasSuffix(".pem")` misses a name the filesystem ends in `.pem`.
+    func scalarEnds(with suffix: String) -> Bool {
+        unicodeScalars.reversed().starts(with: suffix.unicodeScalars.reversed())
+    }
+
+    /// The scalar counterpart of `contains`: true when `needle`'s scalars appear in order here.
+    func scalarContains(_ needle: String) -> Bool {
+        !scalarOffsets(of: needle).isEmpty
+    }
+
+    /// Every scalar offset at which `needle` starts.
+    func scalarOffsets(of needle: String) -> [Int] {
+        let text = Array(unicodeScalars), part = Array(needle.unicodeScalars)
+        guard !part.isEmpty, part.count <= text.count else { return [] }
+        return (0...(text.count - part.count)).filter { text[$0..<($0 + part.count)].elementsEqual(part) }
     }
 
     /// True when any scalar of the text is one of `set`.
@@ -360,25 +437,34 @@ enum ProtectedPaths {
     /// Directories of the home folder that no remote approval may touch.
     static let homeLocations = ["Library", ".ssh", ".claude", ".codex", ".gemini", ".agents"]
 
+    /// Glob syntax in any engine a tool may use, extended globs included.
+    static let globSyntax = "*?[]{}()!@+|\\"
+
+    /// A name as the default macOS volume compares it: canonically decomposed and case-folded,
+    /// so `.SSH`, `.ſsh` (long s) and `.ssh` are one name. Every protected-name test uses this.
+    static func fold(_ name: String) -> String {
+        name.decomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive], locale: nil)
+    }
+
     /// True when the components of a path hold a protected directory, or `node_modules/.bin` as two
-    /// neighbours. Names compare lower-case: the default macOS volume is case-insensitive.
+    /// neighbours.
     static func hasProtectedDirectory(components parts: [String]) -> Bool {
-        let lower = parts.map { $0.lowercased() }
-        if lower.contains(where: directories.contains) { return true }
-        return zip(lower, lower.dropFirst()).contains { $0 == "node_modules" && $1 == ".bin" }
+        let folded = parts.map(fold)
+        if folded.contains(where: directories.contains) { return true }
+        return zip(folded, folded.dropFirst()).contains { $0 == "node_modules" && $1 == ".bin" }
     }
 
     /// True when a Grep `glob` names a protected directory or file, so a search cannot be aimed at
     /// one by pattern. Search patterns are matched conservatively by substring on purpose, so
     /// `src/x.agents` is refused as a glob although the same path is an eligible edit target.
     static func mentions(_ glob: String) -> Bool {
-        guard let variants = expandBraces(glob.lowercased()) else { return true }
+        guard let variants = expandBraces(fold(glob)) else { return true }
+        let spelled = directories.union(names).union(["node_modules/.bin", ".env", ".pem", ".key"])
         return variants.contains { variant in
-            if directories.contains(where: { variant.contains($0) }) { return true }
-            if variant.contains("node_modules/.bin") { return true }
-            if names.contains(where: { variant.contains($0) }) { return true }
-            if [".env", ".pem", ".key"].contains(where: { variant.contains($0) }) { return true }
-            return variant.range(of: #"(?:^|[/*?\[{,!])id_"#, options: .regularExpression) != nil
+            if spelled.contains(where: variant.scalarContains) { return true }
+            // `id_` where a name can start: the beginning, after a separator, a wildcard or a brace.
+            let scalars = Array(variant.unicodeScalars)
+            return variant.scalarOffsets(of: "id_").contains { $0 == 0 || "/*?[{,!".unicodeScalars.contains(scalars[$0 - 1]) }
         }
     }
 
@@ -397,7 +483,8 @@ enum ProtectedPaths {
     ///   protected name (`*` matches `.env`, `*.pe*` matches `.pem`). A bare `**` segment only
     ///   recurses and is skipped, so `Sources/**/*.swift` stays eligible; or
     /// - mentions a protected name (`mentions`).
-    static func globRefused(_ glob: String) -> Bool {
+    static func globRefused(_ raw: String) -> Bool {
+        let glob = fold(raw)
         if glob.hasScalar(in: "\\?[") || mentions(glob) { return true }
         guard let variants = expandBraces(glob) else { return true }
         if variants.contains(where: { segments(of: $0).allSatisfy { $0 == "**" } }) { return true }
@@ -413,7 +500,8 @@ enum ProtectedPaths {
     /// True when a Glob `pattern` names a protected path, or spells one with `\`, `?` or `[`, or
     /// aims at hidden names with a wildcard dot segment (`.e*`, `.*`). A Glob lists file names only,
     /// so `**`, `*` and `*.md` pass; `globRefused` is the stricter test for what reads contents.
-    static func globTargetsProtected(_ glob: String) -> Bool {
+    static func globTargetsProtected(_ raw: String) -> Bool {
+        let glob = fold(raw)
         if glob.hasScalar(in: "\\") || mentions(glob) { return true }
         guard let variants = expandBraces(glob) else { return true }
         for candidate in [glob] + variants {
@@ -433,8 +521,9 @@ enum ProtectedPaths {
         return ProjectPaths.components(of: String(text)).filter { $0 != "." }
     }
 
-    /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance or the result would pass
-    /// 64 variants: such a glob is refused rather than guessed at.
+    /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance, a brace holds no comma
+    /// (`{a}` and the range `{1..3}`, which engines read literally or as a sequence, not as one
+    /// alternative), or the result would pass 64 variants: such a glob is refused, not guessed at.
     static func expandBraces(_ text: String) -> [String]? {
         let glob = Array(text.unicodeScalars)
         var index = 0
@@ -446,13 +535,16 @@ enum ProtectedPaths {
                 index += 1
                 guard c == "{" else { out = out.map { $0 + String(c) }; continue }
                 var alternatives: [String] = []
+                var parts = 0
                 while true {
                     guard let part = sequence(insideBraces: true), index < glob.count else { return nil }
                     alternatives += part
+                    parts += 1
                     let closer = glob[index]
                     index += 1
                     if closer == "}" { break }
                 }
+                guard parts > 1 else { return nil }
                 out = out.flatMap { head in alternatives.map { head + $0 } }
                 if out.count > 64 { return nil }
             }
@@ -461,13 +553,13 @@ enum ProtectedPaths {
         return sequence(insideBraces: false)
     }
 
-    /// `relative` are the path components below the project root. Names compare lower-case:
-    /// the default macOS volume is case-insensitive.
+    /// `relative` are the path components below the project root.
     static func contains(_ relative: [String]) -> Bool {
         if hasProtectedDirectory(components: relative) { return true }
-        guard let name = relative.last?.lowercased() else { return false }
+        guard let last = relative.last else { return false }
+        let name = fold(last)
         return names.contains(name) || name.scalarStarts(with: ".env") || name.scalarStarts(with: "id_")
-            || name.hasSuffix(".pem") || name.hasSuffix(".key")
+            || name.scalarEnds(with: ".pem") || name.scalarEnds(with: ".key")
     }
 }
 
@@ -567,8 +659,8 @@ struct ToolTarget {
         for key in ["workdir", "cwd"] {
             guard let value = input[key] else { continue }
             guard let dir = value as? String, !dir.isEmpty else { return .failure(.malformed) }
-            let (named, leftSymlink) = ProjectPaths.lexical(dir, base: paths.root, home: paths.home, resolve: paths.resolve)
-            guard !leftSymlink, paths.resolve(named) == paths.root else { return .failure(.outsideProject) }
+            guard let named = paths.normalize(dir, base: paths.root), let real = paths.resolve(named),
+                  real == paths.root else { return .failure(.outsideProject) }
         }
         var targets: [String] = []
         for scalars in text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -611,12 +703,16 @@ struct ToolTarget {
         }
         guard let pattern = input["pattern"] as? String, !pattern.isEmpty else { return .failure(.malformed) }
         var extras = ""
+        var grepGlob: String?
         if tool == "Grep" {
             for key in ["glob", "type"] {
                 guard let value = input[key] else { continue }
                 guard let text = value as? String else { return .failure(.malformed) }
-                // A glob can spell a protected name without writing it: see `globRefused`.
-                if key == "glob", ProtectedPaths.globRefused(text) { return .failure(.protectedPath) }
+                if key == "glob" {
+                    // A glob can spell a protected name without writing it: see `globRefused`.
+                    if ProtectedPaths.globRefused(text) { return .failure(.protectedPath) }
+                    grepGlob = text
+                }
                 extras += "\n\(key): \(text)"
             }
         }
@@ -630,27 +726,64 @@ struct ToolTarget {
         case .failure(let reason): return .failure(reason)
         case .success(let p): base = p
         }
-        if let reason = patternProblem(pattern, tool: tool, paths) { return .failure(reason) }
+        // Grep patterns are regexes, not places; a Glob pattern and a Grep glob name directories.
+        let problem = tool == "Glob" ? globProblem(pattern, in: searchPath, paths)
+            : grepGlob.flatMap { grepGlobProblem($0, in: searchPath, paths) }
+        if let problem { return .failure(problem) }
         return .success(ToolTarget(show: "\(tool) \(pattern)\nin \(base)\(extras)"))
     }
 
-    /// A Glob pattern can name a place itself. Grep patterns are regexes, not places. A Glob lists
-    /// names and never contents, so a broad pattern is fine; one that aims at a protected path is not.
-    /// The directory the pattern spells before its first wildcard goes through the same containment
-    /// check as any path, for the pattern as written and for every brace alternative.
-    private static func patternProblem(_ pattern: String, tool: String, _ paths: ProjectPaths) -> IneligibleReason? {
-        guard tool == "Glob" else { return nil }
+    /// A Glob lists names and never contents, so a broad pattern is fine; one that aims at a
+    /// protected path or leaves the project is not. Each brace alternative is a pattern of its own,
+    /// so each one's directory is checked whole, below `base`, the search path as the tool got it.
+    private static func globProblem(_ pattern: String, in base: String, _ paths: ProjectPaths) -> IneligibleReason? {
         if ProjectPaths.components(of: pattern).contains("..") { return .outsideProject }
         guard let variants = ProtectedPaths.expandBraces(pattern) else { return .protectedPath }
-        for candidate in [pattern] + variants {
-            guard let dir = literalDirectory(candidate) else { continue }
-            switch paths.check(dir) {
-            case .ok: break
-            case .outside: return .outsideProject
-            case .protected: return .protectedPath
-            }
+        for variant in variants {
+            if let reason = directoryProblem(variant, in: base, belowBaseOnly: false, paths) { return reason }
         }
-        return ProtectedPaths.globTargetsProtected(pattern) ? .protectedPath : nil
+        return ProtectedPaths.globTargetsProtected(paths.belowRoot(pattern)) ? .protectedPath : nil
+    }
+
+    /// A Grep `glob` filters what the search finds, so its directories are checked below the search path.
+    private static func grepGlobProblem(_ glob: String, in base: String, _ paths: ProjectPaths) -> IneligibleReason? {
+        guard let variants = ProtectedPaths.expandBraces(glob) else { return .protectedPath }
+        for variant in variants {
+            if let reason = directoryProblem(variant, in: base, belowBaseOnly: true, paths) { return reason }
+        }
+        return nil
+    }
+
+    /// The directory one brace alternative names before its first wildcard, through the same check
+    /// as any path. A Glob reads an absolute or `~/` pattern as written and any other below `base`;
+    /// ripgrep (`belowBaseOnly`) reads every glob below `base`, a leading `/` included, and never
+    /// expands `~`.
+    private static func directoryProblem(_ variant: String, in base: String, belowBaseOnly: Bool,
+                                         _ paths: ProjectPaths) -> IneligibleReason? {
+        var text = dropLeading("!", from: variant)
+        if ProjectPaths.components(of: text).contains("..") { return .outsideProject }
+        var anchored = false
+        if belowBaseOnly {
+            text = dropLeading("/", from: text)
+        } else if text.scalarStarts(with: "~") {
+            // Only `~` and `~/` name the home folder; `~user`, `~*` and the like name other places.
+            guard text == "~" || text.scalarStarts(with: "~/") else { return .outsideProject }
+            anchored = true
+        } else {
+            anchored = text.scalarStarts(with: "/")
+        }
+        guard let literal = literalDirectory(text) else { return nil }
+        switch paths.check(anchored ? literal : base + "/" + literal) {
+        case .ok: return nil
+        case .outside: return .outsideProject
+        case .protected: return .protectedPath
+        }
+    }
+
+    private static func dropLeading(_ scalar: Unicode.Scalar, from text: String) -> String {
+        var out = ""
+        out.unicodeScalars.append(contentsOf: text.unicodeScalars.drop { $0 == scalar })
+        return out
     }
 
     /// The directory a glob names without any wildcard, or nil when it names none. A glob with no

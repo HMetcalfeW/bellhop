@@ -70,8 +70,8 @@ enum ConformanceMatrix {
             if texts.contains(where: { $0.range(of: #"(?i:/users/)(?!tester/)"#, options: .regularExpression) != nil }) {
                 found.append("\(label): a home directory other than /Users/tester")
             }
-            // Any `@` is an address or a handle, except in the `@@` or `@@ -a,b +c,d @@` that opens a
-            // diff hunk at the start of a line. Decoded strings carry the real line breaks;
+            // Any `@` is an address or a handle, except in a line that is `@@` alone or one that
+            // opens with a numeric `@@ -a,b +c,d @@` hunk header. Decoded strings carry the real line breaks;
             // the raw text only stands in when the payload is not JSON.
             let atTexts = strings.isEmpty ? [event] : strings
             if atTexts.contains(where: { $0.replacingOccurrences(of: hunkMarker, with: "", options: .regularExpression).contains("@") }) {
@@ -82,8 +82,9 @@ enum ConformanceMatrix {
         return found
     }
 
-    /// `@@` alone on a line (Codex `apply_patch`) or `@@ ... @@` (unified diff), at the start of a line.
-    private static let hunkMarker = #"(?m)^@@(?: [^\n@]* @@)?(?=$| )"#
+    /// `@@` alone on a line (Codex `apply_patch`), or a unified-diff header `@@ -a,b +c,d @@` (the
+    /// counts optional) at the start of a line, followed by the end of the line or a space.
+    private static let hunkMarker = #"(?m)^@@(?:$| -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?=$| ))"#
 
     /// The payload decoded and written out again, so every escape is resolved in place; nil when it is not JSON.
     private static func reserialised(_ json: String) -> String? {
@@ -264,6 +265,11 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
         #"{"patch":"@@x @@ y\n-a"}"#,
         #"{"patch":"@@@\n-a"}"#,
         #"{"patch":"@@ by name@host\n-a"}"#,
+        #"{"note":"@@ hello"}"#,
+        #"{"note":"@@ arbitrary @@"}"#,
+        #"{"patch":"@@ -1 +1 @@x\n-a"}"#,
+        #"{"patch":"@@ -a +b @@\n-a"}"#,
+        #"{"patch":"@@ \n-a"}"#,
         #"{"cwd":"/users/someone/proj"}"#,
         #"{"cwd":"/USERS/someone/proj"}"#,
         #"{"cwd":"/users/\u0073omeone/proj"}"#,
