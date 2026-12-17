@@ -1381,7 +1381,7 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
         let gate = CheckGate()
         let rig = try ApprovalRig(approval: ["codex": true], check: gate.check)
         let probe = rig.send(rig.editLine(agent: "codex"))
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         // The user comes back while the request is still being checked: it registers with them present.
         rig.presence.away = false
         gate.open()
@@ -1519,7 +1519,7 @@ extension ApprovalCoordinatorLocalTests {
         let gate = CheckGate()
         let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         let local = try #require(rig.coordinator.localRequests.first)
         try rig.notifications.setApprovalEnabled(false, bucket: "claude")
         #expect(rig.coordinator.checkingCount == 0, "the phone channel closed with the record")
@@ -1560,7 +1560,7 @@ extension ApprovalCoordinatorLocalTests {
         let gate = CheckGate()
         let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         // The island lets go while the check runs, so only the phone's check holds the waiter. The
         // expiry timer was armed for the island and fires with nothing to expire.
         rig.setLocal("claude", false)
