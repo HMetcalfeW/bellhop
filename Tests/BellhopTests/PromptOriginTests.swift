@@ -5,9 +5,8 @@ import Testing
 /// Built at run time so no scanner mistakes this file for one that holds a credential.
 private func fakeKey() -> String { "sk-ant-" + String(repeating: "Zx9_", count: 8) }
 
-/// The forms a message from another session takes inside a prompt, as seen in session transcripts. The exact
-/// `UserPromptSubmit.prompt` text of each is still to be captured, so a test that matters runs over every form
-/// and not only the one the code was first written around.
+/// The forms a message from another session takes inside a prompt. A test that matters runs over every form,
+/// not only one of them.
 enum RelayedForm: CaseIterable, Sendable {
     /// `<channel source=…>`, with nothing above it.
     case channel
@@ -104,13 +103,18 @@ private struct PromptRecord: Equatable {
         "<agent-message-v2 from=\"x\">another tag</agent-message-v2>",
         "<agent-messagefrom=\"x\">not a tag</agent-message>",
         "a stray closer </agent-message> and another </cross-session-message> are only text",
-        // The sentence that introduces a message is the user's own words when no element follows it at once.
+        // The sentence that introduces a message is the user's own words when no element follows it.
         "Another Claude session sent a message: what should I tell it?",
         "Another Claude session sent a message:\nI could not read it, can you?",
         "Another Claude session sent a message:\n<b>bold</b>",
+        "Another Claude session sent a message:\n\n  <b>bold</b>",
         "Another Claude session sent a message:\n<agent-message>no sender</agent-message>",
+        "Another Claude session sent a message:\n\n<channel id=\"1\">feed</channel>",
         "Another Claude session sent a message:",
         "Another Claude session sent a message:\n",
+        "Another Claude session sent a message:\n\n\t \n",
+        // A tag holds no `<` outside its quoted values.
+        "<channel source=\"a\" <b>text</channel>",
     ])
     func aPromptWithNoRelayedElementComesBackUnchanged(raw: String) {
         #expect(PromptOrigin.userText(raw) == raw)
@@ -236,19 +240,87 @@ private struct PromptRecord: Equatable {
                 == "Fix this. Thanks.")
     }
 
-    @Test func theSentenceStaysWhenAnElementDoesNotFollowItAtOnce() {
-        let element = RelayedForm.agentMessage.element("peer words")
-        #expect(PromptOrigin.userText(RelayedForm.introduction + "\n\n" + element) == RelayedForm.introduction)
-        #expect(PromptOrigin.userText(RelayedForm.introduction + " " + element) == RelayedForm.introduction)
-        let lowercase = "Another claude session sent a message:"
-        #expect(PromptOrigin.userText(lowercase + "\n" + element) == lowercase)
-        let noColon = "Another Claude session sent a message"
-        #expect(PromptOrigin.userText(noColon + "\n" + element) == noColon)
+    @Test(arguments: ["", " ", "\t", "\n", "\r\n", "\n\n", "\n\n\n", "\n    ", "\n\t\n", "  \n\t \r\n  "], RelayedForm.allCases)
+    func theLineThatIntroducesAMessageGoesWithItsElementWhateverWhitespaceSeparatesThem(gap: String, form: RelayedForm) {
+        let element = form.element("peer words")
+        #expect(PromptOrigin.userText(RelayedForm.introduction + gap + element) == nil)
+        #expect(PromptOrigin.userText("Fix this.\n" + RelayedForm.introduction + gap + element + "\nThanks.")
+                == "Fix this. Thanks.")
+        #expect(PromptOrigin.userText("Fix this. " + RelayedForm.introduction + gap + element + " Thanks.")
+                == "Fix this. Thanks.")
     }
 
-    @Test func theSentenceStaysWithAnElementThatStaysToo() {
-        let raw = "Why does this show?\n" + RelayedForm.introduction + "\n<agent-message from=\"x\"> and nothing closes it"
+    @Test(arguments: [
+        (" and then ", "Another Claude session sent a message: and then"),
+        ("\n\nIn short:\n", "Another Claude session sent a message:\n\nIn short:"),
+        ("\n- ", "Another Claude session sent a message:\n-"),
+        ("\n`", "Another Claude session sent a message:\n`"),
+    ])
+    func theSentenceStaysWhenAnythingButWhitespaceComesBetweenItAndTheElement(between: String, kept: String) {
+        let element = RelayedForm.agentMessage.element("peer words")
+        #expect(PromptOrigin.userText(RelayedForm.introduction + between + element) == kept)
+    }
+
+    @Test(arguments: ["", " ", "\n", "\n\n", "\n    "], [
+        "Another claude session sent a message:",
+        "Another Claude session sent a message",
+        "Another Claude session sent a message.",
+        "another Claude session sent a message:",
+        "Another Claude sessions sent a message:",
+    ])
+    func aSentenceThatIsNotTheIntroducingLineStaysWhateverFollowsIt(gap: String, sentence: String) {
+        let element = RelayedForm.crossSession.element("peer words")
+        #expect(PromptOrigin.userText(sentence + gap + element) == sentence)
+    }
+
+    @Test(arguments: ["\n", "\n\n", "\n  \t"])
+    func theSentenceStaysWithAnElementThatStaysToo(gap: String) {
+        let raw = "Why does this show?\n" + RelayedForm.introduction + gap + "<agent-message from=\"x\"> and nothing closes it"
         #expect(PromptOrigin.userText(raw) == raw)
+    }
+
+    @Test(arguments: ["\n", "\n\n", " ", "\n\t "], RelayedForm.allCases)
+    func anUnclosedElementUnderTheSentenceAtTheStartTakesTheWholePrompt(gap: String, form: RelayedForm) {
+        let unclosed = String(form.element("words that never close").dropLast(form.closingTag.count))
+        #expect(PromptOrigin.userText(RelayedForm.introduction + gap + unclosed) == nil)
+        #expect(PromptOrigin.userText("\n" + RelayedForm.introduction + gap + unclosed) == nil)
+        // The text stops inside the opening tag itself.
+        #expect(PromptOrigin.userText(RelayedForm.introduction + gap + String(form.openingTag.dropLast(3))) == nil)
+    }
+
+    // MARK: The shape of an opening tag
+
+    /// A channel's opening tag of exactly `length` characters, `<` and `>` included.
+    private func channelTag(ofLength length: Int) -> String {
+        let start = #"<channel source=""#, end = #"">"#
+        return start + String(repeating: "v", count: length - start.count - end.count) + end
+    }
+
+    @Test func aTagMayBeAsLongAsTheLimitAndNoLonger() {
+        let limit = PromptOrigin.maxTagLength
+        let atLimit = channelTag(ofLength: limit) + "peer words</channel> mine"
+        let overLimit = channelTag(ofLength: limit + 1) + "peer words</channel> mine"
+        #expect(PromptOrigin.userText(atLimit) == "mine")
+        #expect(PromptOrigin.userText(overLimit) == overLimit)
+        #expect(PromptOrigin.userText("Fix it. " + overLimit) == "Fix it. " + overLimit)
+    }
+
+    @Test func aTagTheTextStopsInsideIsAsLongAsTheLimitAtMost() {
+        let limit = PromptOrigin.maxTagLength
+        let atLimit = String(channelTag(ofLength: limit).dropLast(2))
+        #expect(atLimit.count == limit - 2)
+        let stops = atLimit + String(repeating: "v", count: 2)
+        #expect(stops.count == limit)
+        #expect(PromptOrigin.userText(stops) == nil)
+        #expect(PromptOrigin.userText(stops + "v") == stops + "v")
+    }
+
+    @Test func aBracketOutsideQuotesEndsTheTagWithoutItsClose() {
+        // The first tag has no close of its own, so what the user typed stays; the second one is a whole element.
+        let raw = #"<agent-message from="a" <agent-message from="b">peer words</agent-message> mine"#
+        #expect(PromptOrigin.userText(raw) == #"<agent-message from="a" mine"#)
+        // Inside a quoted value the bracket is part of the value, and the tag is whole.
+        #expect(PromptOrigin.userText(#"<channel source="a<b" note='x < y'>peer words</channel> mine"#) == "mine")
     }
 
     // MARK: A look-alike the user typed
@@ -258,6 +330,99 @@ private struct PromptRecord: Equatable {
         // is no shelter. Only the closed element goes; the words and the backticks around it stay.
         let typed = "Why does `<agent-message from=\"x\">hi</agent-message>` render badly?"
         #expect(PromptOrigin.userText(typed) == "Why does ` ` render badly?")
+    }
+}
+
+// MARK: - The cost of reading a prompt
+
+/// Prompts built to be as slow as possible to read. The first three are many opening tags that never close and
+/// many that stop before their `>`, the shape that makes a reader scan on to the end of the text at every tag.
+enum SlowPrompt: CaseIterable, Sendable {
+    case channel, agentMessage, crossSession
+    /// The introducing line over an opening tag that never closes, and over one that stops before its `>`.
+    case introduced
+    /// The introducing line over a long run of blank lines and nothing after it.
+    case introducedOverBlankLines
+    /// A long run of whitespace, then the user's words, then opening tags that never close.
+    case blankThenOpeningTags
+    /// Quote marks that open a value in one tag and close another's.
+    case quoted
+    /// Nothing but opening brackets: the most steps a single character can cost.
+    case brackets
+    /// Balanced nesting, which one element swallows whole.
+    case nested
+
+    /// About `size` characters of it, with no closed element in it but the nested one.
+    func text(about size: Int) -> String {
+        func repeated(_ s: String, _ count: Int) -> String { String(repeating: s, count: count) }
+        let introduction = RelayedForm.introduction + "\n"
+        switch self {
+        case .channel:
+            return "x" + repeated(#"<channel source="a">"#, size / 40) + repeated("<channel ", size * 222 / 4_000)
+        case .agentMessage:
+            return "x" + repeated(#"<agent-message from="a">"#, size / 48) + repeated("<agent-message ", size / 30)
+        case .crossSession:
+            return "x" + repeated(#"<cross-session-message from="a">"#, size / 64) + repeated("<cross-session-message ", size / 46)
+        case .introduced:
+            return "x" + repeated(introduction + #"<agent-message from="a">"#, size / 126)
+                + repeated(introduction + "<agent-message ", size / 108)
+        case .introducedOverBlankLines:
+            return "x" + repeated(introduction + String(repeating: "\n", count: 20), size / 59)
+        case .blankThenOpeningTags:
+            return repeated(" ", size / 2) + "x" + repeated(#"<channel source="a">"#, size / 40)
+        case .quoted:
+            return "x" + repeated(#"<channel a="<channel a='"#, size / 25)
+        case .brackets:
+            return "x" + repeated("<", size)
+        case .nested:
+            return "x " + repeated(#"<channel source="a">"#, size / 30) + repeated("</channel>", size / 30) + " tail"
+        }
+    }
+
+    /// The user's own words in `text`, which is `text(about:)` of this shape.
+    func userText(of text: String) -> String {
+        self == .nested ? "x tail" : text
+    }
+}
+
+@Suite struct PromptOriginCostTests {
+    /// The most steps a character costs in any of the shapes above is 8, from a prompt of nothing but `<`.
+    private let stepsPerCharacter = 16
+
+    @Test(arguments: SlowPrompt.allCases, [4_000, 40_000])
+    func aPromptBuiltToBeSlowToReadCostsAFewStepsForEachCharacter(shape: SlowPrompt, size: Int) {
+        let raw = shape.text(about: size)
+        #expect(raw.count >= size * 9 / 10 && raw.count <= size * 11 / 10)
+        #expect(PromptOrigin.measure(raw).steps <= stepsPerCharacter * raw.count)
+    }
+
+    @Test(arguments: SlowPrompt.allCases)
+    func tenTimesTheTextCostsNoMoreThanElevenTimesTheSteps(shape: SlowPrompt) {
+        let small = PromptOrigin.measure(shape.text(about: 4_000)).steps
+        let large = PromptOrigin.measure(shape.text(about: 40_000)).steps
+        #expect(small > 0 && large <= 11 * small)
+    }
+
+    @Test(arguments: SlowPrompt.allCases, [4_000, 40_000])
+    func aPromptBuiltToBeSlowToReadIsStillReadInFull(shape: SlowPrompt, size: Int) {
+        let raw = shape.text(about: size)
+        let read = PromptOrigin.measure(raw)
+        #expect(read.text == shape.userText(of: raw))
+        #expect(PromptOrigin.userText(raw) == read.text)
+    }
+
+    @Test(arguments: [SlowPrompt.channel, .agentMessage, .crossSession, .introduced])
+    func aCutPromptBuiltToBeSlowToReadLosesEverythingFromItsFirstTag(shape: SlowPrompt) {
+        let cut = hookCut(shape.text(about: 8_000))
+        #expect(cut.count == PromptOrigin.hookCutLength)
+        let read = PromptOrigin.measure(cut)
+        #expect(read.text == "x" && read.steps <= stepsPerCharacter * cut.count)
+    }
+
+    @Test func aPromptWithNoMarkupCostsNoMoreThanThreeStepsForEachCharacter() {
+        let raw = String(repeating: "plain words with no markup at all. ", count: 4_000)
+        let read = PromptOrigin.measure(raw)
+        #expect(read.text == raw && read.steps <= 3 * raw.count)
     }
 }
 

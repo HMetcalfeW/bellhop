@@ -1402,13 +1402,17 @@ extension AgentSession {
 
 /// The end of a finished turn's last assistant message, kept so a model can summarise the question an
 /// agent asks there. The whole message is never kept: only its last 1,200 characters without its fenced
-/// code blocks, and whether the whole message looked like it held a secret, worked out while it was in hand
+/// code blocks, and whether the message looked like it held a secret, worked out while it was in hand
 /// (a cut can remove the word a secret pattern needs, and code can hold one, so the tail alone cannot be judged).
+/// The message is the one the app received: when the hook cut it, that is its beginning and its end, and
+/// the middle the hook dropped is never seen here and never sent.
 struct LastMessageTail: Equatable {
     static let limit = 1_200
     let text: String
     /// The message was longer than the tail: the first word of `text` may be a piece of a token.
     let startsMidMessage: Bool
+    /// `SmartText.hasSecret` of the message as received, code blocks included. A message the hook cut is judged
+    /// on the head and tail it kept, so a secret that sits only in the part it dropped is not seen.
     let fullMessageHadSecret: Bool
 
     init(message: String) {
@@ -1452,9 +1456,9 @@ private extension LastMessageTail {
     /// `message` without its fenced code blocks, a block that is never closed running to the end of its text.
     ///
     /// A message the hook cut is two texts joined by ` … `. The tail starts in the middle of a line, which is
-    /// never a fence; when it holds an odd number of fences it began inside a block, which the first one
-    /// closes. The words that touch the join may be pieces of a token, so they go and the join stays. A
-    /// ` … ` anywhere else is plain text.
+    /// never a fence; when it holds an odd number of fences it began inside a block, which the first fence
+    /// with no info string closes (one with an info string can only open a block). The words that touch the
+    /// join may be pieces of a token, so they go and the join stays. A ` … ` anywhere else is plain text.
     static func prose(of message: String) -> String {
         let chars = Array(message)
         guard chars.count == cutLength, chars[headLength..<(headLength + join.count)].elementsEqual(join) else {
@@ -1465,10 +1469,10 @@ private extension LastMessageTail {
         if head.endsInProse { headText = withoutLastWord(headText) }
 
         let tailLines = lines(String(chars[(headLength + join.count)...]))
-        let fences = tailLines.indices.dropFirst().filter { Fence(tailLines[$0]) != nil }
+        let fences = tailLines.indices.dropFirst().compactMap { line in Fence(tailLines[line]).map { (line: line, fence: $0) } }
         let tailText: String
-        if fences.count % 2 == 1, let closer = fences.first {
-            tailText = outsideBlocks(Array(tailLines[(closer + 1)...])).kept.joined(separator: "\n")
+        if fences.count % 2 == 1, let closer = fences.first(where: { !$0.fence.hasInfo }) {
+            tailText = outsideBlocks(Array(tailLines[(closer.line + 1)...])).kept.joined(separator: "\n")
         } else {
             tailText = withoutFirstWord(outsideBlocks(tailLines, firstLineIsProse: true).kept.joined(separator: "\n"))
         }

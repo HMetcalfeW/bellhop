@@ -493,6 +493,72 @@ private func hookJoined(_ head: String, _ tail: String) -> String { head + " …
         #expect(kept.text == "Intro prose. … Shall I merge it?")
     }
 
+    @Test func aTailThatStartsInProseAndEndsInsideABlockWithAnInfoStringDropsTheCode() throws {
+        let head = head1500("Intro line one.\n```\n", closing: "```\nThe migration is unfinis")
+        // The only fence names a language, so it opens a block: the tail began in prose.
+        let tail = tail2500(start: "hed work. Shall I merge?\n```swift\n", end: "")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003)
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "Intro line one. The migration is … work. Shall I merge?")
+        #expect(!kept.text.contains("let a"))
+    }
+
+    @Test func aTailWithSeveralBlocksTakesItsFirstFenceWithNoInfoStringAsTheCloser() throws {
+        let head = head1500("Intro line one.\n```\n", closing: "```\nThe migration is unfinis")
+        // Three fences, so an odd count: the first two are a block with a language and the third opens one
+        // that is never closed. The block with a language is code, and so is what comes after the third fence.
+        let tail = tail2500(start: "hed work.\n```swift\nlet first = 1\n```\nAfter the first block.\n```python\n", end: "")
+        let kept = try #require(stopped(hookJoined(head, tail)).lastMessageTail)
+        #expect(kept.text == "Intro line one. The migration is … After the first block.")
+        #expect(!kept.text.contains("let first") && !kept.text.contains("let a"))
+    }
+
+    // MARK: A secret and the join
+
+    @Test func aSecretCutInTwoByTheJoinLeavesNoPieceOfItInTheTail() throws {
+        let key = fakeKey()
+        let inHead = String(key.prefix(20)), inTail = String(key.dropFirst(20))
+        #expect(SmartText.hasSecret(key))
+        let head = head1500("Intro.\n```\n", closing: "```\nThe key is " + inHead)
+        let tail = tail2500(start: inTail + " and that is all.\nShall I merge it?\n```\n", end: "```")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003 && message.contains(inHead + " … " + inTail))
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "Intro. The key is … and that is all. Shall I merge it?")
+        #expect(!kept.text.contains(inHead) && !kept.text.contains(inTail))
+        #expect(!kept.text.contains("sk-") && !kept.text.contains("Qw7"))
+    }
+
+    @Test func aKeywordAtTheEndOfTheHeadAndItsValueAtTheStartOfTheTailAreBothDropped() throws {
+        let keyword = "pass" + "word:", value = "hunter2abc"
+        #expect(SmartText.hasSecret(keyword + " " + value))
+        let head = head1500("Intro.\n```\n", closing: "```\nPlease note the " + keyword)
+        let tail = tail2500(start: value + " is the value.\nShall I merge it?\n```\n", end: "```")
+        let kept = try #require(stopped(hookJoined(head, tail)).lastMessageTail)
+        #expect(kept.text == "Intro. Please note the … is the value. Shall I merge it?")
+        #expect(!kept.text.contains(value) && !kept.text.lowercased().contains("pass" + "word"))
+    }
+
+    @Test(arguments: [true, false])
+    func aSecretOnlyInTheKeptHeadOrOnlyInTheKeptTailStillSetsTheFlag(inHead: Bool) throws {
+        let token = inHead ? fakeKey() : "AK" + "IA" + String(repeating: "7Q", count: 8)
+        let headText = inHead ? "Intro. The key is \(token) for now.\n```\n" : "Intro prose.\n```\n"
+        let tailText = inHead ? "hed work. Shall I merge?\n```\n" : "hed work. The key is \(token) for now.\nShall I merge?\n```\n"
+        let head = head1500(headText, closing: "```\nThe migration is unfinis")
+        let tail = tail2500(start: tailText, end: "```")
+        #expect(SmartText.hasSecret(token))
+        let kept = try #require(stopped(hookJoined(head, tail)).lastMessageTail)
+        #expect(kept.fullMessageHadSecret)
+        #expect(SmartText.turnSummaryRequest(agent: "claude", lastMessageTail: kept.text,
+                                             tailStartsMidMessage: kept.startsMidMessage,
+                                             fullMessageHadSecret: kept.fullMessageHadSecret) == nil)
+        // The same message without the token is clean.
+        let clean = hookJoined(head1500("Intro prose.\n```\n", closing: "```\nThe migration is unfinis"),
+                               tail2500(start: "hed work. Shall I merge?\n```\n", end: "```"))
+        #expect(try #require(stopped(clean).lastMessageTail).fullMessageHadSecret == false)
+    }
+
     @Test func aLookAlikeJoinAtAnotherOffsetOrLengthIsPlainText() throws {
         func message(joinAt offset: Int) -> String {
             let opening = "Intro prose.\n```\n", ending = "```\nShall I merge it?"
