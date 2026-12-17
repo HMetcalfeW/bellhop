@@ -1363,7 +1363,9 @@ wres() {
 expect_edit() { python3 -I -c 'import sys
 b = open(sys.argv[1], "rb").read(); a = open(sys.argv[2], "rb").read(); o = sys.argv[3].encode()
 assert o in b and b.replace(o, sys.argv[4].encode(), 1) == a' "$@"; }
-nbackups() { ls "$1" | grep -c "^$2.bellhop-backup-"; }
+# Counts matches of a glob, 0 when it matches nothing: the pattern stays literal then, so test each hit exists.
+nglob() { local n=0 f; for f in "$@"; do [ -e "$f" ] || [ -L "$f" ] && n=$((n + 1)); done; echo "$n"; }
+nbackups() { nglob "$1/$2".bellhop-backup-*; }
 mode_of() { stat -f %Lp "$1"; }
 CL="$HCH/.claude"
 
@@ -1398,7 +1400,7 @@ check "harness-config/write claude: 1e400 and the 20-digit integer survive byte 
 check "harness-config/write claude: the file keeps its mode" test "$(mode_of "$HCSET")" = 640
 check "harness-config/write claude: one backup, holding the bytes before" bash -c "[ \"\$(ls '$CL' | grep -c '^settings.json.bellhop-backup-')\" = 1 ] && cmp -s '$T/hw-c0.json' '$CL'/settings.json.bellhop-backup-*"
 check "harness-config/write claude: the first write kept the original, with the file's mode" bash -c "cmp -s '$T/hw-c0.json' '$CL/settings.json.bellhop-original' && [ \"\$(stat -f %Lp '$CL/settings.json.bellhop-original')\" = 640 ]"
-check "harness-config/write claude: no temporary file is left behind" test -z "$(ls -A "$CL" | grep 'bellhop-tmp')"
+check "harness-config/write claude: no temporary file is left behind" test "$(nglob "$CL"/*bellhop-tmp* "$CL"/.*bellhop-tmp*)" = 0
 
 cp "$HCSET" "$T/hw-c1.json"
 runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"xhigh"}' claude-opus-4)"
@@ -1747,7 +1749,7 @@ cwrefuse() { # cwrefuse NAME EXPECT-DICT ARGS...
 }
 runhc read codex --cwd "$HP"
 check "harness-config/read codex: a server the user layer holds says so, and a project-only one says it does not" hjq "R[('codex.mcp','github')]['inUserFile'] is True and R[('codex.mcp','projonly')]['inUserFile'] is False"
-BEFORE_BACKUPS="$(ls "$HCX" | grep -c '^config.toml.bellhop-backup-')"
+BEFORE_BACKUPS="$(nbackups "$HCX" config.toml)"
 cwrefuse "a value not in model/list" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.model set "$UV" '{"string":"gone-model"}'
 cwrefuse "an effort the model does not list" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.effort set "$UV" '{"string":"xhigh"}'
 cwrefuse "a web search mode the requirements rule out" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.web set "$UV" '{"string":"live"}'
@@ -1765,7 +1767,7 @@ cwrefuse "an MCP server that only a project file has" "{'v':1,'status':'refused'
 cwrefuse "an MCP server that is nowhere" "{'v':1,'status':'refused','reason':'badInstance'}" codex.mcp set "$UV" '{"bool":false}' nope
 cwrefuse "an MCP id that is a path" "{'v':1,'status':'refused','reason':'badInstance'}" codex.mcp set "$UV" '{"bool":false}' 'a.b"c'
 cwrefuse "an MCP switch with a value that is not a bool" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.mcp set "$UV" '{"string":"yes"}' github
-check "harness-config/write codex refuses: no refusal made a backup" test "$(ls "$HCX" | grep -c '^config.toml.bellhop-backup-')" = "$BEFORE_BACKUPS"
+check "harness-config/write codex refuses: no refusal made a backup" test "$(nbackups "$HCX" config.toml)" = "$BEFORE_BACKUPS"
 
 # A version that moved, or no version at all: no write is sent and nothing is backed up.
 cwrite codex.model set "sha256:stale" '{"string":"acct-mini"}'
