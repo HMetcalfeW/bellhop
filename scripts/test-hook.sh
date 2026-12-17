@@ -1337,7 +1337,7 @@ p = subprocess.run(sys.argv[2:], stdin=sys.stdin, stdout=open(sys.argv[1], "wb")
 print(int((time.time() - t) * 1000), p.returncode)' "$@"; }
 PERM='{"session_id":"s-await","hook_event_name":"PermissionRequest","cwd":"/tmp/proj","permission_mode":"default","tool_name":"Edit","tool_input":{"file_path":"/tmp/proj/a.swift","old_string":"a","new_string":"b","replace_all":false},"agent_id":"sub-1","transcript_path":"/tmp/secret.jsonl"}'
 ALLOW_JSON='{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'
-DENY_JSON='{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}'
+DENY_JSON='{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied in Bellhop"}}}'
 # await_as MODE ARG [stdin]: runs the waiter against the fake app; sets AOUT and ARC.
 await_as() {
   echo "$1" > "$DMODE"
@@ -1354,9 +1354,15 @@ check "await, fake answers allow: exit 0, stderr empty" test $ARC -eq 0 -a ! -s 
 await_as deny await
 check "await, fake answers deny: exact deny JSON" test "$AOUT" = "$DENY_JSON"
 check "await, fake answers deny: exit 0" test $ARC -eq 0
+await_as deny codex-await
+check "codex-await, fake answers deny: exact deny JSON" test "$AOUT" = "$DENY_JSON"
+check "codex-await, fake answers deny: exit 0" test $ARC -eq 0
+check "the deny message is 'Denied in Bellhop' and never mentions a phone" bash -c '[[ "$1" == *"\"message\":\"Denied in Bellhop\"}"* && "$1" != *[Pp]hone* ]]' _ "$DENY_JSON"
 for mode in none garbage extra twice close spaced upper noeol huge allowdeny allowallow allowdeny1 allowjunk allowjunk2; do
   await_as $mode await
   check "await, fake answers '$mode': stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
+  await_as $mode codex-await
+  check "codex-await, fake answers '$mode': stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
 done
 # The reply counts only as one line followed by EOF. 'allowlate' sends its byte 500 ms in, past
 # the old 100 ms drain; 'allowhold' never closes, so the waiter must give up at its EOF window.
@@ -1881,6 +1887,28 @@ for bad in "" "gemini"; do
   check "approve-uninstall '$bad': usage, exit 1" bash -c "[ $rc -eq 1 ] && grep -q usage '$T/o'"
 done
 rm -rf "${CLAUDE:?}"
+
+echo "== approval hook wording: no printed line says phone, exit codes unchanged"
+: > "$T/wording.all"
+wording() { # wording EXPECTED_RC LINE_PATTERN cmd...: runs cmd, keeps its output for the "phone" sweep
+  local want="$1" pat="$2"; shift 2
+  "$@" >"$T/o" 2>&1; local rc=$?
+  cat "$T/o" >> "$T/wording.all"
+  check "wording: '$*' exits $want and prints '$pat'" bash -c "[ $rc -eq $want ] && grep -q -e '$pat' '$T/o'"
+}
+rm -rf "${CLAUDE:?}" "${CX:?}"; mkdir -p "$CLAUDE" "$CX"; cp "$T/original.json" "$SETTINGS"; cp "$T/cx-seed.json" "$HJ"
+wording 0 'Installed the approval hook' "$HOOK" approve-install claude
+wording 0 'Approval hook already installed' "$HOOK" approve-install claude
+wording 0 'Removed the approval hook from' "$HOOK" approve-uninstall claude
+wording 0 'No approval hook in' "$HOOK" approve-uninstall claude
+wording 4 'Installed the approval hook for Codex' "$HOOK" approve-install codex
+wording 4 'Installed the approval hook for Codex' "$HOOK" approve-install codex
+wording 0 'Removed the approval hook from' "$HOOK" approve-uninstall codex
+wording 0 'No approval hook in' "$HOOK" approve-uninstall codex
+BELLHOP_CODEX="$T/fake-codex" wording 0 'Codex approval hook installed, trusted' "$HOOK" approve-install codex
+check "wording: the runs printed something to search" test -s "$T/wording.all"
+check "wording: no line approve-install or approve-uninstall printed, for either agent, contains 'phone'" bash -c "! grep -qi phone '$T/wording.all'"
+rm -rf "${CLAUDE:?}" "${CX:?}"
 
 echo "== phone approval: Codex hooks.json"
 rm -rf "$CX"; mkdir -p "$CX"; cp "$T/cx-seed.json" "$HJ"
