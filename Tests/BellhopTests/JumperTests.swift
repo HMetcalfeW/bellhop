@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
@@ -67,8 +68,9 @@ private func vscodeCodex(_ id: String = "019a-b", cwd: String = "/work/app") -> 
     return s
 }
 
-private func past(_ id: String, agent: String = "claude", cwd: String = "/work/app") -> HistoryEntry {
-    HistoryEntry(id: id, agent: agent, cwd: cwd, title: "t", lastActive: t0)
+private func past(_ id: String, agent: String = "claude", cwd: String = "/work/app",
+                  origin: CodexOrigin = .unknown) -> HistoryEntry {
+    HistoryEntry(id: id, agent: agent, cwd: cwd, title: "t", lastActive: t0, origin: origin)
 }
 
 @Suite struct RunTests {
@@ -165,14 +167,14 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(rec.runs[0].exe == "/usr/bin/osascript")
         #expect(rec.runs[0].args[0] == "-e")
         // Shell quoting is `'it'\''s here'`; the AppleScript string doubles the backslash.
-        #expect(rec.runs[0].args[1].contains(#"do script "cd '/Users/me/it'\\''s here' && claude --resume abc-123""#))
+        #expect(rec.runs[0].args[1].contains(#"do script "cd -- '/Users/me/it'\\''s here' && claude --resume abc-123""#))
         #expect(Jumper.terminalCommand(cwd: "/Users/me/it's here", launch: "claude --resume", id: "abc-123")
-            == #"cd '/Users/me/it'\''s here' && claude --resume abc-123"#)
+            == #"cd -- '/Users/me/it'\''s here' && claude --resume abc-123"#)
     }
 
     @Test func emptyCwdMeansHome() {
         let cmd = Jumper.terminalCommand(cwd: "", launch: "claude --resume", id: "ab")
-        #expect(cmd == "cd '\(NSHomeDirectory())' && claude --resume ab")
+        #expect(cmd == "cd -- '\(NSHomeDirectory())' && claude --resume ab")
     }
 
     @Test func escapingBackslashAndQuote() {
@@ -231,7 +233,8 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(rec.logs.count == 2)
     }
 
-    @Test(arguments: ["", "../etc", "abc;rm -rf", "g1", "a b", "$(x)", "ab'cd", "ab\ncd"])
+    @Test(arguments: ["", "../etc", "abc;rm -rf", "g1", "a b", "$(x)", "ab'cd", "ab\ncd",
+                      "-abc", "--help", "-", "０１２３", "\u{0661}\u{0662}", "ab\u{FF21}", "abc\r\n"])
     func badIDsAreRejectedForBothAgents(_ id: String) {
         for agent in ["claude", "codex"] {
             let rec = JumpRecorder()
@@ -247,47 +250,105 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
     @Test func goodIDs() {
         #expect(Jumper.validID("019ab3c4-d5e6-7890-abcd-ef0123456789"))
+        #expect(Jumper.validID("ABCDEF-0123"))
+        #expect(Jumper.validID("a-b"))
         #expect(!Jumper.validID(""))
         #expect(!Jumper.validID("xyz"))
+        #expect(!Jumper.validID("-ab"))
+        #expect(!Jumper.validID("\u{FF11}\u{FF12}"))  // fullwidth digits are hex digits to Character, not ASCII
     }
 
-    @Test(arguments: [false, true])
-    func codexResumeUsesTheThreadResultWhenVSCodeHandlesItAndNoBinaryExists(_ opened: Bool) throws {
+    @Test func aCwdThatStartsWithADashIsNotAnOptionOfCd() {
+        #expect(Jumper.terminalCommand(cwd: "-P", launch: "claude --resume", id: "ab") == "cd -- '-P' && claude --resume ab")
+    }
+
+    @Test func theLaunchTableCoversExactlyTheAgentsItCanResume() {
+        let codex = URL(fileURLWithPath: "/opt/my tools/codex")
+        #expect(Jumper.resumeLaunch(.claude, codex: nil) == "claude --resume")
+        #expect(Jumper.resumeLaunch(.claude, codex: codex) == "claude --resume")
+        #expect(Jumper.resumeLaunch(.codex, codex: codex) == "'/opt/my tools/codex' resume")
+        #expect(Jumper.resumeLaunch(.codex, codex: nil) == nil)
+        #expect(Jumper.resumeLaunch(AgentID(rawValue: "agy"), codex: codex) == nil)
+        #expect(Jumper.resumeLaunch(AgentID(rawValue: ""), codex: codex) == nil)
+    }
+
+    @Test(arguments: [CodexOrigin.vscode, .cli, .unknown])
+    func everyCodexOriginResumesInTerminalAndOpensNothingElse(_ origin: CodexOrigin) {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/my app", origin: origin), io: rec.io) { outcomes.append($0) }
+        #expect(rec.urls.isEmpty && rec.apps.isEmpty)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs.first?.exe == "/usr/bin/osascript")
+        #expect(rec.runs.first?.args[1].contains(#"do script "cd -- '/work/my app' && '/opt/homebrew/bin/codex' resume 019a-b""#) == true)
+        #expect(outcomes.isEmpty)
+    }
+
+    @Test(arguments: [CodexOrigin.vscode, .cli, .unknown])
+    func aCodexThreadWithNoBinaryIsReportedNeverSentToVSCode(_ origin: CodexOrigin) {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
         var outcomes: [JumpIssue?] = []
-        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io) { outcomes.append($0) }
-        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
-        #expect(rec.runs.isEmpty)
-        try #require(rec.urlCompletions.count == 1)
-        rec.urlCompletions[0](false)
-        #expect(rec.urls.map(\.absoluteString) == [
-            "vscode://file/work/my%20app", "vscode://openai.chatgpt/local/019a-b",
-        ])
-        #expect(outcomes.isEmpty)
-        try #require(rec.urlCompletions.count == 2)
-        rec.urlCompletions[1](opened)
-        #expect(outcomes == [opened ? nil : .threadUnavailable])
-    }
-
-    @Test func codexResumeFallsBackToTheBundledBinaryInTerminal() {
-        let rec = JumpRecorder()
-        rec.codex = URL(fileURLWithPath: "/Users/me/.vscode/extensions/openai.chatgpt-1/bin/a b/codex")
-        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/it's"), io: rec.io)
-        #expect(rec.urls.isEmpty)
-        #expect(rec.runs.count == 1)
-        let script = rec.runs[0].args[1]
-        #expect(script.contains(#"cd '/work/it'\\''s' && '/Users/me/.vscode/extensions/openai.chatgpt-1/bin/a b/codex' resume 019a-b"#))
-        #expect(script.contains("in window 1"))
-    }
-
-    @Test func codexResumeWithNoHandlerAndNoBinaryLogsAndStops() {
-        let rec = JumpRecorder()
-        var outcomes: [JumpIssue?] = []
-        Jumper.resume(past("019a-b", agent: "codex"), io: rec.io) { outcomes.append($0) }
+        Jumper.resume(past("019a-b", agent: "codex", origin: origin), io: rec.io) { outcomes.append($0) }
         #expect(rec.untouched)
         #expect(rec.logs.count == 1)
         #expect(outcomes == [.codexCommandMissing])
+    }
+
+    @Test func theBundledBinaryResumesInTerminal() {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/Users/me/.vscode/extensions/openai.chatgpt-1/bin/a b/codex")
+        Jumper.resume(past("019a-b", agent: "codex", cwd: "/work/it's", origin: .vscode), io: rec.io)
+        #expect(rec.urls.isEmpty)
+        #expect(rec.runs.count == 1)
+        let script = rec.runs[0].args[1]
+        #expect(script.contains(#"cd -- '/work/it'\\''s' && '/Users/me/.vscode/extensions/openai.chatgpt-1/bin/a b/codex' resume 019a-b"#))
+        #expect(script.contains("in window 1"))
+    }
+
+    @Test(arguments: [CodexOrigin.vscode, .cli, .unknown])
+    func aThreadATUIProvablyHoldsIsFocusedNotResumed(_ origin: CodexOrigin) {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        var io = rec.io
+        var asked: [String] = []
+        let holder = CodexTerminals.Terminal(pid: 70, tty: "ttys009", bundle: "com.apple.Terminal")
+        io.findCodexByProof = { id, done in asked.append(id); done(.found(holder, evidence: .exact)) }
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("019a-b", agent: "codex", origin: origin), io: io) { outcomes.append($0) }
+        #expect(asked == ["019a-b"])
+        #expect(rec.urls.isEmpty && rec.apps.isEmpty)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs.first?.args[1].contains("ttys009") == true)
+        #expect(rec.runs.first?.args[1].contains("do script") == false)
+        #expect(rec.traces.contains { $0.contains("route=codex-tui pid=70") })
+    }
+
+    @Test(arguments: [CodexTerminals.JumpMatch.ambiguous(2), .metadataPending, .unjudged])
+    func anUnresolvedLookupNeverStartsASecondClient(_ match: CodexTerminals.JumpMatch) {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
+        var io = rec.io
+        io.findCodexByProof = { _, done in done(match) }
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("019a-b", agent: "codex", origin: .vscode), io: io) { outcomes.append($0) }
+        #expect(outcomes == [.codexTabNotFound])
+        #expect(rec.untouched)
+    }
+
+    @Test func aClaudeEntryNeverLooksForACodexTUI() {
+        let rec = JumpRecorder()
+        var io = rec.io
+        var asked = 0
+        io.findCodexByProof = { _, done in asked += 1; done(.missing) }
+        Jumper.resume(past("ab"), io: io)
+        #expect(asked == 0)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains(#"do script "cd -- '/work/app' && claude --resume ab""#))
     }
 }
 
@@ -431,6 +492,12 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(live.buttons(canRetry: false).isEmpty)
         let closed = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
         #expect(closed.buttons(canRetry: true).map(\.label) == ["Resume in Terminal", "Retry jump"])
+    }
+
+    @Test(arguments: [JumpIssue.invalidSessionID, .codexCommandMissing])
+    func aLiveNoticeThatRetryCannotFixOffersNoButtons(_ issue: JumpIssue) {
+        let live = JumpRecovery(sessionID: "s1", issue: issue)
+        #expect(live.buttons(canRetry: true).isEmpty)
     }
 
     /// Routing only: the same session goes to the notice before its originator is known and to VS Code

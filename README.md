@@ -166,8 +166,9 @@ at a glance:
   (`feat/x #27`) of a live session; see [Pull requests](#pull-requests). Each row leads with the agent's own icon
   (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
   a permission prompt the exact command, and running subagents and background shells sit on
-  one line under the row. **Recent** lists past sessions, newest first. **Show more** reveals
-  the rest of the cached history.
+  one line under the row. **Recent** lists past sessions, newest first; resuming one always opens
+  Terminal, even for a thread that began in VS Code, and a thread the IDE still has open gets a
+  second client. **Show more** reveals the rest of the cached history.
 
 ![peek](docs/screens/2-peek-question.png)
 

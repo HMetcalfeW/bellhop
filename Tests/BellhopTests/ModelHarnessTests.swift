@@ -514,10 +514,10 @@ private enum Files {
         Jumper.resume(entry, io: rec.io)
         #expect(rec.urls.isEmpty)
         #expect(rec.runs.count == 1)
-        #expect(rec.runs[0].args[1].contains("cd '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
+        #expect(rec.runs[0].args[1].contains("cd -- '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
-    @Test func aVSCodeRolloutOpensTheExtension() throws {
+    @Test func aVSCodeRolloutResumesInTerminalNotTheExtension() throws {
         let rollout = Files.rollout(originator: "codex_vscode")
         let f = CodexFixture()
         f.thread("019a-b", title: "Thread", ms: 5)
@@ -529,8 +529,9 @@ private enum Files {
         rec.handlers = ["vscode"]
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         Jumper.resume(entry, io: rec.io)
-        #expect(rec.runs.isEmpty)
-        #expect(rec.urls.first?.absoluteString == "vscode://file/work/app")
+        #expect(rec.urls.isEmpty)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("cd -- '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
     }
 }
 

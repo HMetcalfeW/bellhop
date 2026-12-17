@@ -176,17 +176,23 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
     func aCLIThreadResumesInTerminalWhetherOrNotVSCodeIsInstalled(_ handler: Bool) {
         let rec = recorder(handler: handler, binary: true)
         Jumper.resume(past(.cli), io: rec.io)
-        #expect(opensTerminal(rec, containing: "cd '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
+        #expect(opensTerminal(rec, containing: "cd -- '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
     @Test(arguments: [true, false])
-    func aVSCodeThreadOpensTheExtensionWhetherOrNotACLIExists(_ binary: Bool) {
-        let rec = recorder(handler: true, binary: binary)
+    func aVSCodeThreadResumesInTerminalNotTheExtension(_ handler: Bool) {
+        let rec = recorder(handler: handler, binary: true)
         Jumper.resume(past(.vscode, cwd: "/work/my app"), io: rec.io)
-        #expect(rec.runs.isEmpty)
-        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
-        rec.urlCompletions[0](true)
-        #expect(rec.urls.last?.absoluteString == "vscode://openai.chatgpt/local/019a-b")
+        #expect(opensTerminal(rec, containing: "cd -- '/work/my app' && '/opt/homebrew/bin/codex' resume 019a-b"))
+        #expect(rec.apps.isEmpty)
+    }
+
+    @Test func aVSCodeThreadWithNoBinaryIsReportedAndNeverOpensTheExtension() {
+        let rec = recorder(handler: true, binary: false)
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past(.vscode), io: rec.io) { outcomes.append($0) }
+        #expect(rec.untouched)
+        #expect(outcomes == [.codexCommandMissing])
     }
 
     @Test func anUnknownOriginResumesInTerminalWhenACodexBinaryExistsEvenWithAHandler() {
@@ -195,11 +201,12 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
-    @Test func anUnknownOriginUsesVSCodeOnlyWithoutABinary() {
+    @Test func anUnknownOriginWithAHandlerButNoBinaryIsReportedNotSentToVSCode() {
         let rec = recorder(handler: true, binary: false)
-        Jumper.resume(past(.unknown), io: rec.io)
-        #expect(rec.runs.isEmpty)
-        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past(.unknown), io: rec.io) { outcomes.append($0) }
+        #expect(rec.untouched)
+        #expect(outcomes == [.codexCommandMissing])
     }
 
     @Test func anExecThreadResumesInTerminalNotVSCode() {
@@ -233,9 +240,9 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
     @Test func theCLICommandQuotesBothThePathAndTheDirectory() {
         let bin = URL(fileURLWithPath: "/Users/me/bin dir/it's/codex")
         let command = Jumper.codexResumeCommand(cwd: "/work/it's", id: "019a-b", codex: bin)
-        #expect(command == #"cd '/work/it'\''s' && '/Users/me/bin dir/it'\''s/codex' resume 019a-b"#)
+        #expect(command == #"cd -- '/work/it'\''s' && '/Users/me/bin dir/it'\''s/codex' resume 019a-b"#)
         #expect(Jumper.codexResumeCommand(cwd: "", id: "ab", codex: codex)
-            == "cd '\(NSHomeDirectory())' && '/opt/homebrew/bin/codex' resume ab")
+            == "cd -- '\(NSHomeDirectory())' && '/opt/homebrew/bin/codex' resume ab")
     }
 
     @Test func aBadIDNeverReachesTheCLI() {
