@@ -214,14 +214,21 @@ SMALL='{"session_id":"speed","hook_event_name":"PreToolUse","tool_name":"Read","
 # this machine right now, and the fastest event run is the same start plus the event's work. Both
 # are minimums, so a stall in one run cannot move them, and the two kinds alternate so a slow
 # stretch affects both. A hook that blocks, or does real work per event, is slow on every run and
-# raises the ratio. Prints "<fastest no-op> <fastest event>" in microseconds.
+# raises the ratio. Prints "<fastest no-op> <fastest event>" in microseconds. Only a run that exits
+# 0 can be the fastest: a run that fails (or dies on a signal) ends the benchmark with status 1.
+# The hook gets PATH and the temp home only, nothing else from the caller's environment.
 cat > "$T/speed.py" <<'PY'
-import subprocess, sys, time
+import os, subprocess, sys, time
 noop_cmd, event_cmd, payload, n = sys.argv[1], sys.argv[2], sys.argv[3].encode(), int(sys.argv[4])
+env = {k: os.environ[k] for k in ("PATH", "BELLHOP_HOME") if k in os.environ}
 def run(cmd, data):
     t = time.perf_counter()
-    subprocess.run([cmd], input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return int((time.perf_counter() - t) * 1e6)
+    p = subprocess.run([cmd], input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    elapsed = int((time.perf_counter() - t) * 1e6)
+    if p.returncode != 0:
+        print("exit status %d from %s" % (p.returncode, cmd), file=sys.stderr)
+        sys.exit(1)
+    return elapsed
 run(event_cmd, payload)  # warm up
 noop, event = [], []
 for _ in range(n):
@@ -233,7 +240,8 @@ SPEED_EVENT_CMD="$HOOK"
 SPEED_RUNS=20
 speed_check() {
   local label="$1" fastest noop event
-  fastest=$(python3 -I "$T/speed.py" "$HOOK" "$SPEED_EVENT_CMD" "$SMALL" "$SPEED_RUNS")
+  fastest=$(python3 -I "$T/speed.py" "$HOOK" "$SPEED_EVENT_CMD" "$SMALL" "$SPEED_RUNS") \
+    || { bad "every benchmark run exited 0, $label"; return; }
   read -r noop event <<<"$fastest"
   echo "  note: $label: fastest no-op start $noop us, fastest event run $event us, ratio $(python3 -I -c "print(round($event/$noop, 2))")"
   check "fastest event run is within 4x the fastest no-op start, $label" test "$event" -le $(( 4 * noop ))
@@ -1324,6 +1332,12 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(path); s.listen(16)
 open(out + ".ready", "w").close()
+def hold(c):
+    # The connection stays open until the hook closes its end (or this process is stopped), so no
+    # timer here decides when the fake lets go.
+    try:
+        while c.recv(65536): pass
+    except OSError: pass
 def handle(c):
     open(conn, "a").write("c\n")
     line = b""
@@ -1344,10 +1358,10 @@ def handle(c):
                "allowdeny1": [b'{"d":"allow"}\n{"d":"deny"}\n'], "allowjunk": [b'{"d":"allow"}\nxx'],
                "allowjunk2": [b'{"d":"allow"}\n', b'x']}
     # The app's contract: one reply line, then close. The cases below break it on purpose.
-    if mode == "silent":
-        time.sleep(60)
-    elif mode == "allowhold":    # a reply line, then never a close
-        c.sendall(b'{"d":"allow"}\n'); time.sleep(60)
+    if mode == "silent":         # never a reply, never a close: held until the hook ends it
+        hold(c)
+    elif mode == "allowhold":    # a reply line, then never a close: held until the hook ends it
+        c.sendall(b'{"d":"allow"}\n'); hold(c)
     elif mode == "allowlate":    # a byte long after the old 100 ms drain
         c.sendall(b'{"d":"allow"}\n'); time.sleep(0.5)
         try: c.sendall(b'x')
@@ -1426,42 +1440,42 @@ await_as allowshut await
 check "await, fake answers allow then shutdown(SHUT_WR): exact allow JSON" test "$AOUT" = "$ALLOW_JSON" -a $ARC -eq 0
 await_as allowshut codex-await
 check "codex-await, fake answers allow then shutdown(SHUT_WR): exact allow JSON" test "$AOUT" = "$ALLOW_JSON" -a $ARC -eq 0
-# Timed back to back with the 'allowhold' run, so both see the same machine load: three runs
-# where the fake answers and closes, then one where it answers and never closes.
+# That an answer followed by EOF is taken without waiting out the window is the reply reader's,
+# proven by its unit tests with an unbounded window; the policy checks below pin the hook to it.
 echo allow > "$DMODE"
-CLOSED_MS=""
-for _ in 1 2 3; do
-  out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
-  read -r closed_ms closed_code <<<"$out_ms"
-  check "await, fake answers allow and closes: exact allow JSON, exit 0" test "$closed_code" = "0" -a "$(cat "$T/o")" = "$ALLOW_JSON"
-  CLOSED_MS="$CLOSED_MS $closed_ms"
-done
+out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
+read -r _ closed_code <<<"$out_ms"
+check "await, fake answers allow and closes: exact allow JSON, exit 0" test "$closed_code" = "0" -a "$(cat "$T/o")" = "$ALLOW_JSON"
 echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
-# The upper bound is far below the hook's own self-alarm (130 s at the least), the only other way
-# this run could end, and far above the 2 s window, which a loaded machine stretches by seconds.
-check "await, fake answers 'allowhold' (never closes): no answer at the 2 s EOF window, not the alarm (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 60000
-# The same machine, the same moment: the fastest of the answer-and-close runs plus 1 s must still
-# be quicker than the run that waited out the EOF window. A hook that waited for EOF before
-# answering would take the window on every run, so the fastest closed run could not leave a
-# second of room. The difference is measured, so a slow machine moves both sides together.
-fastest_closed=$(printf '%s\n' $CLOSED_MS | sort -n | head -n 1)
-check "await, answer and close: fastest answer ($fastest_closed ms) + 1000 ms is quicker than the EOF-window run ($1 ms)" test $(( fastest_closed + 1000 )) -lt "$1"
+# The fake holds the connection until the hook closes it, so the hook's own EOF window is the only
+# thing that ends this run, and it ends it with no answer. The lower bound proves the window was
+# waited out (it cannot fail through slowness); that it is the 2 s window and not a longer one is
+# the policy: checks below.
+check "await, fake answers 'allowhold' (never closes): no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900
 echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" codex-await)
 set -- $out_ms
-check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 60000
+check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900
 
-# The run above only bounds the window between 1.9 s and a minute, so a longer window or a hook with
-# no clamp on its alarm would still pass it. No test can read either setting back from the running
-# hook and none can wait out the alarm, so the source that holds them is read instead.
-src_has() { python3 -I -c 'import re,sys;sys.exit(0 if re.search(sys.argv[2], open(sys.argv[1]).read()) else 1)' "$1" "$2"; }
-check "policy: the reply's EOF window is 2000 ms" src_has Sources/BellhopSupport/ReplyReader.swift 'replyEOFWindowMs: Int32 = 2000\b'
-check "policy: the waiter reads its reply with that default window, not one of its own" bash -c "grep -q 'ReplyReader.read(fd)' Sources/BellhopHook/Await.swift && ! grep -q 'eofWindow' Sources/BellhopHook/Await.swift"
+# The runs above show the window is at least 1.9 s and that the alarm override is honoured; they
+# cannot show which window or which alarm the hook uses, and no test can wait out either. So the
+# source lines that choose them are read: the default argument the waiter's reply read falls back
+# on, and the expressions that select the alarm. A literal in place of the constant, or the agent's
+# hook timeout in place of its self-alarm, changes those lines and fails here.
+src_has() { python3 -I -c 'import re,sys;sys.exit(0 if re.search(sys.argv[2], open(sys.argv[1]).read(), re.M) else 1)' "$1" "$2"; }
+READER=Sources/BellhopSupport/ReplyReader.swift
+AWAIT=Sources/BellhopHook/Await.swift
+check "policy: the reply's EOF window is 2000 ms" src_has $READER '^\s*public static let replyEOFWindowMs: Int32 = 2000\s*$'
+check "policy: the reader's default eofWindow argument is that constant, not a literal" src_has $READER 'public static func read\(_ fd: Int32, limit: Int = replyLimit, eofWindow: Int32 = replyEOFWindowMs\) -> Data\? \{'
+check "policy: the reader waits for EOF for the window it was given" src_has $READER 'guard awaitEOF\(fd, window: eofWindow\) else \{ return nil \}'
+check "policy: the waiter reads its reply with that default window, not one of its own" bash -c "$(declare -f src_has); src_has $AWAIT '^\s*static func readReply\(_ fd: Int32\) -> Data\? \{ ReplyReader\.read\(fd\) \}\s*\$' && ! grep -q 'eofWindow' $AWAIT"
 check "policy: the self-alarm is 310 s for Claude and 130 s for Codex" bash -c "$(declare -f src_has); src_has Sources/BellhopSupport/DecisionWire.swift 'claude = Timing\\(expiry: 300, selfAlarm: 310,' && src_has Sources/BellhopSupport/DecisionWire.swift 'codex = Timing\\(expiry: 120, selfAlarm: 130,'"
-check "policy: the alarm override is clamped to the agent's own alarm" src_has Sources/BellhopHook/Await.swift 'return min\(seconds, limit\)'
-check "policy: the alarm override is honoured only with BELLHOP_HOME set, and only above zero" src_has Sources/BellhopHook/Await.swift 'let home = environment\["BELLHOP_HOME"\], !home.isEmpty,\s*let text = environment\["BELLHOP_AWAIT_ALARM"\], let seconds = Int\(text\), seconds > 0'
+check "policy: the alarm limit is the agent's self-alarm, and its hook timeout is not used" bash -c "$(declare -f src_has); src_has $AWAIT '^\s*let limit = timing\.selfAlarm\s*\$' && ! grep -q 'hookTimeout' $AWAIT"
+check "policy: the waiter arms exactly that alarm" src_has $AWAIT '^\s*alarm\(UInt32\(alarmSeconds\(timing: timing, environment: env\)\)\)\s*$'
+check "policy: the alarm override is clamped to the limit, and an unset or invalid override gives the limit" bash -c "$(declare -f src_has); src_has $AWAIT '^\s*else \{ return limit \}\s*\$' && src_has $AWAIT '^\s*return min\(seconds, limit\)\s*\$'"
+check "policy: the alarm override is honoured only with BELLHOP_HOME set, and only above zero" src_has $AWAIT 'let home = environment\["BELLHOP_HOME"\], !home.isEmpty,\s*let text = environment\["BELLHOP_AWAIT_ALARM"\], let seconds = Int\(text\), seconds > 0'
 
 echo "== await: the request on the wire"
 : > "$DOUT"
@@ -1534,10 +1548,13 @@ echo "== await: a process that listens, forks and execs the expected binary (lis
 # process that called listen() while the child waits in select(). Here the parent listens, forks,
 # then execs the expected executable (same pid, so pid, uid, pid version and path all check out)
 # while the child keeps the socket and answers allow. Only the listener-holder check stops it.
-cp /bin/sleep "$T/expected-app"; codesign -s - -f "$T/expected-app" >/dev/null 2>&1
+# The expected executable is a copy of cat reading a fifo it holds open itself, so it stays alive,
+# with no timer, until the test stops it by pid.
+cp /bin/cat "$T/expected-app"; codesign -s - -f "$T/expected-app" >/dev/null 2>&1
+mkfifo "$T/exec.gate"
 cat > "$T/execpeer.py" <<'PY'
 import os, select, socket, sys, time
-path, target, inherit, out, pids, ready, conns = sys.argv[1:8]
+path, target, inherit, out, pids, ready, conns, gate = sys.argv[1:9]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(path); s.listen(8)
 if inherit == "1": s.set_inheritable(True)
@@ -1562,11 +1579,13 @@ if child == 0:
         c.close()
 open(pids, "a").write("%d\n" % os.getpid())
 open(ready, "w").close()
-os.execv(target, [target, "60"])
+# O_RDWR on a fifo does not block, and as its own writer the exec'd program never sees EOF.
+os.dup2(os.open(gate, os.O_RDWR), 0)
+os.execv(target, [target])
 PY
 for inherit in 0 1; do
   rm -f "$DSOCK" "$T/exec.out" "$T/exec.pids" "$T/exec.ready" "$T/exec.conns"; : > "$T/exec.out"; : > "$T/exec.pids"; : > "$T/exec.conns"
-  python3 -I "$T/execpeer.py" "$DSOCK" "$T/expected-app" $inherit "$T/exec.out" "$T/exec.pids" "$T/exec.ready" "$T/exec.conns" &
+  python3 -I "$T/execpeer.py" "$DSOCK" "$T/expected-app" $inherit "$T/exec.out" "$T/exec.pids" "$T/exec.ready" "$T/exec.conns" "$T/exec.gate" &
   EXECPEER=$!
   # Without a listener the hook exits 0 just as it does for a refused peer, so wait until the
   # socket is listening and the parent has exec'd the expected binary.
@@ -1590,13 +1609,12 @@ done
 echo "== await: no app, dead socket, silence"
 stop_fakeapp
 # The hook must not wait when no app socket exists. The only thing it could wait on is its own
-# self-alarm, so lengthen that to 100 s (the override is honoured because BELLHOP_HOME is set) and
-# bound the run at half of it: a hook that waited would take the whole 100 s, while a runner stall
-# (30 s at a time on hosted macOS) cannot reach 50 s. No millisecond bound, so a slow start is not a failure.
-out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=100 run_timed "$T/o" "$HOOK" await)
+# self-alarm, which is left at its default (310 s) here: a hook that waited would print nothing for
+# longer than the run-level hang guard allows, and the guard stops it in this section. There is no
+# bound on the run's duration, so a slow start is not a failure.
+out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
 check "no socket: stdout empty, exit 0" test "$2" = "0" -a ! -s "$T/o"
-check "no socket: it did not wait for its 100 s self-alarm (took $1 ms)" test "$1" -lt 50000
 python3 -I -c "import socket;s=socket.socket(socket.AF_UNIX);s.bind('$DSOCK')"  # dead inode, nobody listening
 out="$(BELLHOP_APP_PATH="$APP_PATH" "$HOOK" codex-await <<<"$PERM" 2>&1)"; rc=$?
 check "dead socket file: stdout empty, exit 0" test $rc -eq 0 -a -z "$out"
@@ -1607,25 +1625,28 @@ echo silent > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=1 run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
 check "fake never answers: exit 0 and stdout empty at the self-alarm" test "$2" = "0" -a ! -s "$T/o"
-# The upper bound is far below the self-alarm (130 s at the least) that a hook ignoring the 1 s
-# override would wait for, and far above what a loaded machine adds to a 1 s alarm.
-check "fake never answers: it ended at the alarm, 1 s (took $1 ms)" test "$1" -ge 900 -a "$1" -lt 60000
+# The lower bound proves the alarm was not skipped; which alarm the hook arms is the policy: checks.
+check "fake never answers: it ended no sooner than the alarm, 1 s (took $1 ms)" test "$1" -ge 900
 echo silent > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=1 run_timed "$T/o" "$HOOK" codex-await)
 set -- $out_ms
-check "codex-await never answered: exit 0 and stdout empty at the alarm" test "$2" = "0" -a ! -s "$T/o" -a "$1" -lt 60000
+check "codex-await never answered: exit 0 and stdout empty at the alarm" test "$2" = "0" -a ! -s "$T/o"
 # Delivery is checked apart from the alarm: the 1 s alarm above starts before the hook reads its
 # input, so on a starved machine it can fire before the request is sent. Here the alarm is the
-# default, the run waits for the fake to record the request, and the hook is then stopped by its pid.
-# If the hook ends without sending, the wait ends with it and the check fails; if it hangs, there
-# is no output and the hang guard reports it.
-: > "$DOUT"
-BELLHOP_APP_PATH="$APP_PATH" "$HOOK" await <<<"$PERM" >"$T/o" 2>&1 & HOLD=$!
-until [ "$(line_count "$DOUT")" -ge 1 ]; do kill -0 "$HOLD" 2>/dev/null || break; sleep 0.05; done
-delivered=$(line_count "$DOUT")
+# default, and the run waits for the fake to record this run's own request, found by a session id
+# no earlier run used, so a late handler still writing an earlier request cannot stand in for it.
+# The hook is then stopped by its pid. If the hook ends without sending, the wait ends with it and
+# the check fails; if it hangs before sending, nothing is recorded and the run-level hang guard
+# stops the run in this section.
+PROBE_ID="s-delivery-$$-$RANDOM$RANDOM"
+PROBE_PERM="${PERM/s-await/$PROBE_ID}"
+echo silent > "$DMODE"
+BELLHOP_APP_PATH="$APP_PATH" "$HOOK" await <<<"$PROBE_PERM" >"$T/o" 2>&1 & HOLD=$!
+until grep -qF "\"session_id\":\"$PROBE_ID\"" "$DOUT"; do kill -0 "$HOLD" 2>/dev/null || break; sleep 0.05; done
+[ "$(grep -cF "\"session_id\":\"$PROBE_ID\"" "$DOUT")" = 1 ]; delivered=$?
 kill -0 "$HOLD" 2>/dev/null; waiting=$?
 kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null
-check "fake never answers: the request was delivered, and the hook was still waiting for an answer" test "$delivered" -ge 1 -a $waiting -eq 0 -a ! -s "$T/o"
+check "fake never answers: this run's own request was delivered, and the hook was still waiting for an answer" test $delivered -eq 0 -a $waiting -eq 0 -a ! -s "$T/o"
 # A killed waiter (the agent answered locally) leaves the fake's connection; it must not hang the hook's death.
 echo silent > "$DMODE"
 BELLHOP_APP_PATH="$APP_PATH" "$HOOK" await <<<"$PERM" >"$T/o" 2>&1 & KILLME=$!
