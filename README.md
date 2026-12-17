@@ -173,14 +173,16 @@ at a glance:
   (`feat/x #27`) of a live session; see [Pull requests](#pull-requests). Each row leads with the agent's own icon
   (Claude, Codex) with the state's dot on its corner. A question shows its options (`1 Global   2 This project`),
   a permission prompt the exact command, and running subagents and background shells sit on
-  one line under the row. **Recent** lists past sessions, newest first. **Show more** reveals
-  the rest of the cached history.
+  one line under the row. **Recent** lists past sessions, newest first; resuming one opens
+  Terminal, never the IDE, even for a thread that began in VS Code (a thread the IDE still has open
+  gets a second client). A thread a terminal already holds is focused instead, and with no `codex`
+  binary Bellhop says so. **Show more** reveals the rest of the cached history.
 
 ![peek](docs/screens/2-peek-question.png)
 
 The agent icon is read at runtime from the apps and editor extensions installed on your Mac
-(Claude, ChatGPT/Codex, their VS Code and Cursor extensions); nothing is bundled. Without one,
-a plain glyph shows (an asterisk for Claude, `</>` for Codex, a terminal for the rest). Icons keep their own colours; apart from them, colour appears only in the state dots. Rows keep their order while the pointer is over the island. With
+(Claude, ChatGPT/Codex, Antigravity, and the VS Code and Cursor extensions of the first two); nothing is bundled. Without one,
+a plain glyph shows (an asterisk for Claude, `</>` for Codex, an atom for Antigravity, a terminal for the rest). Icons keep their own colours; apart from them, colour appears only in the state dots. Rows keep their order while the pointer is over the island. With
 *Increase Contrast* on, text and the peek countdown get brighter; with *Reduce Motion* on, the
 collapsed island's pulsing dot holds still (the peek countdown still runs).
 

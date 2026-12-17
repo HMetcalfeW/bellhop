@@ -112,10 +112,16 @@ private func synthetic(_ name: String, unsupported: Set<AgentDescriptor.Feature>
 
     @Test func theIslandNamesAndDrawsAntigravity() {
         #expect(Harness.label(agent: "agy", origin: .unknown) == "Antigravity CLI")
-        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "arrow.up")
-        // No vendor icon is looked up for it.
-        #expect(AgentIcon.order(agent: "agy").isEmpty)
-        #expect(AgentIcon.resolve(agent: "agy", lookup: .init(app: { _ in NSImage() }, extensionIcon: { _ in NSImage() })) == nil)
+        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "atom")
+        // Its own app is the only source; there is no editor extension to fall back to.
+        #expect(AgentIcon.order(agent: "agy") == [.app("com.google.antigravity")])
+        let withApp = AgentIcon.Lookup(
+            app: { $0 == "com.google.antigravity" ? NSImage(size: NSSize(width: 4, height: 4)) : nil },
+            extensionIcon: { _ in NSImage() })
+        let found = AgentIcon.resolve(agent: "agy", lookup: withApp)
+        #expect(found != nil)
+        #expect(found?.fullBleed == false)
+        #expect(AgentIcon.resolve(agent: "agy", lookup: .init(app: { _ in nil }, extensionIcon: { _ in NSImage() })) == nil)
     }
 
     // MARK: The check itself must fail when an agent is added without deciding each contract.

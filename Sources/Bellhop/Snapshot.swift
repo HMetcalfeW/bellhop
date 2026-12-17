@@ -190,7 +190,7 @@ enum Snapshot {
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
     @MainActor static func configureIcons(localIcons: Bool, icons: AgentIcons = .shared) {
         icons.enabled = localIcons
-        if localIcons { for agent in ["claude", "codex"] { icons.resolveNow(agent: agent) } }
+        if localIcons { for agent in ["claude", "codex", "agy"] { icons.resolveNow(agent: agent) } }
     }
 
     @MainActor static func write(_ view: some View, _ url: URL) {

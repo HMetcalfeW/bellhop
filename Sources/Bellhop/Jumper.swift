@@ -49,7 +49,6 @@ struct JumpIO {
     var isExecutable: (_ path: String) -> Bool
     /// Opens a URL with its default handler; the completion says whether it was handed over.
     var openURL: (_ url: URL, _ completion: @escaping (Bool) -> Void) -> Void
-    var hasHandler: (_ scheme: String) -> Bool
     var openApp: (_ bundle: String, _ urls: [URL], _ completion: ((Bool) -> Void)?) -> Void
     var terminalRunning: () -> Bool
     var codexBinary: () -> URL?
@@ -78,9 +77,6 @@ struct JumpIO {
             NSWorkspace.shared.open(url, configuration: config) { _, error in
                 DispatchQueue.main.async { completion(error == nil) }
             }
-        },
-        hasHandler: { scheme in
-            URL(string: "\(scheme)://").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) } != nil
         },
         openApp: { bundle, urls, completion in
             let workspace = NSWorkspace.shared
@@ -153,6 +149,7 @@ enum JumpIssue: Equatable {
     case invalidSessionID
     case terminalLaunchFailed
     case resumeUnsupported
+    case unsafePath
 
     var message: String {
         switch self {
@@ -168,6 +165,7 @@ enum JumpIssue: Equatable {
         case .invalidSessionID: "This session’s ID is invalid."
         case .terminalLaunchFailed: "Bellhop couldn’t send the resume command to Terminal."
         case .resumeUnsupported: "Bellhop can’t resume this agent’s sessions."
+        case .unsafePath: "Bellhop won’t resume a session whose folder or codex path has a control character."
         }
     }
 }
@@ -242,7 +240,7 @@ enum Jumper {
                              io: JumpIO = .live, completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard validID(s.id) else {
             io.log("not resuming a session with a bad id")
-            return completion(.codexTabNotFound)
+            return completion(.invalidSessionID)
         }
         io.lookUpLiveCodex(s, hints: hints) { match in
             switch match {
@@ -439,63 +437,77 @@ enum Jumper {
 
     // MARK: Resume
 
-    /// Reopens a past session: Claude in Terminal via `claude --resume`. Codex goes back to where
-    /// the thread began: the VS Code extension for a VS Code thread, `codex resume` in Terminal
-    /// for a CLI one. With no recorded origin it resumes in Terminal whenever a codex binary is
-    /// found, and uses `vscode://` only when there is none and something handles it.
+    /// Reopens a past session in a shell: always a new Terminal window running the agent's own resume
+    /// command, never an IDE, whatever the thread's origin. (A live VS Code thread is different: `jump(to:)`
+    /// opens it there because it really is open there.) A thread the IDE still has open gets a second client
+    /// on its rollout. Codex first looks for a TUI that provably holds the thread and focuses it instead,
+    /// because resuming would start a second one; with no codex binary there is nothing to run, and the
+    /// notice says so rather than guessing at VS Code.
     static func resume(_ h: HistoryEntry, hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(), io: JumpIO = .live,
                        completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard validID(h.id) else {
             io.log("not resuming a session with a bad id")
             return completion(.invalidSessionID)
         }
-        if h.agent == CodexHistory.agent, h.origin != .vscode {
-            // A thread that is still open in a terminal is focused, not resumed a second time, but only
-            // on exact proof that a TUI holds it: a closed thread must never focus an unrelated TUI.
-            io.lookUpCodexProof(h.id, hints: hints) { match in
-                switch match {
-                case .missing:
-                    io.trace("resume session=\(h.id): no TUI holds this thread, resuming")
-                    resumeCodex(h, io: io, completion: completion)
-                case .found(let found, _):
-                    io.trace("resume session=\(h.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
-                    focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io, completion: completion)
-                case .ambiguous, .metadataPending, .unjudged:
-                    io.trace("resume session=\(h.id): route=codex-tui-unresolved")
-                    completion(.codexTabNotFound)
-                }
+        let agent = AgentID(rawValue: h.agent)
+        guard agent == .codex else {
+            // Claude, and any later agent in `resumeLaunch`; the rest is not resumable.
+            guard let launch = resumeLaunch(agent, codex: nil) else {
+                io.log("not resuming a session of an agent Bellhop cannot resume")
+                return completion(.resumeUnsupported)
             }
-        } else if h.agent == CodexHistory.agent {
-            resumeCodex(h, io: io, completion: completion)
-        } else if h.agent == AgentID.claude.rawValue {
-            let command = terminalCommand(cwd: h.cwd, launch: "claude --resume", id: h.id)
-            resumeInTerminal(command, io: io, completion: completion)
-        } else {
-            io.log("not resuming a session of an agent Bellhop cannot resume")
-            completion(.resumeUnsupported)
+            resumeInTerminal(terminalCommand(cwd: h.cwd, launch: launch, id: h.id), io: io, completion: completion)
+            return
+        }
+        // A thread that is still open in a terminal is focused, not resumed a second time, but only
+        // on exact proof that a TUI holds it: a closed thread must never focus an unrelated TUI.
+        io.lookUpCodexProof(h.id, hints: hints) { match in
+            switch match {
+            case .missing:
+                io.trace("resume session=\(h.id): no TUI holds this thread, resuming")
+                resumeCodex(h, io: io, completion: completion)
+            case .found(let found, _):
+                io.trace("resume session=\(h.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
+                focusTerminal(of: terminalSession(for: h.id, cwd: h.cwd, found: found), io: io, completion: completion)
+            case .ambiguous, .metadataPending, .unjudged:
+                io.trace("resume session=\(h.id): route=codex-tui-unresolved")
+                completion(.codexTabNotFound)
+            }
         }
     }
+
+    /// The command that resumes a session of `agent` (the session id follows it), or nil when Bellhop
+    /// cannot resume that agent. Codex needs the binary Bellhop found; nil there is the same answer.
+    static func resumeLaunch(_ agent: AgentID, codex: URL?) -> String? {
+        switch agent {
+        case .claude: "claude --resume"
+        case .codex: codex.map(codexLaunch)
+        default: nil
+        }
+    }
+
+    private static func codexLaunch(_ codex: URL) -> String { "\(shellQuote(codex.path)) resume" }
 
     private static func resumeCodex(_ h: HistoryEntry, io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
-        let codex = h.origin == .vscode ? nil : io.codexBinary()
-        if h.origin == .vscode || (h.origin == .unknown && codex == nil && io.hasHandler("vscode")) {
-            openCodexThread(cwd: h.cwd, id: h.id, io: io) { opened in
-                completion(opened ? nil : .threadUnavailable)
-            }
-        } else if let codex {
-            resumeInTerminal(codexResumeCommand(cwd: h.cwd, id: h.id, codex: codex), io: io, completion: completion)
-        } else {
+        guard let codex = io.codexBinary() else {
             io.log("cannot resume Codex thread: no codex binary found (set BELLHOP_CODEX)")
-            completion(.codexCommandMissing)
+            return completion(.codexCommandMissing)
         }
+        resumeInTerminal(codexResumeCommand(cwd: h.cwd, id: h.id, codex: codex), io: io, completion: completion)
     }
 
-    /// `cd '<dir>' && '<codex>' resume <id>`
+    /// `cd -- '<dir>' && '<codex>' resume <id>`
     static func codexResumeCommand(cwd: String, id: String, codex: URL) -> String {
-        terminalCommand(cwd: cwd, launch: "\(shellQuote(codex.path)) resume", id: id)
+        terminalCommand(cwd: cwd, launch: codexLaunch(codex), id: id)
     }
 
     private static func resumeInTerminal(_ command: String, io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
+        // The command is typed into Terminal's line editor, so a control character in the directory or
+        // the codex path (a newline, Ctrl-C, Ctrl-U, ESC) would act as a keystroke, not as part of a name.
+        guard isTypeable(command) else {
+            io.log("not resuming: the directory or command path holds a control character")
+            return completion(.unsafePath)
+        }
         let plan = resumePlan(terminalRunning: io.terminalRunning())
         io.trace("resume: route=terminal-window plan=\(plan)")
         io.run(osascript, ["-e", resumeScript(plan, command: command)]) { code, output in
@@ -510,15 +522,25 @@ enum Jumper {
         terminalRunning ? .newWindow : .firstWindow
     }
 
-    /// Session ids are UUIDs: hex digits and dashes only. Anything else never reaches a shell or a URL.
+    /// Session ids are UUIDs: ASCII hex digits and dashes, and never a leading dash, which a command
+    /// would read as an option. Anything else never reaches a shell or a URL.
     static func validID(_ id: String) -> Bool {
-        !id.isEmpty && id.allSatisfy { $0.isHexDigit || $0 == "-" }
+        !id.isEmpty && !id.hasPrefix("-") && id.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
     }
 
-    /// `cd '<dir>' && <launch> <id>`; an empty cwd means the home directory.
+    /// False when `text` holds a control character (C0, DEL, C1, which includes U+0085) or a line or
+    /// paragraph separator (U+2028, U+2029): the line editor acts on each as a keystroke or a line end.
+    /// Space, NBSP and ordinary text of any script are allowed.
+    static func isTypeable(_ text: String) -> Bool {
+        let refused: Set<Unicode.GeneralCategory> = [.control, .lineSeparator, .paragraphSeparator]
+        return !text.unicodeScalars.contains { refused.contains($0.properties.generalCategory) }
+    }
+
+    /// `cd -- '<dir>' && <launch> <id>`; an empty cwd means the home directory. A relative directory is
+    /// written `./<dir>`: `--` keeps a leading dash from being an option, but `cd -` still means $OLDPWD.
     static func terminalCommand(cwd: String, launch: String, id: String) -> String {
-        let dir = cwd.isEmpty ? NSHomeDirectory() : cwd
-        return "cd \(shellQuote(dir)) && \(launch) \(id)"
+        let dir = cwd.isEmpty ? NSHomeDirectory() : (cwd.hasPrefix("/") ? cwd : "./" + cwd)
+        return "cd -- \(shellQuote(dir)) && \(launch) \(id)"
     }
 
     static func shellQuote(_ s: String) -> String {

@@ -24,6 +24,29 @@ import Testing
         #expect(!command.contains(spec.prompt))
     }
 
+    @Test(arguments: ["\n", "\r", "\u{03}", "\u{15}", "\u{1B}", "\u{7F}", "\u{85}", "\u{2028}", "\u{2029}"])
+    func aControlCharacterInTheLauncherPathNeverReachesTerminal(_ control: String) {
+        let hook = URL(fileURLWithPath: "/Applications/Bell\(control)hop/bellhop-hook")
+        var ran: [[String]] = []
+        var results: [(Int32, String)] = []
+        TaskLauncher.openTerminal(TaskLauncher.command(hook: hook, id: UUID()), running: true,
+                                  run: { _, args, _ in ran.append(args) }, completion: { results.append(($0, $1)) })
+        #expect(ran.isEmpty)
+        #expect(results.count == 1)
+        #expect(results.first?.0 != 0)
+        #expect(results.first?.1 == "")
+    }
+
+    @Test func aPlainLauncherPathIsTypedIntoTerminal() {
+        let hook = URL(fileURLWithPath: "/Applications/Bell hop's/bellhop-hook")
+        var ran: [(exe: String, args: [String])] = []
+        TaskLauncher.openTerminal(TaskLauncher.command(hook: hook, id: UUID()), running: true,
+                                  run: { exe, args, _ in ran.append((exe, args)) }, completion: { _, _ in })
+        #expect(ran.count == 1)
+        #expect(ran.first?.exe == "/usr/bin/osascript")
+        #expect(ran.first?.args.last?.contains("do script") == true)
+    }
+
     @Test func expiredRequestIsConsumedAndSymlinkDirectoryRefused() throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }

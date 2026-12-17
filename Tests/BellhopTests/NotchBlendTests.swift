@@ -407,9 +407,12 @@ private let notchBody = [
 
     @Test func theFallbackTileIsNeutralWithNoIconInstalled() throws {
         let all = CGRect(x: 0, y: 0, width: 48, height: 48)
-        for agent in ["claude", "codex", "other"] {
-            let bare = try renderIcon(HarnessIcon(agent: agent, size: 32, icons: AgentIcons()))
-            #expect(bare.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "\(agent) fallback carries colour")
+        for agent in ["claude", "codex", "agy", "other"] {
+            // Off, so the render never looks an app up on this Mac: the tile is the same fallback.
+            let bare = AgentIcons()
+            bare.enabled = false
+            let px = try renderIcon(HarnessIcon(agent: agent, size: 32, icons: bare))
+            #expect(px.chroma(in: all, over: 24, awayFrom: [], radius: 0).isEmpty, "\(agent) fallback carries colour")
         }
         // Disabled icons (snapshots) fall back too, even with one cached.
         let off = AgentIcons()

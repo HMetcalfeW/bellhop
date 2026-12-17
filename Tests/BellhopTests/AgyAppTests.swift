@@ -307,7 +307,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         session.agent = "agy"
         #expect(session.harnessLabel == "Antigravity CLI")
         #expect(Harness.label(agent: "agy", origin: .unknown) == "Antigravity CLI")
-        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "arrow.up")
+        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "atom")
         #expect(AgentIcon.fallbackSymbol(agent: "claude") == "asterisk")
         #expect(AgentIcon.fallbackSymbol(agent: "future") == "terminal")
     }
