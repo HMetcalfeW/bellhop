@@ -335,12 +335,12 @@ struct ProjectPaths {
 extension String {
     /// `hasPrefix` compares grapheme clusters, so `/` followed by a combining mark is not the
     /// prefix `/`. A path's syntax is made of scalars.
-    fileprivate func scalarStarts(with prefix: String) -> Bool {
+    func scalarStarts(with prefix: String) -> Bool {
         unicodeScalars.starts(with: prefix.unicodeScalars)
     }
 
     /// True when any scalar of the text is one of `set`.
-    fileprivate func hasScalar(in set: String) -> Bool {
+    func hasScalar(in set: String) -> Bool {
         unicodeScalars.contains { set.unicodeScalars.contains($0) }
     }
 }
