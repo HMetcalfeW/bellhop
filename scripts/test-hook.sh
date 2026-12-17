@@ -2363,13 +2363,14 @@ stop_fakeapp
 # The hook must not wait when no app socket exists. The only thing it could wait on is its own
 # self-alarm (310 s for Claude, 130 s for Codex), and a hook that waited ends at that alarm with
 # exit 0 and no output, exactly as a correct one does. So each run is under its own run guard with a
-# 60 s silence limit, well below both alarms: a waiting hook meets the guard first, which exits 124
+# 30 s silence limit, well below both alarms even when ticks run slow under load: a waiting hook
+# meets the guard first, which exits 124
 # and fails the check. A correct hook ends at once, so the limit is never near and a slow start is not
 # a failure. BELLHOP_AWAIT_ALARM is removed so that nothing can shorten the alarm below the limit.
 # The guard gives its command /dev/null as stdin, so the request is fed inside it.
 # guarded_await SUBCOMMAND: sets GOUT (stdout and stderr merged) and GRC.
 guarded_await() {
-  GOUT="$(env -u BELLHOP_AWAIT_ALARM BELLHOP_APP_PATH="$APP_PATH" PERM="$PERM" BELLHOP_TEST_HANG_SECONDS=60 \
+  GOUT="$(env -u BELLHOP_AWAIT_ALARM BELLHOP_APP_PATH="$APP_PATH" PERM="$PERM" BELLHOP_TEST_HANG_SECONDS=30 \
     scripts/hang-guard.sh -- bash -c 'exec "$@" <<<"$PERM"' _ "$HOOK" "$1" 2>&1)"; GRC=$?
 }
 guarded_await await
