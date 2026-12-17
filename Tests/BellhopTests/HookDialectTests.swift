@@ -115,8 +115,9 @@ import Testing
         #expect(text(exact[key]) == String(repeating: "m", count: 4000))
     }
 
-    @Test func aFinalMessagePastFourThousandKeepsItsHeadAndItsTail() {
-        let message = String(repeating: "h", count: 1500) + String(repeating: "x", count: 1000)
+    @Test(arguments: [1, 1000])
+    func aFinalMessagePastFourThousandKeepsItsHeadAndItsTail(middle: Int) {
+        let message = String(repeating: "h", count: 1500) + String(repeating: "x", count: middle)
             + String(repeating: "t", count: 2500)
         let cut = text(HookDialect.claudeV1.event(from: ["last_assistant_message": message])["last_assistant_message"])
         #expect(cut == String(repeating: "h", count: 1500) + " … " + String(repeating: "t", count: 2500))
