@@ -3289,12 +3289,38 @@ check "uninstall-all without codex: exit 0, hooks gone, user's Codex hooks kept"
 import json;assert json.load(open('$T/lc-user-codex.json'))==json.load(open('$HJ'))\""
 check "uninstall-all without codex: says the trust entries were left, forgot nothing" bash -c "grep -q 'Codex.s trust was left' '$T/o' && [ ! -s '$FORGET' ]"
 
-# An unreadable file is reported and left alone; the other steps still run.
+# A config that is not valid JSON is left alone and the other steps still run. It fails the command
+# only when its text mentions bellhop-hook (our hook may be stranded in it): a hand-edited or JSONC file
+# must not make `brew uninstall` fail.
 cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
 echo '{ this is not json' > "$SETTINGS"; cp "$SETTINGS" "$T/broken.json"
 "$AH" uninstall-all >"$T/o" 2>&1; rc=$?
-check "uninstall-all with a corrupt settings.json: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$SETTINGS' '$T/broken.json' && grep -q 'Could not parse' '$T/o'"
+check "uninstall-all with a corrupt settings.json that never mentions bellhop-hook: exit 0, file untouched, says so" bash -c "[ $rc -eq 0 ] && cmp -s '$SETTINGS' '$T/broken.json' && grep -q 'Left .*settings.json alone' '$T/o' && ! grep -q 'Could not' '$T/o'"
 check "uninstall-all with a corrupt settings.json: Codex was still cleaned" test -z "$(python3 -I "$T/ours.py" "$HJ" "$AHR")"
+"$AH" uninstall >/dev/null 2>&1; rc=$?
+check "uninstall with a corrupt settings.json that never mentions bellhop-hook still exits 1 (only uninstall-all is lenient)" test $rc -eq 1
+echo '{ "hooks": // jsonc, ours: /app/bellhop-hook' > "$SETTINGS"; cp "$SETTINGS" "$T/broken.json"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with a corrupt settings.json that mentions bellhop-hook: exit 1, file untouched, says so" bash -c "[ $rc -eq 1 ] && cmp -s '$SETTINGS' '$T/broken.json' && grep -q 'Could not parse .*settings.json' '$T/o' && [ \"\$(grep -c 'status line' '$T/o')\" = 0 ]"
+rm -f "$SETTINGS"
+cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
+echo '{ this is not json' > "$HJ"; cp "$HJ" "$T/broken-h.json"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with a corrupt Codex hooks.json that never mentions bellhop-hook: exit 0, file untouched" bash -c "[ $rc -eq 0 ] && cmp -s '$HJ' '$T/broken-h.json' && grep -q 'Left .*hooks.json alone' '$T/o'"
+echo '{ "hooks": // x: /app/bellhop-hook codex' > "$HJ"; cp "$HJ" "$T/broken-h.json"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with a corrupt Codex hooks.json that mentions bellhop-hook: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$HJ' '$T/broken-h.json' && grep -q 'Could not parse .*hooks.json' '$T/o'"
+"$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
+check "codex-uninstall with a corrupt hooks.json still exits 5" bash -c "[ $rc -eq 5 ] && cmp -s '$HJ' '$T/broken-h.json'"
+# A hooks.json that exists but cannot be read is not an absent one: it is refused, never "No Bellhop hooks".
+cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1; cp "$HJ" "$T/ok-h.json"; ls "$HJ".bellhop-backup-* > "$T/ok-h.names" 2>/dev/null
+chmod 000 "$HJ"
+"$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
+check "codex-uninstall with an unreadable hooks.json (mode 000): exit 5, says it could not read" bash -c "[ $rc -eq 5 ] && grep -q 'Could not read' '$T/o' && ! grep -q 'No Bellhop hooks' '$T/o'"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with an unreadable Codex hooks.json (mode 000): exit 1, says it could not read" bash -c "[ $rc -eq 1 ] && grep -q 'Could not read' '$T/o'"
+chmod 600 "$HJ"
+check "unreadable Codex hooks.json: the file is as it was, no new backup" bash -c "cmp -s '$HJ' '$T/ok-h.json' && ls '$HJ'.bellhop-backup-* 2>/dev/null | cmp -s - '$T/ok-h.names'"
 
 # Nothing installed, nothing on disk: nothing is created.
 rm -rf "${CLAUDE:?}" "${CX:?}"
@@ -3595,7 +3621,7 @@ cp "$AGJ" "$T/ag-after1.json"
 "$HOOK" agy-install >/dev/null 2>&1; rc=$?
 check "agy second install: exit 0, no bytes changed, no backup" bash -c "[ $rc -eq 0 ] && [ \"\$(ls '$AGJ'.bellhop-backup-* 2>/dev/null | wc -l | tr -d ' ')\" = 0 ] && cmp -s '$AGJ' '$T/ag-after1.json'"
 "$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
-check "agy uninstall: exit 0, leaves an empty object, backed up" test $rc -eq 0 -a "$(cat "$AGJ" | tr -d ' \n')" = "{}" -a "$(agbackups)" = "1"
+check "agy uninstall of a file that held only Bellhop's hook: exit 0, the file is gone, no backup left" test $rc -eq 0 -a ! -e "$AGJ" -a "$(agbackups)" = "0"
 "$HOOK" agy-status >/dev/null 2>&1; rc=$?
 check "agy status after uninstall: exit 1" test $rc -eq 1
 
@@ -3669,7 +3695,7 @@ n=0
 for seed in "${SEEDS[@]}"; do
   n=$((n+1)); rm -rf "$AG"; mkdir -p "$AG/config"; printf '%s' "$seed" > "$AGJ"; cp "$AGJ" "$T/ag-taken.json"
   "$HOOK" agy-install >"$T/o" 2>&1; rc=$?
-  check "agy name taken ($n): install exits 5, says it is not Bellhop's, file untouched, no backup" bash -c "[ $rc -eq 5 ] && grep -q \"not Bellhop's\" '$T/o' && cmp -s '$AGJ' '$T/ag-taken.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
+  check "agy name taken ($n): install exits 6, says it is not Bellhop's, file untouched, no backup" bash -c "[ $rc -eq 6 ] && grep -q \"not Bellhop's\" '$T/o' && cmp -s '$AGJ' '$T/ag-taken.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
   "$HOOK" agy-status >/dev/null 2>&1; rc=$?
   check "agy name taken ($n): status 1" test $rc -eq 1
   "$HOOK" agy-uninstall >"$T/o" 2>&1; rc=$?
@@ -3684,7 +3710,7 @@ json.dump(d, open(sys.argv[1], "w"))
 PY
 cp "$AGJ" "$T/ag-taken.json"
 "$HOOK" agy-install >/dev/null 2>&1; rc=$?
-check "agy mixed handlers: install exits 5, file untouched" bash -c "[ $rc -eq 5 ] && cmp -s '$AGJ' '$T/ag-taken.json'"
+check "agy mixed handlers: install exits 6, file untouched" bash -c "[ $rc -eq 6 ] && cmp -s '$AGJ' '$T/ag-taken.json'"
 "$HOOK" agy-uninstall >/dev/null 2>&1
 check "agy mixed handlers: uninstall leaves the file as it was" cmp -s "$AGJ" "$T/ag-taken.json"
 
@@ -3698,6 +3724,39 @@ done
 echo '[1,2]' > "$AGJ"
 "$HOOK" agy-install >/dev/null 2>&1; rc=$?
 check "agy: a JSON array is not an object: install exits 5, file untouched" bash -c "[ $rc -eq 5 ] && [ \"\$(cat '$AGJ')\" = '[1,2]' ]"
+
+# A hooks.json that exists but cannot be read is not an absent one: nothing is touched, every command says 5.
+rm -rf "$AG"; mkdir -p "$AG/config"
+"$HOOK" agy-install >/dev/null 2>&1; cp "$AGJ" "$T/ag-installed.json"
+chmod 000 "$AGJ"
+rm -rf "$T/.claude" "$T/.codex"
+for cmd in agy-status agy-install agy-uninstall uninstall-all; do
+  "$HOOK" $cmd >"$T/o" 2>&1; rc=$?
+  want=5; [ "$cmd" = uninstall-all ] && want=1
+  check "agy unreadable (mode 000): $cmd exits $want, says it could not read" bash -c "[ $rc -eq $want ] && grep -q 'Could not read' '$T/o'"
+done
+chmod 600 "$AGJ"
+check "agy unreadable: the file and its folder are as they were (no backup, nothing removed)" bash -c "cmp -s '$AGJ' '$T/ag-installed.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
+# A real install, cut off mid-JSON: it fails uninstall-all while the cut still holds the hook's path, not when it does not.
+rm -rf "$AG" "$T/.claude" "$T/.codex"; "$HOOK" agy-install >/dev/null 2>&1
+python3 -I - "$AGJ" "$T/ag-cut-with.json" "$T/ag-cut-without.json" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+i = text.index("bellhop-hook")
+open(sys.argv[2], "w").write(text[:i + 20])
+open(sys.argv[3], "w").write(text[:i - 5])
+PY
+cp "$T/ag-cut-with.json" "$AGJ"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a real install cut off mid-JSON, hook path still in it: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$AGJ' '$T/ag-cut-with.json' && grep -q 'Could not parse' '$T/o'"
+cp "$T/ag-cut-without.json" "$AGJ"
+check "agy cut-off fixture without the hook path really lacks it" bash -c "! grep -q bellhop-hook '$AGJ'"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a real install cut off before the hook path: exit 0, file untouched" bash -c "[ $rc -eq 0 ] && cmp -s '$AGJ' '$T/ag-cut-without.json'"
+rm -rf "$AG"; mkdir -p "$AG/config/hooks.json"
+"$HOOK" agy-status >"$T/o" 2>&1; rc=$?
+check "agy: a directory where hooks.json should be is unreadable too (status exits 5)" test $rc -eq 5
+rm -rf "$AG"
 
 # The installed command is what agy runs through sh -c: it prints {} for SessionStart, nothing without the program.
 rm -rf "$AG"; "$HOOK" agy-install >/dev/null 2>&1
@@ -3721,7 +3780,12 @@ check "agy uninstall-all: says what it removed" grep -q "Removed Bellhop hooks f
 check "agy uninstall-all twice: exit 0, no new backup" test $rc -eq 0 -a "$(agbackups)" = "2"
 cp "$AGJ" "$T/ag-ua.json"; echo '{ this is not json' > "$AGJ"
 "$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
-check "agy uninstall-all with an unreadable hooks.json: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && grep -q 'Could not parse' '$T/o' && [ \"\$(cat '$AGJ')\" = '{ this is not json' ]"
+check "agy uninstall-all with a corrupt hooks.json that never mentions bellhop-hook: exit 0, file untouched, says so" bash -c "[ $rc -eq 0 ] && grep -q 'Left .*hooks.json alone' '$T/o' && [ \"\$(cat '$AGJ')\" = '{ this is not json' ]"
+echo '{ // bellhop-hook was here' > "$AGJ"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a corrupt hooks.json that mentions bellhop-hook: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && grep -q 'Could not parse' '$T/o' && [ \"\$(cat '$AGJ')\" = '{ // bellhop-hook was here' ]"
+"$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+check "agy-uninstall with a corrupt hooks.json still exits 5" test $rc -eq 5
 rm -rf "$AG"
 "$HOOK" uninstall-all >/dev/null 2>&1; rc=$?
 check "agy uninstall-all on a clean home: exit 0, creates no ~/.gemini" test $rc -eq 0 -a ! -e "$AG"
@@ -3735,7 +3799,30 @@ check "agy symlink: install exits 0 and hooks.json is still a link to the same t
 check "agy symlink: the target got the named hook, the backup is of the target beside it" bash -c "python3 -I '$T/agy.py' shape '$REAL/hooks.json' && cmp -s '$T/ag-seed.json' \"\$(ls '$REAL'/hooks.json.bellhop-backup-* | head -1)\" && ! ls '$AG'/config/hooks.json.bellhop-backup-* >/dev/null 2>&1"
 "$HOOK" agy-uninstall >/dev/null 2>&1
 check "agy symlink: uninstall keeps the link and cleans the target" test -L "$AGJ" -a "$(python3 -I "$T/agy.py" get "$REAL/hooks.json" bellhop)" = "null"
+# Only Bellhop's hook in a symlinked file: the link is never deleted through, the target is left as {}.
+echo '{}' > "$REAL/hooks.json"
+"$HOOK" agy-install >/dev/null 2>&1
+"$HOOK" agy-uninstall >"$T/o" 2>&1; rc=$?
+check "agy symlink, only Bellhop's hook: uninstall keeps the link and its target, now an empty object" bash -c "[ $rc -eq 0 ] && [ -L '$AGJ' ] && [ \"\$(readlink '$AGJ')\" = '../../dotfiles/hooks.json' ] && [ \"\$(tr -d ' \n' < '$REAL/hooks.json')\" = '{}' ]"
 rm -rf "${AG:?}" "${REAL:?}"
+
+# The file goes only when the result is exactly an empty object: any other key keeps it, as it was.
+for seed in '{"keep":1}' '{"other":{}}' '{"keep":null}'; do
+  rm -rf "$AG"; mkdir -p "$AG/config"; printf '%s' "$seed" > "$AGJ"; cp "$AGJ" "$T/ag-keep.json"
+  "$HOOK" agy-install >/dev/null 2>&1
+  "$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+  check "agy uninstall keeps $seed (not empty): exit 0, file stays, as it was, backed up" bash -c "[ $rc -eq 0 ] && python3 -I -c \"
+import json;assert json.load(open('$AGJ'))==json.load(open('$T/ag-keep.json'))\" && [ \"\$(ls '$AGJ'.bellhop-backup-* | wc -l | tr -d ' ')\" -ge 1 ]"
+done
+rm -rf "$AG"; mkdir -p "$AG/config"; echo '{}' > "$AGJ"
+"$HOOK" agy-install >/dev/null 2>&1
+"$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+check "agy uninstall of an install made over an empty object: the file goes, the install's backup of {} stays" test $rc -eq 0 -a ! -e "$AGJ" -a "$(agbackups)" = "1"
+rm -rf "$AG"; mkdir -p "$AG/config"
+"$HOOK" agy-install >/dev/null 2>&1
+"$HOOK" uninstall-all >/dev/null 2>&1; rc=$?
+check "agy uninstall-all of an install on an absent file: exit 0, file gone, no backup" test $rc -eq 0 -a ! -e "$AGJ" -a "$(agbackups)" = "0"
+rm -rf "${AG:?}"
 
 # homeDirectoryForCurrentUser ignores $HOME: only BELLHOP_HOME redirects, and a plain $HOME is never written.
 H2="$(mktemp -d /tmp/bh.XXXXXX)"

@@ -500,16 +500,21 @@ status and can install or remove the hooks.
 ### Antigravity CLI
 
 ```sh
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # adds the "bellhop" hook to ~/.gemini/config/hooks.json
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 not valid JSON
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-uninstall  # removes it, only when it is Bellhop's
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # adds the "bellhop" hook to ~/.gemini/config/hooks.json; 5 could not read, parse or change it, 6 the name "bellhop" is someone else's
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 could not read, parse or change it
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-uninstall  # removes it, only when it is Bellhop's; deletes hooks.json if nothing else was in it
 ```
 
-Start a new `agy` session after installing. `bellhop-hook uninstall-all` removes this hook too.
+Start a new `agy` session after installing. `bellhop-hook uninstall-all` removes this hook too. For
+each of Claude's `settings.json`, Codex's `hooks.json` and this file, a config that is not valid JSON
+is left alone, and the command fails on it only when the text mentions `bellhop-hook` (our hook may be
+stuck in it), so a hand-edited file cannot make `brew uninstall` fail.
 
 Antigravity shows a command only once it has finished (the hook skips `PreToolUse`, which could let a
 command bypass agy's own approval prompt), so a row shows "Thinking" while a tool runs and shows no
-approval-wait state.
+approval-wait state. Antigravity sends a `Stop` with `fullyIdle` false while a subagent or background
+command is still running; the row stays working until the final `Stop`. Subagents get no row of their
+own: their events are dropped.
 
 ## How it works
 
