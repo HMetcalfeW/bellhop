@@ -725,6 +725,23 @@ import Testing
         #expect(request.id == "codex.mcp" && request.instance == "github" && request.value == .bool(true))
     }
 
+    /// An accessibility press is the one non-pointer way to confirm a loosening change: the modifier calls the
+    /// controller's perform directly, so the click guard (which only the pointer path applies) never sees it.
+    /// The guard window has not passed here, and a guarded click would be dropped.
+    @Test func anAccessibilityPressOnConfirmWritesALooseningChange() throws {
+        let s = try setupCodex(web: "cached", server: false)
+        let web = HarnessRowID("codex.web")
+        s.perform(.open(web))
+        let live = webIndex(s, "live")
+        try s.click(.pick(live))
+        #expect(s.agents.question?.pointerOnly == true)
+        #expect(s.writes().isEmpty)
+        s.perform(.confirm)
+        let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
+        #expect(request.id == "codex.web" && request.value == .string("live"))
+        #expect(s.agents.saving != nil)
+    }
+
     @Test func spaceConfirmsMovingWebSearchAwayFromLive() throws {
         let s = try setupCodex(web: "live", server: false)
         let web = HarnessRowID("codex.web")

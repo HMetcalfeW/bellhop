@@ -83,7 +83,9 @@ swift build -c release                # must finish with zero warnings (CI fails
   `~/.claude/settings.json` (named keys only, the original and a backup kept, refused when the
   file is unparsable or has changed), Codex through its own `config/batchWrite` with
   `expectedVersion` and never a `filePath`. Every write is a click or key in the open island,
-  confirmed in the row. Bellhop keeps no copy of a harness setting. It never writes a no-prompt
+  confirmed in the row. A change the catalog marks as loosening is confirmed only by a pointer click
+  or an accessibility press (VoiceOver, Full Keyboard Access), never Return, Space or another key.
+  Bellhop keeps no copy of a harness setting. It never writes a no-prompt
   mode (Claude `bypassPermissions` or `dontAsk`; Codex `approval_policy` `never`, or
   `default_permissions` at full access), never `approval_policy` `untrusted`, never Codex
   `sandbox_mode` with any value, and never a hook, a provider, a credential, an MCP launch field,

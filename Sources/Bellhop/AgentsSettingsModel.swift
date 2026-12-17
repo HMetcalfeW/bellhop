@@ -38,7 +38,8 @@ enum AgentsAction: Hashable {
     }
 
     /// A row the arrow keys reach. The segments and the question's buttons are reached by the pointer
-    /// and by accessibility (Return and Esc act on the row that asks).
+    /// and by accessibility. Return and Esc act on the row that asks, except that Return and Space never
+    /// confirm a loosening change.
     var isRow: Bool {
         switch self {
         case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle: true
