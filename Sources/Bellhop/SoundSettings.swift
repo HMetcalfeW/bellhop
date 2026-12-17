@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Observation
 
@@ -48,16 +49,18 @@ enum SoundMoment: String, Codable, CaseIterable {
 }
 
 enum SoundAgent {
-    static let buckets = ["claude", "codex", "other"]
+    /// An explicit list, not every descriptor: each bucket is a persisted settings key, so a new
+    /// agent shares "other" until someone adds its bucket on purpose.
+    static let buckets = [AgentID.claude.rawValue, AgentID.codex.rawValue, "other"]
 
     static func bucket(_ agent: String) -> String {
-        agent == "claude" || agent == "codex" ? agent : "other"
+        buckets.dropLast().contains(agent) ? agent : "other"
     }
 
     static func label(_ bucket: String) -> String {
         switch bucket {
-        case "claude": "Claude"
-        case "codex": "Codex"
+        case AgentID.claude.rawValue: AgentDescriptor.claude.shortName
+        case AgentID.codex.rawValue: AgentDescriptor.codex.shortName
         default: "Other agents"
         }
     }
