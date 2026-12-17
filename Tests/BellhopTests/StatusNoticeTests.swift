@@ -38,7 +38,7 @@ import Testing
 
 @Suite struct BundleVersionTests {
     private func bundle(plist: [String: Any]?, raw: String? = nil) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-update-\(UUID().uuidString).app", isDirectory: true)
         let contents = url.appendingPathComponent("Contents", isDirectory: true)
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
@@ -57,7 +57,7 @@ import Testing
     }
 
     @Test func aMissingBundleOrPlistReadsAsNil() throws {
-        #expect(BundleVersion.onDisk(bundleURL: FileManager.default.temporaryDirectory
+        #expect(BundleVersion.onDisk(bundleURL: TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-gone-\(UUID().uuidString).app")) == nil)
         #expect(BundleVersion.onDisk(bundleURL: try bundle(plist: nil)) == nil, "a bundle with no Info.plist")
     }
@@ -203,7 +203,7 @@ private final class Rig {
 
     init() {
         _ = TestEnv.support
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-notice-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-notice-\(UUID().uuidString).json")
         let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, _, completion in completion(0, "") })
         controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: codex,
                                       taskUsage: tempTaskUsage())
@@ -628,7 +628,8 @@ private final class Rig {
     /// A fake `open` that logs one argument per line, and a fake `sleep` that logs a call and, on
     /// the call number in `kill-after`, ends the pid in `kill-target`.
     private func fakes() throws -> Fakes {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bh-relaunch-\(UUID().uuidString)")
+        let root = TestEnv.temporaryDirectory
+        let dir = root.appendingPathComponent("bh-relaunch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let f = Fakes(dir: dir)
         try write("""
@@ -680,17 +681,25 @@ private final class Rig {
         return p.processIdentifier
     }
 
-    /// A live process that is not our child, so ending it leaves no zombie behind.
-    private func livePid() throws -> Int32 {
+    /// A live process that is not our child, so ending it leaves no zombie behind. It blocks reading a
+    /// pipe nobody writes to, so only a kill ends it, and its command line names a path under `dir`,
+    /// which is how the run-level guard finds one that outlives its test.
+    private func livePid(in dir: URL) throws -> Int32 {
+        let pipe = dir.appendingPathComponent("hold")
+        try #require(mkfifo(pipe.path, 0o600) == 0, "mkfifo failed with errno \(errno)")
+        try write("#!/bin/sh\nread _ < '\(pipe.path)'\n", to: "hold.sh", in: dir)
         let p = Process()
         let out = Pipe()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"]
+        p.arguments = ["-c", "\"$0\" >/dev/null 2>&1 </dev/null & echo $!", dir.appendingPathComponent("hold.sh").path]
         p.standardOutput = out
         try p.run()
         p.waitUntilExit()
         let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        // 0 and negative pids address process groups, which a caller's `kill` must never reach.
+        let pid = try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        try #require(pid > 0, "the helper reported pid \(pid)")
+        return pid
     }
 
     @Test func aPathWithSpacesQuotesSemicolonsAndSubstitutionsArrivesAsOneArgumentAndRunsNothing() throws {
@@ -712,7 +721,7 @@ private final class Rig {
 
     @Test func aProcessThatNeverExitsIsWaitedForExactlyTheCapThenTheNewCopyOpens() throws {
         let f = try fakes()
-        let pid = try livePid()
+        let pid = try livePid(in: f.dir)
         defer { kill(pid, SIGKILL) }
         try run(f, bundle: "/Applications/Bellhop.app", pid: pid, polls: 4)
         #expect(lines(f.sleepLog) == ["0", "0", "0", "0"], "four polls, no more")
@@ -721,7 +730,7 @@ private final class Rig {
 
     @Test func aProcessThatExitsDuringTheWaitEndsTheWaitEarly() throws {
         let f = try fakes()
-        let pid = try livePid()
+        let pid = try livePid(in: f.dir)
         defer { kill(pid, SIGKILL) }
         try "\(pid)".write(to: f.killTarget, atomically: true, encoding: .utf8)
         try "2".write(to: f.dir.appendingPathComponent("kill-after"), atomically: true, encoding: .utf8)

@@ -8,7 +8,7 @@ final class GitFixture {
     let base: URL
 
     init() {
-        base = FileManager.default.temporaryDirectory
+        base = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-gitctx-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
     }

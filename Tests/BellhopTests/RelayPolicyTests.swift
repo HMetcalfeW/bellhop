@@ -48,7 +48,7 @@ private func evaluate(
 /// resolved paths with the ones it built.
 private func realTempDirectory() throws -> URL {
     let fm = FileManager.default
-    let base = try #require(ApprovalPolicy.resolvePath(fm.temporaryDirectory.path))
+    let base = try #require(ApprovalPolicy.resolvePath(TestEnv.temporaryDirectory.path))
     let dir = URL(fileURLWithPath: base).appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
@@ -825,7 +825,7 @@ struct ApprovalPathTests {
     @Test("a cwd inside a protected directory on disk is refused after the real resolver runs")
     func protectedCwdOnDisk() throws {
         let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        let base = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: base) }
         let skills = base.appendingPathComponent("a/proj/.agents/skills/example")
         let plain = base.appendingPathComponent("a/proj/docs")
@@ -882,7 +882,7 @@ struct ApprovalPathTests {
     @Test("the real resolver handles a symlink on disk")
     func realResolver() throws {
         let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        let base = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: base) }
         let proj = base.appendingPathComponent("a/b/proj")
         let outside = base.appendingPathComponent("outside")
@@ -905,7 +905,7 @@ struct ApprovalPathTests {
     @Test("the real resolver follows dangling and looping symlinks")
     func realResolverEdges() throws {
         let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        let base = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: base) }
         let proj = base.appendingPathComponent("proj")
         try fm.createDirectory(at: proj, withIntermediateDirectories: true)
@@ -1020,7 +1020,7 @@ struct ApprovalPathTests {
     @Test("on disk: a cwd, a dangling link target and a patch workdir that step out of a symlinked directory are refused")
     func dotDotThroughSymlinkOnDisk() throws {
         let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        let base = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: base) }
         let proj = base.appendingPathComponent("proj")
         let deep = base.appendingPathComponent("real/deep")

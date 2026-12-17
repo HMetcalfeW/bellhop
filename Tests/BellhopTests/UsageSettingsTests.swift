@@ -20,7 +20,7 @@ import Testing
 /// writes to that test's folder, never to this one's.
 private final class FakeStatusLineHook {
     private static let script: URL = {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("bellhop-hook")
         let body = """
@@ -74,64 +74,84 @@ private final class FakeStatusLineHook {
     }
 }
 
+/// The usage throttle's clock: it moves only when a test moves it, so a test, not the machine's load, decides
+/// whether the 60-second window has passed.
+private final class UsageClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = Date(timeIntervalSince1970: 1_800_000_000)
+    func now() -> Date { lock.withLock { current } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
 private func reading(_ used: Double = 40, at seen: Date = Date()) -> UsageReading {
     UsageReading(windows: [LimitWindow(minutes: 300, used: used, reset: nil)!], seenAt: seen)
 }
 
-/// How long a callback may take before the test gives up on it. It only has to catch a callback that
-/// is never made, so it is longer than any stall of a busy runner (a hosted one has held the main queue
-/// for 30 s at a time) and still shorter than the suite's time limit.
-private let hangGuard: TimeInterval = 90
-
-/// Resumes a continuation once, from whichever of the callback and the ceiling comes first.
-private final class Once<T>: @unchecked Sendable {
+/// Resumes a callback's continuation once. A second call is a product bug, and it is reported as an issue
+/// instead of resuming twice, which would crash the whole test process and lose every other result.
+private final class SingleDelivery<Value>: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<T, Never>?
-    init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
+    private var continuation: CheckedContinuation<Value, Never>?
+    private var repeats = 0
+    private var returned = false
 
-    /// Whether this call was the one that resumed it.
-    @discardableResult
-    func finish(_ value: T) -> Bool {
-        lock.lock()
-        let waiting = continuation
-        continuation = nil
-        lock.unlock()
-        waiting?.resume(returning: value)
-        return waiting != nil
+    private enum Outcome { case first(CheckedContinuation<Value, Never>), early, late }
+
+    init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
+
+    func deliver(_ value: Value) {
+        let outcome = lock.withLock { () -> Outcome in
+            if let continuation { self.continuation = nil; return .first(continuation) }
+            repeats += 1
+            return returned ? .late : .early
+        }
+        switch outcome {
+        case .first(let continuation): continuation.resume(returning: value)
+        case .early: break  // reported by `finish()`, in the test's own task
+        case .late: Issue.record("the completion was called more than once")
+        }
+    }
+
+    /// Called by the waiting test after it resumed: reports a repeat that came before that.
+    func finish() {
+        let early = lock.withLock { () -> Int in returned = true; return repeats }
+        if early > 0 { Issue.record("the completion was called more than once") }
     }
 }
 
-/// The answer a callback-style call gives. If none comes within `hangGuard` the test records a failure
-/// and goes on with `fallback`, so a callback that is never made fails one test and cannot hang the run.
-private func answer<T>(_ what: String, fallback: T, _ start: (@escaping @Sendable (T) -> Void) -> Void) async -> T {
-    await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
-        let once = Once(continuation)
-        start { once.finish($0) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + hangGuard) {
-            if once.finish(fallback) { Issue.record("no answer from \(what) within \(Int(hangGuard)) s") }
-        }
+/// The answer a callback-style call gives. It waits on the callback alone: a time bound would count
+/// the time the test spent queued behind other suites.
+private func answer<T>(_ start: (@escaping @Sendable (T) -> Void) -> Void) async -> T {
+    var delivery: SingleDelivery<T>?
+    let value: T = await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+        let once = SingleDelivery(continuation)
+        delivery = once
+        start { once.deliver($0) }
     }
+    delivery?.finish()
+    return value
 }
 
 private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsage.ClaudeStatus, succeeded: Bool) {
-    await answer("the status line change", fallback: (status: .unavailable, succeeded: false)) { done in
+    await answer { done in
         usage.setClaudeStatusLine(install: install) { done(($0, $1)) }
     }
 }
 
 private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.ClaudeStatus {
-    await answer("the status line read", fallback: .unavailable) { done in
+    await answer { done in
         usage.refreshClaudeStatus(force: force) { done($0) }
     }
 }
 
 // MARK: - The switch's work: install, remove, fail
 
-@MainActor @Suite(.serialized, .timeLimit(.minutes(2))) struct UsageHookProcessTests {
+@MainActor @Suite(.serialized) struct UsageHookProcessTests {
     init() { _ = TestEnv.support }
 
-    private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil) -> TaskUsage {
-        TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: status)
+    private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil,
+                       clock: UsageClock = UsageClock()) -> TaskUsage {
+        TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: status, clock: clock.now)
     }
 
     @Test func switchingOnInstallsTheStatusLineAndShowsClaude() async {
@@ -189,7 +209,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let fake = FakeStatusLineHook.using(state: "absent")
         let usage = usage(fake, status: .absent)
         var ignored = false
-        let succeeded = await answer("the status line change", fallback: false) { done in
+        let succeeded = await answer { done in
             usage.setClaudeStatusLine(install: true) { done($1) }
             #expect(usage.changingClaude)
             usage.setClaudeStatusLine(install: false) { _, _ in ignored = true }
@@ -200,7 +220,8 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     @Test func aForcedReadReportsTheStatusAndAnUnforcedOneWithinAMinuteIsThrottled() async {
         let fake = FakeStatusLineHook.using(state: "installed")
-        let usage = usage(fake)
+        let clock = UsageClock()
+        let usage = usage(fake, clock: clock)
         let first = await read(usage)
         #expect(first == .installed && usage.claudeStatus == .installed)
         var asked = false
@@ -209,6 +230,36 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let forced = await read(usage)
         #expect(forced == .absent && !asked, "the throttled call never started")
         #expect(fake.calls == ["statusline-status", "statusline-status"])
+    }
+
+    @Test func anUnforcedReadIsRefusedInsideTheWindowAndAdmittedOnceItHasPassed() async {
+        let fake = FakeStatusLineHook.using(state: "installed")
+        let clock = UsageClock()
+        let usage = usage(fake, clock: clock)
+        _ = await read(usage)
+        clock.advance(59)
+        var refused = true
+        usage.refreshClaudeStatus { _ in refused = false }
+        clock.advance(1)
+        fake.state = "absent"
+        let admitted = await read(usage, force: false)
+        #expect(admitted == .absent, "the read after the window ran")
+        #expect(refused, "the read inside the window never started")
+        #expect(fake.calls == ["statusline-status", "statusline-status"])
+    }
+
+    @Test func aFinishedChangeOpensTheWindowAtTheClockNotBefore() async {
+        let fake = FakeStatusLineHook.using(state: "absent")
+        let clock = UsageClock()
+        let usage = usage(fake, status: .absent, clock: clock)
+        _ = await change(usage, install: true)
+        clock.advance(59)
+        var refused = true
+        usage.refreshClaudeStatus { _ in refused = false }
+        clock.advance(1)
+        let admitted = await read(usage, force: false)
+        #expect(admitted == .installed && refused)
+        #expect(fake.calls == ["statusline-install", "statusline-status", "statusline-status"])
     }
 
     @Test func claudeIsOnForAnInstallThatAlreadyHasTheStatusLine() async {
@@ -490,13 +541,14 @@ extension UsageHookProcessTests {
         let controller: IslandController
         let fake: FakeStatusLineHook
         let usage: TaskUsage
+        let clock = UsageClock()
         let prefs = Prefs_()
         var model: SettingsModel { controller.settingsModel! }
 
         init(state: String, codexStored: Bool = true, cached: TaskUsage.ClaudeStatus? = nil, openSettings: Bool = true) {
             _ = TestEnv.support
             fake = FakeStatusLineHook.using(state: state)
-            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached)
+            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached, clock: clock.now)
             prefs.codex = codexStored
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: usage)
@@ -522,14 +574,13 @@ extension UsageHookProcessTests {
         }
     }
 
-    /// Hook processes answer on the main queue; waits on the state, with a ceiling only so a hang fails.
+    /// Hook processes answer on the main queue. True once the state holds, false only when cancelled.
     private func eventually(_ done: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(hangGuard)
-        while Date() < end {
-            if done() { return true }
+        while !done() {
+            if Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        return done()
+        return true
     }
 
     @Test func openingSettingsReadsTheRealStatusAndTheStoredCodexChoice() async {

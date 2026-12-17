@@ -47,7 +47,7 @@ private func root(_ key: String, _ title: String, _ url: URL) -> ToneRoot {
     @Test func missingAndEmptyRootsAreAbsent() {
         let empty = soundToneRoot([])
         let full = soundToneRoot(["A.aiff"])
-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("no-such-\(UUID().uuidString)")
+        let missing = TestEnv.temporaryDirectory.appendingPathComponent("no-such-\(UUID().uuidString)")
         let file = soundToneRoot(["f.aiff"]).appendingPathComponent("f.aiff")   // a file, not a folder
         let lib = SoundLibrary(roots: [root("a", "A", missing), root("b", "B", empty),
                                        root("c", "C", full), root("d", "D", file)])

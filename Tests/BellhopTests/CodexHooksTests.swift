@@ -19,7 +19,7 @@ final class FakeHookRunner {
 }
 
 private func hooksFile(_ contents: String?) -> URL {
-    let dir = FileManager.default.temporaryDirectory
+    let dir = TestEnv.temporaryDirectory
         .appendingPathComponent("bellhop-codexhooks-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let url = dir.appendingPathComponent("hooks.json")

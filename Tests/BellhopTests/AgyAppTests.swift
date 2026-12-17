@@ -28,7 +28,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         init() {
             _ = TestEnv.support
             let codex = CodexHooks(binary: "/x/bellhop-hook",
-                                   hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+                                   hooksURL: { TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
                                    runner: { _, _, completion in completion(1, "") })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: codex,

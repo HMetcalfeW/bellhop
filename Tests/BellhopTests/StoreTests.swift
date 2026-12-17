@@ -122,7 +122,7 @@ import Testing
     // MARK: spool / prune, always against the temp support dir
 
     @Test func pathsAreRedirected() {
-        #expect(Paths.support.path.hasPrefix(FileManager.default.temporaryDirectory.path)
+        #expect(Paths.support.path.hasPrefix(TestEnv.temporaryDirectory.path)
                 || Paths.support.path.contains("bellhop-tests-"))
         #expect(!Paths.support.path.contains("Library/Application Support"))
     }
@@ -345,7 +345,7 @@ import Testing
 
 @Suite struct GitTests {
     @Test func branchFromHeadFile() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("git-\(UUID().uuidString)")
+        let root = TestEnv.temporaryDirectory.appendingPathComponent("git-\(UUID().uuidString)")
         let sub = root.appendingPathComponent("a/b")
         try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: true)
