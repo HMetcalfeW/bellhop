@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in Bellhop does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For a security problem, do not file it here: use
+        [Report a vulnerability](https://github.com/HMetcalfeW/bellhop/security/advisories/new).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you saw. Screenshots help; remove anything private.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Bellhop version
+      description: Shown in Settings, About.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac model
+      description: For example, macOS 26.1 on a MacBook Pro with a notch.
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Agent
+      options:
+        - Claude Code
+        - Codex
+        - Both
+        - Not agent related
+    validations:
+      required: true
+  - type: input
+    id: install
+    attributes:
+      label: How you installed Bellhop
+      description: Homebrew, a release ZIP or a source build.
+    validations:
+      required: false

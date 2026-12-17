@@ -533,7 +533,8 @@ import Testing
         private var pending: [() -> Void] = []
         var count: Int { pending.count }
         func add(_ task: @escaping () -> Void) { pending.append(task) }
-        func drain() { while !pending.isEmpty { pending.removeFirst()() } }
+        func runFirst() { pending.removeFirst()() }
+        func drain() { while !pending.isEmpty { runFirst() } }
     }
 
     private func spawnedRollout(_ home: URL, _ worker: String) throws -> URL {
@@ -602,7 +603,7 @@ import Testing
         send("PermissionRequest", 1, ["transcript_path": file.path, "tool_name": "Bash", "tool_use_id": "b",
                                       "tool_input": ["command": "make"]])
         try #require(deadlines.count == 1)
-        deadlines.drain()
+        deadlines.runFirst()
         // Held while the read is stalled: the root is not changed by another thread's event.
         #expect(store.sessions["root"]?.attention == nil)
         send("PreToolUse", 2, ["tool_name": "Read", "tool_use_id": "root-read",
@@ -615,5 +616,10 @@ import Testing
         #expect(store.sessions["root"]?.attention?.detail == "make")
         #expect(store.sessions["root"]?.waitingSubagentIDs.count == 1)
         #expect(store.sessions["root"]?.tool?.name == "Read")
+
+        // The give-up deadline after a landed read changes nothing.
+        deadlines.drain()
+        #expect(store.sessions["root"]?.attention?.detail == "make")
+        #expect(store.sessions["root"]?.waitingSubagentIDs.count == 1)
     }
 }

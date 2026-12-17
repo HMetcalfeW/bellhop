@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 /// One row of the New Task model list.
@@ -80,8 +81,6 @@ enum ClaudeModelCatalog {
         let offersCustom: Bool          // false under an allow-list
     }
 
-    static let aliases = ["opus", "sonnet", "haiku", "fable"]
-
     /// Every value `claude --effort` lists (`claude --help`, 2.1.339).
     static let allEfforts = ["low", "medium", "high", "xhigh", "max"]
 
@@ -100,10 +99,10 @@ enum ClaudeModelCatalog {
         }
         if let available = settings.available {
             let entries = Set(available.map(normalize))
-            for alias in aliases where entries.contains(alias) { add(alias) }
-            for entry in available where !aliases.contains(normalize(entry)) { add(entry) }
+            for alias in ClaudeModelAliases.aliases where entries.contains(alias) { add(alias) }
+            for entry in available where !ClaudeModelAliases.aliases.contains(normalize(entry)) { add(entry) }
         } else {
-            aliases.forEach(add)
+            ClaudeModelAliases.aliases.forEach(add)
         }
         if let custom, allowsCustom(custom, settings: settings) { add(custom) }
         return Options(models: models, offersCustom: settings.available == nil)
@@ -160,25 +159,17 @@ enum ClaudeModelCatalog {
         return s
     }
 
-    /// The alias itself, or the family of a `claude-<family>-…` ID.
-    private static func family(_ normalized: String) -> String? {
-        if aliases.contains(normalized) { return normalized }
-        let parts = normalized.split(separator: "-")
-        guard parts.count >= 3, parts[0] == "claude", aliases.contains(String(parts[1])) else { return nil }
-        return String(parts[1])
-    }
-
     /// Deny wins over allow. Denying any model of a family hides the alias, because Bellhop cannot
     /// know which version the alias resolves to.
     private static func isDenied(_ id: String, _ settings: ClaudeModelSettings) -> Bool {
         let target = normalize(id)
-        let targetFamily = family(target)
-        let isAlias = aliases.contains(target)
+        let targetFamily = ClaudeModelAliases.family(of: target)
+        let isAlias = ClaudeModelAliases.aliases.contains(target)
         return settings.denied.contains { entry in
             let denied = normalize(entry)
             if denied == target { return true }
             if let targetFamily, denied == targetFamily { return true }
-            return isAlias && family(denied) == target
+            return isAlias && ClaudeModelAliases.family(of: denied) == target
         }
     }
 

@@ -102,6 +102,7 @@ extension SettingsModel {
         case .general: return "General"
         case .waitingShortcut: return "Jump shortcut"
         case .about: return "About"
+        case .agents(let page): return agents.title(for: page)
         }
     }
 
@@ -114,6 +115,12 @@ extension SettingsModel {
             if library.showsPlaylists { return .librarySongs }
         }
         return .back
+    }
+
+    /// The Agents row a key moved to, for the page's list to scroll into view; nil for the pointer and on every other page.
+    var agentsReveal: AgentsAction? {
+        guard case .agents(let action)? = reveal else { return nil }
+        return action
     }
 
     /// The segmented control sits above the picker's lists, but not above Playlists or a playlist.
@@ -176,6 +183,7 @@ private struct SettingsContent: View {
         case .about: "about"
         case .picker: "picker"
         case .clip: "clip"
+        case .agents(let page): "agents-\(page.key)"
         }
     }
 
@@ -208,6 +216,21 @@ private struct SettingsContent: View {
         case .general: SettingsGeneralPage(model: model, ui: ui)
         case .waitingShortcut: SettingsWaitingShortcutPage(model: model, ui: ui)
         case .about: SettingsAboutPage(model: model, ui: ui)
+        case .agents(let page):
+            AgentsSettingsView(model: model.agents, ui: ui, route: page, targets: AgentsTargets { .settings(.agents($0)) },
+                               reveal: model.agentsReveal, scrollsToEnd: model.agentsScroll.toEnd,
+                               snapshotOffset: model.agentsScroll.offset)
+        }
+    }
+}
+
+private extension AgentsRoute {
+    /// One key per kind of page, so a move between two lists is not a page change.
+    var key: String {
+        switch self {
+        case .home: "home"
+        case .folder: "folder"
+        case .list: "list"
         }
     }
 }

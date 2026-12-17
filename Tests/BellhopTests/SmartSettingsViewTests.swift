@@ -170,15 +170,15 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(model(state(), route: .smartSent).keyRows.isEmpty)
     }
 
-    @Test func theSmartPagesShareOneHeightAndTheRootGrewByOneRow() {
+    @Test func theSmartPagesShareOneHeightAndTheRootHoldsSevenRows() {
         for route in [SettingsRoute.smart, .smartModel, .smartSent] {
             #expect(SettingsLayout.height(for: route) == 384, "\(route)")
         }
-        #expect(SettingsLayout.height(for: .root) == 296)
+        #expect(SettingsLayout.height(for: .root) == 336)
     }
 
     @Test func theRootRowCarriesTheServicesLineAndItsDot() {
-        func row(_ line: SmartLine) -> RootRow { SystemRows.rootRows(.healthy, smart: line)[3] }
+        func row(_ line: SmartLine) -> RootRow { SystemRows.rootRows(.healthy, smart: line)[4] }
         #expect(row(SmartLine("Off")).value == "Off" && row(SmartLine("Off")).dot == nil)
         #expect(row(SmartLine("Needs an API key", .warning)).dot == .amber)
         #expect(row(SmartLine("Key rejected", .error)).dot == .red)
@@ -314,8 +314,8 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
     @Test func theRootsSmartTileIsPurpleAndItsRejectedKeyAddsOneDot() async throws {
         let ear = ear
         let ready = try render(SmartSettingsDemoState.rootReady.makeModel())
-        #expect(ready.isColour(ear + 22, notch.height + 164, "BF5AF2", tolerance: 3), "Smart Titles is purple")
-        let tiles = [16, 56, 112, 152].map { CGRect(x: ear + 20, y: notch.height + CGFloat($0), width: 24, height: 24) }
+        #expect(ready.isColour(ear + 22, notch.height + 204, "BF5AF2", tolerance: 3), "Smart Titles is purple")
+        let tiles = [16, 56, 112, 152, 192].map { CGRect(x: ear + 20, y: notch.height + CGFloat($0), width: 24, height: 24) }
         let rejected = try render(SmartSettingsDemoState.rootRejected.makeModel())
         let extra = await rejected.scan { shot in
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
@@ -323,7 +323,7 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         }
         let xs = extra.map(\.x), ys = extra.map(\.y)
         #expect(!extra.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one dot")
-        #expect(abs(ys.min()! - (notch.height + 164)) < 6, "on the Smart Titles row")
+        #expect(abs(ys.min()! - (notch.height + 204)) < 6, "on the Smart Titles row")
         #expect(xs.min()! > ear + 300, "beside the value")
     }
 

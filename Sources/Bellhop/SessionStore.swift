@@ -167,6 +167,22 @@ final class SessionStore {
     private struct QueuedCodexEvent {
         let envelope: [String: Any]
         let source: EnvelopeSource
+
+        /// Raises a prompt the user has to answer, so it must never be silently dropped.
+        var carriesAttention: Bool {
+            guard let fields = envelope["event"] as? [String: Any] else { return false }
+            switch fields["hook_event_name"] as? String {
+            case "PermissionRequest":
+                return true
+            case "PreToolUse":
+                return AgentSession.blockingAttention(fields["tool_name"] as? String ?? "",
+                                                      fields["tool_input"] as? [String: Any] ?? [:]) != nil
+            case "Notification":
+                return ["permission_prompt", "elicitation_dialog"].contains(fields["notification_type"] as? String ?? "")
+            default:
+                return false
+            }
+        }
     }
 
     private enum EnvelopeSource {
@@ -183,12 +199,21 @@ final class SessionStore {
         // Nil after fallback. Own-ID activity is then recorded on the provisional worker.
         var pending: [QueuedCodexEvent]?
         /// Worker events that arrived after the fallback and could not be placed without the read.
-        /// They are applied when the read lands; the oldest go first when the list is full.
+        /// They are applied when the read lands, or by path alone once the read is given up on.
         var deferred: [QueuedCodexEvent] = []
+        /// The read was given up on: later events no longer wait for it.
+        var released = false
 
-        mutating func hold(_ event: QueuedCodexEvent) {
-            if deferred.count == Self.eventLimit { deferred.removeFirst() }
+        /// Holds `event`. When the list is full, activity goes first; a prompt is never dropped, so the
+        /// oldest one is returned for the caller to show now.
+        mutating func hold(_ event: QueuedCodexEvent) -> QueuedCodexEvent? {
             deferred.append(event)
+            guard deferred.count > Self.eventLimit else { return nil }
+            if let index = deferred.firstIndex(where: { !$0.carriesAttention }) {
+                deferred.remove(at: index)
+                return nil
+            }
+            return deferred.removeFirst()
         }
     }
 
@@ -265,6 +290,10 @@ final class SessionStore {
         guard AgentSession.agentID(event) == nil, let path = CodexRollout.transcriptPath(in: event),
               let impliedID = CodexRollout.rolloutThreadID(path) else {
             applyProvisionalCodexEvent(incoming, id: id)
+            return
+        }
+        if isCodexMainThread(event, of: id) {
+            applyEnvelope(envelope, source: source, mainThread: true)
             return
         }
         let ownID = impliedID.caseInsensitiveCompare(id) == .orderedSame
@@ -345,14 +374,25 @@ final class SessionStore {
             applyProvisionalCodexEvent(event, id: id, beginOwnID: ownID)
             return
         }
-        // Another host's worker never ends this one. A main thread under another UUID (a resumed or
-        // forked thread) is this session's own, so its end and interrupt apply.
-        if !mainThread, CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id) { return }
+        // A main thread under another UUID (a resumed or forked thread) is this session's own, so its
+        // end and interrupt apply, and it keeps its path as its thread.
+        if mainThread {
+            applyEnvelope(event.envelope, source: event.source, mainThread: true)
+            return
+        }
+        // Another host's worker never ends this one.
+        if CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id) { return }
         fields["transcript_path"] = nil
         fields["agent_transcript_path"] = nil
         var envelope = event.envelope
         envelope["event"] = fields
         applyEnvelope(envelope, source: event.source)
+    }
+
+    /// The event comes from a rollout already read as this session's main thread.
+    private func isCodexMainThread(_ event: [String: Any], of id: String) -> Bool {
+        guard AgentSession.agentID(event) == nil, let path = CodexRollout.transcriptPath(in: event) else { return false }
+        return sessions[id]?.isCodexMainThread(path) == true
     }
 
     /// The read landed after the fallback: place the worker events held back meanwhile. Events from
@@ -387,16 +427,40 @@ final class SessionStore {
         }
     }
 
+    /// The read is still stalled a deadline after the first event was held: place what waited by its
+    /// path, so a worker's prompt is shown rather than lost.
+    private func releaseHeldCodexEvents(_ id: String, token: UUID) {
+        defer { finishSpoolReplayIfReady() }
+        guard let batch = codexRolloutBatches[id], batch.token == token, batch.pending == nil, !batch.released else { return }
+        codexRolloutBatches[id]?.released = true
+        codexRolloutBatches[id]?.deferred = []
+        for event in batch.deferred { applyEnvelope(event.envelope, source: event.source) }
+    }
+
     private func applyProvisionalCodexEvent(_ event: QueuedCodexEvent, id: String, beginOwnID: Bool = false,
                                             fallbackToken: UUID? = nil) {
         let rolloutUnclassified = fallbackToken != nil
         let provisionalRoot = rolloutUnclassified && codexRolloutBatches[id]?.ownID == true
-        if let fallbackToken, codexRolloutBatches[id]?.token == fallbackToken,
+        if let fields = event.envelope["event"] as? [String: Any], isCodexMainThread(fields, of: id) {
+            applyEnvelope(event.envelope, source: event.source, mainThread: true)
+            return
+        }
+        if let fallbackToken, let batch = codexRolloutBatches[id], batch.token == fallbackToken,
            let fields = event.envelope["event"] as? [String: Any], AgentSession.agentID(fields) == nil,
            !codexSubagents.knows(id), codexProvisionalWorkers[id]?.detached != true,
            CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id, lookupPending: true) {
-            // Another thread's event, unplaceable until the read lands (and dropped if it never does).
-            codexRolloutBatches[id]?.hold(event)
+            // Another thread's event, unplaceable until the read lands. Once the read is given up on,
+            // the path alone places it.
+            if batch.released {
+                applyEnvelope(event.envelope, source: event.source)
+                return
+            }
+            if batch.deferred.isEmpty {
+                scheduleRolloutFallback { [weak self] in self?.releaseHeldCodexEvents(id, token: fallbackToken) }
+            }
+            if let overflow = codexRolloutBatches[id]?.hold(event) {
+                applyEnvelope(overflow.envelope, source: overflow.source)
+            }
             return
         }
         guard beginOwnID || codexProvisionalWorkers[id] != nil else {
@@ -509,7 +573,7 @@ final class SessionStore {
 
     private func applyEnvelope(_ envelope: [String: Any], source: EnvelopeSource,
                                inferred: CodexRollout.SubagentMeta? = nil, rolloutUnclassified: Bool = false,
-                               provisionalRoot: Bool = false,
+                               provisionalRoot: Bool = false, mainThread: Bool = false,
                                at time: Date? = nil) {
         defer {
             if receiptArrived {
@@ -525,6 +589,10 @@ final class SessionStore {
         let ts = time ?? Self.envelopeTime(envelope)
         let workerRun = replay ? CodexWorkerRun.snapshot(in: envelope) : nil
         let provider = envelope["agent"] as? String ?? "claude"
+        let mainThreadPath = mainThread ? CodexRollout.transcriptPath(in: ev) : nil
+        if let mainThreadPath, sessions[id]?.isCodexMainThread(mainThreadPath) == false {
+            sessions[id]?.noteCodexMainThread(mainThreadPath)
+        }
         if replay {
             let root = inferred?.rootID ?? workerRun?.sessionHint ?? id
             guard ts > (liveEndsDuringSpoolRecovery[provider]?[root] ?? .distantPast),
@@ -547,7 +615,8 @@ final class SessionStore {
                 }
                 return
             }
-            if CodexRollout.blocksUnclassifiedRootEvent(ev, sessionID: id, lookupPending: rolloutUnclassified) { return }
+            if mainThreadPath == nil,
+               CodexRollout.blocksUnclassifiedRootEvent(ev, sessionID: id, lookupPending: rolloutUnclassified) { return }
         }
 
         if let ended = endedSessions[id], ts < ended.at { return }
@@ -593,6 +662,7 @@ final class SessionStore {
         let isNew = sessions[id] == nil
         let advancedCodexCutoff = advanceCodexCutoffs(envelope, id: id)
         var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        if let mainThreadPath { s.noteCodexMainThread(mainThreadPath) }
         let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
         if ts < s.updatedAt {
             let old = s.phase

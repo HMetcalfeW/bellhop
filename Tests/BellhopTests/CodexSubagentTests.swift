@@ -1048,11 +1048,13 @@ import Testing
         rootPrompt(65)
         #expect(h.store.sessions["root"]?.lastPrompt == "prompt 65")
         #expect(work.count == 1)
-        #expect(deadlines.count == 1)
+        // The read's own deadline and the held event's.
+        #expect(deadlines.count == 2)
 
-        deadlines.drain()
+        deadlines.runFirst()
         work.drain()
         deliveries.drain()
+        deadlines.drain()
         // The worker's event, held while its read was stalled, lands with the read.
         #expect(h.store.hookReceiptRevision(for: .codex) == 66)
         #expect(h.tree.map(\.id) == [id])
@@ -2221,6 +2223,229 @@ import Testing
         default:
             #expect(h.store.sessions["root"] != nil)
             #expect(h.store.sessions["root"]?.basePhase == .working)
+        }
+    }
+
+    @Test(arguments: ["Read", "Bash"])
+    func aResumedMainThreadsNextToolClearsItsAnsweredPermission(_ nextTool: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let thread = "01a24dd4-cccc-7e70-9908-b12799ef1a07"
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(thread, parent: nil)
+        try h.rollout(worker, parent: "root", root: "root")
+        var lookedUp: [String?] = []
+        h.store.titleLookup = { _, _, path in
+            lookedUp.append(path)
+            return nil
+        }
+        let main = h.file(thread).path
+        h.event("SessionStart", "root", 0)
+        h.event("UserPromptSubmit", "root", 1, extra: ["transcript_path": main, "prompt": "resumed"])
+        #expect(lookedUp.last == main)
+        h.event("PermissionRequest", "root", 2, extra: ["transcript_path": main, "tool_name": "Bash",
+                                                        "tool_input": ["command": "make"]])
+        #expect(h.store.sessions["root"]?.attention?.title == "Allow Bash?")
+
+        // Another thread moving on proves nothing about the root's request.
+        h.event("PreToolUse", "root", 3, extra: ["transcript_path": h.file(worker).path, "tool_name": "Read",
+                                                 "tool_use_id": "w", "tool_input": ["file_path": "/w"]])
+        #expect(h.store.sessions["root"]?.attention?.title == "Allow Bash?")
+        #expect(h.store.sessions["root"]?.attentionFrom == nil)
+
+        let input: [String: Any] = nextTool == "Read" ? ["file_path": "/notes"] : ["command": "ls"]
+        h.event("PreToolUse", "root", 4, extra: ["transcript_path": main, "tool_name": nextTool,
+                                                 "tool_use_id": "next", "tool_input": input])
+        #expect(h.store.sessions["root"]?.attention == nil)
+        #expect(h.store.sessions["root"]?.phase == .working)
+        #expect(h.store.sessions["root"]?.tool?.name == nextTool)
+        #expect(h.tree.map(\.id) == [worker])
+    }
+
+    @Test func aMainThreadIsReadOnceAndNeverHeldBehindAStalledWorkerRead() throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let thread = "01a24dd4-cccc-7e70-9908-b12799ef1a07"
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(thread, parent: nil)
+        try h.rollout(worker, parent: "root", root: "root")
+        let main = h.file(thread).path
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+
+        h.event("UserPromptSubmit", "root", 1, extra: ["transcript_path": main, "prompt": "resumed"])
+        #expect(deadlines.count == 1)
+        work.drain()
+        deliveries.drain()
+        deadlines.drain()
+        #expect(h.store.sessions["root"]?.lastPrompt == "resumed")
+
+        h.event("PreToolUse", "root", 2, extra: ["transcript_path": main, "tool_name": "Read", "tool_use_id": "r",
+                                                 "tool_input": ["file_path": "/notes"]])
+        #expect(deadlines.count == 0)
+        #expect(h.store.sessions["root"]?.tool?.name == "Read")
+        work.drain()
+        deliveries.drain()
+
+        h.event("PermissionRequest", "root", 3, extra: ["transcript_path": h.file(worker).path, "tool_name": "Bash",
+                                                        "tool_use_id": "w", "tool_input": ["command": "test"]])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        #expect(h.store.sessions["root"]?.attention == nil)
+        h.event("PermissionRequest", "root", 4, extra: ["transcript_path": main, "tool_name": "Bash",
+                                                        "tool_input": ["command": "make"]])
+        #expect(h.store.sessions["root"]?.attention?.title == "Allow Bash?")
+        #expect(h.store.sessions["root"]?.attention?.detail == "make")
+        #expect(h.store.sessions["root"]?.attentionFrom == nil)
+
+        work.drain()
+        deliveries.drain()
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs == [worker])
+        #expect(h.tree.map(\.id) == [worker])
+    }
+
+    @Test func aFullHoldDropsWorkerActivityBeforeAnApproval() throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: "root", root: "root")
+        let path = h.file(worker).path
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+
+        h.event("PermissionRequest", "root", 1, extra: ["transcript_path": path, "tool_name": "Bash",
+                                                        "tool_use_id": "w", "tool_input": ["command": "make"]])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        for index in 0...64 {
+            h.event("PostToolUse", "root", 2 + Double(index) / 100,
+                    extra: ["transcript_path": path, "tool_name": "Read", "tool_use_id": "r\(index)",
+                            "tool_input": ["file_path": "/f\(index)"]])
+        }
+        #expect(h.store.sessions["root"]?.attention == nil)
+        work.drain()
+        deliveries.drain()
+        #expect(h.store.sessions["root"]?.attention?.detail == "make")
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs == [worker])
+    }
+
+    @Test func aHoldFullOfApprovalsShowsTheOldestInsteadOfDroppingIt() throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: "root", root: "root")
+        let path = h.file(worker).path
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+
+        func ask(_ index: Int) {
+            h.event("PermissionRequest", "root", 1 + Double(index) / 100,
+                    extra: ["transcript_path": path, "tool_name": "Bash", "tool_use_id": "w\(index)",
+                            "tool_input": ["command": "step \(index)"]])
+        }
+        ask(0)
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        for index in 1..<64 { ask(index) }
+        #expect(h.store.sessions["root"]?.attention == nil)
+        ask(64)
+        #expect(h.store.sessions["root"]?.attention?.detail == "step 0")
+
+        work.drain()
+        deliveries.drain()
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs == [worker])
+        #expect(h.tree.map(\.id) == [worker])
+        h.event("PostToolUse", "root", 3, extra: ["transcript_path": path, "tool_name": "Bash", "tool_use_id": "w0",
+                                                  "tool_input": ["command": "step 0"]])
+        #expect(h.store.sessions["root"]?.attention?.detail != "step 0")
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs == [worker])
+    }
+
+    @Test(arguments: [false, true])
+    func aHeldApprovalShowsWhenTheReadNeverLands(readable: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        if readable { try h.rollout(worker, parent: "root", root: "root") }
+        let path = h.file(worker).path
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+
+        h.event("PermissionRequest", "root", 1, extra: ["transcript_path": path, "tool_name": "Bash",
+                                                        "tool_use_id": "w", "tool_input": ["command": "make"]])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        #expect(h.store.sessions["root"]?.attention == nil)
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        #expect(h.store.sessions["root"]?.attention?.detail == "make")
+        #expect(h.store.sessions["root"]?.attentionFrom != nil)
+        #expect(h.store.sessions["root"]?.basePhase == .idle)
+
+        work.drain()
+        deliveries.drain()
+        #expect(h.store.sessions["root"]?.attention?.detail == "make")
+        #expect(h.store.sessions["root"]?.waitingSubagentIDs.count == 1)
+        #expect(deadlines.count == 0)
+    }
+
+    @Test(arguments: ["Stop", "UserPromptSubmit", "Interrupt", "StopFailure"])
+    func aHeldPathOnlyApprovalLandsAsIfItHadNotWaited(_ boundary: String) throws {
+        enum Landing: CaseIterable { case inOrder, afterStalledRead, atFinalTimeout }
+        func outcome(_ landing: Landing) throws -> (String?, Phase?, Int) {
+            let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+            let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                    scheduleRolloutFallback: deadlines.add))
+            defer { h.clean() }
+            let path = h.file("20202020-2020-2020-2020-202020202020").path
+            h.event("SessionStart", "root", 0)
+            h.event("UserPromptSubmit", "root", 1, extra: ["prompt": "go"])
+            work.drain()
+            deliveries.drain()
+            h.event("PermissionRequest", "root", 2, extra: ["transcript_path": path, "tool_name": "Bash",
+                                                            "tool_use_id": "w", "tool_input": ["command": "make"]])
+            if landing == .inOrder {
+                work.drain()
+                deliveries.drain()
+            } else {
+                try #require(deadlines.count == 1)
+                deadlines.runFirst()
+            }
+            h.event(boundary, "root", 3, extra: boundary == "UserPromptSubmit" ? ["prompt": "next"] : [:])
+            if landing == .atFinalTimeout {
+                try #require(deadlines.count == 1)
+                deadlines.runFirst()
+            }
+            work.drain()
+            deliveries.drain()
+            let row = h.store.sessions["root"]
+            return (row?.attention?.detail, row?.phase, row?.waitingSubagentIDs.count ?? 0)
+        }
+        // A path-only worker's prompt is its own thread's: the root's Stop or next prompt leaves it, and
+        // only a failed or interrupted turn ends it.
+        let ends = boundary == "Interrupt" || boundary == "StopFailure"
+        let expected = try outcome(.inOrder)
+        #expect(expected.0 == (ends ? nil : "make"))
+        #expect(expected.2 == (ends ? 0 : 1))
+        for landing in [Landing.afterStalledRead, .atFinalTimeout] {
+            let actual = try outcome(landing)
+            #expect(actual.0 == expected.0, "\(landing)")
+            #expect(actual.2 == expected.2, "\(landing)")
+            // The ended turn's cutoff drops the late worker event whole, so no worker row keeps the session
+            // working; in order the row came first and stays until it expires.
+            #expect(actual.1 == (ends ? (boundary == "Interrupt" ? .yourTurn : .error) : expected.1), "\(landing)")
         }
     }
 

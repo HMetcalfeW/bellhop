@@ -214,6 +214,8 @@ struct AgentSession: Identifiable, Equatable {
     var possiblyStaleDetachedApproval = false
     /// Codex worker threads that have sent a tool event or SessionStart in this session.
     private var seenWorkerThreads: Set<String> = []
+    /// Rollouts named for another UUID whose header showed this session's own main thread (a resume or fork).
+    private var codexMainThreads: Set<String> = []
 
     var attention: Attention? {
         get { pendingAttention.last?.attention ?? codexSubagentRequest?.attention }
@@ -928,8 +930,18 @@ extension AgentSession {
         guard let path = codexThread(event) else { return nil }
         let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
         guard name.count > 36, UUID(uuidString: String(name.suffix(36))) != nil,
-              !name.lowercased().hasSuffix("-" + id.lowercased()) else { return nil }
+              !name.lowercased().hasSuffix("-" + id.lowercased()), !codexMainThreads.contains(path) else { return nil }
         return path
+    }
+
+    /// The rollout at `path` is this session's main thread: its events keep the path as their thread but
+    /// are never a worker's.
+    mutating func noteCodexMainThread(_ path: String) {
+        codexMainThreads.insert(path)
+    }
+
+    func isCodexMainThread(_ path: String) -> Bool {
+        codexMainThreads.contains(path)
     }
 
     private var isCodexSession: Bool { agent == CodexHistory.agent }
