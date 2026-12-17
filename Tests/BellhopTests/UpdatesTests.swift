@@ -150,7 +150,7 @@ final class ReplyLog {
     // MARK: Updates.live
 
     private func fixtureApp(_ plist: [String: Any]) throws -> Bundle {
-        let app = FileManager.default.temporaryDirectory
+        let app = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-updates-\(UUID().uuidString).app", isDirectory: true)
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)

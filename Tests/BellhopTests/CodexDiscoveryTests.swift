@@ -199,7 +199,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
     }
 
     @Test func anUnreadableDatabaseIsSkippedSafely() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-codex-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-codex-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let junk = dir.appendingPathComponent("state_5.sqlite")
         try Data("this is not a database".utf8).write(to: junk)

@@ -406,7 +406,7 @@ expect fail "'Generated with' line in a doc" "$(fresh_repo b4)" docs/notes.md "$
 expect fail "'Generated with' line in a script" "$(fresh_repo b5)" scripts/x.sh "# $GEN Tool"
 expect pass "lower-case 'generated with' prose is fine" "$(fresh_repo b6)" docs/notes.md "snapshots are generated with scripts/snapshot.sh"
 # What is and is not attribution. The three real lines from the tree pass; real trailers fail.
-expect pass "prose that names the trailer rule is not a trailer (CONTRIBUTING.md:148)" "$(fresh_repo r1)" CONTRIBUTING.md "Do not add \`$TRAILER\` trailers or \"generated with\" lines to commits, pull requests or files."
+expect pass "prose that names the trailer rule is not a trailer (CONTRIBUTING.md:158)" "$(fresh_repo r1)" CONTRIBUTING.md "Do not add \`$TRAILER\` trailers or \"generated with\" lines to commits, pull requests or files."
 expect pass "a settings key and its label are not a trailer (HarnessSetting.swift:488)" "$(fresh_repo r2)" Sources/BellhopSupport/HarnessSetting.swift "            r(\"coAuthored\", \"Co-authored-by (old key)\", .git, keys(\"includeCoAuthoredBy\"), .info, .view, .scalar,"
 expect pass "a catalog row naming the old key is not a trailer (HarnessCatalogTests.swift:98)" "$(fresh_repo r3)" Tests/BellhopTests/HarnessCatalogTests.swift "        claude.coAuthored|Co-authored-by (old key)|includeCoAuthoredBy|info|view"
 expect pass "the token with no colon is prose" "$(fresh_repo r4)" docs/notes.md "Commits never carry a $TRAILER line."

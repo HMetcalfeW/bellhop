@@ -104,26 +104,83 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(r.1.contains("out") && r.1.contains("err"))
     }
 
-    @Test func returnsBeforeTheProcessEnds() async {
-        final class Flag: @unchecked Sendable { var done = false }
-        let flag = Flag()
-        let started = Date()
-        var elapsed = 0.0
-        var launched = false
-        var doneAtReturn = true
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            launched = Run.detached("/bin/sleep", ["3"], queue: queue) { _, _ in
-                flag.done = true
-                cont.resume()
-            }
-            elapsed = Date().timeIntervalSince(started)
-            doneAtReturn = flag.done
+    /// A named pipe in a temp directory. A child that reads it cannot exit until `release()` opens and
+    /// closes the write end, so the test, not a clock, decides when the child ends.
+    private struct Fifo {
+        let directory: URL
+        let path: String
+
+        init() throws {
+            directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-fifo-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            path = directory.appendingPathComponent("gate").path
+            guard mkfifo(path, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
+
+        /// A file the shell that reads the pipe creates once its reader has ended.
+        var endedMarker: String { directory.appendingPathComponent("reader-ended").path }
+
+        /// Opens the writing end once a reader has the pipe, and closes it so the reader gets end-of-file.
+        /// The open does not block: no reader yet is `ENXIO`, and the loop tries again until a reader
+        /// shows up or `readerEnded` says none ever will. Returns whether the reader was released.
+        func release(readerEnded: @escaping @Sendable () -> Bool) async -> Bool {
+            let target = path
+            return await Task.detached {
+                while true {
+                    let descriptor = open(target, O_WRONLY | O_NONBLOCK)
+                    if descriptor >= 0 {
+                        close(descriptor)
+                        return true
+                    }
+                    guard errno == ENXIO, !readerEnded() else { return false }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }.value
+        }
+
+        /// Returns once the shell that reads the pipe has seen its reader end.
+        func waitForReaderToEnd() async {
+            let marker = endedMarker
+            await Task.detached {
+                while !FileManager.default.fileExists(atPath: marker) {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }.value
+        }
+
+        func remove() { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    private final class Arrival: @unchecked Sendable {
+        private let lock = NSLock()
+        private var arrived = false
+        var hasArrived: Bool { lock.withLock { arrived } }
+        func mark() { lock.withLock { arrived = true } }
+    }
+
+    @Test func returnsBeforeTheProcessEnds() async throws {
+        let fifo = try Fifo()
+        defer { fifo.remove() }
+        let arrival = Arrival()
+        let (statuses, sink) = AsyncStream.makeStream(of: Int32.self)
+        let launched = Run.detached("/bin/cat", [fifo.path], queue: queue) { status, _ in
+            arrival.mark()
+            sink.yield(status)
+        }
+        let atReturn = arrival.hasArrived
+        // The completion is delivered with `queue.async`, so after this barrier it has run if it was ever going to.
+        queue.sync {}
+        let afterDrain = arrival.hasArrived
         #expect(launched)
-        // The process takes 3 s, so a return that waited for it would take at least that; the slack is for a slow machine.
-        #expect(elapsed < 2.5)
-        #expect(!doneAtReturn)
-        #expect(Date().timeIntervalSince(started) >= 2.9)  // the completion did wait for the process
+        #expect(!atReturn, "not run when detached returned")
+        #expect(!afterDrain, "not run after the queue drained")
+        // Without a launched child nothing would ever open the pipe for reading.
+        guard launched else { return }
+        let released = await fifo.release { arrival.hasArrived }
+        #expect(released, "the child opened the pipe for reading")
+        var status: Int32?
+        for await value in statuses { status = value; break }
+        #expect(status == 0, "the completion arrives once the child ends")
     }
 
     @Test func missingExecutableCompletesWithFailure() async {
@@ -139,10 +196,22 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(r.1.utf8.count == 300_000)
     }
 
-    @Test func capturesParentOutputWhenAChildKeepsStdoutOpen() async {
-        let r = await result("/bin/sh", ["-c", "printf parent; /bin/sleep 3 &"])
+    @Test func capturesParentOutputWhenAChildKeepsStdoutOpen() async throws {
+        let fifo = try Fifo()
+        defer { fifo.remove() }
+        // The background `cat` inherits the captured stdout and cannot end until the test releases it. Its shell
+        // leaves a marker when `cat` ends, which also covers a `cat` that never started.
+        let script = "printf parent; { /bin/cat \"$1\"; : > \"$2\"; } &"
+        let r = await result("/bin/sh", ["-c", script, "sh", fifo.path, fifo.endedMarker])
         #expect(r.0 == 0)
         #expect(r.1 == "parent")
+        // Without the shell's own output nothing is known to have started the reader that release() waits for.
+        guard r.0 == 0, r.1 == "parent" else { return }
+        let marker = fifo.endedMarker
+        let released = await fifo.release { FileManager.default.fileExists(atPath: marker) }
+        #expect(released, "the background reader opened the pipe")
+        guard released else { return }
+        await fifo.waitForReaderToEnd()
     }
 
     @Test func nilCompletionIsFine() {
@@ -1023,7 +1092,7 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
 
 @Suite struct CodexLocatorTests {
     private func makeExtensions(_ layout: [(dir: String, executable: Bool)]) -> URL {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-ext-\(UUID().uuidString)", isDirectory: true)
         for (dir, executable) in layout {
             let bin = root.appendingPathComponent(dir).appendingPathComponent("bin/darwin-arm64", isDirectory: true)

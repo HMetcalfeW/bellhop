@@ -1612,11 +1612,11 @@ final class IslandController: NSObject {
         runHooks(name) { [weak self] code, _ in
             guard let self else { return }
             guard code == 0 else {
-                // Exit 5: hooks.json is unreadable, or the name "bellhop" is somebody else's.
+                // Exit 5: hooks.json is unreadable; 6: the name "bellhop" is somebody else's.
                 self.agyEpoch += 1
                 self.agyStatusEndsRunning = false
                 self.changeHooks {
-                    $0.agy = .error
+                    $0.agy = AgyHookState(failedCommandExitCode: code)
                     $0.running[.agy] = nil
                 }
                 return

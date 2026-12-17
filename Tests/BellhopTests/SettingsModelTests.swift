@@ -1543,7 +1543,7 @@ private final class Rig {
 
     @Test func theDemoWritesOnlyUnderTheTemporaryDirectory() {
         let m = SettingsModel.demo(route: .main)
-        let tmp = FileManager.default.temporaryDirectory.path
+        let tmp = TestEnv.foundationTemporaryDirectory.path
         #expect(m.store.clipsDir.path.hasPrefix(tmp))
         #expect(m.tones.sections.allSatisfy { $0.root.url.path.hasPrefix(tmp) })
     }
