@@ -295,7 +295,7 @@ struct ApprovalCardView: View {
         }
     }
 
-    private static let metaWidth: CGFloat = 230
+    static let metaWidth: CGFloat = 230
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {

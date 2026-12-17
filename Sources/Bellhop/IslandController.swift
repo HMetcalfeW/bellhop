@@ -309,10 +309,12 @@ final class IslandController: NSObject {
     /// Whether the island is the user's: a click or the hot key opened it, or a click claimed it. The
     /// same condition under which the panel may take the keyboard, and the only one in which the
     /// approval card draws buttons.
-    /// Written by the controller alone; a test sets it to reach the guard in `decide` that the view's
-    /// own check makes unreachable through the island.
-    var userOpened = false
+    private(set) var userOpened = false
     private var arming = ApprovalArming()
+
+    /// Test seam: take the island back from the user while the card still shows, the one state that
+    /// reaches the `userOpened` guard in `decide` past the view's own check. It only ever revokes.
+    func revokeUserOpenedForTests() { userOpened = false }
     /// The request id the user opened by clicking a stub, until it ends.
     private var chosenCard: String?
     private var armWork: DispatchWorkItem?

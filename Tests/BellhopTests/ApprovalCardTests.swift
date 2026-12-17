@@ -930,6 +930,24 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(rig.events.value == ["decide r1 allow", "decide r2 allow"])
     }
 
+    /// Decided: a highlight key pressed on the card counts as acting even when the highlight cannot move
+    /// (Up at the top), because it is a deliberate key press after this request appeared.
+    @Test func aClampedUpOnTheCardIsAKeyPressThatCounts() async throws {
+        let rig = await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "a", age: 10)])
+        try await rig.readyForChord()
+        rig.chord()
+        await rig.settleStable()
+        try #require(rig.ui.approval.open?.id == "r2")
+        try await rig.armTheCard()
+        try #require(rig.ui.hovered == .approvalCard, "the highlight stayed on the card")
+        rig.chord()
+        try #require(rig.events.value == ["decide r1 allow"], "nothing has acted since r2 appeared")
+        rig.controller.key(keyCode: 126, characters: nil)
+        try #require(rig.ui.hovered == .approvalCard, "Up at the top leaves the highlight where it was")
+        rig.chord()
+        #expect(rig.events.value == ["decide r1 allow", "decide r2 allow"])
+    }
+
     @Test func aNewCardUnderARestingPointerThatAlreadyTouchedTheIslandIsRefused() async throws {
         let probe = await CardRig.make(one())
         let spot = try probe.rect(.approvalCard)
@@ -978,13 +996,19 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test func aCardThatIsNotTheUsersIsNeverAnswered() async throws {
         let rig = await CardRig.make(one())
         try await rig.readyForChord()
-        rig.controller.userOpened = false
+        rig.controller.revokeUserOpenedForTests()
+        try #require(!rig.controller.userOpened)
+        try #require(rig.ui.approval.armed, "the card still shows armed, so only the guard refuses")
         rig.chord()
         rig.denyChord()
+        rig.controller.performApproval(.allow("r1"), input: .accessibilityPress)
+        rig.controller.performApproval(.deny("r1"), input: .buttonClick)
         #expect(rig.decisions.isEmpty)
-        rig.controller.userOpened = true
+        // The same state, once the user opens the island again, answers.
+        await rig.reopen()
+        try await rig.readyForChord()
         rig.chord()
-        #expect(rig.events.value == ["decide r1 allow"], "the same state answers once the island is the user's")
+        #expect(rig.events.value == ["decide r1 allow"])
     }
 }
 
@@ -1071,6 +1095,50 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         #expect(abs(text3.1 - text2.0) <= 1, "text3 lifted \(text3.1), text2 \(text2.0)")
         let fill = (try level(Theme.fillControl, false), try level(Theme.fillControl, true))
         #expect(fill.1 > fill.0, "fillControl \(fill)")
+    }
+
+    /// The header band of a 2x render as ink runs: a run is columns with any pixel lighter than the
+    /// card's own fill, joined while the gap between them is under 6 pt (a word space is about 3 pt).
+    private func headerRuns(_ view: some View) throws -> [ClosedRange<Double>] {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        let image = try #require(renderer.cgImage)
+        let rep = NSBitmapImageRep(cgImage: image)
+        var runs: [ClosedRange<Double>] = []
+        var last: Int?
+        var start = 0
+        for x in 0..<rep.pixelsWide {
+            let ink = (16..<56).contains { y in
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return c.redComponent * 255 > 90
+            }
+            guard ink else { continue }
+            if let l = last, x - l > 12 { runs.append(Double(start) / 2...Double(l) / 2); start = x }
+            else if last == nil { start = x }
+            last = x
+        }
+        if let l = last { runs.append(Double(start) / 2...Double(l) / 2) }
+        return runs
+    }
+
+    @Test func theHeaderDrawsTheRowsMetaWithinItsWidthUnderALongTitle() throws {
+        var s = AgentSession(id: "a", at: t0)
+        s.cwd = "\(home)/Projects/site"
+        s.model = "claude-sonnet-5-5"
+        s.title = "Refactor the Codex hook installer to preserve user hooks and back up config"
+        let labels = RowLabels([s])
+        let plan = ApprovalCardView.headerMeta(s, labels: labels)
+        try #require(plan.text.contains("Sonnet"), "the row's meta names the model: \(plan.text)")
+        try #require(plan.text.contains("site"), "and the folder: \(plan.text)")
+        let with = try headerRuns(card(lit: false, session: s, labels: labels))
+        let alone = try headerRuns(card(lit: false, session: nil, labels: RowLabels([])))
+        // Title, meta and the elapsed time are three runs when the meta is drawn; with the harness
+        // label alone the label is only about 66 pt wide.
+        try #require(with.count >= 3, "title, meta and elapsed: \(with)")
+        let meta = with[with.count - 2]
+        let width = meta.upperBound - meta.lowerBound
+        #expect(width <= Double(ApprovalCardView.metaWidth) + 1, "the meta stays within its width: \(width)")
+        #expect(width > 120, "and shows more than the harness label: \(width), alone \(alone)")
     }
 
     @Test func theCardsHeaderCarriesTheRowsMeta() {

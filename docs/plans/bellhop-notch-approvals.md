@@ -338,8 +338,9 @@ it:
 5. **For the chord only: the user has acted inside the island since this request appeared,
    and the card has focus.** Both are checked when the chord arrives.
    - *An interaction since this request appeared.* One of: the pointer is inside the island at a position
-     **on screen** different from where it was when the island opened, or a click landed in
-     the island; the keyboard moved the highlight (Up, Down, Tab or Shift-Tab); or the user
+     **on screen** different from its first position after this request appeared, or a click landed in
+     the island; a highlight key was pressed (Up, Down, Tab or Shift-Tab), even where the highlight
+     cannot move, as Up on the card at the top is a deliberate press after the request appeared; or the user
      moved the VoiceOver cursor onto the card or within it (not counted until S12 passes, 5.10).
      Opening the island is not one, and neither is an interaction made on an earlier request:
      the next card, in the same session or another, starts with none, so
@@ -569,7 +570,7 @@ Each is `architect decided`.
 | L7 | Shell commands, MCP tools and files outside the project are approvable locally. | 5.3. |
 | L8 | A pinned card above the list, not a row that grows. | K8: rows are frozen under the pointer. A fixed place also makes arming a statement about one frame. |
 | L9 | One open card; a queue per session, oldest first within it; other sessions as stubs the user opens. | 5.4. A single queue lets one request block every session. Opening another card is not a decision and re-arms. |
-| L10 | Command-Return and Command-D, only with focus on the card after the pointer or the keyboard acted inside the island since this request appeared (VoiceOver does not count until S12 passes); plain Return never. | T8; 5.5 rules 3 and 5. Keyboard-only and VoiceOver users must be able to decide (decided in review). |
+| L10 | Command-Return and Command-D, only with focus on the card after the pointer acted or a highlight key was pressed inside the island since this request appeared (VoiceOver does not count until S12 passes); plain Return never. | T8; 5.5 rules 3 and 5. Keyboard-only and VoiceOver users must be able to decide (decided in review). |
 | L11 | "Deny" and "Allow". | The hooks' own words and the roadmap's; Deny sits left, Allow at the trailing edge as the primary button, as the kit's confirm lines do. |
 | L12 | One neutral deny message for both channels. | 5.6; no third reply line on a protocol that is exact bytes. |
 | L13 | After a decision the store is told, by tool name and age. | 5.6. |
@@ -1056,8 +1057,10 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
       onto the card: called once.
     - Pointer. A move onto the card, then the chord: called once. A move onto a session row,
       then the chord: not called.
-    - VoiceOver. A reported user move of the cursor onto a card element, then the chord:
-      called once. The cursor reported outside the card: not called.
+    - VoiceOver. Only with the off-by-default `voiceOverArmsChord` switch on (S12 passed): a
+      reported user move of the cursor onto a card element, then the chord: called once. The
+      cursor reported outside the card: not called. With the switch off, no report arms it.
+    - A highlight key pressed with the highlight already on the card (Up at the top): counts.
     - Closing and opening again with the hot key clears both.
   - **The highlighted card performs nothing.** With the highlight on the card: Return, keypad
     Enter and Space call `decide` zero times and jump nowhere; Delete removes no session; a
