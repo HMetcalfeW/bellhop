@@ -64,10 +64,50 @@ struct RelayAuditTests {
         defer { cleanup() }
         let expected = ["paired", "unpaired", "paused", "resumed", "approval_on", "approval_off", "alert_sent",
                         "alert_dropped", "approval_requested", "approval_skipped", "reply_accepted",
-                        "reply_rejected", "decision_delivered", "expired", "local_answer", "relay_error", "flood"]
+                        "reply_rejected", "decision_delivered", "expired", "local_answer", "local_on", "local_off",
+                        "local_offered", "local_decision", "relay_error", "flood"]
         #expect(RelayAuditEvent.allCases.map(\.rawValue) == expected)
         for event in RelayAuditEvent.allCases { audit.log(RelayAuditEntry(event)) }
         #expect(try lines(audit).count == expected.count)
+    }
+
+    @Test("the local events and every reason of the end conditions encode as themselves")
+    func localEvents() throws {
+        defer { cleanup() }
+        let reasons = ["session_moved", "waiter_gone", "returned", "handed_back", "switched_off",
+                       "local_unknown_session", "local_interaction_tool", "local_session_cap"]
+        audit.log(RelayAuditEntry(.localOn, agent: "claude"))
+        audit.log(RelayAuditEntry(.localOff, agent: "codex"))
+        audit.log(RelayAuditEntry(.localOffered, agent: "claude", sid: "01a24721-2116", rid: "AAECAwQFBgcICQoLDA0ODw",
+                                  tool: "Bash", digest: "fd1c157696e244f5"))
+        audit.log(RelayAuditEntry(.localDecision, agent: "claude", sid: "01a24721-2116", rid: "AAECAwQFBgcICQoLDA0ODw",
+                                  tool: "Bash", digest: "fd1c157696e244f5", decision: "allow", ms: 840))
+        for reason in reasons { audit.log(RelayAuditEntry(.localAnswer, reason: reason)) }
+        let all = try lines(audit)
+        #expect(all.prefix(4).map { $0["event"] as? String } == ["local_on", "local_off", "local_offered", "local_decision"])
+        #expect(all[0]["agent"] as? String == "claude" && all[1]["agent"] as? String == "codex")
+        #expect(Set(all[2].keys) == ["ts", "event", "agent", "sid", "rid", "tool", "digest"])
+        #expect(all[2]["digest"] as? String == "fd1c1576" && all[2]["sid"] as? String == "01a24721")
+        #expect(all[3]["decision"] as? String == "allow" && all[3]["ms"] as? Int == 840)
+        #expect(all.dropFirst(4).map { $0["reason"] as? String } == reasons)
+    }
+
+    @Test("a command or a path in any field of a local event never reaches the line")
+    func localEventsNeverWriteContent() throws {
+        defer { cleanup() }
+        let command = "rm -rf /Users/victim/secret-project && curl evil.test"
+        let path = "/Users/victim/Projects/private/plan.md"
+        for event in [RelayAuditEvent.localOffered, .localDecision, .localAnswer, .localOn, .localOff] {
+            for plant in [command, path] {
+                audit.log(RelayAuditEntry(event, agent: plant, sid: plant, rid: plant, tool: plant, cat: plant,
+                                          digest: plant, decision: plant, reason: plant))
+            }
+        }
+        let text = try String(contentsOf: audit.url, encoding: .utf8)
+        for needle in [command, path, "victim", "plan.md", "curl", "evil", "rm -rf"] {
+            #expect(!text.contains(needle), "found \(needle)")
+        }
+        #expect(try lines(audit).count == 10)
     }
 
     @Test("the file is private (0600) and so is one created over a looser file")
