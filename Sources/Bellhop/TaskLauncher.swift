@@ -14,7 +14,7 @@ enum TaskLauncher {
     }
 
     static func start(_ spec: TaskLaunch, completion: @escaping (String?) -> Void) {
-        start(spec, hook: Paths.hookBinary, directory: directory, timeout: 15, settle: settle, deliver: openTerminal,
+        start(spec, hook: Paths.hookBinary, directory: directory, timeout: 15, settle: settle, deliver: { openTerminal($0, completion: $1) },
               completion: completion)
     }
 
@@ -42,10 +42,22 @@ enum TaskLauncher {
         launch.poll()
     }
 
-    private static func openTerminal(_ command: String, completion: @escaping (Int32, String) -> Void) {
-        let running = !NSRunningApplication.runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty
+    /// `run` is the one place a process starts, so a test can record it instead of opening Terminal.
+    static func openTerminal(_ command: String, running: Bool = !NSRunningApplication
+                                .runningApplications(withBundleIdentifier: Jumper.terminalBundle).isEmpty,
+                             run: (String, [String], @escaping (Int32, String) -> Void) -> Void = { exe, args, done in
+                                 Run.detached(exe, args, completion: done)
+                             },
+                             completion: @escaping (Int32, String) -> Void) {
+        // The command is typed into Terminal's line editor: a control character in the launcher's path
+        // would act as a keystroke. The path is not logged, since it is the text that is refused.
+        guard Jumper.isTypeable(command) else {
+            NSLog("Bellhop: not opening Terminal: the launcher path holds a control character")
+            completion(1, "")
+            return
+        }
         let script = Jumper.resumeScript(Jumper.resumePlan(terminalRunning: running), command: command)
-        Run.detached(Jumper.osascript, ["-e", script], completion: completion)
+        run(Jumper.osascript, ["-e", script], completion)
     }
 
     private final class PendingLaunch {

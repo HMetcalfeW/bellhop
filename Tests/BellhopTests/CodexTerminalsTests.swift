@@ -616,7 +616,7 @@ private func uuid7(at date: Date) -> String {
         s.originator = "codex-tui"
         var issues: [JumpIssue?] = []
         Jumper.resumeClosed(s, io: realIO(rec, [])) { issues.append($0) }
-        #expect(issues == [.codexTabNotFound])
+        #expect(issues == [.invalidSessionID])
         #expect(rec.untouched)
     }
 
@@ -768,7 +768,6 @@ private func uuid7(at date: Date) -> String {
     func aHistoryThreadWithARunningTUIReportsTheFocusResult(_ origin: CodexOrigin) throws {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
-        rec.handlers = ["vscode"]
         let lookup = Lookup()
         var issues: [JumpIssue?] = []
         Jumper.resume(past(origin), io: io(rec, lookup)) { issues.append($0) }
@@ -795,11 +794,21 @@ private func uuid7(at date: Date) -> String {
         #expect(rec.runs[0].args[1].contains("'/opt/homebrew/bin/codex' resume \(threadB)"))
     }
 
-    @Test func aVSCodeHistoryThreadAndABadIDNeverLookForATUI() {
+    @Test func aVSCodeHistoryThreadLooksForATUIThenResumesInTerminal() {
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]
+        rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         let lookup = Lookup()
         Jumper.resume(past(.vscode), io: io(rec, lookup))
+        #expect(lookup.calls.map(\.id) == [threadB])
+        lookup.completions[0](.missing)
+        #expect(rec.urls.isEmpty)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("'/opt/homebrew/bin/codex' resume \(threadB)"))
+    }
+
+    @Test func aBadIDNeverLooksForATUI() {
+        let rec = JumpRecorder()
+        let lookup = Lookup()
         let bad = HistoryEntry(id: "ab;rm", agent: "codex", cwd: "/w", title: "t", lastActive: t0, origin: .cli)
         Jumper.resume(bad, io: io(rec, lookup))
         #expect(lookup.calls.isEmpty)
