@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests scripts/build.sh in a throwaway project with fake swift, security, codesign and ditto and a
+# Tests scripts/build.sh in a throwaway project with fake swift, security, codesign, ditto, mv and rm and a
 # fake relaunch. The real build, keychain, signing, install and app are never run or touched.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -87,6 +87,15 @@ STUB
 # makes the call for that identifier fail.
 cat > "$fakes/codesign" <<'STUB'
 #!/bin/bash
+# `codesign --verify --deep --strict PATH` (the only verify form the build uses) is logged apart from
+# signing calls. FAKE_VERIFY_FAILS=1 makes it fail as a damaged copy would.
+if [ "${1:-}" = --verify ]; then
+  [ "$*" = "--verify --deep --strict ${!#}" ] || { echo "fake codesign: unexpected: $*" >&2; exit 2; }
+  echo "codesign-verify target=${!#}" >> "$FAKE_DIR/calls.log"
+  [ -z "${FAKE_VERIFY_FAILS:-}" ] || { echo "${!#}: a sealed resource is missing or invalid" >&2; exit 1; }
+  [ -f "${!#}/Contents/Info.plist" ] || { echo "${!#}: code object is not signed at all" >&2; exit 1; }
+  exit 0
+fi
 sign="" id="" opts="" ent="" keep="" target=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -111,18 +120,50 @@ echo "codesign sign=$sign id=$id options=$opts entitlements=$ent${keep:+ preserv
 [ -z "${FAKE_CODESIGN_FAILS:-}" ] || [ "${FAKE_CODESIGN_FAILS}" != "${id#dev.bellhop.}" ] || { echo "fake codesign: signing failed" >&2; exit 1; }
 STUB
 
-# ditto: SRC DST copy only.
+# ditto: SRC DST copy only. FAKE_DITTO_FAILS=1 makes a copy anywhere under ~/Applications die
+# half way, as the real one did with "Operation not permitted", leaving a partial bundle behind.
 cat > "$fakes/ditto" <<'STUB'
 #!/bin/bash
 echo "ditto $*" >> "$FAKE_DIR/calls.log"
 [ $# -eq 2 ] || { echo "fake ditto: unexpected: $*" >&2; exit 2; }
+if [ -n "${FAKE_DITTO_FAILS:-}" ] && [[ "$2" == "$HOME/Applications/"* ]]; then
+  mkdir -p "$2/Contents/Frameworks"
+  echo "ditto: $2/Contents/Info.plist: Operation not permitted" >&2
+  exit 1
+fi
 cp -R "$1" "$2"
+STUB
+
+# mv and rm run the real tool and log the calls that touch the install siblings. FAKE_MV_FAILS=swap
+# fails the move of the staged copy into place; FAKE_RM_FAILS=old fails removing the old bundle.
+cat > "$fakes/mv" <<'STUB'
+#!/bin/bash
+echo "mv $*" >> "$FAKE_DIR/calls.log"
+if [ "${FAKE_MV_FAILS:-}" = swap ] && [[ "$1" == *"/.Bellhop.app.install."*"/Bellhop.app" ]]; then
+  echo "mv: rename $1 to $2: Operation not permitted" >&2
+  exit 1
+fi
+exec /bin/mv "$@"
+STUB
+cat > "$fakes/rm" <<'STUB'
+#!/bin/bash
+case "$*" in *".Bellhop.app."*) echo "rm $*" >> "$FAKE_DIR/calls.log" ;; esac
+if [ "${FAKE_RM_FAILS:-}" = old ] && [[ "$*" == *"/.Bellhop.app.old."* ]]; then
+  echo "rm: $*: Operation not permitted" >&2
+  exit 1
+fi
+exec /bin/rm "$@"
 STUB
 chmod +x "$fakes"/*
 
 cat > "$proj/scripts/relaunch.sh" <<'STUB'
 #!/bin/bash
 echo "relaunch $*" >> "$FAKE_DIR/calls.log"
+# FAKE_START_FAILS_FIRST=1: the first start fails, as when the new bundle will not open.
+if [ "${1:-}" = start ] && [ -n "${FAKE_START_FAILS_FIRST:-}" ] && [ "$(grep -c '^relaunch start' "$FAKE_DIR/calls.log")" -eq 1 ]; then
+  echo "fake relaunch: start failed" >&2
+  exit 1
+fi
 STUB
 chmod +x "$proj/scripts/relaunch.sh"
 
@@ -134,16 +175,35 @@ export HOME="$dir/home"
 mkdir -p "$dir/tmp"
 export TMPDIR="$dir/tmp"
 export BELLHOP_SIGN_KEYCHAIN="$dir/no-such.keychain-db"
-unset FAKE_IDENTITY FAKE_CODESIGN_FAILS FAKE_LAUNCH_FAILS
+unset FAKE_IDENTITY FAKE_CODESIGN_FAILS FAKE_LAUNCH_FAILS FAKE_VERIFY_FAILS FAKE_DITTO_FAILS FAKE_MV_FAILS FAKE_RM_FAILS FAKE_START_FAILS_FIRST SEED_OLD SEED_LOCK SEED_STALE_STAGE
+
+# A live process and a finished one, for the install lock's owner.
+sleep 600 & holder_pid=$!
+trap 'kill "$holder_pid" 2>/dev/null || true; rm -rf "$dir"' EXIT
+sleep 0 & dead_pid=$!
+wait "$dead_pid"
 
 fail=0
 out=""
 code=0
 
+APPS="$dir/home/Applications"
+LOCK="$APPS/.bellhop-install.lock"
 # build ARGS... : fresh state, runs the copied build.sh in the throwaway project with fakes first on PATH.
+# SEED_OLD=1 first installs a previous app marked "old"; SEED_LOCK=live|stale leaves an install lock held
+# by a running or a finished process; SEED_STALE_STAGE=1 leaves a staging directory from a killed run.
 build() {
-  rm -rf "$dir/calls.log" "$proj/build" "$dir/home/Applications" "$dir"/signed-with-*.entitlements
+  rm -rf "$dir/calls.log" "$proj/build" "$APPS" "$dir"/signed-with-*.entitlements
   : > "$dir/calls.log"
+  if [ -n "${SEED_OLD:-}" ]; then
+    mkdir -p "$APPS/Bellhop.app/Contents"
+    echo old > "$APPS/Bellhop.app/Contents/Info.plist"
+  fi
+  if [ -n "${SEED_LOCK:-}" ]; then
+    mkdir -p "$LOCK"
+    if [ "$SEED_LOCK" = live ]; then echo "$holder_pid" > "$LOCK/pid"; else echo "$dead_pid" > "$LOCK/pid"; fi
+  fi
+  [ -z "${SEED_STALE_STAGE:-}" ] || mkdir -p "$APPS/.Bellhop.app.install.KILLED/Bellhop.app"
   code=0
   out="$(cd "$proj" && PATH="$fakes:$PATH" scripts/build.sh "$@" 2>&1)" || code=$?
 }
@@ -275,16 +335,115 @@ check "a failing hook signature fails the build" test "$code" -ne 0
 check "a failing hook signature stops before the app is signed" test "$(codesigns)" -eq 6
 check "a failing hook signature is not reported as built" lacks "Built "
 
-# install: stops the app, copies the signed bundle into the temp home, starts it.
+# install, first install with nothing to replace: stage, verify, stop, move into place, start.
+STAGE_RE="$APPS/.Bellhop.app.install."
 FAKE_IDENTITY=1 build install
 check "install succeeds" test "$code" -eq 0
-check "install copies into the home Applications folder" test -x "$dir/home/Applications/Bellhop.app/Contents/MacOS/bellhop-hook"
-check "install stops the running app" calls_have "relaunch stop"
-check "install copies the built bundle" calls_have "ditto build/Bellhop.app $dir/home/Applications/Bellhop.app"
-check "install stops before it copies" ordered 'relaunch stop' 'ditto build/Bellhop.app'
-check "install copies before it starts" ordered 'ditto build/Bellhop.app' 'relaunch start'
-check "install starts the copied app" calls_have "relaunch start $dir/home/Applications/Bellhop.app"
+check "install copies into the home Applications folder" test -x "$APPS/Bellhop.app/Contents/MacOS/bellhop-hook"
+check "install copies the built bundle into a staging sibling" calls_have "ditto build/Bellhop.app $STAGE_RE"
+check "install verifies the staged copy" calls_have "codesign-verify target=$STAGE_RE"
+check "install never copies straight to the destination" calls_lack "ditto build/Bellhop.app $APPS/Bellhop.app"
+check "install starts the installed app" calls_have "relaunch start $APPS/Bellhop.app"
+check "install reports success" has "Installed and launched $APPS/Bellhop.app"
 check "install signs before it stops the running app" ordered 'id=dev.bellhop.app' 'relaunch stop'
+check "a first install moves nothing aside" calls_lack "mv $APPS/Bellhop.app"
+check "a first install leaves no install siblings" test -z "$(ls -A "$APPS" | grep -F .Bellhop.app. || true)"
+check "install releases its lock" test ! -e "$LOCK"
+
+# Replacing an existing app, the order is: stage, verify, stop, move the old aside, move the new in,
+# start, remove the old copy. The old bundle is gone and the new one is in place.
+SEED_OLD=1 FAKE_IDENTITY=1 build install
+check "a replacing install succeeds" test "$code" -eq 0
+check "the new bundle is in place" test -x "$APPS/Bellhop.app/Contents/MacOS/bellhop-hook"
+check "the old bundle is gone" test ! -e "$APPS/Bellhop.app/Contents/Info.plist" -o "$(cat "$APPS/Bellhop.app/Contents/Info.plist")" != old
+check "stage comes before verify" ordered "ditto build/Bellhop.app $STAGE_RE" "codesign-verify target=$STAGE_RE"
+check "verify comes before the stop" ordered "codesign-verify target=$STAGE_RE" 'relaunch stop'
+check "the stop comes before the old bundle is moved aside" ordered 'relaunch stop' "mv $APPS/Bellhop.app $APPS/.Bellhop.app.old."
+check "the old bundle is moved aside before the new one is moved in" ordered "mv $APPS/Bellhop.app $APPS/.Bellhop.app.old." "/Bellhop.app $APPS/Bellhop.app"
+check "the new bundle is moved in before the start" ordered "/Bellhop.app $APPS/Bellhop.app" "relaunch start $APPS/Bellhop.app"
+check "the start comes before the old copy is removed" ordered "relaunch start $APPS/Bellhop.app" "rm -rf $APPS/.Bellhop.app.old."
+check "the app is started exactly once" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 1
+check "no install siblings are left after success" test -z "$(ls -A "$APPS" | grep -F .Bellhop.app. || true)"
+check "the lock is released after success" test ! -e "$LOCK"
+check "no launch-check dir is left in TMPDIR after an install" test -z "$(ls -A "$dir/tmp")"
+
+# A failed ditto (the incident): the running app is never stopped, the destination keeps the old
+# app, the staging copy is removed, and the build fails with ditto's own error shown.
+old_kept() { [ "$(cat "$APPS/Bellhop.app/Contents/Info.plist")" = old ]; }
+no_siblings() { [ -z "$(ls -A "$APPS" | grep -F .Bellhop.app. || true)" ]; }
+SEED_OLD=1 FAKE_IDENTITY=1 FAKE_DITTO_FAILS=1 build install
+check "a failing ditto fails the install" test "$code" -ne 0
+check "a failing ditto shows ditto's error" has "Operation not permitted"
+check "a failing ditto says the running app was not touched" has "the running app was not touched"
+check "a failing ditto never stops the running app" calls_lack "relaunch"
+check "a failing ditto never moves anything" calls_lack "mv $APPS"
+check "a failing ditto leaves the old app in place" old_kept
+check "a failing ditto removes the staging directory" no_siblings
+check "a failing ditto releases the lock" test ! -e "$LOCK"
+check "a failing ditto is not reported as installed" lacks "Installed and launched"
+SEED_OLD=1 FAKE_IDENTITY=1 FAKE_DITTO_FAILS=1 build install
+check "a failing ditto never reaches verification" calls_lack "codesign-verify"
+
+# A copy that fails verification is treated the same way.
+SEED_OLD=1 FAKE_IDENTITY=1 FAKE_VERIFY_FAILS=1 build install
+check "a failing verification fails the install" test "$code" -ne 0
+check "a failing verification shows codesign's error" has "a sealed resource is missing or invalid"
+check "a failing verification never stops the running app" calls_lack "relaunch"
+check "a failing verification never moves anything" calls_lack "mv $APPS"
+check "a failing verification leaves the old app in place" old_kept
+check "a failing verification removes the staging directory" no_siblings
+check "a failing verification releases the lock" test ! -e "$LOCK"
+check "a failing verification is not reported as installed" lacks "Installed and launched"
+
+# The swap fails after the app was stopped: the old bundle is put back and started again.
+SEED_OLD=1 FAKE_IDENTITY=1 FAKE_MV_FAILS=swap build install
+check "a failing swap fails the install" test "$code" -ne 0
+check "a failing swap shows the mv error" has "Operation not permitted"
+check "a failing swap stopped the app first" calls_have "relaunch stop"
+check "the old bundle is restored after a failing swap" old_kept
+check "the restored app is started" calls_have "relaunch start $APPS/Bellhop.app"
+check "the restore starts after the stop" ordered 'relaunch stop' "relaunch start $APPS/Bellhop.app"
+check "a failing swap says it is restoring" has "restoring the previous app"
+check "a failing swap leaves no install siblings" no_siblings
+check "a failing swap releases the lock" test ! -e "$LOCK"
+check "a failing swap is not reported as installed" lacks "Installed and launched"
+
+# The new app will not start: it is moved out, the old bundle comes back and starts.
+SEED_OLD=1 FAKE_IDENTITY=1 FAKE_START_FAILS_FIRST=1 build install
+check "a failing start fails the install" test "$code" -ne 0
+check "a failing start restores the old bundle" old_kept
+check "a failing start starts the app a second time" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 2
+check "a failing start leaves no install siblings" no_siblings
+# With nothing to restore (a first install), the failed copy is removed rather than left half-working.
+FAKE_IDENTITY=1 FAKE_START_FAILS_FIRST=1 build install
+check "a failing first install fails" test "$code" -ne 0
+check "a failing first install leaves no app behind" test ! -e "$APPS/Bellhop.app"
+check "a failing first install leaves no install siblings" no_siblings
+
+# The old copy cannot be removed after a good install: the install still succeeds, loudly.
+SEED_OLD=1 FAKE_IDENTITY=1 FAKE_RM_FAILS=old build install
+check "a stuck old-copy removal does not fail a working install" test "$code" -eq 0
+check "a stuck old-copy removal is reported in full" has "Operation not permitted"
+check "a stuck old-copy removal warns" has "could not remove the previous app"
+check "the new bundle is still in place after that warning" test -x "$APPS/Bellhop.app/Contents/MacOS/bellhop-hook"
+
+# One install at a time: a lock held by a running install stops the second one before it does anything.
+SEED_OLD=1 SEED_LOCK=live FAKE_IDENTITY=1 build install
+check "an install under a live lock fails" test "$code" -ne 0
+check "the live lock is named in the error" has "another install is running"
+check "an install under a live lock copies nothing" calls_lack "ditto build/Bellhop.app $APPS"
+check "an install under a live lock stops nothing" calls_lack "relaunch"
+check "an install under a live lock leaves the app alone" old_kept
+check "an install under a live lock leaves the other install's lock" test -d "$LOCK"
+# A lock left by a run that is gone is taken over.
+SEED_OLD=1 SEED_LOCK=stale FAKE_IDENTITY=1 build install
+check "an install under a stale lock succeeds" test "$code" -eq 0
+check "a stale lock is reported" has "Removing the install lock left by a finished run"
+check "the stale lock is released at the end" test ! -e "$LOCK"
+# A staging directory left by a killed run is swept, not accumulated.
+SEED_STALE_STAGE=1 FAKE_IDENTITY=1 build install
+check "an install sweeps a killed run's staging directory" no_siblings
+check "an install after a killed run succeeds" test "$code" -eq 0
 
 # The signing keychain is unlocked only when its file exists, and only that keychain.
 : > "$dir/present.keychain-db"
