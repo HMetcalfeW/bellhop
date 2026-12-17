@@ -142,6 +142,44 @@ enum CodexTerminals {
                               sources: sources) ?? .missing
     }
 
+    /// What `exactTUI` found.
+    enum ExactTUI: Equatable {
+        /// The one TUI that provably holds the thread.
+        case one(Proc)
+        /// No TUI holds it, or the only one that names it is known to hold another thread.
+        case none
+        /// More than one names it, so none can be told apart.
+        case many
+        /// The process table could not be read.
+        case unreadable
+    }
+
+    /// The one TUI that provably holds a thread, for deciding which process to stop. Stricter than a
+    /// jump, which may guess by directory and start time: only argv naming the thread, or its
+    /// rollout file held open, counts. A claimant the store knows has moved on (`/new` or `/resume`
+    /// kept the old id in its argv) or belongs to another row, and one that holds another thread's
+    /// rollout, is not this thread's. The daemon and app-server are never TUIs (`isTUI`).
+    static func exactTUI(threadID: String, hints: JumpHints = JumpHints(), sources: Sources = .live) -> ExactTUI {
+        guard let processes = sources.processes() else { return .unreadable }
+        let id = threadID.lowercased()
+        let claimants = exactClaimants(id, in: distinctTUIs(in: processes))
+        if claimants.count > 1 { return .many }
+        guard let tui = claimants.first, !hints.movedOn.contains(tui.identity),
+              !hints.occupied.contains(tui.identity), !holdsOtherRollout(tui, thread: id) else { return .none }
+        return .one(tui)
+    }
+
+    /// Whether the process holds a rollout file that is not this thread's. A rollout whose name
+    /// carries no readable thread id counts as another's.
+    private static func holdsOtherRollout(_ p: Proc, thread id: String) -> Bool {
+        p.openFiles.contains { path in
+            let name = (path as NSString).lastPathComponent.lowercased()
+            guard name.hasPrefix("rollout-"), name.hasSuffix(".jsonl") else { return false }
+            let owner = String(name.dropLast(".jsonl".count).suffix(36))
+            return !(isUUID(owner) && owner == id)
+        }
+    }
+
     private static func exactJumpMatch(_ id: String, in tuis: [Proc], movedOn: Set<Identity>,
                                        sources: Sources) -> JumpMatch? {
         let exact = exactClaimants(id, in: tuis)

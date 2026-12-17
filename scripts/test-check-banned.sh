@@ -436,6 +436,94 @@ expect pass "AGENTS.md may state the rule" "$(fresh_repo b7)" AGENTS.md "Never a
 expect pass "check script itself is exempt" "$(fresh_repo b8)" scripts/check-banned.sh "# $TRAILER"
 expect pass "check's own test is exempt" "$(fresh_repo b9)" scripts/test-check-banned.sh "# $TRAILER"
 
+# --- (d) signals ----------------------------------------------------------------------------
+# Only Sources/Bellhop/SessionStop.swift may signal a process: exactly one kill(<pid>, SIGTERM) and
+# no other signal. Every other kill( in Sources is a pinned, existing one.
+STOP=Sources/Bellhop/SessionStop.swift
+ONE_TERM='func term(_ pid: Int32) -> Bool { kill(pid, SIGTERM) == 0 }'
+KILL=ki"ll("
+PIN_STORE_TEXT='!(kill(pid, 0) != 0 && errno == ESRCH)'
+PIN_SMART_TEXT='kill(-pid, signal)'
+expect pass "no SessionStop file at all passes" "$(fresh_repo d0)"
+expect pass "SessionStop.swift with exactly one kill(pid, SIGTERM) passes" "$(fresh_repo d1)" "$STOP" "$ONE_TERM"
+expect pass "the one call with the signal named on its own line of comment text passes" "$(fresh_repo d1b)" "$STOP" "// only SIGTERM is ever sent
+$ONE_TERM"
+expect fail "SessionStop.swift with a second kill( fails" "$(fresh_repo d2)" "$STOP" "$ONE_TERM
+func again(_ pid: Int32) { kill(pid, SIGTERM) }"
+expect fail "two kill( calls on one line fail" "$(fresh_repo d2b)" "$STOP" "func both(_ a: Int32, _ b: Int32) { kill(a, SIGTERM); kill(b, SIGTERM) }"
+expect fail "SessionStop.swift with no kill( fails (the one call must exist)" "$(fresh_repo d2c)" "$STOP" "let x = 1"
+expect fail "a kill( inside a comment counts as a call" "$(fresh_repo d2d)" "$STOP" "$ONE_TERM
+// then kill(pid, SIGTERM) again"
+expect fail "SIGKILL in SessionStop.swift fails" "$(fresh_repo d3)" "$STOP" "func term(_ pid: Int32) { kill(pid, SIGKILL) }"
+expect fail "SIGKILL named beside a correct call fails" "$(fresh_repo d3b)" "$STOP" "$ONE_TERM
+let escalate = SIGKILL"
+expect fail "SIGINT in SessionStop.swift fails" "$(fresh_repo d3c)" "$STOP" "$ONE_TERM
+let s = SIGINT"
+expect fail "SIGHUP in SessionStop.swift fails" "$(fresh_repo d3d)" "$STOP" "$ONE_TERM
+let s = SIGHUP"
+expect fail "SIGSTOP in SessionStop.swift fails" "$(fresh_repo d3e)" "$STOP" "$ONE_TERM
+let s = SIGSTOP"
+expect fail "any other signal name in SessionStop.swift fails" "$(fresh_repo d3f)" "$STOP" "$ONE_TERM
+let s = SIGUSR3"
+expect fail "a call that does not name SIGTERM fails" "$(fresh_repo d3g)" "$STOP" "func send(_ pid: Int32, _ sig: Int32) { kill(pid, sig) }"
+expect fail "signal 0 in SessionStop.swift fails" "$(fresh_repo d3h)" "$STOP" "func probe(_ pid: Int32) -> Bool { kill(pid, 0) == 0 }"
+expect fail "killpg in SessionStop.swift fails" "$(fresh_repo d4)" "$STOP" "$ONE_TERM
+func group(_ g: Int32) { killpg(g, SIGTERM) }"
+expect fail "kill(-pid, ...) in SessionStop.swift fails" "$(fresh_repo d5)" "$STOP" "func term(_ pid: Int32) { kill(-pid, SIGTERM) }"
+expect fail "kill(- with a space in SessionStop.swift fails" "$(fresh_repo d5b)" "$STOP" "func term(_ pid: Int32) { kill( -pid, SIGTERM) }"
+expect fail "pthread_kill in SessionStop.swift fails" "$(fresh_repo d5c)" "$STOP" "$ONE_TERM
+func t(_ x: pthread_t) { pthread_kill(x, SIGTERM) }"
+expect fail "Process.terminate in SessionStop.swift fails" "$(fresh_repo d6)" "$STOP" "$ONE_TERM
+func stop(_ p: Process) { p.terminate() }"
+expect fail "pkill in SessionStop.swift fails" "$(fresh_repo d6b)" "$STOP" "$ONE_TERM
+let argv = [\"/usr/bin/pkill\", \"claude\"]"
+expect fail "/bin/kill in SessionStop.swift fails" "$(fresh_repo d6c)" "$STOP" "$ONE_TERM
+let argv = [\"/bin/kill\", \"-9\"]"
+expect fail "NSRunningApplication.forceTerminate in SessionStop.swift fails" "$(fresh_repo d6d)" "$STOP" "$ONE_TERM
+func f(_ a: NSRunningApplication) { a.forceTerminate() }"
+expect pass "a word that merely contains SIG (DESIGN) is not a signal name" "$(fresh_repo d6e)" "$STOP" "$ONE_TERM
+// DESIGN NOTES: a plain-prose word"
+expect fail "a kill( call in any other file fails" "$(fresh_repo d7)" Sources/Bellhop/Other.swift "func f(_ pid: Int32) { ${KILL}pid, SIGTERM) }"
+expect fail "a probe kill(pid, 0) in a new file fails" "$(fresh_repo d7b)" Sources/App/Probe.swift "func f(_ pid: Int32) -> Bool { ${KILL}pid, 0) == 0 }"
+expect fail "Darwin.kill( in a new file fails" "$(fresh_repo d7c)" Sources/App/Probe.swift "func f(_ pid: Int32) { Darwin.${KILL}pid, SIGTERM) }"
+expect fail "kill with a space before the paren in a new file fails" "$(fresh_repo d7d)" Sources/App/Probe.swift "func f(_ pid: Int32) { kill (pid, SIGTERM) }"
+expect fail "killpg in a new file fails" "$(fresh_repo d7e)" Sources/App/Group.swift "func f(_ g: Int32) { killpg(g, SIGTERM) }"
+expect fail "a kill( call in a second hook-target file fails" "$(fresh_repo d7f)" Sources/BellhopHook/Other.swift "func f(_ pid: Int32) { ${KILL}pid, SIGTERM) }"
+expect fail "a second SessionStop.swift elsewhere with one call is not the allowed place" "$(fresh_repo d7g)" Sources/App/SessionStop.swift "$ONE_TERM"
+expect fail "a case variant of the SessionStop path is refused" "$(fresh_repo d7h)" Sources/Bellhop/sessionstop.swift "$ONE_TERM"
+expect pass "kill as part of a longer name is not a call (killGrace, skill)" "$(fresh_repo d7i)" Sources/App/Words.swift 'let killGrace = 2; func skill() {}; let r = skill(1)'
+expect pass "the word kill without a call is not a call" "$(fresh_repo d7j)" Sources/App/Words.swift '// a process that will not die is left alone, never killed'
+expect pass "a kill( call under Tests/ is out of scope" "$(fresh_repo d7k)" Tests/AppTests/Probe.swift "func f(_ pid: Int32) { ${KILL}pid, 0) }"
+# The pins: the existing calls, each by path and exact text, once.
+expect pass "a pinned liveness probe in its own file passes" "$(fresh_repo d8)" Sources/Bellhop/SessionStore.swift "$PIN_STORE_TEXT"
+expect pass "a pinned line passes with indentation and trailing spaces" "$(fresh_repo d8b)" Sources/Bellhop/SessionStore.swift "        $PIN_STORE_TEXT   "
+expect fail "a pinned line twice in its file fails (the second is a new call)" "$(fresh_repo d9)" Sources/Bellhop/SessionStore.swift "$PIN_STORE_TEXT
+$PIN_STORE_TEXT"
+expect fail "a pinned line in another file fails" "$(fresh_repo d9b)" Sources/Bellhop/Other.swift "$PIN_STORE_TEXT"
+expect fail "a changed pinned line fails" "$(fresh_repo d9c)" Sources/Bellhop/SessionStore.swift '!(kill(pid, SIGTERM) != 0 && errno == ESRCH)'
+expect fail "a pinned line with an extra call beside it fails" "$(fresh_repo d9d)" Sources/Bellhop/SessionStore.swift "$PIN_STORE_TEXT; kill(pid, SIGTERM)"
+expect fail "a new call beside a pinned one fails" "$(fresh_repo d9e)" Sources/Bellhop/SessionStore.swift "$PIN_STORE_TEXT
+func f(_ pid: Int32) { kill(pid, SIGTERM) }"
+expect pass "the pinned group signal of the Smart Titles command passes in its file" "$(fresh_repo d10)" Sources/Bellhop/SmartClassifiers.swift "$PIN_SMART_TEXT"
+expect fail "the pinned group signal text elsewhere fails" "$(fresh_repo d10b)" Sources/Bellhop/Jumper.swift "$PIN_SMART_TEXT"
+# Built by hand, like the lower-case sources/ case above: fresh_repo's Sources/ would fold the case.
+repo_d10="$TMP/d10c"
+mkdir -p "$repo_d10/sources/Bellhop"
+git -C "$repo_d10" init -q
+git -C "$repo_d10" config core.ignorecase false
+printf '%s\n' "$PIN_STORE_TEXT" > "$repo_d10/sources/Bellhop/SessionStore.swift"
+git -C "$repo_d10" add -A
+expect_repo fail "a pin in a case variant of its path fails" "$repo_d10"
+n=$((n + 1))
+repo_d="$(fresh_repo d11)"
+printf '%s\n' "func f(_ pid: Int32) { ${KILL}pid, SIGTERM) }" > "$repo_d/Sources/App/Untracked.swift"
+run_check "$repo_d" "$TMP/out.$n" || true
+if grep -qx 'check-banned: ok' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - an untracked file with a kill( call is ignored"; else FAIL=$((FAIL + 1)); echo "FAIL - untracked kill( call: $(cat "$TMP/out.$n")"; fi
+n=$((n + 1))
+repo_d2="$(fresh_repo d12)"
+expect fail "(setup) a new kill( call" "$repo_d2" Sources/App/Probe.swift "func f(_ pid: Int32) { ${KILL}pid, SIGTERM) }"
+if grep -q 'only Sources/Bellhop/SessionStop.swift may signal a process' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the failure names the one file that may signal"; else FAIL=$((FAIL + 1)); echo "FAIL - no hint in: $(cat "$TMP/out.$n")"; fi
+
 # --- error handling --------------------------------------------------------------------------
 n=$((n + 1))
 rc=0

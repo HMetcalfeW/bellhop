@@ -896,6 +896,17 @@ final class SessionStore {
         jumpHints(forThread: session.id, activeAt: session.updatedAt)
     }
 
+    /// What stopping a session's process needs that its row does not hold: the pid with the start time
+    /// the hook recorded for it, the TUI a sweep pinned, and what the store knows about other TUIs.
+    /// Nil for an id with no row. A Codex row's recorded start is not used: its hooks run in the shared
+    /// daemon, so that start is the daemon's and the row's own process is the pin.
+    func restartContext(for id: String) -> RestartContext? {
+        guard let row = sessions[id] else { return nil }
+        let recorded = Liveness.tracksTUI(row) ? nil : pidStarts[id].map { Date(timeIntervalSince1970: $0) }
+        return RestartContext(pid: row.pid, recordedStart: recorded, pin: tuiPins[id], tty: row.tty,
+                              jumpHints: jumpHints(for: row))
+    }
+
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
     /// This is housekeeping, not a your-turn moment: it is late by up to the expiry, so it neither
     /// sounds nor peeks.

@@ -8,6 +8,11 @@
 #     pinned in ALLOWLIST below, which takes an edit to this file and so the owner's review.
 # (b) AI-attribution strings must not appear in any tracked file except the documents that state
 #     the rule (AGENTS.md) and this check and its test.
+# (c) Vendor icons.
+# (d) Signals. The one place Bellhop may signal another process is Sources/Bellhop/SessionStop.swift:
+#     exactly one `kill(`, sending SIGTERM, and no other signal, process group or process-ending API
+#     in that file. Every other `kill(` in Sources is a pinned, existing one (KILL_PINS below), so a
+#     new signalling call anywhere fails until the owner edits this file.
 #
 # Reads tracked files only (git grep), so build output and untracked scratch never trip it. Every
 # search is `--text`: a `-diff` or `binary` line in .gitattributes would otherwise make git grep skip
@@ -219,6 +224,112 @@ if [ -n "$vendor_hits" ]; then
   printf '%s' "$vendor_hits" >&2
   failed=1
 fi
+
+# (d) Signals. Only Sources is read, and only tracked files, like the checks above.
+# A signalling call is `kill(` (also `Darwin.kill (`) and anything spelled `killpg`. The pins are the
+# calls that existed before this check: two liveness probes (signal 0 sends nothing), the
+# escalating stop of a child Bellhop started itself in Run.swift and the two hook helpers, and the
+# group signal of the Smart Titles command's own process group. Each is pinned by path and exact
+# text, once: a second copy of a pinned line is a new call. Adding a pin is a change to this
+# control file and needs the owner.
+KILL_RE='(^|[^[:alnum:]_])kill[[:space:]]*\('
+STOP_FILE='Sources/Bellhop/SessionStop.swift'
+KILL_PINS=(
+  $'Sources/Bellhop/SessionStore.swift\t!(kill(pid, 0) != 0 && errno == ESRCH)'
+  $'Sources/Bellhop/StatusNotices.swift\tkill(pid, 0) == 0 || errno == EPERM'
+  $'Sources/Bellhop/Run.swift\tif process.isRunning { kill(process.processIdentifier, SIGKILL) }'
+  $'Sources/Bellhop/SmartClassifiers.swift\tkill(-pid, signal)'
+  $'Sources/BellhopHook/CodexRPC.swift\tif process.isRunning { kill(process.processIdentifier, SIGKILL) }'
+  $'Sources/BellhopHook/CodexModels.swift\tkill(process.processIdentifier, SIGKILL)'
+)
+KILL_USED=" "
+
+# take_pin <path> <text>: true, and marks the pin used, if an unused pin names this path and text.
+take_pin() {
+  local i=0 want entry
+  want="$(trim "$2")"
+  for entry in "${KILL_PINS[@]}"; do
+    case "$KILL_USED" in
+      *" $i "*) ;;
+      *)
+        if [ "${entry%%$'\t'*}" = "$1" ] && [ "${entry#*$'\t'}" = "$want" ]; then
+          KILL_USED="$KILL_USED$i "
+          return 0
+        fi
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+signal_hits=""
+rc=0
+git -C "$ROOT" grep -z -n --text -E -e "$KILL_RE" -e 'killpg' -- ':(icase)Sources' >"$work/kill.out" || rc=$?
+if [ "$rc" -gt 1 ]; then
+  echo "check-banned: git grep failed (exit $rc) while checking for signals" >&2
+  exit 2
+fi
+while IFS= read -r -d '' hit_path; do
+  IFS= read -r -d '' hit_line
+  IFS= read -r hit_text || true
+  [ "$hit_path" = "$STOP_FILE" ] && continue
+  if grep -Eq 'killpg' <<<"$hit_text" || ! take_pin "$hit_path" "$hit_text"; then
+    signal_hits="$signal_hits$hit_path:$hit_line:$hit_text"$'\n'
+  fi
+done <"$work/kill.out"
+if [ -n "$signal_hits" ]; then
+  echo "check-banned: a signalling call outside the one allowed place (AGENTS.md: Safety): only $STOP_FILE may signal a process" >&2
+  printf '%s' "$signal_hits" >&2
+  failed=1
+fi
+
+# The one allowed place. Every spelling of the path that git tracks is checked, so a case variant is
+# not a way around it; only the exact path may hold the call (the loop above skipped only that).
+STOP_SIGNAL_RE='kill[[:space:]]*\([^,()]+,[[:space:]]*SIGTERM[[:space:]]*\)'
+# Any other signal name, a process group, a negative pid, and the other ways to end a process.
+STOP_BANNED_RE='(^|[^[:alnum:]_])SIG(KILL|INT|HUP|STOP|QUIT|USR1|USR2|CONT|TSTP|ABRT|ALRM)([^[:alnum:]_]|$)|killpg|kill[[:space:]]*\([[:space:]]*-|pthread_kill|pkill|killall|/bin/kill|\.terminate\(|\.forceTerminate\(|\.interrupt\(|\.suspend\(|raise\('
+while IFS= read -r -d '' file; do
+  lower="$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')"
+  [ "$lower" = "$(printf '%s' "$STOP_FILE" | tr '[:upper:]' '[:lower:]')" ] || continue
+  if [ "$file" != "$STOP_FILE" ]; then
+    echo "check-banned: $file is a case variant of $STOP_FILE; the one signalling file has exactly that name" >&2
+    failed=1
+  fi
+  rc=0
+  calls="$(git -C "$ROOT" grep -o -h --text -E -e "$KILL_RE" -- "$file")" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "check-banned: git grep failed (exit $rc) while counting signals in $file" >&2
+    exit 2
+  fi
+  count=0
+  [ -z "$calls" ] || count="$(printf '%s\n' "$calls" | wc -l | tr -d ' ')"
+  if [ "$count" -ne 1 ]; then
+    echo "check-banned: $file holds $count kill( calls; it must hold exactly one (AGENTS.md: Safety)" >&2
+    failed=1
+  fi
+  rc=0
+  lines="$(git -C "$ROOT" grep -n --text -E -e "$KILL_RE" -- "$file")" || rc=$?
+  if [ "$rc" -eq 0 ] && grep -Eqv -e "$STOP_SIGNAL_RE" <<<"$lines"; then
+    echo "check-banned: the kill( call in $file must send SIGTERM and nothing else, as kill(<pid>, SIGTERM):" >&2
+    echo "$lines" >&2
+    failed=1
+  fi
+  rc=0
+  banned="$(git -C "$ROOT" grep -n --text -E -e "$STOP_BANNED_RE" -- "$file")" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "check-banned: $file names a signal or call it must never use (AGENTS.md: Safety):" >&2
+    echo "$banned" >&2
+    failed=1
+  fi
+  # A signal name other than SIGTERM, whatever it is (SIGPIPE, SIGUSR3, ...).
+  others="$(git -C "$ROOT" grep -o -h --text -E -e '(^|[^[:alnum:]_])SIG[A-Z0-9]+' -- "$file" | grep -Ev 'SIGTERM$' || true)"
+  if [ -n "$others" ]; then
+    echo "check-banned: $file names a signal other than SIGTERM:" >&2
+    echo "$others" >&2
+    failed=1
+  fi
+done < <(git -C "$ROOT" ls-files -z -- ':(icase)Sources')
 
 EXEMPT=(':(exclude)AGENTS.md' ':(exclude)scripts/check-banned.sh' ':(exclude)scripts/test-check-banned.sh')
 
