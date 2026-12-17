@@ -626,3 +626,115 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         }
     }
 }
+
+// MARK: - Changing settings
+
+@MainActor @Suite struct AgentsSettingsViewChangeTests {
+    init() { _ = TestEnv.support }
+    private let fast = HarnessRowID("claude.fast")
+
+    @Test func aChoicePageRegistersOnePickTargetPerChoiceThatIsNotTheHandSetOne() throws {
+        let agents = AgentsSettingsModel.demo(.choice)
+        let id = HarnessRowID("claude.model")
+        let probe = live(agents, route: .list(id))
+        let keys = agents.keyRows(for: .list(id))
+        #expect(!keys.isEmpty)
+        #expect(probe.actions(among: keys) == keys, "every choice of the page is a target, top to bottom")
+        for key in keys {
+            let rect = try #require(probe.frame(key))
+            #expect(rect.width == 540 && rect.height == 32, "\(key): a full-width 32 pt row")
+        }
+        #expect(probe.frame(.confirm) == nil && probe.frame(.cancel) == nil, "no question is open")
+    }
+
+    @Test func theQuestionRegistersItsTwoButtonsAndTheChoicesStayTargets() throws {
+        let agents = AgentsSettingsModel.demo(.choiceConfirm)
+        let id = HarnessRowID("claude.model")
+        let probe = live(agents, route: .list(id))
+        let confirm = try #require(probe.frame(.confirm)), cancel = try #require(probe.frame(.cancel))
+        #expect(cancel.maxX < confirm.minX, "Cancel then the confirm button")
+        #expect(confirm.maxX <= 550)
+        #expect(probe.actions(among: agents.keyRows(for: .list(id))).count == agents.keyRows(for: .list(id)).count)
+    }
+
+    @Test func whileSavingNoChoiceIsATargetAndTheRowSaysSaving() throws {
+        let agents = AgentsSettingsModel.demo(.choiceSaving)
+        let id = HarnessRowID("claude.model")
+        #expect(agents.saving != nil)
+        let probe = live(agents, route: .list(id), expectsTargets: false)
+        #expect(probe.targets.allSatisfy { target in
+            ![AgentsAction.confirm, .cancel].contains { stub($0) == target.target }
+        })
+        #expect(agents.keyRows(for: .list(id)).isEmpty)
+        #expect(!probe.targets.contains { target in (0..<40).contains { stub(.pick($0)) == target.target } })
+    }
+
+    @Test func aSwitchIsA44By32TargetEndingAtX540AndTheQuestionOpensUnderItsRow() throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        agents.perform(.toggle(fast))
+        #expect(agents.question?.row == fast)
+        let probe = live(agents)
+        let frame = try #require(probe.frame(.toggle(fast)))
+        #expect(frame.width == 44 && frame.height == 32)
+        #expect(frame.maxX == 546, "the switch drawn in its middle ends at x 540, as on the Hooks page")
+        let confirm = try #require(probe.frame(.confirm))
+        #expect(confirm.minY >= frame.maxY, "the question is under the row it asks about")
+        #expect(probe.frame(.cancel) != nil)
+    }
+
+    @Test func aSwitchWithNoQuestionRegistersOnlyTheSwitchNotTheRow() throws {
+        let agents = AgentsSettingsModel.demo(.claude)
+        let probe = live(agents)
+        let frame = try #require(probe.frame(.toggle(fast)))
+        #expect(frame.width == 44, "the row is not the target")
+        #expect(probe.frame(.confirm) == nil)
+    }
+
+    @Test func aSwitchThatCannotBeChangedRegistersNothing() throws {
+        let saving = AgentsSettingsModel.demo(.choiceSaving)
+        saving.perform(.tab(.claude))
+        let probe = live(saving)
+        #expect(probe.frame(.toggle(fast)) == nil, "while a write runs")
+        let locked = model(claude: [HarnessReading(id: "claude.fast", value: .bool(true), origin: .managed,
+                                                   layers: [HarnessLayerValue(layer: .managed, value: .bool(true))],
+                                                   locked: true)])
+        #expect(live(locked).frame(.toggle(fast)) == nil, "locked by managed settings")
+    }
+
+    @Test func aResultShowsOnHomeUnderTheFolderFooterAndIsNoTarget() throws {
+        let agents = AgentsSettingsModel.demo(.choiceSaved)
+        let status = try #require(agents.writeStatus)
+        #expect(status.dot == nil)
+        let px = try render(agents)
+        #expect(dots(in: px).isEmpty, "a quiet result has no dot")
+    }
+
+    @Test(arguments: [AgentsDemoState.choiceOverridden, .choiceConflict, .choiceRefused, .choiceReadonly])
+    func aResultThatNeedsAttentionDrawsOneDot(state: AgentsDemoState) throws {
+        let agents = AgentsSettingsModel.demo(state)
+        #expect(agents.writeStatus?.dot != nil, "\(state)")
+        let px = try shot(state)
+        #expect(dots(in: px).count >= 1, "\(state)")
+    }
+
+    @Test func aLongModelListScrollsAndItsNamesAreCutInsideTheRow() throws {
+        let agents = AgentsSettingsModel.demo(.choiceModels)
+        let page = try #require(agents.choicePage(HarnessRowID("codex.model")))
+        #expect(page.rows.count >= 18)
+        let probe = live(agents, route: .list(HarnessRowID("codex.model")))
+        #expect(probe.targets.count < page.rows.count + 2, "the list is lazy: rows below the fold are not laid out")
+    }
+
+    @Test func everyChangeShotHasItsStateOnTheModel() {
+        #expect(AgentsSettingsModel.demo(.choiceConfirm).question?.text == "Set Model to Opus for Claude Code?")
+        #expect(AgentsSettingsModel.demo(.choiceUnknownModel).choicePage(HarnessRowID("codex.effort"))?
+            .footer.hasSuffix("Codex didn't list this model's choices.") == true)
+        #expect(AgentsSettingsModel.demo(.choiceCompact).choicePage(HarnessRowID("codex.compactAt"))?
+            .rows.contains { $0.note == "Set by hand" && $0.ticked } == true)
+        #expect(AgentsSettingsModel.demo(.choiceReadonly).choicePage(HarnessRowID("codex.web"))?.locked == true)
+        let mcp = AgentsSettingsModel.demo(.toggleConfirm)
+        #expect(mcp.question?.text == "Turn off MCP server · linear for Codex?")
+        #expect(mcp.question?.confirm == "Turn Off")
+        #expect(mcp.question?.detail == "Open Codex sessions reload it.")
+    }
+}

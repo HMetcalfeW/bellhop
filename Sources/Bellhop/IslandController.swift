@@ -306,6 +306,7 @@ final class IslandController: NSObject {
     private var recoveryLayoutChangedAt: TimeInterval?
     private var hookQuestionChangedAt: TimeInterval?
     private var phoneQuestionChangedAt: TimeInterval?
+    private var agentsQuestionChangedAt: TimeInterval?
     private var phoneComparisonShownAt: TimeInterval?
     /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
     /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
@@ -758,6 +759,11 @@ final class IslandController: NSObject {
         }
         if target == .settings(.phone(.confirmDisconnect)) {
             changed = [changed, phoneQuestionChangedAt].compactMap { $0 }.max()
+        }
+        // The Agents question's button writes a setting, so a click aimed at what was there before it
+        // opened or moved is dropped.
+        if target == .settings(.agents(.confirm)) {
+            changed = [changed, agentsQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
            case .compare = phone.setupState {
@@ -1363,11 +1369,13 @@ final class IslandController: NSObject {
         let before = model.route
         let asking = model.confirmingHookOff
         let disconnecting = model.phone.confirmingDisconnect
+        let agentsAsking = model.agents.question
         let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
+        if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
         // Another app may have let go of the shortcut since launch.
         if model.route == .general, before != .general, let retry = general.retryShortcuts {
             let shortcuts = retry()

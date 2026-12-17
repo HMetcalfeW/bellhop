@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Observation
 import SwiftUI
 import Testing
@@ -541,5 +542,130 @@ import Testing
         h.onChange = { changes += 1 }
         h.install()
         #expect(h.state == .active && changes == 1)
+    }
+}
+
+/// The Agents question's button writes a setting, so these run the controller's own path: a click on a
+/// laid-out row, the question under it, and the store's write through a fake hook runner.
+@MainActor @Suite(.serialized) struct SettingsClickGuardAgentsTests {
+    private let modelRow = HarnessRowID("claude.model")
+    private let fast = HarnessRowID("claude.fast")
+
+    private struct Setup {
+        let rig: SettingsClickGuardTests.Rig
+        let fake: FakeHarnessRunner
+        let clock: SettingsClickGuardTests.Box<TimeInterval>
+        var agents: AgentsSettingsModel { rig.c.settingsModel!.agents }
+
+        func writes() -> [[String]] { fake.calls.map(\.args).filter { $0.count > 1 && $0[1] == "write" } }
+
+        func click(_ action: AgentsAction) throws {
+            rig.settle { rig.rect(.agents(action)) != nil }
+            let rect = try #require(rig.rect(.agents(action)), "\(action) is not laid out")
+            rig.click(CGPoint(x: rect.midX, y: rect.midY), count: 1)
+        }
+    }
+
+    /// An island with the Agents page open on a loaded Claude snapshot.
+    private func setup() -> Setup {
+        let fake = FakeHarnessRunner()
+        let clock = SettingsClickGuardTests.Box<TimeInterval>(1000)
+        let rig = SettingsClickGuardTests.Rig(hosted: true)
+        rig.c.harnessStore = HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner)
+        rig.c.wireSettings()
+        rig.c.uptime = { clock.value }
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.agents)))
+        // Opening settings reads both harnesses and the page reads Claude again: only the newest read counts.
+        let read = fake.calls.lastIndex { $0.args.prefix(3) == ["harness-config", "read", "claude"] } ?? 0
+        fake.answer(read, 0, harnessJSON(HarnessSnapshot(
+            harness: AgentHarness.claude, version: "sha256:t",
+            files: [HarnessFile(layer: .user, path: "/Users/you/.claude/settings.json", state: "ok")],
+            readings: [HarnessReading(id: "claude.model", value: .string("fable"), origin: .user,
+                                      layers: [HarnessLayerValue(layer: .user, value: .string("fable"))])])))
+        return Setup(rig: rig, fake: fake, clock: clock)
+    }
+
+    private func opus(_ agents: AgentsSettingsModel) -> Int {
+        guard let snapshot = agents.snapshot, let setting = HarnessCatalog.setting("claude.model") else { return -1 }
+        return HarnessCatalog.options(for: setting, instance: nil, in: snapshot)
+            .firstIndex { $0.value == .string("opus") } ?? -1
+    }
+
+    @Test func aClickOnAChoiceThenItsConfirmButtonReachesTheStoresWrite() throws {
+        let s = setup()
+        try s.click(.open(modelRow))
+        #expect(s.rig.c.settingsModel?.route == .agents(.list(modelRow)))
+        try s.click(.pick(opus(s.agents)))
+        #expect(s.agents.question != nil)
+        #expect(s.writes().isEmpty, "the pick asked and wrote nothing")
+        try s.click(.confirm)
+        let sent = try #require(s.writes().last)
+        let request = try #require(HarnessWriteRequest.decode(sent[2]))
+        #expect(request.id == "claude.model" && request.value == .string("opus"))
+        #expect(s.agents.saving != nil)
+    }
+
+    @Test func aClickOnASwitchAsksUnderItsRowAndTheConfirmButtonWrites() throws {
+        let s = setup()
+        try s.click(.toggle(fast))
+        #expect(s.agents.question?.row == fast)
+        #expect(s.writes().isEmpty)
+        try s.click(.confirm)
+        let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
+        #expect(request.id == "claude.fast" && request.value == .bool(true))
+    }
+
+    @Test func aSecondClickOnTheSwitchClosesTheQuestionAndWritesNothing() throws {
+        let s = setup()
+        try s.click(.toggle(fast))
+        try s.click(.toggle(fast))
+        #expect(s.agents.question == nil)
+        #expect(s.writes().isEmpty)
+    }
+
+    @Test func aQuestionOpeningStartsTheGuardForTheConfirmButtonOnly() throws {
+        let s = setup()
+        try s.click(.toggle(fast))
+        let confirm = IslandTarget.settings(.agents(.confirm)), quit = IslandTarget.settings(.quit)
+        #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! < Motion.rowClickGuard)
+        s.clock.value += Motion.rowClickGuard + 0.05
+        #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! > Motion.rowClickGuard)
+        #expect(s.rig.c.settingsChangeSince(s.clock.value, for: quit)! >= 0)
+    }
+
+    @Test func aQuestionThatClosesRestartsTheGuardAndAStepThatLeavesItAloneDoesNot() throws {
+        let s = setup()
+        try s.click(.toggle(fast))
+        s.clock.value += 5
+        let confirm = IslandTarget.settings(.agents(.confirm))
+        s.rig.c.perform(.settings(.agents(.tab(.claude))))  // the shown tab again: a no-op
+        #expect(s.agents.question != nil)
+        #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! >= 5)
+        s.rig.c.perform(.settings(.agents(.cancel)))
+        #expect(s.agents.question == nil)
+        #expect(s.rig.c.settingsChangeSince(s.clock.value, for: confirm)! < Motion.rowClickGuard)
+    }
+
+    @Test func aDroppedActionIsStillDroppedForReadOnlyRowsAndOffPageChoices() {
+        let s = setup()
+        for action in [AgentsAction.toggle(HarnessRowID("claude.mode")), .toggle(HarnessRowID("claude.hooks")),
+                       .open(HarnessRowID("claude.hooks")), .pick(0), .confirm, .cancel] {
+            s.rig.c.perform(.settings(.agents(action)))
+        }
+        #expect(s.agents.question == nil && s.agents.saving == nil)
+        #expect(s.writes().isEmpty)
+        #expect(s.rig.c.settingsModel?.route == .agents(.home))
+    }
+
+    @Test func aGuardedClickOnConfirmIsDroppedByThePolicy() {
+        let target = IslandTarget.settings(.agents(.confirm))
+        let input = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5, sinceSettingsChange: 0.1)
+        #expect(InteractionPolicy.click(input) == .none)
+        let later = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5,
+                               sinceSettingsChange: Motion.rowClickGuard + 0.01)
+        #expect(InteractionPolicy.click(later) == .perform(target))
+        let second = ClickInput(shown: .expanded, target: target, clickCount: 2, sinceOpen: 5, sinceSettingsChange: 5)
+        #expect(InteractionPolicy.click(second) == .none, "a double click never confirms")
     }
 }
