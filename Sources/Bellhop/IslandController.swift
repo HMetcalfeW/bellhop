@@ -760,7 +760,7 @@ final class IslandController: NSObject {
         if target?.isJumpRecoveryAction == true {
             changed = [changed, recoveryLayoutChangedAt].compactMap { $0 }.max()
         }
-        if target == .settings(.confirmHookOff(.claude)) || target == .settings(.confirmHookOff(.codex)) {
+        if case .settings(.confirmHookOff) = target {
             changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmDisconnect)) {

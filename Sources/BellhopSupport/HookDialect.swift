@@ -25,16 +25,17 @@ public enum HookDialect: Equatable, Sendable {
     }
 
     /// What the hook prints on stdout for this native payload, or nil to print nothing. Antigravity
-    /// parses stdout as JSON and treats a `PreToolUse` reply without a `decision` as an allow, so
-    /// that event gets no output at all (an empty reply fails open and leaves its own prompt in place).
+    /// parses stdout as JSON and treats `{}` on a decision-bearing event as an allow, so only the
+    /// events hooks.md lists as non-deciding get a reply; `PreToolUse` and any name Bellhop does not
+    /// know get no output at all (an empty reply fails open and leaves its own prompt in place).
     /// Claude can add hook stdout to the model's context, so it gets none.
     public func reply(to payload: [String: Any]) -> String? {
         switch self {
         case .claudeV1: nil
         case .agy:
             switch payload["hookEventName"] as? String {
-            case nil, "PreToolUse": nil
-            default: "{}"
+            case "SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop": "{}"
+            default: nil
             }
         }
     }
@@ -87,7 +88,7 @@ public enum HookDialect: Equatable, Sendable {
         case "PreInvocation":
             // protojson omits a zero, so a missing count is the first model call of the turn.
             let count = payload["invocationNum"]
-            guard count == nil || (count as? Int) == 0 else { return nil }
+            guard count == nil || isZero(count) else { return nil }
             event["hook_event_name"] = "UserPromptSubmit"
             if let prompt = payload["lastUserInput"] as? String { event["prompt"] = prompt }
         case "PreToolUse", "PostToolUse":
@@ -115,6 +116,12 @@ public enum HookDialect: Equatable, Sendable {
             return nil
         }
         return event
+    }
+
+    /// A JSON `false` decodes to an NSNumber that bridges to Int 0, so booleans are refused by type.
+    private static func isZero(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+        return number.doubleValue == 0
     }
 
     private static func addAgyTool(_ tool: String, args: Any?, to event: inout [String: Any]) {

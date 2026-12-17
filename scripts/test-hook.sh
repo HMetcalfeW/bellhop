@@ -172,8 +172,9 @@ check "codex argv, no listener: exit 0 and silent" test $rc -eq 0 -a -z "$out"
 rm -rf "${SPOOL:?}"
 
 echo "== agy hook mode"
-# Antigravity reads stdout as JSON: `{}` for every event except PreToolUse, which prints nothing
-# (an empty reply fails open, while any reply there could count as an allow).
+# Antigravity reads stdout as JSON: `{}` only for the events it documents as non-deciding; PreToolUse
+# and any name Bellhop does not know print nothing (an empty reply fails open, while `{}` on a
+# decision-bearing event counts as an allow).
 start_listener
 "$HOOK" agy <<<'{"conversationId":"ag-1","hookEventName":"SessionStart","cwd":"/tmp/p","modelName":"auto","transcriptPath":"/tmp/secret.jsonl"}' >"$T/ag.out" 2>"$T/ag.err"; rc=$?
 wait_lines 1 || bad "agy envelope received"
@@ -194,10 +195,14 @@ check "agy PreToolUse: exit 0, stdout and stderr empty" test $rc -eq 0 -a ! -s "
 check "agy PreToolUse: run_command is Bash with its command clipped to 1500 + ellipsis" test "$(q 2 "d['event']['tool_name'], d['event']['tool_use_id'], len(d['event']['tool_input']['command'])")" = "Bash toolu_01 1501"
 check "agy PreToolUse: no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
 
-# Only PreToolUse is silent, for the agy argument; Claude and Codex are silent for every event.
-for ev in PostToolUse PreInvocation Stop SessionStart; do
+# For the agy argument only the non-deciding events print `{}`; Claude and Codex are silent for every event.
+for ev in PostToolUse PreInvocation PostInvocation Stop SessionStart; do
   out="$("$HOOK" agy <<<"{\"conversationId\":\"ag-3\",\"hookEventName\":\"$ev\"}" 2>&1)"
   check "agy $ev: stdout is exactly {}" test "$out" = "{}"
+done
+for ev in Notification SubagentStop PreCompact stop; do
+  out="$("$HOOK" agy <<<"{\"conversationId\":\"ag-3\",\"hookEventName\":\"$ev\"}" 2>&1)"
+  check "agy unknown event $ev: silent" test -z "$out"
 done
 out="$("$HOOK" agy <<<'{"conversationId":"ag-3"}' 2>&1)"
 check "agy with no event name: silent" test -z "$out"
@@ -211,13 +216,15 @@ stop_listener
 
 start_listener
 rm -rf "${SPOOL:?}"
-for ev in '{"conversationId":"ag-drop","hookEventName":"PreInvocation","invocationNum":1}' \
-          '{"conversationId":"ag-drop","hookEventName":"PostInvocation","invocationNum":1}' \
-          '{"conversationId":"ag-drop","rootConversationId":"ag-parent","hookEventName":"SessionStart"}' \
-          '{"conversationId":"ag-drop","hookEventName":"Notification"}' \
-          '{"hookEventName":"Stop"}'; do
+# Each case is "<expected stdout>|<payload>"; an unknown event name is dropped and gets no reply.
+for item in '{}|{"conversationId":"ag-drop","hookEventName":"PreInvocation","invocationNum":1}' \
+            '{}|{"conversationId":"ag-drop","hookEventName":"PostInvocation","invocationNum":1}' \
+            '{}|{"conversationId":"ag-drop","rootConversationId":"ag-parent","hookEventName":"SessionStart"}' \
+            '|{"conversationId":"ag-drop","hookEventName":"Notification"}' \
+            '{}|{"hookEventName":"Stop"}'; do
+  want="${item%%|*}"; ev="${item#*|}"
   out="$("$HOOK" agy <<<"$ev" 2>"$T/ag.err")"; rc=$?
-  check "agy dropped event: $(printf '%s' "$ev" | cut -c1-70): {} printed, exit 0, stderr empty" test $rc -eq 0 -a "$out" = "{}" -a ! -s "$T/ag.err"
+  check "agy dropped event: $(printf '%s' "$ev" | cut -c1-70): stdout '$want', exit 0, stderr empty" test $rc -eq 0 -a "$out" = "$want" -a ! -s "$T/ag.err"
 done
 "$HOOK" agy <<<'{"conversationId":"ag-next","hookEventName":"Stop","terminationReason":"USER_CANCELED"}' >/dev/null
 wait_lines 1 || bad "agy event after the dropped ones received"

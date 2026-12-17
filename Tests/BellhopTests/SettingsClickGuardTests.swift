@@ -240,6 +240,33 @@ import Testing
         func delete() throws { saved = nil }
     }
 
+    @Test(arguments: HookAgent.allCases)
+    func theTurnOffQuestionIgnoresAClickAimedAtWhatWasThereBefore(agent: HookAgent) throws {
+        let rig = Rig()
+        let clock = Box<TimeInterval>(1000)
+        rig.c.uptime = { clock.value }
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.hooks)))
+        let model = try #require(rig.c.settingsModel)
+        model.updateSystem {
+            $0.claude = .installed(count: 13, total: 13)
+            $0.codex = .active
+            $0.agy = .installed
+        }
+        clock.value += Motion.rowClickGuard * 4  // the page itself is old enough, only the question is new
+        rig.c.perform(.settings(.toggleHook(agent)))
+        #expect(model.confirmingHookOff == agent)
+
+        let confirm = IslandTarget.settings(.confirmHookOff(agent))
+        func click(_ timestamp: TimeInterval) -> ClickAction {
+            InteractionPolicy.click(ClickInput(shown: .expanded, target: confirm, clickCount: 1, sinceOpen: 5,
+                                               sinceSettingsChange: rig.c.settingsChangeSince(timestamp, for: confirm)))
+        }
+        #expect(click(clock.value - 0.01) == .none)
+        #expect(click(clock.value + Motion.rowClickGuard / 2) == .none)
+        #expect(click(clock.value + Motion.rowClickGuard + 0.01) == .perform(confirm))
+    }
+
     @Test func doubleClickOnTheRootsAboutRowQuits() throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))

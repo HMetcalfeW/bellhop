@@ -95,6 +95,23 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.hooks.agy == .installed, "the root Hooks row has its value with no Settings visit")
     }
 
+    /// The first-run guide the controller shows while no Claude or Codex hook is present, with the
+    /// Antigravity state it holds after each answer to `agy-status`.
+    @Test func installedAntigravityDoesNotConnectTheGuide() throws {
+        let rig = launchedRig()
+        rig.answer("agy-status", code: 1)
+        #expect(rig.hooks.agy == .notInstalled)
+        let baseline = try #require(rig.c.ui.setup, "no Claude or Codex hook, so the guide is up")
+        #expect(baseline.state == .notConnected)
+
+        for (code, expected) in [(Int32(0), AgyHookState.installed), (2, .partial), (5, .error)] {
+            rig.c.runSettingsEffect(.refreshHookStatus)
+            rig.answer("agy-status", code: code)
+            #expect(rig.hooks.agy == expected)
+            #expect(rig.c.ui.setup == baseline, "Antigravity \(expected) must not connect or change the guide")
+        }
+    }
+
     @Test func launchingStartsNoInstallOrRemoval() {
         let rig = launchedRig()
         #expect(!rig.runs.value.contains { $0 == "agy-install" || $0 == "agy-uninstall" })
@@ -283,13 +300,6 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(SetupGuide(inputs).state == .notConnected)
         inputs.running = [.agy: .installing, .claude: .installing]
         #expect(SetupGuide(inputs).state == .connecting)
-    }
-
-    @Test func installedAntigravityDoesNotConnectTheGuide() {
-        let inputs = SetupInputs(claude: .installed(count: 0, total: SetupInputs.eventTotal), codex: .notInstalled,
-                                 found: [.claude, .codex])
-        #expect(!inputs.anyConnected)
-        #expect(SetupGuide(inputs).state == .notConnected)
     }
 
     @Test func anAntigravityRowIsNamedAndDrawnLikeAnyHarness() {

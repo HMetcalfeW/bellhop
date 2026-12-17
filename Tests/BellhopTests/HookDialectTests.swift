@@ -249,6 +249,12 @@ import Testing
         #expect(agy("PreInvocation", ["invocationNum": NSNull()]) == nil)
     }
 
+    // A JSON `false` decodes to an NSNumber that bridges to Int 0, so it must not count as the first call.
+    @Test(arguments: ["false", "true"])
+    func aBooleanModelCallCountIsDropped(raw: String) {
+        #expect(agy("PreInvocation", ["invocationNum": fragment(raw)]) == nil)
+    }
+
     @Test func aPostInvocationIsDropped() {
         #expect(agy("PostInvocation") == nil)
         #expect(agy("PostInvocation", ["invocationNum": 0]) == nil)
@@ -468,9 +474,15 @@ import Testing
         #expect(HookDialect.claudeV1.reply(to: [:]) == nil)
     }
 
-    @Test(arguments: ["SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop", "SubagentStop", "Unknown"])
-    func antigravityRepliesWithAnEmptyObject(name: String) {
+    @Test(arguments: ["SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop"])
+    func antigravityRepliesWithAnEmptyObjectToTheNonDecidingEvents(name: String) {
         #expect(HookDialect.agy.reply(to: agyPayload(name)) == "{}")
+    }
+
+    // An unknown name could be a decision-bearing event, where `{}` would count as an allow.
+    @Test(arguments: ["SubagentStop", "Unknown", "Notification", "PreCompact", "", "pretooluse", "stop", " Stop"])
+    func antigravityRepliesWithNothingToAnEventItDoesNotKnow(name: String) {
+        #expect(HookDialect.agy.reply(to: agyPayload(name)) == nil)
     }
 
     @Test func antigravityRepliesWithNothingToAPreToolUse() {
