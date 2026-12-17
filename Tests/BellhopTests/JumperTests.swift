@@ -101,13 +101,34 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
             guard mkfifo(path, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
 
-        /// Opening for writing waits for a reader, so this returns once the child has the pipe; closing
-        /// it gives the child end-of-file.
-        func release() async {
+        /// A file the shell that reads the pipe creates once its reader has ended.
+        var endedMarker: String { directory.appendingPathComponent("reader-ended").path }
+
+        /// Opens the writing end once a reader has the pipe, and closes it so the reader gets end-of-file.
+        /// The open does not block: no reader yet is `ENXIO`, and the loop tries again until a reader
+        /// shows up or `readerEnded` says none ever will. Returns whether the reader was released.
+        func release(readerEnded: @escaping @Sendable () -> Bool) async -> Bool {
             let target = path
+            return await Task.detached {
+                while true {
+                    let descriptor = open(target, O_WRONLY | O_NONBLOCK)
+                    if descriptor >= 0 {
+                        close(descriptor)
+                        return true
+                    }
+                    guard errno == ENXIO, !readerEnded() else { return false }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }.value
+        }
+
+        /// Returns once the shell that reads the pipe has seen its reader end.
+        func waitForReaderToEnd() async {
+            let marker = endedMarker
             await Task.detached {
-                let descriptor = open(target, O_WRONLY)
-                if descriptor >= 0 { close(descriptor) }
+                while !FileManager.default.fileExists(atPath: marker) {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
             }.value
         }
 
@@ -139,7 +160,8 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(!afterDrain, "not run after the queue drained")
         // Without a launched child nothing would ever open the pipe for reading.
         guard launched else { return }
-        await fifo.release()
+        let released = await fifo.release { arrival.hasArrived }
+        #expect(released, "the child opened the pipe for reading")
         var status: Int32?
         for await value in statuses { status = value; break }
         #expect(status == 0, "the completion arrives once the child ends")
@@ -161,13 +183,19 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
     @Test func capturesParentOutputWhenAChildKeepsStdoutOpen() async throws {
         let fifo = try Fifo()
         defer { fifo.remove() }
-        // The background `cat` inherits the captured stdout and cannot end until the test releases it.
-        let r = await result("/bin/sh", ["-c", "printf parent; /bin/cat \"$1\" &", "sh", fifo.path])
+        // The background `cat` inherits the captured stdout and cannot end until the test releases it. Its shell
+        // leaves a marker when `cat` ends, which also covers a `cat` that never started.
+        let script = "printf parent; { /bin/cat \"$1\"; : > \"$2\"; } &"
+        let r = await result("/bin/sh", ["-c", script, "sh", fifo.path, fifo.endedMarker])
         #expect(r.0 == 0)
         #expect(r.1 == "parent")
         // Without the shell's own output nothing is known to have started the reader that release() waits for.
         guard r.0 == 0, r.1 == "parent" else { return }
-        await fifo.release()
+        let marker = fifo.endedMarker
+        let released = await fifo.release { FileManager.default.fileExists(atPath: marker) }
+        #expect(released, "the background reader opened the pipe")
+        guard released else { return }
+        await fifo.waitForReaderToEnd()
     }
 
     @Test func nilCompletionIsFine() {

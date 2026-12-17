@@ -16,6 +16,9 @@ private enum BannedTemporaryDirectory {
          "a private read of TMPDIR that the shared helper already does"),
     ]
 
+    /// The file that holds the helpers, and the only one whose helper lines are exempt.
+    static let helperFile = "Support.swift"
+
     /// The helpers' own lines; they are the only places that name Foundation's directory.
     static let helperFallback = "return FileManager.default.temporary" + "Directory"
     static let foundationHelper = "static var foundationTemporary" + "Directory: URL { FileManager.default.temporary" + "Directory }"
@@ -23,7 +26,7 @@ private enum BannedTemporaryDirectory {
 
     /// `file:line` and the reason, for every banned construct in `source`; the line is where it starts.
     static func violations(in source: String, file: String) -> [String] {
-        let allowed = [helperFallback, helperRead, foundationHelper]
+        let allowed = file == helperFile ? [helperFallback, helperRead, foundationHelper] : []
         let kept = source.split(separator: "\n", omittingEmptySubsequences: false)
             .map { allowed.contains($0.trimmingCharacters(in: .whitespaces)) ? "" : String($0) }
             .joined(separator: "\n")
@@ -65,7 +68,7 @@ private enum BannedTemporaryDirectory {
         #expect(support.contains(BannedTemporaryDirectory.helperFallback))
         #expect(support.contains(BannedTemporaryDirectory.helperRead))
         #expect(support.contains(BannedTemporaryDirectory.foundationHelper))
-        #expect(BannedTemporaryDirectory.violations(in: support, file: "Support.swift").isEmpty)
+        #expect(BannedTemporaryDirectory.violations(in: support, file: BannedTemporaryDirectory.helperFile).isEmpty)
     }
 
     @Test(arguments: BannedTemporaryDirectory.constructs.map { $0.sample })
@@ -79,6 +82,15 @@ private enum BannedTemporaryDirectory {
         #expect(BannedTemporaryDirectory.violations(in: "let root = TestEnv.temporary" + "Directory", file: "Sample.swift").isEmpty)
         let other = "let root = x ?? FileManager.default.temporary" + "Directory"
         #expect(BannedTemporaryDirectory.violations(in: other, file: "Sample.swift").count == 1)
+    }
+
+    // The helper's lines are exempt in the file that holds the helper and nowhere else.
+    @Test(arguments: [BannedTemporaryDirectory.helperFallback, BannedTemporaryDirectory.foundationHelper])
+    func theHelpersOwnLinesAreFlaggedInAnyOtherFile(line: String) {
+        let source = "func f() -> URL {\n    \(line)\n}"
+        #expect(BannedTemporaryDirectory.violations(in: source, file: BannedTemporaryDirectory.helperFile).isEmpty)
+        let found = BannedTemporaryDirectory.violations(in: source, file: "Other.swift")
+        #expect(found.count == 1 && found[0].hasPrefix("Other.swift:2: "), "\(found)")
     }
 
     // The helper follows TMPDIR, which Foundation's directory does not.

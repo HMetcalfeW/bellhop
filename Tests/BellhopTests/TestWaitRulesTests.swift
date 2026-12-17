@@ -9,6 +9,9 @@ import Testing
 // The banned constructs are built from pieces so that this file does not contain them. Each is a
 // pattern over the whole file, so a call split over lines or written with spaces is still found.
 private enum Banned {
+    /// The current time of the wall clock or of either system clock, in the forms a test writes it.
+    static let clockNow = #"(?:\bDa"# + #"te\s*\(\s*\)|\bDa"# + #"te\s*\.\s*no"# + #"w\b|\b(?:Continuous|Suspending)Cl"# + #"ock\s*(?:\(\s*\))?\s*\.no"# + #"w\b)"#
+
     /// A pattern for the construct, a way to write it, and why it is banned.
     static let constructs: [(pattern: String, sample: String, why: String)] = [
         (#"\.time"# + #"Limit\s*\("#, ".time" + "Limit(.minutes(1))", "a per-test clock that starts when the test is queued"),
@@ -17,8 +20,16 @@ private enum Banned {
         (#"\.wait\s*\(\s*"# + "until", ".wait(" + "until: date)", "a blocking wait that gives up on a clock"),
         (#"Task\.sleep\s*\(\s*for:\s*\.sec"# + "onds", "Task.sleep(for: .sec" + "onds(1))",
          "a seconds-scale real sleep that keeps running while the test queues, and can fire in product code"),
-        (#"(?:while|if|guard)\b[^\n{]*\bDa"# + #"te\s*\(\s*\)\s*[<>]=?"#, "while Da" + "te() < end",
+        (#"(?:while|if|guard)\b[^\n]*"# + clockNow + #"\s*[<>]=?"#, "while Da" + "te() < end",
          "a loop or branch that compares the wall clock with a deadline"),
+        (#"(?:while|if|guard)\b[^\n]*[<>]=?\s*"# + clockNow, "while end > Da" + "te()",
+         "a loop or branch that compares a deadline with the wall clock"),
+        (#"(?:while|if|guard)\b[^\n]*"# + clockNow + #"\s*[<>]=?"#, "while Continuous" + "Clock().now < end",
+         "a loop or branch that compares a clock's current time with a deadline"),
+        (#"while\b[^\n]*\.no"# + #"w\b(?:\s*\(\s*\))?\s*[<>]=?"#, "while clock.no" + "w() < end",
+         "a loop that compares a clock's current time with a deadline"),
+        (#"while\b[^\n]*[<>]=?\s*[\w.]+\.no"# + #"w\b"#, "while end > clock.no" + "w()",
+         "a loop that compares a deadline with a clock's current time"),
         (#"Task\.sleep\s*\(\s*for:\s*\.milli"# + #"seconds\s*\(\s*[1-9](?:_?[0-9]){3,}\s*\)"#,
          "Task.sleep(for: .milli" + "seconds(5000))", "a seconds-scale sleep written in milliseconds"),
         (#"Task\.sleep\s*\(\s*for:\s*\.micro"# + #"seconds\s*\(\s*[1-9](?:_?[0-9]){6,}\s*\)"#,
@@ -42,7 +53,9 @@ private enum Banned {
                 found.append((line, "\(file):\(line): \(text) is \(construct.why)"))
             }
         }
-        return found.sorted { $0.line < $1.line }.map(\.text)
+        // One report per line, so a form that two patterns describe is not counted twice.
+        var seen = Set<Int>()
+        return found.sorted { $0.line < $1.line }.filter { seen.insert($0.line).inserted }.map(\.text)
     }
 
     static let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -82,8 +95,8 @@ private enum Banned {
         #expect(Banned.violations(in: source, file: "Sample.swift").isEmpty)
     }
 
-    // The helper this branch removed from the ntfy tests: a loop on the wall clock around a short sleep.
-    @Test func theDeadlineLoopHelperThatWasRemovedIsStillFound() {
+    // A loop on a clock around a short sleep, which gives up when the clock passes a deadline.
+    @Test func aDeadlineLoopAroundAShortSleepIsFound() {
         let clock = "Da" + "te"
         let removed = """
             private func eventually(_ ceiling: TimeInterval = 20, _ done: () -> Bool) async throws -> Bool {
@@ -97,6 +110,42 @@ private enum Banned {
             """
         let found = Banned.violations(in: removed, file: "Removed.swift")
         #expect(found.count == 1 && found[0].hasPrefix("Removed.swift:3: "), "\(found)")
+    }
+
+    // The same loop on the monotonic clock, as a second condition behind a closure, and with the deadline first.
+    @Test(arguments: [
+        "while !commands.contains(where: { $0.contains(marker) }), Continuous" + "Clock.no" + "w < end {",
+        "while !found, Suspending" + "Clock().no" + "w < end {",
+        "while Da" + "te.no" + "w < end {",
+        "while end > Da" + "te() {",
+        "while end > Continuous" + "Clock.no" + "w {",
+        "if end <= Da" + "te() { return }",
+        "guard Continuous" + "Clock.no" + "w < end else { return }",
+        "while clock.no" + "w < end {",
+        "while end > clock.no" + "w() {",
+    ])
+    func aLoopOrBranchOnAClocksCurrentTimeIsFound(line: String) {
+        let found = Banned.violations(in: "let end = x\n\(line)\n}", file: "Sample.swift")
+        #expect(found.count == 1 && found[0].hasPrefix("Sample.swift:2: "), "\(line): \(found)")
+    }
+
+    // Ordinary code around a clock stays allowed: reading it, subtracting it, asserting on it, and loops that
+    // do not compare it.
+    @Test(arguments: [
+        "let start = Continuous" + "Clock.no" + "w",
+        "let end = Continuous" + "Clock.no" + "w + .seconds(1)",
+        "let elapsed = Continuous" + "Clock.no" + "w - start",
+        "#expect(clock.no" + "w >= start)",
+        "#expect(Da" + "te() > started)",
+        "let stamp = Da" + "te.no" + "w",
+        "while queue.count > 0 {",
+        "while !done { await Task.yield() }",
+        "if retries < limit { retry() }",
+        "guard let next = items.first, next.count > 3 else { return }",
+        "for await value in stream { total += value }",
+    ])
+    func ordinaryCodeAroundAClockIsAllowed(source: String) {
+        #expect(Banned.violations(in: source, file: "Sample.swift").isEmpty)
     }
 
     /// The same construct, written plainly, split over two lines and with a space before the bracket.

@@ -575,6 +575,10 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
 @MainActor
 @Suite struct SettingsWiringAgentsStoreTests {
+    /// The app's 25 s deadline is armed and never fires, so a stalled fake on a starved machine cannot
+    /// turn a passing run into a failure.
+    private let neverFires = Run.Schedule { _, _ in }
+
     /// Waits for the store's loading and finishing changes, with no clock.
     private func finish(_ store: HarnessSettingsStore, _ harness: AgentHarness) async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
@@ -608,7 +612,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
     @Test func aHookThatDoesNotKnowTheSubcommandIsAFailedReadToo() async throws {
         let (hook, dir) = try script("exit 0")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = HarnessSettingsStore.live(binary: hook.path)
+        let store = HarnessSettingsStore.live(binary: hook.path, schedule: neverFires)
         await finish(store, .codex)
         #expect(store.load(.codex) == .failed(.other), "exit 0 with nothing to decode")
     }
@@ -619,7 +623,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let json = harnessJSON(snapshot)
         let (hook, dir) = try script("echo \"$@\" > \"$0.args\"\necho noise >&2\ncat <<'EOF'\n\(json)\nEOF")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = HarnessSettingsStore.live(binary: hook.path)
+        let store = HarnessSettingsStore.live(binary: hook.path, schedule: neverFires)
         await finish(store, .claude)
         #expect(store.load(.claude) == .loaded(snapshot), "stderr did not reach the text the store decodes")
         let args = try String(contentsOf: URL(fileURLWithPath: hook.path + ".args"), encoding: .utf8)
@@ -630,7 +634,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         for (code, failure) in [(3, HarnessSettingsStore.Failure.unparsable), (4, .noProgram), (5, .noAnswer), (6, .unreadable)] {
             let (hook, dir) = try script("exit \(code)")
             defer { try? FileManager.default.removeItem(at: dir) }
-            let store = HarnessSettingsStore.live(binary: hook.path)
+            let store = HarnessSettingsStore.live(binary: hook.path, schedule: neverFires)
             await finish(store, .claude)
             #expect(store.load(.claude) == .failed(failure), "exit \(code)")
         }

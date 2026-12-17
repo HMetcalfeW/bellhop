@@ -120,12 +120,22 @@ private final class Harness {
     let path: ApprovalPath
     let admissions = Admissions()
 
-    /// `sun_path` holds about 100 bytes, so the home is short (not `TMPDIR`).
+    private static let socketTail = "/Library/Application Support/Bellhop/decide.sock"
+
+    /// `sun_path` holds 104 bytes, so the home is under the run's temporary directory when the socket
+    /// path fits there, which lets the run's cleanup find the holder, and under /tmp when it does not.
+    private static func homeTemplate() -> String {
+        let name = "/bh-e2e.XXXXXX"
+        let run = TestEnv.temporaryDirectory.path
+        let base = run.hasSuffix("/") ? String(run.dropLast()) : run
+        return (base + name + socketTail).utf8.count < 104 ? base + name : "/tmp" + name
+    }
+
     init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true]) throws {
-        var template = Array("/tmp/bh-e2e.XXXXXX".utf8CString)
+        var template = Array(Self.homeTemplate().utf8CString)
         guard mkdtemp(&template) != nil else { throw FixtureFailure.refused }
         home = URL(fileURLWithPath: String(cString: template)).path
-        socket = home + "/Library/Application Support/Bellhop/decide.sock"
+        socket = home + Self.socketTail
         rig = try ApprovalRig(config: config, approval: approval, start: false)
         let scheduler = rig.scheduler
         let log = rig.log
@@ -245,27 +255,37 @@ private final class Harness {
         return try #require(rig.details().last)
     }
 
-    /// A `/bin/sleep` started through `Run.detached`, the way the app starts children. It is still
-    /// running until `end()` is called.
+    /// A `tail -f` of a file in the run's directory, started through `Run.detached` the way the app starts
+    /// children. It runs until `end()` or `terminate()`; its arguments name that directory, so the run's
+    /// cleanup finds it if the test is killed.
+    @MainActor
     final class Child {
         private(set) var exited = false
-        /// A duration no other sleep on the machine has, so `pkill -f` finds only this one.
-        let argument = "600.\(Int.random(in: 100_000...999_999))"
+        private let handle = Run.Handle()
+        private let file: String
         private var waiting: CheckedContinuation<Void, Never>?
 
+        init(in directory: String) throws {
+            file = directory + "/child-\(UUID().uuidString).log"
+            try Data().write(to: URL(fileURLWithPath: file))
+        }
+
         func start() {
-            Run.detached("/bin/sleep", [argument]) { [self] _, _ in
+            Run.detached("/usr/bin/tail", ["-f", file], handle: handle) { [self] _, _ in
                 exited = true
                 waiting?.resume()
                 waiting = nil
             }
         }
 
+        /// Stops the child it started, and no other process.
+        func terminate() { handle.terminate() }
+
         func end() async {
             guard !exited else { return }
             await withCheckedContinuation { continuation in
                 waiting = continuation
-                Run.detached("/usr/bin/pkill", ["-f", "/bin/sleep \(argument)"])
+                handle.terminate()
             }
         }
     }
@@ -275,6 +295,17 @@ private final class Harness {
 
 @Suite(.serialized) @MainActor
 struct ApprovalEndToEndTests {
+    // MARK: The fixture
+
+    @Test func theHomeFitsAUnixSocketAndIsUnderTheRunsDirectoryWhenThatIsShort() throws {
+        let h = try Harness()
+        defer { h.close() }
+        #expect(h.socket.utf8.count < 104, "sun_path holds 104 bytes")
+        let run = TestEnv.temporaryDirectory.path
+        // A short run directory leaves room for the socket path, so the run's cleanup can find the holder.
+        if run.utf8.count < 40 { #expect(h.home.hasPrefix(run), "\(h.home) is not under \(run)") }
+    }
+
     // MARK: The phone answers
 
     @Test func phoneAllowsAndTheHookPrintsAllow() async throws {
@@ -456,11 +487,13 @@ struct ApprovalEndToEndTests {
         defer { h.close() }
         // One child before the request (it must not hold the listener), one while the hook is
         // connected (it must not hold the accepted connection, or the hook never sees EOF).
-        let before = Harness.Child()
+        let before = try Harness.Child(in: h.home)
+        defer { before.terminate() }
         before.start()
         let run = try h.runHook(stdin: h.payload())
         let opened = try await h.phoneHasRequest(from: run)
-        let during = Harness.Child()
+        let during = try Harness.Child(in: h.home)
+        defer { during.terminate() }
         during.start()
         h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
         let result = await run.result()

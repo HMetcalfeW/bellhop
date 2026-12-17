@@ -238,14 +238,20 @@ extension HarnessSettingsStore {
     /// than that ends as `Run.outputTooLarge` at the source and is never held in memory. The child inherits
     /// the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude and Codex
     /// through HOME, PATH and CODEX_HOME, and reads nothing else from it.
-    static let liveRunner: Runner = { executable, args, completion in
-        Run.detached(executable, args, timeout: 25, discardStderr: true,
-                     outputLimit: HarnessContract.maxSnapshotBytes, completion: completion)
+    static let liveRunner: Runner = runner(schedule: nil)
+
+    /// The app's runner with the deadline armed by `schedule`; nil arms the real timer. A test passes its own
+    /// to decide when the 25 s deadline fires.
+    static func runner(schedule: Run.Schedule?) -> Runner {
+        { executable, args, completion in
+            Run.detached(executable, args, timeout: 25, discardStderr: true,
+                         outputLimit: HarnessContract.maxSnapshotBytes, schedule: schedule, completion: completion)
+        }
     }
 
     /// The app's store. A hook that is missing, too old to know the subcommand or slow ends as a failed
     /// read, which the Agents page shows with Try Again; nothing here can crash.
-    static func live(binary: String = Paths.hookBinary.path) -> HarnessSettingsStore {
-        HarnessSettingsStore(binary: binary, runner: liveRunner)
+    static func live(binary: String = Paths.hookBinary.path, schedule: Run.Schedule? = nil) -> HarnessSettingsStore {
+        HarnessSettingsStore(binary: binary, runner: runner(schedule: schedule))
     }
 }
