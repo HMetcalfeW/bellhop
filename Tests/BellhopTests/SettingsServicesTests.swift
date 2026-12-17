@@ -225,7 +225,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
         init(wired: Bool = true, harness: HarnessSettingsStore? = nil) {
             _ = TestEnv.support
-            let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                     taskUsage: tempTaskUsage())
             c.general = fakeGeneralControls()
             controller = c
             let jumps = jumps
@@ -746,7 +747,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         init() {
             _ = TestEnv.support
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
             c.runHooks = { _, _ in }
             c.general = fakeGeneralControls()
             controller = c
