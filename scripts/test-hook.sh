@@ -48,6 +48,9 @@ PY
 OUT="$T/received.jsonl"
 start_listener() {
   rm -f "$OUT" "$OUT.ready" "$SOCK"
+  # The listener creates OUT only on the first envelope. Until then a missing file must read as zero
+  # lines, not as an error on every poll.
+  : > "$OUT"
   python3 -I "$T/listener.py" "$SOCK" "$OUT" &
   LISTENER_PID=$!
   # The listener's own exit is the only other end of this wait, so a slow start is never a failure.
@@ -57,9 +60,12 @@ start_listener() {
   done
 }
 stop_listener() { kill "$LISTENER_PID" 2>/dev/null; wait "$LISTENER_PID" 2>/dev/null; LISTENER_PID=""; rm -f "$SOCK"; }
+# The line count of a file, 0 when it does not exist. The redirection sits inside the group so the
+# 2>/dev/null covers a failed open: on a bare `wc -l < file 2>/dev/null` bash opens the file first.
+line_count() { { wc -l < "$1"; } 2>/dev/null || echo 0; }
 # Waits for the line count, however long the hook takes; a dead listener can write no more lines.
 wait_lines() {
-  until [ "$(wc -l < "$OUT" 2>/dev/null || echo 0)" -ge "$1" ]; do
+  until [ "$(line_count "$OUT")" -ge "$1" ]; do
     kill -0 "$LISTENER_PID" 2>/dev/null || return 1
     sleep 0.05
   done
@@ -134,6 +140,19 @@ check "unsafe session id is not spooled" bash -c "[ ! -e '$SUPPORT/evil.json' ] 
 "$HOOK" <<<'{"hook_event_name":"Stop"}' >/dev/null
 check "missing session id is not spooled" test -z "$(ls "$SPOOL")"
 stop_listener
+
+echo "== a hook that never connects"
+# The await waiter dials decide.sock, which does not exist here, so it exits without sending this
+# listener anything. A wait on a line that cannot come must fail when the listener is gone, and
+# must print nothing on the way: any output on each poll counts as progress to scripts/hang-guard.sh.
+start_listener
+"$HOOK" await <<<'{"session_id":"never-connects","hook_event_name":"PermissionRequest"}' >/dev/null 2>&1
+check "never connects: the listener got no envelope, and its file exists and is empty" test -e "$OUT" -a ! -s "$OUT"
+check "never connects: counting the lines of a missing file prints 0 and nothing else" bash -c "$(declare -f line_count); [ \"\$(line_count '$T/no-such-file' 2>&1)\" = 0 ]"
+listener=$LISTENER_PID; stop_listener; LISTENER_PID=$listener
+out="$(wait_lines 1 2>&1)"; rc=$?
+LISTENER_PID=""
+check "never connects: waiting for the first envelope fails once the listener is gone, printing nothing" test $rc -eq 1 -a -z "$out"
 
 echo "== codex hook mode"
 start_listener
@@ -1434,6 +1453,16 @@ out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" co
 set -- $out_ms
 check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900 -a "$1" -lt 60000
 
+# The run above only bounds the window between 1.9 s and a minute, so a longer window or a hook with
+# no clamp on its alarm would still pass it. No test can read either setting back from the running
+# hook and none can wait out the alarm, so the source that holds them is read instead.
+src_has() { python3 -I -c 'import re,sys;sys.exit(0 if re.search(sys.argv[2], open(sys.argv[1]).read()) else 1)' "$1" "$2"; }
+check "policy: the reply's EOF window is 2000 ms" src_has Sources/BellhopSupport/ReplyReader.swift 'replyEOFWindowMs: Int32 = 2000\b'
+check "policy: the waiter reads its reply with that default window, not one of its own" bash -c "grep -q 'ReplyReader.read(fd)' Sources/BellhopHook/Await.swift && ! grep -q 'eofWindow' Sources/BellhopHook/Await.swift"
+check "policy: the self-alarm is 310 s for Claude and 130 s for Codex" bash -c "$(declare -f src_has); src_has Sources/BellhopSupport/DecisionWire.swift 'claude = Timing\\(expiry: 300, selfAlarm: 310,' && src_has Sources/BellhopSupport/DecisionWire.swift 'codex = Timing\\(expiry: 120, selfAlarm: 130,'"
+check "policy: the alarm override is clamped to the agent's own alarm" src_has Sources/BellhopHook/Await.swift 'return min\(seconds, limit\)'
+check "policy: the alarm override is honoured only with BELLHOP_HOME set, and only above zero" src_has Sources/BellhopHook/Await.swift 'let home = environment\["BELLHOP_HOME"\], !home.isEmpty,\s*let text = environment\["BELLHOP_AWAIT_ALARM"\], let seconds = Int\(text\), seconds > 0'
+
 echo "== await: the request on the wire"
 : > "$DOUT"
 await_as none await
@@ -1581,15 +1610,22 @@ check "fake never answers: exit 0 and stdout empty at the self-alarm" test "$2" 
 # The upper bound is far below the self-alarm (130 s at the least) that a hook ignoring the 1 s
 # override would wait for, and far above what a loaded machine adds to a 1 s alarm.
 check "fake never answers: it ended at the alarm, 1 s (took $1 ms)" test "$1" -ge 900 -a "$1" -lt 60000
-check "fake never answers: the request had been sent" test "$(wc -l < "$DOUT" | tr -d ' ')" -ge 1
 echo silent > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=1 run_timed "$T/o" "$HOOK" codex-await)
 set -- $out_ms
 check "codex-await never answered: exit 0 and stdout empty at the alarm" test "$2" = "0" -a ! -s "$T/o" -a "$1" -lt 60000
-echo none > "$DMODE"
-out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" BELLHOP_AWAIT_ALARM=100000 run_timed "$T/o" "$HOOK" await)
-set -- $out_ms
-check "the alarm override can only shorten the wait" test "$2" = "0" -a "$1" -lt 60000
+# Delivery is checked apart from the alarm: the 1 s alarm above starts before the hook reads its
+# input, so on a starved machine it can fire before the request is sent. Here the alarm is the
+# default, the run waits for the fake to record the request, and the hook is then stopped by its pid.
+# If the hook ends without sending, the wait ends with it and the check fails; if it hangs, there
+# is no output and the hang guard reports it.
+: > "$DOUT"
+BELLHOP_APP_PATH="$APP_PATH" "$HOOK" await <<<"$PERM" >"$T/o" 2>&1 & HOLD=$!
+until [ "$(line_count "$DOUT")" -ge 1 ]; do kill -0 "$HOLD" 2>/dev/null || break; sleep 0.05; done
+delivered=$(line_count "$DOUT")
+kill -0 "$HOLD" 2>/dev/null; waiting=$?
+kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null
+check "fake never answers: the request was delivered, and the hook was still waiting for an answer" test "$delivered" -ge 1 -a $waiting -eq 0 -a ! -s "$T/o"
 # A killed waiter (the agent answered locally) leaves the fake's connection; it must not hang the hook's death.
 echo silent > "$DMODE"
 BELLHOP_APP_PATH="$APP_PATH" "$HOOK" await <<<"$PERM" >"$T/o" 2>&1 & KILLME=$!
@@ -2139,8 +2175,10 @@ while IFS=$'\t' read -r ev cmd; do
   out="$(printf '{"session_id":"lc-codex-%s","hook_event_name":"%s"}' "$ev" "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
   check "program present: Codex $ev command exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
 done < "$T/lc-codex.tsv"
+# wait_lines runs in this shell: it needs LISTENER_PID, which a fresh bash would not have.
+wait_lines 23; wl=$?
 check "program present: all 23 events reached the app through the commands (stdin passes through)" bash -c "
-$(declare -f wait_lines); OUT='$OUT'; wait_lines 23 && [ \"\$(grep -c '\"agent\":\"claude\"' '$OUT')\" = 13 ] && [ \"\$(grep -c '\"agent\":\"codex\"' '$OUT')\" = 10 ]"
+[ $wl -eq 0 ] && [ \"\$(grep -c '\"agent\":\"claude\"' '$OUT')\" = 13 ] && [ \"\$(grep -c '\"agent\":\"codex\"' '$OUT')\" = 10 ]"
 stop_listener
 sl="$(awk -F'\t' '$1=="statusLine"{print $2}' "$T/lc-claude.tsv")"
 out="$(printf '{"rate_limits":{"five_hour":{"used_percentage":12,"resets_at":1}}}' | sh -c "$sl" 2>&1)"; rc=$?

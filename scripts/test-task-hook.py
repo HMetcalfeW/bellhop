@@ -18,7 +18,7 @@ import uuid
 
 HOOK = Path(sys.argv.pop(1)).resolve()
 
-# Nothing here waits against a clock: a fixed bound passed alone and failed on a loaded machine.
+# Nothing here waits against a clock: a loaded scheduler can hold a process past any fixed bound.
 # Every wait is on a state change, and scripts/hang-guard.sh, which scripts/test.sh runs this
 # under, stops a real hang and names the test that never finished.
 
