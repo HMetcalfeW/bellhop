@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Bellhop
@@ -61,7 +62,7 @@ private func synthetic(_ name: String, unsupported: Set<AgentDescriptor.Feature>
     }
 
     @Test func rawValuesOfEveryContractAreUnchanged() {
-        #expect(HookAgent.allCases.map(\.rawValue) == ["claude", "codex"])
+        #expect(HookAgent.allCases.map(\.rawValue) == ["claude", "codex", "agy"])
         #expect(PhoneAlertAgent.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
         #expect(AgentHarness.allCases.map(\.rawValue) == ["claude", "codex"])
@@ -76,32 +77,59 @@ private func synthetic(_ name: String, unsupported: Set<AgentDescriptor.Feature>
 
     @Test func displayNamesComeFromTheDescriptorAndKeepTheirWords() {
         #expect(HookAgent.claude.name == "Claude Code" && HookAgent.codex.name == "Codex")
+        #expect(HookAgent.agy.name == "Antigravity CLI")
         #expect(PhoneAlertAgent.claude.label == "Claude" && PhoneAlertAgent.codex.label == "Codex")
         #expect(TaskHarness.claude.name == "Claude" && TaskHarness.codex.name == "Codex")
         #expect(SoundAgent.label("claude") == "Claude" && SoundAgent.label("codex") == "Codex")
         #expect(SystemRows.turnOffPrompt(agent: .claude).consequence == "Bellhop will stop seeing Claude sessions.")
         #expect(SystemRows.turnOffPrompt(agent: .codex).consequence == "Bellhop will stop seeing Codex sessions.")
+        #expect(SystemRows.turnOffPrompt(agent: .agy).consequence == "Bellhop will stop seeing Antigravity sessions.")
     }
 
     @Test func timingIsPresentExactlyWhenPhoneApprovalsAre() {
         for descriptor in AgentDescriptor.all {
             #expect(descriptor.support[.phoneApprovals]?.isAvailable == (descriptor.approvalTiming != nil))
         }
-        #expect(DecisionWire.timing(for: AgentID(rawValue: "agy")) == nil)
+        #expect(DecisionWire.timing(for: .agy) == nil)
+        #expect(DecisionWire.timing(for: AgentID(rawValue: "future")) == nil)
+    }
+
+    @Test func antigravityIsKnownButOffersNoAlertsLaunchResumeOrApprovals() {
+        #expect(AgentDescriptor.all.contains(.agy))
+        for feature: AgentDescriptor.Feature in [.phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings] {
+            #expect(!AgentID.agy.support(feature).isAvailable, "\(feature)")
+        }
+        #expect(AgentID.agy.support(.hookInstall).isAvailable)
+        #expect(PhoneAlertAgent(rawValue: "agy") == nil)
+        #expect(TaskHarness(rawValue: "agy") == nil)
+        #expect(AgentHarness(rawValue: "agy") == nil)
+    }
+
+    @Test func soundsPutAntigravityInTheOtherBucket() {
+        #expect(SoundAgent.bucket("agy") == "other")
+        #expect(SoundAgent.label("agy") == "Other agents")
+    }
+
+    @Test func theIslandNamesAndDrawsAntigravity() {
+        #expect(Harness.label(agent: "agy", origin: .unknown) == "Antigravity CLI")
+        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "arrow.up")
+        // No vendor icon is looked up for it.
+        #expect(AgentIcon.order(agent: "agy").isEmpty)
+        #expect(AgentIcon.resolve(agent: "agy", lookup: .init(app: { _ in NSImage() }, extensionIcon: { _ in NSImage() })) == nil)
     }
 
     // MARK: The check itself must fail when an agent is added without deciding each contract.
 
     @Test func anAgentDeclaringPhoneAlertsWithoutACaseIsReported() {
-        let problems = ContractCheck.problems(AgentDescriptor.all + [synthetic("agy")], contracts)
-        #expect(problems.contains("PhoneAlertAgent has no case for agy, which declares phoneAlerts"))
-        #expect(problems.contains("HookAgent has no case for agy, which declares hookInstall"))
-        #expect(problems.contains("TaskHarness has no case for agy, which declares launch"))
-        #expect(problems.contains("Harness has no case for agy, which declares harnessSettings"))
+        let problems = ContractCheck.problems(AgentDescriptor.all + [synthetic("future")], contracts)
+        #expect(problems.contains("PhoneAlertAgent has no case for future, which declares phoneAlerts"))
+        #expect(problems.contains("HookAgent has no case for future, which declares hookInstall"))
+        #expect(problems.contains("TaskHarness has no case for future, which declares launch"))
+        #expect(problems.contains("Harness has no case for future, which declares harnessSettings"))
     }
 
     @Test func anAgentThatDeclaresNothingIsNotReportedForAbsentContracts() {
-        let silent = synthetic("agy", unsupported: [.hookInstall, .phoneAlerts, .phoneApprovals, .launch, .harnessSettings],
+        let silent = synthetic("future", unsupported: [.hookInstall, .phoneAlerts, .phoneApprovals, .launch, .harnessSettings],
                                timing: nil)
         #expect(ContractCheck.problems(AgentDescriptor.all + [silent], contracts).isEmpty)
     }
@@ -115,9 +143,9 @@ private func synthetic(_ name: String, unsupported: Set<AgentDescriptor.Feature>
     }
 
     @Test func timingWithoutApprovalsAndApprovalsWithoutTimingAreBothReported() {
-        let timedOnly = synthetic("agy", unsupported: [.phoneApprovals])
-        #expect(ContractCheck.problems([timedOnly], []) == ["agy: approvalTiming and phoneApprovals disagree"])
-        let approvesOnly = synthetic("agy", timing: nil)
-        #expect(ContractCheck.problems([approvesOnly], []) == ["agy: approvalTiming and phoneApprovals disagree"])
+        let timedOnly = synthetic("future", unsupported: [.phoneApprovals])
+        #expect(ContractCheck.problems([timedOnly], []) == ["future: approvalTiming and phoneApprovals disagree"])
+        let approvesOnly = synthetic("future", timing: nil)
+        #expect(ContractCheck.problems([approvesOnly], []) == ["future: approvalTiming and phoneApprovals disagree"])
     }
 }

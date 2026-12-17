@@ -190,13 +190,23 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(!rec.runs[1].args[1].contains("in window 1"))
     }
 
-    @Test(arguments: ["agy", "gemini", "", "Claude", "claude "])
+    @Test(arguments: ["future", "gemini", "", "Claude", "claude "])
     func anUnknownAgentIsNeverResumedAsClaude(_ agent: String) {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/x/codex")
         rec.terminalIsRunning = true
         var outcomes: [JumpIssue?] = []
         Jumper.resume(past("ab", agent: agent), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.resumeUnsupported])
+        #expect(rec.untouched)
+    }
+
+    @Test func antigravityIsKnownButIsNeverResumed() {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/x/codex")
+        rec.terminalIsRunning = true
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("ab", agent: "agy"), io: rec.io) { outcomes.append($0) }
         #expect(outcomes == [.resumeUnsupported])
         #expect(rec.untouched)
     }
@@ -208,7 +218,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
     @Test func aBadIDStillWinsOverAnUnknownAgent() {
         let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
-        Jumper.resume(past("a b", agent: "agy"), io: rec.io) { outcomes.append($0) }
+        Jumper.resume(past("a b", agent: "future"), io: rec.io) { outcomes.append($0) }
         #expect(outcomes == [.invalidSessionID])
         #expect(rec.untouched)
     }

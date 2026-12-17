@@ -419,6 +419,33 @@ extension AgentSession {
         settle(at: ts)
     }
 
+    /// The user answered a permission in Bellhop, so the harness is about to run or refuse the tool,
+    /// but its next event may be a long command's end. Drops the oldest pending permission of that
+    /// subagent whose tool is `tool`, or that a notification raised (it names no tool), and shows
+    /// the session's phase without it. The subagent is named as the store names it from an event, so
+    /// a Codex worker (no `agent_id`, its own `transcriptPath`) matches too. A subagent's prompt can
+    /// reach the row only as the main thread's `permission_prompt` notification, so that is the
+    /// fallback when the subagent has nothing of its own. Nothing else changes, and no tool receipt
+    /// is recorded, so the real `PostToolUse` is applied as usual. A question or a plan is never dropped.
+    mutating func dropAnsweredPermission(from agentID: String?, transcriptPath: String?, tool name: String,
+                                         at ts: Date) -> Bool {
+        var event: [String: Any] = [:]
+        event["agent_id"] = agentID
+        event["transcript_path"] = transcriptPath
+        let owner = effectiveAgentID("PermissionRequest", event)
+        func oldest(of owner: String?, named: Bool) -> Int? {
+            pendingAttention.firstIndex {
+                $0.agentID == owner && $0.attention.kind == .permission
+                    && ($0.tool == nil || (named && $0.tool?.name == name))
+            }
+        }
+        guard let index = oldest(of: owner, named: true) ?? (owner == nil ? nil : oldest(of: nil, named: false))
+        else { return false }
+        pendingAttention.remove(at: index)
+        settle(at: ts)
+        return true
+    }
+
     /// Tool hooks from independent agents may arrive in a different order from their timestamps.
     /// Apply their request changes without moving the session's metadata or phase clock backward.
     mutating func applyOvertakenAttention(_ name: String, _ ev: [String: Any], at ts: Date) -> OvertakenEvent {

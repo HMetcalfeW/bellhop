@@ -1298,7 +1298,7 @@ struct ActivityLine: View {
     @ViewBuilder
     var body: some View {
         if let original = activity.original {
-            // A summary: the tooltip and VoiceOver keep the agent's own words (plan 4.3, D6).
+            // A summary: the tooltip and VoiceOver keep the agent's own words.
             // Combined, VoiceOver reads "Summary" (the glyph), then the summary, then the agent's words as the value.
             line.accessibilityElement(children: .combine).help(original).accessibilityValue(original)
         } else {
@@ -1312,7 +1312,7 @@ struct ActivityLine: View {
                 Text(verb).font(.system(size: 12)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize()
             }
             if activity.summarized {
-                // A paraphrase is tellable from the agent's words (plan D6): a small grey mark, no colour.
+                // A paraphrase is tellable from the agent's words: a small grey mark, no colour.
                 Image(systemName: "text.alignleft")
                     .font(.system(size: 9))
                     .foregroundStyle(Theme.text3)

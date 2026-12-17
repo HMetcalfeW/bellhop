@@ -72,6 +72,12 @@ nothing else.
   Bellhop then asks Codex to trust them, because Codex never runs a hook it has not reviewed. Codex
   records that trust in its `config.toml`, which is backed up first. Bellhop never edits
   `config.toml` by hand.
+- **Antigravity CLI**: one named hook, `"bellhop"`, in `~/.gemini/config/hooks.json`, covering
+  session start, each prompt, tool results and the end of a turn. The backup is
+  `hooks.json.bellhop-backup-<time>`, beside the file. Bellhop does not register `PreToolUse`, so it
+  can never answer for agy's own approval prompt, and it never touches a project's
+  `.agents/hooks.json`. If a hook named `bellhop` already exists and is not Bellhop's, Bellhop
+  leaves it alone and says so.
 
 Each entry runs `bellhop-hook`, a small program inside the app, which passes the event to Bellhop
 on this Mac ([How it works](#how-it-works)). To undo it, switch the agent off in
@@ -95,6 +101,7 @@ thing.
   ```sh
   /Applications/Bellhop.app/Contents/MacOS/bellhop-hook install        # Claude Code
   /Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-install  # Codex
+  /Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # Antigravity CLI
   ```
 
 - **The agent runs somewhere else.** Bellhop shows sessions that run on this Mac, because the hooks
@@ -489,6 +496,20 @@ install, and exit 4 means Codex could not be asked (no `codex` found, or it did 
 (the app does not read it; see *Nothing showing?* for the link that works for both). The right-click menu shows the same
 status and can install or remove the hooks.
 
+### Antigravity CLI
+
+```sh
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # adds the "bellhop" hook to ~/.gemini/config/hooks.json
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 not valid JSON
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-uninstall  # removes it, only when it is Bellhop's
+```
+
+Start a new `agy` session after installing. `bellhop-hook uninstall-all` removes this hook too.
+
+Antigravity shows a command only once it has finished (the hook skips `PreToolUse`, which could let a
+command bypass agy's own approval prompt), so a row shows "Thinking" while a tool runs and shows no
+approval-wait state.
+
 ## How it works
 
 ```
@@ -497,7 +518,8 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
                      └── ~/Library/Application Support/Bellhop/sessions/<id>.json
 ```
 
-- `bellhop-hook` (7 ms, never prints, always exits 0) is registered for 13 Claude Code
+- `bellhop-hook` (7 ms, always exits 0, prints nothing except the `{}` Antigravity expects on
+  stdout) is registered for 13 Claude Code
   events: `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
   `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`, `StopFailure`,
   `Interrupt`, `SubagentStart` and `SubagentStop`. The last two are new: **reinstall the

@@ -12,7 +12,7 @@ Each rule gives its reason, which usually comes from a real incident.
 - `Sources/BellhopHook/`: `bellhop-hook`, the hook binary and its installers. `Sources/BellhopSupport/`: shared code.
 - `Tests/BellhopTests/`: Swift Testing (`import Testing`, `@Test`, `@Suite`). `scripts/test-*.sh|py`:
   end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
-- `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
+- Design plans are never committed: keep a plan outside the repo and name it in its queue item. A plan file left untracked in the tree also stops `worktree.sh clean`, so it is not lost silently. `docs/screens/`: committed renders.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
@@ -53,7 +53,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   owner's, `--help` included. `scripts/install-main.sh` (it relaunches the app) runs only on the
   owner's Mac after a merge. `scripts/demo.sh` drives the real app, so leave it to the owner.
   Script tests use fakes and never run the real install, relaunch or app.
-- **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
+- **Tests never touch the real `~/.claude`, `~/.codex`, `~/.gemini` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
@@ -75,8 +75,9 @@ swift build -c release                # must finish with zero warnings (CI fails
   `CODEX_HOME`). Never log or persist the environment. A child that inherits it needs a comment saying why.
 - **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
-- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json` or
-  `~/.claude/settings.json`, and don't run `bellhop-hook install`/`codex-install` against real homes, without asking.
+- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json`,
+  `~/.claude/settings.json` or `~/.gemini/config/hooks.json`, and don't run `bellhop-hook
+  install`/`codex-install`/`agy-install` against real homes, without asking.
 - **The Agents page writes harness settings only at the user's click.** It may change the settings
   that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
   `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of
@@ -117,7 +118,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 ## Design
 
 - Apple-native: flat black island, System Settings-style menus, and settings live inside the island
-  (no separate windows or NSMenu pages). Read `docs/plans/bellhop-apple-settings.md`.
+  (no separate windows or NSMenu pages).
 - **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
 - **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it

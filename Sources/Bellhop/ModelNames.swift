@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 /// Display names for the models and harnesses a session can run under. Pure functions.
@@ -29,11 +30,12 @@ enum ModelNames {
 }
 
 enum Harness {
-    /// Which harness runs a session: Claude Code, or Codex as the terminal client, the VS Code
-    /// extension, or (origin not known) plain "Codex".
+    /// Which harness runs a session: Claude Code, Antigravity CLI, or Codex as the terminal client,
+    /// the VS Code extension, or (origin not known) plain "Codex".
     static func label(agent: String, origin: CodexOrigin) -> String {
         switch agent {
         case "claude": return "Claude Code"
+        case AgentID.agy.rawValue: return AgentDescriptor.agy.name
         case CodexHistory.agent:
             switch origin {
             case .cli: return "Codex CLI"
