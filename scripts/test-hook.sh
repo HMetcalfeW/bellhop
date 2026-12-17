@@ -289,6 +289,7 @@ for item in '{}|{"conversationId":"ag-drop","hookEventName":"PreInvocation","inv
             '{}|{"conversationId":"ag-drop","hookEventName":"PostInvocation","invocationNum":1}' \
             '{}|{"conversationId":"ag-drop","rootConversationId":"ag-parent","hookEventName":"SessionStart"}' \
             '|{"conversationId":"ag-drop","hookEventName":"Notification"}' \
+            '{}|{"conversationId":"ag-drop","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false}' \
             '{}|{"hookEventName":"Stop"}'; do
   want="${item%%|*}"; ev="${item#*|}"
   out="$("$HOOK" agy <<<"$ev" 2>"$T/ag.err")"; rc=$?
@@ -298,6 +299,11 @@ done
 wait_lines 1 || bad "agy event after the dropped ones received"
 check "agy dropped events: nothing was sent (the next event is the first line)" test "$(q 1 "d['event']['session_id'],d['event']['hook_event_name']")" = "ag-next Interrupt"
 check "agy dropped events: no spool file for them" test ! -e "$SPOOL/ag-drop.json" -a "$(ls "$SPOOL")" = "ag-next.json"
+# A Stop that is fully idle is the real end of work: it is sent and spooled.
+"$HOOK" agy <<<'{"conversationId":"ag-idle","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true}' >"$T/ag.out" 2>"$T/ag.err"; rc=$?
+wait_lines 2 || bad "agy fully idle Stop received"
+check "agy fully idle Stop: exit 0, {} printed, stderr empty" test $rc -eq 0 -a "$(cat "$T/ag.out")" = "{}" -a ! -s "$T/ag.err"
+check "agy fully idle Stop: sent as a Stop and spooled" test "$(q 2 "d['event']['session_id'],d['event']['hook_event_name']")" = "ag-idle Stop" -a -f "$SPOOL/ag-idle.json"
 stop_listener
 for case in "invalid JSON" "empty stdin" "JSON array"; do
   case "$case" in

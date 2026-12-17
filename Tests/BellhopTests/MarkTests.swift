@@ -32,6 +32,7 @@ import Testing
         #expect(AgentIcon.order(agent: "claude") == [.app("com.anthropic.claudefordesktop"), .extensionIcon("anthropic.claude-code-")])
         #expect(AgentIcon.order(agent: "codex")
                 == [.app("com.openai.codex"), .app("com.openai.chat"), .extensionIcon("openai.chatgpt-")])
+        #expect(AgentIcon.order(agent: "agy") == [.app("com.google.antigravity")])
         #expect(AgentIcon.order(agent: "other").isEmpty)
         #expect(AgentIcon.order(agent: "").isEmpty)
     }
