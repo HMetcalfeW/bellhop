@@ -129,9 +129,13 @@ private final class Harness {
         rig = try ApprovalRig(config: config, approval: approval, start: false)
         let scheduler = rig.scheduler
         let log = rig.log
+        // These tests are about the hook, the coordinator and the phone, not the read deadline: a hook
+        // starved of CPU can need longer than the product's 2 s to write its request line.
+        var limits = DecisionServer.Limits()
+        limits.readTimeout = 60
         path = makeApprovalPath(
             notifications: rig.notifications, presence: rig.presence, clock: scheduler, socketPath: socket,
-            sleep: { try await scheduler.sleep($0) }, title: { log.titles[$0] ?? "" },
+            sleep: { try await scheduler.sleep($0) }, limits: limits, title: { log.titles[$0] ?? "" },
             audit: { log.audit.append($0) })
         let admissions = self.admissions
         path.server.beforeStart = { _ in admissions.note() }
