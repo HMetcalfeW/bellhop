@@ -179,12 +179,18 @@ public enum ExternalWireAck: Equatable, Hashable, Sendable {
     case rejected(ExternalWireErrorCode)
 
     /// Encodes a single compact UTF-8 JSON line terminated with `\n`.
+    ///
+    /// For `.snapshotOK(accepted:)`, `accepted` must be in `0...ExternalWire.maxNoticesPerSnapshot`.
     public func encodeLine() -> Data {
         let text: String
         switch self {
         case .pingOK:
             text = #"{"ok":true}"# + "\n"
         case .snapshotOK(let accepted):
+            precondition(
+                (0...ExternalWire.maxNoticesPerSnapshot).contains(accepted),
+                "ExternalWireAck.snapshotOK accepted count must be in 0...\(ExternalWire.maxNoticesPerSnapshot)"
+            )
             text = #"{"ok":true,"accepted":"# + String(accepted) + "}\n"
         case .rejected(let code):
             text = #"{"ok":false,"error":""# + code.rawValue + "\"}\n"
@@ -228,8 +234,7 @@ public enum ExternalWireAck: Equatable, Hashable, Sendable {
                 return .pingOK
             }
             guard case .int64(let count) = acceptedValue,
-                  count >= 0,
-                  count <= Int64(Int.max) else {
+                  (0...Int64(ExternalWire.maxNoticesPerSnapshot)).contains(count) else {
                 throw ExternalWireErrorCode.invalidSchema
             }
             return .snapshotOK(accepted: Int(count))
@@ -590,11 +595,8 @@ public enum ExternalWire: Sendable {
         }
 
         guard let kind = ExternalNoticeKind(rawValue: rawKind),
-              let urgency = ExternalNoticeUrgency(rawValue: rawUrgency) else {
-            throw ExternalWireErrorCode.invalidSchema
-        }
-
-        guard behavior(for: kind, urgency: urgency) != nil else {
+              let urgency = ExternalNoticeUrgency(rawValue: rawUrgency),
+              behavior(for: kind, urgency: urgency) != nil else {
             throw ExternalWireErrorCode.invalidPair
         }
 

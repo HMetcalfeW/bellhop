@@ -36,6 +36,36 @@
       "name": "ansi_incomplete_trailing_osc"
     },
     {
+      "expected": "",
+      "input": "\u009b31m",
+      "name": "ansi_c1_csi_only"
+    },
+    {
+      "expected": "Red",
+      "input": "\u009b1;31mRed\u009b0m",
+      "name": "ansi_c1_csi_text"
+    },
+    {
+      "expected": "OK",
+      "input": "\u009d0;hidden\u009cOK",
+      "name": "ansi_c1_osc_c1_st"
+    },
+    {
+      "expected": "OK",
+      "input": "\u001b]0;hidden\u009cOK",
+      "name": "ansi_esc_osc_c1_st"
+    },
+    {
+      "expected": "OK",
+      "input": "\u009d0;hidden\u0007OK",
+      "name": "ansi_c1_osc_bel"
+    },
+    {
+      "expected": "OK",
+      "input": "\u009d0;hidden\u001b\\OK",
+      "name": "ansi_c1_osc_esc_st"
+    },
+    {
       "expected": "line1  line2 end",
       "input": "line1\r\nline2\tend",
       "name": "whitespace_folding_cr_lf_tab"

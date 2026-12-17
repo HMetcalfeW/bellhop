@@ -223,7 +223,7 @@ private struct AcksFixture: Decodable {
 
         for line in lines where !line.isEmpty {
             let parts = line.components(separatedBy: "  ")
-            #expect(parts.count == 2, "Malformed SHA256SUMS line: \(line)")
+            try #require(parts.count == 2, "Malformed SHA256SUMS line: \(line)")
             let expectedDigest = parts[0]
             let relativePath = parts[1]
             #expect(expectedDigest.count == 64)
@@ -279,12 +279,12 @@ private struct AcksFixture: Decodable {
         #expect(fixture.excludedProperty == "Variation_Selector")
         #expect(fixture.scalarCount == 149_365)
         #expect(fixture.ranges.count == 712)
-        #expect(UnicodeSanitizer.allowedRanges.count == fixture.ranges.count)
+        try #require(UnicodeSanitizer.allowedRanges.count == fixture.ranges.count)
 
         var totalScalars = 0
         var previousEnd: UInt32?
         for (index, pair) in fixture.ranges.enumerated() {
-            #expect(pair.count == 2)
+            try #require(pair.count == 2)
             let expectedStart = pair[0]
             let expectedEnd = pair[1]
             let (actualStart, actualEnd) = UnicodeSanitizer.allowedRanges[index]
@@ -358,8 +358,12 @@ private struct AcksFixture: Decodable {
         #expect(UnicodeSanitizer.stripANSI("\u{1B}") == "\u{1B}")
         #expect(UnicodeSanitizer.stripANSI("\u{1B}[") == "\u{1B}[")
         #expect(UnicodeSanitizer.stripANSI("\u{1B}]") == "\u{1B}]")
+        #expect(UnicodeSanitizer.stripANSI("\u{9B}31") == "\u{9B}31")
+        #expect(UnicodeSanitizer.stripANSI("\u{9D}0;unterminated") == "\u{9D}0;unterminated")
         #expect(UnicodeSanitizer.stripANSI("\u{1B}]0;broken\u{1B}[31mred\u{1B}[0m") == "\u{1B}]0;brokenred")
         #expect(UnicodeSanitizer.filter("\u{1B}]0;broken\u{1B}[31mred\u{1B}[0m") == "]0;brokenred")
+        #expect(UnicodeSanitizer.stripANSI("\u{9D}0;broken\u{9B}31mred\u{9B}0m") == "\u{9D}0;brokenred")
+        #expect(UnicodeSanitizer.filter("\u{9D}0;broken\u{9B}31mred\u{9B}0m") == "0;brokenred")
     }
 
     @Test func filterNeverTruncatesLongInputs() {
@@ -401,7 +405,7 @@ private struct AcksFixture: Decodable {
         #expect(ExternalNoticeUrgency.allCases.count == 3)
 
         #expect(fixture.legalPairs.count == 15)
-        #expect(ExternalWire.legalPairs.count == 15)
+        try #require(ExternalWire.legalPairs.count == fixture.legalPairs.count)
         #expect(ExternalNoticeBehavior.legalPairs.count == 15)
 
         var legalSet = Set<String>()
@@ -526,7 +530,7 @@ private struct AcksFixture: Decodable {
             return
         }
         #expect(source == "gh_watch")
-        #expect(notices.count == 3)
+        try #require(notices.count == 3)
         #expect(notices[0].title == "PR #42 ready to merge")
         #expect(notices[0].detail == "Line1 Line2")
         #expect(notices[0].worktree == "/work/app")
@@ -553,7 +557,7 @@ private struct AcksFixture: Decodable {
             return
         }
         #expect(boundarySource.utf8.count == ExternalWire.maxSourceLength)
-        #expect(boundaryNotices.count == ExternalWire.maxNoticesPerSnapshot)
+        try #require(boundaryNotices.count == ExternalWire.maxNoticesPerSnapshot)
         #expect(boundaryNotices[0].id.utf8.count == ExternalWire.maxIDLength)
         #expect(boundaryNotices[0].eventID.utf8.count == ExternalWire.maxEventIDLength)
         #expect(boundaryNotices[0].title.unicodeScalars.count == 1)
@@ -579,12 +583,14 @@ private struct AcksFixture: Decodable {
 
 @Suite struct ExternalWireInvalidFixturesTests {
     @Test func everyInvalidFixtureFailsWithExactExpectedCodeAndNoneAreUnlisted() throws {
+        let rootManifest = try ExternalFixtureLoader.decodeJSON(RootManifestFixture.self, at: "manifest.json")
         let manifest = try ExternalFixtureLoader.decodeJSON(
             InvalidManifestFixture.self,
-            at: "invalid-manifest.json"
+            at: rootManifest.invalidManifest
         )
+        #expect(manifest.effectiveNowUnix == rootManifest.effectiveNowUnix)
         #expect(manifest.effectiveNowUnix == 1_766_000_000)
-        #expect(manifest.cases.count == 44)
+        #expect(manifest.cases.count == 45)
 
         let invalidDir = try ExternalFixtureLoader.rootDirectory().appendingPathComponent("invalid")
         let actualFiles = try FileManager.default.contentsOfDirectory(atPath: invalidDir.path).sorted()
@@ -695,15 +701,29 @@ private struct AcksFixture: Decodable {
         let validSurrogate = Data(#"{"schema":"bellhop.external.v1","kind":"snapshot","source":"a","notices":[{"id":"n1","event_id":"e1","kind":"info","urgency":"done","title":"ok \uD83D\uDE80","expires_at_unix":1766003600}]}"#.utf8)
         let decoded = try ExternalWire.decodeFrame(validSurrogate, effectiveNowUnix: now)
         if case .snapshot(_, let notices) = decoded {
+            try #require(notices.count == 1)
             #expect(notices[0].title == "ok 🚀")
         } else {
             Issue.record("Expected snapshot")
+        }
+
+        // Missing or non-string notice kind/urgency remain invalid_schema (not invalid_pair).
+        let nonStringKindOrUrgency: [String] = [
+            #"{"schema":"bellhop.external.v1","kind":"snapshot","source":"a","notices":[{"id":"n1","event_id":"e1","kind":123,"urgency":"done","title":"t","expires_at_unix":1766003600}]}"#,
+            #"{"schema":"bellhop.external.v1","kind":"snapshot","source":"a","notices":[{"id":"n1","event_id":"e1","kind":"info","urgency":true,"title":"t","expires_at_unix":1766003600}]}"#,
+            #"{"schema":"bellhop.external.v1","kind":"snapshot","source":"a","notices":[{"id":"n1","event_id":"e1","urgency":"done","title":"t","expires_at_unix":1766003600}]}"#,
+        ]
+        for payload in nonStringKindOrUrgency {
+            #expect(throws: ExternalWireErrorCode.invalidSchema) {
+                _ = try ExternalWire.decodeFrame(Data(payload.utf8), effectiveNowUnix: now)
+            }
         }
 
         // Overflow-safe TTL check near Int64.max and with negative effectiveNowUnix.
         let nearMaxFrame = Data(#"{"schema":"bellhop.external.v1","kind":"snapshot","source":"a","notices":[{"id":"n1","event_id":"e1","kind":"info","urgency":"done","title":"t","expires_at_unix":9223372036854775807}]}"#.utf8)
         let nearMaxDecoded = try ExternalWire.decodeFrame(nearMaxFrame, effectiveNowUnix: Int64.max - 10)
         if case .snapshot(_, let notices) = nearMaxDecoded {
+            try #require(notices.count == 1)
             #expect(notices[0].expiresAtUnix == Int64.max)
         } else {
             Issue.record("Expected snapshot near Int64.max")
@@ -789,8 +809,9 @@ private struct AcksFixture: Decodable {
 
 @Suite struct ExternalWireAckTests {
     @Test func canonicalAcksDecodeAndEncodeByteForByte() throws {
-        let fixture = try ExternalFixtureLoader.decodeJSON(AcksFixture.self, at: "valid/acks.json")
-        #expect(fixture.acks.count == 3 + ExternalWireErrorCode.allCases.count)
+        let rootManifest = try ExternalFixtureLoader.decodeJSON(RootManifestFixture.self, at: "manifest.json")
+        let fixture = try ExternalFixtureLoader.decodeJSON(AcksFixture.self, at: rootManifest.acks)
+        #expect(fixture.acks.count == 4 + ExternalWireErrorCode.allCases.count)
 
         for entry in fixture.acks {
             let expectedAck: ExternalWireAck
@@ -856,12 +877,13 @@ private struct AcksFixture: Decodable {
             }
         }
 
-        // Schema-invalid lines.
+        // Schema-invalid lines (including accepted count above maxNoticesPerSnapshot).
         let invalidSchemaLines: [String] = [
             "[]\n",
             "{}\n",
             "{\"ok\":1}\n",
             "{\"ok\":true,\"accepted\":-1}\n",
+            "{\"ok\":true,\"accepted\":13}\n",
             "{\"ok\":true,\"accepted\":1.0}\n",
             "{\"ok\":true,\"accepted\":true}\n",
             "{\"ok\":false}\n",
@@ -873,6 +895,12 @@ private struct AcksFixture: Decodable {
                 _ = try ExternalWireAck.decodeLine(Data(line.utf8))
             }
         }
+
+        // Upper boundary accepted == maxNoticesPerSnapshot (12) decodes and encodes cleanly.
+        let maxAcceptedWire = Data("{\"ok\":true,\"accepted\":12}\n".utf8)
+        let maxAccepted = try? ExternalWireAck.decodeLine(maxAcceptedWire)
+        #expect(maxAccepted == .snapshotOK(accepted: ExternalWire.maxNoticesPerSnapshot))
+        #expect(maxAccepted?.encodeLine() == maxAcceptedWire)
     }
 }
 

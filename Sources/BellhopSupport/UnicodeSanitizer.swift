@@ -27,7 +27,8 @@ public enum UnicodeSanitizer: Sendable {
         return false
     }
 
-    /// Removes complete ANSI CSI (`ESC "[" ...`) and OSC (`ESC "]" ... BEL|ST`) escape sequences.
+    /// Removes complete 7-bit and 8-bit C1 ANSI CSI (`ESC "["` / `U+009B`) and OSC
+    /// (`ESC "]"` / `U+009D`, terminated by `BEL`, `ESC "\"`, or C1 ST `U+009C`) escape sequences.
     ///
     /// Incomplete or malformed escape prefixes are left intact so no trailing content is dropped
     /// unexpectedly and the scanner never overruns the buffer.
@@ -39,39 +40,58 @@ public enum UnicodeSanitizer: Sendable {
 
         var i = 0
         while i < count {
-            if scalars[i].value == 0x1B, i + 1 < count {
+            let value = scalars[i].value
+            let csiStart: Int?
+            let oscStart: Int?
+            if value == 0x1B, i + 1 < count {
                 let next = scalars[i + 1].value
-                if next == 0x5B {
-                    // CSI: ESC "[" [0x30..0x3F]* [0x20..0x2F]* [0x40..0x7E]
-                    var j = i + 2
-                    while j < count, (0x30...0x3F).contains(scalars[j].value) {
-                        j += 1
+                csiStart = next == 0x5B ? i + 2 : nil
+                oscStart = next == 0x5D ? i + 2 : nil
+            } else if value == 0x9B {
+                csiStart = i + 1
+                oscStart = nil
+            } else if value == 0x9D {
+                csiStart = nil
+                oscStart = i + 1
+            } else {
+                csiStart = nil
+                oscStart = nil
+            }
+
+            if var j = csiStart {
+                // CSI: (ESC "[" | U+009B) [0x30..0x3F]* [0x20..0x2F]* [0x40..0x7E]
+                while j < count, (0x30...0x3F).contains(scalars[j].value) {
+                    j += 1
+                }
+                while j < count, (0x20...0x2F).contains(scalars[j].value) {
+                    j += 1
+                }
+                if j < count, (0x40...0x7E).contains(scalars[j].value) {
+                    i = j + 1
+                    continue
+                }
+            } else if var j = oscStart {
+                // OSC: (ESC "]" | U+009D) [^BEL ESC CSI ST OSC]* (BEL | ESC "\" | U+009C)
+                while j < count {
+                    let c = scalars[j].value
+                    if c == 0x07 || c == 0x1B || c == 0x9B || c == 0x9C || c == 0x9D {
+                        break
                     }
-                    while j < count, (0x20...0x2F).contains(scalars[j].value) {
-                        j += 1
-                    }
-                    if j < count, (0x40...0x7E).contains(scalars[j].value) {
+                    j += 1
+                }
+                if j < count {
+                    let term = scalars[j].value
+                    if term == 0x07 || term == 0x9C {
                         i = j + 1
                         continue
                     }
-                } else if next == 0x5D {
-                    // OSC: ESC "]" [^BEL ESC]* (BEL | ESC "\")
-                    var j = i + 2
-                    while j < count, scalars[j].value != 0x07, scalars[j].value != 0x1B {
-                        j += 1
-                    }
-                    if j < count {
-                        if scalars[j].value == 0x07 {
-                            i = j + 1
-                            continue
-                        }
-                        if scalars[j].value == 0x1B, j + 1 < count, scalars[j + 1].value == 0x5C {
-                            i = j + 2
-                            continue
-                        }
+                    if term == 0x1B, j + 1 < count, scalars[j + 1].value == 0x5C {
+                        i = j + 2
+                        continue
                     }
                 }
             }
+
             output.append(scalars[i])
             i += 1
         }

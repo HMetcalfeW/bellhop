@@ -18,6 +18,12 @@
       "wire_line": "{\"ok\":true,\"accepted\":3}\n"
     },
     {
+      "accepted": 12,
+      "kind": "snapshot_ok",
+      "name": "snapshot_ok_12",
+      "wire_line": "{\"ok\":true,\"accepted\":12}\n"
+    },
+    {
       "error": "rate_limited",
       "kind": "rejected",
       "name": "rejected_rate_limited",

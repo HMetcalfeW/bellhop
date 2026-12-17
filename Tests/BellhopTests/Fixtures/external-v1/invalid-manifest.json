@@ -21,6 +21,18 @@
       "file": "invalid-pair-ready-done.json"
     },
     {
+      "expected_error": "invalid_pair",
+      "file": "invalid-pair-unknown-kind.json"
+    },
+    {
+      "expected_error": "invalid_pair",
+      "file": "invalid-pair-unknown-urgency.json"
+    },
+    {
+      "expected_error": "invalid_schema",
+      "file": "invalid-schema-c1-escape-only-title.json"
+    },
+    {
       "expected_error": "invalid_schema",
       "file": "invalid-schema-detail-null.json"
     },
@@ -51,14 +63,6 @@
     {
       "expected_error": "invalid_schema",
       "file": "invalid-schema-long-title.json"
-    },
-    {
-      "expected_error": "invalid_schema",
-      "file": "invalid-schema-notice-kind.json"
-    },
-    {
-      "expected_error": "invalid_schema",
-      "file": "invalid-schema-notice-urgency.json"
     },
     {
       "expected_error": "invalid_schema",
