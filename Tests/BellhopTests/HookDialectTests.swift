@@ -78,6 +78,15 @@ import Testing
         #expect(command == String(repeating: "😀", count: 1500) + "…")
     }
 
+    @Test(arguments: ["e\u{301}", "🇺🇸", "👨\u{200D}👩\u{200D}👧"])
+    func aClippedStringCountsGraphemesNotScalars(grapheme: String) {
+        let out = HookDialect.claudeV1.event(from: ["tool_input": ["command": String(repeating: grapheme, count: 1501)]])
+        let command = text((out["tool_input"] as? [String: Any])?["command"])
+        #expect(command == String(repeating: grapheme, count: 1500) + "…")
+        let exact = HookDialect.claudeV1.event(from: ["tool_input": ["command": String(repeating: grapheme, count: 1500)]])
+        #expect(text((exact["tool_input"] as? [String: Any])?["command"]) == String(repeating: grapheme, count: 1500))
+    }
+
     @Test func aListKeepsItsFirstTwentyItems() {
         let out = HookDialect.claudeV1.event(from: ["tool_input": ["list": Array(0..<25)]])
         let list = (out["tool_input"] as? [String: Any])?["list"] as? [Int]
@@ -139,8 +148,8 @@ import Testing
     func anUnsafeOrMissingIdHasNoFile(name: String) {
         let ids: [Any] = ["", 7, "../evil", "a/b", "a.b", "a b", "a\nb"]
         for id in ids {
-            #expect(HookDialect.spool(for: ["session_id": id, "hook_event_name": name]) == .none, "\(id)")
+            #expect(HookDialect.spool(for: ["session_id": id, "hook_event_name": name]) == .skip, "\(id)")
         }
-        #expect(HookDialect.spool(for: ["hook_event_name": name]) == .none)
+        #expect(HookDialect.spool(for: ["hook_event_name": name]) == .skip)
     }
 }

@@ -146,16 +146,16 @@ check "codex argv: SessionEnd forwarded as codex" test "$(q 3 "d['agent'],d['eve
 CXPAYLOAD=$(python3 -I -c '
 import json
 print(json.dumps({"session_id":"cx-2","hook_event_name":"PostToolUse","tool_name":"Bash",
- "tool_input":{"command":"y"*1501,"list":list(range(30))},"tool_response":{"stdout":"HUGE"*1000},
- "prompt":"p"*4001}))')
+ "tool_input":{"command":"y"*5000,"list":list(range(30))},"tool_response":{"stdout":"HUGE"*1000},
+ "prompt":"p"*5000}))')
 "$HOOK" codex <<<"$CXPAYLOAD" >/dev/null
 wait_lines 4
 check "codex argv: tool_response stripped" test "$(q 4 "'tool_response' in d['event']")" = "False"
 check "codex argv: no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
-check "codex argv: tool_input string clipped to 1500 + ellipsis" test "$(q 4 "len(d['event']['tool_input']['command'])")" = "1501"
+check "codex argv: tool_input string clipped to 1500 + ellipsis" test "$(q 4 "d['event']['tool_input']['command'].endswith('…'), len(d['event']['tool_input']['command']) - 1")" = "True 1500"
 check "codex argv: tool_input list capped at 20" test "$(q 4 "len(d['event']['tool_input']['list'])")" = "20"
-check "codex argv: prompt clipped to 4000 + ellipsis" test "$(q 4 "len(d['event']['prompt'])")" = "4001"
-check "codex argv: spool holds the trimmed event" test "$(python3 -I -c "import json;d=json.load(open('$SPOOL/cx-2.json'));print('tool_response' in d['event'], len(d['event']['tool_input']['command']))")" = "False 1501"
+check "codex argv: prompt clipped to 4000 + ellipsis" test "$(q 4 "d['event']['prompt'].endswith('…'), len(d['event']['prompt']) - 1")" = "True 4000"
+check "codex argv: spool holds the trimmed event" test "$(python3 -I -c "import json;d=json.load(open('$SPOOL/cx-2.json'));c=d['event']['tool_input']['command'];print('tool_response' in d['event'], c.endswith('…'), len(c) - 1)")" = "False True 1500"
 stop_listener
 for case in "invalid JSON" "empty stdin" "JSON array"; do
   case "$case" in

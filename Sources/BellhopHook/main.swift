@@ -141,7 +141,7 @@ case .write(let name):
     try? data.write(to: spoolDir.appendingPathComponent(name), options: .atomic)
 case .remove(let name):
     try? FileManager.default.removeItem(at: spoolDir.appendingPathComponent(name))
-case .none:
+case .skip:
     break
 }
 

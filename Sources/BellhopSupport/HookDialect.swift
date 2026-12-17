@@ -22,7 +22,7 @@ public enum HookDialect: Equatable, Sendable {
 
     /// What to do with the spool file of one event.
     public enum Spool: Equatable, Sendable {
-        case write(String), remove(String), none
+        case write(String), remove(String), skip
     }
 
     /// The spool file an event writes or removes, by its canonical `session_id` and `hook_event_name`.
@@ -31,7 +31,7 @@ public enum HookDialect: Equatable, Sendable {
     public static func spool(for event: [String: Any]) -> Spool {
         let id = event["session_id"] as? String ?? ""
         guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else {
-            return .none
+            return .skip
         }
         let file = "\(id).json"
         return event["hook_event_name"] as? String == "SessionEnd" ? .remove(file) : .write(file)
