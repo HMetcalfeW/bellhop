@@ -1552,6 +1552,186 @@ struct ApprovalPathTests {
         #expect(isEligible(evaluate(request("Glob", ["pattern": ".bin/tool", "path": "src"]))))
     }
 
+    @Test("a Glob or Grep glob that could spell node_modules before .bin, wildcards included, is refused", arguments: [
+        "**/node_module*/.bin/tool", "**/node_modules/**/.bin/tool", "node_modules/*/tool",
+        "node_modules/**", "node_modules/*", "*/.bin/tool", "**/.bin/tool", "**/{node_modules,x}/**/.bin/x",
+        "src/**/node_modules/**/.bin/*", "**/NODE_MODULES/**/.BIN/x", "**/node_module?/.bin/x", "**/[n]ode_modules/.bin/x",
+        "**/*modules/**/**/.bin/x", "**/node_modules/*bin/x", "**/*.*", "src/**/*.*", "*/*.*",
+        "node_modules/./*/tool", "node_modules//*/tool", "**/./node_modules//**/./.bin/x", "./node_modules/./.bin/x",
+        "**/node_module\u{17F}/.bin/x",
+    ])
+    func globNodeModulesBinSpellings(_ glob: String) {
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a Glob or Grep glob that cannot reach node_modules/.bin stays eligible", arguments: [
+        "src/**/*.swift", "**/*.swift", "**/*.{swift,m}", "node_modules/pkg/index.js",
+        "node_modules/pkg/.bin/x", "**/node_modules/pkg/*.js", "**/bin/*.sh", "tools/node/*.js",
+    ])
+    func globNodeModulesBinOrdinary(_ glob: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"]))), "\(glob)")
+    }
+
+    @Test("a Glob, which lists names, may use a bare wildcard pair or an .md file", arguments: [
+        "**/*", "*", "*/*", "**/**/*", "docs/*.md",
+    ])
+    func globBareWildcards(_ glob: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+    }
+
+    @Test("a NUL in a Grep pattern is refused before anything is shown")
+    func grepPatternNUL() {
+        #expect(evaluate(request("Grep", ["pattern": "foo\u{0}bar", "path": "src"])) == .no(.malformed))
+        #expect(evaluate(request("Grep", ["pattern": "\u{0}", "path": "src"])) == .no(.malformed))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "foo\\x00bar", "path": "src"]))))
+    }
+
+    @Test("a NUL in a Grep type or glob is refused, since the type is shown to the phone")
+    func grepTypeNUL() {
+        #expect(evaluate(request("Grep", ["pattern": "x", "type": "sw\u{0}ift", "path": "src"])) == .no(.malformed))
+        #expect(evaluate(request("Grep", ["pattern": "x", "type": "swift\u{0}", "path": "src"])) == .no(.malformed))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "type": "swift", "path": "src"]))))
+    }
+
+    @Test("a . or .. after a name that is not a directory is refused, since opening that path fails")
+    func dotBelowAFile() {
+        let notADirectory = "\(project)/file.txt"
+        func verdict(_ path: String) -> Eligibility {
+            ApprovalPolicy.evaluate(request: request("Write", ["file_path": path, "content": "x"]), config: config(),
+                                    away: true, home: home, resolve: fakeResolve(), isDirectory: { $0 != notADirectory })
+        }
+        for path in ["file.txt/.", "file.txt/./x", "file.txt/..", "file.txt/../x", "\(notADirectory)/../x"] {
+            #expect(verdict(path) == .no(.outsideProject), "\(path)")
+        }
+        // Folders stay usable, and so does a file named without a dot step.
+        for path in ["src/./a.swift", "src/../a.swift", "./a.swift", "../proj/a.swift", "file.txt"] {
+            #expect(isEligible(verdict(path)), "\(path)")
+        }
+    }
+
+    @Test("on disk: a . or .. below a regular file is refused, below a directory it is eligible")
+    func dotBelowAFileOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: proj.appendingPathComponent("file.txt"))
+        let fakeHome = base.appendingPathComponent("home").path
+        func write(_ path: String) -> Eligibility {
+            ApprovalPolicy.evaluate(request: request("Write", ["file_path": path, "content": "x"], cwd: proj.path),
+                                    config: config(), away: true, home: fakeHome)
+        }
+        for path in ["file.txt/.", "file.txt/./x", "file.txt/..", "file.txt/../x"] {
+            #expect(write(path) == .no(.outsideProject), "\(path)")
+        }
+        #expect(isEligible(write("src/./a.swift")))
+        #expect(isEligible(write("src/../file.txt")))
+    }
+
+    @Test("a wildcard first name under a node_modules search path could be .bin, so it is refused", arguments: [
+        ("node_modules", "*/tool"), ("node_modules", "**/tool"),
+        ("node_modules", "{a,b}/tool"), ("packages/app/node_modules", "*/tool"), ("packages/app/node_modules", "**"),
+        ("node_modules", "./*/tool"), ("node_modules", "?bin/x"), ("node_modules", "[.]bin/x"),
+        ("packages/app/node_modules/pkg", "**/*.js"), ("NODE_MODULES", "*/tool"),
+    ])
+    func wildcardUnderNodeModules(_ path: String, _ glob: String) {
+        #expect(evaluate(request("Glob", ["pattern": glob, "path": path])) == .no(.protectedPath), "\(path) \(glob)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": path])) == .no(.protectedPath), "\(path) \(glob)")
+    }
+
+    @Test("a literal first name under node_modules, or a wildcard elsewhere, keeps its verdict", arguments: [
+        ("node_modules", "pkg/index.js"), ("node_modules", "pkg/.bin/x"), ("node_modules", "pkg/**/*.js"),
+        ("packages/app/node_modules", "pkg/*.js"), ("src", "**/*.swift"), ("src", "Tests/*Tests.swift"),
+    ])
+    func literalUnderNodeModules(_ path: String, _ glob: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob, "path": path]))), "\(path) \(glob)")
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": path]))), "\(path) \(glob)")
+    }
+
+    @Test("an extended-glob group could spell node_modules or .bin, so a glob using one there is refused", arguments: [
+        ("", "node_modules/@(.bin)/tool"), ("", "**/node_modules/+(.bin)/x"), ("", "@(node_modules)/.bin/x"),
+        ("", "**/@(node_modules|x)/**/@(.bin|.y)/z"), ("", "node_modules/*(.bin)/tool"), ("", "*(node_modules)/.bin/x"),
+        ("", "node_modules/?(.bin)/tool"), ("node_modules", "*(a|b)/tool"), ("node_modules", "?(a)/tool"), ("node_modules", "@(*)/tool"), ("node_modules", "+(a|b)/tool"),
+        ("node_modules", "@(.bin)/tool"),
+    ])
+    func extglobNodeModulesBin(_ path: String, _ glob: String) {
+        var glob_input: [String: Any] = ["pattern": glob]
+        var grep_input: [String: Any] = ["pattern": "x", "glob": glob]
+        if !path.isEmpty { glob_input["path"] = path; grep_input["path"] = path }
+        #expect(evaluate(request("Glob", glob_input)) == .no(.protectedPath), "\(path) \(glob)")
+        #expect(evaluate(request("Grep", grep_input)) == .no(.protectedPath), "\(path) \(glob)")
+    }
+
+    @Test("route-group parentheses and a scoped-package @ are plain names, so those globs stay eligible", arguments: [
+        "app/(auth)/**/*.tsx", "app/(auth)/page.tsx", "@types/**", "node_modules/@types/**/*.d.ts", "src/(a)b/**/*.swift",
+    ])
+    func parenthesesStayEligible(_ glob: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"]))), "\(glob)")
+    }
+
+    @Test("a link inside the project that leads into node_modules, then a wildcard name, is refused", arguments: [
+        ("", "link/*/tool"), ("", "link/**/x"), ("", "link/.*/x"), ("", "link/{a,b}/x"), ("", "link/@(.bin)/x"),
+        ("", "link/pkg/**/*.js"), ("", "./link/*/tool"), ("", "{link,src}/*/tool"),
+    ])
+    func linkIntoNodeModules(_ path: String, _ glob: String) {
+        let links = ["\(project)/link": "\(project)/node_modules"]
+        #expect(evaluate(request("Glob", ["pattern": glob]), links: links) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob]), links: links) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("the same link below a relative search path, or reached through a link to a folder in node_modules")
+    func linkIntoNodeModulesBelowSearchPath() {
+        let below = ["\(project)/sub/link": "\(project)/node_modules"]
+        #expect(evaluate(request("Glob", ["pattern": "link/*/tool", "path": "sub"]), links: below) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "link/**/x", "path": "sub"]), links: below)
+                == .no(.protectedPath))
+        let deeper = ["\(project)/link": "\(project)/packages/app/node_modules/pkg"]
+        #expect(evaluate(request("Glob", ["pattern": "link/**/*.js"]), links: deeper) == .no(.protectedPath))
+    }
+
+    @Test("a link to an ordinary folder, a literal name below a link into node_modules, and src/** stay eligible")
+    func linkToOrdinaryFolder() {
+        let ordinary = ["\(project)/link": "\(project)/lib"]
+        for glob in ["link/*/tool", "link/**/*.swift", "link/*.swift", "src/**/*.swift"] {
+            #expect(isEligible(evaluate(request("Glob", ["pattern": glob]), links: ordinary)), "\(glob)")
+        }
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "link/**/*.swift"]), links: ordinary)))
+        let modules = ["\(project)/link": "\(project)/node_modules"]
+        for glob in ["link/pkg/index.js", "link/pkg/.bin/x"] {
+            #expect(isEligible(evaluate(request("Glob", ["pattern": glob]), links: modules)), "\(glob)")
+        }
+        // A search from inside node_modules is judged by its search path, and a literal first name passes.
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "pkg/**/*.js", "path": "node_modules"]))))
+    }
+
+    @Test("on disk: a link to node_modules is followed, so a wildcard below it is refused; a link to a folder is not")
+    func linkIntoNodeModulesOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        for dir in ["node_modules/.bin", "lib/x"] {
+            try fm.createDirectory(at: proj.appendingPathComponent(dir), withIntermediateDirectories: true)
+        }
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("modules").path,
+                                  withDestinationPath: proj.appendingPathComponent("node_modules").path)
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("libs").path,
+                                  withDestinationPath: proj.appendingPathComponent("lib").path)
+        let fakeHome = base.appendingPathComponent("home").path
+        func glob(_ pattern: String) -> Eligibility {
+            ApprovalPolicy.evaluate(request: request("Glob", ["pattern": pattern], cwd: proj.path), config: config(),
+                                    away: true, home: fakeHome)
+        }
+        #expect(glob("modules/*/tool") == .no(.protectedPath))
+        #expect(glob("modules/**/x") == .no(.protectedPath))
+        #expect(isEligible(glob("libs/*/tool")))
+        #expect(isEligible(glob("modules/pkg/index.js")))
+    }
+
     @Test("a link at the project root does not concern a search below another folder")
     func unrelatedRootLink() {
         let out = ["\(project)/link": "/etc/outside"]
@@ -1964,6 +2144,12 @@ struct ApprovalPathTests {
         #expect(!ApprovalPolicy.isExistingDirectory(cut))
         #expect(evaluateHere(request("Write", ["file_path": "a.swift", "content": "x"], cwd: cut)) == .no(.badCwd))
         #expect(evaluateHere(request("Write", ["file_path": "src\u{0}/../../x", "content": "x"], cwd: proj.path))
+                == .no(.outsideProject))
+        // A file that exists: the C calls would read `src/a.swift\0x` as that file, so only the NUL refuses it.
+        try Data("x".utf8).write(to: proj.appendingPathComponent("src/a.swift"))
+        #expect(isEligible(evaluateHere(request("Write", ["file_path": "src/a.swift", "content": "x"], cwd: proj.path))))
+        #expect(ApprovalPolicy.resolvePath(proj.path + "/src/a.swift\u{0}x") == nil)
+        #expect(evaluateHere(request("Write", ["file_path": "src/a.swift\u{0}x", "content": "x"], cwd: proj.path))
                 == .no(.outsideProject))
         #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": cut], cwd: proj.path, agent: "codex"))
                 == .no(.outsideProject))

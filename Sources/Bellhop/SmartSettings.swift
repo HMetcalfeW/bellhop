@@ -327,17 +327,17 @@ enum SmartCopy {
     static let noKeyOnClipboard = "No key on the clipboard"
     static let sentHeader = "Sent"
     static let neverSentHeader = "Never sent"
-    static let sentFooter = "Claude API: sent to api.anthropic.com with your key and the model you pick. Custom Command: given to the program you chose, on this Mac."
+    static let sentFooter = "Code in your prompts, and inline code in the agent's messages, can be sent. Claude API: sent to api.anthropic.com with your key and the model you pick. Custom Command: given to the program you chose, on this Mac."
 
     static let sent: [SmartSentRow] = [
-        SmartSentRow(title: "Your first prompt", detail: "up to 600 characters"),
-        SmartSentRow(title: "Your latest prompt", detail: "up to 300 characters"),
+        SmartSentRow(title: "Your first prompt, to name a Codex session", detail: "up to 600 characters"),
+        SmartSentRow(title: "Your latest prompt, to rename one", detail: "up to 300"),
         SmartSentRow(title: "An agent's question and its choices", detail: "up to 1,200 characters"),
-        SmartSentRow(title: "The agent's last message when it stops", detail: "up to 1,200 characters"),
+        SmartSentRow(title: "The agent's last message when it stops", detail: "up to 1,200, code blocks removed"),
     ]
 
     static let neverSent: [SmartSentRow] = [
-        SmartSentRow(title: "Tool output, files, commands and plans", detail: ""),
+        SmartSentRow(title: "Tool output, files, plans, and code blocks in the agent's messages", detail: ""),
         SmartSentRow(title: "Text that looks like a secret", detail: "the request is skipped"),
         SmartSentRow(title: "Protected paths (.env, .ssh, keys)", detail: "replaced with [path]"),
     ]

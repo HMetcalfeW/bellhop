@@ -107,7 +107,9 @@ enum SmartText {
     ///
     /// A cut can also remove the word a secret pattern needs (`password:` before its value), so the
     /// tail alone cannot be judged. `fullMessageHadSecret` is `hasSecret(fullMessage)`, worked out by
-    /// whoever stores the tail while the whole message is in hand; true skips the request.
+    /// whoever stores the tail while the message as it reached the app is in hand (the hook has already
+    /// cut a long one to its head and tail, so a secret split across that cut is judged on what is kept);
+    /// true skips the request.
     static func turnSummaryRequest(agent: String, lastMessageTail: String, tailStartsMidMessage: Bool,
                                    fullMessageHadSecret: Bool) -> SmartRequest? {
         guard isAgent(agent), !fullMessageHadSecret,
@@ -118,7 +120,7 @@ enum SmartText {
                             input: ["kind": .string("last_message"), "text": .string(body)])
     }
 
-    /// True when the Redactor finds a secret anywhere in `text`. Used on a whole message before its
+    /// True when the Redactor finds a secret anywhere in `text`. Used on the received message before its
     /// tail is stored, with the same preparation `sanitize` gives text.
     static func hasSecret(_ text: String) -> Bool {
         Redactor.scrub(collapse(removeInvisible(text))).hits > 0

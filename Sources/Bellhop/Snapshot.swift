@@ -25,6 +25,7 @@ enum Snapshot {
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
             let sameFolder = demoSameFolderStore()
+            let antigravity = demoAntigravityStore()
             let smart = demoSmartStore()
             RowLabels.clockTimeZone = TimeZone(identifier: "UTC")!
             RowLabels.clockLocale = Locale(identifier: "en_US")
@@ -58,6 +59,7 @@ enum Snapshot {
                 Shot(name: "3-expanded-long-folder-paths", store: demoLongFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-same-folder", store: sameFolder, history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
+                Shot(name: "3-expanded-antigravity", store: antigravity, history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
                 Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded),
@@ -74,6 +76,7 @@ enum Snapshot {
                 Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
                      recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
+                Shot(name: "11-jump-recovery-no-terminal", store: full, history: recent, mode: .expanded, recovery: .codexNoTerminal),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
@@ -187,7 +190,7 @@ enum Snapshot {
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
     @MainActor static func configureIcons(localIcons: Bool, icons: AgentIcons = .shared) {
         icons.enabled = localIcons
-        if localIcons { for agent in ["claude", "codex"] { icons.resolveNow(agent: agent) } }
+        if localIcons { for agent in ["claude", "codex", "agy"] { icons.resolveNow(agent: agent) } }
     }
 
     @MainActor static func write(_ view: some View, _ url: URL) {
@@ -346,6 +349,44 @@ enum Snapshot {
                     "background_tasks": [["id": "bx1", "type": "shell", "command": "npm run dev"]]], ago: 60)
 
         send("d5", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 10 * 60, extra: ["tty": "ttys007"])
+        return store
+    }
+
+    /// Antigravity CLI beside Claude Code. Antigravity sends no session title, so its rows are named by
+    /// their first prompt: one working on a test run, one at your turn with a prompt too long for its row.
+    static func demoAntigravityStore() -> SessionStore {
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let store = inlineStore()
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double, agent: String, cwd: String) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = cwd
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "agent": agent], replay: true)
+        }
+        let api = "\(projects)/api"
+        send("a1", ["hook_event_name": "SessionStart", "source": "startup", "model": "auto"],
+             ago: 8 * 60, agent: AgentID.agy.rawValue, cwd: api)
+        send("a1", ["hook_event_name": "UserPromptSubmit", "prompt": "Run the unit tests and fix whatever fails"],
+             ago: 7 * 60, agent: AgentID.agy.rawValue, cwd: api)
+        // The installer registers no PreToolUse, so a working Antigravity row never shows a running tool.
+        send("a1", ["hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "t1",
+                    "tool_input": ["command": "npm test"]], ago: 25, agent: AgentID.agy.rawValue, cwd: api)
+
+        let web = "\(projects)/web"
+        send("a2", ["hook_event_name": "SessionStart", "source": "startup", "model": "auto"],
+             ago: 20 * 60, agent: AgentID.agy.rawValue, cwd: web)
+        send("a2", ["hook_event_name": "UserPromptSubmit",
+                    "prompt": "Walk through every route in the web app, list the ones that still fetch on the client, and propose which could move to server components without changing the loading states"],
+             ago: 19 * 60, agent: AgentID.agy.rawValue, cwd: web)
+        send("a2", ["hook_event_name": "Stop"], ago: 3 * 60, agent: AgentID.agy.rawValue, cwd: web)
+
+        send("c1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Notch hover feels slow to open",
+                    "model": "claude-opus-5-5"], ago: 14 * 60, agent: "claude", cwd: projects)
+        send("c1", ["hook_event_name": "UserPromptSubmit", "prompt": "make the island feel native"],
+             ago: 13 * 60, agent: "claude", cwd: projects)
+        send("c1", ["hook_event_name": "Stop", "last_assistant_message": "The island now opens on hover without a pause."],
+             ago: 90, agent: "claude", cwd: projects)
         return store
     }
 

@@ -182,11 +182,16 @@ final class ApprovalCoordinator {
         lingerTask?.cancel()
     }
 
-    nonisolated static let systemCheck: Check = { request, config, away in
-        let screened = ApprovalPolicy.screen(request: request, config: config, away: away)
-        guard case .eligible = screened.verdict else { return Checked(verdict: screened.verdict, place: "") }
-        guard let place = screened.place else { return Checked(verdict: .no(.badCwd), place: "") }
-        return Checked(verdict: screened.verdict, place: place)
+    nonisolated static let systemCheck: Check = screening(resolve: ApprovalPolicy.resolvePath)
+
+    /// The check over a path resolver, so a test can see every lookup the screening makes.
+    nonisolated static func screening(resolve: @escaping (String) -> String?) -> Check {
+        { request, config, away in
+            let screened = ApprovalPolicy.screen(request: request, config: config, away: away, resolve: resolve)
+            guard case .eligible = screened.verdict else { return Checked(verdict: screened.verdict, place: "") }
+            guard let place = screened.place else { return Checked(verdict: .no(.badCwd), place: "") }
+            return Checked(verdict: screened.verdict, place: place)
+        }
     }
 
     nonisolated static func systemRandom(_ count: Int) -> Data {

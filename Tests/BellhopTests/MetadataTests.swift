@@ -120,14 +120,17 @@ import Testing
         #expect(deferred)
         jobs[0](); jobs[1]()
         #expect(calls == 1)
-        #expect(!store.deferJumpIfNeeded("a") { _ in calls += 1 })
+        // A Codex run with no terminal and no originator is read again on each click.
+        #expect(store.deferJumpIfNeeded("a") { _ in calls += 1 })
+        jobs[2](); jobs[3]()
+        #expect(calls == 2)
         store.ingest(agentEnvelope("Stop", session: "a", agent: "codex", ts: 2))
         #expect(store.deferJumpIfNeeded("a") { _ in calls += 1 })
         store.remove("a")
         store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 3))
-        jobs[2](); jobs[3]()
-        #expect(calls == 1)
-        jobs[4]()
+        jobs[4](); jobs[5]()
+        #expect(calls == 2)
+        jobs[6]()
     }
 
     @Test func pendingMetadataDoesNotDelayPhaseOrLoseUnrelatedUpdates() {

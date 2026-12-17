@@ -21,14 +21,23 @@ struct JumpRecovery {
         store.sessions[sessionID] != nil || (isRecent && history.entries.contains { $0.id == sessionID })
     }
 
+    /// Retrying changes nothing for these: the id or the path stays bad.
+    private var retryCannotHelp: Bool {
+        issue == .invalidSessionID || issue == .unsafePath
+    }
+
     func buttons(canRetry: Bool) -> [(label: String, target: IslandTarget)] {
         var buttons: [(String, IslandTarget)] = []
         if canRetry {
             if isRecent {
-                if issue != .invalidSessionID { buttons.append(("Try Again", .retryJump)) }
+                if !retryCannotHelp { buttons.append(("Try Again", .retryJump)) }
             } else {
+                // Not for `codexNoTerminal`: that run has no terminal and an origin Bellhop cannot place, so it
+                // may still be going under another tool and a resume would start a second one on its thread.
+                // Retry helps only when the originator had not been read yet.
                 if issue == .codexTerminalClosed { buttons.append(("Resume in Terminal", .resumeClosedSession)) }
-                if issue != .codexCommandMissing { buttons.append(("Retry jump", .retryJump)) }
+                // A missing codex command needs an install, so it does not retry either.
+                if issue != .codexCommandMissing, !retryCannotHelp { buttons.append(("Retry jump", .retryJump)) }
             }
         }
         if issue == .automationDenied { buttons.append(("Open Automation Settings", .automationSettings)) }
