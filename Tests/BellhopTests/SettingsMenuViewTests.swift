@@ -1560,6 +1560,27 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(stray.isEmpty, "Codex has no icon installed and shows a glyph tile \(stray.prefix(3))")
     }
 
+    @Test func aRenderNeverDrawsAnIconTheSharedStoreHoldsWhileIconsAreOff() throws {
+        let priorEnabled = AgentIcons.shared.enabled
+        let priorIcon = AgentIcons.shared.cached(agent: "claude")
+        defer {
+            AgentIcons.shared.inject(priorIcon, agent: "claude")
+            AgentIcons.shared.enabled = priorEnabled
+        }
+        // `enabled` is left as the test environment set it: a real install's icon arriving late looks the same.
+        let orange = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor(red: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        AgentIcons.shared.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
+        let px = try render(SettingsModel.demo(.hooks))
+        let ear = ear
+        #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "the glyph tile, not the logo")
+        let hue = px.chroma(in: CGRect(x: ear + 20, y: notch.height + 20, width: 24, height: 24), over: 24)
+        #expect(hue.isEmpty, "no hue at the tile: \(hue.prefix(3))")
+    }
+
     @Test func thePointerNeverLightsAHooksRowButTheKeyboardDoes() async throws {
         let healthy = SettingsModel.demo(.hooks)
         let pointer = try render(healthy, hover: .toggleHook(.claude))

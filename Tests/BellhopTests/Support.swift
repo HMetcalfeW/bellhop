@@ -17,6 +17,9 @@ enum TestEnv {
         IslandController.systemDisplays = { [DisplayInfo(
             frame: CGRect(x: 0, y: 0, width: 1512, height: 982), visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
             safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)] }
+        // Never the apps installed on this Mac: icons resolve from them, which a CI runner does not have,
+        // and a late resolve would swap a glyph tile for a coloured logo in a render.
+        AgentIcons.shared.enabled = false
         return dir
     }()
 }

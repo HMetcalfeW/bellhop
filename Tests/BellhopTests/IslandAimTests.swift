@@ -128,7 +128,7 @@ import Testing
 @Suite struct IslandAimTests {
     final class Box<T> { var value: T; init(_ v: T) { value = v } }
 
-    struct Rig {
+    @MainActor struct Rig {
         let controller: IslandController
         let pointer = Box(NSPoint(x: -5000, y: -5000))
         let clock = Box<TimeInterval>(100)
@@ -140,13 +140,8 @@ import Testing
         var store: SessionStore { controller.store }
         var centre: CGFloat { panel.frame.width / 2 }
 
-        /// The rows draw `AgentIcons.shared`, which would look up the harness apps installed on this
-        /// Mac and keep what it finds for every later render. Off for the whole run: the fallback glyph.
-        private static let iconsOff: Void = { AgentIcons.shared.enabled = false }()
-
-        init(sessions: [String] = ["a", "b", "n"], expanded: Bool = true) {
+        init(sessions: [String] = ["a", "b", "n"], expanded: Bool = true) async {
             _ = TestEnv.support
-            Self.iconsOff
             let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
             let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
             controller = c
@@ -174,15 +169,8 @@ import Testing
             }
             if expanded {
                 c.set(.expanded, opener: .click)
-                settle { sessions.allSatisfy { id in c.ui.targets.contains { $0.target == .jump(id) } } }
+                await mainActorSettled { sessions.allSatisfy { id in c.ui.targets.contains { $0.target == .jump(id) } } }
             }
-        }
-
-        /// Spins the run loop until the view has reported its frames (or `until` holds). It waits on
-        /// state, never on a fixed time; the deadline only stops a hung run.
-        func settle(_ until: () -> Bool) {
-            let deadline = Date().addingTimeInterval(5)
-            while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         }
 
         /// Island coordinates, top-left origin.
@@ -203,25 +191,30 @@ import Testing
         }
 
         /// Lets the view lay out and the controller's queued re-reads of the pointer run, until `until`
-        /// holds. The deadline only stops a hung run.
+        /// holds. Ends on the state or when the task is cancelled.
         func settleHops(_ until: () -> Bool) async {
-            let deadline = Date().addingTimeInterval(5)
-            while !until(), Date() < deadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
-                await turn()
+            while !until() {
+                if Task.isCancelled { return }
+                await pause()
             }
         }
 
         /// Until the frames stop changing: the rows have finished moving.
         func settleStable() async {
             var last = ui.targets, same = 0
-            let deadline = Date().addingTimeInterval(5)
-            while same < 5, Date() < deadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
-                await turn()
+            while same < 5 {
+                if Task.isCancelled { return }
+                await pause()
                 same = ui.targets == last ? same + 1 : 0
                 last = ui.targets
             }
+        }
+
+        /// Sleeping hands the main thread back to its run loop, so the view lays out; the turn then
+        /// runs behind whatever the controller queued meanwhile, such as its re-read of the pointer.
+        private func pause() async {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            await turn()
         }
 
         func turn() async {
@@ -248,7 +241,7 @@ import Testing
     }
 
     @Test func theHighlightFollowsRowsThatMoveUnderAStillPointer() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         rig.point(a.x, a.y)
         #expect(rig.ui.hovered == .jump("a"))
@@ -259,7 +252,7 @@ import Testing
     }
 
     @Test func theHighlightFollowsAFramesChangeThatLeavesTheIslandTheSameSize() async {
-        let rig = Rig()
+        let rig = await Rig()
         await rig.settleStable()  // the open spring is done, so the view stops reporting new frames
         let a = rig.ui.targets.first { $0.target == .jump("a") }!.rect
         rig.point(a.midX, a.midY)
@@ -271,8 +264,7 @@ import Testing
         // between the swap and the reading puts the real rows back, so that reading says nothing. A reading
         // that still has the swapped rows is the one the controller's re-read must have answered.
         var hovered: IslandTarget?
-        let deadline = Date().addingTimeInterval(5)
-        while hovered == nil, Date() < deadline {
+        while hovered == nil, !Task.isCancelled {
             rig.ui.targets = moved
             let reading = await rig.readBehindQueuedWork()
             if reading.targets == moved { hovered = reading.hovered }
@@ -281,7 +273,7 @@ import Testing
     }
 
     @Test func aClickRightAfterRowsMovedIsDroppedAndALaterOneLandsOnTheRowUnderThePointer() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         rig.point(a.x, a.y)
         rig.clock.value = 101
@@ -297,7 +289,7 @@ import Testing
     }
 
     @Test func aClickBeforeTheLayoutPassWasReportedIsStillHeldBack() async {
-        let rig = Rig()
+        let rig = await Rig()
         await rig.settleStable()
         let a = rig.ui.targets.first { $0.target == .jump("a") }!.rect
         rig.point(a.midX, a.midY)
@@ -311,7 +303,7 @@ import Testing
     }
 
     @Test func aStaleHighlightDropsTheClickEvenWhenTheMoveIsOld() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         rig.point(a.x, a.y)
         rig.clock.value = 200
@@ -324,7 +316,7 @@ import Testing
     }
 
     @Test func aNewSessionUnderAFreezeLeavesTheRowUnderThePointerWhereItWas() async {
-        let rig = Rig()
+        let rig = await Rig()
         for id in ["a", "b", "n"] { rig.store.ingest(envelope("UserPromptSubmit", session: id, ts: 5, extra: ["prompt": "go"])) }
         await rig.settleStable()
         let b = Self.middle(rig, "b")
@@ -341,7 +333,7 @@ import Testing
     }
 
     @Test func aClickWithNoMouseMovedBeforeItLandsOnTheRowUnderThePointer() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         let b = Self.middle(rig, "b")
         rig.point(a.x, a.y)
@@ -355,7 +347,7 @@ import Testing
     }
 
     @Test func rowsThatMovedWithAScrollAreNotHeldBack() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         rig.point(a.x, a.y)
         rig.clock.value = 300
@@ -369,7 +361,7 @@ import Testing
     }
 
     @Test func movingThePointerAfterRowsMovedClearsTheHoldBack() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         rig.point(a.x, a.y)
         rig.clock.value = 400
@@ -384,7 +376,7 @@ import Testing
     }
 
     @Test func aNudgeAcrossARowEdgeIsThePointerMovingNotTheRows() async {
-        let rig = Rig()
+        let rig = await Rig()
         await rig.settleStable()
         rig.ui.targets = [rig.row("a", y: 200), rig.row("b", y: 256)]
         rig.ui.listRegion = nil
@@ -400,7 +392,7 @@ import Testing
     }
 
     @Test func aNudgeWhileTheRowsReallyMovedIsStillHeldBack() async {
-        let rig = Rig()
+        let rig = await Rig()
         await rig.settleStable()
         rig.ui.targets = [rig.row("a", y: 200), rig.row("b", y: 256)]
         rig.ui.listRegion = nil
@@ -416,7 +408,7 @@ import Testing
     }
 
     @Test func aPointerJitterBelowTwoPointsDoesNotClearTheHoldBack() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         rig.point(a.x, a.y)
         rig.clock.value = 500
@@ -430,7 +422,7 @@ import Testing
     }
 
     @Test func movingThePointerOntoARowDoesNotDelayTheClick() async {
-        let rig = Rig()
+        let rig = await Rig()
         let a = Self.middle(rig, "a")
         let b = Self.middle(rig, "b")
         rig.point(a.x, a.y)
@@ -444,13 +436,13 @@ import Testing
     // MARK: Peek
 
     @Test func aPeekThatSwitchesSessionsHoldsBackAClickForTheSettleTime() async {
-        let rig = Rig(sessions: [], expanded: false)
+        let rig = await Rig(sessions: [], expanded: false)
         rig.store.ingest(envelope("SessionStart", session: "a", ts: 1))
         rig.store.ingest(envelope("SessionStart", session: "b", ts: 2))
         rig.controller.set(.collapsed)
         rig.store.ingest(agentEnvelope("StopFailure", session: "a", ts: 10, extra: ["error": "rate limited"]))
         #expect(rig.ui.mode == .peek && rig.ui.peekID == "a")
-        rig.settle { rig.ui.targets.contains { $0.target == .jump("a") } }
+        await mainActorSettled { rig.ui.targets.contains { $0.target == .jump("a") } }
         // From here on nothing runs the loop, so the view cannot replace these frames: the same
         // row sits under the pointer before and after the swap, and only the swap itself is timed.
         rig.ui.targets = [rig.row("b", y: 40)]
@@ -469,8 +461,8 @@ import Testing
 
     // MARK: The freeze
 
-    @Test func brushingOutAndBackWithinTheLeaveDelayKeepsTheFrozenOrder() {
-        let rig = Rig()
+    @Test func brushingOutAndBackWithinTheLeaveDelayKeepsTheFrozenOrder() async {
+        let rig = await Rig()
         rig.point(rig.centre, 100)
         let frozen = rig.ui.frozen
         #expect(frozen != nil, "the pointer is in the open island")
@@ -486,8 +478,8 @@ import Testing
         #expect(rig.ui.mode == .expanded)
     }
 
-    @Test func theFreezeEndsWhenTheIslandCollapses() {
-        let rig = Rig()
+    @Test func theFreezeEndsWhenTheIslandCollapses() async {
+        let rig = await Rig()
         rig.point(rig.centre, 100)
         #expect(rig.ui.frozen != nil)
         rig.point(nil)
@@ -496,8 +488,8 @@ import Testing
         #expect(rig.ui.frozen == nil)
     }
 
-    @Test func openingTheFinderWithThePointerOutsideReleasesTheFreeze() {
-        let rig = Rig()
+    @Test func openingTheFinderWithThePointerOutsideReleasesTheFreeze() async {
+        let rig = await Rig()
         rig.point(rig.centre, 100)
         #expect(rig.ui.frozen != nil)
         rig.point(nil)
@@ -508,8 +500,8 @@ import Testing
         #expect(rig.ui.frozen == nil, "the leave close was cancelled, so nothing holds the order")
     }
 
-    @Test func reopeningExpandedWithThePointerOutsideReleasesTheFreeze() {
-        let rig = Rig()
+    @Test func reopeningExpandedWithThePointerOutsideReleasesTheFreeze() async {
+        let rig = await Rig()
         rig.point(rig.centre, 100)
         rig.point(nil)
         #expect(rig.ui.frozen != nil)
@@ -522,8 +514,8 @@ import Testing
         #expect(rig.ui.frozen != nil)
     }
 
-    @Test func aFreshOpenFreezesTheOrderAfresh() {
-        let rig = Rig()
+    @Test func aFreshOpenFreezesTheOrderAfresh() async {
+        let rig = await Rig()
         rig.point(rig.centre, 100)
         rig.controller.set(.collapsed)
         #expect(rig.ui.frozen == nil)
@@ -533,8 +525,8 @@ import Testing
         #expect(rig.ui.frozen?.slots["late"] != nil, "a new open starts from the live order")
     }
 
-    @Test func aPointerThatNeverEnteredFreezesNothing() {
-        let rig = Rig()
+    @Test func aPointerThatNeverEnteredFreezesNothing() async {
+        let rig = await Rig()
         #expect(rig.ui.frozen == nil)
         rig.point(nil)
         #expect(rig.ui.frozen == nil)
