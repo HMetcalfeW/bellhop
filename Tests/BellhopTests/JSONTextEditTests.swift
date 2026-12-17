@@ -22,9 +22,11 @@ private func expectEdit(
 
 private func expectFailure(
     _ failure: Edit.Failure, _ change: Edit.Change, _ path: [String], _ document: Data,
-    _ name: String = "", sourceLocation: SourceLocation = #_sourceLocation
+    _ name: String = "", existing: Int = 0, sourceLocation: SourceLocation = #_sourceLocation
 ) {
-    #expect(throws: failure, "\(name)", sourceLocation: sourceLocation) { try Edit.apply(change, at: path, to: document) }
+    #expect(throws: failure, "\(name)", sourceLocation: sourceLocation) {
+        try Edit.apply(change, at: path, to: document, existing: existing)
+    }
 }
 
 @Suite struct JSONTextEditSetTests {
@@ -131,6 +133,26 @@ private func expectFailure(
         try expectEdit(.set(json: "1"), ["a", "k"], "", "{\n  \"a\": {\n    \"k\": 1\n  }\n}\n", "with a parent")
         #expect(try Edit.apply(.remove, at: ["k"], to: Data()) == Data(), "nothing to remove leaves the file empty")
         #expect(Edit.verify(before: Data(), after: Data(), change: .remove, at: ["k"]))
+    }
+
+    /// The reader takes a file of only JSON whitespace as `{}`, so the writer must as well: a file that reads
+    /// "ok" is never one every write calls unparsable.
+    @Test func aDocumentOfOnlyWhitespaceIsAnEmptyObject() throws {
+        let cases: [(document: String, expected: String)] = [
+            ("\n", "\n{\n  \"k\": 1\n}\n"),
+            ("  \n", "  \n{\n  \"k\": 1\n}\n"),
+            ("\r\n", "\r\n{\r\n  \"k\": 1\r\n}\r\n"),
+            ("\u{FEFF}\n", "\u{FEFF}\n{\n  \"k\": 1\n}\n"),
+        ]
+        for item in cases {
+            try expectEdit(.set(json: "1"), ["k"], item.document, item.expected, item.document.debugDescription)
+        }
+        for text in [" ", "\n", " \t\r\n \n"] {
+            let result = try run(.set(json: "1"), ["a", "k"], text)
+            #expect(Edit.verify(before: Data(text.utf8), after: Data(result), change: .set(json: "1"), at: ["a", "k"]),
+                    Comment(rawValue: text.debugDescription))
+            #expect(try run(.remove, ["k"], text) == bytes(text), "nothing to remove leaves \(text.debugDescription) as it was")
+        }
     }
 
     @Test func missingParentsAreCreatedInTheSameStyle() throws {
@@ -265,7 +287,7 @@ private func expectFailure(
             "{\"a\": \"\\x\"}", "{\"a\": \"\\u12\"}", "{\"a\": \"\\u12G4\"}", "{\"a\": \"line\nbreak\"}", "{\"a\": \"tab\there\"}",
             "{\"a\": \"unterminated}", "{\"a\": [1, 2}", "{\"a\": {\"b\": 1]}",
             "{\"a\": 1}{}", "{\"a\": 1} x", "{\"a\": 1}\n{\"b\": 2}", "{\"a\": 1}}", "{\"a\": 1",
-            "\u{FEFF}\u{FEFF}{}", "\u{A0}{}", "\n", "  ", "\u{2028}{}",
+            "\u{FEFF}\u{FEFF}{}", "\u{A0}{}", "\u{A0}", "\u{2028}", "\u{2028}{}",
         ]
         for text in cases {
             expectFailure(.notJSON, .set(json: "1"), ["k"], doc(text), text.debugDescription)
@@ -302,6 +324,37 @@ private func expectFailure(
         expectFailure(.notJSON, .set(json: "1"), ["k"], doc(nested(100_000)), "100,000 deep")
         let deepJSON = String(repeating: "[", count: Edit.maxDepth + 2) + String(repeating: "]", count: Edit.maxDepth + 2)
         expectFailure(.notJSON, .set(json: deepJSON), ["k"], doc("{}"), "a deep value to set")
+    }
+
+    /// `existing` is for a caller that may change a member but never make one. It compares raw keys, so a key
+    /// that only reads like the member (the same text with a control character in it) is not the member.
+    @Test func aRequiredMemberIsNeverCreated() throws {
+        let path = ["modelSettings", "claude-opus-4", "effortLevel"]
+        let set = Edit.Change.set(json: "\"low\"")
+        let notThere: [(name: String, document: String)] = [
+            ("an empty object", "{}"), ("an empty file", ""), ("no table", "{\"model\": \"opus\"}"),
+            ("an empty table", "{\"modelSettings\": {}}"),
+            ("another member", "{\"modelSettings\": {\"claude-haiku-4\": {}}}"),
+            ("a key with a control character after it", "{\"modelSettings\": {\"claude-opus-4\\u0007\": {\"effortLevel\": \"high\"}}}"),
+            ("a key with a line separator in it", "{\"modelSettings\": {\"claude-opus\\u20284\": {}}}"),
+            ("a key that differs only in case", "{\"modelSettings\": {\"Claude-Opus-4\": {}}}"),
+        ]
+        for item in notThere {
+            expectFailure(.missing, set, path, doc(item.document), item.name, existing: 2)
+            expectFailure(.missing, .remove, path, doc(item.document), "remove from " + item.name, existing: 2)
+            // Without the requirement the same edit makes the member, which is why the hook asks for it.
+            #expect(throws: Never.self) { try Edit.apply(set, at: path, to: doc(item.document)) }
+        }
+        let there = "{\"modelSettings\": {\"claude-opus-4\": {\"autoCompactWindow\": 100000}}}"
+        let written = try Edit.apply(set, at: path, to: doc(there), existing: 2)
+        #expect(String(decoding: written, as: UTF8.self) ==
+                "{\"modelSettings\": {\"claude-opus-4\": {\"autoCompactWindow\": 100000, \"effortLevel\": \"low\"}}}")
+        #expect(Edit.verify(before: doc(there), after: written, change: set, at: path))
+        // The key written with an escape is the same member, and the leaf may be new.
+        let escaped = "{\"modelSettings\": {\"claude-opus-\\u0034\": {}}}"
+        #expect(try Edit.apply(set, at: path, to: doc(escaped), existing: 2).count > escaped.utf8.count)
+        // The requirement stops at the member: a missing leaf is made, and a missing member is not.
+        #expect(try Edit.apply(.remove, at: path, to: doc(there), existing: 2) == doc(there))
     }
 
     @Test func aDuplicateKeyOnThePathIsRefused() {

@@ -1445,6 +1445,20 @@ runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"hig
 wres "harness-config/write claude: a member the user's file has is written even with the project's layers in view" 0 "d['status']=='ok'"
 rm -f "$HP/.claude/settings.json"
 
+# A member the readings would have to clean is not the member: the user's file never gets a second one beside it.
+DH="$T/hw-dirty-home"; mkdir -p "$DH/.claude"
+printf '{\n  "modelSettings": {\n    "claude-opus-4\\u0007": {"effortLevel": "high"}\n  }\n}\n' > "$DH/.claude/settings.json"
+cp "$DH/.claude/settings.json" "$T/hw-d0.json"
+HCH="$DH" runhc write "$(mkreq claude claude.effort set "$(cver "$DH/.claude/settings.json")" '{"string":"low"}' claude-opus-4)"
+wres "harness-config/write claude: a model ID that only matches once a control character is cleaned away is refused" 1 "d=={'v':1,'status':'refused','reason':'badInstance'}"
+check "harness-config/write claude: that member: byte-identical, no sibling made, no backup" bash -c "cmp -s '$T/hw-d0.json' '$DH/.claude/settings.json' && [ \"\$(ls -A '$DH/.claude')\" = settings.json ]"
+printf '{\n  "modelSettings": {\n    "claude-opus-\\u0034": {"autoCompactWindow": 100000}\n  }\n}\n' > "$DH/.claude/settings.json"
+cp "$DH/.claude/settings.json" "$T/hw-d1.json"
+HCH="$DH" runhc write "$(mkreq claude claude.effort set "$(cver "$DH/.claude/settings.json")" '{"string":"low"}' claude-opus-4)"
+wres "harness-config/write claude: a member written with an escape is the same member" 0 "d['status']=='ok'"
+check "harness-config/write claude: the escaped member took the setting, and no second member was made" expect_edit "$T/hw-d1.json" "$DH/.claude/settings.json" '"autoCompactWindow": 100000' '"autoCompactWindow": 100000, "effortLevel": "low"'
+rm -rf "$DH"
+
 # Symlinked settings: written through the link, backed up beside the real file.
 SLH="$T/hw-link-home"; SLR="$T/hw-link-real"
 mkdir -p "$SLH/.claude" "$SLR"; printf '{\n  "model": "opus"\n}\n' > "$SLR/settings.json"; ln -s "$SLR/settings.json" "$SLH/.claude/settings.json"
@@ -1555,10 +1569,30 @@ printf '[1]\n' > "$HCSET"; cp "$HCSET" "$T/hw-g.json"
 runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
 wres "harness-config/write claude: a file whose root is not an object" 1 "d=={'v':1,'status':'unparsable'}"
 check "harness-config/write claude: a root that is not an object: byte-identical, no backup" untouched
-printf '\n \n' > "$HCSET"; cp "$HCSET" "$T/hw-g.json"
+# A file of only JSON whitespace is `{}` for the write as it is for the read.
+printf '\n \n' > "$HCSET"
+runhc read claude
+check "harness-config/write claude: a whitespace-only file reads ok" test $rc -eq 0
 runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
-wres "harness-config/write claude: a file of only whitespace" 1 "d=={'v':1,'status':'unparsable'}"
-check "harness-config/write claude: only whitespace: byte-identical, no backup" untouched
+wres "harness-config/write claude: a file of only whitespace takes the write" 0 "d['status']=='ok' and d['file']=='settings.json' and d['version']=='$(cver "$HCSET")'"
+printf '\n \n{\n  "model": "haiku"\n}\n' > "$T/hw-ws.json"
+check "harness-config/write claude: only whitespace: the whitespace stays and the setting follows as one object" cmp -s "$T/hw-ws.json" "$HCSET"
+# Nesting past the editor's limit is invalid for the read and unparsable for the write; at the limit both take it.
+for levels in 65 64; do
+  python3 -I -c "import sys;n=int(sys.argv[1]);print('{\"a\": ' + '['*n + ']'*n + '}')" "$levels" > "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
+  runhc read claude
+  readrc=$rc
+  runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+  if [ "$levels" = 65 ]; then
+    check "harness-config/write claude: $levels levels deep: the read calls it invalid (exit 3)" test $readrc -eq 3
+    wres "harness-config/write claude: $levels levels deep: the write calls it unparsable" 1 "d=={'v':1,'status':'unparsable'}"
+    check "harness-config/write claude: $levels levels deep: byte-identical, no backup" untouched
+  else
+    check "harness-config/write claude: $levels levels deep: the read takes it" test $readrc -eq 0
+    wres "harness-config/write claude: $levels levels deep: the write takes it" 0 "d['status']=='ok'"
+  fi
+done
+cp "$T/hw-good.json" "$HCSET"; chmod 640 "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
 rm -f "$HCSET"; mkfifo "$HCSET"
 runhc write "$(mkreq claude claude.model set '' '{"string":"haiku"}')"
 check "harness-config/write claude: a FIFO as the user file does not block" test $rc -ne 999
@@ -1612,6 +1646,16 @@ wait "$hp"; rc=$?
 cat "$T/hc.out" "$T/hc.err" >> "$T/hc.all"
 wres "harness-config/write claude: the file changed during the write" 1 "d=={'v':1,'status':'conflict'}"
 check "harness-config/write claude: the other writer's bytes are intact" cmp -s "$T/hw-other.json" "$HCSET"
+rm -f "$T/hold" "$T/hold.held"
+rm -f "$CL"/settings.json.bellhop-*
+# The pause marks itself with an exclusive create: a marker that is already there is neither truncated nor waited on.
+printf '{\n  "model": "opus"\n}\n' > "$HCSET"
+REQ="$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+printf 'KEEP' > "$T/hold.held"
+BELLHOP_HARNESS_WRITE_HOLD="$T/hold" BELLHOP_HOME="$HCH" CODEX_HOME="$HCX" BELLHOP_CODEX="$FC" "$HOOK" harness-config write "$REQ" >"$T/hc.out" 2>"$T/hc.err"; rc=$?
+cat "$T/hc.out" "$T/hc.err" >> "$T/hc.all"
+wres "harness-config/write claude: a pause marker already there" 0 "d['status']=='ok'"
+check "harness-config/write claude: a pause marker already there is not truncated" test "$(cat "$T/hold.held")" = KEEP
 rm -f "$T/hold" "$T/hold.held"
 rm -f "$CL"/settings.json.bellhop-*
 
@@ -1735,6 +1779,22 @@ cmode() { # cmode MODE NAME EXIT ASSERT
   rm -f "$HS/batchwrite.mode"
 }
 cmode overridden "a higher layer still wins" 0 "d=={'v':1,'status':'overridden','overriddenBy':'project','effective':{'string':'project-model'},'file':'config.toml','version':'sha256:written-1'}"
+# Codex's own reply to a write names a higher layer only when it knows the folder, and the write carries none:
+# a plain ok while a project's config.toml sets the same key is still reported as overridden, from the layers
+# the folder's read held.
+cp "$HS/config-read.json" "$HS/config-read.keep.json"
+python3 -I - "$HS/config-read.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["layers"][0]["config"]["model"] = "project-model"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+cwrite codex.model set "$UV" '{"string":"acct-mini"}' '' "$HP"
+wres "harness-config/write codex: a plain ok while a project layer sets the key" 0 "d=={'v':1,'status':'overridden','overriddenBy':'project','effective':{'string':'project-model'},'file':'config.toml','version':'sha256:written-1'}"
+check "harness-config/write codex: the project layer's value: the write was still sent once" test "$(hmethods | tr ' ' '\n' | grep -c '^config/batchWrite$')" = 1
+cwrite codex.web set "$UV" '{"string":"disabled"}' '' "$HP"
+wres "harness-config/write codex: a plain ok for a key no project layer sets stays ok" 0 "d=={'v':1,'status':'ok','file':'config.toml','version':'sha256:written-1'}"
+cp "$HS/config-read.keep.json" "$HS/config-read.json"; rm -f "$HS/config-read.keep.json"
 cmode configVersionConflict "configVersionConflict" 1 "d=={'v':1,'status':'conflict'}"
 cmode configValidationError "configValidationError" 1 "d=={'v':1,'status':'invalid','message':'Codex did not accept that value.'}"
 cmode configSchemaUnknownKey "configSchemaUnknownKey" 1 "d=={'v':1,'status':'invalid','message':'Codex does not know that setting.'}"

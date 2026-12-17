@@ -844,9 +844,9 @@ enum AgentRows {
                 dot: .amber)
         case "invalid":
             if request.harness == .codex, result.reason != .staleOption {
+                // Codex's phrases already name Codex and the refusal, so one stands alone.
                 let message = result.message.map { String(clean($0).prefix(160)) } ?? ""
-                return AgentsResultStatus(text: message.isEmpty ? "Codex refused that value."
-                                                                : "Codex refused that value. \(message)", dot: .red)
+                return AgentsResultStatus(text: message.isEmpty ? "Codex refused that value." : message, dot: .red)
             }
             return AgentsResultStatus(text: "That choice is no longer offered. Nothing was written.", dot: .amber)
         case "readonly":

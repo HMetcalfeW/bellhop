@@ -438,11 +438,21 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #expect(result.readings.allSatisfy { $0.value == nil })
     }
 
+    /// The reader and the editor take the same files: nesting past the editor's limit is invalid here, so a
+    /// file that reads "ok" is never one every write would refuse as unparsable.
     @Test func nestingIsBoundedAndAnOverlongFileIsUnreadable() {
-        let fine = String(repeating: "[", count: 200) + String(repeating: "]", count: 200)
-        #expect(project(user: #"{"a":\#(fine)}"#).states[2] == "ok")
-        let deep = String(repeating: "[", count: 300) + String(repeating: "]", count: 300)
-        #expect(project(user: #"{"a":\#(deep)}"#).states[2] == "invalid")
+        func nested(_ levels: Int) -> String {
+            #"{"a":"# + String(repeating: "[", count: levels) + String(repeating: "]", count: levels) + "}"
+        }
+        #expect(project(user: nested(JSONTextEdit.maxDepth)).states[2] == "ok")
+        #expect(project(user: nested(JSONTextEdit.maxDepth + 1)).states[2] == "invalid")
+        #expect(project(user: nested(300)).states[2] == "invalid")
+        for levels in [JSONTextEdit.maxDepth, JSONTextEdit.maxDepth + 1, 100, 256, 257] {
+            let text = nested(levels)
+            let reads = project(user: text).states[2] == "ok"
+            let writes = (try? JSONTextEdit.apply(.set(json: "1"), at: ["k"], to: Data(text.utf8))) != nil
+            #expect(reads == writes, "\(levels) levels")
+        }
 
         let edge = Data((#"{"pad":""#.utf8) + [UInt8](repeating: 0x61, count: HarnessContract.maxSnapshotBytes - 10) + (#""}"#.utf8))
         #expect(edge.count <= HarnessContract.maxSnapshotBytes)
@@ -617,8 +627,14 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #expect(pick("claude.deny", in: result)?.value == .list(["ab"]))
     }
 
-    @Test func aModelIDWithControlCharactersIsCleanedAsAnInstance() throws {
-        let result = project(user: #"{"modelSettings":{"claude-a\u0007b":{"effortLevel":"low"}}}"#)
-        #expect(result.readings.filter { $0.id == "claude.effort" }.map(\.instance) == ["claude-ab"])
+    /// The editor matches a file's raw keys, so a member whose name cleaning would alter is not offered:
+    /// a write named after the cleaned name would create a second member beside the real one.
+    @Test func aModelIDThatCleaningWouldAlterIsNotAnInstance() throws {
+        let result = project(user: #"{"modelSettings":{"claude-a\u0007b":{"effortLevel":"low"},"claude-opus-4\u2028":{},"claude-ok":{"effortLevel":"high"}}}"#)
+        #expect(result.readings.filter { $0.id == "claude.effort" }.map(\.instance) == ["claude-ok"])
+        #expect(result.readings.filter { $0.id == "claude.compactAtModel" }.map(\.instance) == ["claude-ok"])
+        let longKey = "claude-" + String(repeating: "x", count: 600)
+        let long = project(user: #"{"modelSettings":{"\#(longKey)":{"effortLevel":"low"}}}"#)
+        #expect(long.readings.filter { $0.id == "claude.effort" }.isEmpty)
     }
 }

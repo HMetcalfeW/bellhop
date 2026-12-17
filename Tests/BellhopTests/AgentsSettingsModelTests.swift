@@ -1803,12 +1803,20 @@ private let openModel = HarnessRowID("claude.model")
         let shown = status(HarnessWriteResult(status: "invalid", message: message), harness: .codex, id: "codex.model",
                            snapshot: nil)
         #expect(shown.dot == .red)
-        #expect(shown.text.hasPrefix("Codex refused that value. "))
-        #expect(shown.text.count <= "Codex refused that value. ".count + 160)
+        #expect(shown.text.hasPrefix("badvalue [31mred"))
+        #expect(shown.text.count == 160)
         #expect(!shown.text.contains("\u{0}") && !shown.text.contains("\u{1B}"))
         #expect(status(HarnessWriteResult(status: "invalid"), harness: .codex, id: "codex.model").text == "Codex refused that value.")
-        #expect(status(HarnessWriteResult(status: "invalid", message: "x"), harness: .codex, id: "codex.model")
-            .text.hasPrefix("Codex refused"))
+    }
+
+    /// The hook's phrases already say that Codex refused, so the page shows one sentence and not two.
+    @Test(arguments: ["Codex did not accept that value.", "Codex does not know that setting.",
+                      "Codex could not find that setting."])
+    func aCodexRefusalIsOneSentenceNotTwo(message: String) {
+        let shown = status(HarnessWriteResult(status: "invalid", message: message), harness: .codex, id: "codex.model")
+        #expect(shown.text == message)
+        #expect(!shown.text.contains("refused"))
+        #expect(shown.dot == .red)
     }
 
     @Test func aFileNameInTheReplyIsNeverUsed() {

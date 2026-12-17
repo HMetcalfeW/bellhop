@@ -88,6 +88,13 @@ enum HarnessConfigWrite {
         return setting.write?.existingMembersOnly == true
     }
 
+    /// How many leading segments of the edit's path must already be in the file: through the member for a
+    /// row that never creates one, none otherwise.
+    private static func existingDepth(of request: HarnessWriteRequest) -> Int {
+        guard needsMemberInUserFile(request), let split = setting(request)?.path.firstIndex(of: .each) else { return 0 }
+        return split + 1
+    }
+
     // MARK: Claude
 
     private static func writeClaude(_ request: HarnessWriteRequest, folder: String?) -> Outcome {
@@ -110,8 +117,11 @@ enum HarnessConfigWrite {
         let document = before ?? Data()
         let after: Data
         do {
-            after = try JSONTextEdit.apply(change, at: edit.path, to: document)
+            // The editor matches the file's raw keys, so a member that is not there under its own name
+            // is never created, whatever the readings made of it.
+            after = try JSONTextEdit.apply(change, at: edit.path, to: document, existing: existingDepth(of: request))
         } catch let failure as JSONTextEdit.Failure {
+            if failure == .missing { return Outcome("refused", reason: .badInstance) }
             let notJSON = failure == .notJSON || failure == .rootNotObject
             return notJSON ? Outcome("unparsable") : failed("the settings file cannot take that change")
         } catch {
@@ -157,12 +167,15 @@ enum HarnessConfigWrite {
         var result = outcome
         result.result.file = file
         result.result.version = version
-        if let (layer, value) = beaten {
-            result.result.status = "overridden"
-            result.result.overriddenBy = layer
-            result.result.effective = value
-        }
+        markOverridden(&result.result, by: beaten)
         return result
+    }
+
+    private static func markOverridden(_ result: inout HarnessWriteResult, by beaten: (HarnessLayer, HarnessValue)?) {
+        guard let (layer, value) = beaten else { return }
+        result.status = "overridden"
+        result.overriddenBy = layer
+        result.effective = value
     }
 
     private static func textChange(_ change: HarnessEdit.Change) -> JSONTextEdit.Change? {
@@ -229,17 +242,22 @@ enum HarnessConfigWrite {
         return .written
     }
 
-    /// A test seam: with `BELLHOP_HOME` set (a temp home) and `BELLHOP_HARNESS_WRITE_HOLD` naming a
-    /// file, the write marks `<file>.held` and waits for `<file>` to exist, so a test can change the
-    /// settings between the backup and the last comparison. It is off in the app, which sets no
-    /// `BELLHOP_HOME`, and the wait is bounded.
+    /// A test seam, compiled into debug builds only, which is what `scripts/test-hook.sh` runs: with
+    /// `BELLHOP_HOME` set (a temp home) and `BELLHOP_HARNESS_WRITE_HOLD` naming a file, the write marks
+    /// `<file>.held` and waits for `<file>` to exist, so a test can change the settings between the backup
+    /// and the last comparison. A release build has no such pause, so no environment the app passes on can
+    /// stall a write, and the marker is made exclusively, so it never truncates a file that is already there.
     private static func holdAfterBackup() {
+        #if DEBUG
         let env = ProcessInfo.processInfo.environment
         guard env["BELLHOP_HOME"]?.isEmpty == false, let hold = env["BELLHOP_HARNESS_WRITE_HOLD"],
               hold.hasPrefix("/") else { return }
-        FileManager.default.createFile(atPath: hold + ".held", contents: nil)
+        let marker = open(hold + ".held", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard marker >= 0 else { return }
+        close(marker)
         let limit = Date().addingTimeInterval(60)
         while !FileManager.default.fileExists(atPath: hold), Date() < limit { usleep(20_000) }
+        #endif
     }
 
     /// The file as it stood before Bellhop first changed it, kept beside it for good, and then one of
@@ -362,7 +380,7 @@ enum HarnessConfigWrite {
         guard let wire = codexEdit(edit, row: row) else { return failed("the change cannot be sent") }
         do {
             let reply = try rpc.writeConfig(edits: [wire], expectedVersion: request.version, reload: row.applies == .reload)
-            return codexResult(reply)
+            return codexResult(reply, beaten: beaten(request, in: snapshot))
         } catch {
             return codexFailure(error)
         }
@@ -452,12 +470,16 @@ enum HarnessConfigWrite {
         }
     }
 
-    private static func codexResult(_ reply: [String: Any]) -> Outcome {
+    /// `beaten` is the higher layer the fresh read shows for the row. The write itself carries no folder, so
+    /// Codex's own `okOverridden` can name only a layer it knows without one, and a plain `ok` is checked
+    /// against the layers the folder's read held.
+    private static func codexResult(_ reply: [String: Any], beaten: (HarnessLayer, HarnessValue)?) -> Outcome {
         var outcome = Outcome("ok")
         outcome.result.file = "config.toml"
         outcome.result.version = cleanVersion(reply["version"])
         switch reply["status"] as? String {
         case "ok"?:
+            markOverridden(&outcome.result, by: beaten)
             return outcome
         case "okOverridden"?:
             outcome.result.status = "overridden"

@@ -13,8 +13,8 @@ import Foundation
 
 public enum ClaudeSettingsProjection {
     /// The readings for every Claude row of the catalog, and one state per layer, in `layers`' order:
-    /// "ok", "missing" (nil bytes), "invalid" (not RFC 8259 JSON, or not an object) or "unreadable"
-    /// (over 1 MB). A file with no bytes, or only JSON whitespace, is "ok" and sets nothing, as if it
+    /// "ok", "missing" (nil bytes), "invalid" (not RFC 8259 JSON, nested deeper than `JSONTextEdit.maxDepth`,
+    /// or not an object) or "unreadable" (over 1 MB). A file with no bytes, or only JSON whitespace, is "ok" and sets nothing, as if it
     /// held `{}`: it has no settings and nothing in it is wrong, so failing the whole read over it would
     /// help no one. (The installer reads only a zero-byte file this way.) A layer that is not "ok"
     /// contributes nothing; it never hides a lower one.
@@ -295,7 +295,10 @@ private struct SettingsProbe: Decodable {
         var members: [String] = []
         for key in parent.allKeys.map(\.stringValue).sorted().prefix(ClaudeSettingsProjection.maxListItems) {
             guard let member = try? parent.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey(key)) else { continue }
+            // A name the cleaning would alter cannot be written back, because the editor matches the file's
+            // raw keys, so it is not offered.
             let name = ClaudeSettingsProjection.clean(key)
+            guard name == key else { continue }
             members.append(name)
             if let holder = table(member, Array(suffix.dropLast())),
                let value = value(of: row, in: holder, key: leaf) {
@@ -413,7 +416,8 @@ private struct HookEntry: Decodable {
 private struct JSONSyntax {
     private let bytes: [UInt8]
     private var index = 0
-    private static let maxDepth = 256
+    /// The editor's own limit: a file the reader accepts must be one the writer can edit.
+    private static let maxDepth = JSONTextEdit.maxDepth
 
     static func isValid(_ data: Data) -> Bool {
         var syntax = JSONSyntax(bytes: [UInt8](data))

@@ -16,11 +16,12 @@ import Foundation
 ///   ends in (`duplicateKey`). A duplicate somewhere else is left alone, because nothing there is touched;
 /// - a path that goes through a value that is not an object, or an array change on a value that is not an
 ///   array (`wrongType`);
-/// - an empty path (`missing`);
+/// - an empty path, or a member the caller requires to exist that the document does not hold
+///   (`missing`);
 /// - a document over `maxDocumentBytes`, or a result that would be (`tooLarge`).
 ///
-/// Only a zero-byte document, or one holding nothing but a byte-order mark, is treated as `{}`. A document
-/// of only whitespace is `notJSON`. A leading byte-order mark is kept.
+/// A document of no bytes, or of nothing but a byte-order mark and JSON whitespace, is treated as `{}`, as
+/// the reader treats it. A leading byte-order mark is kept.
 ///
 /// Removing a member or item that is not there, and appending a string the array already holds, change
 /// nothing: `apply` returns the document as it was, and the caller sees `B == A`.
@@ -43,13 +44,17 @@ public enum JSONTextEdit {
     public static let maxDepth = 64
 
     /// The document with one change at `path`, every other byte as it was.
-    public static func apply(_ change: Change, at path: [String], to document: Data) throws -> Data {
+    ///
+    /// `existing` is how many leading segments of `path` must already be members of the document, compared
+    /// on the raw keys: a path that needs one the document lacks is refused (`missing`) and never creates it.
+    /// A caller that may change a member but must not make one passes the member's depth here.
+    public static func apply(_ change: Change, at path: [String], to document: Data, existing: Int = 0) throws -> Data {
         guard document.count <= maxDocumentBytes else { throw Failure.tooLarge }
         let blank = JSONParser.isBlank(Array(document))
         let working = blank ? Array(document) + Array("{}".utf8) : Array(document)
         let (root, bom) = try JSONParser.document(working)
         guard !path.isEmpty else { throw Failure.missing }
-        let editor = try JSONEditor(bytes: working, bom: bom, root: root, change: change, keys: path)
+        let editor = try JSONEditor(bytes: working, bom: bom, root: root, change: change, keys: path, existing: existing)
         guard let splice = try editor.splice() else { return document }
         var out = Array(working[..<splice.range.lowerBound])
         out += splice.bytes
@@ -111,7 +116,10 @@ fileprivate struct JSONParser {
 
     static func hasBOM(_ bytes: [UInt8]) -> Bool { bytes.starts(with: bom) }
 
-    static func isBlank(_ bytes: [UInt8]) -> Bool { bytes.count == (hasBOM(bytes) ? bom.count : 0) }
+    /// No bytes, or only a byte-order mark and JSON whitespace: a file with no settings in it.
+    static func isBlank(_ bytes: [UInt8]) -> Bool {
+        bytes.dropFirst(hasBOM(bytes) ? bom.count : 0).allSatisfy { [0x20, 0x09, 0x0A, 0x0D].contains($0) }
+    }
 
     /// The document's root object and the length of its byte-order mark.
     static func document(_ bytes: [UInt8]) throws -> (root: JSONToken, bom: Int) {
@@ -490,6 +498,8 @@ fileprivate struct JSONEditor {
     let root: JSONToken
     let change: JSONTextEdit.Change
     let keys: [String]
+    /// The leading keys that must already be members.
+    let existing: Int
     private let units: [[UInt16]]
     private let raw: [UInt8]
     /// The document's own style, read once: its line ending, one indentation step and the bytes between a
@@ -498,7 +508,8 @@ fileprivate struct JSONEditor {
     private let step: [UInt8]
     private let gap: [UInt8]
 
-    init(bytes: [UInt8], bom: Int, root: JSONToken, change: JSONTextEdit.Change, keys: [String]) throws {
+    init(bytes: [UInt8], bom: Int, root: JSONToken, change: JSONTextEdit.Change, keys: [String], existing: Int) throws {
+        self.existing = existing
         self.bytes = bytes
         self.bom = bom
         self.root = root
@@ -575,6 +586,7 @@ fileprivate struct JSONEditor {
         while true {
             let members = Self.members(chain[chain.count - 1])
             found = try Self.find(units[depth], in: members)
+            if found == nil, depth < existing { throw JSONTextEdit.Failure.missing }
             guard depth < units.count - 1, let hit = found else { break }
             guard case .object = members[hit].value.value else { throw JSONTextEdit.Failure.wrongType }
             chain.append(members[hit].value)
