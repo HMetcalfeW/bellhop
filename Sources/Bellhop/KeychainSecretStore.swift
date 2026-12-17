@@ -1,9 +1,8 @@
 import Foundation
 import Security
 
-// The real SecretStore: one generic-password item in the login Keychain
-// (docs/plans/bellhop-phone-relay.md). Thin by design; unit tests use an in-memory
-// store and never touch a Keychain.
+// The real SecretStore: one generic-password item in the login Keychain. Thin by design; unit
+// tests use an in-memory store and never touch a Keychain.
 
 enum KeychainError: Error, Equatable {
     case status(OSStatus)

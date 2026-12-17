@@ -394,7 +394,8 @@ for source_plist in Resources/Info.plist "$fixture/Resources/Info.plist"; do
     fail "SUFeedURL is in a source plist: $source_plist"
   fi
 done
-# The repository's plist carries the policy keys with the plan's values (the public key arrives from the owner).
+# The repository's plist carries the update policy keys: automatic checks on, verification before
+# extraction, a signed feed required, automatic installs off (the public key arrives from the owner).
 for key in SUEnableAutomaticChecks SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   [ "$(plutil -extract "$key" raw -expect bool Resources/Info.plist)" = true ] || fail "$key is not true in the source plist"
   [ "$(plutil -extract "$key" raw -expect bool "$app/Contents/Info.plist")" = true ] || fail "$key is not true in the built plist"

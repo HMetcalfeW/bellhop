@@ -68,9 +68,9 @@ the item, and AGENTS.md. Never the author's summary. Add these Bellhop checks to
 
 - No reads of `~/.codex/auth.json`, Keychain items other than Bellhop's own, OAuth tokens or usage
   endpoints. Tests use temp homes (`BELLHOP_HOME`, `CODEX_HOME`), never the real ones.
-- Relay and pairing code holds the pairing contract in `docs/plans/bellhop-phone-relay.md`.
+- Relay and pairing code keeps the wire contract in `docs/remote/PROTOCOL.md`.
 - `bellhop-hook` never prints and always exits 0. Hook installers stay reversible.
-- UI follows `docs/plans/bellhop-apple-settings.md`; new shots have committed PNGs in `docs/screens`.
+- UI follows the Design section of AGENTS.md; new shots have committed PNGs in `docs/screens`.
 
 Post it: `gh pr comment "$n" --body-file <review.md>`. First line: `Review (<session>) of <short
 head>: MERGE | MERGE AFTER FIXES | DO NOT MERGE`. Comments show under the account owner's name, so
