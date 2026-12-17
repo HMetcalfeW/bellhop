@@ -72,7 +72,10 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 }
 
 /// Characters Terminal's line editor would act on as keystrokes if a name carried them.
-private let keystrokeControls = ["\n", "\r", "\u{03}", "\u{15}", "\u{1B}", "\u{7F}", "\u{00}", "\u{85}", "\u{9B}", "\u{9F}"]
+private let keystrokeControls = [
+    "\n", "\r", "\t", "\u{0B}", "\u{0C}", "\u{03}", "\u{15}", "\u{1B}", "\u{1C}", "\u{1D}", "\u{1E}", "\u{1F}",
+    "\u{7F}", "\u{00}", "\u{80}", "\u{85}", "\u{9B}", "\u{9F}", "\u{2028}", "\u{2029}",
+]
 
 /// A file path cannot hold NUL: `URL` turns it into the text "%00".
 private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
@@ -416,9 +419,26 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         }
     }
 
-    @Test(arguments: [("-", "'./-'"), ("-P", "'./-P'"), ("work/app", "'./work/app'"), ("~", "'./~'"), ("/work", "'/work'")])
+    @Test(arguments: [
+        ("-", "'./-'"), ("-P", "'./-P'"), ("--", "'./--'"), ("work/app", "'./work/app'"), ("my project", "'./my project'"),
+        ("~", "'./~'"), ("/work", "'/work'"),
+        (" ", "'./ '"),  // a folder named with a space is a relative name, not the home directory
+    ])
     func aRelativeDirectoryIsAnchoredSoCdNeverReadsItAsOldpwd(_ cwd: String, _ expected: String) {
         #expect(Jumper.terminalCommand(cwd: cwd, launch: "claude --resume", id: "ab") == "cd -- \(expected) && claude --resume ab")
+    }
+
+    @Test func anEmptyDirectoryStillMeansHome() {
+        #expect(Jumper.terminalCommand(cwd: "", launch: "claude --resume", id: "ab") == "cd -- '\(NSHomeDirectory())' && claude --resume ab")
+    }
+
+    @Test(arguments: [
+        (0x20, true), (0x41, true), (0x7E, true), (0xA0, true), (0xE9, true), (0x65E5, true), (0x1F600, true),
+        (0x1F, false), (0x7F, false), (0x80, false), (0x85, false), (0x9F, false), (0x2028, false), (0x2029, false),
+    ])
+    func isTypeableDrawsTheLineAtControlsAndLineSeparators(_ scalar: Int, _ allowed: Bool) throws {
+        let character = try #require(Unicode.Scalar(UInt32(scalar)))
+        #expect(Jumper.isTypeable("/w/a\(character)b") == allowed, "U+\(String(scalar, radix: 16, uppercase: true))")
     }
 
     @Test func aClaudeEntryNeverLooksForACodexTUI() {

@@ -528,9 +528,12 @@ enum Jumper {
         !id.isEmpty && !id.hasPrefix("-") && id.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
     }
 
-    /// False when `text` holds a C0 or C1 control character or DEL.
+    /// False when `text` holds a control character (C0, DEL, C1, which includes U+0085) or a line or
+    /// paragraph separator (U+2028, U+2029): the line editor acts on each as a keystroke or a line end.
+    /// Space, NBSP and ordinary text of any script are allowed.
     static func isTypeable(_ text: String) -> Bool {
-        !text.unicodeScalars.contains { $0.value < 0x20 || (0x7F...0x9F).contains($0.value) }
+        let refused: Set<Unicode.GeneralCategory> = [.control, .lineSeparator, .paragraphSeparator]
+        return !text.unicodeScalars.contains { refused.contains($0.properties.generalCategory) }
     }
 
     /// `cd -- '<dir>' && <launch> <id>`; an empty cwd means the home directory. A relative directory is
