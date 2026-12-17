@@ -1494,6 +1494,53 @@ struct ApprovalPathTests {
         #expect(isEligible(glob("modules/pkg/index.js")))
     }
 
+    @Test("a link inside node_modules that leads to another node_modules, then a wildcard name, is refused", arguments: [
+        "node_modules/link/*/tool", "node_modules/link/**/x", "node_modules/link/**/*.js", "node_modules/link/.*/x",
+        "node_modules/link/{a,b}/x", "node_modules/link/@(.bin)/x", "./node_modules/link/*/tool", "Node_Modules/link/*/tool",
+    ])
+    func nodeModulesLinkToNodeModules(_ glob: String) {
+        let links = ["\(project)/node_modules/link": "\(project)/vendor/node_modules"]
+        #expect(evaluate(request("Glob", ["pattern": glob]), links: links) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob]), links: links) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a link inside node_modules to an ordinary folder, a pnpm-style package link, and scoped types stay eligible")
+    func nodeModulesLinkToOrdinaryFolder() {
+        let pnpm = "\(project)/node_modules/.pnpm/pkg@1/node_modules/pkg"
+        let links = ["\(project)/node_modules/pkg": pnpm, "\(project)/node_modules/lib": "\(project)/vendor/lib",
+                     "\(project)/link": "\(project)/vendor/lib"]
+        let globs = ["node_modules/pkg/**/*.js", "node_modules/pkg/index.js", "node_modules/lib/*.js",
+                     "node_modules/@types/**/*.d.ts", "link/pkg/**/*.js"]
+        for glob in globs {
+            #expect(isEligible(evaluate(request("Glob", ["pattern": glob]), links: links)), "\(glob)")
+            #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob]), links: links)), "\(glob)")
+        }
+    }
+
+    @Test("on disk: a link in node_modules to another node_modules is refused below a wildcard; a package link is not")
+    func nodeModulesLinkOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        for dir in ["node_modules", "vendor/node_modules/.bin", "vendor/pkg"] {
+            try fm.createDirectory(at: proj.appendingPathComponent(dir), withIntermediateDirectories: true)
+        }
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("node_modules/link").path,
+                                  withDestinationPath: proj.appendingPathComponent("vendor/node_modules").path)
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("node_modules/pkg").path,
+                                  withDestinationPath: proj.appendingPathComponent("vendor/pkg").path)
+        let fakeHome = base.appendingPathComponent("home").path
+        func glob(_ pattern: String) -> Eligibility {
+            ApprovalPolicy.evaluate(request: request("Glob", ["pattern": pattern], cwd: proj.path), config: config(),
+                                    away: true, home: fakeHome)
+        }
+        #expect(glob("node_modules/link/*/tool") == .no(.protectedPath))
+        #expect(glob("node_modules/link/**/x") == .no(.protectedPath))
+        #expect(isEligible(glob("node_modules/pkg/**/*.js")))
+        #expect(isEligible(glob("node_modules/link/pkg/index.js")))
+    }
+
     @Test("a link at the project root does not concern a search below another folder")
     func unrelatedRootLink() {
         let out = ["\(project)/link": "/etc/outside"]

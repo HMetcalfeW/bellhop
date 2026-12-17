@@ -935,7 +935,8 @@ struct ToolTarget {
     /// A glob whose literal directory goes through a `node_modules` below the search path only once
     /// resolved (a link inside the project can point at one) and then picks names by pattern: the
     /// pattern could name `.bin`. A prefix that cannot be settled is refused. A `node_modules` written
-    /// in the prefix is left to the pattern rules, and only the prefix before the first wildcard
+    /// in the prefix is left to the pattern rules, unless the prefix resolves to the end of another
+    /// `node_modules`, and only the prefix before the first wildcard
     /// name is resolved: a link met after it is not followed.
     private static func prefixLeadsIntoNodeModules(_ glob: String, grep: Bool, base: String,
                                                    _ paths: ProjectPaths) -> Bool {
@@ -953,6 +954,11 @@ struct ToolTarget {
                 return names.starts(with: above) ? Array(names.dropFirst(above.count)) : names
             }
             if below(real).contains("node_modules"), !below(named).contains("node_modules") { return true }
+            // A link inside a `node_modules` can end at another one: the wildcard then sits directly in
+            // a `node_modules` folder and could name `.bin`. A prefix that itself ends in the written
+            // name is the pair rules' case.
+            let ends = { (path: String) in ProjectPaths.components(of: path).last.map(ProtectedPaths.fold) }
+            if ends(real) == "node_modules", ends(named) != "node_modules" { return true }
         }
         return false
     }
