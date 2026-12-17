@@ -80,6 +80,28 @@ private final class RidSequence {
     }
 }
 
+/// Answers the real location of a path ending in `name` the first time and `later` every time
+/// after, and counts those lookups. Every other path resolves as the system does.
+private final class ChangingResolver: @unchecked Sendable {
+    private let name: String
+    private let later: String
+    private let lock = NSLock()
+    private var count = 0
+
+    init(name: String, thenAnswers later: String) {
+        self.name = name
+        self.later = later
+    }
+
+    var lookups: Int { lock.withLock { count } }
+
+    func resolve(_ asked: String) -> String? {
+        guard asked.hasSuffix("/" + name) else { return ApprovalPolicy.resolvePath(asked) }
+        let first = lock.withLock { () -> Bool in count += 1; return count == 1 }
+        return first ? ApprovalPolicy.resolvePath(asked) : later
+    }
+}
+
 @MainActor
 @Suite(.timeLimit(.minutes(2))) struct ApprovalCoordinatorTests {
     // MARK: the policy check runs off the main queue
@@ -111,14 +133,14 @@ private final class RidSequence {
         if case .eligible = aliased.verdict {} else { Issue.record("expected eligible, got \(aliased.verdict)") }
         let stepped = check(cwd: rig.project + "/sub/..")
         #expect(stepped.verdict == .no(.badCwd) && stepped.place.isEmpty)
-        // A place no lookup of the cwd would give: the phone shows it only if the coordinator
-        // passes on what the check returned instead of looking the folder up again.
-        let relabelled = try ApprovalRig(check: { request, config, away in
-            let checked = ApprovalCoordinator.systemCheck(request, config, away)
-            return ApprovalCoordinator.Checked(verdict: checked.verdict, place: "screened-folder")
-        })
-        let (_, opened) = try await relabelled.request()
-        #expect(opened.detail.place == "screened-folder")
+        // The phone is shown the folder the screening settled. A resolver whose later answers for
+        // the cwd name another folder shows a second lookup, anywhere between the screening and the
+        // detail, as that folder, and the count shows it directly.
+        let resolver = ChangingResolver(name: "project", thenAnswers: "/elsewhere")
+        let watched = try ApprovalRig(check: ApprovalCoordinator.screening(resolve: resolver.resolve))
+        let (_, opened) = try await watched.request()
+        #expect(opened.detail.place == "project")
+        #expect(resolver.lookups == 1)
     }
 
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
