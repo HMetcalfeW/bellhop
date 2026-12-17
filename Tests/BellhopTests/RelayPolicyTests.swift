@@ -2493,6 +2493,8 @@ struct ApprovalPathTests {
     @Test("a project root inside a .env folder is refused", arguments: [
         "/Users/tester/work/proj/.envs", "/Users/tester/work/proj/.env.d", "/Users/tester/work/proj/.env-py312",
         "/Users/tester/work/proj/.envrc.d", "/Users/tester/work/proj/.ENV/x", "/Users/tester/work/proj/.env_local",
+        "/Users/tester/work/proj/.envlocal", "/Users/tester/work/proj/.env1", "/Users/tester/work/proj/.envprod",
+        "/Users/tester/work/proj/.Envprod/x",
     ])
     func rootInsideAnEnvFolder(_ cwd: String) {
         for (tool, input, agent) in everyTool("a.swift") {
@@ -2584,6 +2586,7 @@ struct ApprovalPathTests {
     @Test("a name that starts .env is protected at every depth below the root", arguments: [
         ".env/bin/activate", ".env/pyvenv.cfg", ".env/lib/python3.12/site-packages/sitecustomize.py", ".env/x/y/z.txt",
         ".env.d/app.conf", ".envs/.local/.postgres", "sub/.env/x", "sub/.ENV.d/x/y", ".Envs/a", "a/.envrc.d/x", ".env_local/x", ".env-py312/lib/x", ".envrc",
+        ".envlocal", ".env1", ".envprod", ".env.d", ".envs", ".envrc.d", "sub/.envlocal", "a/.env1/b", ".ENVPROD/x", ".enṽ",
     ])
     func envNamesAtAnyDepth(_ path: String) {
         #expect(edit(path) == .no(.protectedPath), "\(path)")
@@ -2672,6 +2675,7 @@ struct ApprovalPathTests {
 
     @Test("a project root named like .env but not .env is eligible", arguments: [
         "/Users/tester/work/proj/.environment", "/Users/tester/work/proj/.envoy", "/Users/tester/work/proj/.environ",
+        "/Users/tester/work/proj/.Environment", "/Users/tester/work/proj/.ENVOY",
     ])
     func rootNamedLikeEnv(_ cwd: String) {
         #expect(isEligible(edit("a.swift", cwd: cwd)), "\(cwd)")

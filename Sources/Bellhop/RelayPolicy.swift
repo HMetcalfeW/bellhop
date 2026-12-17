@@ -634,13 +634,13 @@ enum ProtectedPaths {
         }
     }
 
-    /// `.env`, and the names built on it: `.env.local`, `.env-py312`, `.env_local`, `.envs`, `.envrc` and
-    /// `.envrc.d`. `.environment` and `.envoy` are other names.
+    /// Every name that starts `.env` (`.env.local`, `.envlocal`, `.env1`, `.envs`, `.envrc.d`, and `.env`
+    /// followed by a combining mark), except the three ordinary words `.environment`, `.environ` and
+    /// `.envoy`. A name is exempt only when it is exactly one of them.
+    private static let envLookAlikes: Set<String> = [".environment", ".environ", ".envoy"]
+
     private static func isEnvName(_ name: String) -> Bool {
-        if name == ".env" || name == ".envrc" || name.scalarStarts(with: ".envrc.") { return true }
-        guard name.scalarStarts(with: ".env"), let next = name.unicodeScalars.dropFirst(4).first else { return false }
-        // A combining mark after `.env` is still that name, as the volume reads it.
-        return ".-_s".unicodeScalars.contains(next) || [.nonspacingMark, .spacingMark, .enclosingMark].contains(next.properties.generalCategory)
+        name.scalarStarts(with: ".env") && !envLookAlikes.contains(name)
     }
 
     /// True for a file name that is a stem config (`stemConfigs`) under an extension its tool reads.
