@@ -260,21 +260,25 @@ ancestors() {
 # Pids whose command line names a path under the run directory (with its trailing slash, so a
 # sibling that shares the prefix does not match) and that belong to the run: a descendant of the
 # guard, or an orphan. Only the run creates and knows the directory, and the guard deletes it at exit,
-# so an orphan that still names it is a leftover of the run or is already broken. The match is in
-# bash, on the literal path: an awk or grep given the path would show up in this very listing, and a
-# regex would misread it.
+# so an orphan that still names it is a leftover of the run or is already broken. The listing is cut
+# down to the lines naming the directory first, so that nothing else is worked out when there are
+# none, which is the usual case. The path reaches grep through a file, never an argument: a grep given
+# the path would show up in this very listing. The loop then matches in bash, on the literal path,
+# because a regex would misread it.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 run_pids() {
-  local skip tree listing pid ppid args
+  local skip tree listing candidates pid ppid args
+  listing="$(ps -axo pid=,ppid=,args= 2>/dev/null)" || return 0
+  candidates="$(grep -F -f <(printf '%s\n' "$run_dir/") <<<"$listing")" || true
+  [ -n "$candidates" ] || return 0
   skip=" $(ancestors | tr '\n' ' ')"
   tree=" $(descendants "$$" | tr '\n' ' ')"
-  listing="$(ps -axo pid=,ppid=,args= 2>/dev/null)" || return 0
   while read -r pid ppid args; do
     case "$skip" in *" $pid "*) continue ;; esac
     case "$args" in *"$run_dir/"*) ;; *) continue ;; esac
     case "$tree" in *" $pid "*) echo "$pid"; continue ;; esac
     [ "$ppid" != 1 ] || echo "$pid"
-  done <<<"$listing"
+  done <<<"$candidates"
 }
 
 # shellcheck disable=SC2329  # reached through the EXIT trap
@@ -350,6 +354,12 @@ size=0
 silent=0
 armed=0
 [ -n "$after" ] || armed=1
+# A command that ends at once is noticed before the first tick. These short naps are not ticks and
+# are not counted, and a path rather than a name keeps them out of the shell's command lookup.
+for _ in 1 2 3 4 5; do
+  kill -0 "$leader" 2>/dev/null || break
+  /bin/sleep 0.02 2>/dev/null || break
+done
 while kill -0 "$leader" 2>/dev/null; do
   sleep 0.2
   now="$(output_size)"
