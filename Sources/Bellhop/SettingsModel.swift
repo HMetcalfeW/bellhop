@@ -50,7 +50,7 @@ enum SettingsEffect: Equatable {
     case chooseFile
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
-    case refreshHookStatus   // settings became visible: read both agents' hook status again
+    case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)

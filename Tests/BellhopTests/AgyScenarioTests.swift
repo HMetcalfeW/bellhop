@@ -129,6 +129,19 @@ let agyScenarioFixtures: [ScenarioFixture] = [
         #expect(session?.phase == .working)
     }
 
+    /// What the installer registers: no PreToolUse, so a command is seen only when it has finished.
+    /// The row never shows a running tool, and the wait for an approval looks like ordinary work.
+    @Test func theShippedEventsShowWorkingWithNoToolThenYourTurn() {
+        let working = run([start, prompt, toolEvent("PostToolUse")])
+        #expect(working?.phase == .working)
+        #expect(working?.tool == nil)
+        #expect(run([start, prompt])?.tool == nil)
+
+        let done = run([start, prompt, toolEvent("PostToolUse"), stopEvent(reason: "NO_TOOL_CALL")])
+        #expect(done?.phase == .yourTurn)
+        #expect(done?.tool == nil)
+    }
+
     @Test func aSucceededToolKeepsTheTurnWorking() {
         #expect(run([start, prompt, toolEvent("PreToolUse"), toolEvent("PostToolUse")])?.phase == .working)
     }

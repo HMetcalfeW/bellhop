@@ -128,7 +128,7 @@ import Testing
         switch feature {
         case .sessionStart: .native
         case .prompt: .emulated("PreInvocation with invocationNum 0 is the user's prompt")
-        case .shell: .emulated("run_command is shown as Bash")
+        case .shell: .emulated("run_command is shown as Bash once it finishes (PostToolUse); no running-tool line or approval-wait state is shown")
         case .edit: .unsupported("edit tools are undocumented; they show under their native name")
         case .permissionRequest: .unsupported("agy sends no event while it waits for approval")
         case .question: .unsupported("agy has no question event")

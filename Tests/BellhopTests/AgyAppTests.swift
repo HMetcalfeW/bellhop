@@ -139,6 +139,35 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(rig.settings.agy == .installed && rig.settings.running[.agy] == nil)
     }
 
+    @Test func reopeningSettingsBeforeTheStatusAnswersStillEndsTheCommand() {
+        let rig = Rig()
+        rig.c.runHook(.agy, .installing)
+        rig.answer("agy-install", code: 0)
+        rig.c.runSettingsEffect(.refreshHookStatus)  // asked after the install, so it supersedes the first read
+        #expect(rig.count("agy-status") == 2)
+
+        rig.answer("agy-status", code: 0)  // the superseded read: its answer is dropped
+        #expect(rig.hooks.agy == .unknown)
+        rig.answer("agy-status", code: 0)
+        #expect(rig.hooks.agy == .installed)
+        #expect(rig.hooks.running[.agy] == nil, "the row leaves Installing even though the read that ends it was superseded")
+        #expect(rig.settings.running[.agy] == nil)
+
+        rig.c.runHook(.agy, .removing)
+        #expect(rig.runs.value.last == "agy-uninstall", "a new command is accepted afterwards")
+    }
+
+    @Test func aPlainRefreshAfterTheCommandEndedDoesNotEndTheNextOne() {
+        let rig = Rig()
+        rig.c.runHook(.agy, .installing)
+        rig.answer("agy-install", code: 0)
+        rig.answer("agy-status", code: 0)
+        rig.c.runHook(.agy, .removing)
+        rig.c.runSettingsEffect(.refreshHookStatus)
+        rig.answer("agy-status", code: 0)
+        #expect(rig.hooks.running[.agy] == .removing, "only the read that follows a finished command ends the row")
+    }
+
     @Test func turningOffRunsAgyUninstall() {
         let rig = Rig()
         rig.c.runHook(.agy, .removing)
@@ -217,7 +246,22 @@ private final class LaunchStatusItem: StatusItemPresenting {
 
     @Test func theSettingsModelStartsWithTheSharedStateItAlreadyHas() {
         let rig = Rig()
-        #expect(rig.settings.agy == rig.hooks.agy)
+        rig.c.runSettingsEffect(.refreshHookStatus)
+        rig.answer("agy-status", code: 2)
+        #expect(rig.hooks.agy == .partial)
+        rig.c.wireSettings()  // a model made after the state was read starts from it
+        #expect(rig.settings.agy == .partial)
+    }
+
+    // MARK: Logging
+
+    @Test func theStatusReadsAnswersAreNotLoggedAsFailuresButUnexpectedCodesAre() {
+        for code: Int32 in [0, 1, 2] { #expect(!Hooks.logsFailure("agy-status", code: code), "\(code)") }
+        for code: Int32 in [5, 127, 134] { #expect(Hooks.logsFailure("agy-status", code: code), "\(code)") }
+        #expect(!Hooks.logsFailure("status", code: 1))
+        #expect(!Hooks.logsFailure("agy-install", code: 0))
+        #expect(Hooks.logsFailure("agy-install", code: 5))
+        #expect(Hooks.logsFailure("install", code: 1))
     }
 }
 

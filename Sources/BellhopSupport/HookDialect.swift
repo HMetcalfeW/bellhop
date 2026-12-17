@@ -70,7 +70,9 @@ public enum HookDialect: Equatable, Sendable {
     /// workspace lists and counters never leave the agy process's payload.
     private static func agyEvent(_ payload: [String: Any]) -> [String: Any]? {
         guard let id = payload["conversationId"] as? String, !id.isEmpty else { return nil }
-        // A subagent's events carry the parent's id as root; a row for it would be wrong.
+        // A subagent's events carry the parent's id as root; a row for it would be wrong. The field name
+        // is the protojson spelling seen in a spike; hooks.md's common fields do not list it, and it is
+        // unverified live for subagents.
         if let root = payload["rootConversationId"] as? String, !root.isEmpty, root != id { return nil }
         guard let name = payload["hookEventName"] as? String else { return nil }
 

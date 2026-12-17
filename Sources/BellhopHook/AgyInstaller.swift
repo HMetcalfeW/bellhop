@@ -6,7 +6,7 @@ import Foundation
 /// written before any change. A project's `.agents/hooks.json` is never touched.
 ///
 /// Status codes: 0 installed as this binary writes it, 1 not installed (no such name, or the name is
-/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json unreadable.
+/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json is not valid JSON (a file that cannot be read counts as absent).
 enum AgyInstaller {
     static let hookName = "bellhop"
 

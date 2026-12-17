@@ -499,11 +499,15 @@ status and can install or remove the hooks.
 
 ```sh
 ~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # adds the "bellhop" hook to ~/.gemini/config/hooks.json
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 unreadable
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 not valid JSON
 ~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-uninstall  # removes it, only when it is Bellhop's
 ```
 
 Start a new `agy` session after installing. `bellhop-hook uninstall-all` removes this hook too.
+
+Antigravity shows a command only once it has finished (the hook skips `PreToolUse`, which could let a
+command bypass agy's own approval prompt), so a row shows "Thinking" while a tool runs and shows no
+approval-wait state.
 
 ## How it works
 
