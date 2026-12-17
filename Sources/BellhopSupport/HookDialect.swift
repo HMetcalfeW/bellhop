@@ -159,9 +159,16 @@ public enum HookDialect: Equatable, Sendable {
         event.removeValue(forKey: "tool_response")
         if let input = event["tool_input"] { event["tool_input"] = trim(input) }
         for key in messageKeys {
-            if let text = event[key] as? String { event[key] = clip(text, messageLimit) }
+            guard let text = event[key] as? String else { continue }
+            event[key] = key == "last_assistant_message" ? headAndTail(text) : clip(text, messageLimit)
         }
         return event
+    }
+
+    /// A final message keeps its beginning and its end, because an agent asks its question at the end. The app
+    /// finds the join by its length and its offset (`LastMessageTail`), so these numbers are shared with it.
+    private static func headAndTail(_ s: String) -> String {
+        s.count > messageLimit ? String(s.prefix(1500)) + " … " + String(s.suffix(2500)) : s
     }
 
     private static func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }

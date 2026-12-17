@@ -47,6 +47,9 @@ prints nothing to stdout, except the `{}` Antigravity requires for every event b
 Code, 130 for Codex; `Await.swift`), and `bellhop-hook statusline` prints the usage line with a
 2 second limit (`ClaudeStatusLine.swift`).
 
+Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
+A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500.
+
 The Codex `model/list` call is made by the hook, never by the app itself. `bellhop-hook
 codex-models` asks `codex app-server` for the account's models, and falls back to the catalog built
 into the installed Codex (`codex debug models --bundled`, offline); the New Task form reads it.

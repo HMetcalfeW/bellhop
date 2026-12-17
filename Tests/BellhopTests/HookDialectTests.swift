@@ -127,12 +127,27 @@ import Testing
         #expect(e?["e"] as? String == "…")
     }
 
-    @Test(arguments: ["last_assistant_message", "prompt", "message", "error"])
+    @Test(arguments: ["prompt", "message", "error"])
     func aMessageKeyIsClippedPastFourThousand(key: String) {
         let long = claude([key: String(repeating: "m", count: 4001)])
         #expect(text(long[key]) == String(repeating: "m", count: 4000) + "…")
         let exact = claude([key: String(repeating: "m", count: 4000)])
         #expect(text(exact[key]) == String(repeating: "m", count: 4000))
+    }
+
+    @Test(arguments: [1, 1000])
+    func aFinalMessagePastFourThousandKeepsItsHeadAndItsTail(middle: Int) {
+        let message = String(repeating: "h", count: 1500) + String(repeating: "x", count: middle)
+            + String(repeating: "t", count: 2500)
+        let cut = text(claude(["last_assistant_message": message])["last_assistant_message"])
+        #expect(cut == String(repeating: "h", count: 1500) + " … " + String(repeating: "t", count: 2500))
+        #expect(cut.count == 4003)
+    }
+
+    @Test func aFinalMessageOfExactlyFourThousandIsUntouched() {
+        let message = String(repeating: "a", count: 4000)
+        let kept = claude(["last_assistant_message": message])["last_assistant_message"]
+        #expect(text(kept) == message)
     }
 
     @Test func valuesTrimmingDoesNotOwnAreUntouched() {

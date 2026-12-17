@@ -1,8 +1,9 @@
 # Smart Titles
 
 Smart Titles lets a model write two things Bellhop would otherwise take from the agent or your first
-prompt: a short **title** for a session, and a one-line **summary** of a long question or of an
-agent's last message. It is off until you turn it on in **Settings → Smart Titles**.
+prompt: a short **title** for a Codex session, and a one-line **summary** of a long question or of an
+agent's last message. Claude Code names its own sessions, so Bellhop never asks a model to title one.
+It is off until you turn it on in **Settings → Smart Titles**.
 
 Titles and summaries are marked as written by a model and the original text stays one hover away.
 Permissions and plans are never summarised, option labels are never rewritten, and nothing a model
@@ -33,12 +34,13 @@ Only the live events of a session trigger work; restoring sessions at launch nev
 
 | Sent | Size |
 |---|---|
-| Your first prompt, to write a title | up to 600 characters |
-| Your latest prompt, to refresh a title | up to 300 characters |
+| Your first prompt, to name a Codex session | up to 600 characters |
+| Your latest prompt, to rename one | up to 300 |
 | An agent's question and its choices, to summarise a long one | up to 1,200 characters |
-| The agent's last message when it stops, to summarise it | up to 1,200 characters |
+| The agent's last message when it stops, to summarise it | up to 1,200, code blocks removed |
 
-Never sent: tool output, files, commands and plans. Text that looks like a secret (an API key, a
+Never sent: tool output, files, plans, and code blocks in the agent's messages. Code in your prompts,
+and inline code in the agent's messages, can be sent. Text that looks like a secret (an API key, a
 token, a private key) is not sent at all and the request is skipped. Protected paths (`.env`,
 `.ssh`, keys) are replaced with `[path]`. After that, the provider's own terms apply to what it
 receives: Bellhop cannot control retention at Anthropic, and text sent to a command is handled by
