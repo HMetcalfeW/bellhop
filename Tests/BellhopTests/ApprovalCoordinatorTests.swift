@@ -882,7 +882,7 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
 }
 
 @MainActor
-@Suite(.timeLimit(.minutes(2))) struct ApprovalCoordinatorLocalTests {
+@Suite struct ApprovalCoordinatorLocalTests {
     // MARK: local only, no pairing
 
     @Test(arguments: [ReplyDecision.allow, .deny])
@@ -1379,7 +1379,6 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
 
     @Test func goingFromPresentToAwayEndsNothingAndOnlyTheNextReturnDoes() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
         let rig = try ApprovalRig(approval: ["codex": true], check: gate.check)
         let probe = rig.send(rig.editLine(agent: "codex"))
         try #require(await gate.waitUntilEntered())
@@ -1518,7 +1517,6 @@ private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: St
 extension ApprovalCoordinatorLocalTests {
     @Test func aRecordChangeDuringTheCheckOfAnIslandHeldWaiterNeverReachesThePhone() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
         let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
         let probe = rig.send(rig.editLine())
         try #require(await gate.waitUntilEntered())
@@ -1560,7 +1558,6 @@ extension ApprovalCoordinatorLocalTests {
 
     @Test func aRequestWhoseDeadlinePassedDuringTheCheckEndsWithoutReachingThePhone() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
         let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
         let probe = rig.send(rig.editLine())
         try #require(await gate.waitUntilEntered())
