@@ -1229,8 +1229,10 @@ struct ApprovalPathTests {
         let named = "\(Self.repo)/.claude/worktrees/demo.env"
         #expect(isEligible(glob("\(named)/src/*.swift", cwd: named)))
         #expect(isEligible(glob("\(wt)/src/*.swift", cwd: wt)))
-        #expect(isEligible(glob("{\(wt)/src/*.swift,\(wt)/lib/*.swift}", cwd: wt)))
-        #expect(isEligible(glob("{\(wt)/src/*.swift,lib/*.swift}", cwd: wt)))
+        #expect(isEligible(glob("\(wt)/{src,lib}/*.swift", cwd: wt)))
+        // Judged whole, a brace of absolute worktree paths spells `.claude`, so it is refused.
+        #expect(glob("{\(wt)/src/*.swift,\(wt)/lib/*.swift}", cwd: wt) == .no(.protectedPath))
+        #expect(glob("{\(wt)/src/*.swift,lib/*.swift}", cwd: wt) == .no(.protectedPath))
         #expect(glob("{\(wt)/src/*.swift,/etc/*.conf}", cwd: wt) == .no(.outsideProject))
         #expect(glob("{\(wt)/src/*.swift,\(wt)/.git/*}", cwd: wt) == .no(.protectedPath))
         #expect(glob("{\(wt)/src/*.swift,\(wt)/**/.env}", cwd: wt) == .no(.protectedPath))
@@ -1239,6 +1241,34 @@ struct ApprovalPathTests {
         // A root that only looks like a worktree is not stripped.
         let lookAlike = "\(Self.repo)/.claude/worktree\u{17F}/feature"
         #expect(glob("{\(lookAlike)/src/*.swift,\(lookAlike)/lib/*.swift}", cwd: lookAlike) == .no(.protectedPath))
+    }
+
+    @Test("a brace of worktree paths whose alternatives each pass is refused when only the whole pattern picks hidden names")
+    func worktreeBraceJudgedWhole() {
+        let wt = Self.worktree
+        // Expanded, the alternatives are `.a`, `.b` and `src/x`; only the unexpanded `.{a,b}` shows
+        // a segment that picks hidden names by pattern.
+        #expect(evaluate(request("Glob", ["pattern": "{\(wt)/.{a,b},\(wt)/src/x}"], cwd: wt)) == .no(.protectedPath))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "{src,lib}/*.swift"], cwd: wt))))
+    }
+
+    @Test("a bracket class holding `,` or `}` inside braces cannot split an alternative to hide `.env`", arguments: [
+        // An engine reads `[.,]env` as one alternative matching `.env`; split on its comma, the
+        // pieces `[.` and `]env` name nothing protected.
+        "{[.,]env,x}", "{src/[.,]env,lib/x}",
+        // An engine reads `[.}]env` as one alternative; closed at its `}`, the pieces are `a]env}` and `[.]env}`.
+        "{a,[.}]env}",
+    ])
+    func bracketClassInsideBraces(_ pattern: String) {
+        #expect(evaluate(request("Glob", ["pattern": pattern])) == .no(.protectedPath), "\(pattern)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": pattern, "path": "src"])) == .no(.protectedPath), "\(pattern)")
+    }
+
+    @Test("a brace without a bracket class, and a bracket class without braces, stay eligible for Glob", arguments: [
+        "{a,b}/*.swift", "{src,Sources}/**/*.{swift,m}", "[a-b]*.swift",
+    ])
+    func braceOrBracketAlone(_ pattern: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": pattern]))), "\(pattern)")
     }
 
     @Test("a worktree reached through a symlink to the real repository is exempt by its real layout")

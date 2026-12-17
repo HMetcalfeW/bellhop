@@ -562,7 +562,10 @@ enum ProtectedPaths {
     /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance, a brace holds no comma
     /// (`{a}` and the range `{1..3}`, which engines read literally or as a sequence, not as one
     /// alternative), or the result would pass 64 variants: such a glob is refused, not guessed at.
+    /// Nil too when the text holds both `{` and `[`: a bracket class can hold `{`, `,` or `}`, which
+    /// an engine reads as class members but this expansion would split on.
     static func expandBraces(_ text: String) -> [String]? {
+        if text.hasScalar(in: "{"), text.hasScalar(in: "[") { return nil }
         let glob = Array(text.unicodeScalars)
         var index = 0
         func sequence(insideBraces: Bool) -> [String]? {
@@ -780,15 +783,13 @@ struct ToolTarget {
         for variant in variants {
             if let reason = directoryProblem(variant, in: base, belowBaseOnly: false, paths) { return reason }
         }
-        // Each alternative is judged without the worktree root it begins with, so a brace of two
-        // absolute paths inside one worktree is judged path by path. The pattern is judged whole as
-        // well, for what only its unexpanded form shows (`.{a,b}` picks hidden names by pattern),
-        // unless the root begins only its alternatives: whole, it would still spell `.claude`.
+        // Each alternative is judged without the worktree root it begins with. The pattern is always
+        // judged whole as well, for what only its unexpanded form shows (`.{a,b}` picks hidden names
+        // by pattern), so a brace of absolute paths inside a worktree, which spells `.claude`
+        // whole, is refused rather than trusted to expand as the engine would.
         let below = variants.map(paths.belowRoot)
         if below.contains(where: ProtectedPaths.globTargetsProtected) { return .protectedPath }
-        let whole = paths.belowRoot(pattern)
-        if whole == pattern && below != variants { return nil }
-        return ProtectedPaths.globTargetsProtected(whole) ? .protectedPath : nil
+        return ProtectedPaths.globTargetsProtected(paths.belowRoot(pattern)) ? .protectedPath : nil
     }
 
     /// A Grep `glob` filters what the search finds, so its directories are checked below the search path.
