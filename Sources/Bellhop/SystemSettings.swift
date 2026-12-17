@@ -312,7 +312,7 @@ enum SystemRows {
         var agents: [HookAgent] = []
         if case .failed = state.claude { agents.append(.claude) }
         if state.codex == .error { agents.append(.codex) }
-        if state.agy == .error { agents.append(.agy) }
+        if state.agy == .error || state.agy == .nameTaken { agents.append(.agy) }
         return agents
     }
 
@@ -435,6 +435,10 @@ enum SystemRows {
         case .error:
             return HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
                                 switchOn: false, switchEnabled: true, offersRepair: true)
+        case .nameTaken:
+            // Repair rewrites Bellhop's own entry; it cannot free a name that is somebody else's.
+            return HookRowModel(status: "Another hook is already named bellhop", dot: .red, level: .secondary,
+                                switchOn: false, switchEnabled: true, offersRepair: false)
         }
     }
 

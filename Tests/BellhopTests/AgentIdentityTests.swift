@@ -132,7 +132,7 @@ import Testing
         case .edit: .unsupported("edit tools are undocumented; they show under their native name")
         case .permissionRequest: .unsupported("agy sends no event while it waits for approval")
         case .question: .unsupported("agy has no question event")
-        case .subagent: .unsupported("subagent hooks are unverified; their events are dropped")
+        case .subagent: .unsupported("a subagent conversation sends its own events with the parent as rootConversationId; they are dropped so only the parent gets a row")
         case .stop: .native
         case .hookInstall: .native
         case .phoneAlerts: .unsupported("not offered for Antigravity yet")
