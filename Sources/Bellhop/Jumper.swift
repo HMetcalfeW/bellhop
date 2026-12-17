@@ -151,6 +151,7 @@ enum JumpIssue: Equatable {
     case codexCommandMissing
     case invalidSessionID
     case terminalLaunchFailed
+    case resumeUnsupported
 
     var message: String {
         switch self {
@@ -164,6 +165,7 @@ enum JumpIssue: Equatable {
         case .codexCommandMissing: "Couldn’t find the codex command."
         case .invalidSessionID: "This session’s ID is invalid."
         case .terminalLaunchFailed: "Bellhop couldn’t send the resume command to Terminal."
+        case .resumeUnsupported: "Bellhop can’t resume this agent’s sessions."
         }
     }
 }
@@ -461,9 +463,12 @@ enum Jumper {
             }
         } else if h.agent == CodexHistory.agent {
             resumeCodex(h, io: io, completion: completion)
-        } else {
+        } else if h.agent == AgentID.claude.rawValue {
             let command = terminalCommand(cwd: h.cwd, launch: "claude --resume", id: h.id)
             resumeInTerminal(command, io: io, completion: completion)
+        } else {
+            io.log("not resuming a session of an agent Bellhop cannot resume")
+            completion(.resumeUnsupported)
         }
     }
 

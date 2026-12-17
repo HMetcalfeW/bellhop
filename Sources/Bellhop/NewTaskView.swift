@@ -164,7 +164,10 @@ struct NewTaskView: View {
     private func tile(_ harness: TaskHarness) -> some View {
         let shown = usage.shows(harness)
         let summary = usage.summary(for: harness, now: now)
-        let alternate: TaskHarness = harness == .claude ? .codex : .claude
+        let alternate: TaskHarness = switch harness {
+        case .claude: .codex
+        case .codex: .claude
+        }
         let more = UsageLabel.hasMoreHeadroom(own: summary.headroom, other: usage.summary(for: alternate, now: now).headroom,
                                               ownShown: shown, otherShown: usage.shows(alternate))
         let selected = model.harness == harness

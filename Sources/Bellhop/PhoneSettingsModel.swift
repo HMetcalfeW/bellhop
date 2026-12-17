@@ -1,15 +1,18 @@
 import AppKit
+import BellhopSupport
 import Observation
 
 enum PhoneAlertAgent: String, CaseIterable {
     case claude, codex
 
-    var label: String {
+    var descriptor: AgentDescriptor {
         switch self {
-        case .claude: "Claude"
-        case .codex: "Codex"
+        case .claude: .claude
+        case .codex: .codex
         }
     }
+
+    var label: String { descriptor.shortName }
 }
 
 enum PhoneSettingsAction: Hashable {
