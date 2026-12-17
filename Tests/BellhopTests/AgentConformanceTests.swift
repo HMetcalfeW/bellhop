@@ -62,18 +62,35 @@ enum ConformanceMatrix {
         var found: [String] = []
         for (index, event) in fixture.events.enumerated() {
             let label = "\(fixture.testDescription) event \(index)"
-            // The raw text and every decoded string: JSON may write `/` as `\/` or a letter as `\u0068`.
-            let texts = [event] + decodedStrings(event)
-            if texts.contains(where: { $0.range(of: #"/Users/(?!tester/)"#, options: .regularExpression) != nil }) {
+            // The raw text, every decoded string, and the payload re-serialised whole: JSON may write
+            // `/` as `\/` or a letter as `\u0068`, and an escaped key hides its value's context
+            // from the raw text.
+            let strings = decodedStrings(event)
+            let texts = [event] + strings + [reserialised(event)].compactMap { $0 }
+            if texts.contains(where: { $0.range(of: #"(?i:/users/)(?!tester/)"#, options: .regularExpression) != nil }) {
                 found.append("\(label): a home directory other than /Users/tester")
             }
-            // Any `@` is an address or a handle, except the `@@` that opens a unified-diff hunk.
-            if texts.contains(where: { $0.replacingOccurrences(of: "@@", with: "").contains("@") }) {
+            // Any `@` is an address or a handle, except in the `@@` or `@@ -a,b +c,d @@` that opens a
+            // diff hunk at the start of a line. Decoded strings carry the real line breaks;
+            // the raw text only stands in when the payload is not JSON.
+            let atTexts = strings.isEmpty ? [event] : strings
+            if atTexts.contains(where: { $0.replacingOccurrences(of: hunkMarker, with: "", options: .regularExpression).contains("@") }) {
                 found.append("\(label): contains an address or handle")
             }
             if texts.contains(where: { Redactor.scrub($0).hits > 0 }) { found.append("\(label): the redactor flags it") }
         }
         return found
+    }
+
+    /// `@@` alone on a line (Codex `apply_patch`) or `@@ ... @@` (unified diff), at the start of a line.
+    private static let hunkMarker = #"(?m)^@@(?: [^\n@]* @@)?(?=$| )"#
+
+    /// The payload decoded and written out again, so every escape is resolved in place; nil when it is not JSON.
+    private static func reserialised(_ json: String) -> String? {
+        guard let value = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed),
+              let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
+        else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     /// Every string value and key in a JSON payload, decoded; empty when it is not JSON.
@@ -241,6 +258,16 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
         #"{"cwd":"/Users/tester/proj","by":"name@host"}"#,
         #"{"cwd":"/Users/tester/proj","by":"name\u0040host"}"#,
         #"{"patch":"@@ -1 +1 @@\n-a\n+b@host"}"#,
+        #"{"note":"a@@b"}"#,
+        #"{"note":"see @@ -1 +1 @@ here"}"#,
+        #"{"patch":"@@ -1 +1 @@ by name@host\n-a\n+b"}"#,
+        #"{"patch":"@@x @@ y\n-a"}"#,
+        #"{"patch":"@@@\n-a"}"#,
+        #"{"patch":"@@ by name@host\n-a"}"#,
+        #"{"cwd":"/users/someone/proj"}"#,
+        #"{"cwd":"/USERS/someone/proj"}"#,
+        #"{"cwd":"/users/\u0073omeone/proj"}"#,
+        #"{"pass\u0077ord":"hunter2hunter2"}"#,
         #"{"token":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}"#,
     ])
     func aUnsafePayloadIsReported(_ event: String) {
@@ -255,6 +282,13 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
     @Test func aHunkMarkerIsNotAnAddress() {
         let event = #"{"cwd":"/Users/tester/proj","patch":"@@ -1 +1 @@\n-a\n+b"}"#
         #expect(ConformanceMatrix.sanitizationProblems(stub("claude", .stop, events: [event])).isEmpty)
+    }
+
+    @Test func aBareHunkMarkerAndAHunkWithContextAreNotAddresses() {
+        for patch in [#"@@\n-a\n+b"#, #"*** Begin Patch\n@@\n-a"#, #"@@ -1,2 +3,4 @@ func f() {\n-a"#] {
+            let event = #"{"cwd":"/Users/tester/proj","patch":"\#(patch)"}"#
+            #expect(ConformanceMatrix.sanitizationProblems(stub("claude", .stop, events: [event])).isEmpty, "\(patch)")
+        }
     }
 
     @Test func aMisspeltSessionStartDoesNotSatisfyTheSessionStartExpectation() {

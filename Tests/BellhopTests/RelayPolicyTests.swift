@@ -910,6 +910,233 @@ struct ApprovalPathTests {
         #expect(resolve("/") == "/")
         #expect(resolve("/definitely-not-a-real-top-level-dir/x") == "/definitely-not-a-real-top-level-dir/x")
     }
+
+    // MARK: Path syntax is made of scalars, not grapheme clusters
+
+    /// A slash followed by a combining mark is one `Character`, so a split on `"/"` loses the boundary
+    /// the filesystem still honours.
+    private static let hidden = "/\u{301}"
+
+    @Test("a protected directory hidden behind a combining mark after its slash is still refused", arguments: [
+        ".git\(hidden)config", ".claude\(hidden)settings.json", "node_modules/.bin\(hidden)tsc", "src/.ssh\(hidden)id",
+    ])
+    func hiddenSeparatorEdit(_ path: String) {
+        #expect(edit(path) == .no(.protectedPath), "\(path)")
+        #expect(edit("\(project)/\(path)") == .no(.protectedPath), "absolute \(path)")
+        #expect(evaluate(request("Read", ["file_path": path])) == .no(.protectedPath), "\(path)")
+        let patch = "*** Begin Patch\n*** Update File: \(path)\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.protectedPath), "\(path)")
+    }
+
+    @Test("a cwd or a search path that hides a protected directory behind a combining mark is refused")
+    func hiddenSeparatorCwdAndSearch() {
+        let cwd = "\(project)/.git\(Self.hidden)hooks"
+        #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x"], cwd: cwd)) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": ".git\(Self.hidden)hooks"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "\(project)/.git\(Self.hidden)hooks"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "*.md", "path": ".claude\(Self.hidden)x"])) == .no(.protectedPath))
+    }
+
+    @Test("a Glob or Grep glob that hides a protected name or a `..` behind a combining mark is refused")
+    func hiddenSeparatorPattern() {
+        // `??it` and `*it` match `.git`; the segment is only visible once the split is on scalars.
+        #expect(evaluate(request("Glob", ["pattern": "??it\(Self.hidden)x"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "*it\(Self.hidden)x"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "../\u{301}x"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "src/../..\(Self.hidden)x"])) == .no(.outsideProject))
+    }
+
+    @Test("a wildcard or brace followed by a combining mark is still a wildcard")
+    func combiningMarkAfterWildcard() {
+        #expect(evaluate(request("Glob", ["pattern": ".e*\u{301}"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "{.env\u{301},x}"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "src/?\u{301}.swift"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "/etc/*\u{301}"])) == .no(.outsideProject))
+    }
+
+    @Test("a path that begins with a slash and a combining mark is not the project's, and `~` likewise")
+    func slashThenMarkIsNotRelative() {
+        #expect(edit("/\u{301}etc/passwd") == .no(.outsideProject))
+        #expect(edit("~/\u{301}x") == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "/\u{301}etc/*"])) == .no(.outsideProject))
+    }
+
+    @Test("a project below the home Library is refused when a combining mark follows the slash")
+    func hiddenSeparatorBelowProtectedHomeLocation() {
+        #expect(edit("a.swift", cwd: "\(home)/Library/\u{301}proj/x") == .no(.protectedPath))
+        #expect(edit("a.swift", cwd: "\(home)/.ssh\(Self.hidden)proj") == .no(.protectedPath))
+    }
+
+    @Test("a combining mark on an ordinary name changes nothing")
+    func combiningMarkOnOrdinaryName() {
+        #expect(isEligible(edit("src/\u{301}notes.swift")))
+        #expect(isEligible(edit("src\(Self.hidden)notes.swift")))
+        #expect(isEligible(edit("a.swift", cwd: "\(project)/caf\u{e9}")))
+    }
+
+    // MARK: `..` out of a symlinked directory
+
+    @Test("a cwd that steps out of a symlinked directory is refused, a plain `..` is fine")
+    func cwdDotDotThroughSymlink() {
+        let links = ["\(project)/link": "/etc/deep/dir"]
+        #expect(edit("a.swift", cwd: "\(project)/link/..", links: links) == .no(.badCwd))
+        #expect(edit("a.swift", cwd: "\(project)/link/../src", links: links) == .no(.badCwd))
+        #expect(isEligible(edit("a.swift", cwd: "\(project)/src/..", links: links)))
+        #expect(isEligible(edit("a.swift", cwd: "\(project)/link2/..", links: links)))
+    }
+
+    @Test("an apply_patch working directory that steps out of a symlinked directory is refused")
+    func patchWorkdirDotDotThroughSymlink() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        let links = ["\(project)/link": "/etc/deep/dir"]
+        for field in ["workdir", "cwd"] {
+            #expect(evaluate(request("apply_patch", ["command": patch, field: "link/.."], agent: "codex"), links: links)
+                    == .no(.outsideProject), "\(field)")
+            #expect(isEligible(evaluate(request("apply_patch", ["command": patch, field: "src/.."], agent: "codex"),
+                                        links: links)), "\(field)")
+        }
+    }
+
+    @Test("on disk: a cwd, a dangling link target and a patch workdir that step out of a symlinked directory are refused")
+    func dotDotThroughSymlinkOnDisk() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        let deep = base.appendingPathComponent("real/deep")
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        try fm.createDirectory(at: deep, withIntermediateDirectories: true)
+        try fm.createDirectory(at: proj.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        // link/.. is `real`, not `proj`.
+        try fm.createSymbolicLink(at: proj.appendingPathComponent("link"), withDestinationURL: deep)
+        // The target reads as `proj/x` but the filesystem lands in `real/x`.
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("dang").path, withDestinationPath: "link/../x")
+        // The same shape with no symlink in the way stays where the text says.
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("plain").path, withDestinationPath: "sub/../x")
+        let fakeHome = base.appendingPathComponent("home").path
+        func evaluateHere(_ req: ApprovalRequest) -> Eligibility {
+            ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+        func edit(_ path: String, cwd: String) -> Eligibility {
+            evaluateHere(request("Edit", ["file_path": path, "old_string": "a", "new_string": "b"], cwd: cwd))
+        }
+        #expect(edit("a.swift", cwd: proj.path + "/link/..") == .no(.badCwd))
+        #expect(isEligible(edit("a.swift", cwd: proj.path + "/sub/..")))
+        #expect(edit("dang", cwd: proj.path) == .no(.outsideProject))
+        #expect(ApprovalPolicy.systemResolve(proj.appendingPathComponent("dang").path) == "/.symlink-dotdot")
+        #expect(isEligible(edit("plain", cwd: proj.path)))
+        let patch = "*** Begin Patch\n*** Update File: sub/a.swift\n*** End Patch"
+        #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": "link/.."], cwd: proj.path,
+                                     agent: "codex")) == .no(.outsideProject))
+        #expect(isEligible(evaluateHere(request("apply_patch", ["command": patch, "workdir": "sub/.."], cwd: proj.path,
+                                                agent: "codex"))))
+    }
+
+    // MARK: `node_modules/.bin` across the whole path
+
+    @Test("a cwd inside node_modules/.bin, or one level above it, cannot reach it")
+    func nodeModulesBinCwd() {
+        let bin = "\(project)/node_modules/.bin"
+        #expect(edit("tsc", cwd: bin) == .no(.protectedPath))
+        #expect(edit("\(bin)/tsc", cwd: bin) == .no(.protectedPath))
+        #expect(evaluate(request("Read", ["file_path": "tsc"], cwd: bin)) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x"], cwd: bin)) == .no(.protectedPath))
+        let modules = "\(project)/node_modules"
+        #expect(edit(".bin/tsc", cwd: modules) == .no(.protectedPath))
+        #expect(edit("sub/../.bin/tsc", cwd: modules) == .no(.protectedPath))
+        #expect(edit("Node_Modules/.BIN/x", cwd: project) == .no(.protectedPath))
+        // Only `.bin` is protected: the rest of node_modules is an ordinary edit target.
+        #expect(isEligible(edit("pkg/index.js", cwd: modules)))
+        #expect(isEligible(edit("a.js", cwd: "\(project)/bin")))
+    }
+
+    // MARK: Glob prefix containment
+
+    @Test("a Glob whose wildcard follows part of the project's own path is refused", arguments: [
+        "/Users/tester/work/proj*/x", "/Users/tester/work/pro?/x", "~/work/proj{,2}/x", "/Users/tester/work/proj[2]/x",
+        "/Users/tester/work/pr*", "~/work/proj*", "{/etc,src}/x",
+    ])
+    func globPrefixMustBeInside(_ pattern: String) {
+        #expect(evaluate(request("Glob", ["pattern": pattern])) == .no(.outsideProject), "\(pattern)")
+    }
+
+    @Test("a Glob under the project's own directory stays eligible", arguments: [
+        "/Users/tester/work/proj/src/*.swift", "/Users/tester/work/proj/*", "~/work/proj/**/*.swift",
+        "/Users/tester/work/proj/{src,lib}/*.swift", "src/*.swift", "./**", "a/**/*.{md,txt}",
+    ])
+    func globPrefixInside(_ pattern: String) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": pattern]))), "\(pattern)")
+    }
+
+    @Test("a relative Glob whose literal directory is a symlink is resolved like any path")
+    func globRelativeDirectorySymlink() {
+        let out = ["\(project)/link": "/etc/outside"]
+        #expect(evaluate(request("Glob", ["pattern": "link/*.swift"]), links: out) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "link/deeper/**"]), links: out) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "{link,src}/*.swift"]), links: out) == .no(.outsideProject))
+        let hooks = ["\(project)/hooks": "\(project)/.git/hooks"]
+        #expect(evaluate(request("Glob", ["pattern": "hooks/*"]), links: hooks) == .no(.protectedPath))
+        let inside = ["\(project)/alias": "\(project)/real"]
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "alias/*.swift"]), links: inside)))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "src/*.swift"]), links: out)))
+    }
+
+    // MARK: Claude Code worktrees
+
+    private static let repo = "/Users/tester/work/repo"
+    private static let worktree = "\(repo)/.claude/worktrees/feature"
+
+    @Test("a session in a Claude Code worktree is eligible, and the worktree's own protected names still count")
+    func claudeWorktree() {
+        let wt = Self.worktree
+        #expect(isEligible(edit("src/a.swift", cwd: wt)))
+        #expect(isEligible(edit("\(wt)/src/a.swift", cwd: wt)))
+        #expect(isEligible(evaluate(request("Read", ["file_path": "a.swift"], cwd: wt))))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x"], cwd: wt))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "*.md"], cwd: wt))))
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        #expect(isEligible(evaluate(request("apply_patch", ["command": patch], cwd: wt, agent: "codex"))))
+        for path in [".claude/settings.json", ".git/config", ".agents/skills/x", "docs/.claude/y", "CLAUDE.md", ".env"] {
+            #expect(edit(path, cwd: wt) == .no(.protectedPath), "\(path)")
+            #expect(edit("\(wt)/\(path)", cwd: wt) == .no(.protectedPath), "absolute \(path)")
+        }
+        #expect(edit(".claude/worktrees/other/a.swift", cwd: wt) == .no(.protectedPath))
+        #expect(isEligible(edit("src/a.swift", cwd: "\(Self.repo)/.Claude/Worktrees/feature")))
+    }
+
+    @Test("only the exact worktree layout is exempt", arguments: [
+        "/Users/tester/work/repo/.claude/worktrees", "/Users/tester/work/repo/.claude/other/x",
+        "/Users/tester/work/repo/.claude/worktrees/feature/sub", "/Users/tester/work/repo/.claude/x/worktrees/feature",
+        "/Users/tester/work/repo/.claude/worktrees/.git", "/Users/tester/work/.git/.claude/worktrees/feature",
+        "/Users/tester/work/.agents/repo/.claude/worktrees/feature", "/Users/tester/work/repo/.claude",
+        "/Users/tester/.claude/worktrees/feature", "/Users/tester/.codex/worktrees/feature",
+        "/Users/tester/work/repo/.codex/worktrees/feature", "/Users/tester/work/repo/.claude/.claude/feature",
+    ])
+    func otherClaudeLayouts(_ cwd: String) {
+        #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Grep", ["pattern": "x"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+    }
+
+    @Test("a worktree cannot reach the repository's own .claude through a link or `..`")
+    func claudeWorktreeCannotReachRepoConfig() {
+        let wt = Self.worktree
+        let links = ["\(wt)/link": "\(Self.repo)/.claude/settings.json", "\(wt)/dir": "\(Self.repo)/.claude"]
+        #expect(edit("link", cwd: wt, links: links) == .no(.outsideProject))
+        #expect(edit("dir/settings.json", cwd: wt, links: links) == .no(.outsideProject))
+        #expect(edit("../../settings.json", cwd: wt) == .no(.outsideProject))
+        #expect(edit("\(Self.repo)/.claude/settings.json", cwd: wt) == .no(.outsideProject))
+        // A link that stays inside the worktree and lands on its own .claude is protected.
+        let inner = ["\(wt)/cfg": "\(wt)/.claude"]
+        #expect(edit("cfg/settings.json", cwd: wt, links: inner) == .no(.protectedPath))
+    }
+
+    @Test("a worktree reached through a symlink to the real repository is exempt by its real layout")
+    func claudeWorktreeThroughLink() {
+        let links = ["/Users/tester/work/quick": Self.worktree]
+        #expect(isEligible(edit("src/a.swift", cwd: "/Users/tester/work/quick", links: links)))
+        #expect(edit(".claude/settings.json", cwd: "/Users/tester/work/quick", links: links) == .no(.protectedPath))
+    }
 }
 
 // MARK: - Shell is never remote
