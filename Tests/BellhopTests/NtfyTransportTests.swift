@@ -176,6 +176,18 @@ private func collect(_ stream: AsyncThrowingStream<Data, Error>) async throws ->
     return out
 }
 
+/// What a publish's initializer is given, and the request and resource timeouts its session must end up with.
+struct PublishLimits: Sendable, CustomTestStringConvertible {
+    let timeout: TimeInterval?
+    let deadline: TimeInterval?
+    let request: TimeInterval
+    let resource: TimeInterval
+    var testDescription: String {
+        let given = { (value: TimeInterval?) in value.map { String($0) } ?? "default" }
+        return "timeout \(given(timeout)), deadline \(given(deadline))"
+    }
+}
+
 private func lines(_ strings: String...) -> [Data] { [Data(strings.joined(separator: "\n").utf8)] }
 
 struct NtfyTransportTests {
@@ -403,6 +415,28 @@ struct NtfyTransportTests {
         await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
         await probe.waitUntilStopped()
         #expect(probe.stopped)
+    }
+
+    @Test(arguments: [
+        PublishLimits(timeout: nil, deadline: nil, request: NtfyTransport.publishTimeout, resource: NtfyTransport.publishTimeout),
+        PublishLimits(timeout: 3, deadline: nil, request: 3, resource: 3),
+        PublishLimits(timeout: 3, deadline: 7, request: 3, resource: 7),
+        PublishLimits(timeout: nil, deadline: 7, request: NtfyTransport.publishTimeout, resource: 7),
+    ])
+    func thePublishSessionTakesItsTwoTimeoutsFromTheInitializer(limits: PublishLimits) throws {
+        // The stock ephemeral configuration's own resource timeout is a week, so a deadline the initializer
+        // forgot to apply cannot read as the expected one.
+        let url = URL(string: "https://publish-limits.test")!
+        let t: NtfyTransport
+        switch (limits.timeout, limits.deadline) {
+        case (nil, nil): t = try NtfyTransport(server: url)
+        case (nil, let deadline?): t = try NtfyTransport(server: url, publishDeadline: deadline)
+        case (let timeout?, nil): t = try NtfyTransport(server: url, publishTimeout: timeout)
+        case (let timeout?, let deadline?): t = try NtfyTransport(server: url, publishTimeout: timeout, publishDeadline: deadline)
+        }
+        let c = t.publishConfiguration
+        #expect(c.timeoutIntervalForRequest == limits.request)
+        #expect(c.timeoutIntervalForResource == limits.resource)
     }
 
     @Test func publishStopsReadingAtTheCapInsteadOfWaitingForTheBodyToEnd() async throws {

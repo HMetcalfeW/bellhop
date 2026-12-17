@@ -6,12 +6,7 @@ import Testing
 // The hook's event socket: owner-only, never created or changed through a link, and not listening
 // unless what is at the path is the socket it just bound.
 
-private func makeTempDirectory() throws -> String {
-    // `/tmp`, not `TMPDIR`: a socket path must fit `sun_path` (about 100 bytes).
-    var template = Array("/tmp/es-XXXXXX".utf8CString)
-    guard mkdtemp(&template) != nil else { throw EventServer.Failure(call: "mkdtemp", code: errno) }
-    return String(cString: template)
-}
+private func makeTempDirectory() throws -> String { try makeSocketDirectory(prefix: "es", socket: "e.sock") }
 
 private func fileMode(_ path: String) -> mode_t? {
     var info = stat()
@@ -194,8 +189,11 @@ private let neverTimesOut: TimeInterval = 3_600
         let server = EventServer(path: path) { _ in }
         server.afterAccept = { accepted.record(fcntl($0, F_GETFD)) }
         try server.start()
-        try #require(send("{\"v\":1}", to: path) == true)
-        accepted.seen.wait()
+        // Only the accept is needed, so nothing is sent: a payload would have to arrive inside the server's
+        // receive timeout, and this test is not about that.
+        let client = try #require(connect(to: path))
+        defer { close(client) }
+        try accepted.wait(closedBy: client)
         let flags = try #require(accepted.value)
         #expect(flags >= 0 && flags & FD_CLOEXEC != 0)
     }
@@ -638,15 +636,22 @@ private final class Box: @unchecked Sendable {
 
 /// The descriptor flags the server's `afterAccept` seam saw on an accepted connection.
 private final class AcceptedFlags: @unchecked Sendable {
-    private let lock = NSLock()
+    private let cond = NSCondition()
     private var stored: Int32?
-    let seen = DispatchSemaphore(value: 0)
 
-    var value: Int32? { lock.withLock { stored } }
+    var value: Int32? { cond.withLock { stored } }
 
     func record(_ flags: Int32) {
-        lock.withLock { stored = flags }
-        seen.signal()
+        cond.lock()
+        stored = flags
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    /// Returns once the flags are recorded; throws if the server closes `client` first, which it does for a
+    /// connection it cannot accept.
+    func wait(closedBy client: Int32) throws {
+        try waitForDelivery(cond, peers: [client]) { stored != nil }
     }
 }
 

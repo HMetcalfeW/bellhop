@@ -26,10 +26,9 @@ private final class Lines: @unchecked Sendable {
         cond.withLock { lines.first.flatMap { line in connections.first.map { (line, $0) } } }
     }
 
-    func wait(lines n: Int) {
-        cond.lock()
-        defer { cond.unlock() }
-        while lines.count < n { cond.wait() }
+    /// Returns once `n` lines have arrived; throws if one of `peers` is closed first.
+    func wait(lines n: Int, from peers: [Peer]) throws {
+        try waitForDelivery(cond, peers: peers.map(\.fd)) { lines.count >= n }
     }
 }
 
@@ -60,15 +59,18 @@ private final class Peer {
 
     deinit { close(fd) }
 
-    func send(_ data: Data) {
+    /// False when the whole of `data` could not be written.
+    @discardableResult
+    func send(_ data: Data) -> Bool {
         data.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {
                 let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
                 if n < 0 && errno == EINTR { continue }
-                if n <= 0 { return }
+                if n <= 0 { return false }
                 offset += n
             }
+            return true
         }
     }
 
@@ -90,12 +92,7 @@ private final class Peer {
     }
 }
 
-private func makeTempDirectory() throws -> String {
-    // `/tmp`, not `TMPDIR`: a socket path must fit `sun_path` (about 100 bytes).
-    var template = Array("/tmp/db-XXXXXX".utf8CString)
-    guard mkdtemp(&template) != nil else { throw DecisionServer.Failure(call: "mkdtemp", code: errno) }
-    return String(cString: template)
-}
+private func makeTempDirectory() throws -> String { try makeSocketDirectory(prefix: "db", socket: "d.sock") }
 
 private func drainMain() {
     let done = DispatchSemaphore(value: 0)
@@ -138,8 +135,8 @@ private func drainMain() {
         let r = try rig(lineCap: cap)
         defer { cleanUp(r) }
         let peer = try #require(Peer(path: r.path))
-        peer.send(Data(repeating: 0x61, count: cap) + Data("\n".utf8))
-        r.lines.wait(lines: 1)
+        try #require(peer.send(Data(repeating: 0x61, count: cap) + Data("\n".utf8)))
+        try r.lines.wait(lines: 1, from: [peer])
         let seen = try #require(r.lines.first)
         #expect(seen.line.count == cap)
         seen.connection.finish(.deny)

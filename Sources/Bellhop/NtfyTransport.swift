@@ -60,7 +60,7 @@ final class NtfyTransport: AlertTransport {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         let guardrail = RedirectGuard()
-        let session = makeSession(timeout: publishTimeout, total: publishDeadline, guardrail: guardrail)
+        let session = URLSession(configuration: publishConfiguration, delegate: guardrail, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         do {
             let (bytes, response) = try await session.bytes(for: request)
@@ -123,8 +123,14 @@ final class NtfyTransport: AlertTransport {
         return request
     }
 
-    private func makeSession(timeout: TimeInterval, total: TimeInterval? = nil, guardrail: RedirectGuard) -> URLSession {
-        let config = Self.makeConfiguration(base: configuration, timeout: timeout, total: total)
+    /// The session configuration a publish runs under: `publishTimeout` as its request (idle) timeout and
+    /// `publishDeadline` as its resource (overall) timeout. Internal so a test can read both.
+    var publishConfiguration: URLSessionConfiguration {
+        Self.makeConfiguration(base: configuration, timeout: publishTimeout, total: publishDeadline)
+    }
+
+    private func makeSession(timeout: TimeInterval, guardrail: RedirectGuard) -> URLSession {
+        let config = Self.makeConfiguration(base: configuration, timeout: timeout)
         return URLSession(configuration: config, delegate: guardrail, delegateQueue: nil)
     }
 
