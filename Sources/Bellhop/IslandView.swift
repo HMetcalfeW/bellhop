@@ -86,7 +86,11 @@ final class IslandUI {
     var frozen: FrozenOrder?
 
     /// Hit-testing inputs. Not observed: they change on every layout pass.
-    @ObservationIgnored var targets: [TargetFrame] = []
+    @ObservationIgnored var targets: [TargetFrame] = [] {
+        didSet { if oldValue != targets { onTargetsChanged?() } }
+    }
+    /// Rows or controls moved or changed. The controller re-reads the pointer so the highlight follows.
+    @ObservationIgnored var onTargetsChanged: (() -> Void)?
     @ObservationIgnored var listRegion: CGRect?
     /// Frames of the text field and drag strips, whose mouse-downs go to AppKit.
     @ObservationIgnored var nativeRegions: [NativeRegion] = []
@@ -218,17 +222,29 @@ enum Metrics {
 
     static let sectionOrder = ["Needs you", "Your turn", "Working"]
 
-    /// Sessions in sections. With `frozen`, a row keeps its frozen section and slot; sessions it
-    /// has not seen follow the others in their section.
+    /// Sessions in sections. With `frozen`, every frozen row keeps its section and its place in the
+    /// order, and a session the freeze never saw goes after all of them, in the last section: a
+    /// newcomer must never push a row the pointer is on down, or a click lands on the wrong row.
+    /// Rows that left simply leave.
     static func groups(_ ss: [AgentSession], frozen: FrozenOrder? = nil) -> [SessionGroup] {
-        func section(_ s: AgentSession) -> String { frozen?.sections[s.id] ?? RowText.sectionTitle(s.phase) }
-        return sectionOrder.compactMap { title in
-            let members = ss.filter { section($0) == title }
-            guard !members.isEmpty else { return nil }
-            guard let frozen else { return SessionGroup(title: title, sessions: members) }
-            let known = members.filter { frozen.slots[$0.id] != nil }.sorted { frozen.slots[$0.id]! < frozen.slots[$1.id]! }
-            return SessionGroup(title: title, sessions: known + members.filter { frozen.slots[$0.id] == nil })
+        func live() -> [SessionGroup] {
+            sectionOrder.compactMap { title in
+                let members = ss.filter { RowText.sectionTitle($0.phase) == title }
+                return members.isEmpty ? nil : SessionGroup(title: title, sessions: members)
+            }
         }
+        guard let frozen else { return live() }
+        let known = ss.filter { frozen.slots[$0.id] != nil }.sorted { frozen.slots[$0.id]! < frozen.slots[$1.id]! }
+        guard !known.isEmpty else { return live() }
+        var groups = sectionOrder.compactMap { title -> SessionGroup? in
+            let members = known.filter { frozen.sections[$0.id] == title }
+            return members.isEmpty ? nil : SessionGroup(title: title, sessions: members)
+        }
+        let newcomers = ss.filter { frozen.slots[$0.id] == nil }
+        if !newcomers.isEmpty, let last = groups.popLast() {
+            groups.append(SessionGroup(title: last.title, sessions: last.sessions + newcomers))
+        }
+        return groups
     }
 
     /// Recent sessions not already live. Unexpanded it returns one past the limit, which is how the
@@ -422,16 +438,6 @@ struct IslandView: View {
             .onPreferenceChange(NativeRegionsKey.self) { ui.nativeRegions = $0 }
             .onChange(of: IslandReport(size: frame, mode: mode), initial: true) {
                 ui.onFrame?(frame, mode)
-            }
-            .onChange(of: ui.hovering) { _, hovering in
-                if hovering, mode == .expanded {
-                    ui.frozen = FrozenOrder(Metrics.groups(store.ordered))
-                } else if !hovering {
-                    withAnimation(Motion.reorder) { ui.frozen = nil }
-                }
-            }
-            .onChange(of: mode) { _, new in
-                ui.frozen = new == .expanded && ui.hovering ? FrozenOrder(Metrics.groups(store.ordered)) : nil
             }
     }
 
@@ -702,12 +708,79 @@ struct RowLabels {
     let titles: [String: String]
     let metas: [String: SessionLabels.Meta]
     let disambiguated: Set<String>
+    /// id -> `started 11:02` or `id 3f9a`, for a row that shares its folder with another and has no
+    /// branch of its own to tell them apart. The row draws it last in its meta, after any branch.
+    let tags: [String: String]
 
-    init(_ sessions: [AgentSession]) {
+    /// How `started 11:02` is written. Snapshots pin both so a committed render does not depend on the Mac.
+    nonisolated(unsafe) static var clockTimeZone = TimeZone.current
+    nonisolated(unsafe) static var clockLocale = Locale.current
+
+    init(_ sessions: [AgentSession], timeZone: TimeZone = RowLabels.clockTimeZone, locale: Locale = RowLabels.clockLocale) {
         let resolvedTitles = SessionLabels.titles(sessions)
         titles = resolvedTitles
-        metas = SessionLabels.meta(sessions)
+        let resolvedMetas = SessionLabels.meta(sessions)
+        metas = resolvedMetas
         disambiguated = Set(sessions.filter { resolvedTitles[$0.id] != nil && resolvedTitles[$0.id] != $0.displayTitle }.map(\.id))
+        tags = Self.tags(sessions, metas: resolvedMetas, timeZone: timeZone, locale: locale)
+    }
+
+    /// What a row draws after its branch, in the pull request's place: the pull request, then the tag.
+    /// The pull request label is never cut, so the tag survives a long branch.
+    func trailing(_ id: String) -> String? {
+        let m = metas[id]
+        guard let tag = tags[id] else { return m?.pullRequest }
+        if let pr = m?.pullRequest { return "\(pr) · \(tag)" }
+        return m?.branch != nil ? "· \(tag)" : tag
+    }
+
+    private static func folder(_ s: AgentSession) -> String {
+        var path = s.checkout.flatMap { $0.isLinked ? $0.path : nil } ?? s.cwd
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
+
+    /// Two rows in one folder always differ by something visible: a branch when each has its own,
+    /// else the time the session started, else a short id (two starts in the same minute).
+    private static func tags(_ sessions: [AgentSession], metas: [String: SessionLabels.Meta],
+                             timeZone: TimeZone, locale: Locale) -> [String: String] {
+        var result: [String: String] = [:]
+        for group in Dictionary(grouping: sessions.filter { !folder($0).isEmpty }, by: folder).values where group.count > 1 {
+            let branchCounts = Dictionary(grouping: group.compactMap { metas[$0.id]?.branch }, by: { $0 }).mapValues(\.count)
+            let needing = group.filter { s in metas[s.id]?.branch.map { branchCounts[$0] == 1 } != true }
+            guard !needing.isEmpty else { continue }
+            let format = DateFormatter()
+            format.locale = locale
+            format.timeZone = timeZone
+            format.dateFormat = DateFormatter.dateFormat(fromTemplate: "jmm", options: 0, locale: locale)
+            let times = Dictionary(uniqueKeysWithValues: needing.map {
+                ($0.id, $0.startedAt == .distantPast ? nil : format.string(from: $0.startedAt))
+            })
+            let timeCounts = Dictionary(grouping: times.values.compactMap { $0 }, by: { $0 }).mapValues(\.count)
+            for s in needing {
+                if let time = times[s.id] ?? nil, timeCounts[time] == 1 {
+                    result[s.id] = "started \(time)"
+                } else {
+                    result[s.id] = "id \(idSuffix(s, in: group))"
+                }
+            }
+        }
+        return result
+    }
+
+    /// The longest an id tag gets, so a row's label stays short.
+    static let idTagLimit = 6
+
+    /// Four characters of the id, longer (to `idTagLimit`) only until the folder's other sessions differ.
+    /// A UUIDv7 (a Codex thread) starts with its creation time, which siblings made together share, so
+    /// its tag is the end of the id; any other id is told by its start.
+    static func idSuffix(_ s: AgentSession, in group: [AgentSession]) -> String {
+        let fromEnd = CodexTerminals.creationTime(ofThread: s.id.lowercased()) != nil
+        func tag(_ id: String, _ n: Int) -> Substring { fromEnd ? id.suffix(n) : id.prefix(n) }
+        var n = 4
+        let others = group.filter { $0.id != s.id }
+        while n < min(s.id.count, idTagLimit), others.contains(where: { tag($0.id, n) == tag(s.id, n) }) { n += 1 }
+        return String(tag(s.id, n))
     }
 }
 
@@ -737,7 +810,7 @@ enum RowMeasure {
         let m = labels.metas[s.id]
         return RowText.metaPlan(
             title: labels.titles[s.id] ?? "New session", harness: s.harnessLabel, model: s.modelLabel,
-            folder: m?.folder, branch: m?.branch, pullRequest: m?.pullRequest,
+            folder: m?.folder, branch: m?.branch, pullRequest: labels.trailing(s.id),
             keepsFolder: m?.distinguishesFolder == true, compactFolder: m?.compactFolder,
             width: peek ? Metrics.peekTextColumn : Metrics.textColumn,
             measureTitle: title, measureMeta: meta)
@@ -1070,7 +1143,7 @@ struct SessionRow: View {
         let plan = RowMeasure.plan(s, labels: labels, peek: inPeek, frozen: ui.frozen)
         let fullTitle = labels.titles[s.id] ?? "New session"
         let meta = labels.metas[s.id]
-        let keepsEnd = meta?.branch != nil || meta?.pullRequest != nil
+        let keepsEnd = meta?.branch != nil || labels.trailing(s.id) != nil
         let metadata = MetaText(text: plan.text, fullFolder: plan.fullFolder, fullBranch: plan.fullBranch,
                                 spokenText: plan.spokenText, keepsEnd: keepsEnd)
         HStack(alignment: .top, spacing: 12) {

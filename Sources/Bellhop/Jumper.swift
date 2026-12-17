@@ -60,6 +60,12 @@ struct JumpIO {
         = { _, completion in completion(.unjudged) }
     var findCodexByProof: (_ threadID: String, _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void
         = { _, completion in completion(.missing) }
+    /// The same two lookups with what the store knows about the thread (`CodexTerminals.JumpHints`).
+    /// Unset, the plain ones above answer, so a caller or test with no store is unchanged.
+    var findLiveCodexHinted: ((_ session: AgentSession, _ hints: CodexTerminals.JumpHints,
+                               _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void)?
+    var findCodexByProofHinted: ((_ threadID: String, _ hints: CodexTerminals.JumpHints,
+                                  _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) -> Void)?
     /// Where the route taken is recorded.
     var trace: (_ message: String) -> Void = { JumpLog.notice($0) }
 
@@ -108,8 +114,30 @@ struct JumpIO {
                 let found = CodexTerminals.proofMatch(threadID: id)
                 DispatchQueue.main.async { completion(found) }
             }
+        },
+        findLiveCodexHinted: { session, hints, completion in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = CodexTerminals.jumpMatch(for: session, hints: hints)
+                DispatchQueue.main.async { completion(found) }
+            }
+        },
+        findCodexByProofHinted: { id, hints, completion in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = CodexTerminals.proofMatch(threadID: id, hints: hints)
+                DispatchQueue.main.async { completion(found) }
+            }
         }
     )
+
+    func lookUpLiveCodex(_ session: AgentSession, hints: CodexTerminals.JumpHints,
+                         _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) {
+        if let findLiveCodexHinted { findLiveCodexHinted(session, hints, completion) } else { findLiveCodex(session, completion) }
+    }
+
+    func lookUpCodexProof(_ id: String, hints: CodexTerminals.JumpHints,
+                          _ completion: @escaping (CodexTerminals.JumpMatch) -> Void) {
+        if let findCodexByProofHinted { findCodexByProofHinted(id, hints, completion) } else { findCodexByProof(id, completion) }
+    }
 }
 
 enum JumpIssue: Equatable {
@@ -170,7 +198,7 @@ enum Jumper {
 
     // MARK: Jump
 
-    static func jump(to s: AgentSession, io: JumpIO = .live,
+    static func jump(to s: AgentSession, hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(), io: JumpIO = .live,
                      completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard s.agent == CodexHistory.agent, s.origin != .vscode else {
             jumpToApp(s, io: io, completion: completion)
@@ -179,7 +207,7 @@ enum Jumper {
         // The hook envelope of a Codex session describes the app-server daemon, not the TUI, so
         // the TUI is looked up first; the envelope is only a fallback.
         io.trace("jump session=\(s.id) agent=codex origin=\(s.origin): looking for its TUI")
-        io.findLiveCodex(s) { match in
+        io.lookUpLiveCodex(s, hints: hints) { match in
             switch match {
             case .found(let found, let evidence):
                 io.trace("jump session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty) bundle=\(found.bundle ?? "none") match=\(evidence.rawValue)")
@@ -206,12 +234,13 @@ enum Jumper {
     /// The Resume action of the "terminal is closed" notice. The lookup runs again first: a TUI that
     /// has appeared since is focused, because resuming would start a second one on the same thread.
     /// Several candidate TUIs cannot be told apart, so nothing is resumed: the caller is told to say so.
-    static func resumeClosed(_ s: AgentSession, io: JumpIO = .live, completion: @escaping (JumpIssue?) -> Void = { _ in }) {
+    static func resumeClosed(_ s: AgentSession, hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(),
+                             io: JumpIO = .live, completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard validID(s.id) else {
             io.log("not resuming a session with a bad id")
             return completion(.codexTabNotFound)
         }
-        io.findLiveCodex(s) { match in
+        io.lookUpLiveCodex(s, hints: hints) { match in
             switch match {
             case .found(let found, _):
                 io.trace("resume session=\(s.id): route=codex-tui pid=\(found.pid) tty=\(found.tty)")
@@ -299,6 +328,13 @@ enum Jumper {
         switch bundle {
         case "com.apple.Terminal", "com.googlecode.iterm2":
             guard !inTmux, let tty else {
+                // A Claude session with no terminal is headless (`claude -p` from a tool): no Terminal tab
+                // holds it, and bringing Terminal forward would show whichever tab is in front as if it were this one.
+                if !inTmux, bundle == terminalBundle, s.agent != CodexHistory.agent, !s.hasTerminal {
+                    io.trace("jump session=\(s.id): route=terminal-no-tty, no tab to select")
+                    completion(.tabUnavailable)
+                    return
+                }
                 // No tty to select a tab by: the app is all there is to focus.
                 fallback(completion)
                 return
@@ -401,7 +437,7 @@ enum Jumper {
     /// the thread began: the VS Code extension for a VS Code thread, `codex resume` in Terminal
     /// for a CLI one. With no recorded origin it resumes in Terminal whenever a codex binary is
     /// found, and uses `vscode://` only when there is none and something handles it.
-    static func resume(_ h: HistoryEntry, io: JumpIO = .live,
+    static func resume(_ h: HistoryEntry, hints: CodexTerminals.JumpHints = CodexTerminals.JumpHints(), io: JumpIO = .live,
                        completion: @escaping (JumpIssue?) -> Void = { _ in }) {
         guard validID(h.id) else {
             io.log("not resuming a session with a bad id")
@@ -410,7 +446,7 @@ enum Jumper {
         if h.agent == CodexHistory.agent, h.origin != .vscode {
             // A thread that is still open in a terminal is focused, not resumed a second time, but only
             // on exact proof that a TUI holds it: a closed thread must never focus an unrelated TUI.
-            io.findCodexByProof(h.id) { match in
+            io.lookUpCodexProof(h.id, hints: hints) { match in
                 switch match {
                 case .missing:
                     io.trace("resume session=\(h.id): no TUI holds this thread, resuming")

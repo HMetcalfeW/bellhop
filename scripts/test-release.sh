@@ -437,6 +437,10 @@ for key in NSDocumentsFolderUsageDescription NSDesktopFolderUsageDescription NSD
 done
 [ "$(plutil -extract 'com\.apple\.security\.automation\.apple-events' raw -expect bool Resources/Release.entitlements)" = true ] ||
   fail 'Apple Events entitlement missing'
+# A Developer ID build has a Team ID, so library validation stays on; only local builds drop it.
+if grep -Fq 'disable-library-validation' Resources/Release.entitlements; then
+  fail 'Release.entitlements must not disable library validation'
+fi
 
 developer_id='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TESTTEAM01"'
 sf=STAGE/Bellhop.app/Contents/Frameworks/Sparkle.framework

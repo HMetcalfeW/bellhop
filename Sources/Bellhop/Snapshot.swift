@@ -24,7 +24,10 @@ enum Snapshot {
             let longTitles = demoLongTitleStore()
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
+            let sameFolder = demoSameFolderStore()
             let smart = demoSmartStore()
+            RowLabels.clockTimeZone = TimeZone(identifier: "UTC")!
+            RowLabels.clockLocale = Locale(identifier: "en_US")
             let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
             struct Shot {
                 var name: String
@@ -53,6 +56,7 @@ enum Snapshot {
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
                 Shot(name: "3-expanded-distinct-folder-paths", store: demoMatchingFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-long-folder-paths", store: demoLongFolders(), history: noHistory, mode: .expanded),
+                Shot(name: "3-expanded-same-folder", store: sameFolder, history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
@@ -66,6 +70,7 @@ enum Snapshot {
                 Shot(name: "7-expanded-background-work", store: demoBackgroundWork(), history: noHistory, mode: .expanded),
                 Shot(name: "10-expanded-long-title", store: longTitles, history: longHistory, mode: .expanded, historyOpen: true),
                 Shot(name: "11-peek-long-title", store: longTitles, history: noHistory, mode: .peek, peek: "l1"),
+                Shot(name: "11-peek-same-folder-long-title", store: sameFolder, history: noHistory, mode: .peek, peek: "f3"),
                 Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
                      recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
@@ -358,6 +363,30 @@ enum Snapshot {
         return store
     }
 
+    /// Four sessions in one folder with no branch to tell them apart: two that started minutes apart
+    /// (their start times show) and two long-titled ones that started in the same minute (a short id
+    /// shows). The times are fixed, so the render does not change from day to day.
+    static func demoSameFolderStore() -> SessionStore {
+        let store = inlineStore()
+        let cwd = demoRoot.appendingPathComponent("api").path
+        let base = 1_800_000_000.0  // 08:00 UTC
+        func send(_ id: String, _ event: [String: Any], at ts: Double, tty: String) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = cwd
+            store.ingest(["ts": base + ts, "tty": tty, "event": ev, "env": demoEnv], replay: true)
+        }
+        send("f1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix the parser",
+                    "model": "claude-sonnet-5-5"], at: 120, tty: "ttys001")
+        send("f2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Add retries to the sync job",
+                    "model": "claude-sonnet-5-5"], at: 2400, tty: "ttys002")
+        send("f3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": longTitle,
+                    "model": "claude-opus-5-5"], at: 3600, tty: "ttys003")
+        send("f4", ["hook_event_name": "SessionStart", "source": "startup", "session_title": longTitle + " in the web app",
+                    "model": "claude-opus-5-5"], at: 3630, tty: "ttys004")
+        return store
+    }
+
     /// Background work after the turn ended: a subagent's own test run and a main-thread CI watch hold
     /// their rows at working; a main-thread dev server held for `AgentSession.mainShellHold` and then
     /// only lists its command.
@@ -643,10 +672,32 @@ extension Snapshot {
         for shot in PhoneSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
+        for shot in AgentsDemoState.allCases {
+            writeSettingsShot(agentsModel(shot), hover: nil, to: out.appendingPathComponent("\(shot.fileName).png"))
+        }
         for shot in SmartSettingsDemoState.allCases {
             writeSettingsShot(shot.makeModel(), hover: shot.hover, to: out.appendingPathComponent("\(shot.fileName).png"))
         }
         write(SettingsKitSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("settings-kit.png"))
+    }
+
+    /// How far down a shot's Agents list is drawn: a snapshot cannot scroll. `.end` is drawn from its end.
+    private static func agentsOffset(_ shot: AgentsDemoState) -> CGFloat {
+        switch shot {
+        case .noPrompt: 250      // Permissions, under the model and context groups
+        case .longProfile: 250   // the long permission profile name, in the same group
+        case .managed: 640       // Web search, under TOOLS
+        default: 0
+        }
+    }
+
+    /// An Agents shot: the page, or the root for the one that shows its warning.
+    @MainActor private static func agentsModel(_ shot: AgentsDemoState) -> SettingsModel {
+        let model = SettingsModel.demo(
+            route: shot.route.map(SettingsRoute.agents) ?? .root, agents: AgentsSettingsModel.demo(shot),
+            agentsScroll: AgentsSnapshotScroll(toEnd: shot.scrollsToEnd, offset: agentsOffset(shot)))
+        model.updateSystem { $0 = .healthy }
+        return model
     }
 
     /// One settings page in the island's surface at its own height, over the fake menu bar.

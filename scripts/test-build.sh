@@ -21,7 +21,18 @@ mkdir -p "$sparkle/XPCServices/Installer.xpc" "$sparkle/XPCServices/Downloader.x
 : > "$sparkle/Sparkle"
 : > "$sparkle/Autoupdate"
 ln -s B "$dir/bin/Sparkle.framework/Versions/Current"
-: > "$dir/bin/Bellhop"
+# The fake app binary logs how it was run, including the --snapshot directory it was given, which
+# must exist while it runs. FAKE_LAUNCH_FAILS=1 makes it die as dyld does when
+# library validation rejects a framework.
+cat > "$dir/bin/Bellhop" <<'STUB'
+#!/bin/bash
+echo "launch $*" >> "$FAKE_DIR/calls.log"
+[ "${1:-}" = --snapshot ] && [ $# -eq 2 ] && [ -d "$2" ] || { echo "fake Bellhop: unexpected: $*" >&2; exit 2; }
+if [ -n "${FAKE_LAUNCH_FAILS:-}" ]; then
+  echo "dyld: Library not loaded: @rpath/Sparkle.framework/Versions/B/Sparkle (different Team IDs)" >&2
+  exit 134
+fi
+STUB
 : > "$dir/bin/bellhop-hook"
 chmod +x "$dir/bin/Bellhop" "$dir/bin/bellhop-hook"
 
@@ -95,6 +106,7 @@ if [ -n "$ent" ]; then
   grep -q 'com.apple.security.automation.apple-events' "$ent" 2>/dev/null ||
     { echo "fake codesign: bad entitlements $ent" >&2; exit 1; }
 fi
+[ -z "$ent" ] || cp "$ent" "$FAKE_DIR/signed-with-${id#dev.bellhop.}.entitlements"
 echo "codesign sign=$sign id=$id options=$opts entitlements=$ent${keep:+ preserve=$keep} target=$target" >> "$FAKE_DIR/calls.log"
 [ -z "${FAKE_CODESIGN_FAILS:-}" ] || [ "${FAKE_CODESIGN_FAILS}" != "${id#dev.bellhop.}" ] || { echo "fake codesign: signing failed" >&2; exit 1; }
 STUB
@@ -117,8 +129,12 @@ chmod +x "$proj/scripts/relaunch.sh"
 export FAKE_DIR="$dir"
 # A temp HOME and keychain path keep the owner's ~/Applications and signing keychain out of reach.
 export HOME="$dir/home"
+# The launch check's snapshot directory must be created here (the build's TMPDIR) and removed
+# again, so the tests can tell a leak from a clean-up.
+mkdir -p "$dir/tmp"
+export TMPDIR="$dir/tmp"
 export BELLHOP_SIGN_KEYCHAIN="$dir/no-such.keychain-db"
-unset FAKE_IDENTITY FAKE_CODESIGN_FAILS
+unset FAKE_IDENTITY FAKE_CODESIGN_FAILS FAKE_LAUNCH_FAILS
 
 fail=0
 out=""
@@ -126,7 +142,7 @@ code=0
 
 # build ARGS... : fresh state, runs the copied build.sh in the throwaway project with fakes first on PATH.
 build() {
-  rm -rf "$dir/calls.log" "$proj/build" "$dir/home/Applications"
+  rm -rf "$dir/calls.log" "$proj/build" "$dir/home/Applications" "$dir"/signed-with-*.entitlements
   : > "$dir/calls.log"
   code=0
   out="$(cd "$proj" && PATH="$fakes:$PATH" scripts/build.sh "$@" 2>&1)" || code=$?
@@ -156,7 +172,8 @@ ordered() {
 }
 
 # With the stable identity: every signature carries the hardened runtime, and Sparkle's parts are
-# signed with the same identity first, inside out, so library validation loads the framework.
+# signed with the app's identity first, inside out, as scripts/release.sh does. The app's dev
+# entitlements, not the matching identity, are what let it load them.
 SP="build/Bellhop.app/Contents/Frameworks/Sparkle.framework"
 FAKE_IDENTITY=1 build
 check "build with the identity succeeds" test "$code" -eq 0
@@ -186,7 +203,15 @@ check "hook carries the hardened runtime" calls_have "id=dev.bellhop.hook option
 check "hook is signed without entitlements" calls_have "id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
 check "app is signed with the identity" calls_have "codesign sign=Bellhop Local Signing id=dev.bellhop.app "
 check "app carries the hardened runtime" calls_have "id=dev.bellhop.app options=runtime "
-check "app carries the release entitlements" calls_have "id=dev.bellhop.app options=runtime entitlements=Resources/Release.entitlements target=build/Bellhop.app"
+check "app carries the dev entitlements" calls_have "id=dev.bellhop.app options=runtime entitlements=build/Bellhop.dev.entitlements target=build/Bellhop.app"
+APP_ENT="$dir/signed-with-app.entitlements"
+ent_bool() { plutil -extract "$1" raw -expect bool "$APP_ENT" 2>/dev/null; }
+check "the app entitlements keep Apple Events" test "$(ent_bool 'com\.apple\.security\.automation\.apple-events')" = true
+check "the app entitlements disable library validation" test "$(ent_bool 'com\.apple\.security\.cs\.disable-library-validation')" = true
+check "the app entitlements hold exactly those two keys" test "$(plutil -convert json -o - "$APP_ENT" | python3 -c 'import json,sys; print(",".join(sorted(json.load(sys.stdin))))')" = "com.apple.security.automation.apple-events,com.apple.security.cs.disable-library-validation"
+check "only the app is signed with entitlements" test "$(grep -c ' entitlements=[^ ]' "$dir/calls.log")" -eq 1
+check "the source release entitlements are untouched" test "$(plutil -convert json -o - "$SRC/Resources/Release.entitlements")" = '{"com.apple.security.automation.apple-events":true}'
+check "the source release entitlements do not disable library validation" test "$(grep -c disable-library-validation "$SRC/Resources/Release.entitlements")" -eq 0
 check "the hook is signed before the app" ordered 'id=dev.bellhop.hook' 'id=dev.bellhop.app'
 check "the app is assembled before signing" test -x "$proj/build/Bellhop.app/Contents/MacOS/bellhop-hook"
 check "a plain build does not relaunch" calls_lack "relaunch"
@@ -199,10 +224,44 @@ check "build without the identity succeeds" test "$code" -eq 0
 check "build says it is signing ad hoc" has "Signing ad-hoc"
 check "no identity name is used" calls_lack "Bellhop Local Signing"
 check "hook is signed ad hoc" calls_have "codesign sign=- id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
-check "app is signed ad hoc with the runtime and entitlements" calls_have "codesign sign=- id=dev.bellhop.app options=runtime entitlements=Resources/Release.entitlements target=build/Bellhop.app"
+check "app is signed ad hoc with the runtime and the dev entitlements" calls_have "codesign sign=- id=dev.bellhop.app options=runtime entitlements=build/Bellhop.dev.entitlements target=build/Bellhop.app"
+check "the ad hoc app disables library validation" test "$(ent_bool 'com\.apple\.security\.cs\.disable-library-validation')" = true
 check "ad hoc signs the hook before the app" ordered 'id=dev.bellhop.hook' 'id=dev.bellhop.app'
 check "ad hoc signs Sparkle's parts ad hoc too" calls_have "codesign sign=- id= options=runtime entitlements= target=$SP/Versions/B/Autoupdate"
 check "ad hoc build signs five Sparkle parts, the hook and the app" test "$(codesigns)" -eq 7
+
+# The launch check runs only for install: the signed bundle's own binary as --snapshot into a temp
+# dir under TMPDIR, after every signature and before the running app is stopped. A plain build never
+# launches. A bundle that dyld rejects fails the install before anything is stopped or replaced.
+# launched_dir: the --snapshot directory the fake app was given, or nothing.
+launched_dir() { sed -n 's/^launch --snapshot //p' "$dir/calls.log" | head -1; }
+FAKE_IDENTITY=1 build
+check "a plain build succeeds" test "$code" -eq 0
+check "a plain build does not launch the app" calls_lack "launch "
+check "a plain build creates no launch-check dir" test -z "$(ls -A "$dir/tmp")"
+FAKE_IDENTITY=1 FAKE_LAUNCH_FAILS=1 build
+check "a plain build is not failed by a launch it never makes" test "$code" -eq 0
+FAKE_IDENTITY=1 build install
+check "install succeeds with a passing launch check" test "$code" -eq 0
+check "install runs the built binary in snapshot mode" calls_have "launch --snapshot "
+check "the launch check runs once" test "$(grep -c '^launch ' "$dir/calls.log")" -eq 1
+check "the launch check runs after the app is signed" ordered 'id=dev.bellhop.app' 'launch --snapshot'
+check "the launch check runs before the running app is stopped" ordered 'launch --snapshot' 'relaunch stop'
+check "the launch check runs before the bundle is copied" ordered 'launch --snapshot' 'ditto build/Bellhop.app'
+check "the launch check renders into a dir under the build's TMPDIR" test "$(dirname "$(launched_dir)")" = "$dir/tmp"
+check "the launch check dir is removed after the build" test -n "$(launched_dir)" -a ! -e "$(launched_dir)"
+check "no launch-check dir is left in TMPDIR" test -z "$(ls -A "$dir/tmp")"
+FAKE_IDENTITY=1 FAKE_LAUNCH_FAILS=1 build install
+check "a failing launch fails the install" test "$code" -ne 0
+check "a failing launch shows the loader error" has "different Team IDs"
+check "a failing launch says the bundle does not launch" has "does not launch"
+check "a failing launch is not reported as built" lacks "Built "
+check "a failing launch does not stop the running app" calls_lack "relaunch"
+check "a failing launch does not copy the bundle" calls_lack "ditto build/Bellhop.app"
+check "a failing launch does not install" test ! -e "$dir/home/Applications"
+check "a failing launch still signed everything first" test "$(codesigns)" -eq 7
+check "a failing launch removes its dir" test -n "$(launched_dir)" -a ! -e "$(launched_dir)"
+check "a failing launch leaves nothing in TMPDIR" test -z "$(ls -A "$dir/tmp")"
 
 # A failing codesign fails the build, and nothing is reported as built or installed.
 FAKE_IDENTITY=1 FAKE_CODESIGN_FAILS=app build install
@@ -210,6 +269,7 @@ check "a failing app signature fails the build" test "$code" -ne 0
 check "a failing app signature is not reported as built" lacks "Built "
 check "a failing app signature does not relaunch" calls_lack "relaunch"
 check "a failing app signature does not install" test ! -e "$dir/home/Applications"
+check "a failing app signature skips the launch check" calls_lack "launch "
 FAKE_CODESIGN_FAILS=hook build
 check "a failing hook signature fails the build" test "$code" -ne 0
 check "a failing hook signature stops before the app is signed" test "$(codesigns)" -eq 6
