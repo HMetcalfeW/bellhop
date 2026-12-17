@@ -2,6 +2,9 @@ import Foundation
 import Testing
 @testable import Bellhop
 
+/// Built at run time so no scanner mistakes this file for one that holds a credential.
+private func fakeKey() -> String { "sk-ant-" + String(repeating: "Zx9_", count: 8) }
+
 @Suite struct ReducerTests {
     @Test func promptToolStopEndsInYourTurn() {
         var s = session()
@@ -35,6 +38,86 @@ import Testing
         s.apply("UserPromptSubmit", ["prompt": "again"], at: at(2))
         s.apply("Stop", [:], at: at(3))
         #expect(s.lastMessage == "first")
+    }
+
+    @Test func aMainThreadPromptCountsItsTimeAndWhetherItHeldASecret() {
+        var s = session()
+        #expect(s.userPromptSerial == 0 && s.lastPromptAt == nil && !s.lastPromptHadSecret)
+        s.apply("UserPromptSubmit", ["prompt": "fix the build"], at: at(1))
+        #expect(s.userPromptSerial == 1 && s.lastPromptAt == at(1) && !s.lastPromptHadSecret)
+        s.apply("UserPromptSubmit", ["prompt": "use \(fakeKey()) to call it"], at: at(2))
+        #expect(s.userPromptSerial == 2 && s.lastPromptAt == at(2) && s.lastPromptHadSecret)
+        // The flag describes the newest prompt only.
+        s.apply("UserPromptSubmit", ["prompt": "thanks"], at: at(3))
+        #expect(s.userPromptSerial == 3 && !s.lastPromptHadSecret)
+    }
+
+    @Test func aSecretIsJudgedOnTheWholePromptNotOnWhatCleanKept() {
+        var s = session()
+        s.apply("UserPromptSubmit", ["prompt": String(repeating: "word ", count: 200) + "use \(fakeKey())"], at: at(1))
+        #expect(s.lastPrompt?.contains("sk-ant") == false, "the stored prompt is cut at 600 characters")
+        #expect(s.lastPromptHadSecret)
+    }
+
+    @Test func aPromptWithNoTextStillCountsAndStartsTheTurn() {
+        var s = session()
+        s.apply("UserPromptSubmit", [:], at: at(1))
+        #expect(s.phase == .working && s.userPromptSerial == 1)
+        #expect(s.lastPrompt == nil && !s.lastPromptHadSecret)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aWholeRelayedPromptStartsTheTurnWithoutCountingAsAPrompt(form: RelayedForm) {
+        var s = session()
+        s.apply("UserPromptSubmit", ["prompt": form.message("do the thing")], at: at(1))
+        #expect(s.phase == .working)
+        #expect(s.userPromptSerial == 0 && s.lastPromptAt == nil && !s.lastPromptHadSecret)
+        #expect(s.lastPrompt == nil && s.firstPrompt == nil)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aSecretInARelayedPromptIsFlaggedThoughThePromptCountsForNothing(form: RelayedForm) {
+        var s = session()
+        s.apply("UserPromptSubmit", ["prompt": "fix the build"], at: at(1))
+        s.apply("UserPromptSubmit", ["prompt": form.message("use \(fakeKey()) to call it")], at: at(2))
+        #expect(s.lastPromptHadSecret)
+        #expect(s.userPromptSerial == 1 && s.lastPromptAt == at(1) && s.lastPrompt == "fix the build")
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aSecretInTheRelayedPartOfAMixedPromptIsFlaggedAndNeverStored(form: RelayedForm) {
+        var s = session()
+        s.apply("UserPromptSubmit", ["prompt": "please merge it\n" + form.message("the token is \(fakeKey())")], at: at(1))
+        #expect(s.lastPromptHadSecret)
+        #expect(s.userPromptSerial == 1 && s.lastPrompt == "please merge it" && s.firstPrompt == "please merge it")
+    }
+
+    @Test func aRelayedPromptWithNoSecretClearsTheFlagOfTheOneBefore() {
+        var s = session()
+        s.apply("UserPromptSubmit", ["prompt": "use \(fakeKey()) to call it"], at: at(1))
+        #expect(s.lastPromptHadSecret)
+        s.apply("UserPromptSubmit", ["prompt": RelayedForm.agentMessage.message("all clear, carry on")], at: at(2))
+        #expect(!s.lastPromptHadSecret)
+        #expect(s.userPromptSerial == 1 && s.lastPromptAt == at(1))
+    }
+
+    @Test func aClassifierRunSessionStoresNoPromptAndNoSerial() {
+        var s = session()
+        s.classifierRun = true
+        s.apply("UserPromptSubmit", ["prompt": "judge this title"], at: at(1))
+        #expect(s.phase == .working)
+        #expect(s.userPromptSerial == 0 && s.lastPromptAt == nil && s.lastPrompt == nil && s.firstPrompt == nil)
+        s.apply("UserPromptSubmit", ["prompt": "use \(fakeKey()) to judge it"], at: at(2))
+        #expect(!s.lastPromptHadSecret)
+    }
+
+    @Test func aWorkersPromptAndASubagentsPromptCountForNothing() {
+        var s = codexSession()
+        s.apply("UserPromptSubmit", ["prompt": "the user's prompt", "transcript_path": codexMainThread], at: at(1))
+        #expect(s.userPromptSerial == 1 && s.lastPrompt == "the user's prompt")
+        s.apply("UserPromptSubmit", ["prompt": "a worker's task", "transcript_path": codexWorkerThread], at: at(2))
+        s.apply("UserPromptSubmit", ["prompt": "a subagent's task", "agent_id": "child"], at: at(3))
+        #expect(s.userPromptSerial == 1 && s.lastPrompt == "the user's prompt" && s.lastPromptAt == at(1))
     }
 
     @Test func askUserQuestionThenPostToolUse() {

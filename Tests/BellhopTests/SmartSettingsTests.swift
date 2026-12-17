@@ -466,14 +466,23 @@ struct SmartSettingsCopyTests {
     }
 
     @Test func whatGetsSentListsTheLastMessageAndWhatNeverLeaves() {
-        #expect(SmartCopy.sent.map(\.title) == ["Your first prompt", "Your latest prompt", "An agent's question and its choices",
-                                                "The agent's last message when it stops"])
-        #expect(SmartCopy.sent.map(\.detail) == ["up to 600 characters", "up to 300 characters", "up to 1,200 characters", "up to 1,200 characters"])
-        #expect(SmartCopy.neverSent.map(\.title) == ["Tool output, files, commands and plans", "Text that looks like a secret",
-                                                     "Protected paths (.env, .ssh, keys)"])
+        #expect(SmartCopy.sent.map(\.title) == ["Your first prompt, to name a Codex session", "Your latest prompt, to rename one",
+                                                "An agent's question and its choices", "The agent's last message when it stops"])
+        #expect(SmartCopy.sent.map(\.detail) == ["up to 600 characters", "up to 300", "up to 1,200 characters",
+                                                 "up to 1,200, code blocks removed"])
+        #expect(SmartCopy.neverSent.map(\.title) == ["Tool output, files, plans, and code blocks in the agent's messages",
+                                                     "Text that looks like a secret", "Protected paths (.env, .ssh, keys)"])
+        #expect(SmartCopy.neverSent[0].detail.isEmpty)
         #expect(SmartCopy.neverSent[1].detail == "the request is skipped")
         #expect(SmartCopy.neverSent[2].detail == "replaced with [path]")
         #expect(SmartCopy.sentFooter.contains("api.anthropic.com"))
+    }
+
+    @Test func whatGetsSentSaysThatCodeInPromptsAndInlineCodeCanBeSent() {
+        #expect(SmartCopy.sentFooter.hasPrefix("Code in your prompts, and inline code in the agent's messages, can be sent."))
+        #expect(SmartCopy.sentFooter.contains("Custom Command: given to the program you chose, on this Mac."))
+        // The service still summarises questions, so the provider footer keeps naming them.
+        #expect(SmartCopy.providerFooter.contains("sums up what agents ask"))
     }
 
     @Test func noStringOnAnyPageCanHoldTheKeyOrMoreThanItsHint() {
