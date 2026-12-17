@@ -90,9 +90,9 @@ enum ApprovalPolicy {
     /// the path names nothing a tool could create; a loop or a denied lookup hides where it leads),
     /// a missing `.` or `..` (what it steps out of is unknown), or a dangling link whose target has
     /// a `.` or `..` name or a trailing slash (a link's `..` is its target's parent, not the text's,
-    /// and a trailing slash needs a directory).
+    /// and a trailing slash needs a directory), or a NUL in the path.
     static func realPath(_ path: String, depth: Int = 0) -> String? {
-        guard depth < 16 else { return nil }
+        guard depth < 16, !path.containsNUL else { return nil }
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         if realpath(path, &buffer) != nil {
             // realpath(3) drops `.` and `..` by text, so a link to `file.txt/.` comes back as
@@ -123,7 +123,7 @@ enum ApprovalPolicy {
     /// directory must be one: `realPath` settles a missing name too, for targets a tool will create.
     static let isExistingDirectory: (String) -> Bool = { path in
         var info = stat()
-        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+        return !path.containsNUL && stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
     }
 
     /// True when both paths, links followed, are one file on one device.
@@ -273,10 +273,12 @@ struct ProjectPaths {
     /// plainly, and `..` below a missing name, a file or a link lands somewhere the text does not
     /// say), cannot be resolved, is not an existing directory as written and as resolved, or is the
     /// home directory, any ancestor of it (`/`, `/Users`), or a direct child of home. Nil too when
-    /// home cannot be resolved, since its protected locations could not be placed.
+    /// home cannot be resolved, since its protected locations could not be placed, and when either
+    /// holds a NUL.
     init?(cwd: String, home: String, resolve: @escaping (String) -> String?, isDirectory: (String) -> Bool) {
+        guard !cwd.containsNUL, !home.containsNUL else { return nil }
         let cwdNames = ProjectPaths.components(of: cwd)
-        guard cwd.scalarStarts(with: "/"), !cwdNames.contains(where: ProjectPaths.isDotName),
+        guard cwd.scalarStarts(with: "/"), !ProjectPaths.hasDotName(cwd),
               let home = ProjectPaths.lexical(home, base: "/", home: home),
               isDirectory(cwd) else { return nil }
         let lexicalRoot = "/" + cwdNames.joined(separator: "/")
@@ -304,15 +306,22 @@ struct ProjectPaths {
         name.unicodeScalars.elementsEqual(".".unicodeScalars) || name.unicodeScalars.elementsEqual("..".unicodeScalars)
     }
 
+    /// True when any name in `path` is `.` or `..`.
+    static func hasDotName(_ path: String) -> Bool {
+        components(of: path).contains(where: isDotName)
+    }
+
     static func parent(of path: String) -> String {
         "/" + components(of: path).dropLast().joined(separator: "/")
     }
 
     /// Makes `raw` absolute against `base` and removes `.` and `..` without touching the disk.
     /// Nil when a `..` steps out of a directory that `canStepOut` rejects: a symlinked directory's
-    /// `..` is its target's parent, somewhere other than the text says.
+    /// `..` is its target's parent, somewhere other than the text says. Nil too when either path
+    /// holds a NUL, before any lookup.
     static func lexical(_ raw: String, base: String, home: String,
                         canStepOut: ((String) -> Bool)? = nil) -> String? {
+        guard !raw.containsNUL, !base.containsNUL else { return nil }
         var text = raw
         if text == "~" || text.scalarStarts(with: "~/") { text = home + String(text.unicodeScalars.dropFirst()) }
         if !text.scalarStarts(with: "/") { text = base + "/" + text }
@@ -474,6 +483,12 @@ extension String {
     func hasScalar(in set: String) -> Bool {
         unicodeScalars.contains { set.unicodeScalars.contains($0) }
     }
+
+    /// A C path call stops at the first NUL, so a path holding one names only its prefix to the
+    /// filesystem while the policy would judge the whole text.
+    var containsNUL: Bool {
+        unicodeScalars.contains("\u{0}")
+    }
 }
 
 enum ProtectedPaths {
@@ -522,7 +537,7 @@ enum ProtectedPaths {
             if spelled.contains(where: variant.scalarContains) { return true }
             // `id_` where a name can start: the beginning, after a separator, a wildcard or a brace.
             let scalars = Array(variant.unicodeScalars)
-            return variant.scalarOffsets(of: "id_").contains { $0 == 0 || "/*?[{,!".unicodeScalars.contains(scalars[$0 - 1]) }
+            return variant.scalarOffsets(of: "id_").contains { $0 == 0 || "/*?[{,".unicodeScalars.contains(scalars[$0 - 1]) }
         }
     }
 
@@ -533,6 +548,7 @@ enum ProtectedPaths {
 
     /// True when a Grep `glob` or Glob `pattern` could select a protected name without spelling it.
     /// A glob is refused when it
+    /// - holds `!` anywhere (`bangRefused`);
     /// - uses `\`, `?` or `[`, or does not brace-expand to at most 64 variants;
     /// - has a segment that starts with `.` and holds `*`, `?`, `[` or `{`, since such a segment
     ///   chooses a hidden name by pattern;
@@ -542,11 +558,18 @@ enum ProtectedPaths {
     ///   recurses and is skipped, so `Sources/**/*.swift` stays eligible; or
     /// - mentions a protected name (`mentions`).
     static func globRefused(_ raw: String) -> Bool {
-        readings(of: raw).contains(where: refusedReading)
+        bangRefused(raw) || readings(of: raw).contains(where: refusedReading)
     }
 
-    /// A pattern as written and as folded. Folding can change what a pattern selects (`[!ſ]` lets
-    /// `s` through, folded `[!s]` does not), so a test refuses when either reading would. Both are
+    /// Engines disagree on what a `!` means and where (negation at the start, after a `/` or inside
+    /// a brace, a class negation, or a literal name), so a search pattern holding one is never
+    /// approved.
+    static func bangRefused(_ glob: String) -> Bool {
+        glob.hasScalar(in: "!")
+    }
+
+    /// A pattern as written and as folded. Folding can change what a pattern selects (`[^ſ]` lets
+    /// `s` through, folded `[^s]` does not), so a test refuses when either reading would. Both are
     /// always kept: `==` on strings treats canonically equivalent spellings as equal, so a precomposed
     /// `.enṽ` would lose the folded reading whose scalars begin `.env`.
     private static func readings(of raw: String) -> [String] {
@@ -566,11 +589,11 @@ enum ProtectedPaths {
         return false
     }
 
-    /// True when a Glob `pattern` names a protected path, or spells one with `\`, `?` or `[`, or
-    /// aims at hidden names with a wildcard dot segment (`.e*`, `.*`). A Glob lists file names only,
-    /// so `**`, `*` and `*.md` pass; `globRefused` is the stricter test for what reads contents.
+    /// True when a Glob `pattern` holds `!`, names a protected path, or spells one with `\`, `?` or
+    /// `[`, or aims at hidden names with a wildcard dot segment (`.e*`, `.*`). A Glob lists file names
+    /// only, so `**`, `*` and `*.md` pass; `globRefused` is the stricter test for what reads contents.
     static func globTargetsProtected(_ raw: String) -> Bool {
-        readings(of: raw).contains(where: targetsProtectedReading)
+        bangRefused(raw) || readings(of: raw).contains(where: targetsProtectedReading)
     }
 
     private static func targetsProtectedReading(_ glob: String) -> Bool {
@@ -586,23 +609,10 @@ enum ProtectedPaths {
         return false
     }
 
-    /// The names of a glob, each without the `!`s it begins with: an engine may read one as
-    /// negation, and the rest of the name then selects as a pattern of its own (`src/!.e*`).
+    /// The names of a glob. `.` and empty segments select nothing, so `./**` and `**/.` are as
+    /// bare as `**`.
     private static func segments(of glob: String) -> [String] {
-        // `.` and empty segments select nothing, so `./**` and `**/.` are as bare as `**`.
-        ProjectPaths.components(of: withoutLeadingBangs(glob)).filter { $0 != "." }
-    }
-
-    /// `text` without any `!` that begins it or follows a `/`, so `!/a/!!b` becomes `/a/b`.
-    static func withoutLeadingBangs(_ text: String) -> String {
-        var out = ""
-        var nameStart = true
-        for scalar in text.unicodeScalars {
-            if nameStart && scalar == "!" { continue }
-            out.unicodeScalars.append(scalar)
-            nameStart = scalar == "/"
-        }
-        return out
+        ProjectPaths.components(of: glob).filter { $0 != "." }
     }
 
     /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance, a brace holds no comma
@@ -746,7 +756,7 @@ struct ToolTarget {
         for key in ["workdir", "cwd"] {
             guard let value = input[key] else { continue }
             guard let dir = value as? String, !dir.isEmpty else { return .failure(.malformed) }
-            guard let named = paths.normalize(dir, base: paths.root), let real = paths.resolve(named),
+            guard plainDirectory(dir), let named = paths.normalize(dir, base: paths.root), let real = paths.resolve(named),
                   real == paths.root else { return .failure(.outsideProject) }
         }
         var targets: [String] = []
@@ -778,6 +788,19 @@ struct ToolTarget {
         return nil
     }
 
+    /// A patch workdir or search path with a `.` or `..` name is refused, as the session folder is:
+    /// `..` below a missing name or a file lands where the text does not say.
+    private static func plainDirectory(_ dir: String) -> Bool {
+        !ProjectPaths.hasDotName(dir)
+    }
+
+    /// A Glob pattern or Grep glob with a NUL is malformed (C calls would read only its prefix),
+    /// and one with a `!` is refused (`ProtectedPaths.bangRefused`).
+    private static func patternRefusal(_ pattern: String) -> IneligibleReason? {
+        if pattern.containsNUL { return .malformed }
+        return ProtectedPaths.bangRefused(pattern) ? .protectedPath : nil
+    }
+
     // MARK: read
 
     private static func read(_ tool: String, _ input: [String: Any], _ paths: ProjectPaths)
@@ -789,6 +812,7 @@ struct ToolTarget {
             }
         }
         guard let pattern = input["pattern"] as? String, !pattern.isEmpty else { return .failure(.malformed) }
+        if tool == "Glob", let reason = patternRefusal(pattern) { return .failure(reason) }
         var extras = ""
         var grepGlob: String?
         if tool == "Grep" {
@@ -796,6 +820,7 @@ struct ToolTarget {
                 guard let value = input[key] else { continue }
                 guard let text = value as? String else { return .failure(.malformed) }
                 if key == "glob" {
+                    if let reason = patternRefusal(text) { return .failure(reason) }
                     // A glob can spell a protected name without writing it: see `globRefused`.
                     if ProtectedPaths.globRefused(text) { return .failure(.protectedPath) }
                     grepGlob = text
@@ -806,6 +831,7 @@ struct ToolTarget {
         var searchPath = paths.root
         if let value = input["path"] {
             guard let text = value as? String else { return .failure(.malformed) }
+            guard plainDirectory(text) else { return .failure(.outsideProject) }
             searchPath = text
         }
         let base: String
@@ -848,28 +874,14 @@ struct ToolTarget {
     }
 
     /// The directory one brace alternative names before its first wildcard, through the same check
-    /// as any path. Engines differ on `!`: ripgrep takes it as negation only as a glob's first
-    /// character and literally everywhere else, inside a brace alternative too, while another engine
-    /// may strip every leading `!` or read one after a `/`. So every reading is checked: the text as
-    /// written, without its first `!`, and without any `!` that begins a name.
+    /// as any path; a pattern with `!` never gets here (`patternRefusal`). A Glob reads an absolute
+    /// or `~/` pattern as written and any other below `base`. A Grep glob (`belowBaseOnly`) only
+    /// filters what ripgrep finds below the search path already checked (it walks `path` alone and
+    /// follows no symlink unless asked), so this is defence in depth: every directory it names is
+    /// checked below `base`, a leading `/` included, and `~` is never expanded.
     private static func directoryProblem(_ variant: String, in base: String, belowBaseOnly: Bool,
                                          _ paths: ProjectPaths) -> IneligibleReason? {
-        let once = variant.scalarStarts(with: "!")
-            ? String(String.UnicodeScalarView(variant.unicodeScalars.dropFirst())) : variant
-        for text in [variant, once, ProtectedPaths.withoutLeadingBangs(variant)] {
-            if let reason = readingProblem(text, in: base, belowBaseOnly: belowBaseOnly, paths) { return reason }
-        }
-        return nil
-    }
-
-    /// One reading of an alternative with its negation removed. A Glob reads an absolute or `~/`
-    /// pattern as written and any other below `base`. A Grep glob (`belowBaseOnly`) only filters
-    /// what ripgrep finds below the search path already checked (it walks `path` alone and follows
-    /// no symlink unless asked), so this is defence in depth: every directory it names is checked
-    /// below `base`, a leading `/` included, and `~` is never expanded.
-    private static func readingProblem(_ reading: String, in base: String, belowBaseOnly: Bool,
-                                       _ paths: ProjectPaths) -> IneligibleReason? {
-        var text = reading
+        var text = variant
         if ProjectPaths.components(of: text).contains("..") { return .outsideProject }
         var anchored = false
         if belowBaseOnly {

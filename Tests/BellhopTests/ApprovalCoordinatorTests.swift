@@ -95,7 +95,7 @@ private final class RidSequence {
         #expect(probe.finishes.isEmpty)
     }
 
-    @Test func thePhoneIsShownTheFolderThePolicyScreenedAndARefusedCwdShowsNone() throws {
+    @Test func thePhoneIsShownTheFolderThePolicyScreenedAndARefusedCwdShowsNone() async throws {
         let rig = try ApprovalRig(start: false)
         let alias = rig.root.appendingPathComponent("alias").path
         try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: rig.project)
@@ -111,6 +111,14 @@ private final class RidSequence {
         if case .eligible = aliased.verdict {} else { Issue.record("expected eligible, got \(aliased.verdict)") }
         let stepped = check(cwd: rig.project + "/sub/..")
         #expect(stepped.verdict == .no(.badCwd) && stepped.place.isEmpty)
+        // A place no lookup of the cwd would give: the phone shows it only if the coordinator
+        // passes on what the check returned instead of looking the folder up again.
+        let relabelled = try ApprovalRig(check: { request, config, away in
+            let checked = ApprovalCoordinator.systemCheck(request, config, away)
+            return ApprovalCoordinator.Checked(verdict: checked.verdict, place: "screened-folder")
+        })
+        let (_, opened) = try await relabelled.request()
+        #expect(opened.detail.place == "screened-folder")
     }
 
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {

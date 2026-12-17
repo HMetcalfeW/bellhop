@@ -214,7 +214,7 @@ struct ApprovalGateTests {
     }
 
     @Test("a Grep with an ordinary glob stays eligible", arguments: [
-        "*.swift", "**/*.txt", "src/**", "*.html", "docs/**/*.html", "*.{swift,m}", "Sources/**/*.swift", "Tests/*Tests.swift", "!vendor/**",
+        "*.swift", "**/*.txt", "src/**", "*.html", "docs/**/*.html", "*.{swift,m}", "Sources/**/*.swift", "Tests/*Tests.swift",
         "**/valid_*.swift",
     ])
     func grepGlobOrdinary(_ glob: String) {
@@ -293,7 +293,6 @@ struct ApprovalGateTests {
     func grepAnywhereInTheProject() {
         func grep(_ input: [String: Any]) -> Eligibility { evaluate(request("Grep", input)) }
         #expect(grep(["pattern": "TOKEN"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj"))
-        #expect(grep(["pattern": "TOKEN", "path": "."]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj"))
         #expect(grep(["pattern": "TOKEN", "path": "src"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj/src"))
         #expect(grep(["pattern": "TOKEN", "path": "a.swift"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj/a.swift"))
         #expect(grep(["pattern": "TOKEN", "type": "json"]) == .eligible(.read, "Grep TOKEN\nin /Users/tester/work/proj\ntype: json"))
@@ -338,7 +337,7 @@ struct ApprovalGateTests {
     }
 
     @Test("a Glob of any breadth is eligible: it lists names only", arguments: [
-        "**", "**/**", "**/", "**/**/**", "!**", "{**,**}", "./**", "**/.", "**/./**", ".", "./", "./.",
+        "**", "**/**", "**/", "**/**/**", "{**,**}", "./**", "**/.", "**/./**", ".", "./", "./.",
         "**/./**/.", "{./**,**/.}", "*", "*.md", "src/*", "**/*", "*.json", "*.toml", "*rc", "*env", "*.MD",
         "a/**/*.{md,txt}", "*git*/x", "[a-b]*.swift", "file?.swift",
     ])
@@ -398,8 +397,8 @@ struct ApprovalGateTests {
     }
 
     @Test("apply_patch may name its working directory, but only the session's own", arguments: [
-        ("workdir", "/Users/tester/work/proj"), ("workdir", "."), ("workdir", "src/.."), ("cwd", "/Users/tester/work/proj"),
-        ("cwd", "./"), ("workdir", "/Users/tester/work/proj/"), ("workdir", "~/work/proj"),
+        ("workdir", "/Users/tester/work/proj"), ("cwd", "/Users/tester/work/proj"), ("workdir", "/Users/tester/work/proj/"),
+        ("workdir", "~/work/proj"),
     ])
     func patchWorkdirSame(_ field: String, _ dir: String) {
         let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
@@ -791,7 +790,7 @@ struct ApprovalPathTests {
         #expect(evaluate(request("Read", ["file_path": "SKILL.md"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
         #expect(evaluate(request("Write", ["file_path": "SKILL.md", "content": "x"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
         #expect(evaluate(request("Grep", ["pattern": "x"], cwd: cwd)) == .no(.protectedPath), "\(cwd) default path")
-        #expect(evaluate(request("Grep", ["pattern": "x", "path": "."], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": cwd], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
         #expect(evaluate(request("Glob", ["pattern": "*.md"], cwd: cwd)) == .no(.protectedPath), "\(cwd) default path")
         #expect(evaluate(request("Glob", ["pattern": "\(cwd)/*.md"], cwd: cwd)) == .no(.protectedPath), "\(cwd) absolute")
         let patch = "*** Begin Patch\n*** Update File: SKILL.md\n*** End Patch"
@@ -1004,14 +1003,16 @@ struct ApprovalPathTests {
         #expect(isEligible(edit("a.swift", cwd: "\(project)/src", links: links)))
     }
 
-    @Test("an apply_patch working directory that steps out of a symlinked directory is refused")
+    @Test("an apply_patch working directory with `..` is refused, through a symlinked directory or not")
     func patchWorkdirDotDotThroughSymlink() {
         let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
         let links = ["\(project)/link": "/etc/deep/dir"]
         for field in ["workdir", "cwd"] {
             #expect(evaluate(request("apply_patch", ["command": patch, field: "link/.."], agent: "codex"), links: links)
                     == .no(.outsideProject), "\(field)")
-            #expect(isEligible(evaluate(request("apply_patch", ["command": patch, field: "src/.."], agent: "codex"),
+            #expect(evaluate(request("apply_patch", ["command": patch, field: "src/.."], agent: "codex"), links: links)
+                    == .no(.outsideProject), "\(field)")
+            #expect(isEligible(evaluate(request("apply_patch", ["command": patch, field: project], agent: "codex"),
                                         links: links)), "\(field)")
         }
     }
@@ -1048,7 +1049,9 @@ struct ApprovalPathTests {
         let patch = "*** Begin Patch\n*** Update File: sub/a.swift\n*** End Patch"
         #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": "link/.."], cwd: proj.path,
                                      agent: "codex")) == .no(.outsideProject))
-        #expect(isEligible(evaluateHere(request("apply_patch", ["command": patch, "workdir": "sub/.."], cwd: proj.path,
+        #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": "sub/.."], cwd: proj.path,
+                                     agent: "codex")) == .no(.outsideProject))
+        #expect(isEligible(evaluateHere(request("apply_patch", ["command": patch, "workdir": proj.path], cwd: proj.path,
                                                 agent: "codex"))))
     }
 
@@ -1302,26 +1305,6 @@ struct ApprovalPathTests {
                 == .no(.protectedPath))
     }
 
-    @Test("a Grep glob's `!` is negation only as its first character, read before a leading `/`")
-    func grepGlobNegationThenAnchor() {
-        func grep(_ glob: String, _ links: [String: String]) -> Eligibility {
-            evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"]), links: links)
-        }
-        let bangOut = ["\(project)/src/!link": "/etc/outside"]
-        let bangGit = ["\(project)/src/!link": "\(project)/.git"]
-        // `/!link/*` names the folder `!link`, not `link`.
-        #expect(grep("/!link/*.swift", bangOut) == .no(.outsideProject))
-        #expect(grep("/!link/*.swift", bangGit) == .no(.protectedPath))
-        let linkOut = ["\(project)/src/link": "/etc/outside"]
-        let linkGit = ["\(project)/src/link": "\(project)/.git/hooks"]
-        // `!/link/*` is a negated `/link/*`, which names `link`.
-        #expect(grep("!/link/*.swift", linkOut) == .no(.outsideProject))
-        #expect(grep("!/link/*.swift", linkGit) == .no(.protectedPath))
-        #expect(isEligible(grep("/!lib/*.swift", [:])))
-        #expect(isEligible(grep("!/lib/*.swift", [:])))
-        #expect(isEligible(grep("/!link/*.swift", ["\(project)/src/!link": "\(project)/src/real"])))
-    }
-
     @Test("a search in node_modules cannot reach .bin by naming it in the pattern")
     func patternJoinsNodeModulesBin() {
         #expect(evaluate(request("Glob", ["pattern": ".bin/tool", "path": "node_modules"])) == .no(.protectedPath))
@@ -1438,7 +1421,7 @@ struct ApprovalPathTests {
     // MARK: Glob syntax around `~`, `..` and braces
 
     @Test("a Glob that starts with `~` must name the home folder exactly", arguments: [
-        "~*/x", "~user?/*.swift", "~*", "~root/*", "~?", "{~root,src}/x", "!~*/x", "~[a-z]*/x",
+        "~*/x", "~user?/*.swift", "~*", "~root/*", "~?", "{~root,src}/x", "~[a-z]*/x",
     ])
     func globTildeForms(_ pattern: String) {
         #expect(evaluate(request("Glob", ["pattern": pattern])) == .no(.outsideProject), "\(pattern)")
@@ -1523,13 +1506,13 @@ struct ApprovalPathTests {
 
     @Test("a Glob is judged as written and as folded, so folding cannot change what a class excludes")
     func globJudgedRawAndFolded() {
-        // Folded, `[!ſ]` becomes `[!s]` and no longer matches `agents.md`; as written it does.
-        #expect(evaluate(request("Glob", ["pattern": "agent[!\u{17F}].md"])) == .no(.protectedPath))
-        #expect(evaluate(request("Glob", ["pattern": "docs/AGENT[!\u{17F}].MD"])) == .no(.protectedPath))
-        #expect(evaluate(request("Glob", ["pattern": "claude[!\u{17F}]md"])) == .no(.protectedPath))
-        #expect(isEligible(evaluate(request("Glob", ["pattern": "agent[!\u{17F}].swift"]))))
+        // Folded, `[^ſ]` becomes `[^s]` and no longer matches `agents.md`; as written it does.
+        #expect(evaluate(request("Glob", ["pattern": "agent[^\u{17F}].md"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "docs/AGENT[^\u{17F}].MD"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "claude[^\u{17F}]md"])) == .no(.protectedPath))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "agent[^\u{17F}].swift"]))))
         #expect(isEligible(evaluate(request("Glob", ["pattern": "src/*.swift"]))))
-        #expect(isEligible(evaluate(request("Glob", ["pattern": "file[!x].swift"]))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "file[^x].swift"]))))
     }
 
     // MARK: Wildcards and braces next to combining marks
@@ -1670,41 +1653,126 @@ struct ApprovalPathTests {
                                                                            "new_string": "b"])))
     }
 
-    // MARK: `!` is read both as a name and as negation
+    // MARK: A `!` anywhere in a search pattern is refused
 
-    @Test("a `!` inside a brace alternative is a literal name, and its negated reading is checked too")
-    func bangInsideBraces() {
-        func grep(_ glob: String, _ links: [String: String]) -> Eligibility {
-            evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"]), links: links)
-        }
-        func glob(_ pattern: String, _ links: [String: String]) -> Eligibility {
-            evaluate(request("Glob", ["pattern": pattern, "path": "src"]), links: links)
-        }
-        let bangOut = ["\(project)/src/!link": "/etc/outside"]
-        let bangGit = ["\(project)/src/!link": "\(project)/.git"]
-        let linkOut = ["\(project)/src/link": "/etc/outside"]
-        for check in [grep, glob] {
-            #expect(check("{!link,lib}/*.swift", bangOut) == .no(.outsideProject))
-            #expect(check("{!link,lib}/*.swift", bangGit) == .no(.protectedPath))
-            #expect(check("{!link,lib}/*.swift", linkOut) == .no(.outsideProject))
-            #expect(isEligible(check("{!lib,app}/*.swift", [:])))
-            #expect(isEligible(check("{!link,lib}/*.swift", ["\(project)/src/!link": "\(project)/src/real"])))
-        }
+    @Test("a Glob pattern or Grep glob with a `!` anywhere is refused, wherever it searches", arguments: [
+        "!vendor/**", "!**", "!.gi*", "!!src/!link/*.swift", "**/node_modules/!.bin/tool", "src/!link/*.swift",
+        "{!lib,app}/*.swift", "{!link,lib}/*.swift", "/!lib/*.swift", "!/lib/*.swift", "file[!x].swift",
+        "src/a!.swift", "!~*/x", "/Users/tester/work/proj/!src/*.swift", "a.swift!",
+    ])
+    func bangIsRefused(_ pattern: String) {
+        #expect(evaluate(request("Glob", ["pattern": pattern])) == .no(.protectedPath), "\(pattern)")
+        #expect(evaluate(request("Glob", ["pattern": pattern, "path": "src"])) == .no(.protectedPath), "\(pattern)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": pattern])) == .no(.protectedPath), "\(pattern)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": pattern, "path": "src"])) == .no(.protectedPath),
+                "\(pattern)")
     }
 
-    @Test("a `!` after a slash is read both as a name and as negation, for Glob and for a Grep glob")
-    func bangAfterSlash() {
-        #expect(evaluate(request("Glob", ["pattern": "\(project)/!.e*"])) == .no(.protectedPath))
-        #expect(evaluate(request("Glob", ["pattern": "src/!.e*"])) == .no(.protectedPath))
-        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "/!.e*", "path": "src"])) == .no(.protectedPath))
-        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "src/!*", "path": "src"])) == .no(.protectedPath))
-        let linkOut = ["\(project)/src/link": "/etc/outside"]
-        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "/!link/*.swift", "path": "src"]), links: linkOut)
+    @Test("a `!` is refused whatever the links below the search path, and is fine where it is not a pattern")
+    func bangOnlyMattersInPatterns() {
+        let bangOut = ["\(project)/!src/!link": "/etc/outside", "\(project)/src/!link": "/etc/outside"]
+        let inside = ["\(project)/!src/!link": "\(project)/src", "\(project)/src/!link": "\(project)/src/real"]
+        for links in [bangOut, inside] {
+            #expect(evaluate(request("Grep", ["pattern": "x", "glob": "!!src/!link/*.swift"]), links: links)
+                    == .no(.protectedPath))
+            #expect(evaluate(request("Glob", ["pattern": "!!src/!link/*.swift"]), links: links) == .no(.protectedPath))
+        }
+        // A Grep pattern is a regex, and a target is a name: neither is read as a glob.
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x != y", "glob": "*.swift", "path": "src"]))))
+        #expect(isEligible(edit("src/!notes.swift")))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "src/*.swift"]))))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "src/**/*.swift", "path": "src"]))))
+    }
+
+    // MARK: A NUL is refused before any lookup
+
+    @Test("a NUL in the cwd, a target, a search path, a pattern or a patch workdir is refused")
+    func nulIsRefused() {
+        #expect(edit("a.swift", cwd: "\(project)\u{0}/missing") == .no(.badCwd))
+        #expect(evaluate(request("Read", ["file_path": "a.swift"]), home: "\(home)\u{0}x") == .no(.badCwd))
+        #expect(evaluate(request("Write", ["file_path": "src/a.swift\u{0}x", "content": "x"])) == .no(.outsideProject))
+        #expect(evaluate(request("Read", ["file_path": "\(project)/a\u{0}"])) == .no(.outsideProject))
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "src\u{0}x"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "*.swift", "path": "src\u{0}x"])) == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "src/*.swift\u{0}"])) == .no(.malformed))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "*.swift\u{0}", "path": "src"])) == .no(.malformed))
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        let nulDir = "\(project)\u{0}/x"
+        // The link stands in for the C lookup, which reads the workdir only up to its NUL: the project.
+        #expect(evaluate(request("apply_patch", ["command": patch, "workdir": nulDir], agent: "codex"),
+                         links: [nulDir: project]) == .no(.outsideProject))
+        // The same requests without the NUL are eligible.
+        #expect(isEligible(edit("a.swift", cwd: "\(project)/missing")))
+        #expect(isEligible(evaluate(request("Write", ["file_path": "src/a.swiftx", "content": "x"]))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "src/*.swift"]))))
+        #expect(isEligible(evaluate(request("apply_patch", ["command": patch, "workdir": project], agent: "codex"))))
+    }
+
+    @Test("on disk: a NUL cuts a path short for the C calls, so a cwd, target or workdir holding one is refused")
+    func nulOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj.appendingPathComponent("src"), withIntermediateDirectories: true)
+        let fakeHome = base.appendingPathComponent("home").path
+        func evaluateHere(_ req: ApprovalRequest) -> Eligibility {
+            ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        let cut = proj.path + "\u{0}/missing"
+        #expect(ApprovalPolicy.resolvePath(cut) == nil)
+        #expect(!ApprovalPolicy.isExistingDirectory(cut))
+        #expect(evaluateHere(request("Write", ["file_path": "a.swift", "content": "x"], cwd: cut)) == .no(.badCwd))
+        #expect(evaluateHere(request("Write", ["file_path": "src\u{0}/../../x", "content": "x"], cwd: proj.path))
                 == .no(.outsideProject))
-        #expect(evaluate(request("Glob", ["pattern": "\(project)/src/!link/*.swift"]), links: linkOut)
+        #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": cut], cwd: proj.path, agent: "codex"))
                 == .no(.outsideProject))
-        #expect(isEligible(evaluate(request("Glob", ["pattern": "\(project)/!src/*.swift"]))))
-        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "/!lib/*.swift", "path": "src"]))))
+        #expect(ApprovalPolicy.resolvePath(proj.path) == proj.path)
+        #expect(ApprovalPolicy.isExistingDirectory(proj.path))
+        #expect(isEligible(evaluateHere(request("Write", ["file_path": "a.swift", "content": "x"], cwd: proj.path))))
+        #expect(isEligible(evaluateHere(request("apply_patch", ["command": patch, "workdir": proj.path], cwd: proj.path,
+                                                agent: "codex"))))
+    }
+
+    // MARK: A patch workdir and a search path are named plainly
+
+    @Test("an apply_patch workdir or a Grep or Glob path with a `.` or `..` component is refused", arguments: [
+        ".", "./", "./src", "src/.", "src/..", "missing/..", "a.swift/..", "src/../src", "..",
+        "/Users/tester/work/proj/.", "/Users/tester/work/proj/src/..", "~/work/proj/src/..",
+    ])
+    func dottedWorkdirAndSearchPath(_ dir: String) {
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        for field in ["workdir", "cwd"] {
+            #expect(evaluate(request("apply_patch", ["command": patch, field: dir], agent: "codex")) == .no(.outsideProject),
+                    "\(field)=\(dir)")
+        }
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": dir])) == .no(.outsideProject), "\(dir)")
+        #expect(evaluate(request("Glob", ["pattern": "*.swift", "path": dir])) == .no(.outsideProject), "\(dir)")
+    }
+
+    @Test("on disk: a patch workdir or search path that steps out of a missing name or a file is refused")
+    func dottedWorkdirOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: proj.appendingPathComponent("file.txt"))
+        let fakeHome = base.appendingPathComponent("home").path
+        func evaluateHere(_ req: ApprovalRequest) -> Eligibility {
+            ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+        let patch = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        for dir in ["missing/..", "file.txt/..", proj.path + "/src/.."] {
+            #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": dir], cwd: proj.path, agent: "codex"))
+                    == .no(.outsideProject), "\(dir)")
+            #expect(evaluateHere(request("Grep", ["pattern": "x", "path": dir], cwd: proj.path)) == .no(.outsideProject),
+                    "\(dir)")
+        }
+        #expect(isEligible(evaluateHere(request("apply_patch", ["command": patch, "workdir": proj.path], cwd: proj.path,
+                                                agent: "codex"))))
+        #expect(isEligible(evaluateHere(request("Grep", ["pattern": "x", "path": "src"], cwd: proj.path))))
     }
 }
 
