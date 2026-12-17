@@ -1,9 +1,9 @@
 import Darwin
 import Foundation
 
-// The two providers behind smart titles: the Claude API and a command the user chose
-// (docs/plans/bellhop-smart-titles.md). A classifier returns the model's text as
-// it came off the wire; the caller applies `SmartText.accept`, the one place replies are judged.
+// The two providers behind smart titles: the Claude API and a command the user chose. A
+// classifier returns the model's text as it came off the wire; the caller applies
+// `SmartText.accept`, the one place replies are judged.
 // Nothing here logs, stores or shows a response body: a failure is one of the cases below.
 
 enum SmartFailure: Error, Equatable {

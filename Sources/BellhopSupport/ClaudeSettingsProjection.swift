@@ -13,8 +13,8 @@ import Foundation
 
 public enum ClaudeSettingsProjection {
     /// The readings for every Claude row of the catalog, and one state per layer, in `layers`' order:
-    /// "ok", "missing" (nil bytes), "invalid" (not RFC 8259 JSON, or not an object) or "unreadable"
-    /// (over 1 MB). A file with no bytes, or only JSON whitespace, is "ok" and sets nothing, as if it
+    /// "ok", "missing" (nil bytes), "invalid" (not RFC 8259 JSON, nested deeper than `JSONTextEdit.maxDepth`,
+    /// or not an object) or "unreadable" (over 1 MB). A file with no bytes, or only JSON whitespace, is "ok" and sets nothing, as if it
     /// held `{}`: it has no settings and nothing in it is wrong, so failing the whole read over it would
     /// help no one. (The installer reads only a zero-byte file this way.) A layer that is not "ok"
     /// contributes nothing; it never hides a lower one.
@@ -26,10 +26,16 @@ public enum ClaudeSettingsProjection {
     ///     `<cwd>/.claude/agents`. Nothing here opens a folder.
     public static func readings(layers: [(layer: HarnessLayer, data: Data?)],
                                 fileNames: [String: [String]]) -> (readings: [HarnessReading], states: [String]) {
+        readings(layers: layers, fileNames: fileNames, repeats: { JSONTextEdit.repeatedMembers(in: $0, rows: $1) })
+    }
+
+    /// `repeats` finds the repeated keys in the user file; a test counts its calls.
+    static func readings(layers: [(layer: HarnessLayer, data: Data?)], fileNames: [String: [String]],
+                         repeats: RepeatFinder) -> (readings: [HarnessReading], states: [String]) {
         var states: [String] = []
         var parsed: [ParsedLayer] = []
         for (layer, data) in layers {
-            let (state, facts) = parse(data)
+            let (state, facts) = parse(data, findRepeats: layer == .user, repeats: repeats)
             states.append(state)
             parsed.append(ParsedLayer(layer: layer, facts: facts))
         }
@@ -81,15 +87,42 @@ public enum ClaudeSettingsProjection {
         let facts: LayerFacts?   // nil: the layer contributes nothing
     }
 
-    private static func parse(_ data: Data?) -> (state: String, facts: LayerFacts?) {
+    private static func parse(_ data: Data?, findRepeats: Bool,
+                              repeats: RepeatFinder) -> (state: String, facts: LayerFacts?) {
         guard let data else { return ("missing", nil) }
         guard data.count <= HarnessContract.maxSnapshotBytes else { return ("unreadable", nil) }
-        if data.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) { return ("ok", LayerFacts()) }
+        // The editor treats a byte-order mark with only whitespace after it as `{}`, so the reader does too.
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+        let body = data.starts(with: bom) ? data.dropFirst(bom.count) : data[...]
+        if body.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) { return ("ok", LayerFacts()) }
         // `JSONDecoder` checks numbers only when a key asks for one, and takes `{"a":1,}`, so the
         // syntax is checked here first.
         guard JSONSyntax.isValid(data),
               let probe = try? JSONDecoder().decode(SettingsProbe.self, from: data) else { return ("invalid", nil) }
-        return ("ok", probe.facts)
+        var facts = probe.facts
+        if findRepeats { facts.repeated = repeatedMembers(in: data, facts, repeats) }
+        return ("ok", facts)
+    }
+
+    typealias RepeatFinder = (Data, [JSONTextEdit.MemberRow]) -> [JSONTextEdit.RepeatedMembers]?
+
+    /// The members of each `each` table that the editor cannot address because a key on the way to the row's
+    /// leaf appears more than once in the file. `JSONDecoder` keeps one of two equal keys, but the editor
+    /// refuses the file there, so such a member reads but cannot be written. One pass over the file's tokens,
+    /// by the editor's own notion of an equal key, answers for every row; a file with no members is not parsed.
+    private static func repeatedMembers(in data: Data, _ facts: LayerFacts,
+                                        _ find: RepeatFinder) -> [String: JSONTextEdit.RepeatedMembers] {
+        let rows = ProbePlan.rows.filter { row in row.path.contains(.each) && facts.members[row.id] != nil }
+        guard !rows.isEmpty else { return [:] }
+        let shapes = rows.map { row -> JSONTextEdit.MemberRow in
+            let split = row.path.firstIndex(of: .each) ?? row.path.count
+            func keys(_ parts: ArraySlice<HarnessPathPart>) -> [String] {
+                parts.compactMap { if case .key(let name) = $0 { return name } else { return nil } }
+            }
+            return (table: keys(row.path[..<split]), suffix: keys(row.path[min(split + 1, row.path.count)...]))
+        }
+        guard let found = find(data, shapes), found.count == rows.count else { return [:] }
+        return Dictionary(uniqueKeysWithValues: zip(rows.map(\.id), found))
     }
 
     // MARK: - Assembling a reading
@@ -135,6 +168,14 @@ public enum ClaudeSettingsProjection {
         guard instance != nil || row.shownWhenUnset || !layerValues.isEmpty else { return nil }
 
         var reading = HarnessReading(id: row.id, instance: instance, layers: layerValues)
+        if let instance {
+            let user = layers.first { $0.layer == .user }
+            // Held only when the editor can address the member: its name passes the writer's member check,
+            // and its key (or the one under it that the row sets) appears once in the file.
+            let repeated = user?.facts?.repeated[row.id].map { $0.everyMember || $0.members.contains(instance) } ?? false
+            reading.inUserFile = (user?.facts?.members[row.id]?.contains(instance) ?? false)
+                && !repeated && HarnessWriteGuard.isMember(instance, of: .claude)
+        }
         if let environment {
             reading.value = .string(environment.value)
             reading.origin = .environment
@@ -220,6 +261,7 @@ private struct Slot: Hashable {
 private struct LayerFacts {
     var values: [Slot: HarnessValue] = [:]
     var members: [String: [String]] = [:]       // row id: the members of an `each` table, as written
+    var repeated: [String: JSONTextEdit.RepeatedMembers] = [:]   // row id: members the editor cannot address
     var environment: [String: String] = [:]     // `envOverride` members that this file sets
 }
 
@@ -295,7 +337,10 @@ private struct SettingsProbe: Decodable {
         var members: [String] = []
         for key in parent.allKeys.map(\.stringValue).sorted().prefix(ClaudeSettingsProjection.maxListItems) {
             guard let member = try? parent.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey(key)) else { continue }
+            // A name the cleaning would alter cannot be written back, because the editor matches the file's
+            // raw keys, so it is not offered.
             let name = ClaudeSettingsProjection.clean(key)
+            guard name == key else { continue }
             members.append(name)
             if let holder = table(member, Array(suffix.dropLast())),
                let value = value(of: row, in: holder, key: leaf) {
@@ -413,7 +458,8 @@ private struct HookEntry: Decodable {
 private struct JSONSyntax {
     private let bytes: [UInt8]
     private var index = 0
-    private static let maxDepth = 256
+    /// The editor's own limit: a file the reader accepts must be one the writer can edit.
+    private static let maxDepth = JSONTextEdit.maxDepth
 
     static func isValid(_ data: Data) -> Bool {
         var syntax = JSONSyntax(bytes: [UInt8](data))

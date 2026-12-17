@@ -1,7 +1,7 @@
 import Foundation
 
 /// Everything the island says in words or counts, as pure functions of the sessions, so the
-/// rules in plan 3.8 are testable without building a view.
+/// rules are testable without building a view.
 enum RowText {
     // MARK: Activity (line two of a live row)
 

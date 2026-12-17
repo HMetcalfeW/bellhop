@@ -1,7 +1,7 @@
 import BellhopSupport
 import Foundation
 
-// The real AlertTransport: ntfy over HTTPS (docs/plans/bellhop-phone-relay.md).
+// The real AlertTransport: ntfy over HTTPS. The requests it makes are described in docs/remote/PROTOCOL.md.
 // Errors carry no URL, topic or token, so a caller that logs one cannot leak them.
 
 enum NtfyError: Error, Equatable {

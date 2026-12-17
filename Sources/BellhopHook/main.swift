@@ -70,6 +70,12 @@ if args.count > 1 {
                                         (--models adds Codex's model list). Only the catalog's keys are
                                         printed. Exit 2 bad arguments, 3 settings.json is not JSON, 4 no
                                         Codex, 5 Codex gave no usable answer, 6 settings.json unreadable
+          bellhop-hook harness-config write '<request>'
+                                        apply one guarded settings change (a JSON request, the
+                                        snapshot's version echoed back) and print one JSON result.
+                                        Claude's settings.json is edited as text after a backup;
+                                        Codex's config goes through its app-server. Exit 0 written,
+                                        1 refused or failed (the result says which), 2 bad arguments
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex.
@@ -88,25 +94,9 @@ signal(SIGPIPE, SIG_IGN)
 alarm(3)
 
 let input = FileHandle.standardInput.readDataToEndOfFile()
-guard var payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] else { exit(0) }
-
-func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
-
-func trim(_ v: Any, depth: Int = 0) -> Any {
-    switch v {
-    case let s as String: return clip(s, 1500)
-    case let d as [String: Any]: return depth > 4 ? "…" : d.mapValues { trim($0, depth: depth + 1) }
-    case let a as [Any]: return Array(a.prefix(20)).map { trim($0, depth: depth + 1) }
-    default: return v
-    }
-}
-
-// Tool output can be megabytes; Bellhop doesn't need it.
-payload.removeValue(forKey: "tool_response")
-if let ti = payload["tool_input"] { payload["tool_input"] = trim(ti) }
-for key in ["last_assistant_message", "prompt", "message", "error"] {
-    if let s = payload[key] as? String { payload[key] = clip(s, 4000) }
-}
+guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] else { exit(0) }
+guard let dialect = HookDialect.of(hookAgent) else { exit(0) }
+let event = dialect.event(from: payload)
 
 // MARK: Which process and terminal is this?
 
@@ -143,7 +133,7 @@ var envelope: [String: Any] = [
     "tty": tty,
     "ts": Date().timeIntervalSince1970,
     "env": env,
-    "event": payload,
+    "event": event,
 ]
 if let agentStarted { envelope["pid_started"] = agentStarted }
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
@@ -151,16 +141,14 @@ guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { ex
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)
 
-let sessionID = payload["session_id"] as? String ?? ""
-let safeID = !sessionID.isEmpty && sessionID.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-if safeID {
-    let file = spoolDir.appendingPathComponent("\(sessionID).json")
-    if payload["hook_event_name"] as? String == "SessionEnd" {
-        try? FileManager.default.removeItem(at: file)
-    } else {
-        try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
-    }
+switch HookDialect.spool(for: event) {
+case .write(let name):
+    try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+    try? data.write(to: spoolDir.appendingPathComponent(name), options: .atomic)
+case .remove(let name):
+    try? FileManager.default.removeItem(at: spoolDir.appendingPathComponent(name))
+case .skip:
+    break
 }
 
 // MARK: Send
