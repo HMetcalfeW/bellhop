@@ -513,10 +513,11 @@ enum AgentRows {
     // MARK: Controls
 
     /// A choice or a switch, when the catalog lets the page change the row and no managed layer pins it.
-    /// A member row exists only for a member already in the file.
+    /// A member row has a control only for a member the user's own file holds: a member that only a project
+    /// file has would be refused, and a snapshot that does not say is treated as not holding it.
     private static func control(_ setting: HarnessSetting, _ reading: HarnessReading?) -> AgentControl? {
         guard setting.write != nil, reading?.locked != true else { return nil }
-        if setting.path.contains(.each), reading == nil { return nil }
+        if setting.path.contains(.each), reading?.inUserFile != true { return nil }
         switch setting.kind {
         case .choice:
             return .choice
@@ -1463,7 +1464,8 @@ private enum AgentsDemoData {
     static func reading(_ id: String, _ value: HarnessValue, instance: String? = nil, origin: HarnessLayer = .user,
                         layers: [HarnessLayerValue]? = nil, locked: Bool = false) -> HarnessReading {
         HarnessReading(id: id, instance: instance, value: value, origin: origin,
-                       layers: layers ?? [HarnessLayerValue(layer: origin, value: value)], locked: locked)
+                       layers: layers ?? [HarnessLayerValue(layer: origin, value: value)], locked: locked,
+                       inUserFile: instance == nil ? nil : true)
     }
 
     static func rules(_ count: Int, _ tool: String) -> HarnessValue {

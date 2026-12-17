@@ -107,9 +107,13 @@ public struct HarnessReading: Codable, Equatable, Sendable {
     public var originDetail: String?         // the `env` key, for an `environment` origin
     public var layers: [HarnessLayerValue]   // every layer that sets it, highest first
     public var locked: Bool                  // a managed layer pins it
+    /// For an `each` row: whether the user's own file holds the member, even when it sets no value for the
+    /// row. Absent means unknown, and nothing treats unknown as yes: a write never creates a member.
+    public var inUserFile: Bool?
 
     public init(id: String, instance: String? = nil, value: HarnessValue? = nil, origin: HarnessLayer? = nil,
-                originDetail: String? = nil, layers: [HarnessLayerValue] = [], locked: Bool = false) {
+                originDetail: String? = nil, layers: [HarnessLayerValue] = [], locked: Bool = false,
+                inUserFile: Bool? = nil) {
         self.id = id
         self.instance = instance
         self.value = value
@@ -117,6 +121,7 @@ public struct HarnessReading: Codable, Equatable, Sendable {
         self.originDetail = originDetail
         self.layers = layers
         self.locked = locked
+        self.inUserFile = inUserFile
     }
 }
 

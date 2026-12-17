@@ -627,6 +627,28 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #expect(pick("claude.deny", in: result)?.value == .list(["ab"]))
     }
 
+    /// A member is the user's when the user's file has its table, whether or not it sets the row's own value;
+    /// a member that only a project or local file has is not.
+    @Test func aMemberIsMarkedWhenTheUserFileHoldsIt() throws {
+        let result = project(
+            user: #"{"modelSettings":{"claude-mine":{"autoCompactWindow":100000},"claude-both":{"effortLevel":"low"}}}"#,
+            project: #"{"modelSettings":{"claude-theirs":{"effortLevel":"high"},"claude-both":{"effortLevel":"high"}}}"#,
+            local: #"{"modelSettings":{"claude-local":{}}}"#)
+        func held(_ name: String, _ id: String = "claude.effort") -> Bool? { pick(id, name, in: result)?.inUserFile }
+        #expect(held("claude-mine") == true, "a sibling key only")
+        #expect(pick("claude.effort", "claude-mine", in: result)?.value == nil)
+        #expect(held("claude-mine", "claude.compactAtModel") == true)
+        #expect(held("claude-both") == true)
+        #expect(held("claude-theirs") == false)
+        #expect(held("claude-local") == false)
+        #expect(pick("claude.model", in: result)?.inUserFile == nil)
+        // No user file at all, or an invalid one: nothing is held.
+        for user in [nil, "{"] {
+            let other = project(user: user, project: #"{"modelSettings":{"claude-theirs":{}}}"#)
+            #expect(pick("claude.effort", "claude-theirs", in: other)?.inUserFile == false)
+        }
+    }
+
     /// The editor matches a file's raw keys, so a member whose name cleaning would alter is not offered:
     /// a write named after the cleaned name would create a second member beside the real one.
     @Test func aModelIDThatCleaningWouldAlterIsNotAnInstance() throws {

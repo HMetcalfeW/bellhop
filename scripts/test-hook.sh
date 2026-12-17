@@ -1443,6 +1443,8 @@ wres "harness-config/write claude: a member that only a project file has is refu
 check "harness-config/write claude: a project-only member: the user's file and its folder are untouched" bash -c "cmp -s '$T/hw-c5.json' '$HCSET' && [ \"\$(ls '$CL' | paste -sd' ' -)\" = '$BEFORE_LIST' ]"
 runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"high"}' claude-opus-4 "$HP")"
 wres "harness-config/write claude: a member the user's file has is written even with the project's layers in view" 0 "d['status']=='ok'"
+runhc read claude --cwd "$HP"
+check "harness-config/read claude: a member the user's file holds says so, a project-only one says it does not, and a row with no member says nothing" hjq "R[('claude.effort','claude-opus-4')]['inUserFile'] is True and R[('claude.effort','proj-only-model')]['inUserFile'] is False and 'inUserFile' not in R[('claude.model',None)]"
 rm -f "$HP/.claude/settings.json"
 
 # A member the readings would have to clean is not the member: the user's file never gets a second one beside it.
@@ -1721,6 +1723,8 @@ cwrefuse() { # cwrefuse NAME EXPECT-DICT ARGS...
   wres "harness-config/write codex refuses: $name" 1 "d==$expect"
   check "harness-config/write codex refuses: $name: no config/batchWrite was sent and nothing was backed up" bash -c "! grep -q batchWrite '$T/fake-methods.log' && [ ! -e '$T/fake-bad.log' ]"
 }
+runhc read codex --cwd "$HP"
+check "harness-config/read codex: a server the user layer holds says so, and a project-only one says it does not" hjq "R[('codex.mcp','github')]['inUserFile'] is True and R[('codex.mcp','projonly')]['inUserFile'] is False"
 BEFORE_BACKUPS="$(ls "$HCX" | grep -c '^config.toml.bellhop-backup-')"
 cwrefuse "a value not in model/list" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.model set "$UV" '{"string":"gone-model"}'
 cwrefuse "an effort the model does not list" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.effort set "$UV" '{"string":"xhigh"}'

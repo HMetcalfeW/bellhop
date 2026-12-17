@@ -135,6 +135,10 @@ public enum ClaudeSettingsProjection {
         guard instance != nil || row.shownWhenUnset || !layerValues.isEmpty else { return nil }
 
         var reading = HarnessReading(id: row.id, instance: instance, layers: layerValues)
+        if let instance {
+            let user = layers.first { $0.layer == .user }
+            reading.inUserFile = user?.facts?.members[row.id]?.contains(instance) ?? false
+        }
         if let environment {
             reading.value = .string(environment.value)
             reading.origin = .environment

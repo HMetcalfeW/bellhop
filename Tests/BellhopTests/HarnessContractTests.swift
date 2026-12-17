@@ -130,6 +130,21 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
         #expect(decoded.allowedPermissionProfiles == nil)
     }
 
+    /// A snapshot from before the field existed decodes, and its readings say nothing about the user's file.
+    @Test func aReadingWithoutInUserFileDecodesAsUnknown() throws {
+        let old = #"{"v":1,"harness":"codex","version":"","files":[],"readings":[{"id":"codex.mcp","instance":"a","layers":[],"locked":false}],"models":[],"profiles":[],"blind":[]}"#
+        let snapshot = try #require(HarnessSnapshot.decode(old, expecting: .codex))
+        #expect(snapshot.readings.first?.inUserFile == nil)
+        let reading = try encoded(HarnessReading(id: "codex.mcp", instance: "a"))
+        #expect(!reading.contains("inUserFile"))
+        for held in [true, false] {
+            let text = try encoded(HarnessReading(id: "codex.mcp", instance: "a", inUserFile: held))
+            #expect(text.contains(#""inUserFile":\#(held)"#))
+            let back = try JSONDecoder().decode(HarnessReading.self, from: Data(text.utf8))
+            #expect(back.inUserFile == held)
+        }
+    }
+
     @Test func aFullSnapshotSurvivesARoundTrip() throws {
         let snapshot = HarnessSnapshot(
             harness: .claude, version: "sha256:ab", cwd: "/Users/you/site",
@@ -137,7 +152,7 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
             readings: [HarnessReading(id: "claude.effort", instance: "claude-opus-5-5", value: .string("high"),
                                       origin: .environment, originDetail: "CLAUDE_CODE_EFFORT_LEVEL",
                                       layers: [HarnessLayerValue(layer: .project, detail: "d", value: .int(2), ignored: true)],
-                                      locked: true)],
+                                      locked: true, inUserFile: false)],
             models: [HarnessModel(id: "m", name: "M", efforts: ["low"], defaultEffort: "low",
                                   tiers: [HarnessOptionName(id: "t", name: "T")], isDefault: true)],
             profiles: [HarnessProfile(id: "p", note: "n", allowed: false)],

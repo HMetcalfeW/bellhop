@@ -142,7 +142,7 @@ private func model(claude readings: [HarnessReading], files: [HarnessFile] = [])
 
 private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) -> HarnessReading {
     HarnessReading(id: id, instance: instance, value: value, origin: .user,
-                   layers: [HarnessLayerValue(layer: .user, value: value)])
+                   layers: [HarnessLayerValue(layer: .user, value: value)], inUserFile: instance == nil ? nil : true)
 }
 
 // MARK: - Size, groups and the grid

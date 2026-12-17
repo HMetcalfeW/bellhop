@@ -124,13 +124,14 @@ public enum HarnessWriteGuard {
     }
 
     /// A row with a member in its path needs a valid member, and a row without one takes none.
-    /// A row that never creates a member also needs the member to be one the snapshot already shows.
+    /// A row that never creates a member also needs the member to be one the user's own file holds: the
+    /// snapshot merges project files too, and a member only they have would be created in the user's file.
     private static func instanceIsValid(_ instance: String?, for setting: HarnessSetting, write: HarnessWrite,
                                         in snapshot: HarnessSnapshot) -> Bool {
         guard setting.path.contains(.each) else { return instance == nil }
         guard let instance, isMember(instance, of: setting.harness) else { return false }
         guard write.existingMembersOnly else { return true }
-        return snapshot.readings.contains { $0.id == setting.id && $0.instance == instance }
+        return snapshot.readings.contains { $0.id == setting.id && $0.instance == instance && $0.inUserFile == true }
     }
 
     private static func segments(of path: [HarnessPathPart], instance: String?) -> [String]? {

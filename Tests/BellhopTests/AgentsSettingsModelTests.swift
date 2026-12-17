@@ -10,7 +10,7 @@ private func reading(_ id: String, _ value: HarnessValue?, instance: String? = n
                      layers: [HarnessLayerValue]? = nil, locked: Bool = false) -> HarnessReading {
     HarnessReading(id: id, instance: instance, value: value, origin: value == nil ? nil : origin,
                    layers: layers ?? (value.flatMap { value in origin.map { [HarnessLayerValue(layer: $0, value: value)] } } ?? []),
-                   locked: locked)
+                   locked: locked, inUserFile: instance == nil ? nil : true)
 }
 
 private func snap(_ harness: AgentHarness, _ readings: [HarnessReading] = [], models: [HarnessModel] = [],
@@ -1545,6 +1545,31 @@ private let openModel = HarnessRowID("claude.model")
         model.perform(.confirm)
         #expect(writes(fake).isEmpty)
         #expect(model.saving == nil)
+    }
+}
+
+/// A member row has a control only for a member the user's own file holds.
+@Suite struct AgentsSettingsModelMemberControlTests {
+    private func control(_ id: String, _ instance: String, held: Bool?, value: HarnessValue? = nil,
+                         harness: AgentHarness = .claude) throws -> AgentControl? {
+        var member = reading(id, value, instance: instance)
+        member.inUserFile = held
+        return try #require(row(id, instance, in: snap(harness, [member]))).control
+    }
+
+    @Test func aMemberOnlyAProjectFileHasGetsNoControl() throws {
+        for held in [false, nil] as [Bool?] {
+            #expect(try control("claude.effort", "claude-opus-5-5", held: held, value: .string("high")) == nil)
+            #expect(try control("claude.compactAtModel", "claude-opus-5-5", held: held, value: .string("auto")) == nil)
+            #expect(try control("codex.mcp", "github", held: held, value: .bool(true), harness: .codex) == nil)
+        }
+    }
+
+    @Test func aMemberTheUserFileHoldsKeepsItsControlWhateverItSets() throws {
+        #expect(try control("claude.effort", "claude-opus-5-5", held: true, value: .string("high")) == .choice)
+        #expect(try control("claude.effort", "claude-opus-5-5", held: true) == .choice,
+                "a model entry holding only a sibling key")
+        #expect(try control("codex.mcp", "github", held: true, value: .bool(false), harness: .codex) == .toggle(on: false))
     }
 }
 

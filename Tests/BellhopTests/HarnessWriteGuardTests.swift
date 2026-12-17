@@ -30,12 +30,12 @@ private let sol = HarnessModel(id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: 
 private let astra = HarnessModel(id: "gpt-6.2-astra", name: "GPT-6.2-Astra", efforts: ["high"], tiers: [])
 
 private func member(_ id: String, _ instance: String) -> HarnessReading {
-    HarnessReading(id: id, instance: instance)
+    HarnessReading(id: id, instance: instance, inUserFile: true)
 }
 
 private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) -> HarnessReading {
     HarnessReading(id: id, instance: instance, value: value, origin: .user,
-                   layers: [HarnessLayerValue(layer: .user, value: value)])
+                   layers: [HarnessLayerValue(layer: .user, value: value)], inUserFile: instance == nil ? nil : true)
 }
 
 private func claude(_ readings: [HarnessReading] = []) -> HarnessSnapshot {
@@ -228,6 +228,29 @@ private func key(_ names: String...) -> [HarnessPathPart] { names.map { .key($0)
         #expect(refusal(HarnessWriteGuard.plan(request(.claude, "claude.effort", "set", text("high"), instance: "claude-opus-5-5"), fresh: other)) == .badInstance)
     }
 
+    /// The snapshot merges project files, so a member can be in it and not in the user's file: it is not one
+    /// to write to, and a snapshot that does not say is treated the same way.
+    @Test func step4AMemberTheUserFileDoesNotHoldIsRefused() {
+        let cases: [(name: String, harness: Harness, id: String, instance: String, held: Bool?)] = [
+            ("claude, project only", .claude, "claude.effort", "claude-opus-5-5", false),
+            ("claude, not said", .claude, "claude.effort", "claude-opus-5-5", nil),
+            ("claude per-model window, project only", .claude, "claude.compactAtModel", "claude-opus-5-5", false),
+            ("codex, project only", .codex, "codex.mcp", "github", false),
+            ("codex, not said", .codex, "codex.mcp", "github", nil),
+        ]
+        for item in cases {
+            let reading = HarnessReading(id: item.id, instance: item.instance, inUserFile: item.held)
+            let fresh = item.harness == .claude ? claude([reading]) : codex(readings: [reading])
+            let value: HarnessValue = item.harness == .claude ? text("high") : .bool(true)
+            let result = HarnessWriteGuard.plan(request(item.harness, item.id, "set", value, instance: item.instance), fresh: fresh)
+            #expect(refusal(result) == .badInstance, "\(item.name)")
+        }
+        // A member the user's file holds with no value set for the row is still one to write to.
+        let held = HarnessReading(id: "claude.effort", instance: "claude-opus-5-5", layers: [], inUserFile: true)
+        #expect(edit(HarnessWriteGuard.plan(request(.claude, "claude.effort", "set", text("high"), instance: "claude-opus-5-5"),
+                                            fresh: claude([held]))) != nil)
+    }
+
     @Test func step4ARowWithNoMemberTakesNoInstance() {
         #expect(refusal(HarnessWriteGuard.plan(request(.claude, "claude.model", "set", text("opus"), instance: "claude-opus-5-5"), fresh: claude())) == .badInstance)
         #expect(refusal(HarnessWriteGuard.plan(request(.codex, "codex.model", "set", text("gpt-6.2-sol"), instance: "x"), fresh: codex())) == .badInstance)
@@ -246,7 +269,7 @@ private func key(_ names: String...) -> [HarnessPathPart] { names.map { .key($0)
         #expect(refusal(HarnessWriteGuard.plan(request(.codex, "codex.model", "set", text("gpt-6.2-astra")), fresh: codex(readings: [pinned]))) == .locked)
         #expect(refusal(HarnessWriteGuard.plan(request(.codex, "codex.model", "unset"), fresh: codex(readings: [pinned]))) == .locked)
         #expect(edit(HarnessWriteGuard.plan(request(.codex, "codex.reviewModel", "set", text("gpt-6.2-astra")), fresh: codex(readings: [pinned]))) != nil)
-        let lockedServer = HarnessReading(id: "codex.mcp", instance: "github", locked: true)
+        let lockedServer = HarnessReading(id: "codex.mcp", instance: "github", locked: true, inUserFile: true)
         let fresh = codex(readings: [lockedServer, member("codex.mcp", "linear")])
         #expect(refusal(HarnessWriteGuard.plan(request(.codex, "codex.mcp", "set", .bool(false), instance: "github"), fresh: fresh)) == .locked)
         #expect(edit(HarnessWriteGuard.plan(request(.codex, "codex.mcp", "set", .bool(false), instance: "linear"), fresh: fresh)) != nil)
