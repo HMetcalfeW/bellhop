@@ -74,6 +74,19 @@ swift build -c release                # must finish with zero warnings (CI fails
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
 - **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json` or
   `~/.claude/settings.json`, and don't run `bellhop-hook install`/`codex-install` against real homes, without asking.
+- **The Agents page writes harness settings only at the user's click.** It may change the settings
+  that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
+  `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of
+  `~/.claude/settings.json` (named keys only, the original and a backup kept, refused when the
+  file is unparsable or has changed), Codex through its own `config/batchWrite` with
+  `expectedVersion` and never a `filePath`. Every write is a click or key in the open island,
+  confirmed in the row. Bellhop keeps no copy of a harness setting. It never writes a no-prompt
+  mode (Claude `bypassPermissions` or `dontAsk`; Codex `approval_policy` `never`, or
+  `default_permissions` at full access), never `approval_policy` `untrusted`, never Codex
+  `sandbox_mode` with any value, and never a hook, a provider, a credential, an MCP launch field,
+  `~/.claude.json`, or an `env` member other than the one the catalog names. Every write goes
+  through `HarnessWriteGuard`, whose second check is an allowlist. A new writable setting is a
+  catalog entry, an allowlist entry and tests; a permission setting also needs a security review.
 - **No certificates in the System keychain.** Local signing uses its own keychain
   (`scripts/make-signing-identity.sh`). Installing or trusting any certificate needs the owner's approval.
 - **Releases are the owner's.** Never run `scripts/release.sh` for real, publish a GitHub release or

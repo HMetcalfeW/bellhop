@@ -305,3 +305,132 @@ private func snapshot(_ harness: AgentHarness, version: String = "sha256:one") -
         #expect(fake.calls.count == 2)
     }
 }
+
+// MARK: - Writes
+
+private func request(_ harness: AgentHarness = .claude, id: String = "claude.model", instance: String? = nil,
+                     op: String = "set", value: HarnessValue? = .string("opus"), version: String = "sha256:one",
+                     cwd: String? = nil) -> HarnessWriteRequest {
+    HarnessWriteRequest(harness: harness, id: id, instance: instance, op: op, value: value, version: version, cwd: cwd)
+}
+
+private func resultJSON(_ result: HarnessWriteResult) -> String {
+    String(decoding: (try? JSONEncoder().encode(result)) ?? Data(), as: UTF8.self)
+}
+
+@Suite struct HarnessSettingsStoreWriteTests {
+    @Test func aWriteSendsTheRequestAsOneJSONArgumentThatTheHooksDecoderAccepts() throws {
+        let fake = FakeHarnessRunner()
+        let store = makeStore(fake)
+        let asked = request(.codex, id: "codex.mcp", instance: "linear", value: .bool(false), cwd: "/Users/you/work/site")
+        store.write(asked) { _ in }
+        #expect(fake.calls.count == 1)
+        #expect(fake.calls[0].executable == "/fake/bellhop-hook")
+        #expect(fake.calls[0].args.count == 3, "write and the request: nothing else")
+        #expect(Array(fake.calls[0].args.prefix(2)) == ["harness-config", "write"])
+        let argument = fake.calls[0].args[2]
+        #expect(HarnessWriteRequest.decode(argument) == asked, "the strict decoder reads back what was sent")
+        #expect(argument.contains("/Users/you/work/site"), "a path is not escaped")
+        #expect(!argument.contains("\"path\"") && !argument.contains("filePath") && !argument.contains("keyPath"))
+    }
+
+    @Test func aRemovalSendsNoValueAndNoInstance() throws {
+        let fake = FakeHarnessRunner()
+        makeStore(fake).write(request(op: "unset", value: nil)) { _ in }
+        let argument = fake.calls[0].args[2]
+        #expect(!argument.contains("\"value\"") && !argument.contains("\"instance\"") && !argument.contains("\"cwd\""))
+        #expect(HarnessWriteRequest.decode(argument)?.op == "unset")
+    }
+
+    private static let answers: [(Int32, HarnessWriteResult)] = [
+        (0, HarnessWriteResult(status: "ok", file: "settings.json", version: "sha256:two")),
+        (0, HarnessWriteResult(status: "overridden", overriddenBy: .project, effective: .string("sonnet"),
+                               file: "settings.json", version: "sha256:two")),
+        (1, HarnessWriteResult(status: "refused", reason: .forbidden)),
+        (1, HarnessWriteResult(status: "conflict")),
+        (1, HarnessWriteResult(status: "unparsable")),
+        (1, HarnessWriteResult(status: "invalid", reason: .staleOption)),
+        (1, HarnessWriteResult(status: "invalid", message: "Codex's own words")),
+        (1, HarnessWriteResult(status: "readonly", reason: .locked)),
+        (1, HarnessWriteResult(status: "backupFailed")),
+        (1, HarnessWriteResult(status: "failed")),
+    ]
+
+    @Test(arguments: answers)
+    func eachStatusOfTheContractDecodesWithItsExit(_ code: Int32, _ answer: HarnessWriteResult) {
+        let fake = FakeHarnessRunner()
+        var got: HarnessWriteResult?
+        makeStore(fake).write(request()) { got = $0 }
+        #expect(got == nil, "nothing until the hook answers")
+        fake.answer(0, code, resultJSON(answer))
+        #expect(got == answer)
+    }
+
+    private static let junk: [(Int32, String)] = [
+        (2, ""),                                         // a bad argument count: stdout is empty
+        (2, #"{"v":1,"status":"ok"}"#),                         // exit 2 never carries an answer
+        (0, ""), (1, ""), (0, "not json"), (1, "[]"),
+        (0, #"{"v":2,"status":"ok"}"#),                         // another contract version
+        (0, #"{"v":1,"status":"saved"}"#),                      // a status the contract does not name
+        (0, #"{"v":1}"#),                                       // no status
+        (1, #"{"v":1,"status":"ok"}"#),                         // a success that exits 1
+        (0, #"{"v":1,"status":"refused","reason":"forbidden"}"#),   // a refusal that exits 0
+        (0, #"{"v":1,"status":"conflict"}"#),
+        (1, #"{"v":1,"status":"overridden"}"#),
+        (3, #"{"v":1,"status":"ok"}"#), (-1, #"{"v":1,"status":"ok"}"#), (127, ""),
+        (1, #"{"v":1,"status":"refused","reason":"somethingNew"}"#),
+        (0, "{\"v\":1,\"status\":\"ok\",\"message\":\"" + String(repeating: "x", count: 70_000) + "\"}"),
+    ]
+
+    @Test(arguments: junk)
+    func junkAnUnknownExitAndAStatusThatDisagreesWithItsExitAreFailed(_ code: Int32, _ output: String) {
+        let fake = FakeHarnessRunner()
+        var got: HarnessWriteResult?
+        makeStore(fake).write(request()) { got = $0 }
+        fake.answer(0, code, output)
+        #expect(got == HarnessWriteResult(status: "failed"))
+    }
+
+    @Test func aStoreWithNoRunnerAnswersFailedAtOnceAndStartsNothing() {
+        let store = HarnessSettingsStore()
+        var answers: [HarnessWriteResult] = []
+        store.write(request()) { answers.append($0) }
+        #expect(answers == [HarnessWriteResult(status: "failed")])
+        #expect(store.loads.isEmpty)
+    }
+
+    @Test func aRequestOverSixteenKilobytesIsNeverSent() {
+        let fake = FakeHarnessRunner()
+        var got: HarnessWriteResult?
+        makeStore(fake).write(request(value: .string(String(repeating: "m", count: 20_000)))) { got = $0 }
+        #expect(fake.calls.isEmpty)
+        #expect(got == HarnessWriteResult(status: "failed"))
+        #expect(HarnessSettingsStore.argument(for: request(value: .string(String(repeating: "m", count: 20_000)))) == nil)
+    }
+
+    @Test func aWriteNeverEditsOrReadsTheStoresSnapshots() {
+        let fake = FakeHarnessRunner()
+        let store = makeStore(fake)
+        store.refresh(.claude, cwd: nil)
+        let good = snapshot(.claude)
+        fake.answer(0, 0, harnessJSON(good))
+        var changes = 0
+        store.onChange = { changes += 1 }
+        store.write(request()) { _ in }
+        fake.answer(1, 0, resultJSON(HarnessWriteResult(status: "ok", version: "sha256:two")))
+        #expect(store.last[.claude] == good, "the caller reads again; the store keeps what it read")
+        #expect(store.load(.claude) == .loaded(good))
+        #expect(fake.calls.count == 2, "and starts no read of its own")
+        #expect(changes == 0)
+    }
+
+    @Test func aResultAfterTheStoreIsGoneStillReachesTheCaller() {
+        let fake = FakeHarnessRunner()
+        var store: HarnessSettingsStore? = makeStore(fake)
+        var got: HarnessWriteResult?
+        store?.write(request()) { got = $0 }
+        store = nil
+        fake.answer(0, 1, resultJSON(HarnessWriteResult(status: "conflict")))
+        #expect(got?.status == "conflict", "a write in flight finishes and its result is applied")
+    }
+}

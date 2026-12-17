@@ -1,4 +1,5 @@
 import AppKit
+import BellhopSupport
 import Observation
 import SwiftUI
 import Testing
@@ -541,5 +542,68 @@ import Testing
         h.onChange = { changes += 1 }
         h.install()
         #expect(h.state == .active && changes == 1)
+    }
+}
+
+/// The Agents question's button writes a setting, so a click that was aimed at what was under it
+/// before it opened, moved or closed is dropped.
+@MainActor @Suite(.serialized) struct SettingsClickGuardAgentsTests {
+    private let fast = HarnessRowID("claude.fast")
+
+    /// A controller whose Agents page holds a loaded Claude snapshot, with the page open.
+    private func rig(_ clock: SettingsClickGuardTests.Box<TimeInterval>) -> SettingsClickGuardTests.Rig {
+        let snapshot = HarnessSnapshot(
+            harness: AgentHarness.claude, version: "sha256:t",
+            files: [HarnessFile(layer: .user, path: "/Users/you/.claude/settings.json", state: "ok")],
+            readings: [HarnessReading(id: "claude.fast", value: .bool(false), origin: .user,
+                                      layers: [HarnessLayerValue(layer: .user, value: .bool(false))])])
+        let rig = SettingsClickGuardTests.Rig()
+        rig.c.harnessStore = HarnessSettingsStore(demo: [.claude: .loaded(snapshot)])
+        rig.c.wireSettings()
+        rig.c.uptime = { clock.value }
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.agents)))
+        return rig
+    }
+
+    @Test func aQuestionThatClosesOnTheControllersPathStartsTheGuardForTheConfirmButtonOnly() throws {
+        let clock = SettingsClickGuardTests.Box<TimeInterval>(1000)
+        let rig = rig(clock)
+        let agents = try #require(rig.c.settingsModel?.agents)
+        agents.perform(.toggle(fast))
+        #expect(agents.question != nil)
+        clock.value += 5
+        let confirm = IslandTarget.settings(.agents(.confirm)), quit = IslandTarget.settings(.quit)
+        rig.c.perform(.settings(.agents(.tab(.codex))))  // a step that closes the question
+        #expect(agents.question == nil)
+        #expect(rig.c.settingsChangeSince(clock.value, for: confirm)! < Motion.rowClickGuard)
+        #expect(rig.c.settingsChangeSince(clock.value, for: quit)! >= 5, "another control keeps its own guard")
+        clock.value += Motion.rowClickGuard + 0.05
+        #expect(rig.c.settingsChangeSince(clock.value, for: confirm)! > Motion.rowClickGuard)
+    }
+
+    @Test func aStepThatLeavesTheQuestionAloneDoesNotRestartTheGuard() throws {
+        let clock = SettingsClickGuardTests.Box<TimeInterval>(1000)
+        let rig = rig(clock)
+        let agents = try #require(rig.c.settingsModel?.agents)
+        agents.perform(.toggle(fast))
+        clock.value += 5
+        let confirm = IslandTarget.settings(.agents(.confirm))
+        // Never opened through the controller, so its stamp is unset: only the page's own change counts.
+        #expect(rig.c.settingsChangeSince(clock.value, for: confirm)! >= 5)
+        rig.c.perform(.settings(.agents(.tab(.claude))))  // the shown tab again: a no-op
+        #expect(agents.question != nil)
+        #expect(rig.c.settingsChangeSince(clock.value, for: confirm)! >= 5)
+    }
+
+    @Test func aGuardedClickOnConfirmIsDroppedByThePolicy() {
+        let target = IslandTarget.settings(.agents(.confirm))
+        let input = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5, sinceSettingsChange: 0.1)
+        #expect(InteractionPolicy.click(input) == .none)
+        let later = ClickInput(shown: .expanded, target: target, clickCount: 1, sinceOpen: 5,
+                               sinceSettingsChange: Motion.rowClickGuard + 0.01)
+        #expect(InteractionPolicy.click(later) == .perform(target))
+        let second = ClickInput(shown: .expanded, target: target, clickCount: 2, sinceOpen: 5, sinceSettingsChange: 5)
+        #expect(InteractionPolicy.click(second) == .none, "a double click never confirms")
     }
 }

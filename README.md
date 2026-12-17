@@ -215,6 +215,12 @@ Codex's settings are read from Codex itself. Claude Code's are read from `~/.cla
 and the folder's `.claude` files; Bellhop can't see managed settings, your shell's environment or
 a `--settings` flag, and any of them can override what is shown.
 
+Rows with a chevron or a switch can be changed. Bellhop asks first, keeps the file as it was
+before its first change and a backup of the last three, and writes only that one setting: through
+Codex's own configuration service for `config.toml`, and as a one-key edit of `settings.json` that
+leaves the rest of the file exactly as it was. If the file changed while the page was open,
+nothing is written. Changes apply to new sessions unless the row says otherwise.
+
 ### Phone alerts
 
 Install ntfy on your iPhone or Android phone and allow notifications for it. On the Mac, open

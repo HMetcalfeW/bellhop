@@ -179,7 +179,9 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         let model = AgentsSettingsModel(store: HarnessSettingsStore(demo: [.claude: .loaded(good)]))
         #expect(model.perform(.openFolder) == .folder)
         #expect(model.perform(.open(HarnessRowID("claude.plugins"))) == .list(HarnessRowID("claude.plugins")))
-        #expect(model.perform(.open(HarnessRowID("claude.model"))) == nil, "not a list")
+        #expect(model.perform(.open(HarnessRowID("claude.model"))) == .list(HarnessRowID("claude.model")),
+                "a choice opens its own page")
+        #expect(model.perform(.open(HarnessRowID("claude.fast"))) == nil, "a switch opens nothing")
         #expect(model.perform(.open(HarnessRowID("nope"))) == nil)
     }
 
@@ -277,10 +279,15 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
             reading("claude.hooks", .count(2)),
             reading("claude.mode", .string("plan"), locked: true),
         ]))
-        #expect(subject.keyRows(for: .home) == [
-            .openFolder, .open(HarnessRowID("claude.extraFolders")), .open(HarnessRowID("claude.plugins")),
-            .reveal(.claude),
-        ])
+        let rows = subject.keyRows(for: .home)
+        #expect(rows.first == .openFolder)
+        #expect(rows.last == .reveal(.claude))
+        #expect(rows.contains(.open(HarnessRowID("claude.extraFolders"))))
+        #expect(rows.contains(.open(HarnessRowID("claude.plugins"))))
+        #expect(rows.contains(.open(HarnessRowID("claude.model"))), "a choice is a row to move to")
+        #expect(rows.contains(.toggle(HarnessRowID("claude.fast"))), "so is a switch")
+        #expect(!rows.contains(.open(HarnessRowID("claude.mode"))), "a locked row")
+        #expect(!rows.contains(.open(HarnessRowID("claude.hooks"))), "information")
     }
 
     @Test func informationLockedAndEmptyRowsAreSkipped() {
@@ -288,7 +295,10 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
             reading("claude.plugins", .list(["a"]), locked: true),
             reading("claude.extraFolders", .list([])),
         ]))
-        #expect(subject.keyRows(for: .home) == [.openFolder, .reveal(.claude)])
+        let rows = subject.keyRows(for: .home)
+        #expect(!rows.contains(.open(HarnessRowID("claude.plugins"))), "locked")
+        #expect(!rows.contains(.open(HarnessRowID("claude.extraFolders"))), "empty")
+        #expect(rows.first == .openFolder && rows.last == .reveal(.claude))
     }
 
     @Test func offScreenRowsAreIncluded() {
@@ -1134,7 +1144,13 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                      "settings-agents-long", "settings-agents-long-profile", "settings-agents-loading",
                      "settings-agents-failed",
                      "settings-agents-failed-stale", "settings-agents-invalid", "settings-agents-no-codex",
-                     "settings-agents-end", "settings-agents-folder", "settings-agents-list"]
+                     "settings-agents-end", "settings-agents-folder", "settings-agents-list",
+                     "settings-agents-choice", "settings-agents-choice-confirm", "settings-agents-choice-saving",
+                     "settings-agents-choice-saved", "settings-agents-choice-overridden",
+                     "settings-agents-choice-conflict", "settings-agents-choice-refused",
+                     "settings-agents-choice-readonly", "settings-agents-choice-models",
+                     "settings-agents-choice-compact", "settings-agents-choice-unknown-model",
+                     "settings-agents-toggle-confirm"]
         #expect(AgentsDemoState.allCases.map(\.fileName) == shots)
         #expect(Set(shots).count == shots.count)
     }
@@ -1277,5 +1293,668 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
         #expect(model.groups.last?.title == "PROVIDER")
         #expect(model.groups.last?.rows.first?.value == "Anthropic")
         #expect(model.keyRows(for: .home).last == .reveal(.claude))
+    }
+}
+
+// MARK: - Changing settings
+
+private func loaded(_ snapshot: HarnessSnapshot, folders: [String] = []) -> (AgentsSettingsModel, FakeHarnessRunner) {
+    let fake = FakeHarnessRunner()
+    let model = liveModel(fake, folders: folders)
+    if snapshot.harness == .codex { model.perform(.tab(.codex)) } else { model.pageDidOpen() }
+    fake.answer(0, 0, harnessJSON(snapshot))
+    return (model, fake)
+}
+
+private func optionIndex(_ value: HarnessValue?, _ id: String, instance: String? = nil, in snapshot: HarnessSnapshot) -> Int {
+    guard let setting = HarnessCatalog.setting(id),
+          let index = HarnessCatalog.options(for: setting, instance: instance, in: snapshot).firstIndex(where: { $0.value == value })
+    else { Issue.record("no option \(String(describing: value)) for \(id)"); return -1 }
+    return index
+}
+
+private func writes(_ fake: FakeHarnessRunner) -> [[String]] {
+    fake.calls.map(\.args).filter { $0.count > 1 && $0[1] == "write" }
+}
+
+private func sentRequest(_ fake: FakeHarnessRunner) -> HarnessWriteRequest? {
+    writes(fake).last.flatMap { $0.count == 3 ? HarnessWriteRequest.decode($0[2]) : nil }
+}
+
+private func answerLastWrite(_ fake: FakeHarnessRunner, _ result: HarnessWriteResult) {
+    let index = fake.calls.lastIndex { $0.args.count > 1 && $0.args[1] == "write" } ?? -1
+    let code: Int32 = ["ok", "overridden"].contains(result.status) ? 0 : 1
+    fake.answer(index, code, String(decoding: (try? JSONEncoder().encode(result)) ?? Data(), as: UTF8.self))
+}
+
+private let claudeHome = snap(.claude, [reading("claude.model", .string("fable"))])
+private let openModel = HarnessRowID("claude.model")
+
+@Suite struct AgentsSettingsModelChoiceTests {
+    @Test func aChoiceRowOpensItsPageAndTheTickFollowsTheUserFile() throws {
+        let (model, _) = loaded(claudeHome)
+        #expect(model.perform(.open(openModel)) == .list(openModel))
+        let page = try #require(model.choicePage(openModel))
+        #expect(page.title == "Model")
+        #expect(page.rows.filter(\.ticked).map(\.name) == ["Fable"])
+        #expect(page.rows.first?.name == "Default", "the entry that removes the key comes first")
+        #expect(page.footer.contains("new sessions"))
+    }
+
+    @Test func aProjectLayerDoesNotMoveTheTickAndIsListedAsInEffect() throws {
+        let layered = reading("claude.model", .string("sonnet"), origin: .project, layers: [
+            HarnessLayerValue(layer: .project, value: .string("sonnet")),
+            HarnessLayerValue(layer: .user, value: .string("opus")),
+        ])
+        let (model, _) = loaded(snap(.claude, [layered]))
+        model.perform(.open(openModel))
+        let page = try #require(model.choicePage(openModel))
+        #expect(page.rows.filter(\.ticked).map(\.name) == ["Opus"], "the tick is what the user's file holds")
+        #expect(page.sources.map(\.layer).count == 2)
+        #expect(page.sources.first?.note == "In effect")
+        #expect(page.sources.last?.note == nil)
+    }
+
+    @Test func aModelSetByHandIsKeptAtTheEndTickedAndPickingItAsksNothing() throws {
+        let hand = snap(.claude, [reading("claude.model", .string("claude-mystery-9"))])
+        let (model, _) = loaded(hand)
+        model.perform(.open(openModel))
+        let page = try #require(model.choicePage(openModel))
+        #expect(page.rows.last?.ticked == true, "never silently lost")
+        #expect(page.rows.filter(\.ticked).count == 1)
+        model.perform(.pick(optionIndex(.string("claude-mystery-9"), "claude.model", in: hand)))
+        #expect(model.question == nil, "it is what the file holds")
+    }
+
+    @Test func aValueTheTableDoesNotOfferIsListedAfterTheDefaultTickedAndIsNoTarget() throws {
+        let hand = snap(.codex, [reading("codex.web", .string("weird"))])
+        let (model, _) = loaded(hand)
+        let id = HarnessRowID("codex.web")
+        model.perform(.open(id))
+        let page = try #require(model.choicePage(id))
+        let byHand = try #require(page.rows.first { $0.option == nil })
+        #expect(byHand.ticked)
+        #expect(byHand.note == "Set by hand")
+        #expect(page.rows.first?.name == "Default")
+        #expect(page.rows[1].option == nil, "right after the default")
+        #expect(model.keyRows(for: .list(id)).count == page.rows.count - 1, "every row but the hand-set one")
+        model.perform(.pick(999))
+        #expect(model.question == nil, "an index no option has asks nothing")
+    }
+
+    @Test func aPickAsksTheQuestionAndSendsNothing() throws {
+        let (model, fake) = loaded(claudeHome)
+        model.perform(.open(openModel))
+        model.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
+        let question = try #require(model.question)
+        #expect(question.text == "Set Model to Opus for Claude Code?")
+        #expect(question.confirm == "Set")
+        #expect(question.detail.contains("Applies to new sessions."))
+        #expect(!question.pointerOnly)
+        #expect(writes(fake).isEmpty, "a pick is not a write")
+        #expect(model.saving == nil)
+    }
+
+    @Test func confirmSendsExactlyTheRequestTheQuestionHeld() throws {
+        let (model, fake) = loaded(claudeHome, folders: ["/Users/you/work/site"])
+        model.perform(.pickFolder("/Users/you/work/site"))
+        fake.answer(1, 0, harnessJSON(claudeHome))
+        model.perform(.open(openModel))
+        model.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
+        model.perform(.confirm)
+        let sent = try #require(sentRequest(fake))
+        #expect(sent == HarnessWriteRequest(harness: .claude, id: "claude.model", op: "set", value: .string("opus"),
+                                            version: "sha256:t", cwd: "/Users/you/work/site"))
+        #expect(model.question == nil)
+        #expect(model.saving?.row == openModel)
+        #expect(model.saving?.option != nil)
+    }
+
+    @Test func theUnsetEntryRemovesTheKey() throws {
+        let (model, fake) = loaded(claudeHome)
+        model.perform(.open(openModel))
+        model.perform(.pick(optionIndex(nil, "claude.model", in: claudeHome)))
+        #expect(model.question?.text == "Set Model to Default for Claude Code?")
+        model.perform(.confirm)
+        let sent = try #require(sentRequest(fake))
+        #expect(sent.op == "unset")
+        #expect(sent.value == nil)
+    }
+
+    @Test func aKeyActivationOfTheAskedChoiceConfirmsAndAnyOtherChoiceDoesNot() throws {
+        let (model, fake) = loaded(claudeHome)
+        model.perform(.open(openModel))
+        let opus = optionIndex(.string("opus"), "claude.model", in: claudeHome)
+        #expect(model.keyActivation(of: .pick(opus)) == .pick(opus), "nothing asked yet: Return picks")
+        model.perform(.pick(opus))
+        #expect(model.keyActivation(of: .pick(opus)) == .confirm)
+        let sonnet = optionIndex(.string("sonnet"), "claude.model", in: claudeHome)
+        #expect(model.keyActivation(of: .pick(sonnet)) == .pick(sonnet))
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func pickingTheCurrentValueTheAskedOneOrALockedRowAsksNothing() {
+        let (model, _) = loaded(claudeHome)
+        model.perform(.open(openModel))
+        model.perform(.pick(optionIndex(.string("fable"), "claude.model", in: claudeHome)))
+        #expect(model.question == nil, "already what the file holds")
+        model.perform(.pick(-1))
+        model.perform(.pick(10_000))
+        #expect(model.question == nil)
+
+        let locked = snap(.claude, [reading("claude.model", .string("fable"), origin: .managed, locked: true)])
+        let (pinned, _) = loaded(locked)
+        pinned.perform(.open(openModel))
+        pinned.perform(.pick(optionIndex(.string("opus"), "claude.model", in: locked)))
+        #expect(pinned.question == nil, "a managed layer pins the row")
+        #expect(pinned.keyRows(for: .list(openModel)).isEmpty)
+    }
+
+    @Test func choicesOnAnotherPageAreNotAccepted() {
+        let (model, _) = loaded(claudeHome)
+        #expect(!model.accepts(.pick(0), on: .home))
+        #expect(!model.accepts(.confirm, on: .folder))
+        #expect(!model.accepts(.pick(0), on: .list(openModel)), "no choice page is open yet")
+        model.perform(.open(openModel))
+        #expect(model.accepts(.pick(0), on: .list(openModel)))
+        #expect(model.accepts(.confirm, on: .list(openModel)))
+        #expect(!model.accepts(.pick(0), on: .list(HarnessRowID("claude.effort"))), "only the page that is open")
+        #expect(!model.accepts(.tab(.codex), on: .list(openModel)))
+        #expect(!model.accepts(.toggle(HarnessRowID("claude.fast")), on: .list(openModel)))
+    }
+
+    @Test func aFailedReadLeavesNoWriteTarget() {
+        let fake = FakeHarnessRunner()
+        let model = liveModel(fake)
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(claudeHome))
+        model.perform(.open(openModel))
+        model.perform(.tab(.codex))
+        model.perform(.tab(.claude))
+        fake.answer(2, 6)
+        guard case .failedStale = model.pageState else { Issue.record("not stale: \(model.pageState)"); return }
+        #expect(model.groups.flatMap(\.rows).allSatisfy { $0.action == nil || $0.opens })
+        model.perform(.open(openModel))
+        model.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
+        #expect(model.question == nil)
+        #expect(model.keyRows(for: .list(openModel)).isEmpty)
+    }
+}
+
+@Suite struct AgentsSettingsModelQuestionTests {
+    private func asked() throws -> (AgentsSettingsModel, FakeHarnessRunner) {
+        let (model, fake) = loaded(claudeHome, folders: ["/Users/you/work/site"])
+        model.perform(.open(openModel))
+        model.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
+        _ = try #require(model.question)
+        return (model, fake)
+    }
+
+    @Test func cancelClosesTheQuestionAndWritesNothing() throws {
+        let (model, fake) = try asked()
+        model.perform(.cancel)
+        #expect(model.question == nil)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func escapeAndLeftCloseTheQuestionBeforeTheyGoBack() throws {
+        let (model, fake) = try asked()
+        #expect(model.closeQuestion())
+        #expect(model.question == nil)
+        #expect(!model.closeQuestion(), "with none open the key goes back")
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func movingTheHighlightToAnotherChoiceClosesTheQuestionButMovingOntoItDoesNot() throws {
+        let (model, fake) = try asked()
+        let opus = optionIndex(.string("opus"), "claude.model", in: claudeHome)
+        model.highlightMoved(to: .pick(opus))
+        #expect(model.question != nil)
+        model.highlightMoved(to: .pick(opus + 1))
+        #expect(model.question == nil)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func aTabAFolderAndBackEachCloseTheQuestionAndWriteNothing() throws {
+        let (a, fakeA) = try asked()
+        a.perform(.tab(.codex))
+        #expect(a.question == nil)
+        let (b, fakeB) = try asked()
+        b.perform(.pickFolder("/Users/you/work/site"))
+        #expect(b.question == nil)
+        let (c, fakeC) = try asked()
+        #expect(c.back(from: .list(openModel)) == .home)
+        #expect(c.question == nil)
+        let (d, fakeD) = try asked()
+        d.perform(.retry)
+        #expect(d.question == nil)
+        for fake in [fakeA, fakeB, fakeC, fakeD] { #expect(writes(fake).isEmpty) }
+    }
+
+    @Test func aPageClosedAndOpenedAgainStartsWithNoQuestionAndNoResult() throws {
+        let (model, _) = try asked()
+        model.settingsDidOpen()
+        #expect(model.question == nil)
+        #expect(model.writeStatus == nil)
+        model.pageDidOpen()
+        #expect(model.question == nil)
+    }
+
+    @Test func aConfirmWithNoQuestionDoesNothing() {
+        let (model, fake) = loaded(claudeHome)
+        model.perform(.confirm)
+        #expect(writes(fake).isEmpty)
+        #expect(model.saving == nil)
+    }
+}
+
+@Suite struct AgentsSettingsModelSwitchTests {
+    private let fast = HarnessRowID("claude.fast")
+
+    private func withFast(_ on: Bool?) -> HarnessSnapshot {
+        snap(.claude, on.map { [reading("claude.fast", .bool($0))] } ?? [])
+    }
+
+    @Test func aSwitchRowIsATargetOnHomeAndOpensNoPage() throws {
+        let (model, _) = loaded(withFast(false))
+        let row = try #require(model.groups.flatMap(\.rows).first { $0.id == fast })
+        #expect(row.control == .toggle(on: false))
+        #expect(row.action == .toggle(fast))
+        #expect(!row.opens)
+        #expect(model.keyRows(for: .home).contains(.toggle(fast)))
+        #expect(AgentsAction.toggle(fast).inList)
+        #expect(AgentsAction.toggle(fast).isRow)
+        #expect(!AgentsAction.toggle(fast).hasChevron)
+        #expect(model.perform(.toggle(fast)) == nil, "it asks a question and goes nowhere")
+    }
+
+    @Test func aClickAsksUnderTheRowAndLeavesTheSwitchWhereItIs() throws {
+        let (model, fake) = loaded(withFast(false))
+        model.perform(.toggle(fast))
+        let question = try #require(model.question)
+        #expect(question.row == fast)
+        #expect(question.option == nil)
+        #expect(question.text == "Turn on Fast mode for Claude Code?")
+        #expect(question.confirm == "Turn On")
+        #expect(question.detail.contains("Uses your limits faster."))
+        #expect(model.groups.flatMap(\.rows).first { $0.id == fast }?.control == .toggle(on: false))
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func aSecondClickOnTheSwitchClosesTheQuestion() {
+        let (model, fake) = loaded(withFast(false))
+        model.perform(.toggle(fast))
+        model.perform(.toggle(fast))
+        #expect(model.question == nil)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func confirmingTurnsItOnWithTheTablesSide() throws {
+        let (model, fake) = loaded(withFast(false))
+        model.perform(.toggle(fast))
+        #expect(model.keyActivation(of: .toggle(fast)) == .confirm)
+        model.perform(.confirm)
+        let sent = try #require(sentRequest(fake))
+        #expect(sent == HarnessWriteRequest(harness: .claude, id: "claude.fast", op: "set", value: .bool(true),
+                                            version: "sha256:t"))
+    }
+
+    @Test func turningOffADefaultOffSwitchRemovesTheKey() throws {
+        let (model, fake) = loaded(withFast(true))
+        model.perform(.toggle(fast))
+        #expect(model.question?.text == "Turn off Fast mode for Claude Code?")
+        model.perform(.confirm)
+        let sent = try #require(sentRequest(fake))
+        #expect(sent.op == "unset")
+        #expect(sent.value == nil)
+    }
+
+    @Test func aSwitchThatIsLockedOrNotInTheCatalogAsksNothing() {
+        let locked = snap(.claude, [reading("claude.fast", .bool(true), origin: .managed, locked: true)])
+        let (pinned, fake) = loaded(locked)
+        pinned.perform(.toggle(fast))
+        #expect(pinned.question == nil)
+        #expect(!pinned.keyRows(for: .home).contains(.toggle(fast)))
+        let (model, _) = loaded(claudeHome)
+        model.perform(.toggle(HarnessRowID("claude.model")))
+        model.perform(.toggle(HarnessRowID("claude.nothing")))
+        model.perform(.toggle(HarnessRowID("codex.notifications")))
+        #expect(model.question == nil, "a choice, an unknown id and the other harness's row")
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func aOneWaySwitchIsShownAndIsNoTarget() throws {
+        // `on: .notOffered` means the page can turn it off and never back on.
+        let oneWay = HarnessSetting(
+            id: "claude.oneway", harness: .claude, group: .model, label: "One way", path: [.key("oneWay")],
+            kind: .toggle, tier: .toggle, read: .scalar,
+            write: HarnessWrite(options: .onOff(on: .notOffered, off: .write(.bool(false)))))
+        let model = AgentsSettingsModel(
+            store: HarnessSettingsStore(demo: [.claude: .loaded(snap(.claude, [reading("claude.oneway", .bool(false))]))]),
+            home: "/Users/you", catalog: { $0 == "claude.oneway" ? oneWay : HarnessCatalog.setting($0) })
+        model.perform(.toggle(HarnessRowID("claude.oneway")))
+        #expect(model.question == nil)
+    }
+
+    @Test func aMemberSwitchNeedsAMemberAlreadyInTheFile() throws {
+        let linear = reading("codex.mcp", .bool(true), instance: "linear")
+        let (model, fake) = loaded(snap(.codex, [linear]))
+        let id = HarnessRowID("codex.mcp", "linear")
+        model.perform(.toggle(id))
+        #expect(model.question?.text == "Turn off MCP server · linear for Codex?")
+        model.perform(.confirm)
+        let sent = try #require(sentRequest(fake))
+        #expect(sent.instance == "linear")
+        #expect(sent.value == .bool(false))
+        model.perform(.toggle(HarnessRowID("codex.mcp", "ghost")))
+        #expect(model.question == nil, "no such member in the file")
+        model.perform(.toggle(HarnessRowID("codex.mcp")))
+        #expect(model.question == nil, "an each row needs its member")
+    }
+}
+
+@Suite struct AgentsSettingsModelWriteFlowTests {
+    private func writing() throws -> (AgentsSettingsModel, FakeHarnessRunner) {
+        let (model, fake) = loaded(claudeHome)
+        model.perform(.open(openModel))
+        model.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
+        model.perform(.confirm)
+        return (model, fake)
+    }
+
+    @Test func whileAWriteRunsNoChoiceAndNoSwitchIsATargetAndNothingElseIsSent() throws {
+        let (model, fake) = try writing()
+        #expect(model.saving != nil)
+        #expect(model.keyRows(for: .list(openModel)).isEmpty)
+        #expect(model.keyRows(for: .home).allSatisfy { if case .toggle = $0 { false } else { true } })
+        let before = fake.calls.count
+        model.perform(.pick(0))
+        model.perform(.toggle(HarnessRowID("claude.fast")))
+        model.perform(.confirm)
+        #expect(fake.calls.count == before, "no second write and no read")
+        #expect(model.question == nil)
+        let row = model.groups.flatMap(\.rows).first { $0.id == openModel }
+        #expect(row?.saving == true)
+        #expect(row?.action == .open(openModel) || row?.action == nil)
+    }
+
+    @Test func anOkResultSavesReadsAgainAndShowsWhereItWasSaved() throws {
+        let (model, fake) = try writing()
+        answerLastWrite(fake, HarnessWriteResult(status: "ok", file: "settings.json", version: "sha256:two"))
+        #expect(model.saving == nil)
+        #expect(model.writeStatus == AgentsResultStatus(text: "Saved to settings.json. A backup is beside it.", dot: nil))
+        let readIndex = fake.calls.count - 1
+        #expect(fake.calls[readIndex].args.prefix(3) == ["harness-config", "read", "claude"])
+        var fresh = claudeHome
+        fresh.version = "sha256:two"
+        fresh.readings = [reading("claude.model", .string("opus"))]
+        fake.answer(readIndex, 0, harnessJSON(fresh))
+        let page = try #require(model.choicePage(openModel))
+        #expect(page.rows.filter(\.ticked).map(\.name) == ["Opus"], "the tick comes from the new read, not from the click")
+    }
+
+    @Test func theLastResultIsClearedByTheNextStep() throws {
+        let (model, fake) = try writing()
+        answerLastWrite(fake, HarnessWriteResult(status: "ok", version: "sha256:two"))
+        #expect(model.writeStatus != nil)
+        model.perform(.tab(.codex))
+        #expect(model.writeStatus == nil)
+    }
+
+    @Test func aStaleVersionIsReportedAndThePageReadsAgain() throws {
+        let (model, fake) = try writing()
+        let reads = fake.calls.count
+        answerLastWrite(fake, HarnessWriteResult(status: "conflict"))
+        #expect(model.writeStatus?.text == "settings.json changed while this page was open. Nothing was written. Check the values and try again.")
+        #expect(model.writeStatus?.dot == .amber)
+        #expect(fake.calls.count == reads + 1, "one read, forced")
+        #expect(fake.calls.last?.args.prefix(3) == ["harness-config", "read", "claude"])
+        #expect(model.saving == nil)
+    }
+
+    @Test func aRefusedWriteSaysSoAndChangesNothingOnThePage() throws {
+        let (model, fake) = try writing()
+        answerLastWrite(fake, HarnessWriteResult(status: "refused", reason: .forbidden))
+        #expect(model.writeStatus == AgentsResultStatus(text: "Bellhop doesn't write that setting.", dot: .red))
+        #expect(model.saving == nil)
+        #expect(model.choicePage(openModel)?.rows.filter(\.ticked).map(\.name) == ["Fable"])
+    }
+
+    @Test func backDuringAWriteStillAppliesItsResultAndReadsAgain() throws {
+        let (model, fake) = try writing()
+        #expect(model.back(from: .list(openModel)) == .home)
+        #expect(model.saving != nil, "the write keeps running")
+        let reads = fake.calls.count
+        answerLastWrite(fake, HarnessWriteResult(status: "ok", file: "settings.json", version: "sha256:two"))
+        #expect(model.saving == nil)
+        #expect(model.writeStatus?.text.hasPrefix("Saved to settings.json") == true)
+        #expect(fake.calls.count == reads + 1)
+    }
+
+    @Test func aWriteForTheOtherTabReadsThatHarnessToo() throws {
+        let (model, fake) = try writing()
+        model.perform(.tab(.codex))
+        let reads = fake.calls.count
+        answerLastWrite(fake, HarnessWriteResult(status: "ok", version: "sha256:two"))
+        let sent = fake.calls[reads...].map(\.args)
+        #expect(sent.contains { $0.prefix(3) == ["harness-config", "read", "claude"] }, "the harness that was written")
+    }
+
+    @Test func aResultAfterTheModelIsGoneIsHarmless() throws {
+        let fake = FakeHarnessRunner()
+        var model: AgentsSettingsModel? = liveModel(fake)
+        model?.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(claudeHome))
+        model?.perform(.open(openModel))
+        model?.perform(.pick(optionIndex(.string("opus"), "claude.model", in: claudeHome)))
+        model?.perform(.confirm)
+        model = nil
+        answerLastWrite(fake, HarnessWriteResult(status: "ok", version: "sha256:two"))
+        #expect(model == nil)
+    }
+}
+
+@Suite struct AgentsSettingsModelResultCopyTests {
+    private func status(_ result: HarnessWriteResult, harness: AgentHarness = .claude, id: String = "claude.model",
+                        version: String = "sha256:t", folder: String? = nil,
+                        snapshot: HarnessSnapshot? = claudeHome) -> AgentsResultStatus {
+        AgentRows.resultStatus(result, request: HarnessWriteRequest(harness: harness, id: id, op: "set",
+                                                                    value: .string("opus"), version: version),
+                               snapshot: snapshot, folder: folder)
+    }
+
+    private static let cases: [(HarnessWriteResult, String, Bool, Bool)] = [
+        (HarnessWriteResult(status: "ok", version: "sha256:next"), "Saved to settings.json. A backup is beside it.", false, false),
+        (HarnessWriteResult(status: "ok", version: "sha256:t"), "Already set.", false, false),
+        (HarnessWriteResult(status: "conflict"), "settings.json changed while this page was open. Nothing was written. Check the values and try again.", true, true),
+        (HarnessWriteResult(status: "invalid", reason: .staleOption), "That choice is no longer offered. Nothing was written.", true, true),
+        (HarnessWriteResult(status: "readonly"), "Managed settings lock this. Nothing was written.", true, true),
+        (HarnessWriteResult(status: "unparsable"), "settings.json isn't valid JSON, so Bellhop won't change it.", true, true),
+        (HarnessWriteResult(status: "backupFailed"), "Couldn't back up settings.json, so nothing was written.", true, true),
+        (HarnessWriteResult(status: "refused", reason: .forbidden), "Bellhop doesn't write that setting.", true, true),
+        (HarnessWriteResult(status: "failed"), "Couldn't save to settings.json.", true, true),
+    ]
+
+    @Test(arguments: cases)
+    func eachResultHasItsWords(_ result: HarnessWriteResult, _ text: String, _ hasDot: Bool, _ unused: Bool) {
+        let shown = status(result)
+        #expect(shown.text == text)
+        #expect((shown.dot != nil) == hasDot)
+    }
+
+    @Test func aFirstWriteOfANewFileHasNoBackupBesideIt() {
+        #expect(status(HarnessWriteResult(status: "ok", version: "sha256:next"), version: "").text == "Saved to settings.json.")
+    }
+
+    @Test func anOverriddenResultNamesTheLayerTheFolderAndWhatStaysInEffect() {
+        let shown = status(HarnessWriteResult(status: "overridden", overriddenBy: .project, effective: .string("sonnet")),
+                           folder: "~/work/site")
+        #expect(shown.text == "Saved, but Project overrides it in ~/work/site: Sonnet stays in effect.")
+        #expect(shown.dot == .amber)
+    }
+
+    @Test func overriddenWithNoLayerNoFolderAndNoValueStillReadsWhole() {
+        let shown = status(HarnessWriteResult(status: "overridden"))
+        #expect(shown.text == "Saved, but Another layer overrides it.")
+    }
+
+    @Test func codexRefusalCarriesCodexsOwnWordsCleanedAndCut() {
+        let message = "bad\u{0}value \u{1B}[31mred" + String(repeating: "x", count: 400)
+        let shown = status(HarnessWriteResult(status: "invalid", message: message), harness: .codex, id: "codex.model",
+                           snapshot: nil)
+        #expect(shown.dot == .red)
+        #expect(shown.text.hasPrefix("Codex refused that value. "))
+        #expect(shown.text.count <= "Codex refused that value. ".count + 160)
+        #expect(!shown.text.contains("\u{0}") && !shown.text.contains("\u{1B}"))
+        #expect(status(HarnessWriteResult(status: "invalid"), harness: .codex, id: "codex.model").text == "Codex refused that value.")
+        #expect(status(HarnessWriteResult(status: "invalid", message: "x"), harness: .codex, id: "codex.model")
+            .text.hasPrefix("Codex refused"))
+    }
+
+    @Test func aFileNameInTheReplyIsNeverUsed() {
+        let shown = status(HarnessWriteResult(status: "ok", file: "/etc/passwd", version: "sha256:next"))
+        #expect(!shown.text.contains("passwd"))
+        #expect(shown.text.hasPrefix("Saved to settings.json."))
+    }
+
+    @Test func codexNamesItsOwnFile() {
+        #expect(status(HarnessWriteResult(status: "conflict"), harness: .codex, id: "codex.model").text.hasPrefix("config.toml changed"))
+    }
+}
+
+@Suite struct AgentsSettingsModelConsequenceTests {
+    private func setting(_ id: String) -> HarnessSetting { HarnessCatalog.setting(id)! }
+
+    private static let cases: [(String, HarnessValue?, Bool?, String?)] = [
+        ("claude.fast", .bool(true), true, "Uses your limits faster."),
+        ("claude.fast", nil, false, nil),
+        ("claude.memory", nil, false, "Claude stops saving memories between sessions."),
+        ("claude.memory", nil, true, nil),
+        ("claude.subagentModel", .string("haiku"), nil, "Every subagent uses it."),
+        ("claude.compactAt", .int(100_000), nil, "A low limit compacts often."),
+        ("claude.compactAt", .int(350_000), nil, nil),
+        ("codex.speed", .string("fast"), nil, "Uses your limits faster."),
+        ("codex.speed", nil, nil, nil),
+        ("codex.maxThreads", .int(8), nil, "More threads use your limits faster."),
+        ("codex.maxThreads", .int(2), nil, nil),
+        ("codex.web", .string("live"), nil, "Codex can read live web pages."),
+        ("codex.web", .string("cached"), nil, nil),
+        ("codex.mcp", .bool(true), true, "Codex starts this server again."),
+        ("codex.mcp", .bool(false), false, nil),
+        ("claude.model", .string("opus"), nil, nil),
+    ]
+
+    @Test(arguments: cases)
+    func eachConsequenceLine(_ id: String, _ target: HarnessValue?, _ on: Bool?, _ expected: String?) {
+        #expect(AgentRows.consequence(setting(id), to: target, switchOn: on, current: nil) == expected)
+    }
+
+    @Test func turningOffACustomTrailerSaysItReplacesTheText() {
+        #expect(AgentRows.consequence(setting("claude.commitTrailer"), to: .string(""), switchOn: false,
+                                      current: .string("Made by me")) == "Replaces your custom text.")
+        #expect(AgentRows.consequence(setting("claude.commitTrailer"), to: .string(""), switchOn: false, current: nil) == nil)
+    }
+
+    @Test func everyAppliesCaseHasItsSentence() {
+        #expect(AgentRows.appliesText(.newSessions) == "Applies to new sessions.")
+        #expect(AgentRows.appliesText(.live) == "Open sessions pick this up at once.")
+        #expect(AgentRows.appliesText(.reload) == "Open Codex sessions reload it.")
+        #expect(AgentRows.appliesText(.restart) == "Applies after Codex restarts.")
+        #expect(AgentRows.appliesText(.unknown).hasPrefix("Applies to new sessions."))
+    }
+}
+
+@Suite struct AgentsSettingsModelLooseningTests {
+    /// The shipped table has no row that loosens yet, so the catalog is replaced by one that has.
+    private static let ranks = ["strict": 0, "normal": 1, "lax": 2]
+    private let mode = HarnessSetting(
+        id: "claude.mode", harness: .claude, group: .model, label: "Ask mode", path: [.key("askMode")],
+        kind: .choice, tier: .edit, read: .scalar,
+        write: HarnessWrite(options: .fixed([
+            HarnessOption(value: .string("strict"), name: "Strict"),
+            HarnessOption(value: .string("normal"), name: "Normal"),
+            HarnessOption(value: .string("lax"), name: "Lax"),
+            HarnessOption(value: .string("odd"), name: "Odd"),
+        ]), unsetName: "Default", loosens: .byRank(Self.ranks, unset: 1)))
+
+    private func model(user: String = "normal") -> (AgentsSettingsModel, FakeHarnessRunner) {
+        let fake = FakeHarnessRunner()
+        let model = AgentsSettingsModel(
+            store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner),
+            home: "/Users/you", catalog: { $0 == "claude.mode" ? self.mode : HarnessCatalog.setting($0) })
+        model.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(snap(.claude, [reading("claude.mode", .string(user))])))
+        model.perform(.open(HarnessRowID("claude.mode")))
+        return (model, fake)
+    }
+
+    private func index(_ value: String) -> Int {
+        (try? #require(HarnessCatalog.options(for: mode, instance: nil, in: snap(.claude, [reading("claude.mode", .string("normal"))]))
+            .firstIndex { $0.value == .string(value) })) ?? -1
+    }
+
+    @Test func aLooseningChoiceSaysTheAgentWillAskLessAndNeedsAPointerClick() throws {
+        let (model, fake) = model()
+        model.perform(.pick(index("lax")))
+        let question = try #require(model.question)
+        #expect(question.pointerOnly)
+        #expect(question.detail.hasPrefix("Claude Code will ask you less."))
+        #expect(model.keyActivation(of: .pick(index("lax"))) == .pick(index("lax")), "a key never confirms it")
+        #expect(writes(fake).isEmpty)
+        model.perform(.confirm)
+        #expect(sentRequest(fake)?.value == .string("lax"), "a click on the button does")
+    }
+
+    @Test func aTighteningChoiceMayBeConfirmedWithTheKeyboard() throws {
+        let (model, _) = model()
+        model.perform(.pick(index("strict")))
+        let question = try #require(model.question)
+        #expect(!question.pointerOnly)
+        #expect(!question.detail.contains("ask you less"))
+        #expect(model.keyActivation(of: .pick(index("strict"))) == .confirm)
+    }
+
+    @Test func aChoiceBellhopCannotRankIsLooseningAndSaysSo() throws {
+        let (model, _) = model()
+        model.perform(.pick(index("odd")))
+        let question = try #require(model.question)
+        #expect(question.pointerOnly)
+        #expect(question.detail.hasPrefix("Bellhop can't tell whether Claude Code will ask you less."))
+        #expect(model.keyActivation(of: .pick(index("odd"))) == .pick(index("odd")))
+    }
+
+    @Test func removingTheKeyIsRankedByTheUnsetRank() throws {
+        let (model, _) = model(user: "lax")
+        let none = (try? #require(HarnessCatalog.options(for: mode, instance: nil, in: snap(.claude, [reading("claude.mode", .string("lax"))]))
+            .firstIndex { $0.value == nil })) ?? -1
+        model.perform(.pick(none))
+        #expect(model.question?.pointerOnly == false, "lax to the default of normal is a tightening")
+    }
+}
+
+@Suite struct AgentsSettingsModelUnlistedModelTests {
+    @Test func aModelCodexDidNotListGetsAFooterAndNoInventedChoices() throws {
+        let readings = [reading("codex.model", .string("gpt-9-unlisted")), reading("codex.effort", .string("high"))]
+        let listed = HarnessModel(id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: ["low", "high"], defaultEffort: "low",
+                                  isDefault: true)
+        let (model, _) = loaded(snap(.codex, readings, models: [listed]))
+        let id = HarnessRowID("codex.effort")
+        model.perform(.open(id))
+        let page = try #require(model.choicePage(id))
+        #expect(page.footer.hasSuffix("Codex didn't list this model's choices."))
+        #expect(page.rows.map(\.name) == ["Default", "High"], "the unset entry and the value in the file, nothing else")
+    }
+
+    @Test func aListedModelHasNoSuchFooterAndMarksItsDefaultEffort() throws {
+        let readings = [reading("codex.model", .string("gpt-6.2-sol"))]
+        let listed = HarnessModel(id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: ["low", "high"], defaultEffort: "low",
+                                  isDefault: true)
+        let (model, _) = loaded(snap(.codex, readings, models: [listed]))
+        let id = HarnessRowID("codex.effort")
+        model.perform(.open(id))
+        let page = try #require(model.choicePage(id))
+        #expect(!page.footer.contains("didn't list"))
+        #expect(page.rows.first { $0.name == "Low" }?.note == "Default for this model")
+        #expect(page.rows.first { $0.name == "High" }?.note == nil)
     }
 }
