@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Reading, backing up and rewriting a JSON config file that belongs to someone else (Claude's
@@ -6,6 +7,8 @@ import Foundation
 public enum ConfigFile {
     /// How many `<name>.bellhop-backup-*` files of one config file are kept.
     public static let backupsKept = 3
+    /// Upper bound on bytes read from a config file to guard against unbounded reads.
+    private static let maxFileBytes = 16 * 1024 * 1024
 
     /// `url` with any symlinks followed, including a dangling one, so a write lands on the file the
     /// link points at and leaves the link in place.
@@ -21,10 +24,36 @@ public enum ConfigFile {
         return current.standardizedFileURL
     }
 
-    /// The JSON object in the file at `url`. nil when the file exists but is not a JSON object; an
-    /// absent, unreadable or empty file is `[:]`.
+    /// The JSON object in the file at `url`. Nil when the file cannot be opened, is not a regular
+    /// file, cannot be read, or is not a JSON object; an absent or empty file is `[:]`.
     public static func loadObject(at url: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: url) else { return [:] }
+        let (fd, openErrno): (Int32, Int32) = url.path.withCString { path in
+            let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            return (fd, fd < 0 ? errno : 0)
+        }
+        guard fd >= 0 else { return openErrno == ENOENT ? [:] : nil }
+        defer { Darwin.close(fd) }
+
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0,
+              info.st_size <= maxFileBytes
+        else { return nil }
+
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            if data.count + n > maxFileBytes { return nil }
+            data.append(contentsOf: chunk[0..<n])
+        }
+
         if data.isEmpty { return [:] }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }

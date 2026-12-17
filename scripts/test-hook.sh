@@ -19,7 +19,7 @@ SUPPORT="$T/Library/Application Support/Bellhop"
 SOCK="$SUPPORT/bellhop.sock"
 SPOOL="$SUPPORT/sessions"
 LISTENER_PID=""
-cleanup() { [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null; rm -rf "${T:?}"; }
+cleanup() { [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null; chmod -R u+rwX "${T:?}" 2>/dev/null || true; rm -rf "${T:?}"; }
 trap cleanup EXIT
 
 pass=0; fail=0; skip=0
@@ -400,6 +400,19 @@ echo '{ this is not json' > "$SETTINGS"; cp "$SETTINGS" "$T/broken.json"
 "$HOOK" install >/dev/null 2>&1; rc=$?
 check "corrupt settings: install refuses with exit 1" test $rc -eq 1
 check "corrupt settings: file untouched" cmp -s "$SETTINGS" "$T/broken.json"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo '{"model":"keep-me"}' > "$SETTINGS"; cp "$SETTINGS" "$T/unreadable.json"
+  chmod 000 "$SETTINGS"
+  "$HOOK" install >/dev/null 2>&1; rc=$?
+  chmod 600 "$SETTINGS"
+  check "unreadable settings: install refuses with non-zero exit" test $rc -ne 0
+  check "unreadable settings: file untouched" cmp -s "$SETTINGS" "$T/unreadable.json"
+  chmod 500 "$CLAUDE"
+  "$HOOK" install >"$T/o" 2>&1; rc=$?
+  chmod 700 "$CLAUDE"
+  check "unbackupable settings: install refuses at backup and leaves file untouched" bash -c "[ $rc -ne 0 ] && grep -q 'Could not back up' '$T/o' && cmp -s '$SETTINGS' '$T/unreadable.json'"
+fi
 
 echo "== codex install / status / uninstall (no codex binary)"
 CX="$T/.codex"; HJ="$CX/hooks.json"
@@ -2018,6 +2031,34 @@ check "harness-config/rules: no source file names auth.json" bash -c "! grep -rq
 check "harness-config/rules: harness-config builds no permission flag" bash -c "! grep -qE -e '--dangerously|--permission-mode|-a never' Sources/BellhopHook/HarnessConfig.swift Sources/BellhopHook/CodexRPC.swift"
 check "harness-config/rules: Codex is started with app-server and nothing else" bash -c "[ \"\$(grep -c 'arguments = ' Sources/BellhopHook/CodexRPC.swift)\" = 1 ] && grep -q 'arguments = \\[\"app-server\"\\]' Sources/BellhopHook/CodexRPC.swift"
 rm -rf "${HCH:?}" "${HCX:?}" "${HS:?}" "${HP:?}"; rm -f "$T/app-mode" "$T/hc.all"
+
+# Await tests rely on BELLHOP_HOME, BELLHOP_APP_PATH and BELLHOP_AWAIT_ALARM, which only a debug
+# build honours. Refuse to run any await test against a binary that does not advertise debug
+# overrides so a release binary can never touch the real support directory's decide.sock.
+require_debug_test_overrides() {
+  local bin="$1" probe_out="" rc=0
+  probe_out="$("$bin" --probe-isolated-test-overrides </dev/null 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ] || [ "$probe_out" != "BELLHOP_DEBUG_TEST_OVERRIDES=1" ]; then
+    echo "FAIL: $bin does not support debug-only await test overrides (release builds ignore BELLHOP_HOME)" >&2
+    return 1
+  fi
+}
+
+FAKE_SILENT_HOOK="$T/fake-silent-hook"
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_SILENT_HOOK"
+chmod +x "$FAKE_SILENT_HOOK"
+if ! require_debug_test_overrides "$FAKE_SILENT_HOOK" 2>/dev/null; then
+  ok "await override guard: rejects a binary that exits 0 without the debug marker"
+else
+  bad "await override guard: rejects a binary that exits 0 without the debug marker"
+fi
+rm -f "$FAKE_SILENT_HOOK"
+if require_debug_test_overrides "$HOOK"; then
+  ok "await override guard: accepts the debug hook binary"
+else
+  bad "await override guard: accepts the debug hook binary"
+  exit 2
+fi
 
 echo "== await: the phone-approval waiter against a fake app on decide.sock"
 DSOCK="$SUPPORT/decide.sock"

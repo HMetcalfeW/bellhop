@@ -615,39 +615,43 @@ enum ProtectedPaths {
         ProjectPaths.components(of: glob).filter { $0 != "." }
     }
 
-    /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance, a brace holds no comma
-    /// (`{a}` and the range `{1..3}`, which engines read literally or as a sequence, not as one
-    /// alternative), or the result would pass 64 variants: such a glob is refused, not guessed at.
-    /// Nil too when the text holds both `{` and `[`: a bracket class can hold `{`, `,` or `}`, which
-    /// an engine reads as class members but this expansion would split on.
+    /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance, nesting passes 8 levels,
+    /// a brace holds no comma (`{a}` and the range `{1..3}`, which engines read literally or as a
+    /// sequence, not as one alternative), or the result would pass 64 variants: such a glob is
+    /// refused, not guessed at. Nil too when the text holds both `{` and `[`: a bracket class can
+    /// hold `{`, `,` or `}`, which an engine reads as class members but this expansion would split on.
     static func expandBraces(_ text: String) -> [String]? {
         if text.hasScalar(in: "{"), text.hasScalar(in: "[") { return nil }
+        let maxDepth = 8
+        let maxVariants = 64
         let glob = Array(text.unicodeScalars)
         var index = 0
-        func sequence(insideBraces: Bool) -> [String]? {
+        func sequence(insideBraces: Bool, depth: Int) -> [String]? {
+            guard depth <= maxDepth else { return nil }
             var out = [""]
             while index < glob.count {
                 let c = glob[index]
-                if insideBraces && (c == "," || c == "}") { return out }
+                if c == "}" { return insideBraces ? out : nil }
+                if insideBraces && c == "," { return out }
                 index += 1
                 guard c == "{" else { out = out.map { $0 + String(c) }; continue }
                 var alternatives: [String] = []
                 var parts = 0
                 while true {
-                    guard let part = sequence(insideBraces: true), index < glob.count else { return nil }
+                    guard let part = sequence(insideBraces: true, depth: depth + 1), index < glob.count else { return nil }
                     alternatives += part
+                    if alternatives.count > maxVariants { return nil }
                     parts += 1
                     let closer = glob[index]
                     index += 1
                     if closer == "}" { break }
                 }
-                guard parts > 1 else { return nil }
+                guard parts > 1, out.count * alternatives.count <= maxVariants else { return nil }
                 out = out.flatMap { head in alternatives.map { head + $0 } }
-                if out.count > 64 { return nil }
             }
             return insideBraces ? nil : out
         }
-        return sequence(insideBraces: false)
+        return sequence(insideBraces: false, depth: 0)
     }
 
     /// `relative` are the path components below the project root.
@@ -729,28 +733,31 @@ struct ToolTarget {
     }
 
     /// One replacement as the phone shows it. `replace_all` changes what the edit does, so it is
-    /// part of the text; a value that is not a boolean is malformed.
+    /// part of the text; a value that is not a true JSON boolean (including integers `0`/`1`) is malformed.
     private static func replacement(_ edit: [String: Any]) -> String? {
         guard let old = edit["old_string"] as? String, let new = edit["new_string"] as? String else { return nil }
         var all = false
         if let flag = edit["replace_all"] {
-            guard let value = flag as? Bool else { return nil }
-            all = value
+            guard let number = flag as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+            all = number.boolValue
         }
         return "--- replace\(all ? " (every occurrence)" : "")\n\(old)\n--- with\n\(new)"
     }
 
+    private static let patchKeys = ["command", "input", "patch"]
     private static let patchHeaders = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
     private static let patchMarkers: Set<String> = ["*** Begin Patch", "*** End Patch", "*** End of File"]
 
     /// Codex `apply_patch`: every `*** Add/Update/Delete File:` and `*** Move to:` target must pass.
-    /// Lines split on `\n` alone, over unicode scalars (Swift reads `\r\n` as one Character, which
-    /// would hide a header behind a carriage return), and each is trimmed of whitespace and `\r`.
-    /// A line that contains `***` and is not exactly a header or marker is refused, so no header
-    /// can slip past by being indented, mis-spaced or run together with other text.
+    /// Exactly one of `command`, `input` or `patch` must be present; providing more than one is
+    /// malformed so no second payload can hide behind the first. Lines split on `\n` alone, over
+    /// unicode scalars (Swift reads `\r\n` as one Character, which would hide a header behind a
+    /// carriage return), and each is trimmed of whitespace and `\r`. A line that contains `***` and
+    /// is not exactly a header or marker is refused, so no header can slip past by being indented,
+    /// mis-spaced or run together with other text.
     private static func patch(_ input: [String: Any], _ paths: ProjectPaths) -> Result<ToolTarget, IneligibleReason> {
-        let text = (input["command"] ?? input["input"] ?? input["patch"]).flatMap(patchText)
-        guard let text else { return .failure(.malformed) }
+        let present = Self.patchKeys.compactMap { input[$0] }
+        guard present.count == 1, let text = patchText(present[0]) else { return .failure(.malformed) }
         // Targets are resolved against the working directory the patch will run in. It may be named,
         // but only as the session's own directory: any other would need its own project check.
         for key in ["workdir", "cwd"] {

@@ -43,6 +43,12 @@ if args.count > 1 {
     case "codex-await": Await.run(agent: .codex)
     case "approve-install": exit(Installer.approve(install: true, agent: args.count > 2 ? args[2] : ""))
     case "approve-uninstall": exit(Installer.approve(install: false, agent: args.count > 2 ? args[2] : ""))
+    #if DEBUG
+    case "--probe-isolated-test-overrides":
+        print("BELLHOP_DEBUG_TEST_OVERRIDES=1")
+        fflush(stdout)
+        exit(0)
+    #endif
     case "help", "--help", "-h":
         print("""
         bellhop-hook: forwards Claude Code hook events to Bellhop.

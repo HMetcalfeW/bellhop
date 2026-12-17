@@ -288,7 +288,7 @@ enum Installer {
 
         settings["hooks"] = hooks.isEmpty ? nil : hooks
 
-        guard save(settings, backup: .bestEffort) else { return 1 }
+        guard save(settings, backup: .required) else { return 1 }
         print(install
             ? "Installed Bellhop hooks for \(events.count) events → \(hookPath)\nNew Claude Code sessions will check in; restart running ones."
             : "Removed Bellhop hooks from \(settingsURL.path)")

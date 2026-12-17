@@ -6,7 +6,7 @@ import Foundation
 /// written before any change. A project's `.agents/hooks.json` is never touched.
 ///
 /// Status codes: 0 installed as this binary writes it, 1 not installed (no such name, or the name is
-/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json is not valid JSON (a file that cannot be read counts as absent).
+/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json is unreadable or not valid JSON.
 enum AgyInstaller {
     static let hookName = "bellhop"
 
@@ -25,7 +25,7 @@ enum AgyInstaller {
 
     static var hooksURL: URL { Installer.home.appendingPathComponent(".gemini/config/hooks.json") }
 
-    /// nil when the file exists but is not a JSON object; an absent or empty file is `[:]`.
+    /// nil when the file cannot be read or is not a JSON object; an absent or empty file is `[:]`.
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: hooksURL) }
 
     // MARK: Ownership
