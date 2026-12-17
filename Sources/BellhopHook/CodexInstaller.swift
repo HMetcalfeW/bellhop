@@ -186,7 +186,7 @@ enum CodexInstaller {
         doc["hooks"] = Installer.approvalHooks(
             existing["hooks"] as? [String: Any] ?? [:], argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: true)
         guard write(doc, over: existing) else { return 5 }
-        print("Installed the phone approval hook for Codex → \(Installer.hookPath)")
+        print("Installed the approval hook for Codex → \(Installer.hookPath)")
 
         guard let codex = findCodex() else { return approveReport(.failure(TrustFailure(reason: "codex not found"))) }
         do {
@@ -202,11 +202,11 @@ enum CodexInstaller {
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
         let stripped = Installer.approvalHooks(hooks, argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: false)
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
-            print("No phone approval hook in \(hooksURL.path)")
+            print("No approval hook in \(hooksURL.path)")
             return 0
         }
         return writeRemoval(existing, stripped, forgetRemoved: false,
-                            done: "Removed the phone approval hook from \(hooksURL.path)",
+                            done: "Removed the approval hook from \(hooksURL.path)",
                             removing: { Installer.isAwaitEntry($0, argument: awaitArgument) },
                             isRemoved: { Installer.isAwaitEntry(["command": $0.command], argument: awaitArgument) })
     }
@@ -217,15 +217,15 @@ enum CodexInstaller {
         let (code, line): (Int32, String)
         switch trust {
         case .failure(let f):
-            (code, line) = (4, "Codex phone approval hook installed; trust unknown (\(f.reason))")
+            (code, line) = (4, "Codex approval hook installed; trust unknown (\(f.reason))")
         case .success(let hooks) where !hooks.contains(where: { $0.command == Installer.command(arguments: awaitArgument) })
             || !hooks.allSatisfy(\.isTrusted):
-            (code, line) = (2, "Codex phone approval hook installed, untrusted; run bellhop-hook approve-install codex")
+            (code, line) = (2, "Codex approval hook installed, untrusted; run bellhop-hook approve-install codex")
         case .success:
             if hasStaleHost() {
-                (code, line) = (3, "Codex phone approval hook installed, trusted; restart Codex (VS Code or terminal sessions)")
+                (code, line) = (3, "Codex approval hook installed, trusted; restart Codex (VS Code or terminal sessions)")
             } else {
-                (code, line) = (0, "Codex phone approval hook installed, trusted")
+                (code, line) = (0, "Codex approval hook installed, trusted")
             }
         }
         print(line)
