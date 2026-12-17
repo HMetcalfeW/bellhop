@@ -193,7 +193,7 @@ private enum Fix {
                                     clock: clock) == .reject(.wrongPairing))
     }
 
-    // MARK: 6.2 parser table (all malformed)
+    // MARK: Parser table (all malformed)
 
     @Test func malformedLines() throws {
         let sig = Base64URL.encode(Data(count: 64))

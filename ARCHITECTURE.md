@@ -44,8 +44,11 @@ never prints to stdout and has a 3 second alarm, so it cannot hold an agent up. 
 Code, 130 for Codex; `Await.swift`), and `bellhop-hook statusline` prints the usage line with a
 2 second limit (`ClaudeStatusLine.swift`).
 
-Not in the shipping code: the Codex `model/list` call. It is gated in
-[the model picker plan](docs/plans/bellhop-model-picker.md) and appears nowhere under `Sources/`.
+The Codex `model/list` call is made by the hook, never by the app itself. `bellhop-hook
+codex-models` asks `codex app-server` for the account's models, and falls back to the catalog built
+into the installed Codex (`codex debug models --bundled`, offline); the New Task form reads it.
+`bellhop-hook harness-config read codex --models` asks for the same list only while the Agents page
+is open.
 
 ## 2. Tech stack
 
@@ -77,7 +80,7 @@ Planned (not on `main`):
 
 | Package | Pin | Why |
 |---|---|---|
-| [Sparkle](https://github.com/sparkle-project/Sparkle) | exactly 2.10.1 | In-app updates from signed GitHub Releases, drawn inside the island with a custom user driver. See [docs/plans/bellhop-github-release-updates.md](docs/plans/bellhop-github-release-updates.md) |
+| [Sparkle](https://github.com/sparkle-project/Sparkle) | exactly 2.10.1 | In-app updates from signed GitHub Releases, drawn inside the island with a custom user driver |
 
 ### 3.2 Apple system frameworks
 
@@ -177,7 +180,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `Tests/BellhopTests/` | Swift Testing suites and shared fixtures (`Support.swift`, `ApprovalFixtures.swift`, and others) |
 | `scripts/` | Build, test, gate, release, install, worktree and demo scripts, and their `test-*.sh` checks |
 | `Resources/` | `Info.plist`, `AppIcon.icns`, `Release.entitlements`; `ThirdPartyLicenses/` arrives with the first third-party package |
-| `docs/` | `plans/` (approved designs), `screens/` (committed renders), `remote/` (the phone page), `releasing.md`, `TODO.md` |
+| `docs/` | `screens/` (committed renders), `remote/` (the phone page and `PROTOCOL.md`, its wire protocol), `releasing.md`, `TODO.md` |
 | `.github/workflows/` | `macos-tests.yml` and `release.yml` |
 | `.agents/skills/` | Repo skills for coding agents; `.claude/skills/` links to them |
 

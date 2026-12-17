@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-/// The words and numbers the island shows (plan 3.8), as pure functions of the sessions.
+/// The words and numbers the island shows, as pure functions of the sessions.
 @Suite struct ViewModelTests {
     init() { _ = TestEnv.support }
 
@@ -109,7 +109,7 @@ import Testing
     }
 
     @Test func subagentsAloneKeepASessionWorkingAndSayHowMany() {
-        // WP10: the main thread stopped, two background subagents still run.
+        // The main thread stopped, two background subagents still run.
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", ts: 1, cwd: "/tmp/p"))
         store.ingest(envelope("Stop", ts: 2, extra: ["last_assistant_message": "Launched."]))

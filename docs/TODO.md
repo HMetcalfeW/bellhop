@@ -15,7 +15,7 @@ it's DRM-protected and Spotify removed previews for new apps.
    - App name: `Bellhop`
    - Description: `Pick songs from my library for Bellhop alert sounds`
    - Redirect URI: `http://127.0.0.1:43821/callback`. Spotify needs a loopback IP,
-     not `localhost`. The port is provisional until the sound plan fixes it.
+     not `localhost`. The port is provisional.
    - Which API/SDKs: **Web API** only.
 3. Save, open **Settings**, and copy the **Client ID**. You don't need the client
    secret; Bellhop uses PKCE. Don't paste the secret anywhere.
@@ -46,4 +46,4 @@ it's DRM-protected and Spotify removed previews for new apps.
 ## Phone relay replies
 
 Phone alerts use ntfy. See [Phone alerts in the README](../README.md#phone-alerts) for setup
-and [the phone relay plan](plans/bellhop-phone-relay.md) for the approval and encrypted-detail work.
+and [the wire protocol](remote/PROTOCOL.md) for the approval and encrypted-detail messages.

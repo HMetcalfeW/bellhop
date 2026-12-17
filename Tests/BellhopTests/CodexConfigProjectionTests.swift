@@ -424,6 +424,37 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
         #expect(reading(shot, "codex.mcp", instance: "bad") == nil)
     }
 
+    /// A member counts as the user's when the user layer has its table, with or without a value for the row;
+    /// the merged config also holds project layers and a disabled layer holds nothing.
+    @Test func aMemberIsMarkedWhenTheUserLayerHoldsItsTable() throws {
+        let userLayer = user(#"{"mcp_servers":{"mine":{"command":"c"},"both":{"command":"c","enabled":true},"str":"text"}}"#)
+        let projectLayer = #"{"name":{"type":"project","dotCodexFolder":"/Users/you/work/.codex"},"version":"v","config":{"mcp_servers":{"theirs":{"command":"c","enabled":true},"both":{"command":"c"}}}}"#
+        let off = #"{"name":{"type":"user","file":"/other/config.toml","profile":null},"version":"v","disabledReason":"x","config":{"mcp_servers":{"hidden":{"command":"c"}}}}"#
+        let merged = #"{"mcp_servers":{"mine":{"command":"c"},"both":{"command":"c","enabled":true},"theirs":{"command":"c","enabled":true},"hidden":{"command":"c"}}}"#
+        let shot = try #require(project(read(config: merged, layers: "[\(projectLayer),\(userLayer),\(off)]")))
+        func held(_ name: String) -> Bool? { reading(shot, "codex.mcp", instance: name)?.inUserFile }
+        #expect(held("mine") == true, "a table with no `enabled`")
+        #expect(held("both") == true)
+        #expect(held("theirs") == false, "only a project file has it")
+        #expect(held("hidden") == false, "only a disabled layer has it")
+        #expect(reading(shot, "codex.mcp", instance: "mine")?.value == nil)
+        #expect(reading(shot, "codex.model")?.inUserFile == nil)
+        // A read with no layers cannot say that the user's file holds anything.
+        let bare = try #require(project(read(config: merged, layers: nil)))
+        #expect(bare.readings.filter { $0.id == "codex.mcp" }.allSatisfy { $0.inUserFile == false })
+    }
+
+    /// A name the writer would refuse reads but is not held, so the page offers no control for it.
+    @Test(arguments: [("good-1_A", true), ("a.b", false), ("sp ace", false),
+                      (String(repeating: "x", count: 64), true), (String(repeating: "x", count: 65), false),
+                      ("caf\u{E9}", false)])
+    func aMemberNameTheWriterWouldRefuseIsNotHeld(name: String, held: Bool) throws {
+        let userLayer = user(#"{"mcp_servers":{"\#(name)":{"command":"c"}}}"#)
+        let merged = #"{"mcp_servers":{"\#(name)":{"command":"c"}}}"#
+        let shot = try #require(project(read(config: merged, layers: "[\(userLayer)]")))
+        #expect(reading(shot, "codex.mcp", instance: name)?.inUserFile == held, "\(name.debugDescription)")
+    }
+
     @Test func noMembersMeansNoRowsAndANameTheContractWouldAlterIsLeftOut() throws {
         #expect(try snapshot("{}").readings.contains { $0.id == "codex.mcp" } == false)
         let shot = try snapshot(#"{"mcp_servers":{"ok":{},"bad\nname":{}}}"#)

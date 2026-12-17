@@ -1,6 +1,6 @@
 import Foundation
 
-// The four edges of the phone relay (docs/plans/bellhop-phone-relay.md).
+// The four edges of the phone relay.
 // The relay code compiles against these alone; the real implementations are the system edges
 // and tests use fakes. Nothing in this file touches the network, a Keychain or a clock.
 

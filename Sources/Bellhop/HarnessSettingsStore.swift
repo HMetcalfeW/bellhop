@@ -6,10 +6,10 @@ import Observation
 /// `BellhopSupport.Harness` here. This is the support library's type under a name that cannot clash.
 typealias AgentHarness = BellhopSupport.Harness
 
-/// Runs `bellhop-hook harness-config read` through an injectable runner and keeps the last
-/// snapshot per harness. Inert by default: `HarnessSettingsStore()` never calls a runner
-/// and never reads a file, so a test or a snapshot cannot touch a real home. Call it from the queue
-/// the runner reports on (the main queue in the app).
+/// Runs `bellhop-hook harness-config read` and `write` through an injectable runner and keeps the
+/// last snapshot per harness. Inert by default: `HarnessSettingsStore()` never calls a runner
+/// and never reads or writes a file, so a test or a snapshot cannot touch a real home. Call it from
+/// the queue the runner reports on (the main queue in the app).
 @Observable
 final class HarnessSettingsStore {
     typealias Runner = (_ executable: String, _ args: [String], _ completion: @escaping (Int32, String) -> Void) -> Void
@@ -110,10 +110,51 @@ final class HarnessSettingsStore {
         }
     }
 
+    /// Asks the hook to write one setting. The request travels as one JSON argument: a child started
+    /// by `Run.detached` has no stdin, and nothing in a request is secret. An inert store, or a
+    /// request that cannot be encoded, answers `failed` at once so a page never waits on a write
+    /// that was not sent. The caller reads again after every result: the store never edits a snapshot.
+    func write(_ request: HarnessWriteRequest, completion: @escaping (HarnessWriteResult) -> Void) {
+        guard let runner, let argument = Self.argument(for: request) else {
+            completion(HarnessWriteResult(status: "failed"))
+            return
+        }
+        runner(binary, ["harness-config", "write", argument]) { code, output in
+            completion(Self.result(exit: code, output: output))
+        }
+    }
+
     /// The snapshot the app accepts, or nil: `HarnessSnapshot.decode` (at most 1 MB, `v` 1, the
     /// harness that was asked for).
     static func decode(_ output: String, expecting harness: AgentHarness) -> HarnessSnapshot? {
         HarnessSnapshot.decode(output, expecting: harness)
+    }
+
+    /// The request as the one argument of `harness-config write`; nil when it is over the 16 KB the
+    /// hook accepts.
+    static func argument(for request: HarnessWriteRequest) -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(request), data.count <= HarnessContract.maxRequestBytes else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Every status the contract names. The success pair comes with exit 0 and the others with exit 1.
+    private static let successStatuses: Set<String> = ["ok", "overridden"]
+    private static let failureStatuses: Set<String> = [
+        "refused", "conflict", "unparsable", "invalid", "readonly", "backupFailed", "failed",
+    ]
+
+    /// What a write's exit and output mean. Exit 2, any other exit, output that does not decode, a
+    /// version other than 1, an unknown status, and a status that disagrees with the exit are all
+    /// `failed`: the write is then treated as not done, and the page reads again.
+    static func result(exit code: Int32, output: String) -> HarnessWriteResult {
+        let failed = HarnessWriteResult(status: "failed")
+        guard code == 0 || code == 1, output.utf8.count <= 64 * 1024,
+              let result = try? JSONDecoder().decode(HarnessWriteResult.self, from: Data(output.utf8)),
+              result.v == 1 else { return failed }
+        let known = code == 0 ? successStatuses : failureStatuses
+        return known.contains(result.status) ? result : failed
     }
 
     private func finish(_ harness: AgentHarness, cwd: String?, token: Int, code: Int32, output: String) {
