@@ -471,7 +471,11 @@ struct ProjectPaths {
     }
 
     /// Resolves `raw` against the project and applies the containment and protected-path checks.
-    func check(_ raw: String) -> Verdict {
+    ///
+    /// `forWrite` adds one rule: nothing under a `node_modules` folder may be changed. A package's
+    /// files run through the `.bin` links on install and on every `npm run`, so an edit of
+    /// `node_modules/pkg/bin/x.js` is an edit of a command. Reading the folder is ordinary.
+    func check(_ raw: String, forWrite: Bool = false) -> Verdict {
         guard !raw.scalarStarts(with: "~") || raw == "~" || raw.scalarStarts(with: "~/") else { return .outside }
         // A path whose `..` or links cannot be settled is never approved.
         guard let path = normalize(raw, base: lexicalRoot), let resolved = resolve(path) else { return .outside }
@@ -500,6 +504,9 @@ struct ProjectPaths {
         // The project root can itself sit inside a protected directory (a session started in
         // `.agents/skills/x`), which the checks below the root never see, so the whole path counts.
         if [resolved, path, mixed].contains(where: hasProtectedDirectory) { return .protected }
+        if forWrite, [resolved, path].contains(where: { ProjectPaths.foldedComponents(of: $0).contains("node_modules") }) {
+            return .protected
+        }
         return .ok(resolved)
     }
 }
@@ -548,7 +555,7 @@ enum ProtectedPaths {
         ".githooks", ".lefthook", ".venv", ".yarn", ".mvn", ".mise", ".devcontainer", ".cursor",
         ".circleci", ".buildkite",
         ".lefthook-local", ".git-hooks", ".direnv", ".tox", ".virtualenv", ".env", ".windsurf", ".zed", ".opencode",
-        ".kiro", ".cline", ".roo", ".continue", ".gitlab", ".gitea", ".forgejo", ".woodpecker", "node_modules",
+        ".kiro", ".cline", ".roo", ".continue", ".gitlab", ".gitea", ".forgejo", ".woodpecker",
         ".clinerules", ".helix", "mise-tasks", ".mise-tasks", ".semaphore", ".amazonq", ".amp", ".junie", ".goose",
         ".nox", ".gradle", ".flox",
     ]
@@ -607,7 +614,7 @@ enum ProtectedPaths {
     }
 
     /// True when the components of a path hold a protected directory, or two neighbours that are
-    /// protected together: `.config/mise*`, `.config/lefthook*`, `mise/conf.d`, `mise/tasks`,
+    /// protected together: `node_modules/.bin`, `.config/mise*`, `.config/lefthook*`, `mise/conf.d`, `mise/tasks`,
     /// `mise/config*.toml`, `venv/bin`, `venv/lib` and `venv/pip.conf`. Pairs are what let a folder
     /// be harmless alone (`.config`, `mise`, `venv`). A name that starts `.env` is protected at any
     /// depth: a folder of that name holds a virtualenv or secrets (`.env/bin`, `.envs/.local`).
@@ -616,6 +623,7 @@ enum ProtectedPaths {
         if folded.contains(where: { directories.contains($0) || $0.scalarStarts(with: ".env") }) { return true }
         return zip(folded, folded.dropFirst()).contains { first, second in
             switch first {
+            case "node_modules": return second == ".bin"
             case ".config": return second.scalarStarts(with: "mise") || second.scalarStarts(with: "lefthook")
             case "mise":
                 return second == "conf.d" || second == "tasks"
@@ -738,7 +746,7 @@ enum ProtectedPaths {
     }
 
     private static func refusedReading(_ glob: String) -> Bool {
-        if glob.hasScalar(in: unspellable) || mentions(glob) { return true }
+        if glob.hasScalar(in: unspellable) || hasExtglob(glob) || mentions(glob) { return true }
         guard let variants = expandBraces(glob) else { return true }
         if variants.contains(where: { segments(of: $0).allSatisfy { $0 == "**" } }) { return true }
         if variants.contains(where: reachesNodeModulesBin) { return true }
@@ -753,9 +761,9 @@ enum ProtectedPaths {
     }
 
     /// Characters that let a pattern spell a name without writing it: an escape, a single-character
-    /// wildcard, a class, and the parentheses of an extended glob (`@(a|b)`, `+(a)`). The operators
-    /// alone (`+`, `@`, `|`) are ordinary in a name (`NSString+Ext.h`, `@scope`).
-    private static let unspellable = "\\?[()"
+    /// wildcard and a class. An extended-glob group is `hasExtglob`; the operators and parentheses
+    /// alone are ordinary in a name (`NSString+Ext.h`, `@scope`, a route group `(auth)`).
+    private static let unspellable = "\\?["
 
     /// True when a Glob `pattern` holds `!`, names a protected path, spells one with an
     /// `unspellable` character, or aims at hidden names with a wildcard dot segment (`.e*`, `.*`).
@@ -766,7 +774,7 @@ enum ProtectedPaths {
     }
 
     private static func targetsProtectedReading(_ glob: String) -> Bool {
-        if glob.hasScalar(in: unspellable) || mentions(glob) { return true }
+        if glob.hasScalar(in: unspellable) || hasExtglob(glob) || mentions(glob) { return true }
         guard let variants = expandBraces(glob) else { return true }
         if variants.contains(where: reachesNodeModulesBin) { return true }
         for candidate in [glob] + variants {
@@ -916,9 +924,10 @@ struct ToolTarget {
     }
 
     /// Checks one path; on success returns its resolved form.
-    private static func resolved(_ raw: String?, _ paths: ProjectPaths) -> Result<String, IneligibleReason> {
+    private static func resolved(_ raw: String?, _ paths: ProjectPaths, write: Bool = false)
+        -> Result<String, IneligibleReason> {
         guard let raw, !raw.isEmpty else { return .failure(.malformed) }
-        switch paths.check(raw) {
+        switch paths.check(raw, forWrite: write) {
         case .ok(let path): return .success(path)
         case .outside: return .failure(.outsideProject)
         case .protected: return .failure(.protectedPath)
@@ -932,7 +941,7 @@ struct ToolTarget {
         if tool == "apply_patch" { return patch(input, paths) }
         let key = tool == "NotebookEdit" ? "notebook_path" : "file_path"
         let path: String
-        switch resolved(input[key] as? String, paths) {
+        switch resolved(input[key] as? String, paths, write: true) {
         case .failure(let reason): return .failure(reason)
         case .success(let p): path = p
         }
@@ -1008,7 +1017,7 @@ struct ToolTarget {
         guard !targets.isEmpty else { return .failure(.malformed) }
         var shown: [String] = []
         for target in targets {
-            switch resolved(target, paths) {
+            switch resolved(target, paths, write: true) {
             case .failure(let reason): return .failure(reason)
             case .success(let p): shown.append(p)
             }
@@ -1185,7 +1194,12 @@ struct ToolTarget {
     /// wildcard may extend to `/work/proj2`.
     private static func literalDirectory(_ glob: String) -> String? {
         var scalars = Array(glob.unicodeScalars)
-        if let wildcard = scalars.firstIndex(where: { "*?[{()".unicodeScalars.contains($0) }) {
+        // An extended-glob group (`@(`, `+(`, `!(`) starts at its `(`; a bare `(` is a name.
+        let wildcard = scalars.indices.first { at in
+            "*?[{".unicodeScalars.contains(scalars[at])
+                || (scalars[at] == "(" && at > 0 && "@+!".unicodeScalars.contains(scalars[at - 1]))
+        }
+        if let wildcard {
             guard let slash = scalars[..<wildcard].lastIndex(of: "/") else { return nil }
             scalars = Array(scalars[...slash])
         }

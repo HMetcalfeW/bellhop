@@ -346,7 +346,7 @@ struct ApprovalGateTests {
     }
 
     @Test("a Glob that could spell a name with ?, [ or an extended-glob operator is refused", arguments: [
-        "[a-b]*.swift", "file?.swift", "Foo?.swift", "@(.en|x)vrc", "@(.gi|x)t/**", "+(a|b).swift", "src/(a|b).swift",
+        "[a-b]*.swift", "file?.swift", "Foo?.swift", "@(.en|x)vrc", "@(.gi|x)t/**", "+(a|b).swift", "!(a).swift", "*(node_modules)/.bin/x",
     ])
     func globCannotSpellANameByOperator(_ glob: String) {
         #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
@@ -840,8 +840,7 @@ struct ApprovalPathTests {
         ".Lefthook-Local/x.sh", ".GIT-HOOKS/pre-commit", ".Direnv/x", ".TOX/py/bin/x", ".Virtualenv/bin/x",
         ".ENV/bin/activate", ".Windsurf/rules/x.md", ".Zed/settings.json", ".OpenCode/x.json", ".Kiro/steering/x.md",
         ".Cline/x.md", ".Roo/rules/x.md", ".Continue/config.json", ".GitLab/ci/x.yml", ".Gitea/workflows/x.yml",
-        ".Forgejo/workflows/x.yml", ".Woodpecker/x.yml", "node_modules/pkg/index.js", "Node_Modules/.bin/tsc",
-        "sub/node_modules/x/package.json",
+        ".Forgejo/workflows/x.yml", ".Woodpecker/x.yml", "Node_Modules/.bin/tsc",
         "mise/conf.d/x.toml", "Mise/Conf.D/x.toml", "sub/mise/tasks/build", "MISE/TASKS/x", ".config/mise/tasks/x",
         "venv/bin/activate", "Venv/Lib/python3.12/site-packages/x.py", "sub/venv/bin/python",
         "AGENTS.override.md", "sub/agents.override.md", ".CursorRules", ".windsurfrules", ".ClineRules", ".roorules",
@@ -909,7 +908,7 @@ struct ApprovalPathTests {
         for glob in ["*.pth", "**/mise.*.toml", ".config/mise/**", "lefthook.*", "**/lefthook*.yml",
                      ".lefthook-local.json", "mise/config.toml", "**/mise/config*.toml", ".config/lefthook/**", "mise/conf.d/**", "mise/tasks/**",
                      "venv/bin/**", "**/.huskyrc*", "lint-staged.config.*", "**/simple-git-hooks.json",
-                     "node_modules/**", "**/node_modules/x", "**/mise.toml", "mise.*", "**/.mise.*", "*mise.toml"] {
+                     "node_modules/**", "**/mise.toml", "mise.*", "**/.mise.*", "*mise.toml"] {
             #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
             #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
         }
@@ -987,7 +986,7 @@ struct ApprovalPathTests {
     }
 
     @Test("a glob with an extended-glob operator is refused", arguments: [
-        "@(.en|x)vrc", "@(.gi|x)t/**", "+(.en)vrc", "src/!(a)", "**/@(a|b).swift", "(a)", "*(a|b).swift", "a)b",
+        "@(.en|x)vrc", "@(.gi|x)t/**", "+(.en)vrc", "src/!(a)", "**/@(a|b).swift", "*(a|b).swift", "?(a).swift", "@(a)", "x/!(a)/y",
     ])
     func extglobRefused(_ glob: String) {
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
@@ -1306,7 +1305,7 @@ struct ApprovalPathTests {
         #expect(edit(".bin/tsc", cwd: modules) == .no(.protectedPath))
         #expect(edit("sub/../.bin/tsc", cwd: modules) == .no(.protectedPath))
         #expect(edit("Node_Modules/.BIN/x", cwd: project) == .no(.protectedPath))
-        // Every package file can run on install or import, so the whole folder is protected.
+        // A write under node_modules is refused (see `writesUnderNodeModules`); a read is not.
         #expect(edit("pkg/index.js", cwd: modules) == .no(.protectedPath))
         #expect(isEligible(edit("a.js", cwd: "\(project)/bin")))
     }
@@ -1548,7 +1547,7 @@ struct ApprovalPathTests {
         #expect(evaluate(request("Glob", ["pattern": ".bin/tool", "path": "node_modules"])) == .no(.protectedPath))
         #expect(evaluate(request("Glob", ["pattern": ".bin/*", "path": "node_modules"])) == .no(.protectedPath))
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": ".bin/tsc", "path": "node_modules"])) == .no(.protectedPath))
-        #expect(evaluate(request("Glob", ["pattern": "pkg/*.js", "path": "node_modules"])) == .no(.protectedPath))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "pkg/*.js", "path": "node_modules"]))))
         #expect(isEligible(evaluate(request("Glob", ["pattern": ".bin/tool", "path": "src"]))))
     }
 
@@ -2508,6 +2507,54 @@ struct ApprovalPathTests {
         #expect(evaluate(request("Read", ["file_path": path])) == .no(.protectedPath), "\(path)")
         #expect(evaluate(request("Write", ["file_path": path, "content": "x"])) == .no(.protectedPath), "\(path)")
         #expect(evaluate(request("Grep", ["pattern": "x", "path": path])) == .no(.protectedPath), "\(path)")
+    }
+
+    /// A package's files run through the `.bin` links, so a write there is a write to a command.
+    @Test("a write under a node_modules folder is refused, and a read of it is not", arguments: [
+        "node_modules/pkg/index.js", "node_modules/pkg/bin/x.js", "sub/node_modules/x/package.json",
+        "Node_Modules/pkg/a.js", "node_modules/@scope/pkg/cli.js", "packages/app/node_modules/pkg/index.js",
+    ])
+    func writesUnderNodeModules(_ path: String) {
+        let patch = "*** Begin Patch\n*** Update File: \(path)\n*** End Patch"
+        let moved = "*** Begin Patch\n*** Update File: src/a.js\n*** Move to: \(path)\n*** End Patch"
+        #expect(edit(path) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Write", ["file_path": path, "content": "x"])) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("MultiEdit", ["file_path": path, "edits": [["old_string": "a", "new_string": "b"]]]))
+                == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("NotebookEdit", ["notebook_path": path, "new_source": "x"])) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("apply_patch", ["command": moved], agent: "codex")) == .no(.protectedPath), "\(path)")
+        // Reads, searches and listings of the same files keep their verdict.
+        #expect(isEligible(evaluate(request("Read", ["file_path": path]))), "\(path)")
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "path": path]))), "\(path)")
+        #expect(isEligible(evaluate(request("Glob", ["pattern": path]))), "\(path)")
+    }
+
+    @Test("a write of a name that only looks like node_modules stays eligible", arguments: [
+        "node_module/pkg/index.js", "src/node_modules.md", "my_node_modules/x.js", "node-modules/x.js",
+    ])
+    func writesNearNodeModules(_ path: String) {
+        #expect(isEligible(edit(path)), "\(path)")
+    }
+
+    @Test("a write from a session started inside node_modules is refused, a read is not")
+    func writesFromInsideNodeModules() {
+        let cwd = "\(project)/node_modules/pkg"
+        #expect(edit("index.js", cwd: cwd) == .no(.protectedPath))
+        #expect(evaluate(request("Write", ["file_path": "x.js", "content": "x"], cwd: cwd)) == .no(.protectedPath))
+        #expect(isEligible(evaluate(request("Read", ["file_path": "index.js"], cwd: cwd))))
+        #expect(edit(".bin/x", cwd: "\(project)/node_modules") == .no(.protectedPath))
+        #expect(evaluate(request("Read", ["file_path": ".bin/x"], cwd: "\(project)/node_modules")) == .no(.protectedPath))
+    }
+
+    @Test("a route group or a name with parentheses is a plain name, an extended-glob group is not", arguments: [
+        ("app/(auth)/**/*.tsx", true), ("src/(a)b/**/*.swift", true), ("app/(auth)/page.tsx", true), ("src/(a|b).swift", true),
+        ("(a)", true), ("a)b", true), ("@(.en|x)vrc", false), ("@(.gi|x)t/**", false), ("*(node_modules)/.bin/x", false),
+        ("!(x)", false), ("+(a|b).swift", false), ("?(a).swift", false), ("src/@(a|b)/x", false),
+    ])
+    func parenthesesAreNamesUnlessAnExtglobGroup(_ glob: String, _ eligible: Bool) {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))) == eligible, "Glob \(glob)")
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob]))) == eligible, "Grep \(glob)")
     }
 
     @Test("names that only look like .env stay eligible", arguments: [
