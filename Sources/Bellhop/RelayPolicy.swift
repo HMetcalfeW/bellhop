@@ -504,7 +504,7 @@ struct ProjectPaths {
         // The project root can itself sit inside a protected directory (a session started in
         // `.agents/skills/x`), which the checks below the root never see, so the whole path counts.
         if [resolved, path, mixed].contains(where: hasProtectedDirectory) { return .protected }
-        if forWrite, [resolved, path].contains(where: { ProjectPaths.foldedComponents(of: $0).contains("node_modules") }) {
+        if forWrite, [resolved, path, mixed].contains(where: { ProjectPaths.foldedComponents(of: $0).contains("node_modules") }) {
             return .protected
         }
         return .ok(resolved)
@@ -620,7 +620,7 @@ enum ProtectedPaths {
     /// depth: a folder of that name holds a virtualenv or secrets (`.env/bin`, `.envs/.local`).
     static func hasProtectedDirectory(components parts: [String]) -> Bool {
         let folded = parts.map(fold)
-        if folded.contains(where: { directories.contains($0) || $0.scalarStarts(with: ".env") }) { return true }
+        if folded.contains(where: { directories.contains($0) || isEnvName($0) }) { return true }
         return zip(folded, folded.dropFirst()).contains { first, second in
             switch first {
             case "node_modules": return second == ".bin"
@@ -632,6 +632,15 @@ enum ProtectedPaths {
             default: return false
             }
         }
+    }
+
+    /// `.env`, and the names built on it: `.env.local`, `.env-py312`, `.env_local`, `.envs`, `.envrc` and
+    /// `.envrc.d`. `.environment` and `.envoy` are other names.
+    private static func isEnvName(_ name: String) -> Bool {
+        if name == ".env" || name == ".envrc" || name.scalarStarts(with: ".envrc.") { return true }
+        guard name.scalarStarts(with: ".env"), let next = name.unicodeScalars.dropFirst(4).first else { return false }
+        // A combining mark after `.env` is still that name, as the volume reads it.
+        return ".-_s".unicodeScalars.contains(next) || [.nonspacingMark, .spacingMark, .enclosingMark].contains(next.properties.generalCategory)
     }
 
     /// True for a file name that is a stem config (`stemConfigs`) under an extension its tool reads.
@@ -651,7 +660,7 @@ enum ProtectedPaths {
     }
 
     private static func mentionsReading(_ glob: String) -> Bool {
-        guard let variants = expandBraces(glob) else { return true }
+        guard let variants = expandedVariants(glob) else { return true }
         let spelled = anywhereDirectories.union(names).union(stemConfigs.keys).union([
             ".env", ".pem", ".key", ".pth", ".config/mise", "mise/conf", "mise/tasks", "mise/config", "venv/bin",
             "venv/lib", "venv/pip.conf", "lefthook",
@@ -679,7 +688,7 @@ enum ProtectedPaths {
     /// them, or `*.py` and `*.js` could never be searched. `.js` and `.py` hidden names stay off
     /// the list for the same reason.
     private static let globExamples: [String] = (Array(directories) + Array(names)).filter { name in
-        (name.scalarStarts(with: ".") && !name.scalarEnds(with: ".js") && !name.scalarEnds(with: ".py"))
+        (name.scalarStarts(with: ".") && ![".js", ".py", ".cjs", ".mjs"].contains(where: name.scalarEnds))
             || name.scalarEnds(with: ".md")
     } + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa"]
 
@@ -698,7 +707,9 @@ enum ProtectedPaths {
         }
         var head = ""
         head.unicodeScalars.append(contentsOf: scalars[..<first])
-        return !head.isEmpty && "id_".scalarStarts(with: head)
+        // Only a head that is `i`, `id` or starts `id_`, and a tail with no extension: `i*.swift` is a
+        // source file, `i*_ed25519` is a key.
+        return (head == "i" || head == "id" || head.scalarStarts(with: "id_")) && !tail.scalarContains(".")
     }
 
     /// True when a Grep `glob` or Glob `pattern` could select a protected name without spelling it.
@@ -746,8 +757,9 @@ enum ProtectedPaths {
     }
 
     private static func refusedReading(_ glob: String) -> Bool {
-        if glob.hasScalar(in: unspellable) || hasExtglob(glob) || mentions(glob) { return true }
-        guard let variants = expandBraces(glob) else { return true }
+        if glob.hasScalar(in: unspellable) || hasExtglob(glob) || bracedParenthesis(glob) || mentions(glob) { return true }
+        guard let variants = expandedVariants(glob) else { return true }
+        if variants.contains(where: hasExtglob) { return true }
         if variants.contains(where: { segments(of: $0).allSatisfy { $0 == "**" } }) { return true }
         if variants.contains(where: reachesNodeModulesBin) { return true }
         for candidate in [glob] + variants {
@@ -774,9 +786,9 @@ enum ProtectedPaths {
     }
 
     private static func targetsProtectedReading(_ glob: String) -> Bool {
-        if glob.hasScalar(in: unspellable) || hasExtglob(glob) || mentions(glob) { return true }
-        guard let variants = expandBraces(glob) else { return true }
-        if variants.contains(where: reachesNodeModulesBin) { return true }
+        if glob.hasScalar(in: unspellable) || hasExtglob(glob) || bracedParenthesis(glob) || mentions(glob) { return true }
+        guard let variants = expandedVariants(glob) else { return true }
+        if variants.contains(where: hasExtglob) || variants.contains(where: reachesNodeModulesBin) { return true }
         for candidate in [glob] + variants {
             for segment in segments(of: candidate) where segment != "**" {
                 if segment.scalarStarts(with: "."), segment.hasScalar(in: "*{") { return true }
@@ -853,6 +865,19 @@ enum ProtectedPaths {
     /// bare as `**`.
     private static func segments(of glob: String) -> [String] {
         ProjectPaths.components(of: glob).filter { $0 != "." }
+    }
+
+    /// The brace variants of `glob`, each with `//` and `/./` collapsed: a brace can build a separator
+    /// pair (`mise/{.,a}/config.toml`, `mise/{/,a}config.toml`) that the raw text does not hold.
+    private static func expandedVariants(_ glob: String) -> [String]? {
+        expandBraces(glob).map { $0.map(collapsed) }
+    }
+
+    /// True when a `(` follows `{`, `}` or `,`: a brace that supplies the operator in front of a group
+    /// (`{@,x}(a|b)`, `@{(a|b),c}`) is an extended-glob group in the engines that expand braces first.
+    private static func bracedParenthesis(_ glob: String) -> Bool {
+        let scalars = Array(glob.unicodeScalars)
+        return scalars.indices.contains { scalars[$0] == "(" && $0 > 0 && "{},".unicodeScalars.contains(scalars[$0 - 1]) }
     }
 
     /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance, a brace holds no comma

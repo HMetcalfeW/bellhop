@@ -917,7 +917,7 @@ struct ApprovalPathTests {
     /// Wildcards that could land on a protected name are caught by trying the segment against an
     /// example of each protected name, not only by spotting the spelled name.
     @Test("a wildcard that can reach a protected name is refused as a search glob", arguments: [
-        "lefthook.y*", "**/mise.d*.toml", "*.pth", "src/**/*.toml", "*.json", "*.yml", "*.md", "*.cjs", "*.mjs",
+        "lefthook.y*", "**/mise.d*.toml", "*.pth", "src/**/*.toml", "*.json", "*.yml", "*.md",
         "*.lua", ".pnp.*", "src/**/.huskyrc.*", "*rc", "*env", "*.pe*", "*.ke*", "server.p*m", "private.k*y",
         "i*_ed25519", "id*ed25519", "id_*",
     ])
@@ -931,7 +931,8 @@ struct ApprovalPathTests {
         "*.py", "**/*.py", "*.js", "*.{js,jsx}", "*.nix", "l*hook.yml", "*.swift", "*.ts", "*promise.ts", "**/*.rs",
         "src/**/*.go", "*.h", "*.m", "**/*+*.swift", "NSString+*.h", "libs/@scope/**/*.ts",
         "src/routes/**/+page.svelte", "a@b.swift", "a|b.swift", "src/x+.swift", "*.room.ts", "**/*.root.js",
-        "**/*.zed.rs", "**/*.tox.py", "src/**/*.nox.ts",
+        "**/*.zed.rs", "**/*.tox.py", "src/**/*.nox.ts", "*.cjs", "*.mjs", "*.{js,mjs}", "i*.swift", "**/i*.swift",
+        "id*.ts", "I*.ts", "app/(auth)/**", "src/{a,b}/(group)/*.tsx",
     ])
     func wildcardSparesPlainAutoRunNames(_ glob: String) {
         #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob]))), "\(glob)")
@@ -969,7 +970,8 @@ struct ApprovalPathTests {
 
     @Test("a glob with `//` or `/./` reads as the path it is", arguments: [
         "**/mise//config.toml", "**/venv/./bin/x", "mise///tasks/x", "./venv//./lib/**", ".//.config//mise/**",
-        "**/.git//hooks", "src//.husky/x",
+        "**/.git//hooks", "src//.husky/x", "**/mise/{.,a}/config.toml", "**/mise/{/,a}config.toml",
+        "**/venv/{.,a}/bin/activate", "**/venv/{/,a}pip.conf", "**/.config/{.,a}/mise/x.toml", "{.,x}/.git/hooks",
     ])
     func collapsedSeparators(_ glob: String) {
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
@@ -987,6 +989,7 @@ struct ApprovalPathTests {
 
     @Test("a glob with an extended-glob operator is refused", arguments: [
         "@(.en|x)vrc", "@(.gi|x)t/**", "+(.en)vrc", "src/!(a)", "**/@(a|b).swift", "*(a|b).swift", "?(a).swift", "@(a)", "x/!(a)/y",
+        "{@,x}(.en|x)vrc", "@{(.en|x)vrc,y}", "{{@,y},x}(.en|x)vrc", "{*,a}(.g|x)it/config", "{+,x}(.en)vrc", "a{(b),c}",
     ])
     func extglobRefused(_ glob: String) {
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
@@ -2409,7 +2412,7 @@ struct ApprovalPathTests {
 
     @Test("a project root inside a .env folder is refused", arguments: [
         "/Users/tester/work/proj/.envs", "/Users/tester/work/proj/.env.d", "/Users/tester/work/proj/.env-py312",
-        "/Users/tester/work/proj/.envrc.d", "/Users/tester/work/proj/.ENV/x",
+        "/Users/tester/work/proj/.envrc.d", "/Users/tester/work/proj/.ENV/x", "/Users/tester/work/proj/.env_local",
     ])
     func rootInsideAnEnvFolder(_ cwd: String) {
         for (tool, input, agent) in everyTool("a.swift") {
@@ -2500,7 +2503,7 @@ struct ApprovalPathTests {
 
     @Test("a name that starts .env is protected at every depth below the root", arguments: [
         ".env/bin/activate", ".env/pyvenv.cfg", ".env/lib/python3.12/site-packages/sitecustomize.py", ".env/x/y/z.txt",
-        ".env.d/app.conf", ".envs/.local/.postgres", "sub/.env/x", "sub/.ENV.d/x/y", ".Envs/a", "a/.envrc.d/x",
+        ".env.d/app.conf", ".envs/.local/.postgres", "sub/.env/x", "sub/.ENV.d/x/y", ".Envs/a", "a/.envrc.d/x", ".env_local/x", ".env-py312/lib/x", ".envrc",
     ])
     func envNamesAtAnyDepth(_ path: String) {
         #expect(edit(path) == .no(.protectedPath), "\(path)")
@@ -2547,6 +2550,63 @@ struct ApprovalPathTests {
         #expect(evaluate(request("Read", ["file_path": ".bin/x"], cwd: "\(project)/node_modules")) == .no(.protectedPath))
     }
 
+    /// `proj/node_modules` (or a package in it) is a link to `work/real`: the path below the link is
+    /// spelled without `node_modules` once it resolves, but it is still a write into the folder.
+    @Test("a write through a linked root inside node_modules is refused, by the relative and the absolute path", arguments: [
+        "node_modules", "node_modules/pkg", "Node_Modules/pkg",
+    ])
+    func writesThroughALinkedNodeModulesRoot(_ link: String) {
+        let cwd = "\(project)/\(link)"
+        let links = [cwd: "/Users/tester/work/real"]
+        for file in ["x.js", "/Users/tester/work/real/x.js", "/Users/tester/work/real/bin/cli.js"] {
+            for (tool, input, agent) in everyTool(file) where !["Grep", "Glob", "Read"].contains(tool) {
+                #expect(evaluate(request(tool, input, cwd: cwd, agent: agent), links: links) == .no(.protectedPath),
+                        "\(tool) \(file) from \(link)")
+            }
+            // Reading the same file is unaffected.
+            #expect(isEligible(evaluate(request("Read", ["file_path": file], cwd: cwd), links: links)), "Read \(file)")
+        }
+    }
+
+    @Test("on disk: a write through a linked root inside node_modules is refused")
+    func writesThroughALinkedNodeModulesRootOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let work = base.appendingPathComponent("work")
+        try fm.createDirectory(at: work.appendingPathComponent("real/bin"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: work.appendingPathComponent("proj/node_modules"), withIntermediateDirectories: true)
+        let cwd = work.appendingPathComponent("proj/node_modules/pkg").path
+        try fm.createSymbolicLink(atPath: cwd, withDestinationPath: "../../real")
+        let fakeHome = base.appendingPathComponent("home").path
+        for file in ["bin/cli.js", work.appendingPathComponent("real/bin/cli.js").path] {
+            for (tool, input, agent) in everyTool(file) where !["Grep", "Glob", "Read"].contains(tool) {
+                let req = request(tool, input, cwd: cwd, agent: agent)
+                #expect(ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+                        == .no(.protectedPath), "\(tool) \(file)")
+            }
+        }
+        let read = request("Read", ["file_path": work.appendingPathComponent("real/bin/cli.js").path], cwd: cwd)
+        #expect(isEligible(ApprovalPolicy.evaluate(request: read, config: config(), away: true, home: fakeHome)))
+    }
+
+    @Test("a project root named like .env but not .env is eligible", arguments: [
+        "/Users/tester/work/proj/.environment", "/Users/tester/work/proj/.envoy", "/Users/tester/work/proj/.environ",
+    ])
+    func rootNamedLikeEnv(_ cwd: String) {
+        #expect(isEligible(edit("a.swift", cwd: cwd)), "\(cwd)")
+        #expect(isEligible(evaluate(request("Read", ["file_path": "a.swift"], cwd: cwd))), "\(cwd)")
+    }
+
+    @Test("an id_ wildcard is refused only where the name could be a key", arguments: [
+        ("i*_ed25519", false), ("id*ed25519", false), ("id_*", false), ("id_rsa*", false), ("i*.swift", true),
+        ("**/i*.swift", true), ("id*.ts", true), ("I*.ts", true), ("id*.md", true), ("src/i*/**/*.swift", false),
+        ("*.cjs", true), ("*.mjs", true),
+    ])
+    func idWildcardNeedsNoExtension(_ glob: String, _ eligible: Bool) {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob]))) == eligible, "\(glob)")
+    }
+
     @Test("a route group or a name with parentheses is a plain name, an extended-glob group is not", arguments: [
         ("app/(auth)/**/*.tsx", true), ("src/(a)b/**/*.swift", true), ("app/(auth)/page.tsx", true), ("src/(a|b).swift", true),
         ("(a)", true), ("a)b", true), ("@(.en|x)vrc", false), ("@(.gi|x)t/**", false), ("*(node_modules)/.bin/x", false),
@@ -2558,7 +2618,7 @@ struct ApprovalPathTests {
     }
 
     @Test("names that only look like .env stay eligible", arguments: [
-        "src/environment.ts", "envoy/x", "env/bin/activate", "src/dotenv/x.py", "a.env.swift/x", "environment/.gitkeep",
+        "src/environment.ts", "envoy/x", ".environment/x", ".envoy/x", ".environ/x", "sub/.environment/a.swift", "env/bin/activate", "src/dotenv/x.py", "a.env.swift/x", "environment/.gitkeep",
     ])
     func envLookAlikes(_ path: String) {
         #expect(isEligible(edit(path)), "\(path)")
