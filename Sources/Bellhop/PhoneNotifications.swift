@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import Observation
 
@@ -238,7 +239,7 @@ final class PhoneNotifications {
     /// Switches remote approval for one agent. Turning it on needs a pairing with a phone key;
     /// a manual pairing throws `approvalUnavailable` and nothing is written.
     func setApprovalEnabled(_ enabled: Bool, bucket: String) throws {
-        guard bucket == "claude" || bucket == "codex" else { throw Failure.approvalUnavailable }
+        guard AgentID(rawValue: bucket).support(.phoneApprovals).isAvailable else { throw Failure.approvalUnavailable }
         if enabled, let config = pairing?.config, !config.canApprove { throw Failure.approvalUnavailable }
         let before = pairing?.config.approvalEnabled(bucket: bucket) ?? false
         try update { $0.approval[bucket] = enabled }
@@ -383,7 +384,7 @@ final class PhoneNotifications {
     /// attention alert waiting for it (or arriving within `approvalGrace`) is not sent. False when
     /// there is no link, the budget is spent, the publish fails or the record changes meanwhile.
     func sendApprovalAlert(sessionID: String, bucket: String, requestID: String) async -> Bool {
-        guard bucket == "claude" || bucket == "codex", let link = approvalLink else { return false }
+        guard AgentID(rawValue: bucket).support(.phoneApprovals).isAvailable, let link = approvalLink else { return false }
         guard limiter.admitAlert(session: sessionID, moment: SoundMoment.attention.rawValue,
                                  approval: true) == .send else {
             audit(.init(.alertDropped, agent: bucket, sid: sessionID, reason: "rate_limit"))
@@ -419,7 +420,7 @@ final class PhoneNotifications {
     }
 
     private func allowsAlert(bucket: String, moment: SoundMoment, config: RelayConfig) -> Bool {
-        guard pendingStop == nil, !config.paused, bucket == "claude" || bucket == "codex",
+        guard pendingStop == nil, !config.paused, PhoneAlertAgent(rawValue: bucket) != nil,
               config.alertEnabled(bucket: bucket, moment: moment.rawValue) else { return false }
         return !config.onlyWhenAway || presence.isAway(threshold: TimeInterval(max(1, config.awayMinutes)) * 60)
     }
