@@ -226,6 +226,10 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
 
 /// `GitHubCLI.live` against a fake `gh` script in a temp directory. The real gh is never run.
 @Suite struct GitHubCLILiveTests {
+    /// A deadline that is armed and never fires: the fake calls that end by themselves are not timed
+    /// by a real watchdog, which could otherwise fire on a starved machine.
+    private let neverFires = Run.Schedule { _, _ in }
+
     private func gh(_ f: GitFixture, _ body: String) throws -> String {
         let script = f.write("#!/bin/sh\n" + body + "\n", "bin/gh")
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
@@ -242,7 +246,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         let path = try gh(f, #"for a in "$@"; do echo "ARG:$a"; done; echo "PWD:$(pwd -P)"; echo ENV:; /usr/bin/env"#)
         setenv("BELLHOP_TEST_MARK", "leaked", 1)
         defer { unsetenv("BELLHOP_TEST_MARK") }
-        let cli = GitHubCLI.live(locate: { path })
+        let cli = GitHubCLI.live(locate: { path }, schedule: neverFires)
         #expect(cli.isInstalled())
         let data = try #require(await list(cli, in: repo.path))
         let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -262,14 +266,14 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     @Test func standardOutputComesBackAndStandardErrorIsDiscarded() async throws {
         let f = GitFixture()
         let path = try gh(f, #"echo noise >&2; echo '[]'; echo more-noise >&2"#)
-        let data = try #require(await list(.live(locate: { path }), in: f.dir("repo").path))
+        let data = try #require(await list(.live(locate: { path }, schedule: neverFires), in: f.dir("repo").path))
         #expect(String(decoding: data, as: UTF8.self) == "[]\n")
     }
 
     @Test func aNonZeroExitIsNil() async throws {
         let f = GitFixture()
         let path = try gh(f, #"echo '[{"number":1}]'; exit 1"#)
-        #expect(await list(.live(locate: { path }), in: f.dir("repo").path) == nil)
+        #expect(await list(.live(locate: { path }, schedule: neverFires), in: f.dir("repo").path) == nil)
     }
 
     private func pid(_ f: GitFixture) -> Int32? {
@@ -313,7 +317,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     @Test func theLookupIsRepeatedOnEveryCallSoALaterInstallIsFound() async throws {
         let f = GitFixture()
         var found: String?
-        let cli = GitHubCLI.live(locate: { found })
+        let cli = GitHubCLI.live(locate: { found }, schedule: neverFires)
         #expect(!cli.isInstalled())
         found = try gh(f, "echo '[]'")
         #expect(cli.isInstalled())
@@ -323,10 +327,11 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
 
 @Suite struct RunDetachedOptionTests {
     private func run(_ exe: String, _ args: [String], environment: [String: String]? = nil, directory: URL? = nil,
-                     timeout: TimeInterval? = nil, discardStderr: Bool = false) async -> (Int32, String) {
+                     timeout: TimeInterval? = nil, schedule: Run.Schedule? = nil,
+                     discardStderr: Bool = false) async -> (Int32, String) {
         await awaitEvent { done in
             Run.detached(exe, args, queue: .main, environment: environment, directory: directory, timeout: timeout,
-                         discardStderr: discardStderr) { done(($0, $1)) }
+                         discardStderr: discardStderr, schedule: schedule) { done(($0, $1)) }
         }
     }
 
@@ -408,7 +413,8 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     }
 
     @Test func aRunThatFinishesBeforeTheTimeoutKeepsItsStatus() async {
-        let result = await run("/bin/sh", ["-c", "echo done; exit 3"], timeout: 30)
+        // The deadline is armed and held, so only the exit can end the run.
+        let result = await run("/bin/sh", ["-c", "echo done; exit 3"], timeout: 30, schedule: Run.Schedule { _, _ in })
         #expect(result.0 == 3)
         #expect(result.1 == "done\n")
     }

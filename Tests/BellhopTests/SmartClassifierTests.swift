@@ -373,7 +373,11 @@ private func exited(_ json: String, status: Int32 = 0) -> SmartCommandOutcome { 
 private final class Scratch {
     let url: URL
     init(named name: String = "bellhop-smart-test") throws {
-        url = FileManager.default.temporaryDirectory.appendingPathComponent(name + "-" + UUID().uuidString, isDirectory: true)
+        // TMPDIR is read directly: Foundation's `temporaryDirectory` ignores it, and the run-level guard
+        // finds a helper that outlives its test by the TMPDIR path in its command line.
+        let root = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+        url = root.appendingPathComponent(name + "-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
     deinit { try? FileManager.default.removeItem(at: url) }
@@ -387,6 +391,14 @@ private final class Scratch {
     }
 
     func file(_ name: String) -> URL { url.appendingPathComponent(name) }
+
+    /// A named pipe that nothing ever opens for writing. A process that reads it blocks until it is
+    /// killed, so only a kill can end it; a sleep would end by itself.
+    func blockingPipe(_ name: String = "gate") throws -> URL {
+        let pipe = file(name)
+        try #require(mkfifo(pipe.path, 0o600) == 0, "mkfifo failed with errno \(errno)")
+        return pipe
+    }
 }
 
 struct SmartCommandContractTests {
@@ -669,8 +681,10 @@ struct SmartCommandProcessTests {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
         let backgroundFile = scratch.file("bgpid")
-        // The background sleep is a second process that outlives a kill of the script alone.
-        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nsleep 60\n")
+        let gate = try scratch.blockingPipe()
+        // The background reader is a second process that outlives a kill of the script alone, and
+        // ends only when the group is killed.
+        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nread _ < '\(gate.path)'\n")
         let deadline = DeadlineBox()
         let classifier = classifier(for: file, deadline: deadline)
         let task = Task { await classifier.classify(titleRequest) }
@@ -679,16 +693,17 @@ struct SmartCommandProcessTests {
         #expect(await task.value == .failure(.timedOut))
         try expectGone(pidFile)
         let background = try pid(in: backgroundFile)
-        await waitUntilGone(background)
+        try await waitUntilGone(background)
     }
 
     @Test func aScriptThatLeavesABackgroundProcessBehindHasItKilledWhenItExits() async throws {
         let scratch = try Scratch()
         let backgroundFile = scratch.file("bgpid")
-        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nsleep 60 &\necho $! > '\(backgroundFile.path)'\nprintf '{\"text\":\"ok\"}'\n")
+        let gate = try scratch.blockingPipe()
+        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\nprintf '{\"text\":\"ok\"}'\n")
         #expect(try await run(file) == .success("ok"))
         let background = try pid(in: backgroundFile)
-        await waitUntilGone(background)
+        try await waitUntilGone(background)
     }
 
     @Test func cancellingTheCallerStopsAScriptThatIgnoresTermAfterTheGrace() async throws {
@@ -779,7 +794,8 @@ struct SmartCommandProcessTests {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
         let backgroundFile = scratch.file("bgpid")
-        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nsleep 60\n")
+        let gate = try scratch.blockingPipe()
+        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nread _ < '\(gate.path)'\n")
         let classifier = CommandClassifier(executable: file, model: nil, timeout: 600,
                                            runner: runner(killGrace: 0.3), parentEnvironment: [:])
         let task = Task { await classifier.classify(titleRequest) }
@@ -788,16 +804,17 @@ struct SmartCommandProcessTests {
         #expect(await task.value == .failure(.commandFailed))
         try expectGone(pidFile)
         let background = try pid(in: backgroundFile)
-        await waitUntilGone(background)
+        try await waitUntilGone(background)
     }
 
     @Test func anOverflowStopsTheWholeGroupNotJustTheScript() async throws {
         let scratch = try Scratch()
         let backgroundFile = scratch.file("bgpid")
-        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\nexec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+        let gate = try scratch.blockingPipe()
+        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\nexec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
         #expect(try await run(file) == .failure(.tooMuchOutput))
         let background = try pid(in: backgroundFile)
-        await waitUntilGone(background)
+        try await waitUntilGone(background)
     }
 
     @Test func aScriptThatExitsWithoutReadingAHugeRequestDoesNotCrashOrHang() async throws {
@@ -832,10 +849,11 @@ struct SmartCommandProcessTests {
         return try #require(Int32(text))
     }
 
-    /// Returns once no process has that pid; a process that is never stopped keeps the test waiting. A
-    /// killed orphan is reaped by launchd a moment later.
-    private func waitUntilGone(_ pid: Int32) async {
-        while kill(pid, 0) == 0, !Task.isCancelled { try? await Task.sleep(nanoseconds: 10_000_000) }
+    /// Returns once no process has that pid; a process that is never stopped keeps the test waiting
+    /// until the run-level guard ends it. Cancellation throws, so it never reads as the process being
+    /// gone. A killed orphan is reaped by launchd a moment later.
+    private func waitUntilGone(_ pid: Int32) async throws {
+        while kill(pid, 0) == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
     }
 
     /// Returns once the script has written its pid and a newline.

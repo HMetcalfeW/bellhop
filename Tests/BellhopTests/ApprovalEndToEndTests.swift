@@ -322,6 +322,9 @@ struct ApprovalEndToEndTests {
         defer { h.close() }
         let run = try h.runHook(stdin: h.payload())
         let opened = try await h.phoneHasRequest(from: run)
+        // The clock moves only once the expiry timer is registered; a jump before that would have the
+        // timer start from the advanced time and never come due.
+        try #require(await approvalEventually { h.rig.scheduler.sleepRequests.contains(300) })
         h.rig.scheduler.advance(by: 301)
         let result = await run.result()
         #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
