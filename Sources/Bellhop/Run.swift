@@ -11,14 +11,17 @@ enum Run {
     /// directory; `timeout` sends it SIGTERM after that many seconds and SIGKILL `killGrace` seconds
     /// after that if it is still running (the completion still arrives, with a non-zero status);
     /// `handle` lets the caller end it early the same way; `discardStderr` sends stderr to the null device instead of the
-    /// captured text, so a caller that parses stdout never sees diagnostics in it. `schedule` arms the
+    /// captured text, so a caller that parses stdout never sees diagnostics in it. `outputLimit` is the most
+    /// bytes of output the caller will read (nil: no limit). Output over it is never read into memory and never
+    /// truncated: the completion gets no text and `outputTooLarge` as its status, unless the process already
+    /// failed, and then its own status. `schedule` arms the
     /// `timeout` deadline (the default runs it on the watchdog queue after the delay); a test passes its
     /// own to decide when the deadline fires.
     @discardableResult
     static func detached(_ executable: String, _ args: [String], queue: DispatchQueue = .main,
                          environment: [String: String]? = nil, directory: URL? = nil,
                          timeout: TimeInterval? = nil, killGrace: TimeInterval = defaultKillGrace,
-                         handle: Handle? = nil, discardStderr: Bool = false,
+                         handle: Handle? = nil, discardStderr: Bool = false, outputLimit: Int? = nil,
                          schedule: Schedule? = nil,
                          completion: ((Int32, String) -> Void)? = nil) -> Bool {
         let process = Process()
@@ -35,9 +38,10 @@ enum Run {
             process.standardError = discardStderr ? FileHandle.nullDevice : capture.writer
             process.terminationHandler = { finished in
                 deadline?.cancel()
-                let status = finished.terminationStatus
-                let text = capturedText(from: capture.reader)
-                queue.async { completion?(status, text) }
+                let captured = capturedText(from: capture.reader, limit: outputLimit)
+                let exit = finished.terminationStatus
+                let status = captured.overLimit && exit == 0 ? outputTooLarge : exit
+                queue.async { completion?(status, captured.text) }
             }
             try process.run()
             handle?.attach(process, grace: killGrace)
@@ -55,6 +59,9 @@ enum Run {
     }
 
     static let defaultKillGrace: TimeInterval = 2
+
+    /// The status a completion gets for a process that exited 0 with more output than `outputLimit`.
+    static let outputTooLarge: Int32 = -2
 
     /// How a `timeout` deadline is armed. A struct and not a bare closure, so a trailing completion
     /// closure at a call site still binds to `completion`.
@@ -117,17 +124,18 @@ enum Run {
         }
     }
 
-    private static func capturedText(from reader: FileHandle) -> String {
+    private static func capturedText(from reader: FileHandle, limit: Int?) -> (text: String, overLimit: Bool) {
         do {
             // Snapshot the size before reading, in case a descendant is still writing.
             let size = try reader.seekToEnd()
-            guard size > 0 else { return "" }
+            guard size > 0 else { return ("", false) }
+            if let limit, size > UInt64(max(limit, 0)) { return ("", true) }
             try reader.seek(toOffset: 0)
             let data = try reader.read(upToCount: Int(clamping: size)) ?? Data()
-            return String(decoding: data, as: UTF8.self)
+            return (String(decoding: data, as: UTF8.self), false)
         } catch {
             NSLog("Bellhop: could not read process output: \(error)")
-            return ""
+            return ("", false)
         }
     }
 }
