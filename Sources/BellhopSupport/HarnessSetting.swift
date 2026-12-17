@@ -46,7 +46,9 @@ public enum HarnessOptions: Equatable, Sendable {
 }
 /// `byRank`: a raw value's rank, lower is more careful. A value missing from the map, and the
 /// unset state when `unset` is nil, cannot be ranked.
-public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?) }
+/// `toValue`: the one value that widens what the agent can reach outside the machine; moving to it
+/// from any other value loosens, and moving anywhere else, or staying on it, does not.
+public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?), toValue(HarnessValue) }
 
 public struct HarnessWrite: Equatable, Sendable {
     public let options: HarnessOptions
@@ -160,9 +162,10 @@ public enum HarnessCatalog {
         }
     }
 
-    /// True unless the change is a tightening one: both ends have a rank and the
+    /// For a `byRank` row, true unless the change is a tightening one: both ends have a rank and the
     /// target's is lower. Anything else loosens, an unchanged value included, because a change from
-    /// or to a value Bellhop cannot rank is never a tightening one. `.never` rows, and rows with no
+    /// or to a value Bellhop cannot rank is never a tightening one. For a `toValue` row, true when
+    /// the target is that value and the current one is not. `.never` rows, and rows with no
     /// `write`, return false.
     public static func loosens(_ setting: HarnessSetting, from current: HarnessValue?, to target: HarnessValue?) -> Bool {
         guard let write = setting.write else { return false }
@@ -177,6 +180,8 @@ public enum HarnessCatalog {
             }
             guard let from = rank(current), let to = rank(target) else { return true }
             return !(to < from)
+        case .toValue(let widest):
+            return target == widest && current != widest
         }
     }
 
@@ -399,8 +404,10 @@ private enum HarnessTable {
     }
 
     /// A choice among fixed values, with the entry that removes the key.
-    static func choice(_ options: [HarnessOption], unset: String, existingMembersOnly: Bool = false) -> HarnessWrite {
-        HarnessWrite(options: .fixed(options), unsetName: unset, existingMembersOnly: existingMembersOnly)
+    static func choice(_ options: [HarnessOption], unset: String, loosens: HarnessLoosens = .never,
+                       existingMembersOnly: Bool = false) -> HarnessWrite {
+        HarnessWrite(options: .fixed(options), unsetName: unset, loosens: loosens,
+                     existingMembersOnly: existingMembersOnly)
     }
 
     /// A switch whose "on" is the harness's default: off writes `false`, on removes the key.
@@ -640,11 +647,11 @@ private enum HarnessTable {
             // Tools
             r("web", "Web search", .tools, keys("web_search"), .choice, .edit, .scalar, applies: .newSessions,
               write: choice(texts(("disabled", "Off"), ("cached", "Cached"), ("indexed", "Indexed"), ("live", "Live")),
-                            unset: "Default")),
+                            unset: "Default", loosens: .toValue(.string("live")))),
             r("mcp", "MCP server", .tools, keys("mcp_servers", "*", "enabled"), .toggle, .toggle, .scalar,
               applies: .reload,
               write: HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .write(.bool(false))),
-                                  existingMembersOnly: true)),
+                                  loosens: .toValue(.bool(true)), existingMembersOnly: true)),
             r("plugins", "Plugins", .tools, keys("plugins"), .list, .view, .enabledMembers),
             r("apps", "Apps", .tools, keys("apps"), .list, .view, .enabledMembers),
             r("features", "Feature flags", .tools, keys("features"), .list, .view, .enabledMembers),

@@ -1321,6 +1321,8 @@ enum AgentsDemoState: String, CaseIterable {
     case choiceReadonly = "agents-choice-readonly", choiceModels = "agents-choice-models"
     case choiceCompact = "agents-choice-compact", choiceUnknownModel = "agents-choice-unknown-model"
     case toggleConfirm = "agents-toggle-confirm"
+    /// A question only a click can confirm: Web search to Live.
+    case choiceLoosen = "agents-choice-loosen"
 
     var fileName: String { "settings-\(rawValue)" }
 
@@ -1333,7 +1335,7 @@ enum AgentsDemoState: String, CaseIterable {
         case .choice, .choiceConfirm, .choiceSaving, .choiceSaved, .choiceOverridden, .choiceConflict:
             .list(HarnessRowID("claude.model"))
         case .choiceRefused, .choiceModels: .list(HarnessRowID("codex.model"))
-        case .choiceReadonly: .list(HarnessRowID("codex.web"))
+        case .choiceReadonly, .choiceLoosen: .list(HarnessRowID("codex.web"))
         case .choiceCompact: .list(HarnessRowID("codex.compactAt"))
         case .choiceUnknownModel: .list(HarnessRowID("codex.effort"))
         default: .home
@@ -1383,7 +1385,7 @@ extension AgentsSettingsModel {
             loads[.claude] = .loaded(AgentsDemoData.claudeProject())
             folder = AgentsDemoData.folders[1]
             tab = .claude
-        case .choiceRefused: break
+        case .choiceRefused, .choiceLoosen: break
         case .choiceReadonly: loads[.codex] = .loaded(AgentsDemoData.codex(webManaged: true))
         case .choiceModels: loads[.codex] = .loaded(AgentsDemoData.codexManyModels())
         case .choiceCompact: loads[.codex] = .loaded(AgentsDemoData.codex(compactAt: 350_000))
@@ -1429,6 +1431,8 @@ extension AgentsSettingsModel {
         switch state {
         case .choiceConfirm:
             perform(.pick(pick(id, opus) ?? 0))
+        case .choiceLoosen:
+            perform(.pick(pick(id, .string("live")) ?? 0))
         case .choiceSaving:
             saving = AgentsSaving(row: id, option: pick(id, opus))
         case .choiceSaved:

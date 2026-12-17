@@ -1150,7 +1150,7 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                      "settings-agents-choice-conflict", "settings-agents-choice-refused",
                      "settings-agents-choice-readonly", "settings-agents-choice-models",
                      "settings-agents-choice-compact", "settings-agents-choice-unknown-model",
-                     "settings-agents-toggle-confirm"]
+                     "settings-agents-toggle-confirm", "settings-agents-choice-loosen"]
         #expect(AgentsDemoState.allCases.map(\.fileName) == shots)
         #expect(Set(shots).count == shots.count)
     }
@@ -1945,7 +1945,7 @@ private let openModel = HarnessRowID("claude.model")
 }
 
 @Suite struct AgentsSettingsModelLooseningTests {
-    /// The shipped table has no row that loosens yet, so the catalog is replaced by one that has.
+    /// No shipped row is ranked, so the catalog is replaced by one that is.
     private static let ranks = ["strict": 0, "normal": 1, "lax": 2]
     private let mode = HarnessSetting(
         id: "claude.mode", harness: .claude, group: .model, label: "Ask mode", path: [.key("askMode")],
@@ -2009,6 +2009,120 @@ private let openModel = HarnessRowID("claude.model")
             .firstIndex { $0.value == nil })) ?? -1
         model.perform(.pick(none))
         #expect(model.question?.pointerOnly == false, "lax to the default of normal is a tightening")
+    }
+}
+
+/// The two shipped rows that loosen, through the real catalog: a key never confirms turning an MCP
+/// server on or web search to live, a click does, and the opposite directions keep the key.
+@Suite struct AgentsSettingsModelShippedLooseningTests {
+    private let server = HarnessRowID("codex.mcp", "github")
+    private let web = HarnessRowID("codex.web")
+
+    private func codex(web value: String? = nil, server on: Bool = false) -> HarnessSnapshot {
+        var github = reading("codex.mcp", .bool(on), instance: "github")
+        github.inUserFile = true
+        return snap(.codex, [github] + (value.map { [reading("codex.web", .string($0))] } ?? []))
+    }
+
+    /// The model, and the settings model that routes a key to it, on a loaded Codex page.
+    private func page(_ snapshot: HarnessSnapshot) -> (AgentsSettingsModel, SettingsModel, FakeHarnessRunner) {
+        let fake = FakeHarnessRunner()
+        let agents = liveModel(fake)
+        let settings = SettingsModel.demo(route: .agents(.home), agents: agents)
+        agents.perform(.tab(.codex))
+        fake.answer(0, 0, harnessJSON(snapshot))
+        return (agents, settings, fake)
+    }
+
+    private func webIndex(_ value: String?, in snapshot: HarnessSnapshot) -> Int {
+        optionIndex(value.map { .string($0) }, "codex.web", in: snapshot)
+    }
+
+    @Test(arguments: [nil, "disabled", "cached", "indexed"] as [String?])
+    func webSearchToLiveNeedsAClickAndNoKeyConfirmsIt(from: String?) throws {
+        let snapshot = codex(web: from)
+        let (model, settings, fake) = page(snapshot)
+        model.perform(.open(web))
+        let live = webIndex("live", in: snapshot)
+        model.perform(.pick(live))
+        let question = try #require(model.question)
+        #expect(question.pointerOnly)
+        #expect(question.detail.hasPrefix("Codex can read live web pages."))
+        #expect(model.keyActivation(of: .pick(live)) == .pick(live))
+        #expect(settings.activation(of: .agents(.pick(live))) == .agents(.pick(live)), "Return")
+        #expect(settings.spaceAction(of: .agents(.pick(live))) == .agents(.pick(live)), "Space")
+        #expect(writes(fake).isEmpty)
+        model.perform(.confirm)
+        let sent = try #require(sentRequest(fake))
+        #expect(sent.id == "codex.web" && sent.op == "set" && sent.value == .string("live"), "a click does")
+    }
+
+    @Test(arguments: [nil, "disabled", "cached", "indexed"] as [String?])
+    func leavingLiveKeepsKeyConfirmation(to: String?) throws {
+        let snapshot = codex(web: "live")
+        let (model, settings, fake) = page(snapshot)
+        model.perform(.open(web))
+        let index = webIndex(to, in: snapshot)
+        model.perform(.pick(index))
+        let question = try #require(model.question)
+        #expect(!question.pointerOnly)
+        #expect(model.keyActivation(of: .pick(index)) == .confirm)
+        #expect(settings.activation(of: .agents(.pick(index))) == .agents(.confirm), "Return")
+        #expect(settings.spaceAction(of: .agents(.pick(index))) == .agents(.confirm), "Space")
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func movingBetweenTheOtherWebSearchValuesKeepsKeyConfirmation() throws {
+        let snapshot = codex(web: "cached")
+        let (model, _, _) = page(snapshot)
+        model.perform(.open(web))
+        let indexed = webIndex("indexed", in: snapshot)
+        model.perform(.pick(indexed))
+        #expect(model.question?.pointerOnly == false)
+        #expect(model.keyActivation(of: .pick(indexed)) == .confirm)
+    }
+
+    @Test func turningAServerOnNeedsAClickAndNoKeyConfirmsIt() throws {
+        let (model, settings, fake) = page(codex(server: false))
+        model.perform(.toggle(server))
+        let question = try #require(model.question)
+        #expect(question.text == "Turn on MCP server · github for Codex?")
+        #expect(question.pointerOnly)
+        #expect(question.detail.hasPrefix("Codex starts this server again."))
+        #expect(model.keyActivation(of: .toggle(server)) == .toggle(server))
+        #expect(settings.activation(of: .agents(.toggle(server))) == .agents(.toggle(server)), "Return")
+        #expect(settings.spaceAction(of: .agents(.toggle(server))) == .agents(.toggle(server)), "Space")
+        #expect(writes(fake).isEmpty)
+        model.perform(.confirm)
+        let sent = try #require(sentRequest(fake))
+        #expect(sent.instance == "github" && sent.value == .bool(true), "a click does")
+    }
+
+    @Test func turningAServerOffKeepsKeyConfirmation() throws {
+        let (model, settings, _) = page(codex(server: true))
+        model.perform(.toggle(server))
+        let question = try #require(model.question)
+        #expect(question.text == "Turn off MCP server · github for Codex?")
+        #expect(!question.pointerOnly)
+        #expect(model.keyActivation(of: .toggle(server)) == .confirm)
+        #expect(settings.activation(of: .agents(.toggle(server))) == .agents(.confirm), "Return")
+        #expect(settings.spaceAction(of: .agents(.toggle(server))) == .agents(.confirm), "Space")
+    }
+
+    @Test func theLooseningDemoAsksAQuestionNoKeyConfirms() throws {
+        let model = AgentsSettingsModel.demo(.choiceLoosen)
+        let question = try #require(model.question)
+        #expect(question.text == "Set Web search to Live for Codex?")
+        #expect(question.pointerOnly)
+        #expect(question.detail.hasPrefix("Codex can read live web pages."))
+    }
+
+    @Test func aRowThatNeverLoosensTakesTheKeyOnTheSameCodexPage() throws {
+        let (model, _, _) = page(codex())
+        model.perform(.toggle(HarnessRowID("codex.notifications")))
+        let question = try #require(model.question)
+        #expect(!question.pointerOnly)
+        #expect(model.keyActivation(of: .toggle(HarnessRowID("codex.notifications"))) == .confirm)
     }
 }
 

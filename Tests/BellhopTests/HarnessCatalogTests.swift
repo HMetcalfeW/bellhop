@@ -417,8 +417,16 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
             } else {
                 #expect(setting.kind == .choice, "\(setting.id)")
             }
-            #expect(write.loosens == .never, "\(setting.id)")
         }
+    }
+
+    @Test func exactlyTheseShippedRowsLoosen() {
+        var loosening: [String: HarnessLoosens] = [:]
+        for setting in HarnessCatalog.all {
+            guard let write = setting.write, write.loosens != .never else { continue }
+            loosening[setting.id] = write.loosens
+        }
+        #expect(loosening == ["codex.web": .toValue(.string("live")), "codex.mcp": .toValue(.bool(true))])
     }
 
     @Test func fixedChoicesHaveUniqueStringOrIntValuesAndNeverAnEmptyName() {
@@ -918,6 +926,50 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         #expect(HarnessCatalog.loosens(profile(), from: s(":read-only"), to: s(":workspace")))
         #expect(!HarnessCatalog.loosens(profile(), from: s(":danger-full-access"), to: s(":workspace")))
         #expect(HarnessCatalog.loosens(profile(), from: nil, to: s(":read-only")))
+    }
+
+    private func shipped(_ id: String) throws -> HarnessSetting { try #require(HarnessCatalog.setting(id)) }
+
+    @Test(arguments: [
+        // Web search loosens only on the way to live, from any other value, the unset state included.
+        (nil, "live", true), ("disabled", "live", true), ("cached", "live", true), ("indexed", "live", true),
+        ("live", "cached", false), ("live", "disabled", false), ("live", "indexed", false), ("live", nil, false),
+        ("cached", "indexed", false), ("disabled", "cached", false), (nil, "cached", false), ("cached", nil, false),
+        // Staying on live is no change, so nothing widens.
+        ("live", "live", false),
+    ] as [(String?, String?, Bool)])
+    func webSearchLoosensOnlyOnTheWayToLive(from: String?, to: String?, loosens: Bool) throws {
+        #expect(HarnessCatalog.loosens(try shipped("codex.web"), from: s(from), to: s(to)) == loosens)
+    }
+
+    @Test(arguments: [
+        // A server loosens only when it goes from off to on.
+        (false, true, true), (true, false, false), (true, true, false), (false, false, false),
+    ] as [(Bool, Bool, Bool)])
+    func anMCPServerLoosensOnlyWhenTurnedOn(from: Bool, to: Bool, loosens: Bool) throws {
+        #expect(HarnessCatalog.loosens(try shipped("codex.mcp"), from: .bool(from), to: .bool(to)) == loosens)
+    }
+
+    @Test func aServerWithNoValueInTheFileLoosensWhenTurnedOnAndNotWhenTurnedOff() throws {
+        #expect(HarnessCatalog.loosens(try shipped("codex.mcp"), from: nil, to: .bool(true)))
+        #expect(!HarnessCatalog.loosens(try shipped("codex.mcp"), from: nil, to: .bool(false)))
+    }
+
+    @Test func aValueOfTheWrongKindNeverMatchesTheWideningOne() throws {
+        #expect(!HarnessCatalog.loosens(try shipped("codex.web"), from: nil, to: .bool(true)))
+        #expect(!HarnessCatalog.loosens(try shipped("codex.mcp"), from: nil, to: .string("live")))
+    }
+
+    @Test func everyOtherShippedRowStaysTightOrNeutralInBothDirections() throws {
+        let widening: Set<String> = ["codex.web", "codex.mcp"]
+        let values: [HarnessValue?] = [nil, .string("live"), .bool(true), .bool(false), .int(8)]
+        for setting in HarnessCatalog.all where !widening.contains(setting.id) {
+            for from in values {
+                for to in values {
+                    #expect(!HarnessCatalog.loosens(setting, from: from, to: to), "\(setting.id)")
+                }
+            }
+        }
     }
 
     @Test func neverRowsAndRowsWithNoWriteDoNotLoosen() {

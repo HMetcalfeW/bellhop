@@ -564,6 +564,10 @@ import Testing
             let rect = try #require(rig.rect(.agents(action)), "\(action) is not laid out")
             rig.click(CGPoint(x: rect.midX, y: rect.midY), count: 1)
         }
+
+        /// What a click on a row does, for a row the hosted island lays out below its fold: the controller
+        /// performs the action a click on it would.
+        func perform(_ action: AgentsAction) { rig.c.perform(.settings(.agents(action))) }
     }
 
     /// An island with the Agents page open on a loaded Claude snapshot.
@@ -614,6 +618,86 @@ import Testing
         try s.click(.confirm)
         let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
         #expect(request.id == "claude.fast" && request.value == .bool(true))
+    }
+
+    /// The same island on the Codex tab, with a web search value and one MCP server in the user's file.
+    private func setupCodex(web: String, server on: Bool) throws -> Setup {
+        let s = setup()
+        try s.click(.tab(.codex))
+        s.clock.value += Motion.rowClickGuard + 0.05  // a tab change restarts the click guard
+        let read = s.fake.calls.lastIndex { $0.args.prefix(3) == ["harness-config", "read", "codex"] } ?? 0
+        var github = HarnessReading(id: "codex.mcp", instance: "github", value: .bool(on), origin: .user,
+                                    layers: [HarnessLayerValue(layer: .user, value: .bool(on))])
+        github.inUserFile = true
+        s.fake.answer(read, 0, harnessJSON(HarnessSnapshot(
+            harness: AgentHarness.codex, version: "sha256:t",
+            files: [HarnessFile(layer: .user, path: "/Users/you/.codex/config.toml", state: "ok")],
+            readings: [github, HarnessReading(id: "codex.web", value: .string(web), origin: .user,
+                                              layers: [HarnessLayerValue(layer: .user, value: .string(web))])])))
+        return s
+    }
+
+    private func webIndex(_ s: Setup, _ value: String) -> Int {
+        guard let snapshot = s.agents.snapshot, let setting = HarnessCatalog.setting("codex.web") else { return -1 }
+        return HarnessCatalog.options(for: setting, instance: nil, in: snapshot)
+            .firstIndex { $0.value == .string(value) } ?? -1
+    }
+
+    @Test func aClickConfirmsWebSearchToLiveAndReturnAndSpaceDoNot() throws {
+        let s = try setupCodex(web: "cached", server: false)
+        let web = HarnessRowID("codex.web")
+        s.perform(.open(web))
+        let live = webIndex(s, "live")
+        try s.click(.pick(live))
+        #expect(s.agents.question?.pointerOnly == true)
+        s.rig.c.settingsModel?.highlight(.agents(.pick(live)))
+        s.rig.c.handle(.activate)
+        s.rig.c.handle(.space)
+        #expect(s.agents.question != nil && s.agents.saving == nil, "no key confirmed it")
+        #expect(s.writes().isEmpty)
+        s.clock.value += Motion.rowClickGuard + 0.05
+        try s.click(.confirm)
+        let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
+        #expect(request.id == "codex.web" && request.value == .string("live"))
+    }
+
+    @Test func aClickConfirmsTurningAServerOnAndReturnAndSpaceDoNot() throws {
+        let s = try setupCodex(web: "cached", server: false)
+        let server = HarnessRowID("codex.mcp", "github")
+        s.perform(.toggle(server))
+        #expect(s.agents.question?.pointerOnly == true)
+        s.rig.c.settingsModel?.highlight(.agents(.toggle(server)))
+        s.rig.c.handle(.activate)
+        s.rig.c.handle(.space)
+        #expect(s.agents.question != nil && s.agents.saving == nil, "no key confirmed it")
+        #expect(s.writes().isEmpty)
+        s.perform(.confirm)
+        let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
+        #expect(request.id == "codex.mcp" && request.instance == "github" && request.value == .bool(true))
+    }
+
+    @Test func spaceConfirmsMovingWebSearchAwayFromLive() throws {
+        let s = try setupCodex(web: "live", server: false)
+        let web = HarnessRowID("codex.web")
+        s.perform(.open(web))
+        let cached = webIndex(s, "cached")
+        try s.click(.pick(cached))
+        #expect(s.agents.question?.pointerOnly == false)
+        s.rig.c.settingsModel?.highlight(.agents(.pick(cached)))
+        s.rig.c.handle(.space)
+        let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
+        #expect(request.id == "codex.web" && request.value == .string("cached"))
+    }
+
+    @Test func returnConfirmsTurningAServerOff() throws {
+        let s = try setupCodex(web: "cached", server: true)
+        let server = HarnessRowID("codex.mcp", "github")
+        s.perform(.toggle(server))
+        #expect(s.agents.question?.pointerOnly == false)
+        s.rig.c.settingsModel?.highlight(.agents(.toggle(server)))
+        s.rig.c.handle(.activate)
+        let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
+        #expect(request.id == "codex.mcp" && request.value == .bool(false))
     }
 
     @Test func aSecondClickOnTheSwitchClosesTheQuestionAndWritesNothing() throws {
