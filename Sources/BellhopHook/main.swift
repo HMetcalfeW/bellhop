@@ -16,10 +16,10 @@ let spoolDir = supportDir.appendingPathComponent("sessions", isDirectory: true)
 // MARK: - Subcommands
 
 let args = CommandLine.arguments
-var agentName = "claude"
+var hookAgent = AgentID.claude
 if args.count > 1 {
     switch args[1] {
-    case "codex": agentName = "codex"  // hook mode, for Codex's hooks
+    case "codex": hookAgent = .codex  // hook mode, for Codex's hooks
     case "launch": exit(TaskCommand.run(args.dropFirst(2)))
     case "statusline": exit(ClaudeStatusLine.capture())
     case "statusline-status": exit(ClaudeStatusLine.status().rawValue)
@@ -34,8 +34,8 @@ if args.count > 1 {
     case "uninstall": exit(Installer.run(install: false))
     case "uninstall-all": exit(Installer.uninstallAll())
     case "status": exit(Installer.status())
-    case "await": Await.run(agent: "claude")
-    case "codex-await": Await.run(agent: "codex")
+    case "await": Await.run(agent: .claude)
+    case "codex-await": Await.run(agent: .codex)
     case "approve-install": exit(Installer.approve(install: true, agent: args.count > 2 ? args[2] : ""))
     case "approve-uninstall": exit(Installer.approve(install: false, agent: args.count > 2 ? args[2] : ""))
     case "help", "--help", "-h":
@@ -144,7 +144,7 @@ for k in envKeys { if let v = processEnv[k], !v.isEmpty { env[k] = v } }
 
 var envelope: [String: Any] = [
     "v": 1,
-    "agent": agentName,
+    "agent": hookAgent.rawValue,
     "pid": Int(agentPid),
     "tty": tty,
     "ts": Date().timeIntervalSince1970,

@@ -1,3 +1,4 @@
+import BellhopSupport
 import Carbon.HIToolbox
 import Foundation
 
@@ -10,7 +11,14 @@ import Foundation
 enum HookAgent: String, CaseIterable, Equatable, Hashable {
     case claude, codex
 
-    var name: String { self == .claude ? "Claude Code" : "Codex" }
+    var descriptor: AgentDescriptor {
+        switch self {
+        case .claude: .claude
+        case .codex: .codex
+        }
+    }
+
+    var name: String { descriptor.name }
 }
 
 /// A hook command in flight for one agent.
@@ -404,7 +412,7 @@ enum SystemRows {
 
     static func turnOffPrompt(agent: HookAgent) -> TurnOffPrompt {
         TurnOffPrompt(question: "Turn off \(agent.name) hooks?",
-                      consequence: "Bellhop will stop seeing \(agent == .claude ? "Claude" : "Codex") sessions.")
+                      consequence: "Bellhop will stop seeing \(agent.descriptor.shortName) sessions.")
     }
 
     // MARK: About and General

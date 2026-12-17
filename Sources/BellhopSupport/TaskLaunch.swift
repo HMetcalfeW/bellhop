@@ -4,7 +4,14 @@ import Foundation
 public enum TaskHarness: String, Codable, CaseIterable {
     case claude, codex
 
-    public var name: String { self == .claude ? "Claude" : "Codex" }
+    public var descriptor: AgentDescriptor {
+        switch self {
+        case .claude: .claude
+        case .codex: .codex
+        }
+    }
+
+    public var name: String { descriptor.shortName }
 }
 
 public struct TaskLaunch: Codable, Equatable {
@@ -82,9 +89,17 @@ public struct TaskLaunch: Codable, Equatable {
     /// and `-m` and one `-c model_reasoning_effort=...` for Codex.
     public var arguments: [String] {
         var result = [harness.rawValue]
-        if let model { result += [harness == .claude ? "--model" : "-m", model] }
+        if let model {
+            switch harness {
+            case .claude: result += ["--model", model]
+            case .codex: result += ["-m", model]
+            }
+        }
         if let effort {
-            result += harness == .claude ? ["--effort", effort] : ["-c", "model_reasoning_effort=\"\(effort)\""]
+            switch harness {
+            case .claude: result += ["--effort", effort]
+            case .codex: result += ["-c", "model_reasoning_effort=\"\(effort)\""]
+            }
         }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return result }
         // Both CLIs read a bare word as a subcommand (`claude purge`, `codex delete`, ...), and their

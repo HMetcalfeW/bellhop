@@ -20,7 +20,8 @@ final class ApprovalCoordinator {
     static let floodBlock: TimeInterval = 300
     static let maxTitle = 40
     static let maxLine = DecisionWire.requestLineCap
-    private static let agents = ["claude", "codex"]
+    /// The agents Bellhop can hold a decision for: those whose descriptor declares approval timing.
+    private static let agents = AgentDescriptor.all.filter { $0.approvalTiming != nil }.map(\.id.rawValue)
     /// How often a Codex request on the phone channel asks whether the user is back.
     static let presencePoll: TimeInterval = 2
 
@@ -59,6 +60,7 @@ final class ApprovalCoordinator {
 
     private struct Parsed {
         let agent: String
+        let timing: DecisionWire.Timing
         let sessionID: String
         let agentID: String?
         let cwd: String
@@ -69,7 +71,7 @@ final class ApprovalCoordinator {
     }
 
     /// What the policy found out about one request. It touches the file system, so it is computed
-    /// off the main queue; `place` is the project's folder name, resolved the same way.
+    /// off the main queue; `place` is the name of the project folder the policy screened.
     struct Checked {
         let verdict: Eligibility
         let place: String
@@ -181,10 +183,10 @@ final class ApprovalCoordinator {
     }
 
     nonisolated static let systemCheck: Check = { request, config, away in
-        let verdict = ApprovalPolicy.evaluate(request: request, config: config, away: away)
-        guard case .eligible = verdict else { return Checked(verdict: verdict, place: "") }
-        let place = (ApprovalPolicy.systemResolve(request.cwd) as NSString).lastPathComponent
-        return Checked(verdict: verdict, place: place)
+        let screened = ApprovalPolicy.screen(request: request, config: config, away: away)
+        guard case .eligible = screened.verdict else { return Checked(verdict: screened.verdict, place: "") }
+        guard let place = screened.place else { return Checked(verdict: .no(.badCwd), place: "") }
+        return Checked(verdict: screened.verdict, place: place)
     }
 
     nonisolated static func systemRandom(_ count: Int) -> Data {
@@ -244,7 +246,7 @@ final class ApprovalCoordinator {
 
     private func makeFacts(_ parsed: Parsed) -> Facts {
         let bucket = SoundAgent.bucket(parsed.agent)
-        let lifetime = DecisionWire.timing(agent: bucket).expiry
+        let lifetime = parsed.timing.expiry
         let matching = parsed.toolInput.map { $0.filter { $0.key != "description" } }
         return Facts(
             rid: Base64URL.encode(randomBytes(16)), agent: bucket, sessionID: parsed.sessionID,
@@ -821,7 +823,7 @@ final class ApprovalCoordinator {
         guard line.count <= maxLine,
               let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               integer(object["v"]) == 1,
-              let agent = object["agent"] as? String, agent == "claude" || agent == "codex",
+              let agent = object["agent"] as? String, let timing = DecisionWire.timing(for: AgentID(rawValue: agent)),
               let event = object["event"] as? [String: Any],
               let sid = event["session_id"] as? String, validSessionID(sid),
               let cwd = event["cwd"] as? String, !cwd.isEmpty,
@@ -831,7 +833,7 @@ final class ApprovalCoordinator {
         let oversize = boolean(event["oversize"]) == true
         let input = event["tool_input"] as? [String: Any]
         guard oversize || input != nil else { return nil }
-        return Parsed(agent: agent, sessionID: sid, agentID: agentID, cwd: cwd, mode: mode, tool: tool,
+        return Parsed(agent: agent, timing: timing, sessionID: sid, agentID: agentID, cwd: cwd, mode: mode, tool: tool,
                       toolInput: oversize ? nil : input, oversize: oversize)
     }
 
