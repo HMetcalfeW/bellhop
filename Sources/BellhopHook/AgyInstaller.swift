@@ -6,7 +6,9 @@ import Foundation
 /// written before any change. A project's `.agents/hooks.json` is never touched.
 ///
 /// Status codes: 0 installed as this binary writes it, 1 not installed (no such name, or the name is
-/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json is not valid JSON (a file that cannot be read counts as absent).
+/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json is not valid JSON or
+/// exists but cannot be read (nothing is touched), 6 (`agy-install` only) the name `"bellhop"` is
+/// somebody else's, which no repair can change.
 enum AgyInstaller {
     static let hookName = "bellhop"
 
@@ -25,8 +27,29 @@ enum AgyInstaller {
 
     static var hooksURL: URL { Installer.home.appendingPathComponent(".gemini/config/hooks.json") }
 
-    /// nil when the file exists but is not a JSON object; an absent or empty file is `[:]`.
+    /// nil when the file exists but is not a JSON object; an absent or empty file is `[:]`. A file
+    /// that exists but cannot be read also comes back as `[:]` here; the commands check for that
+    /// first (`loadDocument`), because acting on it would treat a hook that is there as absent.
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: hooksURL) }
+
+    /// Why a command stopped before reading a document, and the exit status it ends with.
+    private struct Stop: Error { let status: Int32 }
+
+    /// The document in hooks.json for a command to work on. An unparseable or unreadable file stops
+    /// the command (5), printing why. With `lenient` (`uninstall-all`), an unparseable file that never
+    /// mentions the hook binary is left alone and the command ends with 0.
+    private static func loadDocument(lenient: Bool = false) -> Result<[String: Any], Stop> {
+        if FileManager.default.fileExists(atPath: hooksURL.path), (try? Data(contentsOf: hooksURL)) == nil {
+            print("Could not read \(hooksURL.path); not touching it.")
+            return .failure(Stop(status: 5))
+        }
+        if let doc = load() { return .success(doc) }
+        guard lenient else {
+            print("Could not parse \(hooksURL.path); not touching it.")
+            return .failure(Stop(status: 5))
+        }
+        return .failure(Stop(status: Installer.unparseableInUninstallAll(hooksURL, failure: 5)))
+    }
 
     // MARK: Ownership
 
@@ -56,10 +79,14 @@ enum AgyInstaller {
     // MARK: Commands
 
     static func install() -> Int32 {
-        guard let existing = load() else { return unparseable() }
+        let existing: [String: Any]
+        switch loadDocument() {
+        case .failure(let stop): return stop.status
+        case .success(let doc): existing = doc
+        }
         if let taken = existing[hookName], !isOurs(taken) {
             print("A hook named \"\(hookName)\" is already in \(hooksURL.path) and is not Bellhop's; not touching it.")
-            return 5
+            return 6
         }
         var doc = existing
         doc[hookName] = canonical
@@ -68,21 +95,31 @@ enum AgyInstaller {
         return 0
     }
 
-    static func uninstall() -> Int32 {
-        guard let existing = load() else { return unparseable() }
+    /// `lenient` is `uninstall-all`'s rule for a file that is not valid JSON (see `loadDocument`).
+    static func uninstall(lenient: Bool = false) -> Int32 {
+        let existing: [String: Any]
+        switch loadDocument(lenient: lenient) {
+        case .failure(let stop): return stop.status
+        case .success(let doc): existing = doc
+        }
         guard let entry = existing[hookName], isOurs(entry) else {
             print("No Bellhop hooks in \(hooksURL.path)")
             return 0
         }
         var doc = existing
         doc[hookName] = nil
+        if doc.isEmpty, !isSymbolicLink(hooksURL) { return removeEmptyFile() }
         guard write(doc, over: existing) else { return 5 }
         print("Removed Bellhop hooks from \(hooksURL.path)")
         return 0
     }
 
     static func status() -> Int32 {
-        guard let doc = load() else { return unparseable() }
+        let doc: [String: Any]
+        switch loadDocument() {
+        case .failure(let stop): return stop.status
+        case .success(let loaded): doc = loaded
+        }
         guard let entry = doc[hookName], isOurs(entry) else {
             print("Antigravity hook: not installed")
             return 1
@@ -95,9 +132,23 @@ enum AgyInstaller {
         return 0
     }
 
-    private static func unparseable() -> Int32 {
-        print("Could not parse \(hooksURL.path); not touching it.")
-        return 5
+    /// A file that held only Bellhop's entry goes entirely: an empty `{}` left behind, with a backup of
+    /// a file that held nothing of the user's, is clutter. No backup is made first, because the
+    /// copy would hold only Bellhop's own entry. A symlink is never removed (that would delete
+    /// the link, or the file it points at); the caller writes an empty object through it instead.
+    private static func removeEmptyFile() -> Int32 {
+        do {
+            try FileManager.default.removeItem(at: hooksURL)
+        } catch {
+            print("Could not remove \(hooksURL.path): \(error)")
+            return 5
+        }
+        print("Removed Bellhop hooks from \(hooksURL.path); nothing else was in it, so the file is gone")
+        return 0
+    }
+
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
     }
 
     /// Writes `doc` unless it already equals what is on disk; backs the old file up first.
