@@ -919,7 +919,8 @@ struct ApprovalPathTests {
         let realBase = try #require(resolve(base.path))
         #expect(resolve(proj.appendingPathComponent("new/deeper/file.txt").path) == root + "/new/deeper/file.txt")
         #expect(resolve(proj.appendingPathComponent("dangling").path) == realBase + "/not-there/file")
-        #expect(resolve(proj.appendingPathComponent("rel").path) == realBase + "/elsewhere/x")
+        // A dangling target with `..` is not rebuilt: what it steps out of is not settled.
+        #expect(resolve(proj.appendingPathComponent("rel").path) == nil)
         #expect(resolve(proj.appendingPathComponent("loop").path) == nil)
         #expect(resolve(proj.appendingPathComponent("loop/below").path) == nil)
         #expect(resolve("/") == "/")
@@ -993,13 +994,14 @@ struct ApprovalPathTests {
 
     // MARK: `..` out of a symlinked directory
 
-    @Test("a cwd that steps out of a symlinked directory is refused, a plain `..` is fine")
+    @Test("a cwd with `..` is refused, through a symlinked directory or not")
     func cwdDotDotThroughSymlink() {
         let links = ["\(project)/link": "/etc/deep/dir"]
         #expect(edit("a.swift", cwd: "\(project)/link/..", links: links) == .no(.badCwd))
         #expect(edit("a.swift", cwd: "\(project)/link/../src", links: links) == .no(.badCwd))
-        #expect(isEligible(edit("a.swift", cwd: "\(project)/src/..", links: links)))
-        #expect(isEligible(edit("a.swift", cwd: "\(project)/link2/..", links: links)))
+        #expect(edit("a.swift", cwd: "\(project)/src/..", links: links) == .no(.badCwd))
+        #expect(edit("a.swift", cwd: "\(project)/link2/..", links: links) == .no(.badCwd))
+        #expect(isEligible(edit("a.swift", cwd: "\(project)/src", links: links)))
     }
 
     @Test("an apply_patch working directory that steps out of a symlinked directory is refused")
@@ -1028,7 +1030,7 @@ struct ApprovalPathTests {
         try fm.createSymbolicLink(at: proj.appendingPathComponent("link"), withDestinationURL: deep)
         // The target reads as `proj/x` but the filesystem lands in `real/x`.
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("dang").path, withDestinationPath: "link/../x")
-        // The same shape with no symlink in the way stays where the text says.
+        // A dangling link's `..` is refused even with no symlink in the way.
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("plain").path, withDestinationPath: "sub/../x")
         let fakeHome = base.appendingPathComponent("home").path
         func evaluateHere(_ req: ApprovalRequest) -> Eligibility {
@@ -1038,10 +1040,11 @@ struct ApprovalPathTests {
             evaluateHere(request("Edit", ["file_path": path, "old_string": "a", "new_string": "b"], cwd: cwd))
         }
         #expect(edit("a.swift", cwd: proj.path + "/link/..") == .no(.badCwd))
-        #expect(isEligible(edit("a.swift", cwd: proj.path + "/sub/..")))
+        #expect(edit("a.swift", cwd: proj.path + "/sub/..") == .no(.badCwd))
+        #expect(isEligible(edit("a.swift", cwd: proj.path + "/sub")))
         #expect(edit("dang", cwd: proj.path) == .no(.outsideProject))
         #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("dang").path) == nil)
-        #expect(isEligible(edit("plain", cwd: proj.path)))
+        #expect(edit("plain", cwd: proj.path) == .no(.outsideProject))
         let patch = "*** Begin Patch\n*** Update File: sub/a.swift\n*** End Patch"
         #expect(evaluateHere(request("apply_patch", ["command": patch, "workdir": "link/.."], cwd: proj.path,
                                      agent: "codex")) == .no(.outsideProject))
@@ -1388,8 +1391,9 @@ struct ApprovalPathTests {
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("inner").path,
                                   withDestinationPath: base.appendingPathComponent("elsewhere/missing").path)
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("outer").path, withDestinationPath: "inner/../new")
-        // The same shape through a real directory lands where the text says.
+        // The same shape through a real directory is refused too: a dangling target never has `..`.
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("plain").path, withDestinationPath: "sub/../new")
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("direct").path, withDestinationPath: "sub/new")
         let fakeHome = base.appendingPathComponent("home").path
         func edit(_ path: String) -> Eligibility {
             let req = request("Edit", ["file_path": path, "old_string": "a", "new_string": "b"], cwd: proj.path)
@@ -1398,8 +1402,10 @@ struct ApprovalPathTests {
         #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("outer").path) == nil)
         #expect(edit("outer") == .no(.outsideProject))
         #expect(edit("outer/x") == .no(.outsideProject))
-        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("plain").path) == proj.path + "/new")
-        #expect(isEligible(edit("plain")))
+        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("plain").path) == nil)
+        #expect(edit("plain") == .no(.outsideProject))
+        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("direct").path) == proj.path + "/sub/new")
+        #expect(isEligible(edit("direct")))
     }
 
     @Test("on disk: a path below a regular file is refused, the cwd must be an existing folder, a new file is fine")
@@ -1543,6 +1549,162 @@ struct ApprovalPathTests {
         #expect(evaluate(request("Glob", ["pattern": "\(odd)/x.swift"], cwd: odd)) == .no(.outsideProject))
         #expect(isEligible(evaluate(request("Glob", ["pattern": "x.swift"], cwd: odd))))
         #expect(isEligible(edit("\(odd)/x.swift", cwd: odd)))
+    }
+
+    // MARK: Every reading of a pattern is judged
+
+    @Test("a glob naming a protected file with a precomposed letter is refused, as a Read of it is", arguments: [
+        ".en\u{1E7D}", ".en\u{1E7D}.prod", "src/.en\u{1E7D}",
+    ])
+    func precomposedProtectedName(_ name: String) {
+        // Folded, `ṽ` is `v` and a combining tilde, so the name begins `.env` as the volume compares it.
+        #expect(evaluate(request("Read", ["file_path": name])) == .no(.protectedPath), "\(name.debugDescription)")
+        #expect(evaluate(request("Glob", ["pattern": "**/\(name)"])) == .no(.protectedPath), "\(name.debugDescription)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "**/\(name)", "path": "src"])) == .no(.protectedPath),
+                "\(name.debugDescription)")
+    }
+
+    @Test("a precomposed letter in an ordinary glob changes nothing")
+    func precomposedOrdinaryName() {
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "**/caf\u{E9}.swift"]))))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "**/caf\u{E9}.swift", "path": "src"]))))
+    }
+
+    // MARK: The session folder is named plainly and exists
+
+    @Test("on disk: a cwd with a `.` or `..` component is refused, whatever it steps through")
+    func cwdDotComponentsOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: proj.appendingPathComponent("file.txt"))
+        let fakeHome = base.appendingPathComponent("home").path
+        func write(cwd: String) -> Eligibility {
+            let req = request("Write", ["file_path": "a.swift", "content": "x"], cwd: cwd)
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+        for suffix in ["/missing/..", "/file.txt/..", "/src/..", "/.", "/./src", "/src/./"] {
+            #expect(write(cwd: proj.path + suffix) == .no(.badCwd), "\(suffix)")
+        }
+        #expect(isEligible(write(cwd: proj.path)))
+        #expect(isEligible(write(cwd: proj.path + "/src")))
+        #expect(isEligible(write(cwd: proj.path + "/src/")))
+    }
+
+    @Test("the cwd as written must be a directory, not only the folder it resolves to")
+    func cwdAsWrittenMustBeADirectory() {
+        let alias = "/Users/tester/work/alias"
+        func check(_ isDirectory: @escaping (String) -> Bool) -> Eligibility {
+            let req = request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b"], cwd: alias)
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: home,
+                                           resolve: fakeResolve([alias: project]), isDirectory: isDirectory)
+        }
+        #expect(check { $0 == project } == .no(.badCwd))
+        #expect(check { $0 == alias } == .no(.badCwd))
+        #expect(isEligible(check { $0 == project || $0 == alias }))
+    }
+
+    // MARK: A dangling link is followed only through a plain target
+
+    @Test("on disk: a link is rebuilt only for a missing name, through a target with no `.`, `..` or trailing slash")
+    func danglingLinkTargetsOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: proj.appendingPathComponent("file.txt"))
+        // realpath(3) settles `file.txt/.` and `file.txt/..` by text; opening either fails.
+        let targets = ["dotted": "file.txt/.", "fileUp": "file.txt/..", "below": "file.txt/x", "slashed": "new/",
+                       "dot": "./new", "dotdot": "src/../new", "plain": "src/new.swift", "srcDot": "src/."]
+        for (name, target) in targets {
+            try fm.createSymbolicLink(atPath: proj.appendingPathComponent(name).path, withDestinationPath: target)
+        }
+        let fakeHome = base.appendingPathComponent("home").path
+        func write(_ path: String) -> Eligibility {
+            let req = request("Write", ["file_path": path, "content": "x"], cwd: proj.path)
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+        for name in ["dotted", "fileUp", "below", "slashed", "dot", "dotdot"] {
+            #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent(name).path) == nil, "\(name)")
+            #expect(write(name) == .no(.outsideProject), "\(name)")
+        }
+        #expect(ApprovalPolicy.resolvePath(proj.path + "/file.txt/.") == nil)
+        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("plain").path) == proj.path + "/src/new.swift")
+        #expect(isEligible(write("plain")))
+        #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("srcDot").path) == proj.path + "/src")
+        #expect(isEligible(write("srcDot/new.swift")))
+    }
+
+    @Test("a missing path is never rebuilt through a `.` or `..` the lookup could not settle")
+    func missingPathWithDotsIsUnsettled() throws {
+        let base = try realTempDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        #expect(ApprovalPolicy.resolvePath(base.path + "/missing/../x") == nil)
+        #expect(ApprovalPolicy.resolvePath(base.path + "/missing/./x") == nil)
+        #expect(ApprovalPolicy.resolvePath(base.path + "/missing/x") == base.path + "/missing/x")
+    }
+
+    // MARK: The phone's folder label is the folder the policy screened
+
+    @Test("the folder the phone is shown is the screened root, never a cwd the lookup could not settle")
+    func placeIsTheScreenedRoot() {
+        // The raw spelling cannot be looked up; its plain form resolves to the project.
+        let raw = "/Users/tester/work//alias"
+        let links = [raw: "", "/Users/tester/work/alias": project]
+        func screen(cwd: String) -> (verdict: Eligibility, place: String?) {
+            let req = request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b"], cwd: cwd)
+            return ApprovalPolicy.screen(request: req, config: config(), away: true, home: home,
+                                         resolve: fakeResolve(links), isDirectory: { _ in true })
+        }
+        let aliased = screen(cwd: raw)
+        #expect(isEligible(aliased.verdict))
+        #expect(aliased.place == "proj")
+        #expect(screen(cwd: project).place == "proj")
+        let refused = screen(cwd: "\(project)/src/..")
+        #expect(refused.verdict == .no(.badCwd))
+        #expect(refused.place == nil)
+        #expect(screen(cwd: project).verdict == evaluate(request("Edit", ["file_path": "a.swift", "old_string": "a",
+                                                                           "new_string": "b"])))
+    }
+
+    // MARK: `!` is read both as a name and as negation
+
+    @Test("a `!` inside a brace alternative is a literal name, and its negated reading is checked too")
+    func bangInsideBraces() {
+        func grep(_ glob: String, _ links: [String: String]) -> Eligibility {
+            evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "src"]), links: links)
+        }
+        func glob(_ pattern: String, _ links: [String: String]) -> Eligibility {
+            evaluate(request("Glob", ["pattern": pattern, "path": "src"]), links: links)
+        }
+        let bangOut = ["\(project)/src/!link": "/etc/outside"]
+        let bangGit = ["\(project)/src/!link": "\(project)/.git"]
+        let linkOut = ["\(project)/src/link": "/etc/outside"]
+        for check in [grep, glob] {
+            #expect(check("{!link,lib}/*.swift", bangOut) == .no(.outsideProject))
+            #expect(check("{!link,lib}/*.swift", bangGit) == .no(.protectedPath))
+            #expect(check("{!link,lib}/*.swift", linkOut) == .no(.outsideProject))
+            #expect(isEligible(check("{!lib,app}/*.swift", [:])))
+            #expect(isEligible(check("{!link,lib}/*.swift", ["\(project)/src/!link": "\(project)/src/real"])))
+        }
+    }
+
+    @Test("a `!` after a slash is read both as a name and as negation, for Glob and for a Grep glob")
+    func bangAfterSlash() {
+        #expect(evaluate(request("Glob", ["pattern": "\(project)/!.e*"])) == .no(.protectedPath))
+        #expect(evaluate(request("Glob", ["pattern": "src/!.e*"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "/!.e*", "path": "src"])) == .no(.protectedPath))
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "src/!*", "path": "src"])) == .no(.protectedPath))
+        let linkOut = ["\(project)/src/link": "/etc/outside"]
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": "/!link/*.swift", "path": "src"]), links: linkOut)
+                == .no(.outsideProject))
+        #expect(evaluate(request("Glob", ["pattern": "\(project)/src/!link/*.swift"]), links: linkOut)
+                == .no(.outsideProject))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "\(project)/!src/*.swift"]))))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "/!lib/*.swift", "path": "src"]))))
     }
 }
 

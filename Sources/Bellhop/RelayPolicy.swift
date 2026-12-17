@@ -81,43 +81,41 @@ enum ApprovalPolicy {
     /// The real location of a path, or nil when it cannot be settled. Eligibility uses only this.
     static let resolvePath: (String) -> String? = { realPath($0) }
 
-    /// `resolvePath` for labels, where the path as written is a fair stand-in when it cannot be
-    /// resolved. Never used to decide eligibility.
-    static let systemResolve: (String) -> String = { resolvePath($0) ?? $0 }
-
     /// `realpath(3)` for a path that may not exist yet (a `Write` creates its file). Foundation's
     /// `resolvingSymlinksInPath` leaves a missing leaf's symlinked parent unresolved, which would
     /// let `link/new.txt` through, so this resolves the deepest ancestor that exists and appends
     /// the rest. A dangling symlink is followed to where it points: writing through it would
-    /// create the target, wherever that is. Nil whenever the answer is uncertain: a link loop, a
-    /// link target whose `..` steps out of anything but a real directory (a link's `..` is its
-    /// target's parent, not the text's), a name below something that is not a directory, or a name
-    /// that exists but cannot be examined.
+    /// create the target, wherever that is. Nil whenever the answer is uncertain: an answer the
+    /// kernel does not agree with, any failure but a missing name (below a regular file, ENOTDIR,
+    /// the path names nothing a tool could create; a loop or a denied lookup hides where it leads),
+    /// a missing `.` or `..` (what it steps out of is unknown), or a dangling link whose target has
+    /// a `.` or `..` name or a trailing slash (a link's `..` is its target's parent, not the text's,
+    /// and a trailing slash needs a directory).
     static func realPath(_ path: String, depth: Int = 0) -> String? {
         guard depth < 16 else { return nil }
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
-        if realpath(path, &buffer) != nil { return String(cString: buffer) }
+        if realpath(path, &buffer) != nil {
+            // realpath(3) drops `.` and `..` by text, so a link to `file.txt/.` comes back as
+            // `file.txt` though opening it fails. Its answer counts only when the kernel, following
+            // the path itself, reaches the same file.
+            let real = String(cString: buffer)
+            return isSameFile(path, real) ? real : nil
+        }
+        guard errno == ENOENT, path != "/", let name = ProjectPaths.components(of: path).last,
+              !ProjectPaths.isDotName(name) else { return nil }
         var info = stat()
         guard lstat(path, &info) != 0 else {
-            // It exists, yet realpath failed: a dangling link explains that, and nothing else is trusted.
-            guard info.st_mode & S_IFMT == S_IFLNK, let target = linkTarget(path) else { return nil }
+            // It exists, yet a name is missing: a dangling link explains that, and nothing else is trusted.
+            guard info.st_mode & S_IFMT == S_IFLNK, let target = linkTarget(path),
+                  !ProjectPaths.components(of: target).contains(where: ProjectPaths.isDotName),
+                  !target.scalarEnds(with: "/") else { return nil }
             // A relative target is read from the link's real directory, as the kernel reads it.
             guard let directory = realPath(ProjectPaths.parent(of: path), depth: depth + 1) else { return nil }
             let absolute = target.scalarStarts(with: "/") ? target : directory + "/" + target
-            // `..` is tested with lstat, not by resolving: following links while testing for them
-            // could recurse without bound through a link that points back through itself.
-            guard let next = ProjectPaths.lexical(absolute, base: "/", home: "/", canStepOut: isRealDirectory) else {
-                return nil
-            }
-            return realPath(next, depth: depth + 1)
+            return realPath("/" + ProjectPaths.components(of: absolute).joined(separator: "/"), depth: depth + 1)
         }
-        // A missing name is appended to its resolved parent. Any other failure leaves the path
-        // unknown: below a regular file (ENOTDIR) the path names nothing a tool could create, and a
-        // loop or a denied lookup hides where it leads.
-        let failure = errno
-        guard failure == ENOENT, path != "/",
-              let name = ProjectPaths.components(of: path).last,
-              let parent = realPath(ProjectPaths.parent(of: path), depth: depth) else { return nil }
+        // A missing name is appended to its resolved parent.
+        guard errno == ENOENT, let parent = realPath(ProjectPaths.parent(of: path), depth: depth) else { return nil }
         return (parent == "/" ? "" : parent) + "/" + name
     }
 
@@ -128,10 +126,11 @@ enum ApprovalPolicy {
         return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
     }
 
-    /// True when `path` is a directory and not a link to one, so `..` below it lands where the text says.
-    private static func isRealDirectory(_ path: String) -> Bool {
-        var info = stat()
-        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+    /// True when both paths, links followed, are one file on one device.
+    private static func isSameFile(_ a: String, _ b: String) -> Bool {
+        var first = stat(), second = stat()
+        guard stat(a, &first) == 0, stat(b, &second) == 0 else { return false }
+        return first.st_dev == second.st_dev && first.st_ino == second.st_ino
     }
 
     private static func linkTarget(_ path: String) -> String? {
@@ -150,6 +149,29 @@ enum ApprovalPolicy {
         resolve: @escaping (String) -> String? = resolvePath,
         isDirectory: (String) -> Bool = isExistingDirectory
     ) -> Eligibility {
+        screen(request: request, config: config, away: away, home: home, resolve: resolve,
+               isDirectory: isDirectory).verdict
+    }
+
+    /// `evaluate`, with the name of the project folder it screened when the request is eligible.
+    /// That name is the one checked for secrets and counted in the size, so it is the only one
+    /// the phone may be shown; the cwd is never looked up a second time for it.
+    static func screen(
+        request: ApprovalRequest, config: ApprovalPolicyConfig, away: Bool,
+        home: String = NSHomeDirectory(),
+        resolve: @escaping (String) -> String? = resolvePath,
+        isDirectory: (String) -> Bool = isExistingDirectory
+    ) -> (verdict: Eligibility, place: String?) {
+        var paths: ProjectPaths?
+        let verdict = judge(request, config, away, home, resolve, isDirectory, paths: &paths)
+        guard case .eligible = verdict, let paths else { return (verdict, nil) }
+        return (verdict, paths.folder)
+    }
+
+    private static func judge(
+        _ request: ApprovalRequest, _ config: ApprovalPolicyConfig, _ away: Bool, _ home: String,
+        _ resolve: @escaping (String) -> String?, _ isDirectory: (String) -> Bool, paths screened: inout ProjectPaths?
+    ) -> Eligibility {
         if let reason = gate(request, config, away) { return .no(reason) }
         if isShellTool(request.toolName) { return .no(.shellNotRemote) }
         guard let category = category(for: request.toolName) else { return .no(.unsupportedTool) }
@@ -159,6 +181,7 @@ enum ApprovalPolicy {
         guard let paths = ProjectPaths(cwd: request.cwd, home: home, resolve: resolve, isDirectory: isDirectory) else {
             return .no(.badCwd)
         }
+        screened = paths
         let target: ToolTarget
         switch ToolTarget.extract(tool: request.toolName, category: category, input: input,
                               paths: paths) {
@@ -202,7 +225,7 @@ enum ApprovalPolicy {
     /// No redaction hit, and the detail must fit whole.
     private static func finish(_ category: ApprovalCategory, _ show: String,
                                _ request: ApprovalRequest, _ paths: ProjectPaths) -> Eligibility {
-        let folder = (paths.root as NSString).lastPathComponent
+        let folder = paths.folder
         for text in [show, request.title, folder] where Redactor.scrub(text).hits > 0 {
             return .no(.secret)
         }
@@ -241,21 +264,23 @@ struct ProjectPaths {
     let resolve: (String) -> String?
     /// `cwd` with symlinks resolved: the real project root.
     let root: String
-    /// `cwd` as written, with `.` and `..` removed.
+    /// `cwd` as written, with empty names and a trailing slash removed.
     private let lexicalRoot: String
     /// The home directory as written and as it resolves; the protected locations sit below both.
     private let homes: Set<String>
 
-    /// Nil when `cwd` is not absolute, steps `..` out of a symlinked directory (the shell would
-    /// start somewhere other than the path written), cannot be resolved, is not an existing
-    /// directory, or is the home directory, any ancestor of it (`/`, `/Users`), or a direct child of
-    /// home. Nil too when home cannot be resolved, since its protected locations could not be placed.
+    /// Nil when `cwd` is not absolute, has a `.` or `..` component (a working directory is reported
+    /// plainly, and `..` below a missing name, a file or a link lands somewhere the text does not
+    /// say), cannot be resolved, is not an existing directory as written and as resolved, or is the
+    /// home directory, any ancestor of it (`/`, `/Users`), or a direct child of home. Nil too when
+    /// home cannot be resolved, since its protected locations could not be placed.
     init?(cwd: String, home: String, resolve: @escaping (String) -> String?, isDirectory: (String) -> Bool) {
-        guard cwd.scalarStarts(with: "/"),
+        let cwdNames = ProjectPaths.components(of: cwd)
+        guard cwd.scalarStarts(with: "/"), !cwdNames.contains(where: ProjectPaths.isDotName),
               let home = ProjectPaths.lexical(home, base: "/", home: home),
-              let lexicalRoot = ProjectPaths.lexical(cwd, base: "/", home: home,
-                                                     canStepOut: ProjectPaths.stepOutTest(resolve)),
-              let root = resolve(lexicalRoot), isDirectory(root), let realHome = resolve(home) else { return nil }
+              isDirectory(cwd) else { return nil }
+        let lexicalRoot = "/" + cwdNames.joined(separator: "/")
+        guard let root = resolve(lexicalRoot), isDirectory(root), let realHome = resolve(home) else { return nil }
         self.home = home
         self.resolve = resolve
         self.lexicalRoot = lexicalRoot
@@ -269,6 +294,14 @@ struct ProjectPaths {
             let tooBroad = homeNames.contains { home in home.starts(with: names) || Array(names.dropLast()) == home }
             if tooBroad { return nil }
         }
+    }
+
+    /// The project folder's name, as the phone shows it.
+    var folder: String { (root as NSString).lastPathComponent }
+
+    /// `.` or `..`, compared by scalars: only these exact names step in place or up.
+    static func isDotName(_ name: String) -> Bool {
+        name.unicodeScalars.elementsEqual(".".unicodeScalars) || name.unicodeScalars.elementsEqual("..".unicodeScalars)
     }
 
     static func parent(of path: String) -> String {
@@ -513,10 +546,11 @@ enum ProtectedPaths {
     }
 
     /// A pattern as written and as folded. Folding can change what a pattern selects (`[!ſ]` lets
-    /// `s` through, folded `[!s]` does not), so a test refuses when either reading would.
+    /// `s` through, folded `[!s]` does not), so a test refuses when either reading would. Both are
+    /// always kept: `==` on strings treats canonically equivalent spellings as equal, so a precomposed
+    /// `.enṽ` would lose the folded reading whose scalars begin `.env`.
     private static func readings(of raw: String) -> [String] {
-        let folded = fold(raw)
-        return folded == raw ? [raw] : [raw, folded]
+        [raw, fold(raw)]
     }
 
     private static func refusedReading(_ glob: String) -> Bool {
@@ -552,11 +586,23 @@ enum ProtectedPaths {
         return false
     }
 
+    /// The names of a glob, each without the `!`s it begins with: an engine may read one as
+    /// negation, and the rest of the name then selects as a pattern of its own (`src/!.e*`).
     private static func segments(of glob: String) -> [String] {
-        var text = Substring(glob).unicodeScalars
-        while text.first == "!" { text = text.dropFirst() }
         // `.` and empty segments select nothing, so `./**` and `**/.` are as bare as `**`.
-        return ProjectPaths.components(of: String(text)).filter { $0 != "." }
+        ProjectPaths.components(of: withoutLeadingBangs(glob)).filter { $0 != "." }
+    }
+
+    /// `text` without any `!` that begins it or follows a `/`, so `!/a/!!b` becomes `/a/b`.
+    static func withoutLeadingBangs(_ text: String) -> String {
+        var out = ""
+        var nameStart = true
+        for scalar in text.unicodeScalars {
+            if nameStart && scalar == "!" { continue }
+            out.unicodeScalars.append(scalar)
+            nameStart = scalar == "/"
+        }
+        return out
     }
 
     /// `a{b,c}d` becomes `abd`, `acd`. Nil when the braces do not balance, a brace holds no comma
@@ -802,14 +848,15 @@ struct ToolTarget {
     }
 
     /// The directory one brace alternative names before its first wildcard, through the same check
-    /// as any path. ripgrep takes `!` as negation only as a glob's first character, so `/!x` names
-    /// `!x`; an engine that strips every leading `!` would name `x`, so both readings are checked.
+    /// as any path. Engines differ on `!`: ripgrep takes it as negation only as a glob's first
+    /// character and literally everywhere else, inside a brace alternative too, while another engine
+    /// may strip every leading `!` or read one after a `/`. So every reading is checked: the text as
+    /// written, without its first `!`, and without any `!` that begins a name.
     private static func directoryProblem(_ variant: String, in base: String, belowBaseOnly: Bool,
                                          _ paths: ProjectPaths) -> IneligibleReason? {
         let once = variant.scalarStarts(with: "!")
             ? String(String.UnicodeScalarView(variant.unicodeScalars.dropFirst())) : variant
-        let every = dropLeading("!", from: variant)
-        for text in once == every ? [once] : [once, every] {
+        for text in [variant, once, ProtectedPaths.withoutLeadingBangs(variant)] {
             if let reason = readingProblem(text, in: base, belowBaseOnly: belowBaseOnly, paths) { return reason }
         }
         return nil

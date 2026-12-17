@@ -71,7 +71,7 @@ final class ApprovalCoordinator {
     }
 
     /// What the policy found out about one request. It touches the file system, so it is computed
-    /// off the main queue; `place` is the project's folder name, resolved the same way.
+    /// off the main queue; `place` is the name of the project folder the policy screened.
     struct Checked {
         let verdict: Eligibility
         let place: String
@@ -183,10 +183,10 @@ final class ApprovalCoordinator {
     }
 
     nonisolated static let systemCheck: Check = { request, config, away in
-        let verdict = ApprovalPolicy.evaluate(request: request, config: config, away: away)
-        guard case .eligible = verdict else { return Checked(verdict: verdict, place: "") }
-        let place = (ApprovalPolicy.systemResolve(request.cwd) as NSString).lastPathComponent
-        return Checked(verdict: verdict, place: place)
+        let screened = ApprovalPolicy.screen(request: request, config: config, away: away)
+        guard case .eligible = screened.verdict else { return Checked(verdict: screened.verdict, place: "") }
+        guard let place = screened.place else { return Checked(verdict: .no(.badCwd), place: "") }
+        return Checked(verdict: screened.verdict, place: place)
     }
 
     nonisolated static func systemRandom(_ count: Int) -> Data {

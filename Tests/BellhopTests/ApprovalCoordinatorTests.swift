@@ -95,6 +95,24 @@ private final class RidSequence {
         #expect(probe.finishes.isEmpty)
     }
 
+    @Test func thePhoneIsShownTheFolderThePolicyScreenedAndARefusedCwdShowsNone() throws {
+        let rig = try ApprovalRig(start: false)
+        let alias = rig.root.appendingPathComponent("alias").path
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: rig.project)
+        let config = ApprovalPolicyConfig(hasPhoneKey: true, approvalAgents: ["claude"])
+        func check(cwd: String) -> ApprovalCoordinator.Checked {
+            let input: [String: Any] = ["file_path": "a.txt", "old_string": "hello", "new_string": "bye"]
+            let request = ApprovalRequest(agent: "claude", sessionId: "session-1", cwd: cwd, permissionMode: "default",
+                                          toolName: "Edit", toolInput: input)
+            return ApprovalCoordinator.systemCheck(request, config, true)
+        }
+        let aliased = check(cwd: alias)
+        #expect(aliased.place == "project")
+        if case .eligible = aliased.verdict {} else { Issue.record("expected eligible, got \(aliased.verdict)") }
+        let stepped = check(cwd: rig.project + "/sub/..")
+        #expect(stepped.verdict == .no(.badCwd) && stepped.place.isEmpty)
+    }
+
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
         defer { gate.reportTimeouts() }
