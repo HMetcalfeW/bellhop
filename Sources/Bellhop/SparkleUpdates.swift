@@ -2,7 +2,7 @@ import Foundation
 import Sparkle
 
 // The Sparkle side of in-app updates, and the only file that imports it. The driver draws nothing:
-// Sparkle's own windows are never shown (plan U5). Each callback becomes one `UpdateEvents` call,
+// Sparkle's own windows are never shown. Each callback becomes one `UpdateEvents` call,
 // and the island draws from `UpdateModel`.
 //
 // Environment: Sparkle starts its own helpers (`Autoupdate`, `Updater.app`) as launchd jobs, which
@@ -29,6 +29,13 @@ final class IslandUserDriver: NSObject, SPUUserDriver {
 
     func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState,
                          reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        // Sparkle forbids an install reply for an information-only item (it only has a link, no
+        // archive), so it is answered with a dismissal and never offered.
+        guard !appcastItem.isInformationOnlyUpdate else {
+            reply(.dismiss)
+            events?.notFound(acknowledge: {})
+            return
+        }
         // Never `.skip`: the model only ever chooses to install or to leave it.
         events?.found(version: appcastItem.displayVersionString,
                       alreadyDownloaded: state.stage != .notDownloaded) { choice in
@@ -92,7 +99,6 @@ final class IslandUserDriver: NSObject, SPUUserDriver {
     private static func choice(_ choice: UpdateChoice) -> SPUUserUpdateChoice {
         switch choice {
         case .install: .install
-        case .later: .dismiss
         }
     }
 }

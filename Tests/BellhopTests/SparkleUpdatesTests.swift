@@ -40,12 +40,14 @@ private func updateState(_ stage: SPUUserUpdateStage, userInitiated: Bool = fals
 
 /// An appcast item with the version strings a feed item has (through the runtime, because Sparkle's
 /// public dictionary initialiser is deprecated).
-private func appcastItem(short: String?, build: String = "4") throws -> SUAppcastItem {
-    var dict: [String: Any] = [
-        "title": "Bellhop",
-        "sparkle:version": build,
-        "enclosure": ["url": "https://example.invalid/Bellhop-0.3.1-4.zip", "length": "100", "type": "application/octet-stream"],
-    ]
+private func appcastItem(short: String?, build: String = "4", informationOnly: Bool = false) throws -> SUAppcastItem {
+    var dict: [String: Any] = ["title": "Bellhop", "sparkle:version": build]
+    if informationOnly {
+        // An item with a link and no archive is how a feed says "read this, there is nothing to install".
+        dict["link"] = "https://example.invalid/bellhop-notes"
+    } else {
+        dict["enclosure"] = ["url": "https://example.invalid/Bellhop-0.3.1-4.zip", "length": "100", "type": "application/octet-stream"]
+    }
     dict["sparkle:shortVersionString"] = short
     let cls: NSObject.Type = try #require(NSClassFromString("SUAppcastItem") as? NSObject.Type)
     let allocated = try #require(cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject)
@@ -149,15 +151,26 @@ private final class RecordingEvents: UpdateEvents {
                                "found 0.3.1 downloaded=false"])
     }
 
-    @Test func installMapsToInstallAndLaterToDismissNeverSkip() throws {
+    @Test func installMapsToInstallNeverSkip() throws {
         var chosen: [SPUUserUpdateChoice] = []
         let item = try appcastItem(short: "0.3.1")
         driver.showUpdateFound(with: item, state: try updateState(.notDownloaded), reply: { chosen.append($0) })
         driver.showReady(toInstallAndRelaunch: { chosen.append($0) })
         for reply in events.replies { reply(.install) }
-        for reply in events.replies { reply(.later) }
-        #expect(chosen == [.install, .install, .dismiss, .dismiss])
+        #expect(chosen == [.install, .install])
         #expect(!chosen.contains(.skip))
+    }
+
+    @Test func anInformationOnlyItemIsDismissedNeverOfferedOrInstalled() throws {
+        let item = try appcastItem(short: "0.3.1", informationOnly: true)
+        #expect(item.isInformationOnlyUpdate)
+        var chosen: [SPUUserUpdateChoice] = []
+        driver.showUpdateFound(with: item, state: try updateState(.notDownloaded), reply: { chosen.append($0) })
+        #expect(chosen == [.dismiss])
+        #expect(events.log == ["notFound"])
+        #expect(events.replies.isEmpty)
+        // The ordinary item next to it is still offered.
+        #expect(try appcastItem(short: "0.3.1").isInformationOnlyUpdate == false)
     }
 
     @Test func theUserUpdateStateFixtureIsTheRealClass() throws {

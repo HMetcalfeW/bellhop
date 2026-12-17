@@ -36,6 +36,13 @@ final class ReplyLog {
     private static let good: [String: Any] = [
         "SUFeedURL": "https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml",
         "SUPublicEDKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    ].merging(policy) { $1 }
+
+    /// The three keys the committed plist sets and a config requires.
+    private static let policy: [String: Any] = [
+        "SURequireSignedFeed": true,
+        "SUVerifyUpdateBeforeExtraction": true,
+        "SUAllowsAutomaticUpdates": false,
     ]
 
     @Test func aFeedAndAKeyInAnAppGiveAConfig() throws {
@@ -64,6 +71,27 @@ final class ReplyLog {
         var info = Self.good
         info[key] = value
         #expect(UpdateConfig.from(info: info, bundleURL: Self.app) == nil, Comment(rawValue: why))
+    }
+
+    @Test(arguments: ["SURequireSignedFeed", "SUVerifyUpdateBeforeExtraction", "SUAllowsAutomaticUpdates"])
+    func aMissingPolicyKeyGivesNoConfig(key: String) {
+        var info = Self.good
+        info[key] = nil
+        #expect(UpdateConfig.from(info: info, bundleURL: Self.app) == nil)
+    }
+
+    @Test(arguments: [
+        ("SURequireSignedFeed", false as Any),
+        ("SURequireSignedFeed", "YES"),
+        ("SUVerifyUpdateBeforeExtraction", false),
+        ("SUVerifyUpdateBeforeExtraction", "YES"),
+        ("SUAllowsAutomaticUpdates", true),
+        ("SUAllowsAutomaticUpdates", "NO"),
+    ])
+    func aWrongPolicyValueGivesNoConfig(key: String, value: Any) {
+        var info = Self.good
+        info[key] = value
+        #expect(UpdateConfig.from(info: info, bundleURL: Self.app) == nil)
     }
 
     @Test func aFeedOrKeyThatIsNotAStringGivesNoConfig() {
@@ -99,6 +127,14 @@ final class ReplyLog {
         #expect(UpdateConfig.from(info: info, bundleURL: URL(fileURLWithPath: "/Applications/Bellhop.app")) == nil)
     }
 
+    // Release stamps the feed and the key into this plist; the rest of it must already pass the gate.
+    @Test func theCommittedPlistWithAFeedAndAKeyGivesAConfig() throws {
+        var info = try repoInfo()
+        info["SUFeedURL"] = "https://example.invalid/appcast.xml"
+        info["SUPublicEDKey"] = "AAAA="
+        #expect(UpdateConfig.from(info: info, bundleURL: URL(fileURLWithPath: "/Applications/Bellhop.app")) != nil)
+    }
+
     @Test func theCommittedPlistHasTheFivePolicyKeys() throws {
         let info = try repoInfo()
         #expect(info["SUEnableAutomaticChecks"] as? Bool == true)
@@ -132,7 +168,7 @@ final class ReplyLog {
 
     @MainActor
     @Test func anAppWhosePlistHasNoFeedNeverBuildsAnEngine() throws {
-        let bundle = try fixtureApp(["CFBundleIdentifier": "dev.bellhop.fixture", "SUPublicEDKey": "AAAA="])
+        let bundle = try fixtureApp(Self.policy.merging(["CFBundleIdentifier": "dev.bellhop.fixture", "SUPublicEDKey": "AAAA="]) { $1 })
         defer { try? FileManager.default.removeItem(at: bundle.bundleURL) }
         var built = 0
         #expect(Updates.live(bundle: bundle, makeEngine: { _, _ in built += 1; return FakeUpdateEngine() }) == nil)
@@ -141,8 +177,8 @@ final class ReplyLog {
 
     @MainActor
     @Test func anAppWithAFeedAndAKeyBuildsAndStartsOneEngine() throws {
-        let bundle = try fixtureApp(["CFBundleIdentifier": "dev.bellhop.fixture", "SUPublicEDKey": "AAAA=",
-                                     "SUFeedURL": "https://example.invalid/appcast.xml"])
+        let bundle = try fixtureApp(Self.policy.merging(["CFBundleIdentifier": "dev.bellhop.fixture", "SUPublicEDKey": "AAAA=",
+                                     "SUFeedURL": "https://example.invalid/appcast.xml"]) { $1 })
         defer { try? FileManager.default.removeItem(at: bundle.bundleURL) }
         let engine = FakeUpdateEngine()
         var drivers: [IslandUserDriver] = []
@@ -154,9 +190,21 @@ final class ReplyLog {
     }
 
     @MainActor
+    @Test func aPlistThatAllowsAutomaticDownloadsBuildsNoEngine() throws {
+        let bundle = try fixtureApp(Self.policy.merging([
+            "CFBundleIdentifier": "dev.bellhop.fixture", "SUPublicEDKey": "AAAA=",
+            "SUFeedURL": "https://example.invalid/appcast.xml", "SUAllowsAutomaticUpdates": true,
+        ]) { $1 })
+        defer { try? FileManager.default.removeItem(at: bundle.bundleURL) }
+        var built = 0
+        #expect(Updates.live(bundle: bundle, makeEngine: { _, _ in built += 1; return FakeUpdateEngine() }) == nil)
+        #expect(built == 0)
+    }
+
+    @MainActor
     @Test func anEngineThatWillNotStartGivesNoUpdater() throws {
-        let bundle = try fixtureApp(["CFBundleIdentifier": "dev.bellhop.fixture", "SUPublicEDKey": "AAAA=",
-                                     "SUFeedURL": "https://example.invalid/appcast.xml"])
+        let bundle = try fixtureApp(Self.policy.merging(["CFBundleIdentifier": "dev.bellhop.fixture", "SUPublicEDKey": "AAAA=",
+                                     "SUFeedURL": "https://example.invalid/appcast.xml"]) { $1 })
         defer { try? FileManager.default.removeItem(at: bundle.bundleURL) }
         let engine = FakeUpdateEngine()
         engine.startError = NSError(domain: "SUSparkleErrorDomain", code: 1)

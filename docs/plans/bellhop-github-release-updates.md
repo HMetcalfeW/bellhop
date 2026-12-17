@@ -250,7 +250,7 @@ is a different thing, the bundle-on-disk watch; these names do not replace it.)
 |---|---|
 | `show(_:reply:)` (permission) | reply at once: automatic checks on, no profile. Not expected, because of `SUEnableAutomaticChecks` |
 | `showUserInitiatedUpdateCheck(cancellation:)` | `checkStarted` |
-| `showUpdateFound(with:state:reply:)` | `found`, with `displayVersionString`, `state.stage != .notDownloaded`, and a reply that maps install to `.install` and later to `.dismiss`. Never `.skip` |
+| `showUpdateFound(with:state:reply:)` | `found`, with `displayVersionString`, `state.stage != .notDownloaded`, and a reply that maps install to `.install`. Never `.skip` |
 | `showUpdateNotFoundWithError(_:acknowledgement:)` | `notFound` |
 | `showUpdaterError(_:acknowledgement:)` | `failed` |
 | `showDownloadInitiated(cancellation:)` | `downloadStarted` |

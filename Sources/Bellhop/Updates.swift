@@ -4,13 +4,15 @@ import Observation
 // In-app updates, the part that does not import Sparkle: the gate that decides whether an updater
 // may exist at all, the phases the island shows, and the state machine between them. The Sparkle
 // side (SparkleUpdates.swift) only translates callbacks into the events below, so this file runs
-// in tests with no window, no network and no framework. Plan: docs/plans/bellhop-github-release-updates.md.
+// in tests with no window, no network and no framework.
 // Not to be confused with `UpdateWatch` (StatusNotices.swift), which notices a bundle replaced on disk.
 
 // MARK: - The gate
 
 /// What an updater needs from the app's own Info.plist. Non-nil only for a release build: the
-/// source build never has a feed, so it never has an updater (plan U9).
+/// source build never has a feed, so it never has an updater. The three policy keys must also hold
+/// their release values: a plist that does not require a signed feed and a signature check before
+/// unpacking, or that lets Sparkle download on its own, gets no updater rather than a weaker one.
 struct UpdateConfig: Equatable {
     let feedURL: URL
     let publicKey: String
@@ -19,6 +21,10 @@ struct UpdateConfig: Equatable {
     /// `SUFeedURL` there override the plist) can never switch updates on.
     static func from(info: [String: Any]?, bundleURL: URL) -> UpdateConfig? {
         guard bundleURL.pathExtension == "app", let info else { return nil }
+        guard info["SURequireSignedFeed"] as? Bool == true,
+              info["SUVerifyUpdateBeforeExtraction"] as? Bool == true,
+              info["SUAllowsAutomaticUpdates"] as? Bool == false
+        else { return nil }
         guard let feed = info["SUFeedURL"] as? String,
               let url = URL(string: feed), url.scheme?.lowercased() == "https", url.host?.isEmpty == false
         else { return nil }
@@ -95,10 +101,10 @@ enum UpdateFailure: Equatable {
 
 // MARK: - The seams
 
-/// The user's answer to an update on offer. There is no skip: Bellhop never hides a version.
+/// The user's answer to an update on offer. Install is the only one: there is no skip and no Later,
+/// and an offer that is not taken up is simply left unanswered until the session ends.
 enum UpdateChoice: Equatable {
     case install
-    case later
 }
 
 /// The updater, as the model sees it.
@@ -129,7 +135,7 @@ protocol UpdateEvents: AnyObject {
 // MARK: - The model
 
 /// The phase the island draws, and the one action the user has (`primary`). Nothing moves without a
-/// click: Sparkle's reply is held until `primary` answers it (plan U6, U7).
+/// click: Sparkle's reply is held until `primary` answers it.
 @MainActor @Observable
 final class UpdateModel: UpdateEvents {
     private(set) var phase: UpdatePhase = .idle
