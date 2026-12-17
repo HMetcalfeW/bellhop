@@ -26,13 +26,13 @@ import Testing
     }
 
     @Test func claudeAndCodexGetTheirOwnTiming() {
-        #expect(DecisionWire.timing(agent: "claude") == DecisionWire.claude)
-        #expect(DecisionWire.timing(agent: "codex") == DecisionWire.codex)
+        #expect(DecisionWire.timing(for: .claude) == DecisionWire.claude)
+        #expect(DecisionWire.timing(for: .codex) == DecisionWire.codex)
     }
 
-    @Test(arguments: ["", "Claude", "gemini", "claude "])
-    func anyOtherNameGetsTheShorterCodexTiming(agent: String) {
-        #expect(DecisionWire.timing(agent: agent) == DecisionWire.codex)
+    @Test(arguments: ["", "Claude", "gemini", "agy", "claude "])
+    func anUnknownAgentGetsNoTiming(agent: String) {
+        #expect(DecisionWire.timing(for: AgentID(rawValue: agent)) == nil)
     }
 
     @Test func theReplyLinesAreExactlyTheBytesTheHookAccepts() {

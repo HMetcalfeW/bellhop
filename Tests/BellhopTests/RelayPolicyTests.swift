@@ -192,6 +192,8 @@ struct ApprovalGateTests {
         ".env", ".env*", "*.env", "**/.env.local", ".git/**", "**/.git/config", ".ssh/*", "*.pem", "**/*.key",
         "id_rsa*", "**/id_*", "CLAUDE.md", "AGENTS.md", ".github/**", "**/.aws/credentials", ".claude/**",
         "node_modules/.bin/*", "**/{.env,.git}/*", "*.{pem,key}", ".npmrc", ".ZSHRC", "*/.GNUPG/*",
+        ".gemini/**", "**/.gemini/*", "**/{.gemini,x}/*", ".GEMINI/*", "GEMINI.md", "**/gemini.md",
+        ".agents/**", "**/.agents/*", "**/{.agents,x}/*", ".AGENTS/*", ".agents/skills/**",
     ])
     func grepGlobProtected(_ glob: String) {
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
@@ -288,6 +290,7 @@ struct ApprovalGateTests {
     @Test("a Grep aimed at a protected path or outside the project is refused", arguments: [
         ".envrc", ".env", ".env.local", "src/.env", ".npmrc", ".claude/settings.json", ".claude", ".git", ".ssh",
         "~/.ssh", "~/.ssh/id_ed25519", "~/.claude", "~/Library", "id_rsa", "server.pem",
+        ".gemini", "~/.gemini", ".gemini/settings.json", ".agents", "~/.agents", ".agents/skills",
     ])
     func grepProtectedPath(_ path: String) {
         let verdict = evaluate(request("Grep", ["pattern": "TOKEN", "path": path]))
@@ -340,6 +343,7 @@ struct ApprovalGateTests {
     @Test("a Glob that targets a protected path is refused, however it is spelled", arguments: [
         "**/.env", ".env", "**/.env.*", "**/*.pem", "**/id_rsa", "id_*", ".ssh/**", "**/.ssh/*", ".git/**",
         "**/.git/config", ".claude/*", "CLAUDE.md", "**/AGENTS.md", ".npmrc", "**/.aws/credentials",
+        ".gemini/*", "**/.gemini/*", ".GEMINI/**", "GEMINI.md", ".agents/*", "**/.agents/skills/*", ".AGENTS/**",
         "node_modules/.bin/*", "**/{.env,x}", ".*", ".e*", "**/.*/x", "**/.e?v", "[.]env*", "*.?em", "id_rs?",
         "CLAUDE.m?", #"src/\.env"#, "*.{swift", String(repeating: "{a,b}", count: 7),
     ])
@@ -348,7 +352,7 @@ struct ApprovalGateTests {
     }
 
     @Test("a Glob whose path is protected or outside the project is refused", arguments: [
-        ".ssh", ".git", ".claude", "~/.ssh", "/etc", "src/.env",
+        ".ssh", ".git", ".claude", "~/.ssh", "/etc", "src/.env", ".gemini", "~/.gemini", ".agents", "~/.agents",
     ])
     func globPath(_ path: String) {
         #expect(!isEligible(evaluate(request("Glob", ["pattern": "**", "path": path]))), "\(path)")
@@ -659,7 +663,8 @@ struct ApprovalPathTests {
     @Test("home's Library and the other protected locations are protected whatever the project", arguments: [
         "/Users/tester/Library/Application Support/Proj", "/Users/tester/Library/Mobile Documents/x",
         "/Users/tester/library/Caches/x", "/Users/tester/.ssh/keys/x", "/Users/tester/.claude/projects/x",
-        "/Users/tester/.codex/work/x",
+        "/Users/tester/.codex/work/x", "/Users/tester/.gemini/antigravity-cli/x",
+        "/Users/tester/.GEMINI/antigravity-cli/x", "/Users/tester/.agents/skills/x",
     ])
     func projectInsideProtectedLocation(_ cwd: String) {
         #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath), "\(cwd)")
@@ -669,6 +674,7 @@ struct ApprovalPathTests {
     @Test("an absolute path into Library or a protected location is outside the project", arguments: [
         "/Users/tester/Library/Preferences/x.plist", "/Users/tester/Library", "/Users/tester/.ssh/config",
         "/Users/tester/.claude/settings.json", "/Users/tester/.codex/config.toml",
+        "/Users/tester/.gemini/config/hooks.json", "/Users/tester/.agents/hooks.json",
     ])
     func absoluteIntoProtectedLocation(_ path: String) {
         #expect(edit(path) == .no(.outsideProject), "\(path)")
@@ -679,6 +685,19 @@ struct ApprovalPathTests {
     func symlinkIntoLibrary() {
         let links = ["\(project)/lib": "\(home)/Library/Preferences"]
         #expect(edit("lib/x.plist", links: links) == .no(.outsideProject))
+    }
+
+    @Test("a symlink in the project that points into the home's agent folders is refused", arguments: [".gemini", ".agents"])
+    func symlinkIntoHomeAgentFolder(_ folder: String) {
+        let links = ["\(project)/cfg": "\(home)/\(folder)"]
+        #expect(edit("cfg/hooks.json", links: links) == .no(.outsideProject), "\(folder)")
+    }
+
+    @Test("a symlink named for something harmless that points at the project's own agent folder is refused",
+          arguments: [".gemini", ".agents"])
+    func symlinkToProjectAgentFolder(_ folder: String) {
+        let links = ["\(project)/cfg": "\(project)/\(folder)"]
+        #expect(edit("cfg/hooks.json", links: links) == .no(.protectedPath), "\(folder)")
     }
 
     @Test("a grandchild of home is fine")
@@ -694,6 +713,8 @@ struct ApprovalPathTests {
         "node_modules/.bin/tsc", "Node_Modules/.BIN/x",
         ".npmrc", ".netrc", "certs/server.pem", "certs/server.KEY", "keys/id_ed25519", "id_rsa.pub",
         "CLAUDE.md", "docs/claude.md", "AGENTS.md", "sub/agents.md",
+        ".gemini/settings.json", ".GEMINI/config/hooks.json", "sub/.gemini/x", "GEMINI.md", "docs/gemini.md",
+        ".agents/hooks.json", ".AGENTS/hooks.json", "sub/.agents/x", ".agents/skills/bellhop-grade-pr/SKILL.md",
         ".zshrc", ".bashrc", ".bash_profile", ".profile", ".zprofile", ".zshenv",
     ])
     func protected(_ path: String) {
@@ -726,9 +747,23 @@ struct ApprovalPathTests {
     @Test("look-alike names are not protected", arguments: [
         "environment.swift", "src/envelope.rs", "node_modules/pkg/index.js", "docs/CLAUDE-notes.md",
         "keyboard.swift", "pem.swift", "identity.swift", "bin/tool", "github/readme.md",
+        "gemini/notes.md", "src/x.gemini", "gemini.swift", "agents/readme.md", "src/x.agents", "docs/agents-guide.md",
     ])
     func notProtected(_ path: String) {
         #expect(isEligible(edit(path)), "\(path)")
+    }
+
+    @Test("a project's agent skills are protected for edits, reads, searches and patches", arguments: [
+        ".agents/skills/bellhop-grade-pr/SKILL.md", ".agents/skills", ".agents/skills/x/scripts/run.sh",
+    ])
+    func agentSkillsAreProtected(_ path: String) {
+        #expect(edit(path) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Read", ["file_path": path])) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Write", ["file_path": path, "content": "x"])) == .no(.protectedPath), "\(path)")
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": path])) == .no(.protectedPath), "\(path)")
+        let patch = "*** Begin Patch\n*** Update File: \(path)\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch], agent: "codex")) == .no(.protectedPath), "\(path)")
+        #expect(edit("\(project)/\(path)") == .no(.protectedPath), "absolute \(path)")
     }
 
     @Test("reads obey the same containment and protection")

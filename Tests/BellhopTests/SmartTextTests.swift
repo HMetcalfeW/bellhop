@@ -103,6 +103,22 @@ struct SmartPrivacyTests {
         #expect(first == "look at [path] and [path] and ~/Projects/app and \"[path]\"")
     }
 
+    @Test(arguments: [
+        "~/.gemini/config/hooks.json", "${HOME}/.gemini/x", "/Users/someone/.gemini/x", "~/.agents/hooks.json",
+        "${HOME}/.agents/x", "/Users/someone/.agents/skills/x", "src/.gemini/settings.json", "docs/GEMINI.md",
+        ".agents/hooks.json",
+    ])
+    func geminiAndAgentsPathsAreMasked(_ path: String) throws {
+        let request = try #require(title(first: "please open \(path) and tell me what it does"))
+        #expect(text(request, "first_prompt") == "please open [path] and tell me what it does", "\(path)")
+    }
+
+    @Test(arguments: ["gemini/notes.md", "src/x.gemini", "agents/readme.md", "docs/agents-guide.md"])
+    func namesThatOnlyResembleGeminiAndAgentsStay(_ path: String) throws {
+        let request = try #require(title(first: "please open \(path) and tell me what it does"))
+        #expect(text(request, "first_prompt") == "please open \(path) and tell me what it does", "\(path)")
+    }
+
     @Test func everyWayOfWritingTheHomeFolderIsMasked() throws {
         let request = try #require(title(first: "check $HOME/Library/Keychains/x and ${HOME}/Library/Caches/y and ~bob/Library/Mail and /users/Alice/Library/z and $HOME/.zshrc please"))
         #expect(text(request, "first_prompt") == "check [path] and [path] and [path] and [path] and [path] please")

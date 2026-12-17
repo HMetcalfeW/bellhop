@@ -31,6 +31,7 @@ final class ApprovalCoordinator {
 
     private struct Parsed {
         let agent: String
+        let timing: DecisionWire.Timing
         let sessionID: String
         let cwd: String
         let mode: String
@@ -236,7 +237,7 @@ final class ApprovalCoordinator {
                       link: ApprovalLink, waiter: Waiter) -> Sealed? {
         guard let input = request.toolInput, let digest = canonicalDigest(input) else { return nil }
         let rid = Base64URL.encode(randomBytes(16))
-        let lifetime = DecisionWire.timing(agent: bucket).expiry
+        let lifetime = request.timing.expiry
         let exp = Int(clock.now.timeIntervalSince1970) + lifetime
         let detail = RequestDetail(rid: rid, sid: request.sessionID, agent: SoundAgent.label(bucket),
                                    title: String(title(request.sessionID).prefix(Self.maxTitle)), place: place,
@@ -488,7 +489,7 @@ final class ApprovalCoordinator {
     }
 
     private static func armed(_ config: RelayConfig) -> Bool {
-        ["claude", "codex"].contains { config.approvalEnabled(bucket: $0) }
+        AgentDescriptor.all.contains { $0.approvalTiming != nil && config.approvalEnabled(bucket: $0.id.rawValue) }
     }
 
     // MARK: - Helpers
@@ -523,7 +524,7 @@ final class ApprovalCoordinator {
         guard line.count <= maxLine,
               let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               integer(object["v"]) == 1,
-              let agent = object["agent"] as? String, agent == "claude" || agent == "codex",
+              let agent = object["agent"] as? String, let timing = DecisionWire.timing(for: AgentID(rawValue: agent)),
               let event = object["event"] as? [String: Any],
               let sid = event["session_id"] as? String, validSessionID(sid),
               let cwd = event["cwd"] as? String, !cwd.isEmpty,
@@ -532,7 +533,7 @@ final class ApprovalCoordinator {
         let oversize = boolean(event["oversize"]) == true
         let input = event["tool_input"] as? [String: Any]
         guard oversize || input != nil else { return nil }
-        return Parsed(agent: agent, sessionID: sid, cwd: cwd, mode: mode, tool: tool,
+        return Parsed(agent: agent, timing: timing, sessionID: sid, cwd: cwd, mode: mode, tool: tool,
                       toolInput: oversize ? nil : input, oversize: oversize)
     }
 

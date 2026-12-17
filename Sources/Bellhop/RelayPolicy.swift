@@ -290,18 +290,18 @@ struct ProjectPaths {
 
 enum ProtectedPaths {
     private static let directories: Set<String> = [
-        ".git", ".claude", ".codex", ".ssh", ".aws", ".gnupg", ".github", ".vscode", ".idea",
-        ".husky", ".cargo", ".bundle",
+        ".git", ".claude", ".codex", ".gemini", ".agents", ".ssh", ".aws", ".gnupg", ".github", ".vscode",
+        ".idea", ".husky", ".cargo", ".bundle",
     ]
     private static let names: Set<String> = [
-        ".envrc", ".npmrc", ".netrc", "claude.md", "agents.md",
+        ".envrc", ".npmrc", ".netrc", "claude.md", "agents.md", "gemini.md",
         ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zshenv",
         ".zprofile", ".zlogin", ".zlogout", ".cshrc", ".tcshrc", ".kshrc", ".inputrc",
         ".mcp.json", ".yarnrc.yml", ".pre-commit-config.yaml", "build.rs", "claude.local.md", ".mise.toml",
     ]
 
     /// Directories of the home folder that no remote approval may touch.
-    static let homeLocations = ["Library", ".ssh", ".claude", ".codex"]
+    static let homeLocations = ["Library", ".ssh", ".claude", ".codex", ".gemini", ".agents"]
 
     /// True when a Grep `glob` names a protected directory or file, so a search cannot be aimed at
     /// one by pattern. Substring-based on purpose: it errs towards refusing.

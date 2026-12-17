@@ -19,7 +19,7 @@ public enum DecisionWire {
     /// The seconds that must stay ordered `expiry < selfAlarm < hookTimeout`: the app gives up on a
     /// request first, the waiting hook's own alarm ends it next, and the agent's timeout for the
     /// hook entry comes last.
-    public struct Timing: Equatable {
+    public struct Timing: Equatable, Sendable {
         public let expiry: Int
         public let selfAlarm: Int
         public let hookTimeout: Int
@@ -28,6 +28,6 @@ public enum DecisionWire {
     public static let claude = Timing(expiry: 300, selfAlarm: 310, hookTimeout: 320)
     public static let codex = Timing(expiry: 120, selfAlarm: 130, hookTimeout: 140)
 
-    /// The timing for `agent` (`"claude"` or `"codex"`); any other name gets Codex's, the shorter one.
-    public static func timing(agent: String) -> Timing { agent == "claude" ? claude : codex }
+    /// The timing for `agent`, or nil for an agent that has none: such a request is never waited on.
+    public static func timing(for agent: AgentID) -> Timing? { agent.descriptor?.approvalTiming }
 }

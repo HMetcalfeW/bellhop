@@ -24,11 +24,13 @@ enum Await {
 
     static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
 
-    static func run(agent: String) -> Never {
+    static func run(agent: AgentID) -> Never {
+        // An agent with no approval timing is never waited on: the agent shows its own prompt.
+        guard let timing = DecisionWire.timing(for: agent) else { exit(0) }
         let env = ProcessInfo.processInfo.environment
         signal(SIGALRM) { _ in _exit(0) }
         signal(SIGPIPE, SIG_IGN)
-        alarm(UInt32(alarmSeconds(agent: agent, environment: env)))
+        alarm(UInt32(alarmSeconds(timing: timing, environment: env)))
 
         let input = FileHandle.standardInput.readDataToEndOfFile()
         guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
@@ -58,8 +60,8 @@ enum Await {
 
     /// The self-alarm in seconds. `BELLHOP_AWAIT_ALARM` can only shorten it, and is honoured only
     /// when `BELLHOP_HOME` is set (a sandboxed test run).
-    static func alarmSeconds(agent: String, environment: [String: String]) -> Int {
-        let limit = DecisionWire.timing(agent: agent).selfAlarm
+    static func alarmSeconds(timing: DecisionWire.Timing, environment: [String: String]) -> Int {
+        let limit = timing.selfAlarm
         guard let home = environment["BELLHOP_HOME"], !home.isEmpty,
               let text = environment["BELLHOP_AWAIT_ALARM"], let seconds = Int(text), seconds > 0
         else { return limit }
@@ -79,7 +81,7 @@ enum Await {
     }
 
     /// One request line, newline-terminated, or nil when it cannot be built.
-    static func request(agent: String, pid: Int, tty: String, payload: [String: Any]) -> Data? {
+    static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any]) -> Data? {
         var event: [String: Any] = [:]
         var oversize = false
         for key in eventFields {
@@ -91,7 +93,7 @@ enum Await {
             if let size, size <= inputLimit { event["tool_input"] = toolInput } else { oversize = true }
         }
         func line(_ event: [String: Any]) -> Data? {
-            let envelope: [String: Any] = ["v": 1, "agent": agent, "pid": pid, "tty": tty, "event": event]
+            let envelope: [String: Any] = ["v": 1, "agent": agent.rawValue, "pid": pid, "tty": tty, "event": event]
             guard var data = try? JSONSerialization.data(
                 withJSONObject: envelope, options: [.withoutEscapingSlashes, .sortedKeys]) else { return nil }
             data.append(0x0A)

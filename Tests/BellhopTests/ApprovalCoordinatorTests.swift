@@ -676,6 +676,8 @@ private final class RidSequence {
         ("v a string", { damaged($0, { $0["v"] = "1" }) }),
         ("v 1.5", { damaged($0, { $0["v"] = 1.5 }) }),
         ("agent other", { damaged($0, { $0["agent"] = "other" }) }),
+        ("agent gemini", { damaged($0, { $0["agent"] = "gemini" }) }),
+        ("agent agy", { damaged($0, { $0["agent"] = "agy" }) }),
         ("agent capitalised", { damaged($0, { $0["agent"] = "Claude" }) }),
         ("agent missing", { damaged($0, { $0["agent"] = nil }) }),
         ("agent a number", { damaged($0, { $0["agent"] = 1 }) }),
