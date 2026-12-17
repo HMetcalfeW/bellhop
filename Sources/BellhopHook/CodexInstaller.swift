@@ -100,11 +100,18 @@ enum CodexInstaller {
     /// (the phone-approval entry too, whatever app path wrote them), then asks Codex to forget its
     /// trust of them. The keys are read before the file changes, because afterwards the hooks are
     /// gone from Codex's list. Without a codex to ask, the hooks still go and the trust entries stay
-    /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not.
+    /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not. A hooks.json
+    /// that is not valid JSON is left alone, and is only a 5 when its text mentions `bellhop-hook`.
     static func uninstallAll() -> Int32 { removeOurs(forgetRemoved: true) }
 
     private static func removeOurs(forgetRemoved: Bool) -> Int32 {
-        guard let existing = load() else { return unparseable() }
+        if Installer.existsUnreadable(hooksURL) {
+            print("Could not read \(hooksURL.path); not touching it.")
+            return 5
+        }
+        guard let existing = load() else {
+            return forgetRemoved ? Installer.unparseableInUninstallAll(hooksURL, failure: 5) : unparseable()
+        }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
         let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
