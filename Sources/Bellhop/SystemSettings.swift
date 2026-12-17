@@ -7,14 +7,18 @@ import Foundation
 
 // MARK: - Agents and their hook status
 
-/// The two agents whose hooks Bellhop installs. The raw value is the harness name `AgentIcon` uses.
+/// The agents whose hooks Bellhop installs. The raw value is the harness name `AgentIcon` uses.
 enum HookAgent: String, CaseIterable, Equatable, Hashable {
-    case claude, codex
+    case claude, codex, agy
+
+    /// The agents the first-run guide offers. Antigravity is switched on from Settings → Hooks only.
+    static let guided: [HookAgent] = [.claude, .codex]
 
     var descriptor: AgentDescriptor {
         switch self {
         case .claude: .claude
         case .codex: .codex
+        case .agy: .agy
         }
     }
 
@@ -121,6 +125,7 @@ enum ClaudeHookStatus: Equatable {
 struct SystemSettingsState: Equatable {
     var claude: ClaudeHookStatus = .unknown
     var codex: CodexHookState = .unknown
+    var agy: AgyHookState = .unknown
     /// The agents with a command running, and which. Normally at most one.
     var running: [HookAgent: HookCommand] = [:]
     var soundsOn = true
@@ -276,12 +281,12 @@ enum SystemRows {
 
     /// First match wins. `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
-        if state.claude == .unknown || state.codex == .unknown {
+        if state.claude == .unknown || state.codex == .unknown || state.agy == .unknown {
             return HooksSummary(text: "Checking…", dot: nil)
         }
         let failed = failedAgents(state)
         if !failed.isEmpty {
-            let text = failed.count == 2 ? "2 failed" : "\(failed[0].name) failed"
+            let text = failed.count == 1 ? "\(failed[0].name) failed" : "\(failed.count) failed"
             return HooksSummary(text: text, dot: .red)
         }
         if state.codex == .needsReload {
@@ -289,12 +294,16 @@ enum SystemRows {
         }
         let repair = repairAgents(state)
         if !repair.isEmpty {
-            let text = repair.count == 2 ? "2 need repair" : "\(repair[0].name) needs repair"
+            let text = repair.count == 1 ? "\(repair[0].name) needs repair" : "\(repair.count) need repair"
             return HooksSummary(text: text, dot: .amber)
         }
         let installed = installedAgents(state)
         if installed.isEmpty {
             return HooksSummary(text: "Not installed", dot: .amber)
+        }
+        // Three names overflow the row.
+        if installed.count == HookAgent.allCases.count {
+            return HooksSummary(text: "\(installed.count) agents", dot: nil)
         }
         return HooksSummary(text: installed.map(\.name).joined(separator: ", "), dot: nil)
     }
@@ -303,6 +312,7 @@ enum SystemRows {
         var agents: [HookAgent] = []
         if case .failed = state.claude { agents.append(.claude) }
         if state.codex == .error { agents.append(.codex) }
+        if state.agy == .error { agents.append(.agy) }
         return agents
     }
 
@@ -310,6 +320,7 @@ enum SystemRows {
         var agents: [HookAgent] = []
         if state.claude.isPartial { agents.append(.claude) }
         if state.codex == .untrusted { agents.append(.codex) }
+        if state.agy == .partial { agents.append(.agy) }
         return agents
     }
 
@@ -317,6 +328,7 @@ enum SystemRows {
         var agents: [HookAgent] = []
         if state.claude.isComplete { agents.append(.claude) }
         if state.codex.installed { agents.append(.codex) }
+        if state.agy == .installed { agents.append(.agy) }
         return agents
     }
 
@@ -335,6 +347,8 @@ enum SystemRows {
         case .codex:
             let row = codexRow(state.codex)
             return state.codexOutdated && state.codex == .active ? outdatedRow(row) : row
+        case .agy:
+            return agyRow(state.agy)
         }
     }
 
@@ -357,6 +371,8 @@ enum SystemRows {
         case .codex:
             guard state.codex.installed, state.codex != .untrusted else { return nil }
             if state.codex == .needsReload, !received { return "Awaiting first event" }
+        case .agy:
+            guard state.agy == .installed else { return nil }
         }
         return received ? "Receiving events" : "Awaiting first event · Start or restart \(agent.name)"
     }
@@ -397,6 +413,24 @@ enum SystemRows {
                                 switchOn: true, switchEnabled: true, offersRepair: false)
         case .trustUnknown:
             return HookRowModel(status: "Installed · trust not confirmed", dot: nil, level: .tertiary,
+                                switchOn: true, switchEnabled: true, offersRepair: true)
+        case .error:
+            return HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
+                                switchOn: false, switchEnabled: true, offersRepair: true)
+        }
+    }
+
+    private static func agyRow(_ state: AgyHookState) -> HookRowModel {
+        switch state {
+        case .unknown:
+            return checkingRow
+        case .notInstalled:
+            return notInstalledRow
+        case .installed:
+            return HookRowModel(status: "Installed", dot: nil, level: .tertiary,
+                                switchOn: true, switchEnabled: true, offersRepair: false)
+        case .partial:
+            return HookRowModel(status: "Needs repair", dot: .amber, level: .secondary,
                                 switchOn: true, switchEnabled: true, offersRepair: true)
         case .error:
             return HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
@@ -467,23 +501,29 @@ enum SystemRows {
 // MARK: - Demo states
 
 extension SystemSettingsState {
-    /// Both agents installed and fine.
-    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active,
+    /// Claude and Codex installed and fine; Antigravity, which is switched on by choice, not installed.
+    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .notInstalled,
                                              githubCLIFound: true)
+    /// All three agents installed and fine.
+    static let allInstalled = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .installed,
+                                                  githubCLIFound: true)
     /// Claude fine, Codex installed but not trusted.
-    static let codexUntrusted = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .untrusted)
+    static let codexUntrusted = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .untrusted,
+                                                    agy: .notInstalled)
     /// Claude with 9 of 13 events, Codex fine.
-    static let claudePartial = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
-    /// Neither agent installed.
-    static let nothingInstalled = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .notInstalled)
+    static let claudePartial = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active,
+                                                   agy: .notInstalled)
+    /// No agent installed.
+    static let nothingInstalled = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .notInstalled,
+                                                      agy: .notInstalled)
     /// Nothing has answered yet.
-    static let checking = SystemSettingsState(claude: .unknown, codex: .unknown)
+    static let checking = SystemSettingsState(claude: .unknown, codex: .unknown, agy: .unknown)
     /// Claude's install is running.
-    static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active,
+    static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active, agy: .notInstalled,
                                              running: [.claude: .installing])
-    /// Both agents' hooks are in 0.1.0's form: working, with an Update on each.
-    static let outdated = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active,
+    /// Claude's and Codex's hooks are in 0.1.0's form: working, with an Update on each.
+    static let outdated = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .notInstalled,
                                               claudeOutdated: true, codexOutdated: true)
     /// Claude's last update failed on a full install, so its switch stays on.
-    static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active)
+    static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active, agy: .notInstalled)
 }

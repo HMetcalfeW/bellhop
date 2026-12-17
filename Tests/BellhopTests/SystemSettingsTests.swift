@@ -9,9 +9,10 @@ import Testing
 
 private let claudeOutput: (Int) -> String = { "Bellhop hooks: \($0)/13 events installed\n" }
 
-private func state(_ claude: ClaudeHookStatus, _ codex: CodexHookState,
+/// Antigravity is off unless a test says otherwise, as it is on a Mac that never switched it on.
+private func state(_ claude: ClaudeHookStatus, _ codex: CodexHookState, agy: AgyHookState = .notInstalled,
                    running: [HookAgent: HookCommand] = [:]) -> SystemSettingsState {
-    SystemSettingsState(claude: claude, codex: codex, running: running)
+    SystemSettingsState(claude: claude, codex: codex, agy: agy, running: running)
 }
 
 private let claudeAll = ClaudeHookStatus.installed(count: 13, total: 13)
@@ -187,6 +188,131 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
     @Test func aRunningCommandDoesNotChangeTheRootsValue() {
         let s = state(claudeAll, .active, running: [.claude: .removing])
         #expect(SystemRows.hooksSummary(s).text == "Claude Code, Codex")
+    }
+
+    // Antigravity.
+
+    private func summary(_ claude: ClaudeHookStatus, _ codex: CodexHookState, agy: AgyHookState) -> HooksSummary {
+        SystemRows.hooksSummary(state(claude, codex, agy: agy))
+    }
+
+    @Test func checkingAlsoWaitsOnAntigravity() {
+        let expected = HooksSummary(text: "Checking…", dot: nil)
+        #expect(summary(claudeAll, .active, agy: .unknown) == expected)
+        #expect(summary(claudeNone, .notInstalled, agy: .unknown) == expected)
+        #expect(summary(updateFailed, .error, agy: .unknown) == expected)
+        #expect(SystemRows.hooksSummary(state(claudeAll, .active, agy: .notInstalled)).text != "Checking…")
+    }
+
+    @Test func aNotInstalledAntigravityAddsNoWarningAndNoName() {
+        #expect(summary(claudeAll, .active, agy: .notInstalled) == HooksSummary(text: "Claude Code, Codex", dot: nil))
+        #expect(summary(claudeNone, .notInstalled, agy: .notInstalled) == HooksSummary(text: "Not installed", dot: .amber))
+    }
+
+    @Test func antigravityAloneIsNamedWithoutAWarning() {
+        #expect(summary(claudeNone, .notInstalled, agy: .installed) == HooksSummary(text: "Antigravity CLI", dot: nil))
+        #expect(summary(claudeAll, .notInstalled, agy: .installed) == HooksSummary(text: "Claude Code, Antigravity CLI", dot: nil))
+    }
+
+    @Test func threeInstalledAgentsReadAsACount() {
+        #expect(summary(claudeAll, .active, agy: .installed) == HooksSummary(text: "3 agents", dot: nil))
+        #expect(summary(claudeAll, .trustUnknown, agy: .installed) == HooksSummary(text: "3 agents", dot: nil))
+    }
+
+    @Test func antigravityProblemsAreCountedLikeTheOthers() {
+        #expect(summary(claudeAll, .active, agy: .error) == HooksSummary(text: "Antigravity CLI failed", dot: .red))
+        #expect(summary(claudeAll, .error, agy: .error) == HooksSummary(text: "2 failed", dot: .red))
+        #expect(summary(updateFailed, .error, agy: .error) == HooksSummary(text: "3 failed", dot: .red))
+        #expect(summary(claudeAll, .active, agy: .partial) == HooksSummary(text: "Antigravity CLI needs repair", dot: .amber))
+        #expect(summary(claudeNine, .untrusted, agy: .partial) == HooksSummary(text: "3 need repair", dot: .amber))
+        #expect(summary(claudeNine, .active, agy: .partial) == HooksSummary(text: "2 need repair", dot: .amber))
+    }
+
+    @Test func aFailedAntigravityBeatsRepairAndRestart() {
+        #expect(summary(claudeNine, .needsReload, agy: .error).text == "Antigravity CLI failed")
+        #expect(summary(claudeAll, .needsReload, agy: .partial).text == "Restart Codex")
+    }
+}
+
+@Suite struct AgyHookStateTests {
+    @Test func theExitCodesOfAgyStatusMapToTheStates() {
+        #expect(AgyHookState(exitCode: 0) == .installed)
+        #expect(AgyHookState(exitCode: 1) == .notInstalled)
+        #expect(AgyHookState(exitCode: 2) == .partial)
+        #expect(AgyHookState(exitCode: 5) == .error)
+    }
+
+    @Test(arguments: [Int32(3), 4, 6, 127, 134, -1, 255])
+    func anyOtherExitCodeIsAnError(_ code: Int32) {
+        #expect(AgyHookState(exitCode: code) == .error)
+    }
+
+    @Test func onlyInstalledAndNeedsRepairCountAsInstalled() {
+        #expect(AgyHookState.installed.isInstalled && AgyHookState.partial.isInstalled)
+        for state in [AgyHookState.unknown, .notInstalled, .error] { #expect(!state.isInstalled) }
+    }
+
+    private func row(_ agy: AgyHookState, running: [HookAgent: HookCommand] = [:]) -> HookRowModel {
+        SystemRows.hookRow(agent: .agy, state(claudeAll, .active, agy: agy, running: running))
+    }
+
+    @Test func eachStateHasItsRow() {
+        #expect(row(.notInstalled) == HookRowModel(status: "Not installed", dot: nil, level: .tertiary,
+                                                   switchOn: false, switchEnabled: true, offersRepair: false))
+        #expect(row(.installed) == HookRowModel(status: "Installed", dot: nil, level: .tertiary,
+                                                switchOn: true, switchEnabled: true, offersRepair: false))
+        #expect(row(.partial) == HookRowModel(status: "Needs repair", dot: .amber, level: .secondary,
+                                              switchOn: true, switchEnabled: true, offersRepair: true))
+        #expect(row(.error) == HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
+                                            switchOn: false, switchEnabled: true, offersRepair: true))
+        #expect(row(.unknown) == HookRowModel(status: "Checking…", dot: nil, level: .tertiary,
+                                              switchOn: false, switchEnabled: false, offersRepair: false))
+    }
+
+    @Test func aRunningCommandWinsOverTheStatus() {
+        #expect(row(.partial, running: [.agy: .installing]).status == "Installing…")
+        #expect(row(.installed, running: [.agy: .removing]).status == "Removing…")
+        #expect(!row(.partial, running: [.agy: .installing]).offersRepair)
+    }
+
+    @Test func theAntigravityRowIsNeverOutdated() {
+        var s = state(claudeAll, .active, agy: .installed)
+        s.claudeOutdated = true
+        s.codexOutdated = true
+        #expect(!SystemRows.hookRow(agent: .agy, s).offersUpdate)
+    }
+
+    @Test func theTurnOffQuestionNamesAntigravity() {
+        let prompt = SystemRows.turnOffPrompt(agent: .agy)
+        #expect(prompt.question == "Turn off Antigravity CLI hooks?")
+        #expect(prompt.consequence == "Bellhop will stop seeing Antigravity sessions.")
+    }
+
+    @Test func theActivityLineWaitsOnlyForAnInstalledHook() {
+        func activity(_ agy: AgyHookState, received: Bool, running: [HookAgent: HookCommand] = [:]) -> String? {
+            SystemRows.hookActivity(agent: .agy, state(claudeAll, .active, agy: agy, running: running), received: received)
+        }
+        #expect(activity(.installed, received: false) == "Awaiting first event · Start or restart Antigravity CLI")
+        #expect(activity(.installed, received: true) == "Receiving events")
+        for state in [AgyHookState.unknown, .notInstalled, .partial, .error] {
+            #expect(activity(state, received: true) == nil, "\(state)")
+        }
+        #expect(activity(.installed, received: false, running: [.agy: .removing]) == nil)
+    }
+
+    @Test func everyAntigravityStateHasACoherentRow() {
+        for agy in [AgyHookState.unknown, .notInstalled, .partial, .installed, .error] {
+            let r = row(agy)
+            if r.offersRepair { #expect(r.switchEnabled) }
+            if r.dot != nil { #expect(r.level == .secondary) }
+            if !r.switchEnabled { #expect(r.status == "Checking…") }
+        }
+    }
+
+    @Test func theAllInstalledDemoReadsAsThreeAgents() {
+        #expect(SystemRows.hooksSummary(.allInstalled).text == "3 agents")
+        #expect(SystemRows.hooksSummary(.healthy).text == "Claude Code, Codex")
+        #expect(SystemRows.hooksSummary(.checking).text == "Checking…")
     }
 }
 
@@ -559,7 +685,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
     }
 
     @Test func theDemoStatesAreDistinctAndCarryAVersion() {
-        let all: [SystemSettingsState] = [.healthy, .codexUntrusted, .claudePartial, .nothingInstalled,
+        let all: [SystemSettingsState] = [.healthy, .allInstalled, .codexUntrusted, .claudePartial, .nothingInstalled,
                                           .checking, .running, .failed]
         for (i, a) in all.enumerated() {
             #expect(!a.version.isEmpty)
@@ -569,7 +695,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
 
     @Test func aFreshStateIsCheckingWithNothingRunning() {
         let s = SystemSettingsState()
-        #expect(s.claude == .unknown && s.codex == .unknown)
+        #expect(s.claude == .unknown && s.codex == .unknown && s.agy == .unknown)
         #expect(s.running.isEmpty)
         #expect(s.command(for: .claude) == nil)
         #expect(SystemRows.hooksSummary(s).text == "Checking…")
@@ -578,5 +704,6 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
     @Test func theAgentsCarryTheirHarnessNames() {
         #expect(HookAgent.claude.rawValue == "claude" && HookAgent.claude.name == "Claude Code")
         #expect(HookAgent.codex.rawValue == "codex" && HookAgent.codex.name == "Codex")
+        #expect(HookAgent.agy.rawValue == "agy" && HookAgent.agy.name == "Antigravity CLI")
     }
 }

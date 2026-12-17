@@ -55,6 +55,7 @@ enum AgentIcon {
         switch agent {
         case "claude": "asterisk"
         case "codex": "chevron.left.forwardslash.chevron.right"
+        case "agy": "arrow.up"
         default: "terminal"
         }
     }

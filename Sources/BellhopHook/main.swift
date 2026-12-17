@@ -1,9 +1,10 @@
-// bellhop-hook — the tiny binary Claude Code runs for every hook event.
+// bellhop-hook — the tiny binary Claude Code, Codex and Antigravity run for every hook event.
 //
 // It reads the hook's JSON from stdin, adds what Bellhop needs to find the
 // session again (the agent's pid, its tty, and which terminal it lives in),
-// and hands it to the Bellhop app over a Unix socket. It never prints to
-// stdout and always exits 0, so it can't change what Claude does.
+// and hands it to the Bellhop app over a Unix socket. It always exits 0, so
+// it can't change what the agent does. It prints nothing, except the reply
+// Antigravity expects on stdout (`HookDialect.reply`, which never decides anything).
 
 import BellhopSupport
 import Darwin
@@ -20,6 +21,7 @@ var hookAgent = AgentID.claude
 if args.count > 1 {
     switch args[1] {
     case "codex": hookAgent = .codex  // hook mode, for Codex's hooks
+    case "agy": hookAgent = .agy  // hook mode, for Antigravity's hooks
     case "launch": exit(TaskCommand.run(args.dropFirst(2)))
     case "statusline": exit(ClaudeStatusLine.capture())
     case "statusline-status": exit(ClaudeStatusLine.status().rawValue)
@@ -29,6 +31,9 @@ if args.count > 1 {
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
     case "codex-models": exit(CodexModels.run())
+    case "agy-install": exit(AgyInstaller.install())
+    case "agy-uninstall": exit(AgyInstaller.uninstall())
+    case "agy-status": exit(AgyInstaller.status())
     case "harness-config": exit(HarnessConfig.run(args.dropFirst(2)))
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
@@ -47,9 +52,9 @@ if args.count > 1 {
           bellhop-hook status           say whether they're installed (exit 0 when all are). Entries
                                         in 0.1.0's bare form count as installed and add a line
                                         "Bellhop hooks: outdated ..."; install updates them
-          bellhop-hook uninstall-all    remove everything Bellhop added to Claude Code and Codex:
-                                        the hooks, Codex's trust of them, and Bellhop's usage
-                                        status line; your own hooks and settings stay
+          bellhop-hook uninstall-all    remove everything Bellhop added to Claude Code, Codex and
+                                        Antigravity: the hooks, Codex's trust of them, and Bellhop's
+                                        usage status line; your own hooks and settings stay
 
           bellhop-hook statusline-install    enable Bellhop usage when no other status line is set
           bellhop-hook statusline-uninstall  remove the status line Bellhop installed
@@ -64,6 +69,10 @@ if args.count > 1 {
           bellhop-hook codex-models     print the models Codex offers as one JSON line: the account's
                                         list from `codex app-server`, else the catalog built into
                                         Codex. Exit 4 and nothing on stdout when neither answers
+          bellhop-hook agy-install      add Bellhop's named hook "bellhop" to ~/.gemini/config/hooks.json
+          bellhop-hook agy-uninstall    remove it (only when it is Bellhop's)
+          bellhop-hook agy-status       exit 0 installed, 1 not installed, 2 installed but different
+                                        (needs repair), 5 hooks.json unreadable
           bellhop-hook harness-config read <claude|codex> [--cwd <folder>] [--models]
                                         print one JSON snapshot of the settings the Agents page shows:
                                         Claude's settings files, or Codex's config through its app-server
@@ -78,7 +87,7 @@ if args.count > 1 {
                                         1 refused or failed (the result says which), 2 bad arguments
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
-        With the argument `codex` it does the same for Codex.
+        With the argument `codex` it does the same for Codex, with `agy` for Antigravity.
         """)
         exit(0)
     default:
@@ -96,7 +105,13 @@ alarm(3)
 let input = FileHandle.standardInput.readDataToEndOfFile()
 guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] else { exit(0) }
 guard let dialect = HookDialect.of(hookAgent) else { exit(0) }
-let event = dialect.event(from: payload)
+
+// Antigravity parses the hook's stdout, so its reply goes out before anything can drop the event.
+if let reply = dialect.reply(to: payload) {
+    print(reply)
+    fflush(stdout)
+}
+guard let event = dialect.event(from: payload) else { exit(0) }
 
 // MARK: Which process and terminal is this?
 
