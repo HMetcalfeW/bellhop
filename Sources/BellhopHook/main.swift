@@ -70,6 +70,12 @@ if args.count > 1 {
                                         (--models adds Codex's model list). Only the catalog's keys are
                                         printed. Exit 2 bad arguments, 3 settings.json is not JSON, 4 no
                                         Codex, 5 Codex gave no usable answer, 6 settings.json unreadable
+          bellhop-hook harness-config write '<request>'
+                                        apply one guarded settings change (a JSON request, the
+                                        snapshot's version echoed back) and print one JSON result.
+                                        Claude's settings.json is edited as text after a backup;
+                                        Codex's config goes through its app-server. Exit 0 written,
+                                        1 refused or failed (the result says which), 2 bad arguments
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
         With the argument `codex` it does the same for Codex.
