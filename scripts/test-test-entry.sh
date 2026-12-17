@@ -8,7 +8,7 @@ SCRIPT="$PWD/scripts/test.sh"
 # BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
-      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE \
+      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT \
       BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
@@ -19,7 +19,8 @@ mkdir -p "$fakes/stages" "$dir/tmp" "$dir/caller-home"
 
 # Fake swift: logs its args and homes. `test` prints FAKE_SWIFT_OUTPUT (printf %b, so it can hold
 # glyph bytes), with no trailing newline when FAKE_SWIFT_NO_NEWLINE is set, and exits FAKE_SWIFT_EXIT, after sending test.sh the signal named in
-# FAKE_SWIFT_KILL; `build` fails when FAKE_BUILD_FAILS is set.
+# FAKE_SWIFT_KILL; `build` fails when FAKE_BUILD_FAILS is set. With FAKE_SWIFT_SILENT set, `test`
+# stays alive and silent after the signal until it is stopped, and records its pid in silent.pid.
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
@@ -31,7 +32,10 @@ case "$1" in
         while case "$(ps -o args= -p "$target")" in *hang-guard.sh*) true ;; *) false ;; esac; do
           target="$(ps -o ppid= -p "$target" | tr -d ' ')"
         done
+        [ -z "${FAKE_SWIFT_SILENT:-}" ] || echo $$ > "$FAKE_DIR/silent.pid"
         [ -z "${FAKE_SWIFT_KILL:-}" ] || kill "-$FAKE_SWIFT_KILL" "$target"
+        # exec, so that the pid recorded above is the process that sleeps and no child is left behind.
+        [ -z "${FAKE_SWIFT_SILENT:-}" ] || exec /bin/sleep 300
         exit "${FAKE_SWIFT_EXIT:-0}" ;;
   build) [ -z "${FAKE_BUILD_FAILS:-}" ] ;;
   *) echo "unexpected swift $*" >&2; exit 9 ;;
@@ -109,7 +113,7 @@ GOOD="Test run with 2870 tests in 100 suites passed after 3.2 seconds."
 # run ARGS... : fresh state; runs test.sh with the fakes as a caller whose real HOME is
 # $dir/caller-home. Extra variables come from the environment of the call (FAKE_*, BELLHOP_*).
 run() {
-  rm -rf "$dir"/{swift.log,stages.log,realhome.log,detach.log,rm.log} "$dir/tmp" "$dir/caller-home"
+  rm -rf "$dir"/{swift.log,stages.log,realhome.log,detach.log,rm.log,silent.pid} "$dir/tmp" "$dir/caller-home"
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
   out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
@@ -119,9 +123,10 @@ run() {
     TMPDIR="$dir/tmp" BELLHOP_TEST_SWIFT="$fakes/swift" BELLHOP_TEST_STAGE_DIR="$fakes/stages" \
     BELLHOP_TEST_MOUNT="$fakes/mount" BELLHOP_TEST_DETACH="$fakes/detach" BELLHOP_TEST_RM="$fakes/rm" \
     ${RUN_ENV[@]+"${RUN_ENV[@]}"} \
-    "$SCRIPT" "$@" 2>&1)" || code=$?
+    ${RUN_WRAP[@]+"${RUN_WRAP[@]}"} "$SCRIPT" "$@" 2>&1)" || code=$?
 }
 RUN_ENV=()
+RUN_WRAP=()
 RUN_HOME=""
 
 check() { # NAME CONDITION...
@@ -362,6 +367,42 @@ fi
 FAKE_SWIFT_KILL=HUP run
 check "SIGHUP exits 129" test "$code" -eq 129
 check "SIGHUP leaves no swift log or temp home" test -z "$(ls -A "$dir/tmp")"
+
+# A signal sent to test.sh alone (not to its process group) while swift test is running and silent:
+# test.sh must pass it on, stop swift test and exit with the signal's status, leaving no temp file and
+# no fake behind. Bash holds a trap back while a foreground command runs, so a test.sh that waits on
+# the guard in the foreground does not act until swift test ends. The fake is silent and never prints
+# the run marker, so nothing ends it but the signal; the case runs under a guard of its own so that a
+# test.sh that does not react fails the check, instead of hanging this file, once the guard has seen
+# no output for BELLHOP_TEST_HANG_SECONDS.
+running() { # PID: alive and not a zombie
+  local state
+  kill -0 "$1" 2>/dev/null || return 1
+  state="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  case "$state" in ''|Z*) return 1 ;; *) return 0 ;; esac
+}
+# shellcheck disable=SC2329
+silent_fake_started() { [ -s "$dir/silent.pid" ]; }
+# shellcheck disable=SC2329
+silent_fake_gone() { silent_fake_started && ! running "$(cat "$dir/silent.pid")"; }
+# shellcheck disable=SC2329
+leftovers_none() { test -z "$(ls -A "$dir/tmp")"; }
+silent_specs="TERM:143 HUP:129"
+if [ "$(bash -c 'kill -INT $$; echo ignored' 2>/dev/null)" != ignored ]; then silent_specs="INT:130 $silent_specs"; fi
+for spec in $silent_specs; do
+  sig="${spec%%:*}"
+  want="${spec#*:}"
+  RUN_WRAP=("$PWD/scripts/hang-guard.sh" -- env "TMPDIR=$dir/tmp")
+  RUN_ENV=(BELLHOP_TEST_HANG_SECONDS=20)
+  FAKE_SWIFT_SILENT=1 FAKE_SWIFT_NO_NEWLINE=1 FAKE_SWIFT_OUTPUT="" FAKE_SWIFT_KILL="$sig" run unit
+  check "SIG$sig to test.sh alone, with a silent swift test, exits $want" test "$code" -eq "$want"
+  check "SIG$sig to test.sh alone had a swift test to stop" silent_fake_started
+  check "SIG$sig to test.sh alone stops swift test" silent_fake_gone
+  check "SIG$sig to test.sh alone leaves no temp file or temp home" leftovers_none
+  if [ -s "$dir/silent.pid" ] && running "$(cat "$dir/silent.pid")"; then kill -KILL "$(cat "$dir/silent.pid")" 2>/dev/null || true; fi
+done
+RUN_WRAP=()
+RUN_ENV=()
 
 # (g) Homes made by the gate are used as given, and none are created.
 prov="$dir/provided-home"

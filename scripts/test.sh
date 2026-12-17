@@ -62,6 +62,10 @@ case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number 
 
 swift_log=""
 events_file=""
+fifo_dir=""
+guard_pid=""
+tee_pid=""
+pending_sig=""
 tmp_home=""
 mount_cmd="${BELLHOP_TEST_MOUNT:-mount}"
 detach_cmd="${BELLHOP_TEST_DETACH:-hdiutil}"
@@ -113,18 +117,48 @@ remove_tmp_home() {
   echo "warning: could not remove the temp home $tmp_home ($n error lines from rm); the run's result is unchanged" >&2
 }
 
+# Passes SIGNAL to the guard and waits for it, then ends tee, so that nothing is still writing to the
+# temp files when they are removed. The guard stops its command before it exits.
+stop_guard() { # SIGNAL
+  if [ -n "$guard_pid" ]; then
+    kill "-$1" "$guard_pid" 2>/dev/null || true
+    wait "$guard_pid" 2>/dev/null || true
+    guard_pid=""
+  fi
+  if [ -n "$tee_pid" ]; then
+    kill -TERM "$tee_pid" 2>/dev/null || true
+    wait "$tee_pid" 2>/dev/null || true
+    tee_pid=""
+  fi
+}
+
 cleanup() {
   local status=$?
+  stop_guard TERM
+  [ -z "$fifo_dir" ] || rm -rf "$fifo_dir"
   [ -z "$swift_log" ] || rm -f "$swift_log"
   [ -z "$events_file" ] || rm -f "$events_file"
   [ -z "$tmp_home" ] || remove_tmp_home || true
   exit "$status"
 }
-# Signals exit through the EXIT trap so the temp files are removed on Ctrl-C and kill too.
+# Signals exit through the EXIT trap so the temp files are removed on Ctrl-C and kill too. The guard
+# runs in the background and is waited for, because bash holds a trap back while a foreground
+# command runs: a signal sent to this script alone would wait for the whole Swift run. `wait`
+# returns at once for a trapped signal.
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+install_traps() {
+  trap 'stop_guard HUP; exit 129' HUP
+  trap 'stop_guard INT; exit 130' INT
+  trap 'stop_guard TERM; exit 143' TERM
+}
+# While tee and the guard are being started their pids are not known yet, so a signal is only noted.
+hold_traps() {
+  pending_sig=""
+  trap 'pending_sig=HUP' HUP
+  trap 'pending_sig=INT' INT
+  trap 'pending_sig=TERM' TERM
+}
+install_traps
 
 if [ "${BELLHOP_TEST_HOMES_PROVIDED:-}" = 1 ]; then
   for var in HOME CFFIXED_USER_HOME BELLHOP_HOME CODEX_HOME; do
@@ -177,10 +211,32 @@ unit_stage() {
   # swift test prints in large blocks when stdout is a pipe, so the guard watches Swift Testing's
   # event file, which is written as the events happen. A hang exits 124 and names the tests.
   events_file="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-events.XXXXXX")" || return 1
+  # The guard's output goes through a fifo to tee so that the guard itself is the background job:
+  # its pid is what a signal is passed to, and its status is the status of swift test. Job control
+  # (set -m) gives it a process group of its own and a SIGINT that is not ignored.
+  hold_traps
+  fifo_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-fifo.XXXXXX")" || { install_traps; return 1; }
+  mkfifo "$fifo_dir/out" || { install_traps; return 1; }
+  tee "$swift_log" <"$fifo_dir/out" &
+  tee_pid=$!
+  set -m
   scripts/hang-guard.sh --after 'Test run started' --events "$events_file" -- \
     "$swift_cmd" test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"} \
-    --event-stream-output-path "$events_file" --event-stream-version 0 2>&1 | tee "$swift_log"
-  code="${PIPESTATUS[0]}"
+    --event-stream-output-path "$events_file" --event-stream-version 0 >"$fifo_dir/out" 2>&1 </dev/null &
+  guard_pid=$!
+  set +m
+  install_traps
+  case "$pending_sig" in
+    HUP) stop_guard HUP; exit 129 ;;
+    INT) stop_guard INT; exit 130 ;;
+    TERM) stop_guard TERM; exit 143 ;;
+  esac
+  code=0
+  wait "$guard_pid" || code=$?
+  guard_pid=""
+  wait "$tee_pid" || true
+  tee_pid=""
+  rm -rf "$fifo_dir"; fifo_dir=""
   rm -f "$events_file"; events_file=""
   # Take the last count line (Swift Testing prints "Test run with 2870 tests in ..."; piped, as here,
   # it carries no colour codes) and drop thousands separators.

@@ -11,7 +11,8 @@
 # so keeps printing; a hung one prints nothing, which is why this measures silence and not total time.
 #
 # --events FILE names a file the command writes Swift Testing's JSON event records to. It counts as
-# output (its growth is progress, and TEXT is looked for in it too), and on a hang the unfinished
+# output (its growth is progress), TEXT is looked for in it too, and so is Swift Testing's run-started
+# record, which arms the guard even when the console text is missing. On a hang the unfinished
 # tests are read from it. `swift test` holds its console output back in large blocks when stdout is
 # a pipe, so the console shows neither the marker nor progress until the end; the event file is
 # written as the events happen.
@@ -19,6 +20,8 @@
 # On a hang the guard prints FAIL, stops the process group and every descendant of it (TERM, then
 # KILL after five seconds), prints the tests that started and did not finish to stderr, and exits
 # 124. The stop comes before the report so that a report that fails cannot leave the command running.
+# Descendants are listed again on every pass of the wait, so a helper started while the others shut
+# down is stopped too. A `ps` that fails costs the descendant list, never the stop or the exit status.
 # SIGINT, SIGTERM and SIGHUP stop the group the same way (exits 130, 143, 129). SIGINT is handled
 # because COMMAND is in another process group, so a terminal's Ctrl-C reaches only the guard. The
 # descendants matter: swiftpm-testing-helper makes its own process group, so a group kill alone
@@ -30,7 +33,10 @@
 # the default TMPDIR is longer). Tests start helpers detached on purpose, so they leave COMMAND's
 # process tree at once and no walk of the tree finds them; the only thing that ties them to this run
 # is that their command line names a path under that directory. However the guard ends (normal end,
-# a hang, a signal), it stops every process whose command line mentions the directory and removes it.
+# a hang, a signal), it stops every such process that is a descendant of the guard or an orphan
+# (parent pid 1), and removes the directory. A process that names the directory but has a live parent
+# outside the run, such as a user's `ls`, and one that names a sibling path sharing the prefix, are
+# left alone.
 set -euo pipefail
 
 usage() { echo "Usage: scripts/hang-guard.sh [--after TEXT] [--events FILE] -- COMMAND [ARG...]" >&2; exit 2; }
@@ -174,19 +180,22 @@ report() {
   fi
 }
 
-# Every descendant of $1, found while the parents are still alive: once a parent dies its children
-# are adopted by launchd and the link is lost.
-descendants() {
-  ps -axo pid=,ppid= | awk -v root="$1" '
-    { parent[$1] = $2; pids[++n] = $1 }
+# Every descendant of the pids in $1 (a space-separated list), found while the parents are still
+# alive: once a parent dies its children are adopted by launchd and the link is lost. Best effort:
+# when `ps` fails the list is empty.
+descendants() { # ROOTS
+  local listing
+  listing="$(ps -axo pid=,ppid= 2>/dev/null)" || return 0
+  awk -v roots="$1" '
+    BEGIN { n = split(roots, root, " "); for (i = 1; i <= n; i++) mark[root[i]] = 1 }
+    { parent[$1] = $2; pids[++count] = $1 }
     END {
-      mark[root] = 1
       do {
         changed = 0
-        for (i = 1; i <= n; i++)
+        for (i = 1; i <= count; i++)
           if (!(pids[i] in mark) && (parent[pids[i]] in mark)) { mark[pids[i]] = 1; changed = 1; print pids[i] }
       } while (changed)
-    }'
+    }' <<<"$listing"
 }
 
 all_gone() { # PID...
@@ -196,18 +205,26 @@ all_gone() { # PID...
   return 0
 }
 
+# TERM, then KILL, to the group and to every descendant. The descendants are listed again on each
+# pass, and from every pid already found, so a helper that a shutting-down process starts is stopped
+# on a later pass. The group is signalled on the first pass of each signal; later passes signal only
+# the pids that are new.
 stop_group() {
   [ -n "$leader" ] || return 0
-  local tree
-  tree="$(descendants "$leader" | tr '\n' ' ')"
-  # shellcheck disable=SC2086  # $tree is a list of pids
-  kill -TERM -- "-$leader" $tree 2>/dev/null || true
-  # shellcheck disable=SC2086
-  for _ in $(seq 25); do all_gone $tree && return 0; sleep 0.2; done
-  # shellcheck disable=SC2086
-  kill -KILL -- "-$leader" $tree 2>/dev/null || true
-  # shellcheck disable=SC2086
-  for _ in $(seq 25); do all_gone $tree && return 0; sleep 0.2; done
+  local seen="" fresh="" targets sig pass
+  for sig in TERM KILL; do
+    for pass in $(seq 25); do
+      fresh="$(descendants "$leader $seen" | tr '\n' ' ')" || fresh=""
+      targets="$fresh"
+      [ "$pass" -ne 1 ] || targets="-$leader $seen $fresh"
+      seen="$seen $fresh"
+      # shellcheck disable=SC2086  # $targets is a list of pids
+      [ -z "${targets// /}" ] || kill -"$sig" -- $targets 2>/dev/null || true
+      # shellcheck disable=SC2086
+      all_gone $seen && return 0
+      sleep 0.2
+    done
+  done
 }
 
 output_size() {
@@ -217,8 +234,12 @@ output_size() {
   echo "$total"
 }
 
+# The marker is the text in the console or in the event file, or the run-started record, which the
+# event file holds whatever the console says.
 marker_seen() {
-  grep -qF -- "$after" "$log" || { [ -n "$events" ] && [ -e "$events" ] && grep -qF -- "$after" "$events"; }
+  grep -qF -- "$after" "$log" && return 0
+  [ -n "$events" ] && [ -e "$events" ] || return 1
+  grep -qF -- "$after" "$events" || grep -qF -- '"kind":"runStarted"' "$events"
 }
 
 # The guard and its ancestors: a shell that launched the guard may itself name the directory.
@@ -231,16 +252,22 @@ ancestors() {
   done
 }
 
-# Pids whose command line contains the run directory. The match is in bash, on the literal path:
-# an awk or grep given the path would show up in this very listing, and a regex would misread it.
+# Pids whose command line names a path under the run directory (with its trailing slash, so a
+# sibling that shares the prefix does not match) and that belong to the run: a descendant of the
+# guard, or an orphan. The match is in bash, on the literal path: an awk or grep given the path would
+# show up in this very listing, and a regex would misread it.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 run_pids() {
-  local skip pid args
+  local skip tree listing pid ppid args
   skip=" $(ancestors | tr '\n' ' ')"
-  ps -axo pid=,args= | while read -r pid args; do
+  tree=" $(descendants "$$" | tr '\n' ' ')"
+  listing="$(ps -axo pid=,ppid=,args= 2>/dev/null)" || return 0
+  while read -r pid ppid args; do
     case "$skip" in *" $pid "*) continue ;; esac
-    case "$args" in *"$run_dir"*) echo "$pid" ;; esac
-  done
+    case "$args" in *"$run_dir/"*) ;; *) continue ;; esac
+    case "$tree" in *" $pid "*) echo "$pid"; continue ;; esac
+    [ "$ppid" != 1 ] || echo "$pid"
+  done <<<"$listing"
 }
 
 # shellcheck disable=SC2329  # reached through the EXIT trap
@@ -270,9 +297,12 @@ cleanup() {
 }
 
 trap cleanup EXIT
+# Until the group's leader is recorded, a signal is only noted: the handler that stops the group
+# needs the leader, and the job can start a moment before `leader=$!` runs.
+pending=""
 for sig in HUP:129 INT:130 TERM:143; do
   # shellcheck disable=SC2064  # the signal name and code are meant to be expanded now
-  trap "stop_group; exit ${sig#*:}" "${sig%%:*}"
+  trap "pending=${sig#*:}" "${sig%%:*}"
 done
 
 run_dir="$(mktemp -d /tmp/bellhop-run.XXXXXX)"
@@ -282,6 +312,12 @@ set -m
 { TMPDIR="$run_dir/" "$@" 2>&1 | tee "$log"; } </dev/null &
 leader=$!
 set +m
+
+for sig in HUP:129 INT:130 TERM:143; do
+  # shellcheck disable=SC2064
+  trap "stop_group; exit ${sig#*:}" "${sig%%:*}"
+done
+if [ -n "$pending" ]; then stop_group; exit "$pending"; fi
 
 # Ticks of 0.2 s so a command that ends is noticed at once; the limit is counted in ticks.
 size=0
@@ -294,6 +330,8 @@ while kill -0 "$leader" 2>/dev/null; do
   if [ "$now" != "$size" ]; then size="$now"; silent=0; else silent=$((silent + 1)); fi
   if [ "$armed" -eq 0 ] && marker_seen; then armed=1; silent=0; fi
   if [ "$armed" -eq 1 ] && [ "$silent" -ge $((limit * 5)) ]; then
+    # A command that ended during the last tick has not hung.
+    kill -0 "$leader" 2>/dev/null || break
     echo "FAIL: no output for $limit s" >&2
     stop_group
     report >&2 || true
