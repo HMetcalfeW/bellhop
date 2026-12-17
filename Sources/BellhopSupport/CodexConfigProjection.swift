@@ -243,8 +243,18 @@ private struct Reply {
         let held = userMembers(of: table)
         return try instances.compactMap { instance in
             var found = try reading(setting, instance: instance)
-            found?.inUserFile = held.contains(instance)
+            found?.inUserFile = held.contains(instance) && Self.isServerID(instance)
             return found
+        }
+    }
+
+    /// A member the writer would accept: an MCP server id of 1 to 64 letters, digits, `_` or `-`. A name with
+    /// anything else, a zero-width space for one, reads but is refused on write, so it is not held. This
+    /// repeats the rule in `HarnessWriteGuard`.
+    private static func isServerID(_ text: String) -> Bool {
+        (1...64).contains(text.utf8.count) && text.unicodeScalars.allSatisfy {
+            ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0)
+                || $0 == "_" || $0 == "-"
         }
     }
 

@@ -1123,7 +1123,7 @@ for badjson in '{"model":' '{"a":1,}' '[]' $'\v' 'x'; do
   runhc read claude
   hfail "harness-config/claude: user file '$badjson' is not an object of valid JSON" 3
 done
-for blank in '' ' ' $'\n' $' \t\r\n '; do
+for blank in '' ' ' $'\n' $' \t\r\n ' $'\xEF\xBB\xBF' $'\xEF\xBB\xBF \n\t\r'; do
   printf '%s' "$blank" > "$HCSET"
   runhc read claude
   blankname="bytes $(printf '%s' "$blank" | od -An -tx1 | tr -s ' ' | sed 's/^ //')"
@@ -1579,6 +1579,14 @@ runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haik
 wres "harness-config/write claude: a file of only whitespace takes the write" 0 "d['status']=='ok' and d['file']=='settings.json' and d['version']=='$(cver "$HCSET")'"
 printf '\n \n{\n  "model": "haiku"\n}\n' > "$T/hw-ws.json"
 check "harness-config/write claude: only whitespace: the whitespace stays and the setting follows as one object" cmp -s "$T/hw-ws.json" "$HCSET"
+# A byte-order mark with only whitespace after it is `{}` for the write as it is for the read, and the mark stays.
+printf '\xEF\xBB\xBF\n' > "$HCSET"
+runhc read claude
+check "harness-config/write claude: a byte-order mark and whitespace reads ok" test $rc -eq 0
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+wres "harness-config/write claude: a file of only a byte-order mark and whitespace takes the write" 0 "d['status']=='ok' and d['file']=='settings.json' and d['version']=='$(cver "$HCSET")'"
+printf '\xEF\xBB\xBF\n{\n  "model": "haiku"\n}\n' > "$T/hw-bom.json"
+check "harness-config/write claude: only a byte-order mark: the mark stays and the setting follows as one object" cmp -s "$T/hw-bom.json" "$HCSET"
 # Nesting past the editor's limit is invalid for the read and unparsable for the write; at the limit both take it.
 for levels in 65 64; do
   python3 -I -c "import sys;n=int(sys.argv[1]);print('{\"a\": ' + '['*n + ']'*n + '}')" "$levels" > "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"

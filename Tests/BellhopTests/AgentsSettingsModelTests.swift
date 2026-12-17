@@ -1573,6 +1573,54 @@ private let openModel = HarnessRowID("claude.model")
     }
 }
 
+/// A page or a question for a member row needs the member to be one the user's own file holds, on every
+/// snapshot: a refresh can move the member to a project file while the page is open.
+@Suite struct AgentsSettingsModelMemberRefreshTests {
+    private let effort = HarnessRowID("claude.effort", "claude-opus-5-5")
+    private let server = HarnessRowID("codex.mcp", "github")
+
+    private func member(_ id: String, _ instance: String, _ value: HarnessValue, held: Bool?) -> HarnessReading {
+        var member = reading(id, value, instance: instance)
+        member.inUserFile = held
+        return member
+    }
+
+    @Test(arguments: [true, false, nil] as [Bool?])
+    func aChoicePageForAMemberExistsOnlyWhenTheUserFileHoldsIt(held: Bool?) {
+        let subject = snap(.claude, [member("claude.effort", "claude-opus-5-5", .string("high"), held: held)])
+        #expect((AgentRows.choicePage(effort, .claude, in: subject) != nil) == (held == true))
+    }
+
+    @Test func aChoicePageOpenAcrossARefreshThatMovedTheMemberToAProjectFileOffersNothing() throws {
+        let (model, fake) = loaded(snap(.claude, [member("claude.effort", "claude-opus-5-5", .string("high"), held: true)]))
+        model.perform(.open(effort))
+        let page = try #require(model.choicePage(effort))
+        let pick = try #require(page.rows.first { $0.option != nil && !$0.ticked }?.option)
+
+        model.perform(.retry)
+        fake.answer(1, 0, harnessJSON(snap(.claude, [member("claude.effort", "claude-opus-5-5", .string("high"), held: false)])))
+        #expect(model.choicePage(effort) == nil)
+        #expect(model.keyRows(for: .list(effort)).isEmpty)
+        model.perform(.pick(pick))
+        #expect(model.question == nil, "no question for a write the hook would refuse")
+    }
+
+    @Test(arguments: [true, false, nil] as [Bool?])
+    func aSwitchForAMemberAsksOnlyWhenTheUserFileHoldsIt(held: Bool?) {
+        let (model, _) = loaded(snap(.codex, [member("codex.mcp", "github", .bool(true), held: held)]))
+        model.perform(.toggle(server))
+        #expect((model.question != nil) == (held == true))
+    }
+
+    @Test func aSwitchAfterARefreshThatMovedTheMemberToAProjectFileAsksNothing() {
+        let (model, fake) = loaded(snap(.codex, [member("codex.mcp", "github", .bool(true), held: true)]))
+        model.perform(.retry)
+        fake.answer(1, 0, harnessJSON(snap(.codex, [member("codex.mcp", "github", .bool(true), held: false)])))
+        model.perform(.toggle(server))
+        #expect(model.question == nil)
+    }
+}
+
 @Suite struct AgentsSettingsModelSwitchTests {
     private let fast = HarnessRowID("claude.fast")
 

@@ -444,6 +444,17 @@ private func encoded(_ snapshot: HarnessSnapshot) throws -> String {
         #expect(bare.readings.filter { $0.id == "codex.mcp" }.allSatisfy { $0.inUserFile == false })
     }
 
+    /// A name the writer would refuse reads but is not held, so the page offers no control for it.
+    @Test(arguments: [("good-1_A", true), ("a.b", false), ("sp ace", false),
+                      (String(repeating: "x", count: 64), true), (String(repeating: "x", count: 65), false),
+                      ("caf\u{E9}", false)])
+    func aMemberNameTheWriterWouldRefuseIsNotHeld(name: String, held: Bool) throws {
+        let userLayer = user(#"{"mcp_servers":{"\#(name)":{"command":"c"}}}"#)
+        let merged = #"{"mcp_servers":{"\#(name)":{"command":"c"}}}"#
+        let shot = try #require(project(read(config: merged, layers: "[\(userLayer)]")))
+        #expect(reading(shot, "codex.mcp", instance: name)?.inUserFile == held, "\(name.debugDescription)")
+    }
+
     @Test func noMembersMeansNoRowsAndANameTheContractWouldAlterIsLeftOut() throws {
         #expect(try snapshot("{}").readings.contains { $0.id == "codex.mcp" } == false)
         let shot = try snapshot(#"{"mcp_servers":{"ok":{},"bad\nname":{}}}"#)

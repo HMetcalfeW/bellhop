@@ -386,7 +386,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #"{"model":"opus",}"#, #"{"model":"opus"} x"#, "// c\n{}", "/* c */ {}", #"{"a":-}"#, #"{"a":01}"#, #"{"a":1.}"#,
         #"{"a":.5}"#, #"{"a":+1}"#, #"{"a":1e}"#, #"{"a":NaN}"#, #"{"a":Infinity}"#, #"{'a':1}"#, #"{a:1}"#,
         #"{"a":tru}"#, #"{"a":nul}"#, #"{"a":"\q"}"#, #"{"a":"\u12G4"}"#, #"{"a":"x"#, #"{"a":1"#, #"{"a" 1}"#,
-        #"{"a":1 "b":2}"#, #"[1,]"#, "\u{0B}", "\u{A0}", "\u{FEFF}", " x ", "{", #"{"a":[}"#, "{\"a\":\"tab\there\"}", "{\"a\":\"line\nbreak\"}",
+        #"{"a":1 "b":2}"#, #"[1,]"#, "\u{0B}", "\u{A0}", " x ", "{", #"{"a":[}"#, "{\"a\":\"tab\there\"}", "{\"a\":\"line\nbreak\"}",
         #"{"model":"opus"}{"model":"sonnet"}"#,
         // valid JSON that is not an object has no settings in it
         "[]", #""text""#, "3", "true", "null",
@@ -647,6 +647,61 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
             let other = project(user: user, project: #"{"modelSettings":{"claude-theirs":{}}}"#)
             #expect(pick("claude.effort", "claude-theirs", in: other)?.inUserFile == false)
         }
+    }
+
+    /// Cleaning keeps a zero-width space, so such a key reads like a model ID; the writer refuses it, so the
+    /// reader must not say the user's file holds it.
+    @Test(arguments: ["claude-opus-4\u{200B}", "claude\u{200B}-opus-4", "claude opus", "claude-\u{E9}", "-claude"])
+    func aMemberNameTheWriterWouldRefuseIsNotHeld(name: String) throws {
+        let result = project(user: #"{"modelSettings":{"\#(name)":{"effortLevel":"low"},"claude-ok":{"effortLevel":"low"}}}"#)
+        #expect(pick("claude.effort", name, in: result)?.inUserFile == false, "\(name.debugDescription)")
+        #expect(pick("claude.compactAtModel", name, in: result)?.inUserFile == false)
+        #expect(pick("claude.effort", "claude-ok", in: result)?.inUserFile == true)
+    }
+
+    /// `JSONDecoder` keeps the last of two equal keys, so the member reads, but the editor refuses a file in
+    /// which the path repeats a key; the reader says the member is not held. Only the row whose own path
+    /// repeats is affected, and spellings that unescape to the same key count as one key.
+    @Test(arguments: [
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-a":{"effortLevel":"high"},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude\u002da":{"effortLevel":"high"},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"x":1},"claude-a":{},"claude-b":{"effortLevel":"low"}}}"#,
+    ]) func aMemberThatAppearsTwiceIsNotHeld(text: String) throws {
+        let result = project(user: text)
+        for id in ["claude.effort", "claude.compactAtModel"] {
+            #expect(pick(id, "claude-a", in: result)?.inUserFile == false, "\(id) \(text)")
+            #expect(pick(id, "claude-b", in: result)?.inUserFile == true, "\(id) \(text)")
+        }
+    }
+
+    @Test func aRepeatedKeyUnderAMemberOnlyAffectsTheRowThatEditsIt() throws {
+        let result = project(user: #"{"modelSettings":{"claude-a":{"effortLevel":"low","effortLevel":"high","autoCompactWindow":5}}}"#)
+        #expect(pick("claude.effort", "claude-a", in: result)?.inUserFile == false)
+        #expect(pick("claude.compactAtModel", "claude-a", in: result)?.inUserFile == true)
+    }
+
+    /// A repeat elsewhere in the file, or in a project file the editor never writes, changes nothing.
+    @Test func aRepeatedKeyElsewhereDoesNotUnholdAMember() throws {
+        let repeated = #"{"modelSettings":{"claude-a":{"effortLevel":"low"}},"env":{"A":"1","A":"2"},"model":"a","model":"b"}"#
+        #expect(pick("claude.effort", "claude-a", in: project(user: repeated))?.inUserFile == true)
+        let dup = #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-a":{}}}"#
+        let other = project(user: #"{"modelSettings":{"claude-a":{"effortLevel":"low"}}}"#, project: dup)
+        #expect(pick("claude.effort", "claude-a", in: other)?.inUserFile == true)
+    }
+
+    /// A byte-order mark with nothing but whitespace after it is `{}` for the reader as for the editor.
+    @Test(arguments: ["\u{FEFF}", "\u{FEFF} ", "\u{FEFF}\n\t\r ", "\u{FEFF}{}"])
+    func aByteOrderMarkAndWhitespaceIsAnEmptyDocumentInEveryLayer(text: String) {
+        let user = project(user: text)
+        #expect(user.states == ["missing", "missing", "ok"], "user \(text.debugDescription)")
+        #expect(project(user: #"{"model":"user"}"#, project: text).states == ["missing", "ok", "ok"])
+        #expect(project(user: #"{"model":"user"}"#, local: text).states == ["ok", "missing", "ok"])
+    }
+
+    @Test(arguments: ["\u{FEFF}x", "\u{FEFF}\u{FEFF}", "\u{FEFF}[]", " \u{FEFF}"])
+    func aByteOrderMarkBeforeAnythingElseIsStillChecked(text: String) {
+        let states = project(user: text).states
+        #expect(states == ["missing", "missing", "invalid"], "\(text.debugDescription)")
     }
 
     /// The editor matches a file's raw keys, so a member whose name cleaning would alter is not offered:

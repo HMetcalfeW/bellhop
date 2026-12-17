@@ -724,8 +724,9 @@ enum AgentRows {
         guard let setting = catalog(id.setting), setting.harness == harness, setting.kind == .choice,
               let write = setting.write, (id.instance != nil) == setting.path.contains(.each) else { return nil }
         let reading = lookup(id.setting, id.instance, in: snapshot)
-        // A member row is for a member already in the file.
-        if id.instance != nil, reading == nil { return nil }
+        // A member row is for a member the user's own file holds: the write never creates one, and a
+        // member that only a project file has would be refused.
+        if id.instance != nil, reading?.inUserFile != true { return nil }
         let options = HarnessCatalog.options(for: setting, instance: id.instance, in: snapshot)
         let user = reading?.layers.first { $0.layer == .user }?.value
         let followed = followedModel(write).flatMap { advertisedModel($0, in: snapshot) }
@@ -1229,8 +1230,9 @@ final class AgentsSettingsModel {
             return
         }
         let reading = AgentRows.lookup(id.setting, id.instance, in: snapshot)
-        // A member row is for a member already in the file.
-        if id.instance != nil, reading == nil { return }
+        // A member row is for a member the user's own file holds: the write never creates one, and a
+        // member that only a project file has would be refused.
+        if id.instance != nil, reading?.inUserFile != true { return }
         guard reading?.locked != true, let isOn = AgentRows.switchState(setting, reading?.value) else { return }
         let turnOn = !isOn
         let operation: (op: String, value: HarnessValue?)
@@ -1437,10 +1439,9 @@ extension AgentsSettingsModel {
         case .choiceConflict:
             writeStatus = result(HarnessWriteResult(status: "conflict"), "claude.model", value: opus)
         case .choiceRefused:
-            let message = "Invalid value for model: gpt-6.2-astra is not available for this account or plan, "
-                + "and no model with that name is listed in the account's catalog."
-            writeStatus = result(HarnessWriteResult(status: "invalid", message: message), "codex.model",
-                                 value: .string("gpt-6.2-astra"))
+            // One of the fixed phrases `bellhop-hook` sends for a value Codex refused; it never relays Codex's text.
+            writeStatus = result(HarnessWriteResult(status: "invalid", message: "Codex did not accept that value."),
+                                 "codex.model", value: .string("gpt-6.2-astra"))
         case .choiceReadonly:
             writeStatus = result(HarnessWriteResult(status: "readonly"), "codex.web", value: .string("live"))
         default:

@@ -29,7 +29,7 @@ public enum ClaudeSettingsProjection {
         var states: [String] = []
         var parsed: [ParsedLayer] = []
         for (layer, data) in layers {
-            let (state, facts) = parse(data)
+            let (state, facts) = parse(data, findRepeats: layer == .user)
             states.append(state)
             parsed.append(ParsedLayer(layer: layer, facts: facts))
         }
@@ -81,15 +81,41 @@ public enum ClaudeSettingsProjection {
         let facts: LayerFacts?   // nil: the layer contributes nothing
     }
 
-    private static func parse(_ data: Data?) -> (state: String, facts: LayerFacts?) {
+    private static func parse(_ data: Data?, findRepeats: Bool) -> (state: String, facts: LayerFacts?) {
         guard let data else { return ("missing", nil) }
         guard data.count <= HarnessContract.maxSnapshotBytes else { return ("unreadable", nil) }
-        if data.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) { return ("ok", LayerFacts()) }
+        // The editor treats a byte-order mark with only whitespace after it as `{}`, so the reader does too.
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+        let body = data.starts(with: bom) ? data.dropFirst(bom.count) : data[...]
+        if body.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) { return ("ok", LayerFacts()) }
         // `JSONDecoder` checks numbers only when a key asks for one, and takes `{"a":1,}`, so the
         // syntax is checked here first.
         guard JSONSyntax.isValid(data),
               let probe = try? JSONDecoder().decode(SettingsProbe.self, from: data) else { return ("invalid", nil) }
-        return ("ok", probe.facts)
+        var facts = probe.facts
+        if findRepeats { facts.repeated = repeatedMembers(in: data, facts) }
+        return ("ok", facts)
+    }
+
+    /// The members of each `each` table whose key, or the key under it that the row edits, appears more than
+    /// once in the file. `JSONDecoder` keeps the last of two equal keys, but the editor refuses the file
+    /// there, so a member like that reads but cannot be written. Asking the editor itself keeps the two
+    /// rules the same.
+    private static func repeatedMembers(in data: Data, _ facts: LayerFacts) -> [String: Set<String>] {
+        var repeated: [String: Set<String>] = [:]
+        for row in ProbePlan.rows {
+            guard row.path.contains(.each), let members = facts.members[row.id] else { continue }
+            for member in members {
+                let path = row.path.map { part -> String in
+                    if case .key(let name) = part { return name }
+                    return member
+                }
+                do { _ = try JSONTextEdit.apply(.remove, at: path, to: data) } catch JSONTextEdit.Failure.duplicateKey {
+                    repeated[row.id, default: []].insert(member)
+                } catch {}
+            }
+        }
+        return repeated
     }
 
     // MARK: - Assembling a reading
@@ -137,7 +163,11 @@ public enum ClaudeSettingsProjection {
         var reading = HarnessReading(id: row.id, instance: instance, layers: layerValues)
         if let instance {
             let user = layers.first { $0.layer == .user }
-            reading.inUserFile = user?.facts?.members[row.id]?.contains(instance) ?? false
+            // Held only when the editor can address the member: its name passes the writer's member check,
+            // and its key (or the one under it that the row sets) appears once in the file.
+            let repeated = user?.facts?.repeated[row.id]?.contains(instance) ?? false
+            reading.inUserFile = (user?.facts?.members[row.id]?.contains(instance) ?? false)
+                && !repeated && HarnessCatalog.isModelID(instance)
         }
         if let environment {
             reading.value = .string(environment.value)
@@ -224,6 +254,7 @@ private struct Slot: Hashable {
 private struct LayerFacts {
     var values: [Slot: HarnessValue] = [:]
     var members: [String: [String]] = [:]       // row id: the members of an `each` table, as written
+    var repeated: [String: Set<String>] = [:]   // row id: members the editor cannot address for a repeated key
     var environment: [String: String] = [:]     // `envOverride` members that this file sets
 }
 
