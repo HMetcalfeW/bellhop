@@ -111,19 +111,22 @@ private func threeQuestions() -> [String: Any] {
 // MARK: - Title precedence
 
 @Suite @MainActor struct SmartTitlePrecedenceTests {
-    private func titled(authored: String? = nil, smart: String? = nil, found: String? = nil, prompt: String? = nil) -> AgentSession {
+    private func titled(authored: String? = nil, smart: String? = nil, found: String? = nil, generated: String? = nil,
+                        prompt: String? = nil) -> AgentSession {
         var s = session()
         s.title = authored
         s.smartTitle = smart
         s.foundTitle = found
+        s.generatedTitle = generated
         s.firstPrompt = prompt
         return s
     }
 
-    @Test func authoredBeatsSmartBeatsFoundBeatsHeadline() {
-        #expect(titled(authored: "Mine", smart: "Smart", found: "Found", prompt: "fix the thing").displayTitle == "Mine")
-        #expect(titled(smart: "Smart", found: "Found", prompt: "fix the thing").displayTitle == "Smart")
-        #expect(titled(found: "Found", prompt: "fix the thing").displayTitle == "Found")
+    @Test func authoredBeatsFoundBeatsSmartBeatsGeneratedBeatsHeadline() {
+        #expect(titled(authored: "Mine", smart: "Smart", found: "Found", generated: "Generated", prompt: "fix the thing").displayTitle == "Mine")
+        #expect(titled(smart: "Smart", found: "Found", generated: "Generated", prompt: "fix the thing").displayTitle == "Found")
+        #expect(titled(smart: "Smart", generated: "Generated", prompt: "fix the thing").displayTitle == "Smart")
+        #expect(titled(generated: "Generated", prompt: "fix the thing").displayTitle == "Generated")
         #expect(titled(prompt: "fix the thing").displayTitle == "Fix the thing")
         #expect(titled().displayTitle == nil)
     }
@@ -131,25 +134,33 @@ private func threeQuestions() -> [String: Any] {
     @Test func everyPairKeepsItsOrder() {
         #expect(titled(authored: "Mine", smart: "Smart").displayTitle == "Mine")
         #expect(titled(authored: "Mine", found: "Found").displayTitle == "Mine")
-        #expect(titled(smart: "Smart", found: "Found").displayTitle == "Smart")
+        #expect(titled(authored: "Mine", generated: "Generated").displayTitle == "Mine")
+        #expect(titled(smart: "Smart", found: "Found").displayTitle == "Found")
+        #expect(titled(found: "Found", generated: "Generated").displayTitle == "Found")
+        #expect(titled(smart: "Smart", generated: "Generated").displayTitle == "Smart")
         #expect(titled(smart: "Smart", prompt: "fix the thing").displayTitle == "Smart")
         #expect(titled(found: "Found", prompt: "fix the thing").displayTitle == "Found")
+        #expect(titled(generated: "Generated", prompt: "fix the thing").displayTitle == "Generated")
     }
 
-    @Test func aBlankSmartTitleFallsThrough() {
+    @Test func aBlankTitleFallsThrough() {
         #expect(titled(smart: "   ", found: "Found").displayTitle == "Found")
         #expect(titled(smart: "", found: nil, prompt: "fix the thing").displayTitle == "Fix the thing")
+        #expect(titled(smart: " ", generated: "Generated").displayTitle == "Generated")
+        #expect(titled(generated: "  ", prompt: "fix the thing").displayTitle == "Fix the thing")
     }
 
     @Test func aSmartTitleIsCutToTheTitleLimit() {
         #expect((titled(smart: String(repeating: "a", count: 200)).displayTitle ?? "").count == AgentSession.titleLimit)
+        #expect((titled(generated: String(repeating: "a", count: 200)).displayTitle ?? "").count == AgentSession.titleLimit)
     }
 
-    @Test func aSmartTitleAloneSendsNoPhoneTitleAndDoesNotReplaceTheResolvedOne() {
+    @Test func aSmartOrGeneratedTitleAloneSendsNoPhoneTitleAndDoesNotReplaceTheResolvedOne() {
         #expect(PhoneNotifications.alertTitle(titled(smart: "Speed up island hover")) == nil)
         #expect(PhoneNotifications.alertTitle(titled(smart: "Speed up island hover", prompt: "fix the thing")) == nil)
-        #expect(PhoneNotifications.alertTitle(titled(smart: "Smart", found: "Found")) == "Found")
-        #expect(PhoneNotifications.alertTitle(titled(authored: "Mine", smart: "Smart")) == "Mine")
+        #expect(PhoneNotifications.alertTitle(titled(generated: "Fix the thing", prompt: "fix the thing")) == nil)
+        #expect(PhoneNotifications.alertTitle(titled(smart: "Smart", found: "Found", generated: "Generated")) == "Found")
+        #expect(PhoneNotifications.alertTitle(titled(authored: "Mine", smart: "Smart", generated: "Generated")) == "Mine")
     }
 }
 
@@ -272,6 +283,25 @@ private func threeQuestions() -> [String: Any] {
 
 // MARK: - The last-message tail
 
+/// Code text of exactly `count` characters, line by line, ending with a line break (an empty count gives none).
+private func codeFill(_ count: Int) -> String {
+    let rest = count % 10
+    return String(repeating: "let a = 1\n", count: count / 10) + (rest > 0 ? String(repeating: "x", count: rest - 1) + "\n" : "")
+}
+
+/// The first 1,500 characters of a long message: `opening`, code, then `closing`.
+private func head1500(_ opening: String, closing: String = "") -> String {
+    opening + codeFill(1_500 - opening.count - closing.count) + closing
+}
+
+/// The last 2,500 characters of a long message: `start` (whose first line is a piece of a line), code, then `end`.
+private func tail2500(start: String, end: String) -> String {
+    start + codeFill(2_500 - start.count - end.count) + end
+}
+
+/// A message as the hook leaves it when it was over 4,000 characters.
+private func hookJoined(_ head: String, _ tail: String) -> String { head + " … " + tail }
+
 @Suite struct SmartLastMessageTailTests {
     private func stopped(_ message: String?) -> AgentSession {
         var s = session()
@@ -375,6 +405,192 @@ private func threeQuestions() -> [String: Any] {
         let tail = try #require(s.lastMessageTail)
         #expect(!tail.text.contains(marker))
         #expect(tail.text.count <= LastMessageTail.limit)
+    }
+
+    // MARK: Code blocks
+
+    @Test func aBalancedBlockIsRemovedAndTheProseAroundItStays() throws {
+        let tail = try #require(stopped("Here is the fix:\n```swift\nlet x = 1\n```\nShall I merge it?").lastMessageTail)
+        #expect(tail.text == "Here is the fix: Shall I merge it?")
+        #expect(!tail.startsMidMessage)
+    }
+
+    @Test(arguments: [
+        ("Before.\n~~~\nlet x = 1\n~~~\nAfter.", "Before. After."),
+        ("Before.\n```\ncode\n`````\nAfter.", "Before. After."),
+        ("Before.\n````\n```\nnested\n```\nstill code\n````\nAfter.", "Before. After."),
+        ("Before.\n```\ncode\n```swift\nstill code\n```\nAfter.", "Before. After."),
+        ("Before.\n```\ncode\n~~~\nstill code\n```\nAfter.", "Before. After."),
+        ("Before.\n```swift title=\"a\"\ncode\n```\nAfter.", "Before. After."),
+        ("Before.\n   ```\ncode\n   ```\nAfter.", "Before. After."),
+        ("Before.\r\n```\r\ncode\r\n```\r\nAfter.", "Before. After."),
+        ("Before.\n    ```\ncode\n    ```\nAfter.", "Before. After."),
+        ("Before.\n\t```\ncode\n\t```\nAfter.", "Before. After."),
+        ("Before.\n        ~~~sh\ncode\n```\n~~~\nAfter.", "Before. After."),
+        ("1. Run it:\n     ```sh\n     make\n     ```\n2. Shall I merge?", "1. Run it: 2. Shall I merge?"),
+        ("Before.\n    ```\ncode and no closer\nAfter?", "Before."),
+        ("Before.\n``\nnot a fence\n``\nAfter.", "Before. `` not a fence `` After."),
+        ("Before.\n    ``\nnot a fence\nAfter.", "Before. `` not a fence After."),
+        ("Run `swift build` and then ask me, shall I merge?", "Run `swift build` and then ask me, shall I merge?"),
+        ("```\nonly code\n```", ""),
+    ])
+    func aFenceNeedsItsShapeToOpenOrCloseABlock(message: String, expected: String) throws {
+        #expect(try #require(stopped(message).lastMessageTail).text == expected)
+    }
+
+    @Test func aMessageWithAnOddFenceCountLosesEverythingInsideTheOpenBlock() throws {
+        let tail = try #require(stopped("Here is the change.\n```swift\nlet x = 1\nShall I merge it?").lastMessageTail)
+        #expect(tail.text == "Here is the change.")
+        #expect(!tail.fullMessageHadSecret)
+    }
+
+    @Test func aSecretOnlyInsideAFencedBlockIsNotInTheTailAndSkipsTheRequest() throws {
+        let message = "Here is the call:\n```sh\ncurl -H 'x-api-key: \(fakeKey())' https://api.example.com\n```\n"
+            + "Shall I run it now, or wait for CI to finish first?"
+        let tail = try #require(stopped(message).lastMessageTail)
+        #expect(tail.text == "Here is the call: Shall I run it now, or wait for CI to finish first?")
+        #expect(tail.fullMessageHadSecret)
+        #expect(SmartText.turnSummaryRequest(agent: "claude", lastMessageTail: tail.text,
+                                             tailStartsMidMessage: tail.startsMidMessage,
+                                             fullMessageHadSecret: tail.fullMessageHadSecret) == nil)
+    }
+
+    // MARK: A message the hook cut
+
+    @Test func aCutMessageWhoseTailStartsInsideABlockKeepsTheHeadsProseAndDropsTheLeadingCode() throws {
+        let head = head1500("I changed the parser.\n```swift\nlet x = 1\n```\nNow the second part:\n```swift\n")
+        let tail = tail2500(start: "ode();\nlet more = 2\n", end: "```\nShall I merge it?")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003)
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "I changed the parser. Now the second part: … Shall I merge it?")
+        #expect(!kept.startsMidMessage)
+    }
+
+    @Test func theWordsTouchingTheJoinAreDroppedAndTheJoinStays() throws {
+        let head = head1500("Intro line one.\n```\n", closing: "```\nThe migration is unfinis")
+        let tail = tail2500(start: "hed work. Shall I merge?\n```\n", end: "```")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003)
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "Intro line one. The migration is … work. Shall I merge?")
+        #expect(!kept.startsMidMessage)
+    }
+
+    @Test func theTailsFirstPartialLineIsNeverAFence() throws {
+        let head = head1500("Intro.\n```\n", closing: "```\nThe end is clo")
+        let tail = tail2500(start: "``` and then prose that matters.\nShall I merge it?\n```\n", end: "```")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003)
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "Intro. The end is … and then prose that matters. Shall I merge it?")
+    }
+
+    @Test func aFenceAtTheEndOfTheHeadWithNoCloserDropsOnlyTheHead() throws {
+        let head = head1500("Intro prose.\n```\n")
+        let tail = tail2500(start: "ode();\n", end: "```\nShall I merge it?")
+        let kept = try #require(stopped(hookJoined(head, tail)).lastMessageTail)
+        #expect(kept.text == "Intro prose. … Shall I merge it?")
+    }
+
+    @Test func aTailThatStartsInProseAndEndsInsideABlockWithAnInfoStringDropsTheCode() throws {
+        let head = head1500("Intro line one.\n```\n", closing: "```\nThe migration is unfinis")
+        // The only fence names a language, so it opens a block: the tail began in prose.
+        let tail = tail2500(start: "hed work. Shall I merge?\n```swift\n", end: "")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003)
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "Intro line one. The migration is … work. Shall I merge?")
+        #expect(!kept.text.contains("let a"))
+    }
+
+    @Test func aTailWithSeveralBlocksTakesItsFirstFenceWithNoInfoStringAsTheCloser() throws {
+        let head = head1500("Intro line one.\n```\n", closing: "```\nThe migration is unfinis")
+        // Three fences, so an odd count: the first two are a block with a language and the third opens one
+        // that is never closed. The block with a language is code, and so is what comes after the third fence.
+        let tail = tail2500(start: "hed work.\n```swift\nlet first = 1\n```\nAfter the first block.\n```python\n", end: "")
+        let kept = try #require(stopped(hookJoined(head, tail)).lastMessageTail)
+        #expect(kept.text == "Intro line one. The migration is … After the first block.")
+        #expect(!kept.text.contains("let first") && !kept.text.contains("let a"))
+    }
+
+    // MARK: A secret and the join
+
+    @Test func aSecretCutInTwoByTheJoinLeavesNoPieceOfItInTheTail() throws {
+        let key = fakeKey()
+        let inHead = String(key.prefix(20)), inTail = String(key.dropFirst(20))
+        #expect(SmartText.hasSecret(key))
+        let head = head1500("Intro.\n```\n", closing: "```\nThe key is " + inHead)
+        let tail = tail2500(start: inTail + " and that is all.\nShall I merge it?\n```\n", end: "```")
+        let message = hookJoined(head, tail)
+        #expect(message.count == 4_003 && message.contains(inHead + " … " + inTail))
+        let kept = try #require(stopped(message).lastMessageTail)
+        #expect(kept.text == "Intro. The key is … and that is all. Shall I merge it?")
+        #expect(!kept.text.contains(inHead) && !kept.text.contains(inTail))
+        #expect(!kept.text.contains("sk-") && !kept.text.contains("Qw7"))
+    }
+
+    @Test func aKeywordAtTheEndOfTheHeadAndItsValueAtTheStartOfTheTailAreBothDropped() throws {
+        let keyword = "pass" + "word:", value = "hunter2abc"
+        #expect(SmartText.hasSecret(keyword + " " + value))
+        let head = head1500("Intro.\n```\n", closing: "```\nPlease note the " + keyword)
+        let tail = tail2500(start: value + " is the value.\nShall I merge it?\n```\n", end: "```")
+        let kept = try #require(stopped(hookJoined(head, tail)).lastMessageTail)
+        #expect(kept.text == "Intro. Please note the … is the value. Shall I merge it?")
+        #expect(!kept.text.contains(value) && !kept.text.lowercased().contains("pass" + "word"))
+    }
+
+    @Test(arguments: [true, false])
+    func aSecretOnlyInTheKeptHeadOrOnlyInTheKeptTailStillSetsTheFlag(inHead: Bool) throws {
+        let token = inHead ? fakeKey() : "AK" + "IA" + String(repeating: "7Q", count: 8)
+        let headText = inHead ? "Intro. The key is \(token) for now.\n```\n" : "Intro prose.\n```\n"
+        let tailText = inHead ? "hed work. Shall I merge?\n```\n" : "hed work. The key is \(token) for now.\nShall I merge?\n```\n"
+        let head = head1500(headText, closing: "```\nThe migration is unfinis")
+        let tail = tail2500(start: tailText, end: "```")
+        #expect(SmartText.hasSecret(token))
+        let kept = try #require(stopped(hookJoined(head, tail)).lastMessageTail)
+        #expect(kept.fullMessageHadSecret)
+        #expect(SmartText.turnSummaryRequest(agent: "claude", lastMessageTail: kept.text,
+                                             tailStartsMidMessage: kept.startsMidMessage,
+                                             fullMessageHadSecret: kept.fullMessageHadSecret) == nil)
+        // The same message without the token is clean.
+        let clean = hookJoined(head1500("Intro prose.\n```\n", closing: "```\nThe migration is unfinis"),
+                               tail2500(start: "hed work. Shall I merge?\n```\n", end: "```"))
+        #expect(try #require(stopped(clean).lastMessageTail).fullMessageHadSecret == false)
+    }
+
+    @Test func aLookAlikeJoinAtAnotherOffsetOrLengthIsPlainText() throws {
+        func message(joinAt offset: Int) -> String {
+            let opening = "Intro prose.\n```\n", ending = "```\nShall I merge it?"
+            return opening + codeFill(offset - opening.count) + " … " + codeFill(4_003 - offset - 3 - ending.count) + ending
+        }
+        let real = message(joinAt: 1_500), lookAlike = message(joinAt: 1_499)
+        #expect(real.count == 4_003 && lookAlike.count == 4_003)
+        #expect(try #require(stopped(real).lastMessageTail).text == "Intro prose. … Shall I merge it?")
+        // One block, closed at the end: the same message with its join anywhere else is one whole message.
+        #expect(try #require(stopped(lookAlike).lastMessageTail).text == "Intro prose. Shall I merge it?")
+        // And at another length the offset alone says nothing.
+        #expect(try #require(stopped(real + "!").lastMessageTail).text == "Intro prose. Shall I merge it?!")
+    }
+
+    @Test func anEllipsisTypedInAnUncutMessageIsNotAJoin() throws {
+        let before = String(repeating: "x", count: 1_495) + "alpha"
+        let message = before + " … " + "omega" + String(repeating: "y", count: 195)
+        #expect(message.count == 1_703)
+        let tail = try #require(stopped(message).lastMessageTail)
+        #expect(tail.text.contains("alpha … omega"))
+        let short = try #require(stopped("Hold on … what is that?").lastMessageTail)
+        #expect(short.text == "Hold on … what is that?" && !short.startsMidMessage)
+    }
+
+    @Test func aThreeThousandCharacterMessageIsOnlyFlattenedAndCutToItsEnd() throws {
+        let words = String(String(repeating: "word ", count: 600).prefix(2_480)) + " … "
+            + String(String(repeating: "term ", count: 110).prefix(517))
+        #expect(words.count == 3_000)
+        let flat = words.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let tail = try #require(stopped(words).lastMessageTail)
+        #expect(tail.text == String(flat.suffix(LastMessageTail.limit)) && tail.startsMidMessage)
+        #expect(tail.text.contains(" … "))
     }
 }
 

@@ -16,7 +16,7 @@ Each rule gives its reason, which usually comes from a real incident.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
-- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`.
+- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`. It is advisory: the merge gate is the `local-gate` status (see Git and PRs).
 
 ## Commands
 
@@ -24,6 +24,7 @@ Each rule gives its reason, which usually comes from a real incident.
 scripts/test.sh                       # the test gate: Swift tests (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
 scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
 scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
+scripts/gate.sh --post-status         # the same run on a clean tree, then posts the `local-gate` commit status for the exact HEAD it tested (see Git and PRs)
 swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
 ```
 
@@ -53,7 +54,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   owner's, `--help` included. `scripts/install-main.sh` (it relaunches the app) runs only on the
   owner's Mac after a merge. `scripts/demo.sh` drives the real app, so leave it to the owner.
   Script tests use fakes and never run the real install, relaunch or app.
-- **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
+- **Tests never touch the real `~/.claude`, `~/.codex`, `~/.gemini` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
@@ -75,8 +76,9 @@ swift build -c release                # must finish with zero warnings (CI fails
   `CODEX_HOME`). Never log or persist the environment. A child that inherits it needs a comment saying why.
 - **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
-- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json` or
-  `~/.claude/settings.json`, and don't run `bellhop-hook install`/`codex-install` against real homes, without asking.
+- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json`,
+  `~/.claude/settings.json` or `~/.gemini/config/hooks.json`, and don't run `bellhop-hook
+  install`/`codex-install`/`agy-install` against real homes, without asking.
 - **The Agents page writes harness settings only at the user's click.** It may change the settings
   that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
   `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of
@@ -138,10 +140,23 @@ swift build -c release                # must finish with zero warnings (CI fails
   Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
   Conventional commits: `fix(scope): …`, under 72 characters.
 - **`main` is branch-protected:** a PR is required, commits must be signed, the branch must be up to
-  date with `main`, every conversation must be resolved, the "Swift and hook tests" check must pass,
-  and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner approval
-  will be enforced). Admins have no bypass.
-  Never rename that CI job, and never use `gh pr merge --admin`. A red check is fixed, not bypassed.
+  date with `main`, every conversation must be resolved, the `local-gate` commit status must be green
+  on the head, and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner
+  approval will be enforced). Admins have no bypass.
+  Never use `gh pr merge --admin`. A red check is fixed, not bypassed.
+- **The merge gate is the `local-gate` status on the exact head.** `scripts/gate.sh --post-status`
+  posts it from the grading session's own clean checkout, once, after the full gate passed on that
+  head; the independent review runs in parallel. A green status means only that the full gate passed
+  on that exact head. The review with no high findings is a separate rule that the merging session
+  checks before `gh pr merge`: a head with an open high finding is not merged. The script refuses a
+  dirty tree, posts `failure` naming the step that failed, and posts no `success` if HEAD moved or
+  the tree got dirty during the run. `BELLHOP_GATE_SWIFT` and `BELLHOP_GATE_TEST` are test seams
+  only, never used with a real post. The script refuses them by default when the gh seam is unset,
+  but the real control is the rule that nobody posts the status by hand, or for a head that was not
+  tested; a new head (a merge of `main` included) needs a new gate run and a new status. Hosted CI
+  (the "Swift and hook tests" job; never rename it) still runs on every PR for visibility but is
+  advisory: GitHub's macOS runners are often unavailable, and a job that never got a runner is not a
+  failure. A hosted run that fails on a real test is still investigated.
 - **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
   a rebase. Resolve review conversations before merge.
 - **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
@@ -152,12 +167,12 @@ swift build -c release                # must finish with zero warnings (CI fails
   could not release.
 - **The grade** (the `bellhop-grade-pr` skill): `swift build -c release` with zero warnings, the FULL
   `scripts/test.sh` green on a Mac (twice if you touched timing), an independent review with no high
-  findings, snapshots rendered and inspected for UI changes, and hosted CI green on the exact head. A
-  reviewer is never the agent that wrote the code.
-- A graded, ready PR is squash-merged on green CI by a host Claude session, pinned to the graded
-  head (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR
-  comments that start with the reviewer's tool and role, because `gh` comments show the owner's
-  account, and link the review from the queue item.
+  findings, snapshots rendered and inspected for UI changes, and the `local-gate` status posted for
+  the exact head. A reviewer is never the agent that wrote the code.
+- A graded, ready PR is squash-merged by a host Claude session once `local-gate` is green on the
+  graded head, pinned to that head (`--match-head-commit`). Codex sessions hand merges to a host
+  session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
+  comments show the owner's account, and link the review from the queue item.
 - **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.
 - **The everyday app is the source build in `~/Applications`**, installed after each merge that
   changes `Sources/`, `Resources/` or `Package.swift` by running `scripts/install-main.sh` on the

@@ -421,6 +421,82 @@ private enum Files {
         await pastDeferralTimers(of: store)
         #expect(calls == 1)  // the session was replaced, so there is nothing to jump to
     }
+
+    @MainActor
+    @Test func aJumpReadsAgainForARunWithNoTerminalWhoseRolloutAppearedLate() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var rollout: TitleLookup.Details?
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return rollout }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(store.sessions["a"]?.origin == .unknown)
+        #expect(reads == 1)
+        rollout = .init(originator: "codex_vscode")
+        #expect(!store.deferJumpIfNeeded("a") { _ in })  // settled before the click proceeds
+        #expect(reads == 2)
+        #expect(store.sessions["a"]?.origin == .vscode)
+    }
+
+    @MainActor
+    @Test func aRunWithNoRolloutIsReadOncePerClickAndStaysUnknown() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(reads == 3)
+        #expect(store.sessions["a"]?.origin == .unknown)
+    }
+
+    /// The re-read must carry a newer revision than the first read, or a lookup that recorded only a
+    /// branch (so the originator slot is already current) would discard the originator found later.
+    @MainActor
+    @Test func aLateOriginatorIsAppliedEvenAfterAnEarlierReadRecordedOnlyABranch() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var rollout = TitleLookup.Details(branch: "main")
+        store.detailsLookup = { _, _, _ in rollout }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(store.sessions["a"]?.originator == nil)
+        rollout = .init(originator: "codex_vscode")
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(store.sessions["a"]?.origin == .vscode)
+    }
+
+    @MainActor
+    @Test func aJumpDoesNotReadAgainForASessionWithATerminal() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }  // no originator, so only the terminal rules it out
+        store.ingest(agentEnvelope("SessionStart", session: "tty", agent: "codex", ts: 1, tty: "ttys004"))
+        #expect(store.sessions["tty"]?.originator == nil)
+        #expect(store.sessions["tty"]?.origin == .cli)
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("tty") { _ in })
+        #expect(reads == before)
+    }
+
+    @MainActor
+    @Test func aJumpDoesNotReadAgainForASessionWhoseOriginatorIsKnown() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return .init(originator: "codex_cli_rs") }
+        store.ingest(agentEnvelope("SessionStart", session: "known", agent: "codex", ts: 1))
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("known") { _ in })
+        #expect(reads == before)
+    }
+
+    @MainActor
+    @Test func aClaudeJumpNeverReadsTheRolloutAgain() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }
+        store.ingest(agentEnvelope("SessionStart", session: "c", ts: 1))
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("c") { _ in })
+        #expect(reads == before)
+    }
 }
 
 @Suite struct CodexResumeByRolloutTests {
@@ -433,15 +509,14 @@ private enum Files {
         let entry = try #require(CodexHistory.load(db: f.db).first)
 
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]  // VS Code is installed; the origin still wins
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         Jumper.resume(entry, io: rec.io)
         #expect(rec.urls.isEmpty)
         #expect(rec.runs.count == 1)
-        #expect(rec.runs[0].args[1].contains("cd '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
+        #expect(rec.runs[0].args[1].contains("cd -- '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
-    @Test func aVSCodeRolloutOpensTheExtension() throws {
+    @Test func aVSCodeRolloutResumesInTerminalNotTheExtension() throws {
         let rollout = Files.rollout(originator: "codex_vscode")
         let f = CodexFixture()
         f.thread("019a-b", title: "Thread", ms: 5)
@@ -450,11 +525,11 @@ private enum Files {
         let entry = try #require(CodexHistory.load(db: f.db).first)
 
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         Jumper.resume(entry, io: rec.io)
-        #expect(rec.runs.isEmpty)
-        #expect(rec.urls.first?.absoluteString == "vscode://file/work/app")
+        #expect(rec.urls.isEmpty)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains("cd -- '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
     }
 }
 
@@ -469,12 +544,6 @@ private enum Files {
         return s
     }
 
-    private func recorder(handler: Bool = true) -> JumpRecorder {
-        let rec = JumpRecorder()
-        if handler { rec.handlers = ["vscode"] }
-        return rec
-    }
-
     private func io(_ rec: JumpRecorder, found: CodexTerminals.Terminal?) -> JumpIO {
         var io = rec.io
         io.findLiveCodex = { _, done in done(found.map { .found($0, evidence: .exact) } ?? .missing) }
@@ -482,7 +551,7 @@ private enum Files {
     }
 
     @Test func aCLISessionWithoutATUINeverOpensVSCodeOrTheApp() {
-        let rec = recorder()
+        let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: live(originator: "codex-tui", env: ["TERM_PROGRAM": "iTerm.app"]), io: io(rec, found: nil)) {
             outcomes.append($0)
@@ -493,7 +562,7 @@ private enum Files {
     }
 
     @Test func aCLISessionWithNoTerminalInfoAndNoTUIOffersResume() {
-        let rec = recorder()
+        let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: live(originator: "codex-tui"), io: io(rec, found: nil)) { outcomes.append($0) }
         #expect(rec.urls.isEmpty)
@@ -502,7 +571,7 @@ private enum Files {
     }
 
     @Test func aCLISessionWithItsTUIFoundTakesTheTerminalPath() {
-        let rec = recorder()
+        let rec = JumpRecorder()
         let found = CodexTerminals.Terminal(pid: 9, tty: "ttys004", bundle: "com.apple.Terminal")
         Jumper.jump(to: live(originator: nil, tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: io(rec, found: found))
         #expect(rec.urls.isEmpty)
@@ -511,20 +580,18 @@ private enum Files {
     }
 
     @Test func aVSCodeSessionOpensTheThread() {
-        let rec = recorder(handler: false)  // the rollout decides, whatever handles vscode://
+        let rec = JumpRecorder()
         Jumper.jump(to: live(originator: "codex_vscode"), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
         #expect(rec.apps.isEmpty)
     }
 
-    @Test func anUnknownSessionWithoutATtyOpensVSCodeOnlyWhenSomethingHandlesIt() {
-        let withHandler = recorder()
-        Jumper.jump(to: live(originator: nil), io: withHandler.io)
-        #expect(withHandler.urls.map(\.absoluteString) == ["vscode://file/work/app"])
-
-        let without = recorder(handler: false)
-        Jumper.jump(to: live(originator: nil), io: without.io)
-        #expect(without.urls.isEmpty)
+    @Test func anUnknownSessionWithoutATtyNeverOpensVSCode() {
+        let rec = JumpRecorder()
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(originator: nil), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.untouched)
     }
 }
 

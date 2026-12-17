@@ -3,7 +3,7 @@ import Testing
 @testable import Bellhop
 @testable import BellhopSupport
 
-/// An envelope from an agent Bellhop has no descriptor for (`agy`) goes through the store as an
+/// An envelope from an agent Bellhop has no descriptor for (`future`) goes through the store as an
 /// ordinary row, and none of the Claude- or Codex-specific paths treat it as theirs.
 @Suite struct UnknownAgentStoreTests {
     init() { _ = TestEnv.support }
@@ -31,8 +31,8 @@ import Testing
 
     @Test func anUnknownAgentLeavesTheHookReceiptsAlone() {
         let store = makeStore()
-        send(store, agent: "agy", "SessionStart", session: "a1", ts: 1, pid: 4242)
-        send(store, agent: "agy", "UserPromptSubmit", session: "a1", ts: 2, pid: 4242)
+        send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242)
+        send(store, agent: "future", "UserPromptSubmit", session: "a1", ts: 2, pid: 4242)
         #expect(store.liveHookAgents.isEmpty)
         for agent in HookAgent.allCases { #expect(store.hookReceiptRevision(for: agent) == 0, "\(agent)") }
         #expect(store.sessions["a1"] != nil)
@@ -40,7 +40,7 @@ import Testing
 
     @Test func aKnownAgentDoesRecordAReceipt() {
         let store = makeStore()
-        send(store, agent: "agy", "SessionStart", session: "a1", ts: 1, pid: 4242)
+        send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242)
         send(store, agent: "claude", "SessionStart", session: "c1", ts: 2, pid: 4343)
         #expect(store.liveHookAgents == [.claude])
         #expect(store.hookReceiptRevision(for: .claude) == 1)
@@ -49,27 +49,27 @@ import Testing
 
     @Test func theRowKeepsTheAgentNameAndTheLabelTheCodeGivesIt() throws {
         let store = makeExtensionStore()
-        send(store, agent: "agy", "SessionStart", session: "a1", ts: 1, pid: 4242, extra: ["model": "agy-pro-1"])
-        send(store, agent: "agy", "UserPromptSubmit", session: "a1", ts: 2, pid: 4242)
+        send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242, extra: ["model": "future-pro-1"])
+        send(store, agent: "future", "UserPromptSubmit", session: "a1", ts: 2, pid: 4242)
         send(store, agent: "codex", "SessionStart", session: "x1", ts: 3, pid: 4343)
         let row = try #require(store.sessions["a1"])
-        #expect(row.agent == "agy")
-        #expect(row.harnessLabel == "Agy")
+        #expect(row.agent == "future")
+        #expect(row.harnessLabel == "Future")
         // The same originator that makes a Codex row the extension's says nothing about an unknown agent's.
         #expect(row.originator == "codex_vscode")
         #expect(row.origin == .unknown)
         #expect(try #require(store.sessions["x1"]).origin == .vscode)
-        #expect(row.modelLabel == ModelNames.display("agy-pro-1"))
+        #expect(row.modelLabel == ModelNames.display("future-pro-1"))
         #expect(row.phase == .working)
     }
 
     @Test func aSamePidSessionStartFromAnUnknownAgentEvictsNoRow() {
         let store = makeStore()
         send(store, agent: "claude", "SessionStart", session: "c1", ts: 1, pid: 4242)
-        send(store, agent: "agy", "SessionStart", session: "a1", ts: 2, pid: 4242)
+        send(store, agent: "future", "SessionStart", session: "a1", ts: 2, pid: 4242)
         #expect(Set(store.sessions.keys) == ["c1", "a1"])
         // The same rule the other way round, and between two unknown rows.
-        send(store, agent: "agy", "SessionStart", session: "a2", ts: 3, pid: 4242)
+        send(store, agent: "future", "SessionStart", session: "a2", ts: 3, pid: 4242)
         send(store, agent: "claude", "SessionStart", session: "c2", ts: 4, pid: 4242)
         #expect(store.sessions["a1"] != nil)
         #expect(store.sessions["a2"] != nil)
@@ -80,7 +80,7 @@ import Testing
 
     @Test func noCodexOnlyLivenessPathAppliesToAnUnknownAgent() throws {
         let store = makeExtensionStore()
-        send(store, agent: "agy", "SessionStart", session: "a1", ts: 1, pid: 4242)
+        send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242)
         send(store, agent: "codex", "SessionStart", session: "x1", ts: 1, pid: 4242)
         let agy = try #require(store.sessions["a1"])
         let codex = try #require(store.sessions["x1"])

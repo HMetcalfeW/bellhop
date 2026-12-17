@@ -37,14 +37,14 @@ enum Installer {
 
     /// Exactly `command(arguments:)` for this binary (or the bare form 0.1.0 wrote), or a
     /// single-quoted absolute path ending in `/bellhop-hook`, bare or in the guarded form, followed
-    /// by nothing or exactly ` codex`, which is how an install from another app path looks. With
+    /// by nothing, ` codex` or ` agy`, which is how an install from another app path looks. With
     /// `awaitArgument`, the phone-approval entry (` await` or ` codex-await`) counts too. Anything
     /// else (a lookalike, a pipeline, a comment) is somebody else's.
     static func isOurCommand(_ command: String, arguments: String = "", awaitArgument: String? = nil) -> Bool {
         if isThisBinary(command, arguments: arguments) { return true }
         if let awaitArgument, isThisBinary(command, arguments: awaitArgument) { return true }
         guard let rest = suffixAfterOurPath(command) else { return false }
-        return rest.isEmpty || rest == " codex" || rest == awaitArgument.map { " " + $0 }
+        return rest.isEmpty || rest == " codex" || rest == " agy" || rest == awaitArgument.map { " " + $0 }
     }
 
     /// `command` is what this binary writes for `arguments`, in the guarded form or the bare one.
@@ -297,11 +297,11 @@ enum Installer {
 
     /// `bellhop-hook uninstall-all`: everything Bellhop wrote outside its own folder, for the Homebrew
     /// cask to run before the program goes. Claude's hooks (the phone-approval entry too), Bellhop's
-    /// usage status line when it is Bellhop's, and Codex's hooks with their trust. The user's own
-    /// hooks, status line and settings stay. 0 when nothing went wrong, 1 when a file could not be
-    /// read or written (what was done is still done); every step prints one line.
+    /// usage status line when it is Bellhop's, Codex's hooks with their trust, and Antigravity's
+    /// named hook. The user's own hooks, status line and settings stay. 0 when nothing went wrong,
+    /// 1 when a file could not be read or written (what was done is still done); every step prints one line.
     static func uninstallAll() -> Int32 {
-        let steps = [removeClaudeHooks(), removeStatusLine(), CodexInstaller.uninstallAll()]
+        let steps = [removeClaudeHooks(), removeStatusLine(), CodexInstaller.uninstallAll(), AgyInstaller.uninstall()]
         return steps.contains { $0 != 0 } ? 1 : 0
     }
 

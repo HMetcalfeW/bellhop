@@ -30,7 +30,12 @@ import Testing
                                      taskUsage: tempTaskUsage(), phoneNotifications: phoneNotifications)
             self.c = c
             let (runs, completions, quits) = (runs, completions, quits)
-            c.runHooks = { cmd, done in runs.value.append(cmd); completions.value.append(done) }
+            // Antigravity's status is answered at once, so Claude's runs and completions keep their order.
+            c.runHooks = { cmd, done in
+                if cmd == "agy-status" { done(1, ""); return }
+                runs.value.append(cmd)
+                completions.value.append(done)
+            }
             c.general = fakeGeneralControls()
             c.quitApp = { quits.value += 1 }
             c.openExternal = { _ in }
@@ -113,7 +118,7 @@ import Testing
     func changingHooksResetsOnlyItsHarnessUnlessAnEventArrivedOrTheCommandFailed(
         agent: HookAgent, command: HookCommand
     ) throws {
-        let sibling: HookAgent = agent == .claude ? .codex : .claude
+        let siblings = Set(HookAgent.allCases).subtracting([agent])
         for outcome in HookConfigurationOutcome.allCases {
             let rig = Rig(holdCodex: true)
             func deliver(_ harness: HookAgent, at ts: Double) {
@@ -126,7 +131,7 @@ import Testing
             if outcome == .eventDuringUpdate { deliver(agent, at: 2) }
 
             switch agent {
-            case .claude:
+            case .claude, .agy:
                 let finish = try #require(rig.completions.value.first)
                 finish(outcome == .failure ? 1 : 0, "")
             case .codex:
@@ -134,7 +139,7 @@ import Testing
                 finish(outcome == .failure ? 5 : 0, "")
             }
 
-            let expected: Set<HookAgent> = outcome == .success ? [sibling] : [agent, sibling]
+            let expected: Set<HookAgent> = outcome == .success ? siblings : siblings.union([agent])
             #expect(rig.c.store.liveHookAgents == expected, "\(outcome)")
         }
     }
@@ -233,6 +238,33 @@ import Testing
         func load() throws -> Data? { saved }
         func save(_ data: Data) throws { saved = data }
         func delete() throws { saved = nil }
+    }
+
+    @Test(arguments: HookAgent.allCases)
+    func theTurnOffQuestionIgnoresAClickAimedAtWhatWasThereBefore(agent: HookAgent) throws {
+        let rig = Rig()
+        let clock = Box<TimeInterval>(1000)
+        rig.c.uptime = { clock.value }
+        rig.c.perform(.settings(.open))
+        rig.c.perform(.settings(.openPage(.hooks)))
+        let model = try #require(rig.c.settingsModel)
+        model.updateSystem {
+            $0.claude = .installed(count: 13, total: 13)
+            $0.codex = .active
+            $0.agy = .installed
+        }
+        clock.value += Motion.rowClickGuard * 4  // the page itself is old enough, only the question is new
+        rig.c.perform(.settings(.toggleHook(agent)))
+        #expect(model.confirmingHookOff == agent)
+
+        let confirm = IslandTarget.settings(.confirmHookOff(agent))
+        func click(_ timestamp: TimeInterval) -> ClickAction {
+            InteractionPolicy.click(ClickInput(shown: .expanded, target: confirm, clickCount: 1, sinceOpen: 5,
+                                               sinceSettingsChange: rig.c.settingsChangeSince(timestamp, for: confirm)))
+        }
+        #expect(click(clock.value - 0.01) == .none)
+        #expect(click(clock.value + Motion.rowClickGuard / 2) == .none)
+        #expect(click(clock.value + Motion.rowClickGuard + 0.01) == .perform(confirm))
     }
 
     @Test func doubleClickOnTheRootsAboutRowQuits() throws {

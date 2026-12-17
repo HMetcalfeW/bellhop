@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end test of bellhop-hook: envelope, spool, socket, never-fail, install/uninstall,
-# and the phone-approval waiter (await, codex-await) with its approve-install/-uninstall.
+# and the phone-approval waiter (await, codex-await) with its approve-install/-uninstall,
+# and Antigravity's hook mode and named-hook installer (agy, agy-install/-uninstall/-status).
 # Everything runs against a throwaway BELLHOP_HOME (and CODEX_HOME). The real ~/.claude,
-# ~/.codex and ~/Library/Application Support/Bellhop are never touched.
+# ~/.codex, ~/.gemini and ~/Library/Application Support/Bellhop are never touched.
 #   scripts/test-hook.sh [path/to/bellhop-hook]
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit
@@ -13,7 +14,7 @@ HOOK="$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")"
 # Unix socket paths max out near 104 bytes, so keep this short (not $TMPDIR).
 T="$(mktemp -d /tmp/bh.XXXXXX)"
 export BELLHOP_HOME="$T"
-unset BELLHOP_PID BELLHOP_DEMO CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
+unset BELLHOP_PID BELLHOP_DEMO BELLHOP_CLASSIFIER CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
 SUPPORT="$T/Library/Application Support/Bellhop"
 SOCK="$SUPPORT/bellhop.sock"
 SPOOL="$SUPPORT/sessions"
@@ -72,10 +73,13 @@ start_listener
 PAYLOAD=$(python3 -I -c '
 import json
 big="y"*5000
+# 5,000 characters: the first 1,500 carry HEAD-MARK, the 1,000 that must be dropped MIDDLE-MARK, the last 2,500 TAIL-MARK.
+message="HEAD-MARK"+"h"*1491+"MIDDLE-MARK"+"m"*989+"t"*2491+"TAIL-MARK"
+assert len(message)==5000
 print(json.dumps({"session_id":"sess-1","hook_event_name":"PostToolUse","cwd":"/tmp/p",
  "tool_name":"Bash","tool_input":{"command":big,"nested":{"a":{"b":{"c":{"d":{"e":"deep"}}}}},"list":list(range(50))},
  "tool_response":{"stdout":"HUGE"*1000},
- "last_assistant_message":big,"prompt":"short"}))')
+ "last_assistant_message":message,"prompt":"short"}))')
 out="$(BELLHOP_PID=4242 TERM_PROGRAM=TestTerm BELLHOP_TEST_UNLISTED=fixture \
   "$HOOK" <<<"$PAYLOAD" 2>"$T/stderr")"; rc=$?
 wait_lines 1 || bad "envelope received"
@@ -85,6 +89,7 @@ check "stderr empty" test ! -s "$T/stderr"
 check "envelope: v/agent" test "$(q 1 "d['v'],d['agent']")" = "1 claude"
 check "envelope: pid (BELLHOP_PID override)" test "$(q 1 "d['pid']")" = "4242"
 check "envelope: pid override alone is not synthetic" test "$(q 1 "'synthetic' in d")" = "False"
+check "envelope: no classifier flag by default" test "$(q 1 "'classifier' in d")" = "False"
 check "envelope: tty key present" test "$(q 1 "'tty' in d")" = "True"
 check "envelope: ts is recent" python3 -I -c "import json,time;d=json.loads(open('$OUT').read().splitlines()[0]);assert abs(time.time()-d['ts'])<30"
 check "envelope: env forwarded" test "$(q 1 "d['env'].get('TERM_PROGRAM')")" = "TestTerm"
@@ -95,7 +100,11 @@ check "envelope: event preserved" test "$(q 1 "d['event']['session_id'],d['event
 check "tool_response stripped" test "$(q 1 "'tool_response' in d['event']")" = "False"
 check "no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
 check "tool_input string clipped to 1500 + ellipsis" test "$(q 1 "len(d['event']['tool_input']['command'])")" = "1501"
-check "last_assistant_message clipped to 4000 + ellipsis" test "$(q 1 "len(d['event']['last_assistant_message'])")" = "4001"
+check "last_assistant_message over 4000 keeps head + join + tail (4003 characters)" test "$(q 1 "len(d['event']['last_assistant_message'])")" = "4003"
+check "last_assistant_message: the join sits at offset 1500" test "$(q 1 "d['event']['last_assistant_message'][1500:1503] == ' … '")" = "True"
+check "last_assistant_message: first 1500 and last 2500 kept, middle gone" test "$(q 1 "d['event']['last_assistant_message'] == 'HEAD-MARK'+'h'*1491+' … '+'t'*2491+'TAIL-MARK'")" = "True"
+check "last_assistant_message: head and tail markers kept" test "$(q 1 "'HEAD-MARK' in d['event']['last_assistant_message'] and 'TAIL-MARK' in d['event']['last_assistant_message']")" = "True"
+check "last_assistant_message: middle marker gone" test "$(q 1 "'MIDDLE-MARK' in d['event']['last_assistant_message']")" = "False"
 check "short fields untouched" test "$(q 1 "d['event']['prompt']")" = "short"
 check "tool_input list capped at 20" test "$(q 1 "len(d['event']['tool_input']['list'])")" = "20"
 check "tool_input depth capped" test "$(q 1 "d['event']['tool_input']['nested']['a']['b']['c']['d']")" = "…"
@@ -110,6 +119,7 @@ check "SessionEnd still forwarded" test "$(q 2 "d['event']['hook_event_name']")"
 BELLHOP_DEMO=1 "$HOOK" <<<'{"session_id":"demo","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 3
 check "demo events are marked synthetic" test "$(q 3 "d.get('synthetic')")" = "True"
+check "demo events are not marked as classifier runs" test "$(q 3 "'classifier' in d")" = "False"
 # The start time lets Bellhop tell a reused pid from the session's own process (SessionEnd: nothing is spooled).
 BELLHOP_PID=$$ "$HOOK" <<<'{"session_id":"started","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 4
@@ -121,6 +131,38 @@ print(time.mktime(time.strptime(out, '%a %b %d %H:%M:%S %Y')))
 BELLHOP_PID=2147483000 "$HOOK" <<<'{"session_id":"nopid","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 5
 check "envelope: no pid_started for a pid that does not exist" test "$(q 5 "'pid_started' in d")" = "False"
+
+echo "== long fields"
+# Only the final message keeps its end; a prompt, a message and an error are still cut at 4000 + ellipsis.
+for n in 3000 4000 4001; do
+  python3 -I -c "
+import json
+print(json.dumps({'session_id':'len-$n','hook_event_name':'Stop','last_assistant_message':'a'*1000+'b'*($n-2000)+'c'*1000}))" | "$HOOK" >/dev/null
+done
+wait_lines 8
+check "last_assistant_message of 3000 characters is untouched" test "$(q 6 "d['event']['last_assistant_message'] == 'a'*1000+'b'*1000+'c'*1000")" = "True"
+check "last_assistant_message of exactly 4000 characters is untouched" test "$(q 7 "d['event']['last_assistant_message'] == 'a'*1000+'b'*2000+'c'*1000")" = "True"
+check "last_assistant_message of 4001 characters is cut to head + join + tail" test "$(q 8 "d['event']['last_assistant_message'] == 'a'*1000+'b'*500+' … '+'b'*1500+'c'*1000")" = "True"
+python3 -I -c "
+import json
+print(json.dumps({'session_id':'others','hook_event_name':'UserPromptSubmit','prompt':'p'*5000,'message':'m'*5000,'error':'e'*5000}))" | "$HOOK" >/dev/null
+wait_lines 9
+check "prompt, message and error are cut to 4000 + ellipsis" test "$(q 9 "[len(d['event'][k]) for k in ('prompt','message','error')]")" = "[4001, 4001, 4001]"
+check "prompt, message and error keep their start and have no join" test "$(q 9 "[d['event'][k] == c*4000+'…' for k, c in (('prompt','p'),('message','m'),('error','e'))]")" = "[True, True, True]"
+
+echo "== classifier flag"
+BELLHOP_CLASSIFIER=1 "$HOOK" <<<'{"session_id":"cls-on","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 10
+check "BELLHOP_CLASSIFIER=1 marks the envelope" test "$(q 10 "d.get('classifier')")" = "True"
+BELLHOP_CLASSIFIER=0 "$HOOK" <<<'{"session_id":"cls-zero","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 11
+check "BELLHOP_CLASSIFIER=0 does not mark it" test "$(q 11 "'classifier' in d")" = "False"
+"$HOOK" <<<'{"session_id":"cls-unset","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 12
+check "no BELLHOP_CLASSIFIER does not mark it" test "$(q 12 "'classifier' in d")" = "False"
+check "the classifier flag is not the demo flag" test "$(q 10 "'synthetic' in d")" = "False"
+# The sessions above are not what the spool checks below look at.
+rm -f "$SPOOL"/len-*.json "$SPOOL"/others.json "$SPOOL"/cls-*.json
 "$HOOK" <<<'{"session_id":"../evil","hook_event_name":"Stop"}' >/dev/null
 check "unsafe session id is not spooled" bash -c "[ ! -e '$SUPPORT/evil.json' ] && [ ! -e '$T/Library/Application Support/evil.json' ] && [ -z \"\$(ls '$SPOOL')\" ]"
 "$HOOK" <<<'{"hook_event_name":"Stop"}' >/dev/null
@@ -170,6 +212,87 @@ out="$("$HOOK" codex <<<'{"session_id":"cx-nolisten","hook_event_name":"Stop"}' 
 check "codex argv, no listener: exit 0 and silent" test $rc -eq 0 -a -z "$out"
 rm -rf "${SPOOL:?}"
 
+echo "== agy hook mode"
+# Antigravity reads stdout as JSON: `{}` only for the events it documents as non-deciding; PreToolUse
+# and any name Bellhop does not know print nothing (an empty reply fails open, while `{}` on a
+# decision-bearing event counts as an allow).
+start_listener
+"$HOOK" agy <<<'{"conversationId":"ag-1","hookEventName":"SessionStart","cwd":"/tmp/p","modelName":"auto","transcriptPath":"/tmp/secret.jsonl"}' >"$T/ag.out" 2>"$T/ag.err"; rc=$?
+wait_lines 1 || bad "agy envelope received"
+check "agy argv: exit 0, stdout exactly {} and a newline, stderr empty" bash -c "[ $rc -eq 0 ] && [ \"\$(od -An -c '$T/ag.out' | tr -d ' ')\" = '{}\\n' ] && [ ! -s '$T/ag.err' ]"
+check "agy argv: agent is agy" test "$(q 1 "d['agent']")" = "agy"
+check "agy argv: the canonical event, conversationId as session_id" test "$(q 1 "d['event']['session_id'],d['event']['hook_event_name'],d['event']['source'],d['event']['cwd'],d['event']['model']")" = "ag-1 SessionStart startup /tmp/p auto"
+check "agy argv: native-only fields are not forwarded" bash -c "! grep -q 'secret.jsonl' '$OUT' && ! grep -q conversationId '$OUT'"
+check "agy argv: spool written under the conversationId, saying agy" test "$(python3 -I -c "import json;d=json.load(open('$SPOOL/ag-1.json'));print(d['agent'], d['event']['hook_event_name'])")" = "agy SessionStart"
+
+AGPAYLOAD=$(python3 -I -c '
+import json
+print(json.dumps({"conversationId":"ag-2","hookEventName":"PreToolUse","cwd":"/tmp/p",
+ "toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"y"*5000}},
+ "stepIdx":19,"toolOutput":"HUGE"*1000}))')
+"$HOOK" agy <<<"$AGPAYLOAD" >"$T/ag.out" 2>"$T/ag.err"; rc=$?
+wait_lines 2 || bad "agy PreToolUse envelope received"
+check "agy PreToolUse: exit 0, stdout and stderr empty" test $rc -eq 0 -a ! -s "$T/ag.out" -a ! -s "$T/ag.err"
+check "agy PreToolUse: run_command is Bash with its command clipped to 1500 + ellipsis" test "$(q 2 "d['event']['tool_name'], d['event']['tool_use_id'], len(d['event']['tool_input']['command'])")" = "Bash toolu_01 1501"
+check "agy PreToolUse: no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
+
+# For the agy argument only the non-deciding events print `{}`; Claude and Codex are silent for every event.
+for ev in PostToolUse PreInvocation PostInvocation Stop SessionStart; do
+  out="$("$HOOK" agy <<<"{\"conversationId\":\"ag-3\",\"hookEventName\":\"$ev\"}" 2>&1)"
+  check "agy $ev: stdout is exactly {}" test "$out" = "{}"
+done
+for ev in Notification SubagentStop PreCompact stop; do
+  out="$("$HOOK" agy <<<"{\"conversationId\":\"ag-3\",\"hookEventName\":\"$ev\"}" 2>&1)"
+  check "agy unknown event $ev: silent" test -z "$out"
+done
+out="$("$HOOK" agy <<<'{"conversationId":"ag-3"}' 2>&1)"
+check "agy with no event name: silent" test -z "$out"
+out="$("$HOOK" <<<'{"session_id":"cl-3","hook_event_name":"PreToolUse","tool_name":"Bash"}' 2>&1)"
+check "claude PreToolUse: silent" test -z "$out"
+out="$("$HOOK" codex <<<'{"session_id":"cx-3","hook_event_name":"PreToolUse","tool_name":"Bash"}' 2>&1)"
+check "codex PreToolUse: silent" test -z "$out"
+out="$("$HOOK" codex <<<'{"session_id":"cx-3","hook_event_name":"SessionStart"}' 2>&1)"
+check "codex SessionStart: silent" test -z "$out"
+stop_listener
+
+start_listener
+rm -rf "${SPOOL:?}"
+# Each case is "<expected stdout>|<payload>"; an unknown event name is dropped and gets no reply.
+for item in '{}|{"conversationId":"ag-drop","hookEventName":"PreInvocation","invocationNum":1}' \
+            '{}|{"conversationId":"ag-drop","hookEventName":"PostInvocation","invocationNum":1}' \
+            '{}|{"conversationId":"ag-drop","rootConversationId":"ag-parent","hookEventName":"SessionStart"}' \
+            '|{"conversationId":"ag-drop","hookEventName":"Notification"}' \
+            '{}|{"conversationId":"ag-drop","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false}' \
+            '{}|{"hookEventName":"Stop"}'; do
+  want="${item%%|*}"; ev="${item#*|}"
+  out="$("$HOOK" agy <<<"$ev" 2>"$T/ag.err")"; rc=$?
+  check "agy dropped event: $(printf '%s' "$ev" | cut -c1-70): stdout '$want', exit 0, stderr empty" test $rc -eq 0 -a "$out" = "$want" -a ! -s "$T/ag.err"
+done
+"$HOOK" agy <<<'{"conversationId":"ag-next","hookEventName":"Stop","terminationReason":"USER_CANCELED"}' >/dev/null
+wait_lines 1 || bad "agy event after the dropped ones received"
+check "agy dropped events: nothing was sent (the next event is the first line)" test "$(q 1 "d['event']['session_id'],d['event']['hook_event_name']")" = "ag-next Interrupt"
+check "agy dropped events: no spool file for them" test ! -e "$SPOOL/ag-drop.json" -a "$(ls "$SPOOL")" = "ag-next.json"
+# A Stop that is fully idle is the real end of work: it is sent and spooled.
+"$HOOK" agy <<<'{"conversationId":"ag-idle","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true}' >"$T/ag.out" 2>"$T/ag.err"; rc=$?
+wait_lines 2 || bad "agy fully idle Stop received"
+check "agy fully idle Stop: exit 0, {} printed, stderr empty" test $rc -eq 0 -a "$(cat "$T/ag.out")" = "{}" -a ! -s "$T/ag.err"
+check "agy fully idle Stop: sent as a Stop and spooled" test "$(q 2 "d['event']['session_id'],d['event']['hook_event_name']")" = "ag-idle Stop" -a -f "$SPOOL/ag-idle.json"
+stop_listener
+for case in "invalid JSON" "empty stdin" "JSON array"; do
+  case "$case" in
+    "invalid JSON") input='this is {not json' ;;
+    "empty stdin")  input='' ;;
+    "JSON array")   input='[1,2,3]' ;;
+  esac
+  out="$(printf '%s' "$input" | "$HOOK" agy 2>&1)"; rc=$?
+  check "agy argv, $case: exit 0 and silent" test $rc -eq 0 -a -z "$out"
+done
+rm -rf "${SPOOL:?}"
+out="$("$HOOK" agy <<<'{"conversationId":"ag-nolisten","hookEventName":"Stop"}' 2>&1)"; rc=$?
+check "agy argv, no listener: exit 0, {} printed" test $rc -eq 0 -a "$out" = "{}"
+check "agy argv, no listener: still spooled" test -f "$SPOOL/ag-nolisten.json"
+rm -rf "${SPOOL:?}"
+
 echo "== never fails"
 for case in "invalid JSON" "empty stdin" "JSON array" "truncated JSON"; do
   case "$case" in
@@ -210,6 +333,13 @@ stop_listener
 avg=$(timeit)
 echo "  note: average ${avg}ms per invocation with no listener"
 check "avg under 50ms without listener" test "$avg" -lt 50
+AGSMALL='{"conversationId":"speed","hookEventName":"PostToolUse","toolCall":{"id":"t","name":"run_command","args":{"CommandLine":"ls"}}}'
+"$HOOK" agy <<<"$AGSMALL" >/dev/null
+s=$(now_ms)
+for _ in $(seq $N); do "$HOOK" agy <<<"$AGSMALL" >/dev/null; done
+e=$(now_ms); avg=$(( (e - s) / N ))
+echo "  note: average ${avg}ms per agy invocation with no listener"
+check "agy avg under 50ms" test "$avg" -lt 50
 rm -rf "${SPOOL:?}"
 
 echo "== install / status / uninstall"
@@ -3302,6 +3432,204 @@ rm -f "$HJ" "$REAL/hooks.json"; ln -s "$REAL/new/hooks.json" "$HJ"  # dangling
 "$HOOK" codex-install >/dev/null 2>&1
 check "symlink: a dangling link is filled in, not replaced" test -L "$HJ" -a "$(cmpj count "$REAL/new/hooks.json")" = "$COUNT"
 rm -rf "${CX:?}" "${CLAUDE:?}" "${REAL:?}"
+
+echo "== agy install / status / uninstall"
+# Bellhop owns one named hook, "bellhop", in ~/.gemini/config/hooks.json; PreToolUse is never registered.
+AG="$T/.gemini"; AGJ="$AG/config/hooks.json"
+agbackups() { ls "$AGJ".bellhop-backup-* 2>/dev/null | wc -l | tr -d ' '; }
+rm -rf "$AG"
+cat > "$T/agy.py" <<'PY'
+import json, sys
+mode, path = sys.argv[1], sys.argv[2]
+d = json.load(open(path))
+if mode == "shape":
+    b = d["bellhop"]
+    assert set(b) == {"SessionStart", "PreInvocation", "Stop", "PostToolUse"}, sorted(b)
+    for flat in ("SessionStart", "PreInvocation", "Stop"):
+        assert len(b[flat]) == 1 and set(b[flat][0]) == {"type", "command", "timeout"}, b[flat]
+    group = b["PostToolUse"]
+    assert len(group) == 1 and group[0]["matcher"] == "*" and len(group[0]["hooks"]) == 1, group
+    handlers = [b[e][0] for e in ("SessionStart", "PreInvocation", "Stop")] + group[0]["hooks"]
+    for h in handlers:
+        assert h["type"] == "command" and h["timeout"] == 5, h
+        c = h["command"]; p = c.split("'")[1]
+        assert p.startswith("/") and p.endswith("/bellhop-hook"), c
+        assert c == "[ ! -x '%s' ] || exec '%s' agy" % (p, p), c
+    assert len({h["command"] for h in handlers}) == 1
+elif mode == "without":
+    d.pop("bellhop", None)
+    print(json.dumps(d, sort_keys=True))
+elif mode == "get":
+    print(json.dumps(d.get(sys.argv[3]), sort_keys=True))
+PY
+agshape() { python3 -I "$T/agy.py" shape "$AGJ"; }
+agother() { python3 -I "$T/agy.py" without "$1"; }
+
+"$HOOK" agy-status >"$T/o" 2>&1; rc=$?
+check "agy status before install: exit 1" test $rc -eq 1
+"$HOOK" agy-uninstall >"$T/o" 2>&1; rc=$?
+check "agy uninstall when absent: exit 0, says so" bash -c "[ $rc -eq 0 ] && grep -q 'No Bellhop hooks in' '$T/o'"
+check "agy uninstall when absent: creates nothing" test ! -e "$AG"
+
+"$HOOK" agy-install >"$T/o" 2>&1; rc=$?
+check "agy install into no file: exit 0" test $rc -eq 0
+check "agy install creates ~/.gemini/config/hooks.json" test -f "$AGJ"
+check "agy install on a missing file makes no backup" test "$(agbackups)" = "0"
+check "agy install: the named hook is exactly SessionStart, PreInvocation, Stop and PostToolUse (matcher *), guarded, timeout 5" agshape
+check "agy install: PreToolUse and PostInvocation are never registered" bash -c "! grep -q 'PreToolUse' '$AGJ' && ! grep -q 'PostInvocation' '$AGJ'"
+"$HOOK" agy-status >"$T/o" 2>&1; rc=$?
+check "agy status after install: exit 0" test $rc -eq 0
+cp "$AGJ" "$T/ag-after1.json"
+"$HOOK" agy-install >/dev/null 2>&1; rc=$?
+check "agy second install: exit 0, no bytes changed, no backup" bash -c "[ $rc -eq 0 ] && [ \"\$(ls '$AGJ'.bellhop-backup-* 2>/dev/null | wc -l | tr -d ' ')\" = 0 ] && cmp -s '$AGJ' '$T/ag-after1.json'"
+"$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+check "agy uninstall: exit 0, leaves an empty object, backed up" test $rc -eq 0 -a "$(cat "$AGJ" | tr -d ' \n')" = "{}" -a "$(agbackups)" = "1"
+"$HOOK" agy-status >/dev/null 2>&1; rc=$?
+check "agy status after uninstall: exit 1" test $rc -eq 1
+
+# A file with the user's hooks and another key: they come through install and uninstall exactly.
+rm -rf "$AG"; mkdir -p "$AG/config"
+cat > "$AGJ" <<'JSON'
+{
+  "safety-gate": {"enabled": false, "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "./scripts/safety-check.sh"}]}]},
+  "reminder": {"PreInvocation": [{"type": "command", "command": "./scripts/reminder.sh"}]},
+  "lint": {"Stop": [{"type": "command", "command": "echo stop", "timeout": 3}]},
+  "note": {"anything": [1, 2, 3]}
+}
+JSON
+cp "$AGJ" "$T/ag-seed.json"
+"$HOOK" agy-install >/dev/null 2>&1; rc=$?
+check "agy install over user hooks: exit 0, the named hook is canonical" bash -c "[ $rc -eq 0 ] && python3 -I '$T/agy.py' shape '$AGJ'"
+check "agy install: the user's hooks and keys are unchanged" test "$(agother "$AGJ")" = "$(agother "$T/ag-seed.json")"
+check "agy install: one backup, byte-identical to the seed" bash -c "[ \"\$(ls '$AGJ'.bellhop-backup-* | wc -l | tr -d ' ')\" = 1 ] && cmp -s '$T/ag-seed.json' \"\$(ls '$AGJ'.bellhop-backup-*)\""
+cp "$AGJ" "$T/ag-after1.json"
+"$HOOK" agy-install >/dev/null 2>&1
+check "agy repeat install: no bytes changed and no new backup" bash -c "[ \"\$(ls '$AGJ'.bellhop-backup-* | wc -l | tr -d ' ')\" = 1 ] && cmp -s '$AGJ' '$T/ag-after1.json'"
+"$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+check "agy uninstall: exit 0, only Bellhop's named hook is gone, every other key as it was" bash -c "[ $rc -eq 0 ] && python3 -I -c \"
+import json;assert json.load(open('$AGJ'))==json.load(open('$T/ag-seed.json'))\""
+check "agy uninstall: backed up first" test "$(agbackups)" = "2"
+"$HOOK" agy-uninstall >"$T/o" 2>&1; rc=$?
+check "agy uninstall again: exit 0, no new backup" test $rc -eq 0 -a "$(agbackups)" = "2"
+
+# Status 2 (installed but different) and repair. Repair rewrites the whole named hook.
+"$HOOK" agy-install >/dev/null 2>&1
+mutate() { python3 -I - "$AGJ" "$1" <<'PY'
+import json, sys
+path, what = sys.argv[1], sys.argv[2]
+d = json.load(open(path)); b = d["bellhop"]
+handler = b["Stop"][0]
+if what == "pretooluse": b["PreToolUse"] = [{"matcher": "*", "hooks": [dict(handler)]}]
+elif what == "disabled": b["enabled"] = False
+elif what == "missing-event": del b["Stop"]
+elif what == "other-path":
+    p = "/old/Bellhop.app/Contents/MacOS/bellhop-hook"
+    for e in ("SessionStart", "PreInvocation", "Stop"): b[e][0]["command"] = "[ ! -x '%s' ] || exec '%s' agy" % (p, p)
+    b["PostToolUse"][0]["hooks"][0]["command"] = b["Stop"][0]["command"]
+elif what == "timeout": b["Stop"][0]["timeout"] = 30
+json.dump(d, open(path, "w"))
+PY
+}
+for what in pretooluse disabled missing-event other-path timeout; do
+  "$HOOK" agy-install >/dev/null 2>&1
+  mutate "$what"
+  "$HOOK" agy-status >"$T/o" 2>&1; rc=$?
+  check "agy status, $what: exit 2 (needs repair)" test $rc -eq 2
+  "$HOOK" agy-install >/dev/null 2>&1; rc=$?
+  check "agy install repairs $what: exit 0, canonical again, status 0" bash -c "[ $rc -eq 0 ] && python3 -I '$T/agy.py' shape '$AGJ' && '$HOOK' agy-status >/dev/null"
+done
+"$HOOK" agy-install >/dev/null 2>&1
+mutate pretooluse
+"$HOOK" agy-install >/dev/null 2>&1
+check "agy install removes a PreToolUse that Bellhop's named hook had registered (the user's own stays)" bash -c "! python3 -I '$T/agy.py' get '$AGJ' bellhop | grep -q PreToolUse && python3 -I '$T/agy.py' get '$AGJ' safety-gate | grep -q safety-check"
+mutate other-path
+"$HOOK" agy-uninstall >/dev/null 2>&1
+check "agy uninstall removes Bellhop's named hook from another app path too" test "$(python3 -I "$T/agy.py" get "$AGJ" bellhop)" = "null"
+
+# A "bellhop" that is not ours: refused, kept, and never reported or removed as ours.
+SEEDS=(
+  '{"bellhop":{"Stop":[{"type":"command","command":"echo mine"}]},"keep":1}'
+  '{"bellhop":"mine"}'
+  '{"bellhop":{}}'
+  '{"bellhop":{"Stop":[{"type":"command","command":"echo mine && '"'$HOOK'"' agy"}]}}'
+)
+n=0
+for seed in "${SEEDS[@]}"; do
+  n=$((n+1)); rm -rf "$AG"; mkdir -p "$AG/config"; printf '%s' "$seed" > "$AGJ"; cp "$AGJ" "$T/ag-taken.json"
+  "$HOOK" agy-install >"$T/o" 2>&1; rc=$?
+  check "agy name taken ($n): install exits 5, says it is not Bellhop's, file untouched, no backup" bash -c "[ $rc -eq 5 ] && grep -q \"not Bellhop's\" '$T/o' && cmp -s '$AGJ' '$T/ag-taken.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
+  "$HOOK" agy-status >/dev/null 2>&1; rc=$?
+  check "agy name taken ($n): status 1" test $rc -eq 1
+  "$HOOK" agy-uninstall >"$T/o" 2>&1; rc=$?
+  check "agy name taken ($n): uninstall exits 0, file untouched" bash -c "[ $rc -eq 0 ] && grep -q 'No Bellhop hooks in' '$T/o' && cmp -s '$AGJ' '$T/ag-taken.json'"
+done
+# One of ours beside one that is not is not ours either.
+rm -rf "$AG"; "$HOOK" agy-install >/dev/null 2>&1
+python3 -I - "$AGJ" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); d["bellhop"]["Stop"].append({"type": "command", "command": "echo mixed"})
+json.dump(d, open(sys.argv[1], "w"))
+PY
+cp "$AGJ" "$T/ag-taken.json"
+"$HOOK" agy-install >/dev/null 2>&1; rc=$?
+check "agy mixed handlers: install exits 5, file untouched" bash -c "[ $rc -eq 5 ] && cmp -s '$AGJ' '$T/ag-taken.json'"
+"$HOOK" agy-uninstall >/dev/null 2>&1
+check "agy mixed handlers: uninstall leaves the file as it was" cmp -s "$AGJ" "$T/ag-taken.json"
+
+# An unreadable file is reported and left alone.
+rm -rf "$AG"; mkdir -p "$AG/config"
+echo '{ this is not json' > "$AGJ"; cp "$AGJ" "$T/ag-broken.json"
+for cmd in agy-install agy-uninstall agy-status; do
+  "$HOOK" $cmd >"$T/o" 2>&1; rc=$?
+  check "agy unparseable: $cmd exits 5, says so, file untouched" bash -c "[ $rc -eq 5 ] && grep -q 'Could not parse' '$T/o' && cmp -s '$AGJ' '$T/ag-broken.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
+done
+echo '[1,2]' > "$AGJ"
+"$HOOK" agy-install >/dev/null 2>&1; rc=$?
+check "agy: a JSON array is not an object: install exits 5, file untouched" bash -c "[ $rc -eq 5 ] && [ \"\$(cat '$AGJ')\" = '[1,2]' ]"
+
+# The installed command is what agy runs through sh -c: it prints {} for SessionStart, nothing without the program.
+rm -rf "$AG"; "$HOOK" agy-install >/dev/null 2>&1
+CMD="$(python3 -I -c "import json;print(json.load(open('$AGJ'))['bellhop']['SessionStart'][0]['command'])")"
+out="$(sh -c "$CMD" <<<'{"conversationId":"ag-sh","hookEventName":"SessionStart"}' 2>&1)"; rc=$?
+check "agy installed command run by sh: exit 0 and {}" test $rc -eq 0 -a "$out" = "{}"
+GONE="$(python3 -I -c "import sys;c=sys.argv[1];print(c.replace(c.split(\"'\")[1], '/nonexistent/bellhop-hook'))" "$CMD")"
+out="$(sh -c "$GONE" <<<'{"conversationId":"ag-sh","hookEventName":"SessionStart"}' 2>&1)"; rc=$?
+check "agy installed command with the program gone: exit 0, silent" test $rc -eq 0 -a -z "$out"
+rm -rf "${SPOOL:?}"
+
+# uninstall-all takes Bellhop's named hook with the others, and only that.
+rm -rf "$AG" "$T/.claude" "$T/.codex"; mkdir -p "$AG/config"
+cp "$T/ag-seed.json" "$AGJ"
+"$HOOK" agy-install >/dev/null 2>&1
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all: exit 0, Bellhop's named hook gone, the user's content as it was" bash -c "[ $rc -eq 0 ] && python3 -I -c \"
+import json;assert json.load(open('$AGJ'))==json.load(open('$T/ag-seed.json'))\""
+check "agy uninstall-all: says what it removed" grep -q "Removed Bellhop hooks from $AGJ" "$T/o"
+"$HOOK" uninstall-all >/dev/null 2>&1; rc=$?
+check "agy uninstall-all twice: exit 0, no new backup" test $rc -eq 0 -a "$(agbackups)" = "2"
+cp "$AGJ" "$T/ag-ua.json"; echo '{ this is not json' > "$AGJ"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with an unreadable hooks.json: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && grep -q 'Could not parse' '$T/o' && [ \"\$(cat '$AGJ')\" = '{ this is not json' ]"
+rm -rf "$AG"
+"$HOOK" uninstall-all >/dev/null 2>&1; rc=$?
+check "agy uninstall-all on a clean home: exit 0, creates no ~/.gemini" test $rc -eq 0 -a ! -e "$AG"
+
+# A symlinked hooks.json keeps its link; the backup sits beside the target.
+REAL="$T/dotfiles"; mkdir -p "$REAL" "$AG/config"
+cp "$T/ag-seed.json" "$REAL/hooks.json"
+( cd "$AG/config" && ln -s ../../dotfiles/hooks.json hooks.json )
+"$HOOK" agy-install >/dev/null 2>&1; rc=$?
+check "agy symlink: install exits 0 and hooks.json is still a link to the same target" test $rc -eq 0 -a -L "$AGJ" -a "$(readlink "$AGJ")" = "../../dotfiles/hooks.json"
+check "agy symlink: the target got the named hook, the backup is of the target beside it" bash -c "python3 -I '$T/agy.py' shape '$REAL/hooks.json' && cmp -s '$T/ag-seed.json' \"\$(ls '$REAL'/hooks.json.bellhop-backup-* | head -1)\" && ! ls '$AG'/config/hooks.json.bellhop-backup-* >/dev/null 2>&1"
+"$HOOK" agy-uninstall >/dev/null 2>&1
+check "agy symlink: uninstall keeps the link and cleans the target" test -L "$AGJ" -a "$(python3 -I "$T/agy.py" get "$REAL/hooks.json" bellhop)" = "null"
+rm -rf "${AG:?}" "${REAL:?}"
+
+# homeDirectoryForCurrentUser ignores $HOME: only BELLHOP_HOME redirects, and a plain $HOME is never written.
+H2="$(mktemp -d /tmp/bh.XXXXXX)"
+HOME="$H2" BELLHOP_HOME="$H2/bh" "$HOOK" agy-install >/dev/null 2>&1
+check "agy install lands under BELLHOP_HOME, not \$HOME/.gemini" test -f "$H2/bh/.gemini/config/hooks.json" -a ! -e "$H2/.gemini"
+rm -rf "${H2:?}"
 
 echo "== codex trust (real bundled codex, sandboxed wrapper)"
 REAL_CODEX="$(ls -d "${BELLHOP_TEST_REAL_HOME:-$HOME}"/.vscode/extensions/openai.chatgpt-*/bin/*/codex 2>/dev/null | sort -V | tail -1)"

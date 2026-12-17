@@ -391,7 +391,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func theRootListsPhoneUnderSoundsAndTheHooksValueIsAStatus() {
-        let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
+        let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active, agy: .notInstalled)
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
         #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
@@ -409,7 +409,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.agents), .openPage(.hooks),
                                   .openPage(.smart), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
-        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
+        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy)], "no Repair, no Back")
         model.perform(.back)
         model.perform(.openPage(.general))
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
@@ -752,6 +752,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let runs = Box<[String]>([])
         let completions = Box<[(Int32, String) -> Void]>([])
         let codexRuns = Box<[[String]]>([])
+        /// Antigravity's commands, answered at once as "not installed" so Claude's own `runs` and
+        /// `completions` stay in the order these tests were written against.
+        let agyRuns = Box<[String]>([])
         let prefs = Prefs_()
         let opened = Box<[URL]>([])
         let quits = Box<Int>(0)
@@ -771,8 +774,13 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: codex, taskUsage: tempTaskUsage())
             controller = c
-            let (runs, completions, prefs, opened, quits) = (runs, completions, prefs, opened, quits)
+            let (runs, completions, prefs, opened, quits, agyRuns) = (runs, completions, prefs, opened, quits, agyRuns)
             c.runHooks = { command, completion in
+                if command.hasPrefix("agy-") {
+                    agyRuns.value.append(command)
+                    completion(1, "")
+                    return
+                }
                 runs.value.append(command)
                 completions.value.append(completion)
             }
@@ -824,6 +832,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.runs.value == ["status", "status"], "every time settings open")
         rig.go(.hooks)
         #expect(rig.runs.value.count == 2, "entering Hooks asks for nothing")
+        #expect(rig.agyRuns.value == ["agy-status", "agy-status"], "Antigravity is read with Claude, each time")
     }
 
     @Test func aPartialStatusReachesTheRootWithoutTheHooksPageEverOpening() {
@@ -920,7 +929,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.system.claude == .installed(count: 13, total: 13))
         #expect(rig.model.system.codex == .active)
         #expect(rig.model.system.claudeOutdated && rig.model.system.codexOutdated)
-        for agent in HookAgent.allCases {
+        for agent in [HookAgent.claude, .codex] {
             let row = SystemRows.hookRow(agent: agent, rig.model.systemState)
             #expect(row.status == "Update available: protects against a deleted Bellhop")
             #expect(row.level == .secondary && row.dot == nil, "quiet: no hue")
@@ -1541,6 +1550,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             return true
         }
         icons.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
+        // A cache miss would look the app up on this Mac, and `inject(nil)` is a miss. Every other
+        // row gets a grey stand-in so nothing is looked up; it adds no hue of its own.
+        let grey = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor(white: 0.5, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        for agent in HookAgent.allCases where agent != .claude {
+            icons.inject(AgentIcon.Found(image: grey, fullBleed: true), agent: agent.rawValue)
+        }
         let ui = IslandUI()
         ui.notch = notch
         ui.mode = .expanded
@@ -1558,7 +1577,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { !icon.insetBy(dx: -1, dy: -1).contains($0) }
         }
-        #expect(stray.isEmpty, "Codex has no icon installed and shows a glyph tile \(stray.prefix(3))")
+        #expect(stray.isEmpty, "only the provider icon carries hue \(stray.prefix(3))")
     }
 
     @Test func thePointerNeverLightsAHooksRowButTheKeyboardDoes() async throws {
