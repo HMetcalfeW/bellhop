@@ -14,7 +14,7 @@ private let prompt = #"{\#(common),"permission_mode":"default","hook_event_name"
 let claudeScenarioFixtures: [ScenarioFixture] = [
     ScenarioFixture(
         agent: .claude, scenario: .sessionStart, events: [start],
-        expect: ExpectedState(phase: .idle)),
+        expect: ExpectedState(phase: .idle, sessionStartEvent: 0)),
 
     ScenarioFixture(
         agent: .claude, scenario: .prompt, events: [start, prompt],

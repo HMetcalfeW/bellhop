@@ -74,22 +74,59 @@ import Testing
                 ["sessionStart", "prompt", "shell", "edit", "permissionRequest", "question", "subagent", "stop"])
     }
 
+    // The expected tables switch with no `default`, so adding a `Feature` stops this file compiling
+    // until the new case is declared for each agent here too.
+    private static func expectedClaude(_ feature: AgentDescriptor.Feature) -> AgentDescriptor.Support {
+        switch feature {
+        case .sessionStart: .native
+        case .prompt: .native
+        case .shell: .native
+        case .edit: .native
+        case .permissionRequest: .native
+        case .question: .native
+        case .subagent: .native
+        case .stop: .native
+        case .hookInstall: .native
+        case .phoneAlerts: .native
+        case .phoneApprovals: .native
+        case .launch: .native
+        case .resume: .native
+        case .harnessSettings: .native
+        }
+    }
+
+    private static func expectedCodex(_ feature: AgentDescriptor.Feature) -> AgentDescriptor.Support {
+        switch feature {
+        case .sessionStart: .native
+        case .prompt: .native
+        case .shell: .native
+        case .edit: .native
+        case .permissionRequest: .native
+        case .question: .unsupported("Codex sends no question event; Bellhop shows none")
+        case .subagent: .emulated("workers report the parent's session_id; Bellhop tells them apart by transcript path")
+        case .stop: .native
+        case .hookInstall: .native
+        case .phoneAlerts: .native
+        case .phoneApprovals: .native
+        case .launch: .native
+        case .resume: .native
+        case .harnessSettings: .native
+        }
+    }
+
     @Test(arguments: AgentDescriptor.Feature.allCases)
-    func claudeSupportsEveryFeatureNatively(feature: AgentDescriptor.Feature) {
-        #expect(AgentID.claude.support(feature) == .native)
+    func claudeSupportMatchesTheDeclaredTable(feature: AgentDescriptor.Feature) {
+        #expect(AgentID.claude.support(feature) == Self.expectedClaude(feature))
     }
 
     @Test(arguments: AgentDescriptor.Feature.allCases)
     func codexSupportMatchesTheDeclaredTable(feature: AgentDescriptor.Feature) {
-        switch feature {
-        case .question:
-            #expect(AgentID.codex.support(feature) == .unsupported("Codex sends no question event; Bellhop shows none"))
-        case .subagent:
-            #expect(AgentID.codex.support(feature) == .emulated(
-                "workers report the parent's session_id; Bellhop tells them apart by transcript path"))
-        default:
-            #expect(AgentID.codex.support(feature) == .native)
-        }
+        #expect(AgentID.codex.support(feature) == Self.expectedCodex(feature))
+    }
+
+    @Test(arguments: AgentDescriptor.Feature.allCases)
+    func anUnknownAgentSupportsNothing(feature: AgentDescriptor.Feature) {
+        #expect(AgentID(rawValue: "agy").support(feature) == .unsupported("unknown agent"))
     }
 
     @Test func availabilityIsTrueForNativeAndEmulatedOnly() {

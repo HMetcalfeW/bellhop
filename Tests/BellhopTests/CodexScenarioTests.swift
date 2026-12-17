@@ -22,7 +22,7 @@ private let patch = #"*** Begin Patch\n*** Update File: /Users/tester/work/proj/
 let codexScenarioFixtures: [ScenarioFixture] = [
     ScenarioFixture(
         agent: .codex, scenario: .sessionStart, events: [start],
-        expect: ExpectedState(phase: .idle)),
+        expect: ExpectedState(phase: .idle, sessionStartEvent: 0)),
 
     ScenarioFixture(
         agent: .codex, scenario: .prompt, events: [start, prompt],

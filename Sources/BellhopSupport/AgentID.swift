@@ -72,22 +72,34 @@ public struct AgentDescriptor: Equatable, Sendable {
     public static let claude = AgentDescriptor(
         id: .claude, name: "Claude Code", shortName: "Claude", processModel: .ownProcess,
         approvalTiming: DecisionWire.claude,
-        support: Dictionary(uniqueKeysWithValues: Feature.allCases.map { ($0, Support.native) }))
+        support: Dictionary(uniqueKeysWithValues: Feature.allCases.map { ($0, claudeSupport($0)) }))
 
     public static let codex = AgentDescriptor(
         id: .codex, name: "Codex", shortName: "Codex", processModel: .sharedHost,
         approvalTiming: DecisionWire.codex,
-        support: Dictionary(uniqueKeysWithValues: Feature.allCases.map { feature in
-            switch feature {
-            case .question:
-                (feature, Support.unsupported("Codex sends no question event; Bellhop shows none"))
-            case .subagent:
-                (feature, Support.emulated(
-                    "workers report the parent's session_id; Bellhop tells them apart by transcript path"))
-            default:
-                (feature, Support.native)
-            }
-        }))
+        support: Dictionary(uniqueKeysWithValues: Feature.allCases.map { ($0, codexSupport($0)) }))
+
+    // Each table lists every feature and has no `default`, so a new `Feature` does not compile
+    // until each agent says whether it supports it.
+    private static func claudeSupport(_ feature: Feature) -> Support {
+        switch feature {
+        case .sessionStart, .prompt, .shell, .edit, .permissionRequest, .question, .subagent, .stop,
+             .hookInstall, .phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings:
+            .native
+        }
+    }
+
+    private static func codexSupport(_ feature: Feature) -> Support {
+        switch feature {
+        case .sessionStart, .prompt, .shell, .edit, .permissionRequest, .stop,
+             .hookInstall, .phoneAlerts, .phoneApprovals, .launch, .resume, .harnessSettings:
+            .native
+        case .question:
+            .unsupported("Codex sends no question event; Bellhop shows none")
+        case .subagent:
+            .emulated("workers report the parent's session_id; Bellhop tells them apart by transcript path")
+        }
+    }
 
     public static let all: [AgentDescriptor] = [.claude, .codex]
 }

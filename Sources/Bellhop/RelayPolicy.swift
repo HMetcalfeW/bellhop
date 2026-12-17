@@ -256,7 +256,7 @@ struct ProjectPaths {
         return resolve(here) != expected
     }
 
-    /// `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex` and everything below them, whatever the project.
+    /// The `ProtectedPaths.homeLocations` and everything below them, whatever the project.
     private func inProtectedLocation(_ path: String) -> Bool {
         let lower = path.lowercased()
         return homes.contains { home in
@@ -284,6 +284,9 @@ struct ProjectPaths {
             if ProtectedPaths.contains(relative) { return .protected }
         }
         if [resolved, path].contains(where: inProtectedLocation) { return .protected }
+        // The project root can itself sit inside a protected directory (a session started in
+        // `.agents/skills/x`), which the checks below the root never see, so the whole path counts.
+        if [resolved, path].contains(where: ProtectedPaths.hasProtectedDirectory) { return .protected }
         return .ok(resolved)
     }
 }
@@ -303,8 +306,15 @@ enum ProtectedPaths {
     /// Directories of the home folder that no remote approval may touch.
     static let homeLocations = ["Library", ".ssh", ".claude", ".codex", ".gemini", ".agents"]
 
+    /// True when any component of an absolute `path` is a protected directory, whether it lies
+    /// above or below the project root.
+    static func hasProtectedDirectory(_ path: String) -> Bool {
+        path.split(separator: "/", omittingEmptySubsequences: true).contains { directories.contains($0.lowercased()) }
+    }
+
     /// True when a Grep `glob` names a protected directory or file, so a search cannot be aimed at
-    /// one by pattern. Substring-based on purpose: it errs towards refusing.
+    /// one by pattern. Search patterns are matched conservatively by substring on purpose, so
+    /// `src/x.agents` is refused as a glob although the same path is an eligible edit target.
     static func mentions(_ glob: String) -> Bool {
         guard let variants = expandBraces(glob.lowercased()) else { return true }
         return variants.contains { variant in

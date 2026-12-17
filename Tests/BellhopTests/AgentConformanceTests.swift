@@ -11,6 +11,10 @@ struct ExpectedState: Sendable {
     var tool: ToolActivity?
     var runningSubagents = 0
     var lastMessage: String?
+    /// Index of the event whose timestamp `lastSessionStartAt` must hold. Only a real `SessionStart`
+    /// sets it, so it tells that event apart from one the store does not know, which also leaves an
+    /// idle session. Nil leaves it unchecked.
+    var sessionStartEvent: Int?
 }
 
 /// One hook scenario for one agent: raw payloads as the agent writes them on stdin, in order.
@@ -58,16 +62,32 @@ enum ConformanceMatrix {
         var found: [String] = []
         for (index, event) in fixture.events.enumerated() {
             let label = "\(fixture.testDescription) event \(index)"
-            if event.range(of: #"/Users/(?!tester/)"#, options: .regularExpression) != nil {
+            // The raw text and every decoded string: JSON may write `/` as `\/` or a letter as `\u0068`.
+            let texts = [event] + decodedStrings(event)
+            if texts.contains(where: { $0.range(of: #"/Users/(?!tester/)"#, options: .regularExpression) != nil }) {
                 found.append("\(label): a home directory other than /Users/tester")
             }
-            // An address, not a bare @: a patch hunk header is `@@`.
-            if event.range(of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\."#, options: .regularExpression) != nil {
-                found.append("\(label): contains an email address")
+            // Any `@` is an address or a handle, except the `@@` that opens a unified-diff hunk.
+            if texts.contains(where: { $0.replacingOccurrences(of: "@@", with: "").contains("@") }) {
+                found.append("\(label): contains an address or handle")
             }
-            if Redactor.scrub(event).hits > 0 { found.append("\(label): the redactor flags it") }
+            if texts.contains(where: { Redactor.scrub($0).hits > 0 }) { found.append("\(label): the redactor flags it") }
         }
         return found
+    }
+
+    /// Every string value and key in a JSON payload, decoded; empty when it is not JSON.
+    private static func decodedStrings(_ json: String) -> [String] {
+        guard let value = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed) else { return [] }
+        func walk(_ node: Any) -> [String] {
+            switch node {
+            case let text as String: [text]
+            case let array as [Any]: array.flatMap(walk)
+            case let object as [String: Any]: object.flatMap { [$0.key] + walk($0.value) }
+            default: []
+            }
+        }
+        return walk(value)
     }
 
     /// Problems running a payload set through the store; empty when the final state matches.
@@ -86,11 +106,17 @@ enum ConformanceMatrix {
         check("tool", session.tool, fixture.expect.tool)
         check("running subagents", session.runningSubagentCount, fixture.expect.runningSubagents)
         check("last message", session.lastMessage, fixture.expect.lastMessage)
+        if let index = fixture.expect.sessionStartEvent {
+            check("last session start", session.lastSessionStartAt, ScenarioRunner.date(ofEvent: index))
+        }
         return found
     }
 }
 
 enum ScenarioRunner {
+    /// When the store is told event `index` happened.
+    static func date(ofEvent index: Int) -> Date { Date(timeIntervalSince1970: t0.timeIntervalSince1970 + Double(index + 1)) }
+
     /// Feeds the payloads, one second apart, through a fresh store the way the app's event server
     /// does. No pid, so no process checks; no title or details lookup, so nothing reads `~/.claude`
     /// or `~/.codex`. Nil when the payloads are not JSON objects or open no session.
@@ -103,7 +129,7 @@ enum ScenarioRunner {
             guard let event = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
             sessionID = event["session_id"] as? String ?? sessionID
             store.ingest(["v": 1, "agent": fixture.agent.rawValue, "event": event,
-                          "ts": t0.timeIntervalSince1970 + Double(index + 1)])
+                          "ts": date(ofEvent: index).timeIntervalSince1970])
         }
         return sessionID.flatMap { store.sessions[$0] }
     }
@@ -208,8 +234,13 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
     // MARK: The sanitization and state checks must fail on bad input.
 
     @Test(arguments: [
-        #"{"cwd":"/Users/hunter/proj"}"#,
+        #"{"cwd":"/Users/someone/proj"}"#,
+        #"{"cwd":"\/Users\/someone\/proj"}"#,
+        #"{"cwd":"\u002fUsers\u002fsomeone\u002fproj"}"#,
         #"{"cwd":"/Users/tester/proj","email":"someone@example.com"}"#,
+        #"{"cwd":"/Users/tester/proj","by":"name@host"}"#,
+        #"{"cwd":"/Users/tester/proj","by":"name\u0040host"}"#,
+        #"{"patch":"@@ -1 +1 @@\n-a\n+b@host"}"#,
         #"{"token":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}"#,
     ])
     func aUnsafePayloadIsReported(_ event: String) {
@@ -219,6 +250,23 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
     @Test func aSafePayloadIsNotReported() {
         let event = #"{"cwd":"/Users/tester/work/proj","session_id":"8f3a1c52-7b64-4e0d-9a21-5d6e0c7b1f90"}"#
         #expect(ConformanceMatrix.sanitizationProblems(stub("claude", .stop, events: [event])).isEmpty)
+    }
+
+    @Test func aHunkMarkerIsNotAnAddress() {
+        let event = #"{"cwd":"/Users/tester/proj","patch":"@@ -1 +1 @@\n-a\n+b"}"#
+        #expect(ConformanceMatrix.sanitizationProblems(stub("claude", .stop, events: [event])).isEmpty)
+    }
+
+    @Test func aMisspeltSessionStartDoesNotSatisfyTheSessionStartExpectation() {
+        let real = #"{"session_id":"s1","hook_event_name":"SessionStart","source":"startup"}"#
+        let misspelt = #"{"session_id":"s1","hook_event_name":"SessionStrat","source":"startup"}"#
+        let expect = ExpectedState(phase: .idle, sessionStartEvent: 0)
+        let good = ScenarioFixture(agent: .claude, scenario: .sessionStart, events: [real], expect: expect)
+        let bad = ScenarioFixture(agent: .claude, scenario: .sessionStart, events: [misspelt], expect: expect)
+        #expect(ConformanceMatrix.stateProblems(good).isEmpty)
+        let problems = ConformanceMatrix.stateProblems(bad)
+        #expect(problems.count == 1)
+        #expect(problems.first?.hasPrefix("claude sessionStart: last session start is") == true)
     }
 
     @Test func aStateThatDoesNotMatchTheExpectationIsReported() {

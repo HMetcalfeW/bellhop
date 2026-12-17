@@ -753,6 +753,83 @@ struct ApprovalPathTests {
         #expect(isEligible(edit(path)), "\(path)")
     }
 
+    @Test("search globs are matched by substring on purpose, so a name an edit may touch is still refused",
+          arguments: ["src/x.agents", "src/x.gemini", "**/x.agents/**", "x.gemini"])
+    func globsAreMatchedConservatively(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob, "path": "a.swift"])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("the same look-alike names are eligible edit targets", arguments: ["src/x.agents", "src/x.gemini"])
+    func lookAlikeEditsAreEligible(_ path: String) {
+        #expect(isEligible(edit(path)), "\(path)")
+    }
+
+    @Test("a session started inside a protected directory cannot edit, read or search there", arguments: [
+        "/Users/tester/work/proj/.agents/skills/example", "/Users/tester/work/proj/.agents",
+        "/Users/tester/work/proj/.gemini/sub", "/Users/tester/work/proj/.claude/x",
+        "/Users/tester/work/proj/.git/hooks", "/Users/tester/work/proj/.GIT/hooks",
+        "/Users/tester/work/.agents/proj", "/Users/tester/work/proj/.github/workflows",
+    ])
+    func protectedCwd(_ cwd: String) {
+        #expect(edit("SKILL.md", cwd: cwd) == .no(.protectedPath), "\(cwd)")
+        #expect(edit("\(cwd)/SKILL.md", cwd: cwd) == .no(.protectedPath), "\(cwd) absolute")
+        #expect(edit("sub/../SKILL.md", cwd: cwd) == .no(.protectedPath), "\(cwd) dotdot")
+        #expect(evaluate(request("Read", ["file_path": "SKILL.md"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Write", ["file_path": "SKILL.md", "content": "x"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Grep", ["pattern": "x"], cwd: cwd)) == .no(.protectedPath), "\(cwd) default path")
+        #expect(evaluate(request("Grep", ["pattern": "x", "path": "."], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Glob", ["pattern": "*.md"], cwd: cwd)) == .no(.protectedPath), "\(cwd) default path")
+        #expect(evaluate(request("Glob", ["pattern": "\(cwd)/*.md"], cwd: cwd)) == .no(.protectedPath), "\(cwd) absolute")
+        let patch = "*** Begin Patch\n*** Update File: SKILL.md\n*** End Patch"
+        #expect(evaluate(request("apply_patch", ["command": patch], cwd: cwd, agent: "codex")) == .no(.protectedPath), "\(cwd)")
+    }
+
+    @Test("a cwd that is a symlink into a protected directory is refused")
+    func cwdSymlinkIntoProtected() {
+        let links = ["/Users/tester/work/skills": "\(project)/.agents/skills"]
+        #expect(edit("SKILL.md", cwd: "/Users/tester/work/skills", links: links) == .no(.protectedPath))
+        #expect(edit("a/SKILL.md", cwd: "/Users/tester/work/skills", links: links) == .no(.protectedPath))
+    }
+
+    @Test("a link whose target has a protected component is refused, wherever the component sits")
+    func linkTargetWithProtectedComponent() {
+        #expect(edit("link/SKILL.md", links: ["\(project)/link": "\(project)/.gemini/skills"]) == .no(.protectedPath))
+        #expect(edit("link/x", links: ["\(project)/link": "\(project)/docs/.claude/deeper"]) == .no(.protectedPath))
+        #expect(edit("link", links: ["\(project)/link": "\(project)/.git"]) == .no(.protectedPath))
+    }
+
+    @Test("a cwd whose own name only resembles a protected directory stays eligible", arguments: [
+        "/Users/tester/work/agents/proj", "/Users/tester/work/gemini/proj", "/Users/tester/work/proj/agents",
+        "/Users/tester/work/x.agents/proj", "/Users/tester/work/proj/x.gemini", "/Users/tester/work/proj/claude/sub",
+        "/Users/tester/work/proj/git/hooks",
+    ])
+    func lookAlikeCwd(_ cwd: String) {
+        #expect(isEligible(edit("SKILL.md", cwd: cwd)), "\(cwd)")
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x"], cwd: cwd))), "\(cwd)")
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "*.md"], cwd: cwd))), "\(cwd)")
+    }
+
+    @Test("a cwd inside a protected directory on disk is refused after the real resolver runs")
+    func protectedCwdOnDisk() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let skills = base.appendingPathComponent("a/proj/.agents/skills/example")
+        let plain = base.appendingPathComponent("a/proj/docs")
+        try fm.createDirectory(at: skills, withIntermediateDirectories: true)
+        try fm.createDirectory(at: plain, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: base.appendingPathComponent("a/proj/via"), withDestinationURL: skills)
+        let fakeHome = base.appendingPathComponent("home").path
+        func check(cwd: String) -> Eligibility {
+            let req = request("Edit", ["file_path": "SKILL.md", "old_string": "a", "new_string": "b"], cwd: cwd)
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+        #expect(check(cwd: skills.path) == .no(.protectedPath))
+        #expect(check(cwd: base.appendingPathComponent("a/proj/via").path) == .no(.protectedPath))
+        #expect(isEligible(check(cwd: plain.path)))
+    }
+
     @Test("a project's agent skills are protected for edits, reads, searches and patches", arguments: [
         ".agents/skills/bellhop-grade-pr/SKILL.md", ".agents/skills", ".agents/skills/x/scripts/run.sh",
     ])

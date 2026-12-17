@@ -1,4 +1,4 @@
-# Bellhop: agent identity, capability descriptors, composite session keys, `.gemini`, conformance fixtures
+# Bellhop: agent identity, capability descriptors, protected agent config, conformance fixtures
 
 PR 1 of multi-agent support. Baseline: `origin/main` at `128cf2b`; line numbers below refer to it.
 Branch `refactor/agent-identity`. The playbook binds every builder: stage only, no files outside
@@ -30,13 +30,17 @@ sessions) build on this. Neither is designed here.
    reason, approval timing. Separate contracts (install targets, phone delivery, launch, harness
    settings) share the identity and opt in explicitly.
 3. One `SessionKey(agent, nativeID)` for every internal route and every piece of persisted
-   per-session state, with legacy reads of what today's build wrote.
-4. `.gemini` is a protected path for remote approval (and so for Smart Titles redaction).
+   per-session state, with legacy reads of what today's build wrote. Ships separately (WP4,
+   queue item `session-keys`); not in this PR.
+4. `.gemini`, `.agents` and `GEMINI.md` are protected paths for remote approval (and so for Smart
+   Titles redaction), including when the session's working directory is itself inside one.
 5. Claude and Codex fixtures per hook scenario, and a conformance test that fails when an
    (agent, scenario) pair has neither a fixture nor a declared gap.
 
-Intended runtime changes, and only these: item 4; and in the cross-agent same-id case, two rows
-instead of one shared row (item 3). Everything else keeps today's bytes, strings and snapshots.
+Intended runtime changes in this PR, and only these: item 4; resuming a history entry of an
+unknown agent refuses (`JumpIssue.resumeUnsupported`) instead of running `claude --resume`; an
+unknown agent gets no approval timing. With WP4 (later PR): two rows instead of one shared row in
+the cross-agent same-id case. Everything else keeps today's bytes, strings and snapshots.
 
 ## 2. Non-goals
 
@@ -538,14 +542,12 @@ Opus review against this plan, which also lists every `s.id` left in `IslandView
 2. **Protect `.agents/` and `GEMINI.md` too?** The agy spike found workspace hooks in
    `.agents/hooks.json`; an approved remote edit there installs a hook. `GEMINI.md` is Gemini's
    `CLAUDE.md`. Outside the approved scope, and `.agents/` is a common folder name (this repo has
-   `.agents/skills`). **needs Hunter**: add both now, or before agy approvals ship.
+   `.agents/skills`). Owner decided: see section 0, item 3.
 3. **Fixtures are reconstructed, not freshly recorded**, from payload shapes already captured in
    the suite. Fresh recording needs real `claude` and `codex` runs with hooks, which touches the
-   owner's homes or credentials. **needs Hunter**: accept reconstructed fixtures, or record live
-   payloads (owner-run) before merge.
-4. **WP4 waits on the concurrent branches.** If `feat/project-groups` or `feat/session-prs` is still
-   open when WP1-WP3 are done, **needs Hunter**: hold this PR for WP4, or ship WP1-WP3 and WP4 as a
-   second PR.
+   owner's homes or credentials. Owner decided: see section 0, item 3.
+4. **WP4 waits on the concurrent branches.** Owner decided (section 0, item 3): it ships as a
+   separate PR after `feat/project-groups` and `feat/session-prs` merge.
 5. **WP4 is broad** (every per-session map, the island's row identity, about 540 test lookups
    rewritten mechanically). Mitigations: compiler-driven (`SessionKey` has no string conversion,
    `AgentSession` drops `Identifiable`), helpers that are at least as strict as today's checks, the
