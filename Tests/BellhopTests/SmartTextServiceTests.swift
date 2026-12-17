@@ -225,28 +225,33 @@ private final class Harness {
         return service
     }
 
-    func ingest(_ name: String, session id: String = "a", extra: [String: Any] = [:], replay: Bool = false) {
+    /// A session is a Codex one unless a test says otherwise: only Codex sessions are titled.
+    func ingest(_ name: String, session id: String = "a", agent: String = "codex", classifier: Bool = false,
+                extra: [String: Any] = [:], replay: Bool = false) {
         tick += 1
-        store.ingest(envelope(name, session: id, ts: tick, extra: extra), replay: replay)
+        var env = envelope(name, session: id, ts: tick, extra: extra)
+        env["agent"] = agent
+        if classifier { env["classifier"] = true }
+        store.ingest(env, replay: replay)
     }
 
-    func start(_ id: String = "a", title: String? = nil) {
-        ingest("SessionStart", session: id, extra: title.map { ["session_title": $0] } ?? [:])
+    func start(_ id: String = "a", title: String? = nil, agent: String = "codex") {
+        ingest("SessionStart", session: id, agent: agent, extra: title.map { ["session_title": $0] } ?? [:])
     }
 
     /// A prompt, then every request it started runs to its end.
-    func prompt(_ text: String, session id: String = "a") async {
-        ingest("UserPromptSubmit", session: id, extra: ["prompt": text])
+    func prompt(_ text: String, session id: String = "a", agent: String = "codex", classifier: Bool = false) async {
+        ingest("UserPromptSubmit", session: id, agent: agent, classifier: classifier, extra: ["prompt": text])
         await service.settled()
     }
 
-    func ask(_ event: [String: Any], session id: String = "a") async {
-        ingest("PreToolUse", session: id, extra: event)
+    func ask(_ event: [String: Any], session id: String = "a", agent: String = "codex") async {
+        ingest("PreToolUse", session: id, agent: agent, extra: event)
         await service.settled()
     }
 
-    func stop(_ message: String, session id: String = "a") async {
-        ingest("Stop", session: id, extra: ["last_assistant_message": message])
+    func stop(_ message: String, session id: String = "a", agent: String = "codex") async {
+        ingest("Stop", session: id, agent: agent, extra: ["last_assistant_message": message])
         await service.settled()
     }
 
@@ -425,6 +430,132 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 }
 
+// MARK: - Whose prompt it is, and who names the session
+
+@Suite(.serialized) @MainActor struct SmartServiceOriginTests {
+    @Test func aClassifierRunSessionIsNeverTitledOrSummarisedAndOthersAre() async throws {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        // The flag rides on the first event; the session stays marked without it.
+        await h.prompt(firstPrompt, session: "judge", classifier: true)
+        await h.ask(longAsk(), session: "judge")
+        await h.stop(closingMessage, session: "judge")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.title("judge") == nil && h.service.cachedTitle(for: "judge") == nil)
+        let judge = try #require(h.store.sessions["judge"])
+        #expect(judge.classifierRun && judge.phase == .yourTurn, "the session stays on the island")
+
+        await h.prompt(firstPrompt, session: "mine")
+        #expect(h.classifier.requests.count == 1 && h.title("mine") == "Speed up island hover")
+    }
+
+    @Test func aClaudePromptSendsNoTitleRequest() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start(agent: "claude")
+        await h.prompt(firstPrompt, agent: "claude")
+        await h.prompt("also make the close animation match", agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.title() == nil)
+        #expect(h.store.sessions["a"]?.displayTitle == Headline.make(firstPrompt))
+    }
+
+    @Test func aCodexWorkersPromptSendsNoTitleRequest() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("") }
+        h.start(codexSessionID)
+        h.ingest("UserPromptSubmit", session: codexSessionID, extra: ["prompt": firstPrompt, "transcript_path": codexMainThread])
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 1)
+        h.ingest("UserPromptSubmit", session: codexSessionID,
+                 extra: ["prompt": "a worker's task about the island hover", "transcript_path": codexWorkerThread])
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 1)
+        // The user's next prompt asks again: the empty answer left nothing stuck.
+        h.ingest("UserPromptSubmit", session: codexSessionID,
+                 extra: ["prompt": "and the close animation too", "transcript_path": codexMainThread])
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 2)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aRelayedPromptIsNeverTitled(form: RelayedForm) async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(form.message("please review the diff in PR 12 and tell me what you think"))
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.title() == nil && h.store.sessions["a"]?.displayTitle == nil)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aPromptThatHoldsAnElementSendsOnlyTheUsersWords(form: RelayedForm) async throws {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt("Fix the island hover delay.\n" + form.message("peer words that are not the user's"))
+        let request = try #require(h.classifier.requests.first)
+        #expect(titleOf(request) == "Fix the island hover delay.")
+    }
+
+    @Test func aCodexThreadWithOnlyAGeneratedTitleGetsABellhopTitleShownAboveIt() async {
+        let h = Harness()
+        h.store.generatedTitleLookup = { _, _, _ in "Generated by Codex" }
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        let session = h.store.sessions["a"]
+        #expect(session?.generatedTitle == "Generated by Codex" && session?.foundTitle == nil)
+        #expect(h.classifier.requests.count == 1)
+        #expect(session?.smartTitle == "Speed up island hover" && session?.displayTitle == "Speed up island hover")
+    }
+
+    @Test func aThreadNameBeatsASmartTitleAndDeletesItsCacheEntry() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        #expect(h.title() == "Speed up island hover" && h.file()?.titles["a"] != nil)
+        // Codex names the thread. The lookup answers after the event that asked, so the next event sees the name.
+        h.store.titleLookup = { _, _, _ in "Hover delay" }
+        h.ingest("Stop", extra: ["last_assistant_message": "Done."])
+        #expect(h.store.sessions["a"]?.foundTitle == "Hover delay")
+        #expect(h.store.sessions["a"]?.displayTitle == "Hover delay")
+        h.ingest("PreToolUse", extra: ["tool_name": "Read"])
+        await h.service.settled()
+        #expect(h.service.cachedTitle(for: "a") == nil)
+        #expect(h.file()?.titles["a"] == nil, "and a restart must not bring it back")
+    }
+
+    @Test func aTitleThatArrivesAfterTheThreadWasNamedIsNotShown() async {
+        let h = Harness()
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        h.store.titleLookup = { _, _, _ in "Hover delay" }
+        h.ingest("Stop", extra: ["last_assistant_message": "Done."])
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.title() == nil && h.file()?.titles["a"] == nil)
+        #expect(h.store.sessions["a"]?.displayTitle == "Hover delay")
+    }
+
+    @Test func anAITitleDeletesAnOlderCachedSmartTitleForAClaudeSession() {
+        let h = Harness(seed: { url in
+            let file = SmartTitleFile(titles: ["a": .init(title: "Cached earlier", at: at(0).timeIntervalSince1970, prompts: 0)])
+            try? JSONEncoder().encode(file).write(to: url)
+        })
+        h.start(agent: "claude")
+        #expect(h.title() == "Cached earlier")
+        h.store.titleLookup = { _, _, _ in "Names itself" }
+        h.ingest("UserPromptSubmit", agent: "claude", extra: ["prompt": "go"])
+        #expect(h.store.sessions["a"]?.displayTitle == "Names itself")
+        h.ingest("PreToolUse", agent: "claude", extra: ["tool_name": "Read"])
+        #expect(h.service.cachedTitle(for: "a") == nil && h.file()?.titles["a"] == nil)
+    }
+}
+
 // MARK: - Titles again
 
 @Suite(.serialized) @MainActor struct SmartServiceRetitleTests {
@@ -460,6 +591,34 @@ private func titleOf(_ request: SmartRequest) -> String {
         h.clock.advance(6 * 60)
         await h.prompt("quick prompt 6 about the close animation")
         #expect(h.classifier.requests.count == 2)
+    }
+
+    @Test func fiveRelayedPromptsPastTenMinutesSendNothingAndCountForNothing() async {
+        let h = Harness()
+        await titled(h)
+        h.clock.advance(11 * 60)
+        // Five of them, one in every form and one more.
+        for (n, form) in (RelayedForm.allCases + [.channel]).enumerated() {
+            await h.prompt(form.message("peer message number \(n + 1) about the close animation"))
+        }
+        #expect(h.classifier.requests.count == 1)
+        // Only the user's own prompts count toward the five.
+        for n in 1...4 { await h.prompt("later prompt \(n) about the close animation") }
+        #expect(h.classifier.requests.count == 1)
+        await h.prompt("later prompt 5 about the close animation")
+        #expect(h.classifier.requests.count == 2)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aRetitleNeverCarriesARelayedMessage(form: RelayedForm) async {
+        let h = Harness()
+        await titled(h)
+        h.clock.advance(11 * 60)
+        for n in 1...4 { await h.prompt("later prompt \(n) about the close animation") }
+        h.classifier.respond { _ in .reply("Match hover close animation") }
+        await h.prompt("later prompt 5\n" + form.message("peer words that are not the user's") + "\nabout the close animation")
+        let latest = h.classifier.requests.last?.input["latest_prompt"]
+        #expect(latest == .string("later prompt 5 about the close animation"))
     }
 
     @Test func aRetitleThatReturnsNothingKeepsTheTitleAndWaitsAgain() async {
@@ -581,11 +740,17 @@ private func titleOf(_ request: SmartRequest) -> String {
 // MARK: - Finished turns
 
 @Suite(.serialized) @MainActor struct SmartServiceTurnTests {
+    /// A Claude session in which the user has typed a prompt: its turns are summarised, and it is never titled.
+    private func typing(_ h: Harness, _ prompt: String = "fix the parser") async {
+        h.start(agent: "claude")
+        await h.prompt(prompt, agent: "claude")
+    }
+
     @Test func aFinishedTurnsLastMessageIsSummarisedAndShownOnTheRow() async throws {
         let h = Harness()
         h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
-        h.start()
-        await h.stop(closingMessage)
+        await typing(h)
+        await h.stop(closingMessage, agent: "claude")
         let request = try #require(h.classifier.requests.first)
         #expect(request.task == .turnSummary)
         #expect(request.input["kind"] == .string("last_message"))
@@ -598,17 +763,27 @@ private func titleOf(_ request: SmartRequest) -> String {
 
     @Test func aShortLastMessageIsLeftAlone() async {
         let h = Harness()
-        h.start()
-        await h.stop("Done.")
+        await typing(h)
+        await h.stop("Done.", agent: "claude")
         #expect(h.classifier.requests.isEmpty)
     }
 
     @Test func aLastMessageWithASecretAnywhereInItIsNeverSent() async {
         let h = Harness()
-        h.start()
+        await typing(h)
         // The key is early in a long message, so a tail cut would have lost it.
         let message = "The key is \(fakeKey()). " + String(repeating: "More words about the work. ", count: 80) + "Shall I rotate it?"
-        await h.stop(message)
+        await h.stop(message, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.transport.requests.isEmpty)
+    }
+
+    @Test func aSecretOnlyInsideAFencedBlockSkipsTheRequest() async {
+        let h = Harness()
+        await typing(h)
+        let message = "Here is the call:\n```sh\ncurl -H 'x-api-key: \(fakeKey())' https://api.example.com\n```\n"
+            + "Shall I run it now, or wait for CI to finish first?"
+        await h.stop(message, agent: "claude")
         #expect(h.classifier.requests.isEmpty)
         #expect(h.transport.requests.isEmpty)
     }
@@ -616,12 +791,72 @@ private func titleOf(_ request: SmartRequest) -> String {
     @Test func aNewPromptTakesTheSummaryAway() async throws {
         let h = Harness()
         h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
-        h.start()
-        await h.stop(closingMessage)
+        await typing(h)
+        await h.stop(closingMessage, agent: "claude")
         #expect(h.store.sessions["a"]?.turnSummary != nil)
         h.classifier.respond { _ in .reply("") }
-        h.ingest("UserPromptSubmit", extra: ["prompt": "yes merge it now please"])
+        h.ingest("UserPromptSubmit", agent: "claude", extra: ["prompt": "yes merge it now please"])
         #expect(h.store.sessions["a"]?.turnSummary == nil)
+    }
+
+    @Test func aStopAtSerialZeroSendsNothing() async {
+        let h = Harness()
+        // No prompt of the user's has reached this session: after a restart the spool holds only the last event.
+        h.start(agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.store.sessions["a"]?.userPromptSerial == 0)
+        // A relayed prompt is not one either.
+        await h.prompt(RelayedForm.agentMessage.message("please review the diff"), agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+    }
+
+    @Test func aPromptWithASecretSkipsThatTurnsSummaryAndTheNextCleanPromptRestoresIt() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        h.start(agent: "claude")
+        await h.prompt("use \(fakeKey()) to call the api", agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty, "the message is clean, but the agent may echo the prompt's value")
+        await h.prompt("thanks, merge it", agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.count == 1 && h.classifier.requests.first?.task == .turnSummary)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aSecretInARelayedPromptSkipsThatTurnsSummary(form: RelayedForm) async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        await typing(h)
+        await h.prompt(form.message("use \(fakeKey()) to call the api"), agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty, "the agent may repeat what the other session sent")
+        #expect(h.store.sessions["a"]?.userPromptSerial == 1, "the relayed prompt is not the user's")
+        await h.prompt("thanks, merge it", agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.count == 1 && h.classifier.requests.first?.task == .turnSummary)
+    }
+
+    @Test func aSecretOnlyInTheRelayedPartOfAMixedPromptSkipsThatTurnsSummary() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        await typing(h, "please merge it\n" + RelayedForm.crossSession.message("the token is \(fakeKey())"))
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.store.sessions["a"]?.lastPrompt == "please merge it")
+    }
+
+    @Test func aRelayedPromptWithNoSecretRestoresTheSummariesAStaleFlagStopped() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        h.start(agent: "claude")
+        await h.prompt("use \(fakeKey()) to call the api", agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        await h.prompt(RelayedForm.agentMessage.message("all clear, carry on"), agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.count == 1 && h.classifier.requests.first?.task == .turnSummary)
     }
 }
 
@@ -1485,8 +1720,9 @@ private func titleOf(_ request: SmartRequest) -> String {
         let runner = FakeRunner()
         let (h, _) = try harness(route, runner: runner)
         reply(route, runner: runner, transport: h.transport, key: "summary", "Merge now, or wait for CI?")
-        h.start()
-        await h.stop(closingMessage)
+        h.start(agent: "claude")
+        await h.prompt("fix the parser", agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
         #expect(h.store.sessions["a"]?.turnSummary == "Merge now, or wait for CI?")
         let requests = sent(route, h, runner)
         #expect(requests.count == 1)
