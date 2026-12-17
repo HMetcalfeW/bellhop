@@ -222,15 +222,16 @@ fi
 
 EXEMPT=(':(exclude)AGENTS.md' ':(exclude)scripts/check-banned.sh' ':(exclude)scripts/test-check-banned.sh')
 
-# What AGENTS.md bans is the trailer and the attribution line, not every mention of the words. A
-# trailer is the token, a colon and a name or an address, in any case ("Co-Authored-By: Name <a@b>").
-# An attribution line is "Generated with" followed by a tool, written as a link or a capitalised name
-# ("Generated with [Tool](url)", "Generated with Tool"). Prose that names the rule, and a settings key
-# such as includeCoAuthoredBy, do not match.
+# A trailer is the token, a colon and anything after it ("Co-Authored-By: Name <a@b>"), in any case
+# and with any value: a name, a quoted name, "[bot]", an emoji. The bare token without a colon is
+# prose that names the rule, as is a settings key such as includeCoAuthoredBy. "Generated with" is
+# matched as the plain phrase, case-sensitively: attribution takes many forms ("Generated with
+# [Tool](url)", "...with Claude Code", "...with the help of ..."), so a narrower pattern would miss
+# some. The lower-case "generated with" is ordinary prose and is left alone.
 scan "Co-Authored-By trailer (AGENTS.md: Git and PRs)" \
-  -i -E -e 'Co-Authored-By[[:space:]]*:[[:space:]]*[[:alnum:]<]' -- . "${EXEMPT[@]}"
+  -i -E -e 'Co-Authored-By[[:space:]]*:[[:space:]]*[^[:space:]]' -- . "${EXEMPT[@]}"
 scan "'Generated with' attribution (AGENTS.md: Git and PRs)" \
-  -E -e 'Generated with[[:space:]]+(\[|[[:upper:]])' -- . "${EXEMPT[@]}"
+  -F -e 'Generated with' -- . "${EXEMPT[@]}"
 
 if [ "$failed" -ne 0 ]; then
   echo "check-banned: FAILED" >&2
