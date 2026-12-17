@@ -188,14 +188,17 @@ struct AgentsHomePage: View {
             SettingsNote(text: model.readingText)
         case .failed(let status):
             AgentsStatusBlock(status: status, ui: ui, targets: targets)
+            AgentsRestartSection(model: model, ui: ui, targets: targets)
         case .failedStale(let status):
             SettingsGroupFooter(text: AgentsSettingsModel.folderFooter)
             AgentsStatusBlock(status: status, ui: ui, targets: targets)
+            AgentsRestartSection(model: model, ui: ui, targets: targets)
             groups
         case .loaded, .refreshing:
             SettingsGroupFooter(text: AgentsSettingsModel.folderFooter)
             // Under the Folder group and not at the foot of a long page, where a result would be out of view.
             if let result = model.writeStatus { AgentsResultLine(status: result) }
+            AgentsRestartSection(model: model, ui: ui, targets: targets)
             groups
         }
     }
@@ -522,6 +525,155 @@ struct AgentsResultLine: View {
     }
 }
 
+// MARK: - Restart
+
+/// "RESTART TO APPLY": the open sessions of the shown agent that started before a write, each with the
+/// state of its restart. The rows are read from the store on every draw, so a busy session turns
+/// restartable when it goes idle; a live page also draws once a second, for the two quiet seconds after
+/// a session's last event, which nothing else would end.
+struct AgentsRestartSection: View {
+    let model: AgentsSettingsModel
+    let ui: IslandUI
+    let targets: AgentsTargets
+    @Environment(\.bellhopSnapshot) private var snapshot
+
+    var body: some View {
+        if snapshot {
+            list
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in list }
+        }
+    }
+
+    @ViewBuilder
+    private var list: some View {
+        let lines = model.restartLines
+        if !lines.isEmpty {
+            SettingsGroupHeader(title: AgentsRestartText.header).accessibilityAddTraits(.isHeader)
+            VStack(spacing: 0) {
+                ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                    AgentsRestartRow(line: line, place: RowPlace(index, of: lines.count), ui: ui, targets: targets)
+                }
+            }
+            SettingsGroupFooter(text: model.restartFooter(for: lines))
+        }
+    }
+}
+
+/// One session: its title, then where it runs and how its restart stands, and at the right the buttons
+/// that apply. A failure puts its words on a third line after its dot. While the owner is being asked, the
+/// row is the question.
+struct AgentsRestartRow: View {
+    let line: AgentsRestartLine
+    let place: RowPlace
+    let ui: IslandUI
+    let targets: AgentsTargets
+
+    /// A failure's words get a line of their own, and a second one when they are long.
+    private var height: CGFloat {
+        guard line.dot != nil else { return 48 }
+        return line.state.count > 52 ? 78 : 64
+    }
+
+    var body: some View {
+        if let question = line.question {
+            questionRow(question)
+        } else {
+            SettingsRow(height: height, place: place) {
+                text
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    ForEach(line.buttons) { button in
+                        AgentsRestartButtonView(button: button, title: line.title, ui: ui, targets: targets)
+                    }
+                }
+            }
+        }
+    }
+
+    private var text: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(line.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                .truncationMode(.middle)
+            if let dot = line.dot {
+                Text(line.place).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    SettingsDot(color: SettingsTint.dot(dot == .red ? .red : .amber))
+                    Text(line.state).font(.system(size: 11)).foregroundStyle(Theme.text2).lineSpacing(2)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("\(line.place) · \(line.state)").font(.system(size: 11))
+                    .foregroundStyle(line.quiet ? Theme.text3 : Theme.text2)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(line.spoken)
+    }
+
+    /// The detail wraps to two lines beside the buttons, so the row is taller than the write question's.
+    private func questionRow(_ question: AgentsRestartQuestion) -> some View {
+        SettingsRow(height: 60, place: place) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(question.text).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                    .truncationMode(.middle)
+                Text(question.detail).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            .modifier(MovesVoiceOverHere())
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                SettingsGroupButton(label: "Cancel", hot: targets.isHot(.cancelRestart, in: ui))
+                    .accessibilityLabel("Cancel")
+                    .agentsTarget(.cancelRestart, targets)
+                SettingsSmallPrimaryButton(label: "Restart", hot: targets.isHot(.confirmRestart, in: ui))
+                    .accessibilityLabel("Restart \(line.title)")
+                    .agentsTarget(.confirmRestart, targets)
+            }
+        }
+    }
+}
+
+/// A button of a restart row. One with no action is the same button drawn dim: it is no target, and
+/// VoiceOver says when it becomes one.
+struct AgentsRestartButtonView: View {
+    let button: AgentsRestartButton
+    let title: String
+    let ui: IslandUI
+    let targets: AgentsTargets
+
+    private var spoken: String { button.label == "Restart" ? "Restart \(title)" : "\(button.label) \(title)" }
+
+    var body: some View {
+        if let action = button.action {
+            drawn(hot: targets.isHot(action, in: ui))
+                .accessibilityLabel(spoken)
+                .agentsTarget(action, targets)
+        } else {
+            drawn(hot: false)
+                .opacity(0.4)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(spoken)
+                .accessibilityHint(button.hint ?? "")
+                .accessibilityAddTraits(.isButton)
+                .disabled(true)
+        }
+    }
+
+    @ViewBuilder
+    private func drawn(hot: Bool) -> some View {
+        if button.primary {
+            SettingsSmallPrimaryButton(label: button.label, hot: hot)
+        } else {
+            SettingsGroupButton(label: button.label, hot: hot)
+        }
+    }
+}
+
 /// "Show settings.json in Finder": its own group of one row, `arrow.up.right` at the right.
 struct AgentsRevealRow: View {
     let title: String
@@ -654,7 +806,13 @@ struct AgentsChoicePageView: View {
                     AgentsSourceRowView(source: source, place: RowPlace(index, of: page.sources.count))
                 }
                 SettingsGroupFooter(text: page.footer)
-                if let result = model.writeStatus { AgentsResultLine(status: result) }
+                if let result = model.writeStatus {
+                    AgentsResultLine(status: result)
+                    // The home page lists them; this page only says they are there.
+                    if let notice = model.restartNotice {
+                        AgentsResultLine(status: AgentsResultStatus(text: notice, dot: nil))
+                    }
+                }
             }
         }
         .padding(.top, SettingsMetrics.pageInset)
