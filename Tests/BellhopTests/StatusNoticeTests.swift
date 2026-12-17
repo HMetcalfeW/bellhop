@@ -38,7 +38,7 @@ import Testing
 
 @Suite struct BundleVersionTests {
     private func bundle(plist: [String: Any]?, raw: String? = nil) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-update-\(UUID().uuidString).app", isDirectory: true)
         let contents = url.appendingPathComponent("Contents", isDirectory: true)
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
@@ -57,7 +57,7 @@ import Testing
     }
 
     @Test func aMissingBundleOrPlistReadsAsNil() throws {
-        #expect(BundleVersion.onDisk(bundleURL: FileManager.default.temporaryDirectory
+        #expect(BundleVersion.onDisk(bundleURL: TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-gone-\(UUID().uuidString).app")) == nil)
         #expect(BundleVersion.onDisk(bundleURL: try bundle(plist: nil)) == nil, "a bundle with no Info.plist")
     }
@@ -203,7 +203,7 @@ private final class Rig {
 
     init() {
         _ = TestEnv.support
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-notice-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-notice-\(UUID().uuidString).json")
         let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, _, completion in completion(0, "") })
         controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: codex,
                                       taskUsage: tempTaskUsage())
@@ -628,10 +628,7 @@ private final class Rig {
     /// A fake `open` that logs one argument per line, and a fake `sleep` that logs a call and, on
     /// the call number in `kill-after`, ends the pid in `kill-target`.
     private func fakes() throws -> Fakes {
-        // TMPDIR is read directly: Foundation's `temporaryDirectory` ignores it, and the run-level guard
-        // finds a helper that outlives its test by the TMPDIR path in its command line.
-        let root = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? FileManager.default.temporaryDirectory
+        let root = TestEnv.temporaryDirectory
         let dir = root.appendingPathComponent("bh-relaunch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let f = Fakes(dir: dir)

@@ -758,7 +758,7 @@ struct ApprovalPathTests {
     @Test("the real resolver handles a symlink on disk")
     func realResolver() throws {
         let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        let base = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: base) }
         let proj = base.appendingPathComponent("a/b/proj")
         let outside = base.appendingPathComponent("outside")
@@ -781,7 +781,7 @@ struct ApprovalPathTests {
     @Test("the real resolver follows dangling and looping symlinks")
     func realResolverEdges() throws {
         let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
+        let base = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-policy-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: base) }
         let proj = base.appendingPathComponent("proj")
         try fm.createDirectory(at: proj, withIntermediateDirectories: true)

@@ -18,7 +18,7 @@ final class CodexFixture {
         """
 
     init(schema: String = CodexFixture.schema, wal: Bool = false) {
-        dir = FileManager.default.temporaryDirectory
+        dir = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-codex-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         precondition(sqlite3_open(db.path, &writer) == SQLITE_OK)
@@ -305,7 +305,7 @@ extension CodexFixture {
     }
 
     @Test func aMissingDatabaseGivesNoBranch() {
-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("no-\(UUID().uuidString).sqlite")
+        let missing = TestEnv.temporaryDirectory.appendingPathComponent("no-\(UUID().uuidString).sqlite")
         #expect(CodexHistory.branch(forThread: "a", db: missing) == nil)
     }
 }

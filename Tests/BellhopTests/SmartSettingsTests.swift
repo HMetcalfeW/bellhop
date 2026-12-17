@@ -198,7 +198,7 @@ struct SmartSettingsPrefsTests {
         let prefs = SmartPrefs(defaults: temp.defaults)
         #expect(SmartSettingsState(prefs: prefs) == SmartSettingsState())
 
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-smart-settings-" + UUID().uuidString)
+        let directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-smart-settings-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let runnable = directory.appendingPathComponent("run.sh")

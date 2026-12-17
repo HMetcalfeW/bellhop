@@ -164,7 +164,7 @@ private struct Rig {
     init(codexInstalled: Bool = false, codexExit: Int32 = 0, history: [HistoryEntry] = []) {
         _ = TestEnv.support
         let codexRuns = Box<[[String]]>([])
-        let hooksFile = FileManager.default.temporaryDirectory
+        let hooksFile = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-kb-\(UUID().uuidString).json")
         if codexInstalled { try? "{\"hooks\":\"'/x/bellhop-hook' codex\"}".write(to: hooksFile, atomically: true, encoding: .utf8) }
         let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { hooksFile }, runner: { _, args, completion in

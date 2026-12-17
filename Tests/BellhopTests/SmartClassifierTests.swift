@@ -373,10 +373,7 @@ private func exited(_ json: String, status: Int32 = 0) -> SmartCommandOutcome { 
 private final class Scratch {
     let url: URL
     init(named name: String = "bellhop-smart-test") throws {
-        // TMPDIR is read directly: Foundation's `temporaryDirectory` ignores it, and the run-level guard
-        // finds a helper that outlives its test by the TMPDIR path in its command line.
-        let root = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? FileManager.default.temporaryDirectory
+        let root = TestEnv.temporaryDirectory
         url = root.appendingPathComponent(name + "-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }

@@ -214,7 +214,7 @@ import Testing
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         func rect(_ t: IslandTarget) -> CGRect? { rig.c.ui.targets.first { $0.target == t }?.rect }
-        await mainActorSettled { ![rect(.find), rect(.newTask(.open)), rect(.settings(.open))].contains { $0 == nil } }
+        try await mainActorWait { ![rect(.find), rect(.newTask(.open)), rect(.settings(.open))].contains { $0 == nil } }
         let find = try #require(rect(.find))
         let plus = try #require(rect(.newTask(.open)))
         let gear = try #require(rect(.settings(.open)))

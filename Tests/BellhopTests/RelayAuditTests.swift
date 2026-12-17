@@ -8,7 +8,7 @@ private final class AuditTestClock: RelayClock {
 }
 
 private func tempDir() -> URL {
-    FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-audit-\(UUID().uuidString)", isDirectory: true)
+    TestEnv.temporaryDirectory.appendingPathComponent("bellhop-audit-\(UUID().uuidString)", isDirectory: true)
 }
 
 private func lines(_ audit: RelayAudit) throws -> [[String: Any]] {

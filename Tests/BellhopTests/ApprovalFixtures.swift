@@ -295,7 +295,7 @@ final class ApprovalRig {
     init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true], start: Bool = true,
          randomBytes: ((Int) -> Data)? = nil, localOn: Set<String> = [],
          check: @escaping ApprovalCoordinator.Check = ApprovalCoordinator.systemCheck) throws {
-        root = FileManager.default.temporaryDirectory
+        root = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-approval-\(UUID().uuidString)", isDirectory: true)
         let projectURL = root.appendingPathComponent("project", isDirectory: true)
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)

@@ -11,7 +11,7 @@ import Testing
 /// A Codex checker that reads no real file and runs no real command, for rigs that open settings.
 func fakeCodexHooks() -> CodexHooks {
     CodexHooks(binary: "/x/bellhop-hook",
-               hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+               hooksURL: { TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
                runner: { _, _, completion in completion(1, "") })
 }
 
@@ -761,7 +761,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
         init(codexMentionsHooks: Bool = false, codexExit: Int32 = 0, codexOutput: String = "") {
             _ = TestEnv.support
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
+            let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
             if codexMentionsHooks { try? "{\"hooks\":\"'/x/bellhop-hook' codex\"}".write(to: file, atomically: true, encoding: .utf8) }
             let codexRuns = codexRuns
             let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, args, completion in
@@ -1659,7 +1659,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let (host, window) = hosted(c)
         // The lazy list has laid out a screenful: a row reaches the foot of the list's region. Row 30 being
         // absent is read from that update.
-        await mainActorSettled {
+        try await mainActorWait {
             guard let region = c.ui.listRegion else { return false }
             return c.ui.targets.contains { $0.rect.maxY >= region.maxY - 0.5 }
         }
@@ -1673,7 +1673,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(c.settingsModel?.reveal == target)
     }
 
-    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() async {
+    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() async throws {
         // The island's shadow is drawn on the flattened island; the picker's AppKit field must survive it.
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
@@ -1683,7 +1683,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.ui.settingsOpen = true
         c.ui.settingsModel = SettingsModel.demo(route: .picker(slot), tab: .builtin)
         let (host, window) = hosted(c)
-        await mainActorSettled { c.ui.nativeRegions.contains { $0.kind == .text } }
+        try await mainActorWait { c.ui.nativeRegions.contains { $0.kind == .text } }
         withExtendedLifetime(window) {}
         #expect(c.ui.nativeRegions.map(\.kind) == [.text])
         func fields(_ v: NSView) -> Int { (v is NSTextField ? 1 : 0) + v.subviews.map(fields).reduce(0, +) }

@@ -4,8 +4,20 @@ import Foundation
 /// Points `Paths.support` at a throwaway directory so no test touches the real
 /// ~/Library/Application Support/Bellhop. Touch `TestEnv.support` before any store use.
 enum TestEnv {
+    /// The folder every test makes its files and fakes in. Foundation's temporary directory ignores TMPDIR on
+    /// macOS, and the run's cleanup finds a fake that outlives its test by the run's TMPDIR in its arguments.
+    static var temporaryDirectory: URL {
+        guard let value = ProcessInfo.processInfo.environment["TMPDIR"], !value.isEmpty else {
+            return FileManager.default.temporaryDirectory
+        }
+        return URL(fileURLWithPath: value, isDirectory: true)
+    }
+
+    /// Where product code that asks Foundation for a temporary directory puts its files, for a test that checks that.
+    static var foundationTemporaryDirectory: URL { FileManager.default.temporaryDirectory }
+
     static let support: URL = {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = temporaryDirectory
             .appendingPathComponent("bellhop-tests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         Paths.support = dir

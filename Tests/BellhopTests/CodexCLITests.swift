@@ -6,7 +6,7 @@ import Testing
 /// A throwaway home directory plus stand-in system bin directories, so the lookup order can be
 /// tested with fakes. Nothing here reads or writes the real home or /opt/homebrew.
 private final class CodexLayout {
-    let root = FileManager.default.temporaryDirectory
+    let root = TestEnv.temporaryDirectory
         .appendingPathComponent("bellhop-cli-\(UUID().uuidString)", isDirectory: true)
     var home: URL { root.appendingPathComponent("home", isDirectory: true) }
     var homebrew: URL { root.appendingPathComponent("opt-homebrew-bin", isDirectory: true) }

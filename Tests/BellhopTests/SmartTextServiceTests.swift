@@ -175,7 +175,7 @@ private final class Harness {
     init(provider: SmartProvider = .claudeAPI, key: Bool = true, makeClassifier: ((SmartClassifierConfig) -> SmartClassifier?)? = nil,
          seed: ((URL) -> Void)? = nil) {
         _ = TestEnv.support
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-smart-service-" + UUID().uuidString, isDirectory: true)
+        directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-smart-service-" + UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         prefs.provider = provider
         if key {
@@ -1063,7 +1063,7 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 
     @Test func aMissingCommandIsAHardStop() async throws {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
+        let scratch = TestEnv.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let script = scratch.appendingPathComponent("classify.sh")
@@ -1177,7 +1177,7 @@ private func titleOf(_ request: SmartRequest) -> String {
 
     @Test func aCommandsTimeoutIsTwentySeconds() async {
         let h = Harness(provider: .command, key: false)
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
+        let scratch = TestEnv.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
         try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let script = scratch.appendingPathComponent("classify.sh")

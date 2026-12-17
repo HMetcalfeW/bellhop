@@ -4,7 +4,7 @@ import Testing
 @testable import Bellhop
 
 private func memoryFile() -> URL {
-    FileManager.default.temporaryDirectory
+    TestEnv.temporaryDirectory
         .appendingPathComponent("bellhop-memory-\(UUID().uuidString)", isDirectory: true)
         .appendingPathComponent("new-task.json")
 }

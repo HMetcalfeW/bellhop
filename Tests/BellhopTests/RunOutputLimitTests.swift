@@ -58,7 +58,7 @@ import Testing
 /// The app's store runs the hook through `Run.detached` with the contract's 1 MB limit.
 @Suite struct HarnessSettingsStoreLiveLimitTests {
     private func hook(_ body: String) throws -> (url: URL, dir: URL) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-limit-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-limit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("bellhop-hook")
         try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)

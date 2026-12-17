@@ -95,7 +95,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         let path: String
 
         init() throws {
-            directory = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-fifo-\(UUID().uuidString)")
+            directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-fifo-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             path = directory.appendingPathComponent("gate").path
             guard mkfifo(path, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -740,7 +740,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
 
 @Suite struct CodexLocatorTests {
     private func makeExtensions(_ layout: [(dir: String, executable: Bool)]) -> URL {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-ext-\(UUID().uuidString)", isDirectory: true)
         for (dir, executable) in layout {
             let bin = root.appendingPathComponent(dir).appendingPathComponent("bin/darwin-arm64", isDirectory: true)

@@ -10,9 +10,3 @@ import Foundation
         try await Task.sleep(nanoseconds: 5_000_000)
     }
 }
-
-/// `mainActorWait` for a caller that treats a cancelled wait as a normal return. A caller that goes
-/// on to read what it waited for uses `mainActorWait`, because this returns early on cancellation.
-@MainActor func mainActorSettled(until done: () -> Bool) async {
-    try? await mainActorWait(until: done)
-}

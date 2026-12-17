@@ -22,7 +22,7 @@ import Testing
             _ = TestEnv.support
             let codexRuns = codexRuns, codexDone = codexDone
             let codex = CodexHooks(binary: "/x/bellhop-hook",
-                                   hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+                                   hooksURL: { TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
                                    runner: { _, args, completion in codexRuns.value.append(args.joined(separator: " "))
                                        if holdCodex { codexDone.value = completion } else { completion(codexExit, "") } })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
@@ -51,7 +51,7 @@ import Testing
             self.window = window
         }
 
-        func settle(_ until: () -> Bool) async { await mainActorSettled(until: until) }
+        func settle(_ until: () -> Bool) async throws { try await mainActorWait(until: until) }
         func rect(_ a: SettingsAction) -> CGRect? { c.ui.targets.first { $0.target == .settings(a) }?.rect }
         /// What `click(inWindow:)` does for a point already in island coordinates.
         func click(_ p: CGPoint, count: Int) {
@@ -70,7 +70,7 @@ import Testing
         }
         let target = IslandTarget.settings(.openHooks)
         #expect(rig.c.keyRows() == [target], "the other harness can still be set up")
-        await rig.settle { rig.rect(.openHooks) != nil }
+        try await rig.settle { rig.rect(.openHooks) != nil }
         let row = try #require(rig.rect(.openHooks))
         #expect(row.height == Metrics.hooksRow)
         let point = CGPoint(x: row.maxX - 2, y: row.midY)
@@ -238,12 +238,12 @@ import Testing
     @Test func doubleClickOnTheRootsAboutRowQuits() async throws {
         let rig = Rig(hosted: true)
         rig.c.perform(.settings(.open))
-        await rig.settle { rig.rect(.openPage(.about)) != nil }
+        try await rig.settle { rig.rect(.openPage(.about)) != nil }
         let about = try #require(rig.rect(.openPage(.about)))
         let p = CGPoint(x: about.midX, y: about.minY + 6)
         rig.click(p, count: 1)
         #expect(rig.c.settingsModel?.route == .about)
-        await rig.settle { rig.rect(.quit) != nil }
+        try await rig.settle { rig.rect(.quit) != nil }
         rig.click(p, count: 2)
         #expect(rig.quits.value == 0, "a double-click on About must not quit")
     }
@@ -254,16 +254,16 @@ import Testing
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .active }
         rig.c.perform(.settings(.openPage(.hooks)))
-        await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        try await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
         rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
         #expect(rig.c.settingsModel?.confirmingHookOff == .claude)
-        await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        try await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
         let codex = try #require(rig.rect(.toggleHook(.codex)))
         let p = CGPoint(x: codex.midX, y: codex.midY)
         rig.click(p, count: 1)
         #expect(rig.c.settingsModel?.confirmingHookOff == .codex)
-        await rig.settle { rig.rect(.confirmHookOff(.codex)) != nil }
+        try await rig.settle { rig.rect(.confirmHookOff(.codex)) != nil }
         rig.click(p, count: 2)
         #expect(!rig.runs.value.contains("codex-uninstall") && !rig.codexRuns.value.contains("codex-uninstall"), "a double-click on a switch must not confirm Turn Off")
     }
@@ -273,11 +273,11 @@ import Testing
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.settingsModel?.updateSystem { $0.codex = .notInstalled }
-        await rig.settle { rig.rect(.openPage(.hooks)) != nil }
+        try await rig.settle { rig.rect(.openPage(.hooks)) != nil }
         let row = try #require(rig.rect(.openPage(.hooks)))
         let p = CGPoint(x: row.maxX - 12, y: row.midY - 4)
         rig.click(p, count: 1)
-        await rig.settle { rig.rect(.toggleHook(.codex)) != nil }
+        try await rig.settle { rig.rect(.toggleHook(.codex)) != nil }
         rig.click(p, count: 2)
         #expect(!rig.runs.value.contains("codex-install") && !rig.codexRuns.value.contains("codex-install"), "a double-click on the root row must not install")
     }
@@ -341,10 +341,10 @@ import Testing
         rig.c.perform(.settings(.open))
         rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
         rig.c.perform(.settings(.openPage(.hooks)))
-        await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
+        try await rig.settle { rig.rect(.toggleHook(.claude)) != nil }
         let claude = try #require(rig.rect(.toggleHook(.claude)))
         rig.click(CGPoint(x: claude.midX, y: claude.midY), count: 1)
-        await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
+        try await rig.settle { rig.rect(.confirmHookOff(.claude)) != nil }
         let turnOff = try #require(rig.rect(.confirmHookOff(.claude)))
         rig.click(CGPoint(x: turnOff.midX, y: turnOff.midY), count: 1)
         #expect(rig.runs.value.contains("uninstall"))
@@ -518,7 +518,7 @@ import Testing
 
     @Test(arguments: [(0 as Int32, true), (1, true), (2, true), (0, false), (5, false)])
     func installAndUninstallEachFinishOnceWhateverTheOutcome(code: Int32, install: Bool) {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
         let h = hooks(exit: code, file: file)
         var finished = 0
         h.onFinish = { finished += 1 }
@@ -527,7 +527,7 @@ import Testing
     }
 
     @Test func aStatusRefreshDoesNotFinishAnything() {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
         let h = hooks(exit: 0, file: file)
         var finished = 0
         h.onFinish = { finished += 1 }
@@ -536,7 +536,7 @@ import Testing
     }
 
     @Test func theMenuPathIsUnchangedWithNoCallbackSet() {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
+        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
         let h = hooks(exit: 0, file: file)
         var changes = 0
         h.onChange = { changes += 1 }
