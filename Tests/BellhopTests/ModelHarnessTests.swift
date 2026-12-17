@@ -509,7 +509,6 @@ private enum Files {
         let entry = try #require(CodexHistory.load(db: f.db).first)
 
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]  // VS Code is installed; the origin still wins
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         Jumper.resume(entry, io: rec.io)
         #expect(rec.urls.isEmpty)
@@ -526,7 +525,6 @@ private enum Files {
         let entry = try #require(CodexHistory.load(db: f.db).first)
 
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         Jumper.resume(entry, io: rec.io)
         #expect(rec.urls.isEmpty)
@@ -546,12 +544,6 @@ private enum Files {
         return s
     }
 
-    private func recorder(handler: Bool = true) -> JumpRecorder {
-        let rec = JumpRecorder()
-        if handler { rec.handlers = ["vscode"] }
-        return rec
-    }
-
     private func io(_ rec: JumpRecorder, found: CodexTerminals.Terminal?) -> JumpIO {
         var io = rec.io
         io.findLiveCodex = { _, done in done(found.map { .found($0, evidence: .exact) } ?? .missing) }
@@ -559,7 +551,7 @@ private enum Files {
     }
 
     @Test func aCLISessionWithoutATUINeverOpensVSCodeOrTheApp() {
-        let rec = recorder()
+        let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: live(originator: "codex-tui", env: ["TERM_PROGRAM": "iTerm.app"]), io: io(rec, found: nil)) {
             outcomes.append($0)
@@ -570,7 +562,7 @@ private enum Files {
     }
 
     @Test func aCLISessionWithNoTerminalInfoAndNoTUIOffersResume() {
-        let rec = recorder()
+        let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: live(originator: "codex-tui"), io: io(rec, found: nil)) { outcomes.append($0) }
         #expect(rec.urls.isEmpty)
@@ -579,7 +571,7 @@ private enum Files {
     }
 
     @Test func aCLISessionWithItsTUIFoundTakesTheTerminalPath() {
-        let rec = recorder()
+        let rec = JumpRecorder()
         let found = CodexTerminals.Terminal(pid: 9, tty: "ttys004", bundle: "com.apple.Terminal")
         Jumper.jump(to: live(originator: nil, tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: io(rec, found: found))
         #expect(rec.urls.isEmpty)
@@ -588,15 +580,14 @@ private enum Files {
     }
 
     @Test func aVSCodeSessionOpensTheThread() {
-        let rec = recorder(handler: false)  // the rollout decides, whatever handles vscode://
+        let rec = JumpRecorder()
         Jumper.jump(to: live(originator: "codex_vscode"), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
         #expect(rec.apps.isEmpty)
     }
 
-    @Test(arguments: [true, false])
-    func anUnknownSessionWithoutATtyNeverOpensVSCode(handler: Bool) {
-        let rec = recorder(handler: handler)
+    @Test func anUnknownSessionWithoutATtyNeverOpensVSCode() {
+        let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: live(originator: nil), io: rec.io) { outcomes.append($0) }
         #expect(outcomes == [.codexNoTerminal])

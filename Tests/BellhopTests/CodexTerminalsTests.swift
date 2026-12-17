@@ -409,7 +409,7 @@ private func uuid7(at date: Date) -> String {
         let rec = JumpRecorder()
         let lookup = Lookup()
         Jumper.jump(to: liveCodex(), io: io(rec, lookup))
-        #expect(lookup.calls.map { $0.id } == [threadB])
+        #expect(lookup.calls.map(\.id) == [threadB])
         #expect(lookup.calls.map(\.cwd) == ["/work/app"])
         #expect(rec.untouched)  // nothing happens until the lookup answers: the caller is not blocked
         lookup.completions[0](.found(iterm, evidence: .exact))
@@ -768,11 +768,10 @@ private func uuid7(at date: Date) -> String {
     func aHistoryThreadWithARunningTUIReportsTheFocusResult(_ origin: CodexOrigin) throws {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
-        rec.handlers = ["vscode"]
         let lookup = Lookup()
         var issues: [JumpIssue?] = []
         Jumper.resume(past(origin), io: io(rec, lookup)) { issues.append($0) }
-        #expect(lookup.calls.map { $0.id } == [threadB])
+        #expect(lookup.calls.map(\.id) == [threadB])
         #expect(rec.untouched)
         lookup.completions[0](.found(iterm, evidence: .exact))
         try #require(rec.runs.count == 1)
@@ -797,11 +796,10 @@ private func uuid7(at date: Date) -> String {
 
     @Test func aVSCodeHistoryThreadLooksForATUIThenResumesInTerminal() {
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]
         rec.codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
         let lookup = Lookup()
         Jumper.resume(past(.vscode), io: io(rec, lookup))
-        #expect(lookup.calls.map { $0.id } == [threadB])
+        #expect(lookup.calls.map(\.id) == [threadB])
         lookup.completions[0](.missing)
         #expect(rec.urls.isEmpty)
         #expect(rec.runs.count == 1)

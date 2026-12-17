@@ -49,7 +49,6 @@ struct JumpIO {
     var isExecutable: (_ path: String) -> Bool
     /// Opens a URL with its default handler; the completion says whether it was handed over.
     var openURL: (_ url: URL, _ completion: @escaping (Bool) -> Void) -> Void
-    var hasHandler: (_ scheme: String) -> Bool
     var openApp: (_ bundle: String, _ urls: [URL], _ completion: ((Bool) -> Void)?) -> Void
     var terminalRunning: () -> Bool
     var codexBinary: () -> URL?
@@ -78,9 +77,6 @@ struct JumpIO {
             NSWorkspace.shared.open(url, configuration: config) { _, error in
                 DispatchQueue.main.async { completion(error == nil) }
             }
-        },
-        hasHandler: { scheme in
-            URL(string: "\(scheme)://").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) } != nil
         },
         openApp: { bundle, urls, completion in
             let workspace = NSWorkspace.shared
@@ -153,6 +149,7 @@ enum JumpIssue: Equatable {
     case invalidSessionID
     case terminalLaunchFailed
     case resumeUnsupported
+    case unsafePath
 
     var message: String {
         switch self {
@@ -168,6 +165,7 @@ enum JumpIssue: Equatable {
         case .invalidSessionID: "This session’s ID is invalid."
         case .terminalLaunchFailed: "Bellhop couldn’t send the resume command to Terminal."
         case .resumeUnsupported: "Bellhop can’t resume this agent’s sessions."
+        case .unsafePath: "Bellhop won’t resume a session whose folder or codex path has a control character."
         }
     }
 }
@@ -483,10 +481,12 @@ enum Jumper {
     static func resumeLaunch(_ agent: AgentID, codex: URL?) -> String? {
         switch agent {
         case .claude: "claude --resume"
-        case .codex: codex.map { "\(shellQuote($0.path)) resume" }
+        case .codex: codex.map(codexLaunch)
         default: nil
         }
     }
+
+    private static func codexLaunch(_ codex: URL) -> String { "\(shellQuote(codex.path)) resume" }
 
     private static func resumeCodex(_ h: HistoryEntry, io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
         guard let codex = io.codexBinary() else {
@@ -498,10 +498,16 @@ enum Jumper {
 
     /// `cd -- '<dir>' && '<codex>' resume <id>`
     static func codexResumeCommand(cwd: String, id: String, codex: URL) -> String {
-        terminalCommand(cwd: cwd, launch: resumeLaunch(.codex, codex: codex) ?? "", id: id)
+        terminalCommand(cwd: cwd, launch: codexLaunch(codex), id: id)
     }
 
     private static func resumeInTerminal(_ command: String, io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
+        // The command is typed into Terminal's line editor, so a control character in the directory or
+        // the codex path (a newline, Ctrl-C, Ctrl-U, ESC) would act as a keystroke, not as part of a name.
+        guard isTypeable(command) else {
+            io.log("not resuming: the directory or command path holds a control character")
+            return completion(.unsafePath)
+        }
         let plan = resumePlan(terminalRunning: io.terminalRunning())
         io.trace("resume: route=terminal-window plan=\(plan)")
         io.run(osascript, ["-e", resumeScript(plan, command: command)]) { code, output in
@@ -522,10 +528,15 @@ enum Jumper {
         !id.isEmpty && !id.hasPrefix("-") && id.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
     }
 
-    /// `cd -- '<dir>' && <launch> <id>`; an empty cwd means the home directory. `--` keeps a directory
-    /// that starts with a dash from being read as an option of `cd`.
+    /// False when `text` holds a C0 or C1 control character or DEL.
+    static func isTypeable(_ text: String) -> Bool {
+        !text.unicodeScalars.contains { $0.value < 0x20 || (0x7F...0x9F).contains($0.value) }
+    }
+
+    /// `cd -- '<dir>' && <launch> <id>`; an empty cwd means the home directory. A relative directory is
+    /// written `./<dir>`: `--` keeps a leading dash from being an option, but `cd -` still means $OLDPWD.
     static func terminalCommand(cwd: String, launch: String, id: String) -> String {
-        let dir = cwd.isEmpty ? NSHomeDirectory() : cwd
+        let dir = cwd.isEmpty ? NSHomeDirectory() : (cwd.hasPrefix("/") ? cwd : "./" + cwd)
         return "cd -- \(shellQuote(dir)) && \(launch) \(id)"
     }
 

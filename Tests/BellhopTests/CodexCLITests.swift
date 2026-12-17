@@ -161,9 +161,8 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
 @Suite struct CodexResumeByOriginTests {
     private let codex = URL(fileURLWithPath: "/opt/homebrew/bin/codex")
 
-    private func recorder(handler: Bool, binary: Bool) -> JumpRecorder {
+    private func recorder(binary: Bool) -> JumpRecorder {
         let rec = JumpRecorder()
-        if handler { rec.handlers = ["vscode"] }
         if binary { rec.codex = codex }
         return rec
     }
@@ -172,67 +171,53 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         rec.urls.isEmpty && rec.runs.count == 1 && rec.runs[0].args[1].contains(command)
     }
 
-    @Test(arguments: [true, false])
-    func aCLIThreadResumesInTerminalWhetherOrNotVSCodeIsInstalled(_ handler: Bool) {
-        let rec = recorder(handler: handler, binary: true)
+    @Test func aCLIThreadResumesInTerminal() {
+        let rec = recorder(binary: true)
         Jumper.resume(past(.cli), io: rec.io)
         #expect(opensTerminal(rec, containing: "cd -- '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
-    @Test(arguments: [true, false])
-    func aVSCodeThreadResumesInTerminalNotTheExtension(_ handler: Bool) {
-        let rec = recorder(handler: handler, binary: true)
+    @Test func aVSCodeThreadResumesInTerminalNotTheExtension() {
+        let rec = recorder(binary: true)
         Jumper.resume(past(.vscode, cwd: "/work/my app"), io: rec.io)
         #expect(opensTerminal(rec, containing: "cd -- '/work/my app' && '/opt/homebrew/bin/codex' resume 019a-b"))
         #expect(rec.apps.isEmpty)
     }
 
     @Test func aVSCodeThreadWithNoBinaryIsReportedAndNeverOpensTheExtension() {
-        let rec = recorder(handler: true, binary: false)
+        let rec = recorder(binary: false)
         var outcomes: [JumpIssue?] = []
         Jumper.resume(past(.vscode), io: rec.io) { outcomes.append($0) }
         #expect(rec.untouched)
         #expect(outcomes == [.codexCommandMissing])
     }
 
-    @Test func anUnknownOriginResumesInTerminalWhenACodexBinaryExistsEvenWithAHandler() {
-        let rec = recorder(handler: true, binary: true)
+    @Test func anUnknownOriginResumesInTerminalWhenACodexBinaryExists() {
+        let rec = recorder(binary: true)
         Jumper.resume(past(.unknown), io: rec.io)
         #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
-    @Test func anUnknownOriginWithAHandlerButNoBinaryIsReportedNotSentToVSCode() {
-        let rec = recorder(handler: true, binary: false)
+    @Test func anUnknownOriginWithNoBinaryIsReportedLoggedAndNotSentToVSCode() {
+        let rec = recorder(binary: false)
         var outcomes: [JumpIssue?] = []
         Jumper.resume(past(.unknown), io: rec.io) { outcomes.append($0) }
         #expect(rec.untouched)
+        #expect(rec.logs.count == 1)
         #expect(outcomes == [.codexCommandMissing])
     }
 
     @Test func anExecThreadResumesInTerminalNotVSCode() {
         let origin = CodexOrigin(originator: "codex_exec")
         #expect(origin == .cli)
-        let rec = recorder(handler: true, binary: true)
+        let rec = recorder(binary: true)
         Jumper.resume(past(origin), io: rec.io)
         #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
-    @Test func anUnknownOriginWithoutAHandlerUsesTheCLI() {
-        let rec = recorder(handler: false, binary: true)
-        Jumper.resume(past(.unknown), io: rec.io)
-        #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
-    }
-
     @Test func aCLIThreadWithNoBinaryLogsAndDoesNotFallBackToVSCode() {
-        let rec = recorder(handler: true, binary: false)
+        let rec = recorder(binary: false)
         Jumper.resume(past(.cli), io: rec.io)
-        #expect(rec.untouched)
-        #expect(rec.logs.count == 1)
-    }
-
-    @Test func anUnknownOriginWithNeitherLogsAndStops() {
-        let rec = recorder(handler: false, binary: false)
-        Jumper.resume(past(.unknown), io: rec.io)
         #expect(rec.untouched)
         #expect(rec.logs.count == 1)
     }
@@ -246,7 +231,7 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
     }
 
     @Test func aBadIDNeverReachesTheCLI() {
-        let rec = recorder(handler: false, binary: true)
+        let rec = recorder(binary: true)
         Jumper.resume(past(.cli, id: "ab;rm -rf"), io: rec.io)
         #expect(rec.untouched)
     }
@@ -264,7 +249,6 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
 
     @Test func aCodexSessionWithATtyJumpsToItsTerminalNotVSCode() {
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]
         var io = rec.io
         io.findLiveCodex = { _, done in
             done(.found(.init(pid: 9, tty: "ttys007", bundle: "com.googlecode.iterm2"), evidence: .exact))
@@ -280,7 +264,6 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         var s = codexSession(tty: nil, env: [:])
         s.originator = "codex_exec"
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
         #expect(rec.urls.isEmpty)
@@ -290,7 +273,6 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
 
     @Test func aCodexSessionWithAnEmptyTtyAndNoRolloutDoesNotOpenTheExtension() {
         let rec = JumpRecorder()
-        rec.handlers = ["vscode"]
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: codexSession(tty: "", env: [:]), io: rec.io) { outcomes.append($0) }
         #expect(outcomes == [.codexNoTerminal])
