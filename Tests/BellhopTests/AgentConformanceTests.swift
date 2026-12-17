@@ -137,14 +137,17 @@ enum ScenarioRunner {
 
     /// Feeds the payloads, one second apart, through a fresh store the way the app's event server
     /// does. No pid, so no process checks; no title or details lookup, so nothing reads `~/.claude`
-    /// or `~/.codex`. Nil when the payloads are not JSON objects or open no session.
+    /// or `~/.codex`. Each payload goes through the agent's hook dialect first, as `bellhop-hook`
+    /// does. Nil when the payloads are not JSON objects, the agent has no dialect, or no session opens.
     static func run(_ fixture: ScenarioFixture) -> AgentSession? {
         _ = TestEnv.support
+        guard let dialect = HookDialect.of(fixture.agent) else { return nil }
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.branchLookup = { _ in nil }
         var sessionID: String?
         for (index, raw) in fixture.events.enumerated() {
-            guard let event = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
+            guard let native = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
+            let event = dialect.event(from: native)
             sessionID = event["session_id"] as? String ?? sessionID
             store.ingest(["v": 1, "agent": fixture.agent.rawValue, "event": event,
                           "ts": date(ofEvent: index).timeIntervalSince1970])
@@ -182,14 +185,30 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
         }
     }
 
-    @Test func everyFixtureEventIsAJSONObjectNamingItsHookEvent() {
+    @Test func everyFixtureEventIsAJSONObjectWhoseCanonicalFormNamesItsHookEvent() {
         for fixture in allScenarioFixtures {
+            let dialect = HookDialect.of(fixture.agent)
+            #expect(dialect != nil, "\(fixture.testDescription)")
             for raw in fixture.events {
-                let object = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
-                #expect(object?["hook_event_name"] is String, "\(fixture.testDescription)")
-                #expect(object?["session_id"] is String, "\(fixture.testDescription)")
+                let native = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                #expect(native != nil, "\(fixture.testDescription)")
+                let event = native.flatMap { dialect?.event(from: $0) }
+                #expect(event?["hook_event_name"] is String, "\(fixture.testDescription)")
+                #expect(event?["session_id"] is String, "\(fixture.testDescription)")
             }
         }
+    }
+
+    @Test func everyKnownAgentHasAHookDialect() {
+        for descriptor in AgentDescriptor.all {
+            #expect(HookDialect.of(descriptor.id) != nil, "\(descriptor.id)")
+        }
+    }
+
+    @Test func aFixtureForAnAgentWithNoDialectOpensNoSession() {
+        let event = #"{"session_id":"s-1","hook_event_name":"Stop"}"#
+        #expect(ScenarioRunner.run(stub("claude", .stop, events: [event])) != nil)
+        #expect(ScenarioRunner.run(stub("agy", .stop, events: [event])) == nil)
     }
 
     @Test func theCodexQuestionGapIsTheOnlyUndeclaredPair() {

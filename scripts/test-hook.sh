@@ -143,6 +143,19 @@ check "no argument still gives claude" test "$(q 2 "d['agent']")" = "claude"
 wait_lines 3
 check "codex argv: spool removed on SessionEnd" test ! -e "$SPOOL/cx-1.json"
 check "codex argv: SessionEnd forwarded as codex" test "$(q 3 "d['agent'],d['event']['hook_event_name']")" = "codex SessionEnd"
+CXPAYLOAD=$(python3 -I -c '
+import json
+print(json.dumps({"session_id":"cx-2","hook_event_name":"PostToolUse","tool_name":"Bash",
+ "tool_input":{"command":"y"*1501,"list":list(range(30))},"tool_response":{"stdout":"HUGE"*1000},
+ "prompt":"p"*4001}))')
+"$HOOK" codex <<<"$CXPAYLOAD" >/dev/null
+wait_lines 4
+check "codex argv: tool_response stripped" test "$(q 4 "'tool_response' in d['event']")" = "False"
+check "codex argv: no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
+check "codex argv: tool_input string clipped to 1500 + ellipsis" test "$(q 4 "len(d['event']['tool_input']['command'])")" = "1501"
+check "codex argv: tool_input list capped at 20" test "$(q 4 "len(d['event']['tool_input']['list'])")" = "20"
+check "codex argv: prompt clipped to 4000 + ellipsis" test "$(q 4 "len(d['event']['prompt'])")" = "4001"
+check "codex argv: spool holds the trimmed event" test "$(python3 -I -c "import json;d=json.load(open('$SPOOL/cx-2.json'));print('tool_response' in d['event'], len(d['event']['tool_input']['command']))")" = "False 1501"
 stop_listener
 for case in "invalid JSON" "empty stdin" "JSON array"; do
   case "$case" in
