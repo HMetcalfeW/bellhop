@@ -16,10 +16,13 @@
 # a pipe, so the console shows neither the marker nor progress until the end; the event file is
 # written as the events happen.
 #
-# On a hang the guard prints FAIL and the tests that started and did not finish to stderr, stops the
-# process group and every descendant of it (TERM, then KILL after five seconds), and exits 124.
-# SIGTERM and SIGHUP stop them the same way. The descendants matter: swiftpm-testing-helper makes
-# its own process group, so a group kill alone leaves it running. Usage errors exit 2.
+# On a hang the guard prints FAIL, stops the process group and every descendant of it (TERM, then
+# KILL after five seconds), prints the tests that started and did not finish to stderr, and exits
+# 124. The stop comes before the report so that a report that fails cannot leave the command running.
+# SIGINT, SIGTERM and SIGHUP stop the group the same way (exits 130, 143, 129). SIGINT is handled
+# because COMMAND is in another process group, so a terminal's Ctrl-C reaches only the guard. The
+# descendants matter: swiftpm-testing-helper makes its own process group, so a group kill alone
+# leaves it running. Usage errors exit 2.
 #
 # COMMAND reads /dev/null: a background process group that reads the terminal is stopped by the kernel.
 set -euo pipefail
@@ -71,50 +74,94 @@ unfinished_from_console() {
   ' "$log"
 }
 
-# Test ids are unique in the event stream, so a set difference is exact. A last line that is still
-# being written does not parse and is skipped.
-unfinished_from_events() {
-  python3 -I - "$events" <<'PY'
+# MODE is "unfinished" or "issues". Test ids are unique in the event stream, so a set difference is
+# exact. A last line that is still being written does not parse and is skipped, and so is any
+# record that is not a JSON object. Issues already recorded are listed because `swift test` holds
+# its console output back and the event file is deleted after the run, so a kill would lose them.
+read_events() { # MODE
+  python3 -I - "$events" "$1" <<'PY'
 import json
 import sys
+
+ISSUE_CAP = 20
 
 names = {}
 started = []
 finished = set()
+issues = []
 with open(sys.argv[1], errors="replace") as stream:
     for line in stream:
         try:
             record = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(record, dict):
+            continue
         payload = record.get("payload", {})
+        if not isinstance(payload, dict):
+            continue
         if record.get("kind") == "test":
             names[payload.get("id")] = (payload.get("kind"), payload.get("name"))
         elif payload.get("kind") == "testStarted":
             started.append(payload.get("testID"))
         elif payload.get("kind") in ("testEnded", "testSkipped"):
             finished.add(payload.get("testID"))
-for test_id in started:
-    if test_id in finished:
-        continue
-    kind, name = names.get(test_id, ("function", test_id))
-    print("  " + ("Suite" if kind == "suite" else "Test") + " " + str(name))
+        elif payload.get("kind") == "issueRecorded":
+            issues.append(payload)
+
+if sys.argv[2] == "unfinished":
+    for test_id in started:
+        if test_id in finished:
+            continue
+        kind, name = names.get(test_id, ("function", test_id))
+        print("  " + ("Suite" if kind == "suite" else "Test") + " " + str(name))
+else:
+    def field(value, key):
+        return value.get(key) if isinstance(value, dict) else None
+
+    shown = 0
+    for payload in issues:
+        issue = payload.get("issue")
+        if field(issue, "isKnown") is True:
+            continue
+        shown += 1
+        if shown > ISSUE_CAP:
+            continue
+        test_id = payload.get("testID")
+        name = names.get(test_id, (None, test_id))[1] or "unknown test"
+        messages = payload.get("messages")
+        texts = [str(field(m, "text")) for m in messages if field(m, "text")] if isinstance(messages, list) else []
+        where = field(issue, "sourceLocation")
+        place = ""
+        if isinstance(where, dict) and (where.get("_filePath") or where.get("fileID")):
+            place = " (" + str(where.get("_filePath") or where.get("fileID")) + ":" + str(where.get("line")) + ")"
+        detail = " ".join(" ".join(texts).split())[:300]
+        print("  " + str(name) + ": " + (detail or "issue recorded") + place)
+    if shown > ISSUE_CAP:
+        print("  ... and " + str(shown - ISSUE_CAP) + " more")
 PY
 }
 
+# Best effort: the caller has already decided to exit 124, so a failing reader falls back to the
+# console, and then to the tail, instead of ending the guard.
 report() {
-  local names=""
+  local names="" issues=""
   if [ -n "$events" ] && [ -s "$events" ]; then
-    names="$(unfinished_from_events)"
+    names="$(read_events unfinished)" || names="$(unfinished_from_console)" || names=""
+    issues="$(read_events issues)" || issues=""
   else
-    names="$(unfinished_from_console)"
+    names="$(unfinished_from_console)" || names=""
   fi
   if [ -n "$names" ]; then
     echo "Started and not finished:"
     echo "$names"
   else
     echo "Last 20 lines of output:"
-    tail -n 20 "$log"
+    tail -n 20 "$log" || true
+  fi
+  if [ -n "$issues" ]; then
+    echo "Issues recorded before the hang:"
+    echo "$issues"
   fi
 }
 
@@ -166,7 +213,7 @@ marker_seen() {
 }
 
 trap 'rm -f "$log"' EXIT
-for sig in HUP:129 TERM:143; do
+for sig in HUP:129 INT:130 TERM:143; do
   # shellcheck disable=SC2064  # the signal name and code are meant to be expanded now
   trap "stop_group; exit ${sig#*:}" "${sig%%:*}"
 done
@@ -189,8 +236,8 @@ while kill -0 "$leader" 2>/dev/null; do
   if [ "$armed" -eq 0 ] && marker_seen; then armed=1; silent=0; fi
   if [ "$armed" -eq 1 ] && [ "$silent" -ge $((limit * 5)) ]; then
     echo "FAIL: no output for $limit s" >&2
-    report >&2
     stop_group
+    report >&2 || true
     exit 124
   fi
 done

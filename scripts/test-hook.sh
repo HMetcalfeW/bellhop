@@ -910,12 +910,12 @@ HCSET="$HCH/.claude/settings.json"
 : > "$T/hc.all"
 hsmode() { printf '%s' "$2" > "$HS/$1.mode"; }
 # runhc ARGS...: one run of `harness-config`. Sets rc; stdout is in hc.out and stderr in hc.err, and both are
-# appended to hc.all for the secrecy search. A 40 s guard turns a hang into rc 999; a healthy run is far inside it.
+# appended to hc.all for the secrecy search. The run ends when the hook does: a clock here would measure how
+# busy the machine is, and a hook that really hangs is stopped by the run-level guard.
 runhc() {
   rm -f "$T/hc.out" "$T/hc.err" "$T/fake-calls.log" "$T/fake-methods.log" "$T/fake-bad.log" "$T/fake-app-pid" "$T/modellist.log" "$T/fake-env.txt"
   BELLHOP_HOME="$HCH" CODEX_HOME="${HC_CODEX_HOME-$HCX}" BELLHOP_CODEX="${HC_CODEX-$FC}" "$HOOK" harness-config "$@" >"$T/hc.out" 2>"$T/hc.err" & local hp=$!
-  for _ in $(seq 400); do kill -0 "$hp" 2>/dev/null || break; sleep 0.1; done
-  if kill -0 "$hp" 2>/dev/null; then kill -9 "$hp"; wait "$hp" 2>/dev/null; rc=999; else wait "$hp"; rc=$?; fi
+  wait "$hp"; rc=$?
   cat "$T/hc.out" "$T/hc.err" >> "$T/hc.all"
 }
 hjq() { python3 -I -c "import json;d=json.load(open('$T/hc.out'));R={(x['id'],x.get('instance')):x for x in d['readings']};assert $1"; }
@@ -1066,7 +1066,7 @@ for blank in '' ' ' $'\n' $' \t\r\n '; do
 done
 rm -f "$HCSET"; mkfifo "$HCSET"
 runhc read claude
-check "harness-config/claude: a FIFO as the user file does not block" test $rc -ne 999
+# A hook that opened the FIFO would wait for a writer that never comes, so reaching the next line is the check.
 hfail "harness-config/claude: a FIFO as the user file" 6
 rm -f "$HCSET"; head -c 2097152 /dev/zero | tr '\0' ' ' > "$HCSET"
 runhc read claude

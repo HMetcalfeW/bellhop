@@ -5,14 +5,51 @@ import Testing
 @testable import Bellhop
 
 // Real sockets under a short temp directory (sun_path holds about 100 bytes). Every wait is on an
-// event, with a hang guard that only a failure reaches. The handler runs on the main queue, and the
-// full parallel run keeps main busy with rendering tests for seconds at a time (a request waited
-// 7 s for it, and a 10 s ceiling was reached under load), so the guard is far above that.
-// Every wait that precedes an index is a `#require`, so a timeout fails the test instead of
-// crashing the whole test process on an out-of-range read.
+// event and none has a deadline: the handler runs on the main queue, which the full parallel run
+// keeps busy for seconds at a time, so any clock here would measure that queue and not the server.
+// The server's own read deadline is a seam (`Limits.deadline`): tests that are not about it pass one
+// that never fires, and the tests about it fire it by hand.
 
-/// Seconds. Not a deadline any passing run comes near.
-private let hangGuard: TimeInterval = 60
+/// A read deadline that is never armed, for tests that are not about it.
+private func undated(_ edit: (inout DecisionServer.Limits) -> Void = { _ in }) -> DecisionServer.Limits {
+    var limits = DecisionServer.Limits()
+    limits.deadline = { _, _, _ in {} }
+    edit(&limits)
+    return limits
+}
+
+/// Records each deadline the server arms and each one it cancels, and fires one when told to.
+private final class HeldDeadline: @unchecked Sendable {
+    struct Arm {
+        let delay: TimeInterval
+        let fire: () -> Void
+        var cancelled = false
+    }
+
+    private let lock = NSLock()
+    private var recorded: [Arm] = []
+
+    var arms: [Arm] { lock.withLock { recorded } }
+
+    func limits(_ edit: (inout DecisionServer.Limits) -> Void = { _ in }) -> DecisionServer.Limits {
+        var limits = DecisionServer.Limits()
+        limits.deadline = { [self] delay, _, fire in
+            let index = lock.withLock { () -> Int in
+                recorded.append(Arm(delay: delay, fire: fire))
+                return recorded.count - 1
+            }
+            return { [self] in lock.withLock { recorded[index].cancelled = true } }
+        }
+        edit(&limits)
+        return limits
+    }
+
+    /// Runs arm `index`'s `fire` on the server's queue, as the timer would, cancelled or not.
+    func fire(_ index: Int, on queue: DispatchQueue) {
+        let fire = lock.withLock { recorded[index].fire }
+        queue.sync { fire() }
+    }
+}
 
 /// What the handler saw, readable from the test thread.
 private final class Seen: @unchecked Sendable {
@@ -21,6 +58,7 @@ private final class Seen: @unchecked Sendable {
     private var connections: [DecisionServer.Connection] = []
     private var mainFlags: [Bool] = []
     private var goneCount = 0
+    private var admittedConnections: [DecisionServer.Connection] = []
 
     func record(_ line: Data, _ connection: DecisionServer.Connection, onGone: Bool = false) {
         cond.lock()
@@ -47,22 +85,31 @@ private final class Seen: @unchecked Sendable {
     func line(_ i: Int) -> Data { cond.withLock { lines[i] } }
     func connection(_ i: Int) -> DecisionServer.Connection { cond.withLock { connections[i] } }
 
-    @discardableResult
-    func wait(lines n: Int, timeout: TimeInterval = hangGuard) -> Bool {
-        wait(timeout: timeout) { lines.count >= n }
+    /// Called from `beforeStart`, which runs on the server's queue just before the connection's sources
+    /// and read deadline are armed.
+    func admit(_ connection: DecisionServer.Connection) {
+        cond.lock()
+        admittedConnections.append(connection)
+        cond.broadcast()
+        cond.unlock()
     }
 
-    @discardableResult
-    func wait(gone n: Int, timeout: TimeInterval = hangGuard) -> Bool {
-        wait(timeout: timeout) { goneCount >= n }
+    /// The `i`th connection the server admitted, whether or not it has delivered a line.
+    func admitted(_ i: Int) -> DecisionServer.Connection { cond.withLock { admittedConnections[i] } }
+
+    func wait(lines n: Int) { block { lines.count >= n } }
+    func wait(gone n: Int) { block { goneCount >= n } }
+
+    /// Returns once `n` connections have been admitted and, the queue being serial, started.
+    func wait(admitted n: Int, on queue: DispatchQueue) {
+        block { admittedConnections.count >= n }
+        queue.sync {}
     }
 
-    private func wait(timeout: TimeInterval, until done: () -> Bool) -> Bool {
+    private func block(until done: () -> Bool) {
         cond.lock()
         defer { cond.unlock() }
-        let deadline = Date(timeIntervalSinceNow: timeout)
-        while !done() { if !cond.wait(until: deadline) { return done() } }
-        return true
+        while !done() { cond.wait() }
     }
 }
 
@@ -121,18 +168,15 @@ private final class Client {
 
     func halfClose() { shutdown(fd, SHUT_WR) }
 
-    /// Reads until EOF (a reset counts as one) or `timeout`.
-    func readToEnd(timeout: TimeInterval = hangGuard) -> (bytes: Data, eof: Bool) {
+    /// Reads until EOF (a reset counts as one) or a read error.
+    func readToEnd() -> (bytes: Data, eof: Bool) {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 256)
-        let deadline = Date(timeIntervalSinceNow: timeout)
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         while true {
-            let remaining = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
-            if remaining == 0 { return (data, false) }
-            let ready = poll(&pfd, 1, remaining)
+            let ready = poll(&pfd, 1, -1)
             if ready < 0 && errno == EINTR { continue }
-            if ready <= 0 { return (data, false) }
+            if ready < 0 { return (data, false) }
             let n = read(fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
             if n < 0 { return (data, errno == ECONNRESET) }
@@ -163,7 +207,7 @@ private func drainMain() {
     done.wait()
 }
 
-@Suite(.serialized, .timeLimit(.minutes(2))) struct DecisionServerTests {
+@Suite(.serialized) struct DecisionServerTests {
     private struct Rig {
         let directory: String
         let path: String
@@ -172,7 +216,8 @@ private func drainMain() {
     }
 
     /// A started server; `handle` runs on the main queue for each request, after it is recorded.
-    private func rig(limits: DecisionServer.Limits = .init(),
+    /// `limits` has a read deadline that never fires unless the test passes its own.
+    private func rig(limits: DecisionServer.Limits = undated(),
                      peerAllowed: @escaping (uid_t) -> Bool = { $0 == getuid() },
                      watchGone: Bool = true,
                      handle: ((Data, DecisionServer.Connection) -> Void)? = nil) throws -> Rig {
@@ -183,6 +228,7 @@ private func drainMain() {
             seen.record(line, connection, onGone: watchGone)
             handle?(line, connection)
         }
+        server.beforeStart = { seen.admit($0) }
         try server.start()
         return Rig(directory: directory, path: path, seen: seen, server: server)
     }
@@ -202,7 +248,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line("{\"v\":1,\"x\":\"y\"}"))
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         #expect(r.seen.line(0) == Data("{\"v\":1,\"x\":\"y\"}".utf8))
         #expect(r.seen.allOnMain)
         r.seen.connection(0).finish(decision)
@@ -217,7 +263,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         r.seen.connection(0).finish(.allow)
         #expect(client.hookReply() == Data("{\"d\":\"allow\"}".utf8))
     }
@@ -227,7 +273,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         r.seen.connection(0).finish(nil)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
@@ -244,7 +290,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         let connection = r.seen.connection(0)
         connection.finish(first)
         connection.finish(second)
@@ -268,7 +314,7 @@ private func drainMain() {
         let client = try #require(Client(path: r.path))
         let body = String(repeating: "a", count: 120 * 1024)
         client.send(line(body))
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         #expect(r.seen.line(0).count == 120 * 1024)
         r.seen.connection(0).finish(.deny)
         #expect(client.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
@@ -288,7 +334,7 @@ private func drainMain() {
     }
 
     @Test func aTerminatedLineOverTheCapIsClosedUnanswered() throws {
-        let r = try rig(limits: .init(lineCap: 64))
+        let r = try rig(limits: undated { $0.lineCap = 64 })
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line(String(repeating: "a", count: 65)))
@@ -326,8 +372,81 @@ private func drainMain() {
         #expect(r.seen.gone == 0)
     }
 
-    @Test func aSilentClientTimesOut() throws {
-        let r = try rig(limits: .init(readTimeout: 0.05))
+    // The read deadline is held by the test: it records when the server arms and cancels it, and the
+    // test fires it on the server's queue when it wants the deadline to have passed.
+
+    /// A server whose deadline is held, with one client connected and the deadline armed for it.
+    private func heldRig(_ held: HeldDeadline) throws -> (rig: Rig, client: Client) {
+        let r = try rig(limits: held.limits { $0.readTimeout = 7 })
+        let client = try #require(Client(path: r.path))
+        r.seen.wait(admitted: 1, on: r.server.queue)
+        // A test that fires arm 0 would otherwise crash the run on an empty list.
+        try #require(held.arms.count == 1, "the deadline was armed")
+        return (r, client)
+    }
+
+    @Test func theDeadlineIsCancelledOnceTheLineIsIn() throws {
+        let held = HeldDeadline()
+        let (r, client) = try heldRig(held)
+        defer { cleanUp(r) }
+        #expect(held.arms.map(\.delay) == [7], "armed once, with the read timeout")
+        #expect(held.arms.map(\.cancelled) == [false])
+        client.send(line())
+        r.seen.wait(lines: 1)
+        // The reply has not been asked for yet, so only the line can have cancelled it.
+        #expect(held.arms.map(\.cancelled) == [true])
+        r.seen.connection(0).finish(.allow)
+        #expect(client.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
+    }
+
+    @Test func aDeadlineThatFiresAfterTheLineIsInChangesNothing() throws {
+        let held = HeldDeadline()
+        let (r, client) = try heldRig(held)
+        defer { cleanUp(r) }
+        client.send(line())
+        r.seen.wait(lines: 1)
+        // A deadline already running when the line arrived cannot be recalled by cancelling it.
+        held.fire(0, on: r.server.queue)
+        r.seen.connection(0).finish(.allow)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
+        #expect(eof)
+    }
+
+    @Test func aSilentClientIsClosedWhenTheDeadlineFires() throws {
+        let held = HeldDeadline()
+        let (r, client) = try heldRig(held)
+        defer { cleanUp(r) }
+        var pending = pollfd(fd: client.fd, events: Int16(POLLIN), revents: 0)
+        #expect(poll(&pending, 1, 0) == 0, "nothing closes the client before the deadline")
+        held.fire(0, on: r.server.queue)
+        let (bytes, eof) = client.readToEnd()
+        #expect(bytes.isEmpty)
+        #expect(eof)
+        drainMain()
+        #expect(r.seen.count == 0)
+    }
+
+    /// Returns once the server has read everything the client sent so far and finished handling it.
+    /// A write to a Unix socket lands in the peer's receive buffer before it returns, so an empty
+    /// buffer means the server's `read` has taken the bytes. That `read` and the handling after it
+    /// run under the connection's lock, which `descriptor` takes, so the handling is over once it returns.
+    private func drained(_ connection: DecisionServer.Connection) {
+        while true {
+            var byte: UInt8 = 0
+            let pending = recv(connection.descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+            if pending <= 0 { break }
+            usleep(1_000)  // a poll interval, not a deadline
+        }
+        _ = connection.descriptor
+    }
+
+    @Test func theDefaultDeadlineClosesASilentClient() throws {
+        // The one test that runs the deadline the app uses: a short delay, and no clock here. The
+        // server's own timer is what ends the wait for EOF.
+        var limits = DecisionServer.Limits()
+        limits.readTimeout = 0.05
+        let r = try rig(limits: limits)
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         let (bytes, eof) = client.readToEnd()
@@ -337,66 +456,35 @@ private func drainMain() {
         #expect(r.seen.count == 0)
     }
 
-    private enum Drip { case closedInTime, closedAfterAStall, neverClosed }
-
-    /// Sends one byte every 20 ms until a send fails. A close counts for the deadline only when no
-    /// gap since `start` reached `timeout`; after a longer gap even a deadline that restarts on every
-    /// byte would have closed the connection.
-    private func drip(_ client: Client, timeout: Duration, since start: ContinuousClock.Instant) -> Drip {
-        let clock = ContinuousClock()
-        var last = start
-        var stalled = false
-        let giveUp = Date(timeIntervalSinceNow: hangGuard)
-        while Date() < giveUp {
-            let now = clock.now
-            if now - last >= timeout { stalled = true }
-            last = now
-            if !client.send("a") {
-                // A stall between reading the clock and the send is a gap too.
-                if clock.now - last >= timeout { stalled = true }
-                return stalled ? .closedAfterAStall : .closedInTime
-            }
-            usleep(20_000)
+    @Test func bytesBeforeTheLineIsCompleteDoNotRearmTheDeadline() throws {
+        let held = HeldDeadline()
+        let (r, client) = try heldRig(held)
+        defer { cleanUp(r) }
+        let connection = r.seen.admitted(0)
+        // Each part is its own read, so a deadline re-armed when a read leaves the line unfinished shows.
+        for part in ["{\"v\"", ":1"] {
+            client.send(part)
+            drained(connection)
+            #expect(held.arms.count == 1, "a read that left the line unfinished re-armed the deadline")
         }
-        return .neverClosed
+        client.send("}\n")
+        r.seen.wait(lines: 1)
+        #expect(held.arms.count == 1, "one deadline for the whole line, however many reads it took")
+        r.seen.connection(0).finish(nil)
     }
 
-    @Test func aSlowDripDoesNotExtendTheDeadline() throws {
-        let timeout: TimeInterval = 0.2
-        let r = try rig(limits: .init(readTimeout: timeout))
+    @Test func theDeadlineClosesAClientThatNeverFinishesItsLine() throws {
+        let held = HeldDeadline()
+        let (r, client) = try heldRig(held)
         defer { cleanUp(r) }
-        // One absolute deadline closes the connection while the client is still dripping, so a send
-        // fails. A deadline that restarted on every byte would leave the loop running to the hang
-        // guard. A runner stall can stretch one gap past the timeout and close any server, so such an
-        // attempt proves nothing and is repeated on a fresh connection.
-        var outcome = Drip.closedAfterAStall
-        var client: Client?
-        for _ in 0..<5 where outcome == .closedAfterAStall {
-            let start = ContinuousClock().now
-            let attempt = try #require(Client(path: r.path))
-            client = attempt
-            outcome = drip(attempt, timeout: .seconds(timeout), since: start)
-        }
-        try #require(outcome != .closedAfterAStall, "every attempt had a gap as long as the timeout")
-        try #require(outcome == .closedInTime, "the server kept reading a client that never finished its line")
-        let (bytes, eof) = try #require(client).readToEnd()
+        client.send("{\"v\"")
+        drained(r.seen.admitted(0))
+        held.fire(0, on: r.server.queue)
+        let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
         #expect(eof)
         drainMain()
         #expect(r.seen.count == 0)
-    }
-
-    @Test func theTimeoutStopsOnceTheLineIsIn() throws {
-        // The line has to beat the timer, and the server's queue can be starved for a while under
-        // load, so the timeout is long next to anything a passing run needs.
-        let r = try rig(limits: .init(readTimeout: 1))
-        defer { cleanUp(r) }
-        let client = try #require(Client(path: r.path))
-        client.send(line())
-        try #require(r.seen.wait(lines: 1))
-        usleep(1_300_000)
-        r.seen.connection(0).finish(.allow)
-        #expect(client.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
     }
 
     // MARK: Two clients, peers that leave
@@ -408,7 +496,7 @@ private func drainMain() {
         let second = try #require(Client(path: r.path))
         first.send(line("{\"n\":1}"))
         second.send(line("{\"n\":2}"))
-        try #require(r.seen.wait(lines: 2))
+        r.seen.wait(lines: 2)
         for i in 0..<2 {
             let wanted: ReplyDecision = r.seen.line(i) == Data("{\"n\":1}".utf8) ? .allow : .deny
             r.seen.connection(i).finish(wanted)
@@ -422,9 +510,9 @@ private func drainMain() {
         defer { cleanUp(r) }
         var client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         client = try #require(Client(path: r.path))  // the first is released and closes
-        try #require(r.seen.wait(gone: 1))
+        r.seen.wait(gone: 1)
         r.seen.connection(0).finish(.allow)
         drainMain()
         #expect(r.seen.gone == 1)
@@ -438,9 +526,9 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         client.send("x")
-        try #require(r.seen.wait(gone: 1))
+        r.seen.wait(gone: 1)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
         #expect(eof)
@@ -460,7 +548,7 @@ private func drainMain() {
             c.send(line())
             held.append(c)
         }
-        try #require(r.seen.wait(lines: 8))
+        r.seen.wait(lines: 8)
         let ninth = try #require(Client(path: r.path))
         ninth.send(line())
         let (bytes, eof) = ninth.readToEnd()
@@ -473,7 +561,7 @@ private func drainMain() {
         #expect(held[0].readToEnd().eof)
         let tenth = try #require(Client(path: r.path))
         tenth.send(line("{\"n\":10}"))
-        try #require(r.seen.wait(lines: 9))
+        r.seen.wait(lines: 9)
         #expect(r.seen.line(8) == Data("{\"n\":10}".utf8))
         r.seen.connection(8).finish(.allow)
         #expect(tenth.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
@@ -507,7 +595,7 @@ private func drainMain() {
         #expect(fcntl(listener, F_GETFD) & FD_CLOEXEC != 0)
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         let accepted = r.seen.connection(0).descriptor
         #expect(accepted >= 0)
         #expect(fcntl(accepted, F_GETFD) & FD_CLOEXEC != 0)
@@ -523,7 +611,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
 
         // Plain posix_spawn inherits every descriptor that is not close-on-exec.
         var pid: pid_t = 0
@@ -596,7 +684,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         let waiting = r.seen.connection(0)
 
         r.server.stop()
@@ -613,7 +701,7 @@ private func drainMain() {
         try r.server.start()
         let again = try #require(Client(path: r.path))
         again.send(line("{\"n\":2}"))
-        try #require(r.seen.wait(lines: 2))
+        r.seen.wait(lines: 2)
         r.seen.connection(1).finish(.deny)
         #expect(again.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
@@ -643,7 +731,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         var pfd = pollfd(fd: client.fd, events: Int16(POLLIN), revents: 0)
         #expect(poll(&pfd, 1, 50) == 0)
         r.seen.connection(0).finish(nil)
@@ -668,7 +756,7 @@ private func drainMain() {
         try server.start()
         let client = try #require(Client(path: path))
         client.send(line())
-        try #require(ran.wait(timeout: .now() + hangGuard) == .success)
+        ran.wait()
         // The queue is serial: this returns once the admit that ran the hook, and so `start`, is done.
         server.queue.sync {}
         let connection = try #require(caught.value)
@@ -686,7 +774,7 @@ private func drainMain() {
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         let connection = r.seen.connection(0)
         #expect(!connection.descriptorReleased)
         connection.finish(nil)
@@ -902,13 +990,13 @@ private func drainMain() {
     ] as [([Int32], Int)])
     func aReplyThatCannotBeWrittenAtOnceIsStillDeliveredWhole(errors: [Int32], chunk: Int) throws {
         let flaky = FlakyWrite(errors: errors, chunk: chunk)
-        var limits = DecisionServer.Limits()
+        var limits = undated()
         limits.write = { flaky($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes == Data(DecisionWire.allowLine.utf8))
@@ -919,14 +1007,14 @@ private func drainMain() {
     @Test(arguments: [EAGAIN, ENOBUFS])
     func aSocketThatNeverTakesTheReplyEndsUnansweredWithinTheWriteTimeout(error: Int32) throws {
         let flaky = FlakyWrite(errors: Array(repeating: error, count: 1_000_000))
-        var limits = DecisionServer.Limits()
+        var limits = undated()
         limits.writeTimeout = 0.1
         limits.write = { flaky($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
@@ -961,14 +1049,14 @@ private func drainMain() {
 
     @Test func aKernelOutOfBuffersIsRetriedAfterAPauseNotSpunOn() throws {
         let stuck = StuckWrite(first: 0, error: ENOBUFS)
-        var limits = DecisionServer.Limits()
+        var limits = undated()
         limits.writeTimeout = 1
         limits.write = { stuck($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
@@ -981,14 +1069,14 @@ private func drainMain() {
     @Test(arguments: [EAGAIN, ENOBUFS])
     func aPartlyWrittenReplyThatCannotFinishNeverLooksLikeAFullLine(error: Int32) throws {
         let stuck = StuckWrite(first: 5, error: error)
-        var limits = DecisionServer.Limits()
+        var limits = undated()
         limits.writeTimeout = 0.1
         limits.write = { stuck($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes == Data(DecisionWire.allowLine.utf8.prefix(5)))
@@ -999,13 +1087,13 @@ private func drainMain() {
 
     @Test func aHardWriteErrorEndsUnansweredAtOnce() throws {
         let flaky = FlakyWrite(errors: [EIO])
-        var limits = DecisionServer.Limits()
+        var limits = undated()
         limits.write = { flaky($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
         let client = try #require(Client(path: r.path))
         client.send(line())
-        try #require(r.seen.wait(lines: 1))
+        r.seen.wait(lines: 1)
         r.seen.connection(0).finish(.deny)
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)

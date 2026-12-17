@@ -23,6 +23,13 @@ final class DecisionServer {
         var writeTimeout: TimeInterval = 2
         /// `write(2)`; replaceable so tests can make it fail the way a full or exhausted socket does.
         var write: (Int32, UnsafeRawPointer, Int) -> Int = { Darwin.write($0, $1, $2) }
+        /// Arms a connection's read deadline: `fire` runs on `queue` after the delay unless the returned
+        /// closure was called first. Replaceable so a test decides when, and whether, it fires.
+        var deadline: (TimeInterval, DispatchQueue, @escaping () -> Void) -> () -> Void = { delay, queue, fire in
+            let item = DispatchWorkItem(block: fire)
+            queue.asyncAfter(deadline: .now() + delay, execute: item)
+            return item.cancel
+        }
     }
 
     /// One waiting hook. The handler keeps it until the request ends, then calls `finish` once.
@@ -34,7 +41,7 @@ final class DecisionServer {
         private let lock = NSLock()
         private var fd: Int32
         private var source: DispatchSourceRead?
-        private var timer: DispatchSourceTimer?
+        private var cancelDeadline: (() -> Void)?
         private var buffer = Data()
         private var delivered = false
         private var finished = false
@@ -43,6 +50,7 @@ final class DecisionServer {
         private let lineCap: Int
         private let writeTimeout: TimeInterval
         private let writeBytes: (Int32, UnsafeRawPointer, Int) -> Int
+        private let armDeadline: (TimeInterval, DispatchQueue, @escaping () -> Void) -> () -> Void
         private let deliver: (Data, Connection) -> Void
         private let onClosed: (Connection) -> Void
 
@@ -52,6 +60,7 @@ final class DecisionServer {
             lineCap = limits.lineCap
             writeTimeout = limits.writeTimeout
             writeBytes = limits.write
+            armDeadline = limits.deadline
             self.deliver = deliver
             self.onClosed = onClosed
         }
@@ -93,13 +102,9 @@ final class DecisionServer {
                 close(fd)
                 self?.markReleased()
             }
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler { [weak self] in self?.timedOut() }
             source = src
-            self.timer = timer
             src.resume()
-            timer.resume()
+            cancelDeadline = armDeadline(timeout, queue) { [weak self] in self?.timedOut() }
         }
 
         /// Closes without writing and without telling the handler (a `stop()`).
@@ -165,8 +170,8 @@ final class DecisionServer {
             let line = Data(buffer[0..<newline])
             buffer = Data()
             delivered = true
-            timer?.cancel()
-            timer = nil
+            cancelDeadline?()
+            cancelDeadline = nil
             deliver(line, self)
         }
 
@@ -206,8 +211,8 @@ final class DecisionServer {
         private func endLocked(notifyGone: Bool) {
             guard !closed else { return }
             closed = true
-            timer?.cancel()
-            timer = nil
+            cancelDeadline?()
+            cancelDeadline = nil
             shutdown(fd, SHUT_RDWR)
             source?.cancel()
             source = nil

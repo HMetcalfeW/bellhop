@@ -137,6 +137,8 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(launched)
         #expect(!atReturn, "not run when detached returned")
         #expect(!afterDrain, "not run after the queue drained")
+        // Without a launched child nothing would ever open the pipe for reading.
+        guard launched else { return }
         await fifo.release()
         var status: Int32?
         for await value in statuses { status = value; break }
@@ -163,6 +165,8 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         let r = await result("/bin/sh", ["-c", "printf parent; /bin/cat \"$1\" &", "sh", fifo.path])
         #expect(r.0 == 0)
         #expect(r.1 == "parent")
+        // Without the shell's own output nothing is known to have started the reader that release() waits for.
+        guard r.0 == 0, r.1 == "parent" else { return }
         await fifo.release()
     }
 

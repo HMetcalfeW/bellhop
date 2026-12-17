@@ -190,22 +190,30 @@ check "test.sh gives swift test an event file" grep -q -- '--event-stream-output
 check "test.sh runs test-hook.sh through the guard" grep -q 'hang-guard.sh -- scripts/test-hook.sh' "$TEST_SH"
 check "test.sh runs this test in the full run" grep -q 'test-hang-guard.sh' "$TEST_SH"
 
-# 9. A signal to the guard stops the group the same way.
-for sig in TERM HUP; do
+# 9. A signal to the guard stops the group the same way. The guard is started with job control so it
+# has its own process group, as a shell job has, and does not inherit an ignored SIGINT. INT-GROUP
+# signals the guard's whole group, as a terminal's Ctrl-C does; the command is in another group.
+for spec in TERM HUP INT INT-GROUP; do
+  sig="${spec%%-*}"
   rm -f "$dir/fake.pid" "$dir/grandchild.pid"
   code=0
+  set -m
   BELLHOP_TEST_HANG_SECONDS=60 FAKE_DIR="$dir" "$GUARD" -- "$fakes/hang" >"$dir/out" 2>"$dir/err" </dev/null &
   guard_pid=$!
+  set +m
   # The fake writes its grandchild's pid first, so waiting on that file waits for the whole tree.
   until [ -s "$dir/grandchild.pid" ] || ! kill -0 "$guard_pid" 2>/dev/null; do sleep 0.1; done
-  kill "-$sig" "$guard_pid" 2>/dev/null || true
+  case "$spec" in
+    INT-GROUP) kill -INT -- "-$guard_pid" 2>/dev/null || true ;;
+    *) kill "-$sig" "$guard_pid" 2>/dev/null || true ;;
+  esac
   wait "$guard_pid" || code=$?
   out="$(cat "$dir/out")"
   err="$(cat "$dir/err")"
-  case "$sig" in TERM) want=143 ;; HUP) want=129 ;; esac
-  check "SIG$sig stops the guard with $want" code_is "$want"
-  check "SIG$sig stops the command" gone fake
-  check "SIG$sig stops its grandchild" gone grandchild
+  case "$sig" in TERM) want=143 ;; HUP) want=129 ;; INT) want=130 ;; esac
+  check "SIG$spec stops the guard with $want" code_is "$want"
+  check "SIG$spec stops the command" gone fake
+  check "SIG$spec stops its grandchild" gone grandchild
 done
 
 # 10. swift test holds its console output back when stdout is a pipe; the event file is the live
@@ -274,6 +282,80 @@ check "events keep a run alive while the console is silent" code_is 0
 
 run 5 --events
 check "--events without a file is a usage error" code_is 2
+
+# 11. A report that cannot be built must not decide the exit status or leave the command running.
+# The events hold records that are not JSON objects, one with a payload that is not an object, and
+# an issue the run recorded before it hung.
+cat > "$fakes/garbled" <<'STUB'
+#!/bin/bash
+echo $$ > "$FAKE_DIR/fake.pid"
+sleep 300 &
+echo $! > "$FAKE_DIR/grandchild.pid"
+{
+  echo '[1]'
+  echo '"a bare string"'
+  echo 'null'
+  echo '{"kind":"event","payload":5}'
+  echo '{"kind":"test","payload":{"id":"M.S/b()/F.swift:1:1","kind":"function","name":"b()"},"version":0}'
+  echo '{"kind":"event","payload":{"kind":"runStarted","messages":[{"symbol":"default","text":"Test run started."}]},"version":0}'
+  echo '{"kind":"event","payload":{"kind":"testStarted","testID":"M.S/b()/F.swift:1:1"},"version":0}'
+  echo '{"kind":"event","payload":{"kind":"issueRecorded","testID":"M.S/b()/F.swift:1:1","issue":{"isKnown":false,"sourceLocation":{"fileID":"M/F.swift","_filePath":"/src/F.swift","line":7,"column":5}},"messages":[{"symbol":"fail","text":"Expectation failed: (x -> 1) == (y -> 2)"}]},"version":0}'
+  echo '{"kind":"event","payload":{"kind":"issueRecorded","testID":"M.S/b()/F.swift:1:1","issue":{"isKnown":true},"messages":[{"symbol":"fail","text":"expected failure text"}]},"version":0}'
+} >> "$FAKE_EVENTS"
+sleep 300
+STUB
+chmod +x "$fakes/garbled"
+
+: > "$dir/events.jsonl"
+rm -f "$dir/fake.pid" "$dir/grandchild.pid"
+FAKE_EVENTS="$dir/events.jsonl" run 2 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/garbled"
+check "events with non-object records still end in 124" code_is 124
+check "events with non-object records leave no command" gone fake
+check "events with non-object records leave no grandchild" gone grandchild
+check "the report reads past non-object records" err_has "Test b()"
+check "the report has no traceback" err_lacks "Traceback"
+check "a recorded issue is printed" err_has "Expectation failed: (x -> 1) == (y -> 2)"
+check "a recorded issue names its test" err_has "b(): Expectation failed"
+check "a recorded issue gives its location" err_has "/src/F.swift:7"
+check "a known issue is not printed" err_lacks "expected failure text"
+
+# A reader that fails outright: the command is already gone when the report runs, and the exit is 124.
+mkdir -p "$fakes/pybin"
+cat > "$fakes/pybin/python3" <<'STUB'
+#!/bin/bash
+if kill -0 "$(cat "$FAKE_DIR/fake.pid")" 2>/dev/null; then echo alive > "$FAKE_DIR/py.state"; else echo gone > "$FAKE_DIR/py.state"; fi
+echo "python3 broke" >&2
+exit 1
+STUB
+chmod +x "$fakes/pybin/python3"
+: > "$dir/events.jsonl"
+rm -f "$dir/fake.pid" "$dir/grandchild.pid" "$dir/py.state"
+PATH="$fakes/pybin:$PATH" FAKE_EVENTS="$dir/events.jsonl" run 2 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/garbled"
+check "a failing report reader still ends in 124" code_is 124
+check "a failing report reader leaves no command" gone fake
+check "a failing report reader leaves no grandchild" gone grandchild
+check "the command is stopped before the report runs" grep -qx gone "$dir/py.state"
+check "a failing report still says it was a hang" err_has "FAIL: no output for 2 s"
+
+# Many issues are capped.
+cat > "$fakes/many-issues" <<'STUB'
+#!/bin/bash
+echo $$ > "$FAKE_DIR/fake.pid"
+{
+  echo '{"kind":"event","payload":{"kind":"runStarted","messages":[{"symbol":"default","text":"Test run started."}]},"version":0}'
+  for i in $(seq 30); do
+    echo '{"kind":"event","payload":{"kind":"issueRecorded","issue":{"isKnown":false},"messages":[{"symbol":"fail","text":"issue-number-'"$i"'-end"}]},"version":0}'
+  done
+} >> "$FAKE_EVENTS"
+sleep 300
+STUB
+chmod +x "$fakes/many-issues"
+: > "$dir/events.jsonl"
+FAKE_EVENTS="$dir/events.jsonl" run 2 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/many-issues"
+check "a run with many issues still ends in 124" code_is 124
+check "the 20th issue is printed" err_has "issue-number-20-end"
+check "the 21st issue is not printed" err_lacks "issue-number-21-end"
+check "the report says how many were left out" err_has "and 10 more"
 
 [ "$fail" -eq 0 ] && echo "hang-guard tests passed"
 exit "$fail"

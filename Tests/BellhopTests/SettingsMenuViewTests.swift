@@ -1635,7 +1635,12 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.perform(.settings(.openPage(.sounds)))
         c.perform(.settings(.editSlot(SoundSlot(bucket: "codex", moment: .finished))))
         let (host, window) = hosted(c)
-        await mainActorSettled { c.ui.listRegion != nil && !c.ui.targets.isEmpty }
+        // The lazy list has laid out a screenful: a row reaches the foot of the list's region. Row 30 being
+        // absent is read from that update.
+        await mainActorSettled {
+            guard let region = c.ui.listRegion else { return false }
+            return c.ui.targets.contains { $0.rect.maxY >= region.maxY - 0.5 }
+        }
         withExtendedLifetime((host, window)) {}
         let rows = c.settingsModel!.keyRows
         let target = rows[29]
@@ -1654,7 +1659,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.ui.settingsOpen = true
         c.ui.settingsModel = SettingsModel.demo(route: .picker(slot), tab: .builtin)
         let (host, window) = hosted(c)
-        await mainActorSettled { !c.ui.nativeRegions.isEmpty }
+        await mainActorSettled { c.ui.nativeRegions.contains { $0.kind == .text } }
         withExtendedLifetime(window) {}
         #expect(c.ui.nativeRegions.map(\.kind) == [.text])
         func fields(_ v: NSView) -> Int { (v is NSTextField ? 1 : 0) + v.subviews.map(fields).reduce(0, +) }

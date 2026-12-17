@@ -18,12 +18,49 @@ private func realPath(_ url: URL) -> String {
     return String(cString: resolved)
 }
 
+/// Resumes a callback's continuation once. A second call is a product bug, and it is reported as an issue
+/// instead of resuming twice, which would crash the whole test process and lose every other result.
+private final class SingleDelivery<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Never>?
+    private var repeats = 0
+    private var returned = false
+
+    private enum Outcome { case first(CheckedContinuation<Value, Never>), early, late }
+
+    init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
+
+    func deliver(_ value: Value) {
+        let outcome = lock.withLock { () -> Outcome in
+            if let continuation { self.continuation = nil; return .first(continuation) }
+            repeats += 1
+            return returned ? .late : .early
+        }
+        switch outcome {
+        case .first(let continuation): continuation.resume(returning: value)
+        case .early: break  // reported by `finish()`, in the test's own task
+        case .late: Issue.record("the completion was called more than once")
+        }
+    }
+
+    /// Called by the waiting test after it resumed: reports a repeat that came before that.
+    func finish() {
+        let early = lock.withLock { () -> Int in returned = true; return repeats }
+        if early > 0 { Issue.record("the completion was called more than once") }
+    }
+}
+
 /// Waits for the callback `start` arranges, however long the event takes: a time bound would count
 /// the time the test spent queued behind other suites.
 private func awaitEvent<T>(_ start: (@escaping (T) -> Void) -> Void) async -> T {
-    await withCheckedContinuation { continuation in
-        start { continuation.resume(returning: $0) }
+    var delivery: SingleDelivery<T>?
+    let value: T = await withCheckedContinuation { continuation in
+        let once = SingleDelivery(continuation)
+        delivery = once
+        start { once.deliver($0) }
     }
+    delivery?.finish()
+    return value
 }
 
 /// True once nothing is running under `pid` any more.

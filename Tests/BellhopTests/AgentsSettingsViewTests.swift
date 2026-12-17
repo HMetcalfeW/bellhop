@@ -95,6 +95,12 @@ private final class LiveProbe {
     func frame(_ action: AgentsAction) -> CGRect? { targets.first { $0.target == stub(action) }?.rect }
 
     /// The registered actions among `candidates`, top to bottom.
+    /// Whether some target reaches the foot of the list's region: the lazy list has laid out a screenful.
+    var fillsTheList: Bool {
+        guard let region else { return false }
+        return targets.contains { $0.rect.maxY >= region.maxY - 0.5 }
+    }
+
     func actions(among candidates: [AgentsAction]) -> [AgentsAction] {
         candidates.compactMap { action in frame(action).map { (action, $0.minY) } }
             .sorted { $0.1 < $1.1 }.map(\.0)
@@ -103,7 +109,8 @@ private final class LiveProbe {
 
 /// The page laid out live (a ScrollView, a lazy list), where targets and the list region register.
 @MainActor private func live(_ model: AgentsSettingsModel, route: AgentsRoute = .home,
-                             expectsTargets: Bool = true) -> LiveProbe {
+                             expectsTargets: Bool = true,
+                             until ready: (LiveProbe) -> Bool = { _ in true }) async -> LiveProbe {
     let probe = LiveProbe()
     let ui = notchUI()
     let size = CGSize(width: bodyWidth, height: notch.height + pageHeight)
@@ -121,12 +128,10 @@ private final class LiveProbe {
     let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.contentView = host
     host.layoutSubtreeIfNeeded()
-    let deadline = Date().addingTimeInterval(3)
-    while probe.region == nil || (expectsTargets && probe.targets.isEmpty), Date() < deadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-    }
-    // One more turn so everything registered in the same pass has arrived.
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    // Waits for the list region and, where the page has any, its targets, then for `ready`: the control the
+    // test names, drawn by the update whose absences it reads.
+    await mainActorSettled { probe.region != nil && (!expectsTargets || !probe.targets.isEmpty) && ready(probe) }
+    withExtendedLifetime((window, host)) {}
     return probe
 }
 
@@ -494,14 +499,14 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         agents.keyRows(for: route) + [.tab(.claude), .tab(.codex), .retry]
     }
 
-    @Test func theFolderRowIsAFullWidthThirtyTwoPointTargetAtY44() throws {
-        let probe = live(.demo(.claude))
+    @Test func theFolderRowIsAFullWidthThirtyTwoPointTargetAtY44() async throws {
+        let probe = await live(.demo(.claude), until: { $0.frame(.openFolder) != nil })
         let folder = try #require(probe.frame(.openFolder))
         #expect(folder == CGRect(x: 10, y: listTop, width: 540, height: 32), "\(folder)")
     }
 
-    @Test func theTwoSegmentsAreTwentyEightPointTargetsAtY8AboveTheList() throws {
-        let probe = live(.demo(.claude))
+    @Test func theTwoSegmentsAreTwentyEightPointTargetsAtY8AboveTheList() async throws {
+        let probe = await live(.demo(.claude), until: { $0.frame(.tab(.claude)) != nil && $0.frame(.tab(.codex)) != nil })
         let claude = try #require(probe.frame(.tab(.claude))), codex = try #require(probe.frame(.tab(.codex)))
         #expect(claude.minY == pageTop && claude.height == 28 && codex.minY == pageTop && codex.height == 28)
         #expect(claude.minX == 12 && codex.maxX == 548 && abs(claude.width - codex.width) < 1)
@@ -511,9 +516,9 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(region.minX == 10 && region.maxX == 550)
     }
 
-    @Test func onlyTheRowsTheKeysReachAreTargetsAndInTheModelsOrder() throws {
+    @Test func onlyTheRowsTheKeysReachAreTargetsAndInTheModelsOrder() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
-        let probe = live(agents)
+        let probe = await live(agents, until: { $0.fillsTheList })
         let keys = agents.keyRows(for: .home)
         let registered = probe.actions(among: keys)
         #expect(registered.first == .openFolder, "the Folder row leads")
@@ -521,9 +526,9 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
                 "information rows register nothing, so what is laid out is the front of the key order")
     }
 
-    @Test func aRowBelowTheFoldIsNotLaidOutSoItHasNoGeometryButKeysStillReachIt() throws {
+    @Test func aRowBelowTheFoldIsNotLaidOutSoItHasNoGeometryButKeysStillReachIt() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
-        let probe = live(agents)
+        let probe = await live(agents, until: { $0.fillsTheList })
         let keys = agents.keyRows(for: .home)
         #expect(keys.last == .reveal(.claude))
         #expect(probe.frame(.reveal(.claude)) == nil, "the list is lazy: the last row is not laid out")
@@ -541,29 +546,29 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(agents.keyRows(for: .home).allSatisfy { $0.inList }, "every key row is a row of the scrolling list")
     }
 
-    @Test func loadingRegistersOnlyTheTabsAndTheFolderRow() throws {
-        let probe = live(.demo(.loading))
+    @Test func loadingRegistersOnlyTheTabsAndTheFolderRow() async throws {
+        let probe = await live(.demo(.loading), until: { $0.frame(.openFolder) != nil && $0.frame(.tab(.codex)) != nil })
         #expect(probe.targets.count == 3, "\(probe.targets.map(\.target))")
         #expect(probe.frame(.retry) == nil && probe.frame(.openFolder) != nil)
-        let inert = live(AgentsSettingsModel())
+        let inert = await live(AgentsSettingsModel(), until: { $0.frame(.openFolder) != nil && $0.frame(.tab(.codex)) != nil })
         #expect(inert.targets.count == 3, "an inert store reads as loading")
     }
 
-    @Test func aFailureWithNothingCachedOffersTryAgainAsAButtonOnBlackAndNoRows() throws {
-        let probe = live(.demo(.failed))
+    @Test func aFailureWithNothingCachedOffersTryAgainAsAButtonOnBlackAndNoRows() async throws {
+        let probe = await live(.demo(.failed), until: { $0.frame(.retry) != nil })
         let retry = try #require(probe.frame(.retry))
         #expect(retry.minX == 10 && retry.height == 28, "\(retry)")
         #expect(retry.minY > listTop + 32, "under the Folder row and the status line")
         #expect(probe.targets.count == 4, "two segments, the Folder row and Try Again: \(probe.targets.map(\.target))")
-        let invalid = live(.demo(.invalid))
+        let invalid = await live(.demo(.invalid), until: { $0.frame(.retry) != nil })
         #expect(invalid.frame(.retry) != nil && invalid.targets.count == 4)
-        let none = live(.demo(.noCodex))
+        let none = await live(.demo(.noCodex), until: { $0.frame(.retry) != nil })
         #expect(none.frame(.retry) != nil, "Codex not installed can still be tried again")
     }
 
-    @Test func aFailureOverACachedReadPutsTryAgainUnderTheFolderRowInsideTheScrollingList() throws {
+    @Test func aFailureOverACachedReadPutsTryAgainUnderTheFolderRowInsideTheScrollingList() async throws {
         let agents = AgentsSettingsModel.demo(.failedStale)
-        let probe = live(agents)
+        let probe = await live(agents, until: { $0.frame(.retry) != nil && $0.fillsTheList })
         let folder = try #require(probe.frame(.openFolder)), retry = try #require(probe.frame(.retry))
         #expect(folder.maxY <= retry.minY)
         for row in probe.actions(among: agents.keyRows(for: .home)).dropFirst() {
@@ -573,16 +578,18 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(region.contains(CGPoint(x: retry.midX, y: retry.midY)), "Try Again scrolls with the list")
     }
 
-    @Test func aLoadedPageOffersNoTryAgain() {
+    @Test func aLoadedPageOffersNoTryAgain() async throws {
         for state in [AgentsDemoState.claude, .codex, .project, .managed, .noPrompt, .long] {
-            #expect(live(.demo(state)).frame(.retry) == nil, "\(state)")
+            // The Folder row and the first segment are the controls: a Try Again would be drawn in the same update.
+            let probe = await live(.demo(state), until: { $0.frame(.openFolder) != nil && $0.frame(.tab(.claude)) != nil })
+            #expect(probe.frame(.retry) == nil, "\(state)")
         }
     }
 
-    @Test func theFolderPageRegistersOneFullWidthTargetPerFolderInOrder() throws {
+    @Test func theFolderPageRegistersOneFullWidthTargetPerFolderInOrder() async throws {
         let agents = AgentsSettingsModel.demo(.folder)
-        let probe = live(agents, route: .folder)
         let rows = agents.folderRows
+        let probe = await live(agents, route: .folder, until: { $0.frame(.pickFolder(rows.last?.path)) != nil })
         #expect(probe.targets.count == rows.count)
         for (index, row) in rows.enumerated() {
             let frame = try #require(probe.frame(.pickFolder(row.path)), "\(row.title)")
@@ -593,32 +600,32 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(region.minY == pageTop && region.maxY == bottom)
     }
 
-    @Test func aFolderPageWithNoLiveSessionHoldsOnlyYourDefaults() throws {
+    @Test func aFolderPageWithNoLiveSessionHoldsOnlyYourDefaults() async throws {
         let agents = AgentsSettingsModel()
-        let probe = live(agents, route: .folder)
+        let probe = await live(agents, route: .folder, until: { $0.frame(.pickFolder(nil)) != nil })
         #expect(agents.folderRows.count == 1 && probe.targets.count == 1)
         #expect(probe.frame(.pickFolder(nil)) != nil)
     }
 
-    @Test func aListPageRegistersNoTargetBecauseListsAreReadOnly() throws {
-        let probe = live(.demo(.list), route: .list(HarnessRowID("claude.plugins")), expectsTargets: false)
+    @Test func aListPageRegistersNoTargetBecauseListsAreReadOnly() async throws {
+        let probe = await live(.demo(.list), route: .list(HarnessRowID("claude.plugins")), expectsTargets: false)
         #expect(probe.targets.isEmpty, "\(probe.targets.map(\.target))")
         #expect(probe.region?.minY == pageTop)
     }
 
-    @Test func theShownTabChoosesWhichRowsAreTargets() throws {
+    @Test func theShownTabChoosesWhichRowsAreTargets() async throws {
         let agents = AgentsSettingsModel.demo(.claude)
-        let before = live(agents).targets.count
+        let before = await live(agents, until: { $0.frame(.openFolder) != nil }).targets.count
         agents.perform(.tab(.codex))
-        let codex = live(agents)
+        let codex = await live(agents, until: { $0.frame(.openFolder) != nil })
         #expect(codex.frame(.open(HarnessRowID("claude.plugins"))) == nil, "a Claude list is not on the Codex tab")
         #expect(before >= 3 && codex.targets.count >= 3)
     }
 
-    @Test func eachActionTheViewRegistersIsOneOfTheModelsOrATabOrTryAgain() throws {
+    @Test func eachActionTheViewRegistersIsOneOfTheModelsOrATabOrTryAgain() async throws {
         for state in [AgentsDemoState.claude, .codex, .project, .managed, .noPrompt, .long, .failedStale] {
             let agents = AgentsSettingsModel.demo(state)
-            let probe = live(agents)
+            let probe = await live(agents, until: { $0.frame(.openFolder) != nil })
             let known = candidates(agents)
             for target in probe.targets {
                 #expect(known.contains { stub($0) == target.target }, "\(state): \(target.target)")

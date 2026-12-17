@@ -32,6 +32,8 @@ final class EventServer {
     }
     /// Test seam: runs after a connection from another user, or from an unidentifiable peer, is closed unread.
     var afterRejectingPeer: (() -> Void)?
+    /// Test seam: runs on each accepted descriptor once it is close-on-exec, before the peer is checked.
+    var afterAccept: ((Int32) -> Void)?
     /// The volume flags of the socket's directory, replaceable so a test can report an ignore-ownership volume.
     var filesystemFlags: SocketSecurity.FilesystemFlags = SocketSecurity.filesystemFlagsOf
     /// How long, in seconds, a connected client may go without sending before its read gives up. Tests shorten it.
@@ -56,6 +58,8 @@ final class EventServer {
         let listener = socket(AF_UNIX, SOCK_STREAM, 0)
         guard listener >= 0 else { throw Failure(call: "socket", code: errno) }
         fd = listener
+        // Before anything else: nothing may inherit the listener.
+        guard fcntl(listener, F_SETFD, FD_CLOEXEC) == 0 else { throw closeListener("fcntl", errno) }
 
         guard let addr = UnixSocketAddress(path: path) else { throw closeListener("path", ENAMETOOLONG) }
         guard addr.bind(listener) == 0 else { throw closeListener("bind", errno) }
@@ -114,6 +118,12 @@ final class EventServer {
         while true {
             let c = accept(fd, nil, nil)
             if c < 0 { return }
+            // A child must not inherit the connection: holding it, the child would keep the peer open after the server closes it.
+            guard fcntl(c, F_SETFD, FD_CLOEXEC) == 0 else {
+                close(c)
+                continue
+            }
+            afterAccept?(c)
             // Whatever the filesystem says about the socket, only this user's processes are read. Unreadable fails closed.
             guard peerUID(c) == getuid() else {
                 close(c)
