@@ -302,7 +302,7 @@ final class ApprovalRig {
         try Data("hello".utf8).write(to: projectURL.appendingPathComponent("a.txt"))
         try FileManager.default.createDirectory(at: projectURL.appendingPathComponent("sub"),
                                                 withIntermediateDirectories: true)
-        project = ApprovalPolicy.systemResolve(projectURL.path)
+        project = try #require(ApprovalPolicy.resolvePath(projectURL.path))
 
         secrets.data = try StrictJSON.encode(config ?? Self.qrConfig(phone, approval: approval))
         let transport = self.transport
