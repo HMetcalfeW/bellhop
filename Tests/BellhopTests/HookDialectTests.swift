@@ -139,14 +139,14 @@ import Testing
     func aFinalMessagePastFourThousandKeepsItsHeadAndItsTail(middle: Int) {
         let message = String(repeating: "h", count: 1500) + String(repeating: "x", count: middle)
             + String(repeating: "t", count: 2500)
-        let cut = text(HookDialect.claudeV1.event(from: ["last_assistant_message": message])["last_assistant_message"])
+        let cut = text(claude(["last_assistant_message": message])["last_assistant_message"])
         #expect(cut == String(repeating: "h", count: 1500) + " … " + String(repeating: "t", count: 2500))
         #expect(cut.count == 4003)
     }
 
     @Test func aFinalMessageOfExactlyFourThousandIsUntouched() {
         let message = String(repeating: "a", count: 4000)
-        let kept = HookDialect.claudeV1.event(from: ["last_assistant_message": message])["last_assistant_message"]
+        let kept = claude(["last_assistant_message": message])["last_assistant_message"]
         #expect(text(kept) == message)
     }
 
