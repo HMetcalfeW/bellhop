@@ -368,7 +368,8 @@ enum Snapshot {
              ago: 8 * 60, agent: AgentID.agy.rawValue, cwd: api)
         send("a1", ["hook_event_name": "UserPromptSubmit", "prompt": "Run the unit tests and fix whatever fails"],
              ago: 7 * 60, agent: AgentID.agy.rawValue, cwd: api)
-        send("a1", ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t1",
+        // The installer registers no PreToolUse, so a working Antigravity row never shows a running tool.
+        send("a1", ["hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "t1",
                     "tool_input": ["command": "npm test"]], ago: 25, agent: AgentID.agy.rawValue, cwd: api)
 
         let web = "\(projects)/web"

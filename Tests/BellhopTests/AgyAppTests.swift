@@ -1,3 +1,4 @@
+import AppKit
 import BellhopSupport
 import Foundation
 import Testing
@@ -6,6 +7,14 @@ import Testing
 // How the app handles Antigravity: the controller turns the hook binary's `agy-status`,
 // `agy-install` and `agy-uninstall` answers into the shared hook state that Settings → Hooks reads.
 // The hook binary is a fake that answers when the test says so; nothing reads or writes ~/.gemini.
+
+private final class LaunchStatusItem: StatusItemPresenting {
+    var anchorFrame: CGRect?
+    func update(_ content: StatusItemContent) {}
+    func setHighlighted(_ on: Bool) {}
+    func popUp(_ menu: NSMenu) {}
+    func remove() {}
+}
 
 @MainActor @Suite(.serialized) struct AgyAppTests {
     final class Box<T> { var value: T; init(_ v: T) { value = v } }
@@ -59,6 +68,37 @@ import Testing
         rig.c.runSettingsEffect(.refreshHookStatus)
         #expect(rig.runs.value.sorted() == ["agy-status", "status"])
         #expect(rig.hooks.agy == .unknown)
+    }
+
+    /// The real `show()` on a display without a notch, so the panel is never ordered on screen
+    /// and the menu bar item is a fake. Setup reads its stores through fakes, never the real homes.
+    private func launchedRig() -> Rig {
+        let rig = Rig()
+        let c = rig.c
+        c.layoutScreens = { [DisplayGeometryTests.plainLaptop] }
+        c.makeStatusItem = { _ in LaunchStatusItem() }
+        c.hookPresence = { HookPresence() }
+        c.detectAgents = { [] }
+        c.setupStore = SetupStore(load: { true }, save: { _ in })
+        c.codexHooksPath = { SetupInputs.defaultCodexPath }
+        rig.runs.value = []
+        c.show()
+        return rig
+    }
+
+    @Test func launchingReadsAgyStatusBeforeSettingsIsEverOpened() {
+        let rig = launchedRig()
+        #expect(rig.count("agy-status") == 1)
+        #expect(rig.count("status") == 1)
+        #expect(rig.hooks.agy == .unknown)
+        rig.answer("agy-status", code: 0)
+        #expect(rig.hooks.agy == .installed, "the root Hooks row has its value with no Settings visit")
+    }
+
+    @Test func launchingStartsNoInstallOrRemoval() {
+        let rig = launchedRig()
+        #expect(!rig.runs.value.contains { $0 == "agy-install" || $0 == "agy-uninstall" })
+        #expect(rig.hooks.running.isEmpty)
     }
 
     @Test(arguments: [(Int32(0), AgyHookState.installed), (1, .notInstalled), (2, .partial), (5, .error), (127, .error)])

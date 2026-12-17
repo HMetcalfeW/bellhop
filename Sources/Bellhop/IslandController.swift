@@ -387,6 +387,7 @@ final class IslandController: NSObject {
 
     func show() {
         readClaudeStatus(thenEnd: false)
+        readAgyStatus(thenEnd: false)
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
         warmUsage()
