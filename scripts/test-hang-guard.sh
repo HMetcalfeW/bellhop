@@ -358,5 +358,89 @@ check "the 20th issue is printed" err_has "issue-number-20-end"
 check "the 21st issue is not printed" err_lacks "issue-number-21-end"
 check "the report says how many were left out" err_has "and 10 more"
 
+# 12. The guard gives the command its own short TMPDIR and, however the guard ends, stops every
+# process whose command line names that directory, then removes it. A helper started detached is
+# not in the command's process tree, so only its temp path ties it to the run.
+cat > "$fakes/detach" <<'STUB'
+#!/bin/bash
+echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
+# A subshell that ends at once and a group of its own: the helper is reparented to launchd and is
+# neither a descendant nor in the command's group, as the helpers the tests start are. Its command
+# line names the path through $0.
+(
+  set -m
+  sh -c 'while :; do sleep 1; done' "$TMPDIR/marker" >/dev/null 2>&1 &
+  echo $! > "$FAKE_DIR/detached.pid"
+)
+if [ -n "${FAKE_HANG:-}" ]; then
+  echo "detached"
+  sleep 300
+fi
+exit "${FAKE_EXIT:-0}"
+STUB
+chmod +x "$fakes/detach"
+# shellcheck disable=SC2329  # these are invoked through check
+run_dir_gone() { [ -s "$dir/tmpdir" ] && [ ! -e "$(cat "$dir/tmpdir")" ]; }
+# shellcheck disable=SC2329
+run_dir_is_short() { [ "$(wc -c <"$dir/tmpdir")" -lt 40 ]; }
+# shellcheck disable=SC2329
+run_dir_is_ours() { case "$(cat "$dir/tmpdir")" in /tmp/bellhop-run.*/) return 0 ;; *) return 1 ;; esac; }
+# shellcheck disable=SC2329
+run_dir_is_not_callers() { [ "$(cat "$dir/tmpdir")" != "${TMPDIR:-}" ]; }
+
+# A bystander whose command line does not name the run directory must survive every sweep below.
+sleep 1001 &
+echo $! > "$dir/bystander.pid"
+disown
+
+# (a) A normal end: the detached helper is gone, the directory is removed, the status is the command's.
+rm -f "$dir/detached.pid" "$dir/tmpdir"
+run 5 -- "$fakes/detach"
+check "a detached helper: a passing command exits 0" code_is 0
+check "a detached helper is gone after a normal end" gone detached
+check "the run directory is removed after a normal end" run_dir_gone
+rm -f "$dir/detached.pid" "$dir/tmpdir"
+FAKE_EXIT=3 run 5 -- "$fakes/detach"
+check "a detached helper: a failing command's status passes through" code_is 3
+check "a detached helper is gone after a failing end" gone detached
+check "the run directory is removed after a failing end" run_dir_gone
+
+# (b) A hang: 124, the detached helper gone, the directory removed.
+rm -f "$dir/detached.pid" "$dir/tmpdir"
+FAKE_HANG=1 run 1 -- "$fakes/detach"
+check "a hang with a detached helper exits 124" code_is 124
+check "a detached helper is gone after a hang" gone detached
+check "the run directory is removed after a hang" run_dir_gone
+
+# (c) A signal to the guard: the signal's status, the detached helper gone, the directory removed.
+for sig in TERM HUP INT; do
+  rm -f "$dir/detached.pid" "$dir/tmpdir"
+  code=0
+  set -m
+  FAKE_HANG=1 BELLHOP_TEST_HANG_SECONDS=60 FAKE_DIR="$dir" "$GUARD" -- "$fakes/detach" >"$dir/out" 2>"$dir/err" </dev/null &
+  guard_pid=$!
+  set +m
+  until [ -s "$dir/detached.pid" ] || ! kill -0 "$guard_pid" 2>/dev/null; do sleep 0.1; done
+  kill "-$sig" "$guard_pid" 2>/dev/null || true
+  wait "$guard_pid" || code=$?
+  out="$(cat "$dir/out")"
+  err="$(cat "$dir/err")"
+  case "$sig" in TERM) want=143 ;; HUP) want=129 ;; INT) want=130 ;; esac
+  check "SIG$sig with a detached helper exits $want" code_is "$want"
+  check "SIG$sig removes a detached helper" gone detached
+  check "SIG$sig removes the run directory" run_dir_gone
+done
+
+# (d) The command sees its own short TMPDIR, not the caller's.
+rm -f "$dir/detached.pid" "$dir/tmpdir"
+run 5 -- "$fakes/detach"
+check "the command's TMPDIR is under /tmp/bellhop-run." run_dir_is_ours
+check "the command's TMPDIR is short enough for a Unix socket path" run_dir_is_short
+check "the command's TMPDIR is not the caller's" run_dir_is_not_callers
+
+# (e) A process that does not name the run directory is left alone.
+check "a process outside the run is not stopped" kill -0 "$(cat "$dir/bystander.pid")"
+kill "$(cat "$dir/bystander.pid")" 2>/dev/null || true
+
 [ "$fail" -eq 0 ] && echo "hang-guard tests passed"
 exit "$fail"

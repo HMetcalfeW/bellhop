@@ -25,6 +25,12 @@
 # leaves it running. Usage errors exit 2.
 #
 # COMMAND reads /dev/null: a background process group that reads the terminal is stopped by the kernel.
+#
+# COMMAND gets its own TMPDIR, a short directory under /tmp (a Unix socket path holds 104 bytes, and
+# the default TMPDIR is longer). Tests start helpers detached on purpose, so they leave COMMAND's
+# process tree at once and no walk of the tree finds them; the only thing that ties them to this run
+# is that their command line names a path under that directory. However the guard ends (normal end,
+# a hang, a signal), it stops every process whose command line mentions the directory and removes it.
 set -euo pipefail
 
 usage() { echo "Usage: scripts/hang-guard.sh [--after TEXT] [--events FILE] -- COMMAND [ARG...]" >&2; exit 2; }
@@ -48,8 +54,11 @@ if ! [[ "$limit" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+# The log stays in the caller's TMPDIR, outside the directory COMMAND gets, so the report can still
+# read it after the sweep has started.
 log="$(mktemp "${TMPDIR:-/tmp}/bellhop-hang-guard.XXXXXXXX")"
 leader=""
+run_dir=""
 
 # Names whose "started" lines outnumber their "passed after" / "failed after" lines. Names are
 # counted, not paired, because two suites may hold a test of the same name. Cases of a parameterized
@@ -212,15 +221,65 @@ marker_seen() {
   grep -qF -- "$after" "$log" || { [ -n "$events" ] && [ -e "$events" ] && grep -qF -- "$after" "$events"; }
 }
 
-trap 'rm -f "$log"' EXIT
+# The guard and its ancestors: a shell that launched the guard may itself name the directory.
+# shellcheck disable=SC2329  # reached through the EXIT trap
+ancestors() {
+  local pid=$$
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+    echo "$pid"
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" || pid=""
+  done
+}
+
+# Pids whose command line contains the run directory. The match is in bash, on the literal path:
+# an awk or grep given the path would show up in this very listing, and a regex would misread it.
+# shellcheck disable=SC2329  # reached through the EXIT trap
+run_pids() {
+  local skip pid args
+  skip=" $(ancestors | tr '\n' ' ')"
+  ps -axo pid=,args= | while read -r pid args; do
+    case "$skip" in *" $pid "*) continue ;; esac
+    case "$args" in *"$run_dir"*) echo "$pid" ;; esac
+  done
+}
+
+# shellcheck disable=SC2329  # reached through the EXIT trap
+sweep_run_dir() {
+  local pids
+  for _ in $(seq 10); do
+    pids="$(run_pids | tr '\n' ' ')"
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086  # $pids is a list of pids
+    kill -TERM $pids 2>/dev/null || true
+    sleep 0.2
+  done
+  pids="$(run_pids | tr '\n' ' ')"
+  # shellcheck disable=SC2086
+  [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
+}
+
+# The one exit path: every way the guard ends runs this, so no path can leave the sweep out. Signals
+# are ignored while it runs so that a second one cannot cut the removal short.
+# shellcheck disable=SC2329  # reached through the EXIT trap
+cleanup() {
+  trap '' HUP INT TERM
+  rm -f "$log"
+  [ -n "$run_dir" ] || return 0
+  sweep_run_dir || true
+  rm -rf "$run_dir"
+}
+
+trap cleanup EXIT
 for sig in HUP:129 INT:130 TERM:143; do
   # shellcheck disable=SC2064  # the signal name and code are meant to be expanded now
   trap "stop_group; exit ${sig#*:}" "${sig%%:*}"
 done
 
+run_dir="$(mktemp -d /tmp/bellhop-run.XXXXXX)"
+
 # Job control gives the background job its own process group, whose id is its pid.
 set -m
-{ "$@" 2>&1 | tee "$log"; } </dev/null &
+{ TMPDIR="$run_dir/" "$@" 2>&1 | tee "$log"; } </dev/null &
 leader=$!
 set +m
 
