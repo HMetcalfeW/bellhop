@@ -34,7 +34,8 @@ import Testing
 
         init() {
             _ = TestEnv.support
-            let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                              taskUsage: tempTaskUsage())
             self.controller = controller
             let (opened, external, copied, prefs) = (opened, external, copied, prefs)
             controller.openPullRequest = { opened.value.append($0) }

@@ -149,7 +149,10 @@ private struct NotificationRig {
         let rig = try NotificationRig(NotificationRig.pairing())
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.branchLookup = { _ in nil }
-        let controller = IslandController(store: store, history: HistoryStore(preview: []), phoneNotifications: rig.service)
+        let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage(), phoneNotifications: rig.service)
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.scheduleClose = { _, _ in }
         let output = RecordingOutput()
         let soundSettings = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sounds.json"),

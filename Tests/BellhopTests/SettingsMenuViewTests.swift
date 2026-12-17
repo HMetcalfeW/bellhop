@@ -769,7 +769,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 completion(codexExit, codexOutput)
             })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []), codexHooks: codex)
+                                     history: HistoryStore(preview: []), codexHooks: codex, taskUsage: tempTaskUsage())
             controller = c
             let (runs, completions, prefs, opened, quits) = (runs, completions, prefs, opened, quits)
             c.runHooks = { command, completion in
@@ -1207,7 +1207,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         init() {
             _ = TestEnv.support
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                     taskUsage: tempTaskUsage())
             controller = c
             let pointer = pointer, closes = closes
             c.pointerLocation = { pointer.location }
@@ -1625,7 +1626,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     // are not laid out (the list is lazy), yet a key reaches them and asks the list to reveal them.
     @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() throws {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
         let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic",
                                                     url: soundToneRoot((0..<40).map { String(format: "T%02d.aiff", $0) }))])
@@ -1654,7 +1655,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func theFlattenedShadowKeepsTheNativeFieldAlive() {
         // The island's shadow is drawn on the flattened island; the picker's AppKit field must survive it.
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                 history: HistoryStore(preview: []))
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        c.runHooks = { _, _ in }
+        c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         c.ui.settingsOpen = true
         c.ui.settingsModel = SettingsModel.demo(route: .picker(slot), tab: .builtin)
