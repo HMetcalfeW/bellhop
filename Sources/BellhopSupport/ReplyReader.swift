@@ -38,18 +38,28 @@ public enum ReplyReader {
         return nil
     }
 
+    /// The uptime, in nanoseconds, at which a window opened at `now` ends. A negative window is none.
+    static func deadline(now: UInt64, windowMs: Int32) -> UInt64 {
+        now + UInt64(max(windowMs, 0)) * 1_000_000
+    }
+
+    /// Milliseconds to hand `poll` before `deadline`: rounded up so a sliver of time is never read as
+    /// none, zero once it has passed, and capped at what `poll` takes.
+    static func remainingMs(deadline: UInt64, now: UInt64) -> Int32 {
+        let left = deadline > now ? deadline - now : 0
+        return Int32(min((left + 999_999) / 1_000_000, UInt64(Int32.max)))
+    }
+
     /// True only if `read` returns 0 by the end of `window` milliseconds. Any byte, error or
     /// timeout is false. Every pass polls, with whatever time is left (none once the deadline has
     /// passed), before it can give up: a process held off the CPU past the window still finds an
     /// EOF that is already waiting.
     private static func awaitEOF(_ fd: Int32, window: Int32) -> Bool {
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(window, 0)) * 1_000_000
+        let deadline = deadline(now: DispatchTime.now().uptimeNanoseconds, windowMs: window)
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         var chunk = [UInt8](repeating: 0, count: 16)
         while true {
-            let now = DispatchTime.now().uptimeNanoseconds
-            let left = deadline > now ? deadline - now : 0
-            let remaining = Int32(min((left + 999_999) / 1_000_000, UInt64(Int32.max)))
+            let remaining = remainingMs(deadline: deadline, now: DispatchTime.now().uptimeNanoseconds)
             let ready = poll(&pfd, 1, remaining)
             if ready < 0 { if errno == EINTR { continue } else { return false } }
             if ready == 0 { return false }

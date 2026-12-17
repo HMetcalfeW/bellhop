@@ -139,4 +139,45 @@ import Testing
     @Test func aBadDescriptorIsNoAnswer() {
         #expect(ReplyReader.read(-1, eofWindow: 0) == nil)
     }
+
+    // The window arithmetic is pure, so these pin its length without waiting on a clock.
+
+    @Test func theDefaultWindowIsTwoSeconds() {
+        #expect(ReplyReader.replyEOFWindowMs == 2000)
+    }
+
+    @Test(arguments: [(Int32(2000), UInt64(2_000_000_000)), (1, 1_000_000), (0, 0), (-5, 0)])
+    func theDeadlineIsTheWindowAfterNow(windowMs: Int32, offsetNs: UInt64) {
+        #expect(ReplyReader.deadline(now: 123_456_789, windowMs: windowMs) == 123_456_789 + offsetNs)
+    }
+
+    @Test func aZeroWindowEndsNow() {
+        #expect(ReplyReader.deadline(now: 42, windowMs: 0) == 42)
+    }
+
+    @Test(arguments: [
+        (UInt64(1), Int32(1)),
+        (999_999, 1),
+        (1_000_000, 1),
+        (1_000_001, 2),
+        (2_000_000_000, 2000),
+    ])
+    func theRemainingTimeRoundsUp(leftNs: UInt64, expectedMs: Int32) {
+        #expect(ReplyReader.remainingMs(deadline: 5_000 + leftNs, now: 5_000) == expectedMs)
+    }
+
+    @Test func aDeadlineThatHasPassedLeavesNothing() {
+        #expect(ReplyReader.remainingMs(deadline: 100, now: 100) == 0)
+        #expect(ReplyReader.remainingMs(deadline: 100, now: 5_000_000_000) == 0)
+    }
+
+    @Test func aHugeGapIsCappedAtWhatPollTakes() {
+        #expect(ReplyReader.remainingMs(deadline: 1_000_000_000_000_000_000, now: 0) == Int32.max)
+        #expect(ReplyReader.remainingMs(deadline: UInt64(Int32.max) * 1_000_000 + 1, now: 0) == Int32.max)
+    }
+
+    @Test func theLargestWindowStaysInsideTheCap() {
+        let deadline = ReplyReader.deadline(now: 0, windowMs: Int32.max)
+        #expect(ReplyReader.remainingMs(deadline: deadline, now: 0) == Int32.max)
+    }
 }
