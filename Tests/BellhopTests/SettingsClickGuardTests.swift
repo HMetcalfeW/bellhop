@@ -147,7 +147,10 @@ import Testing
         let transport = ComparisonTransport()
         let secrets = ComparisonSecrets()
         var random = [RelayVectors.secret, RelayVectors.nMac, RelayVectors.secret].makeIterator()
-        let pairing = PhonePairing(randomBytes: { random.next() ?? Data() }, makeTransport: { _, _ in transport })
+        // The pairing's 120 s expiry must not run on wall time while this test queues for the main actor.
+        let scheduler = ManualScheduler()
+        let pairing = PhonePairing(clock: scheduler, randomBytes: { random.next() ?? Data() },
+                                   sleep: { try await scheduler.sleep($0) }, makeTransport: { _, _ in transport })
         defer { pairing.cancel() }
         let notifications = PhoneNotifications(secrets: secrets, presence: SystemPresence(),
                                                clock: SystemRelayClock(), makeTransport: { _, _ in transport })

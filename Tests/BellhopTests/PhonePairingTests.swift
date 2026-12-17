@@ -315,7 +315,9 @@ import Testing
 
     private func makePairing(with transports: [PairingTransport], clock: PairingClock = PairingClock(),
                              values: [Data] = [RelayVectors.secret, RelayVectors.nMac],
-                             sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+                             // A wall-clock expiry keeps running while the test waits its turn on the main actor, and
+                             // would move the pairing to `.failed(.expired)` under load. This sleep ends only when cancelled.
+                             sleep: @escaping (TimeInterval) async throws -> Void = { try await ManualScheduler().sleep($0) },
                              onConnect: @escaping (URL, String?) -> Void = { _, _ in }) -> PhonePairing {
         var servers = transports.makeIterator()
         var randomValues = values.makeIterator()

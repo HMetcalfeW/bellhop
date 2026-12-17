@@ -163,10 +163,10 @@ private func stubbedConfig() -> URLSessionConfiguration {
     return config
 }
 
-/// The ordinary publish tests check the shape of a request, not timing, so their deadline is far
-/// beyond anything a slow or stalled CI runner can cause: a stubbed publish that is merely late must
-/// not read as a timeout. Only the deliberate-deadline test uses a short one.
-private let patientPublishTimeout: TimeInterval = 30
+/// The ordinary publish tests check the shape of a request, not timing, so their deadline is one a
+/// run cannot reach (a day): a stubbed publish that is merely late must not read as a timeout. Only
+/// the tests that assert a deadline firing use a short one.
+private let patientPublishTimeout: TimeInterval = 86_400
 
 private func transport(host: String, token: String? = nil, scheme: String = "https",
                        publishTimeout: TimeInterval = patientPublishTimeout,
@@ -436,7 +436,7 @@ struct NtfyTransportTests {
         try await t.publish(topic: "t1", json: [:])
         _ = try await collect(t.stream(topic: "bhreply", since: "30s"))
         let seen = rec.requests.map(\.request.timeoutInterval).sorted()
-        #expect(seen == [patientPublishTimeout, NtfyTransport.streamIdleTimeout])
+        #expect(seen == [NtfyTransport.streamIdleTimeout, patientPublishTimeout])
     }
 
     @Test func sessionConfigurationHasNoCookiesCacheOrCredentials() {

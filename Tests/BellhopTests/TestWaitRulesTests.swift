@@ -15,6 +15,8 @@ private enum Banned {
         (#"\.run\s*\(\s*"# + "until", ".run(" + "until: date)", "a nested run loop that holds the main actor while it idles"),
         (#"\.wait\s*\(\s*"# + "timeout", ".wait(" + "timeout: .now())", "a blocking wait that gives up on a clock"),
         (#"\.wait\s*\(\s*"# + "until", ".wait(" + "until: date)", "a blocking wait that gives up on a clock"),
+        (#"Task\.sleep\s*\(\s*for:\s*\.sec"# + "onds", "Task.sleep(for: .sec" + "onds(1))",
+         "a seconds-scale real sleep that keeps running while the test queues, and can fire in product code"),
     ]
 
     /// `file:line` and the reason, for every banned construct in `source`; the line is where it starts.
