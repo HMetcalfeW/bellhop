@@ -66,6 +66,20 @@ private final class CheckGate: @unchecked Sendable {
     func open() { released.signal() }
 }
 
+/// Hands out one fixed 16-byte request id per call, then fresh ones, so a test can force two requests to draw the same id.
+private final class RidSequence {
+    private var fills: [UInt8]
+    private var fresh: UInt8 = 200
+
+    init(_ fills: [UInt8]) { self.fills = fills }
+
+    func next(_ count: Int) -> Data {
+        if !fills.isEmpty { return Data(repeating: fills.removeFirst(), count: count) }
+        fresh += 1
+        return Data(repeating: fresh, count: count)
+    }
+}
+
 @MainActor
 @Suite(.timeLimit(.minutes(2))) struct ApprovalCoordinatorTests {
     // MARK: the policy check runs off the main queue
@@ -637,39 +651,161 @@ private final class CheckGate: @unchecked Sendable {
 
     // MARK: bad waiter lines
 
-    private static let badLines: [(String, Data)] = {
-        let event: [String: Any] = ["session_id": "s1", "cwd": "/tmp", "permission_mode": "default",
-                                    "tool_name": "Edit", "tool_input": ["file_path": "/tmp/a"]]
-        func envelope(_ edit: (inout [String: Any]) -> Void, _ eventEdit: (inout [String: Any]) -> Void = { _ in })
-            -> Data {
-            var object: [String: Any] = ["v": 1, "agent": "claude", "pid": 1, "tty": "", "event": event]
-            edit(&object)
-            var inner = event
-            eventEdit(&inner)
-            object["event"] = inner
-            return ApprovalLines.waiter(object)
-        }
-        return [
-            ("not JSON", Data("nope".utf8)),
-            ("v 2", envelope({ $0["v"] = 2 })),
-            ("v true", envelope({ $0["v"] = true })),
-            ("agent other", envelope({ $0["agent"] = "other" })),
-            ("no session id", envelope({ _ in }, { $0["session_id"] = nil })),
-            ("session id with a newline", envelope({ _ in }, { $0["session_id"] = "s1\nallow" })),
-            ("session id too long", envelope({ _ in }, { $0["session_id"] = String(repeating: "a", count: 129) })),
-            ("tool input a string", envelope({ _ in }, { $0["tool_input"] = "rm -rf" })),
-            ("no tool input", envelope({ _ in }, { $0["tool_input"] = nil })),
-            ("empty cwd", envelope({ _ in }, { $0["cwd"] = "" })),
-        ]
-    }()
+    /// The one eligible `Edit` every other test sends, as an object to damage. A line the parser let
+    /// through would be published, so only the parser's own rejection leaves nothing behind.
+    private static func baseObject(_ rig: ApprovalRig) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: rig.editLine())) as? [String: Any] ?? [:]
+    }
+
+    private static func damaged(_ rig: ApprovalRig, _ edit: (inout [String: Any]) -> Void,
+                                event eventEdit: (inout [String: Any]) -> Void = { _ in }) -> Data {
+        var object = baseObject(rig)
+        edit(&object)
+        var event = object["event"] as? [String: Any] ?? [:]
+        eventEdit(&event)
+        if object["event"] is [String: Any] { object["event"] = event }
+        return ApprovalLines.waiter(object)
+    }
+
+    private static let badLines: [(String, @MainActor (ApprovalRig) -> Data)] = [
+        ("not JSON", { _ in Data("nope".utf8) }),
+        ("a JSON array", { _ in Data("[1]".utf8) }),
+        ("v 2", { damaged($0, { $0["v"] = 2 }) }),
+        ("v true", { damaged($0, { $0["v"] = true }) }),
+        ("v missing", { damaged($0, { $0["v"] = nil }) }),
+        ("v a string", { damaged($0, { $0["v"] = "1" }) }),
+        ("v 1.5", { damaged($0, { $0["v"] = 1.5 }) }),
+        ("agent other", { damaged($0, { $0["agent"] = "other" }) }),
+        ("agent capitalised", { damaged($0, { $0["agent"] = "Claude" }) }),
+        ("agent missing", { damaged($0, { $0["agent"] = nil }) }),
+        ("agent a number", { damaged($0, { $0["agent"] = 1 }) }),
+        ("event missing", { damaged($0, { $0["event"] = nil }) }),
+        ("event a string", { damaged($0, { $0["event"] = "edit" }) }),
+        ("no session id", { damaged($0, { _ in }, event: { $0["session_id"] = nil }) }),
+        ("session id a number", { damaged($0, { _ in }, event: { $0["session_id"] = 7 }) }),
+        ("empty session id", { damaged($0, { _ in }, event: { $0["session_id"] = "" }) }),
+        ("session id with a newline", { damaged($0, { _ in }, event: { $0["session_id"] = "s1\nallow" }) }),
+        ("session id with a space", { damaged($0, { _ in }, event: { $0["session_id"] = "s 1" }) }),
+        ("session id with a slash", { damaged($0, { _ in }, event: { $0["session_id"] = "s1/../x" }) }),
+        ("session id with a NUL", { damaged($0, { _ in }, event: { $0["session_id"] = "s1\u{0}x" }) }),
+        ("session id not ASCII", { damaged($0, { _ in }, event: { $0["session_id"] = "s\u{E9}1" }) }),
+        ("session id too long", { damaged($0, { _ in }, event: { $0["session_id"] = String(repeating: "a", count: 129) }) }),
+        ("tool input a string", { damaged($0, { _ in }, event: { $0["tool_input"] = "rm -rf" }) }),
+        ("no tool input", { damaged($0, { _ in }, event: { $0["tool_input"] = nil }) }),
+        ("oversize a number and no tool input", { damaged($0, { _ in }, event: { $0["tool_input"] = nil; $0["oversize"] = 1 }) }),
+        ("empty cwd", { damaged($0, { _ in }, event: { $0["cwd"] = "" }) }),
+        ("no cwd", { damaged($0, { _ in }, event: { $0["cwd"] = nil }) }),
+        ("empty permission mode", { damaged($0, { _ in }, event: { $0["permission_mode"] = "" }) }),
+        ("no permission mode", { damaged($0, { _ in }, event: { $0["permission_mode"] = nil }) }),
+        ("empty tool name", { damaged($0, { _ in }, event: { $0["tool_name"] = "" }) }),
+        ("no tool name", { damaged($0, { _ in }, event: { $0["tool_name"] = nil }) }),
+    ]
+
+    @Test func theEligibleEventTheBadLinesAreBuiltFromIsAccepted() async throws {
+        let rig = try ApprovalRig()
+        let probe = rig.send(ApprovalLines.waiter(Self.baseObject(rig)))
+        try #require(await approvalEventually { rig.coordinator.waitingCount == 1 && !rig.transport.streamCalls.isEmpty })
+        #expect(probe.finishes.isEmpty)
+    }
 
     @Test(arguments: badLines.map(\.0))
-    func aBadWaiterLineIsUnansweredAndNothingIsPublished(_ name: String) async throws {
+    func aBadWaiterLineIsRejectedByTheParserBeforeAnyPolicyRuns(_ name: String) async throws {
         let rig = try ApprovalRig()
-        let line = try #require(Self.badLines.first { $0.0 == name }?.1)
+        let build = try #require(Self.badLines.first { $0.0 == name }?.1)
+        let probe = rig.send(build(rig))
+        // The parser ends the waiter inside `receive`. A line that got past it goes to the policy check
+        // off the main queue, so the waiter would still be open here.
+        #expect(probe.unanswered)
+        await approvalSettle()
+        #expect(probe.unanswered)
+        #expect(rig.transport.published.isEmpty && rig.transport.streamCalls.isEmpty)
+        #expect(rig.coordinator.waitingCount == 0)
+        // The policy audits every request it refuses; the parser writes nothing.
+        #expect(rig.log.audit.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func aLineAtTheLengthCapIsParsedAndOneByteOverIsNot(oneOver: Bool) async throws {
+        let rig = try ApprovalRig()
+        var object = Self.baseObject(rig)
+        object["pad"] = ""
+        let bare = ApprovalLines.waiter(object).count
+        object["pad"] = String(repeating: "a", count: ApprovalCoordinator.maxLine - bare + (oneOver ? 1 : 0))
+        let line = ApprovalLines.waiter(object)
+        try #require(line.count == ApprovalCoordinator.maxLine + (oneOver ? 1 : 0))
         let probe = rig.send(line)
+        if oneOver {
+            #expect(probe.unanswered)
+            await approvalSettle()
+            #expect(rig.transport.published.isEmpty && rig.transport.streamCalls.isEmpty)
+            #expect(rig.log.audit.isEmpty)
+        } else {
+            #expect(probe.finishes.isEmpty)
+            try #require(await approvalEventually { rig.coordinator.waitingCount == 1 && !rig.transport.streamCalls.isEmpty })
+            #expect(probe.finishes.isEmpty)
+        }
+    }
+
+    /// It goes into the text the phone signs, so each of these would let a planted line through.
+    @Test(arguments: [
+        ("a", true), ("session-1", true), ("A_b-9", true), ("0", true),
+        (String(repeating: "a", count: 128), true),
+        ("", false), (String(repeating: "a", count: 129), false),
+        ("s1\n", false), ("s\r1", false), ("a b", false), ("a/b", false), ("a.b", false), ("a:b", false),
+        ("a,b", false), ("a\"b", false), ("a\u{0}b", false), ("\u{E9}", false), ("\u{FF41}", false),
+        ("/", false), ("@", false), ("[", false), ("`", false), ("{", false), (":", false),
+    ])
+    func aSessionIdIsOneToOneHundredTwentyEightOfLettersDigitsUnderscoreAndHyphen(id: String, valid: Bool) {
+        #expect(ApprovalCoordinator.validSessionID(id) == valid)
+    }
+
+    // MARK: a request id that is already taken, and an acknowledgement that cannot be sent
+
+    @Test func aRequestIdAlreadyInUseEndsTheNewRequestUnansweredAndLeavesTheOldOneAndItsSlotAlone() async throws {
+        let ids = RidSequence([1, 1, 2, 3, 4])
+        let rig = try ApprovalRig(randomBytes: { ids.next($0) })
+        let (first, openedFirst) = try await rig.request(sid: "session-a")
+        let published = rig.transport.published.count
+        let clash = rig.send(rig.editLine(sid: "session-clash", newText: "other"))
+        try #require(await settled(clash))
+        await approvalSettle()
+        #expect(clash.unanswered)
+        #expect(rig.transport.published.count == published, "nothing is sent for the clashing request")
+        #expect(rig.coordinator.waitingCount == 1)
+        #expect(first.finishes.isEmpty)
+        // The clash gave its concurrency slot back: three more fit beside the first, where a leaked slot would refuse the fourth.
+        var later: [WaiterProbe] = []
+        for i in 0..<3 { later.append(try await rig.request(sid: "session-\(i)", newText: "n\(i)").probe) }
+        #expect(rig.coordinator.waitingCount == 4)
+        #expect(rig.log.events(.approvalSkipped).isEmpty)
+        // The first request still answers to its own signed reply.
+        rig.transport.emit(rig.phone.reply(openedFirst))
+        try #require(await settled(first))
+        #expect(first.finishes == [.allow])
+        #expect(later.allSatisfy { $0.finishes.isEmpty })
+    }
+
+    @Test(arguments: [false, true])
+    func anAcknowledgementThatCannotBePublishedIsAuditedAndTheAnswerStands(failing: Bool) async throws {
+        let rig = try ApprovalRig()
+        let (probe, opened) = try await rig.request()
+        // The detail and the alert are already out; only the acknowledgement (a JSON object) is refused.
+        if failing { rig.transport.failPublishes { $0.message?.hasPrefix("{") == true } }
+        rig.transport.emit(rig.phone.reply(opened))
         try #require(await settled(probe))
-        #expect(probe.unanswered && rig.transport.published.isEmpty && rig.transport.streamCalls.isEmpty)
+        try #require(await approvalEventually {
+            rig.transport.publishes(on: rig.keys.dataTopic).filter { $0.message?.hasPrefix("{") == true }.count == 1
+        })
+        if failing {
+            try #require(await approvalEventually { !rig.log.events(.relayError).isEmpty })
+            #expect(rig.log.reasons(.relayError) == ["ack_failed"])
+            #expect(rig.log.events(.relayError).first?.rid == opened.detail.rid)
+        } else {
+            await approvalSettle()
+            #expect(rig.log.events(.relayError).isEmpty)
+        }
+        #expect(probe.finishes == [.allow], "the answer was delivered before the acknowledgement")
+        #expect(rig.coordinator.waitingCount == 0)
     }
 
     // MARK: limits and lifetime

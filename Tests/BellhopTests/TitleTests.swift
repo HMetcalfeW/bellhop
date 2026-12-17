@@ -19,7 +19,7 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(titled(title: "T", found: "F", first: "P1", last: "P2").displayTitle == "T")
         #expect(titled(found: "F", first: "P1", last: "P2").displayTitle == "F")
         #expect(titled(first: "P1", last: "P2").displayTitle == "P1")
-        #expect(titled(last: "P2").displayTitle == nil)  // the last prompt no longer titles a row
+        #expect(titled(last: "P2").displayTitle == nil)  // the last prompt never titles a row
         #expect(titled().displayTitle == nil)  // nor does the folder
     }
 

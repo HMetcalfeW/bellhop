@@ -55,9 +55,8 @@ enum PreviewFixtures {
                      previewURL: URL(string: preview)!, storeURL: nil)
     }
 
-    static func song(_ title: String, _ artist: String, album: String? = nil, ms: Int? = nil,
-                     isrc: String? = nil) -> LibrarySong {
-        LibrarySong(id: "s-\(title)", title: title, artist: artist, album: album, durationMs: ms, isrc: isrc)
+    static func song(_ title: String, _ artist: String, album: String? = nil, ms: Int? = nil) -> LibrarySong {
+        LibrarySong(id: "s-\(title)", title: title, artist: artist, album: album, durationMs: ms, isrc: nil)
     }
 
     static func json(_ tracks: [PreviewTrack]) -> Data {

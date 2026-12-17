@@ -105,7 +105,7 @@ enum SoundResolver {
     }
 
     /// True when the slot's own choice points at something that is gone, so the row can say
-    /// "Missing, using default".
+    /// "Default · chosen sound missing".
     static func isMissing(_ c: SoundChoice, settings: SoundSettings, library: SoundLibrary,
                           clipsDir: URL, exists: (URL) -> Bool) -> Bool {
         if case .missing = find(c, settings: settings, library: library, clipsDir: clipsDir, exists: exists) {

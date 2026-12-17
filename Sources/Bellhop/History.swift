@@ -61,7 +61,15 @@ struct ScanCache {
 /// opens and when a session ends; there is no polling.
 @Observable
 final class HistoryStore {
-    private(set) var entries: [HistoryEntry] = []
+    private var loaded: [HistoryEntry] = []
+    /// What Recent shows: the sessions on disk, less any that are still running. Clicking one of
+    /// those would start a second `claude --resume` beside the open session.
+    var entries: [HistoryEntry] {
+        let running = hidden()
+        return running.isEmpty ? loaded : loaded.filter { !running.contains($0.id) }
+    }
+    /// Ids to leave out of `entries`; read on every access, so what it reads is observed.
+    @ObservationIgnored private var hidden: () -> Set<String> = { [] }
 
     @ObservationIgnored private var cache = ScanCache()
     @ObservationIgnored private let queue = DispatchQueue(label: "bellhop.history", qos: .utility)
@@ -69,6 +77,9 @@ final class HistoryStore {
     @ObservationIgnored private var touched: Set<String> = []
     @ObservationIgnored private let claudeRoot: URL
     @ObservationIgnored private let codexDB: URL?
+    /// A smart title for a session id, which replaces the transcript's own title in the list. Read on
+    /// the main queue; nil until the smart text service is wired.
+    @ObservationIgnored var titleOverride: ((String) -> String?)?
 
     static let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects", isDirectory: true)
     static let limit = 40
@@ -83,8 +94,13 @@ final class HistoryStore {
     init(preview: [HistoryEntry]) {
         claudeRoot = Self.root
         codexDB = nil
-        entries = preview
+        loaded = preview
         isPreview = true
+    }
+
+    /// Leaves out the sessions the user dismissed from the island that are still running.
+    func hide(whileRunningIn store: SessionStore) {
+        hidden = { [weak store] in store?.runningDismissed ?? [] }
     }
 
     func start() {
@@ -111,9 +127,21 @@ final class HistoryStore {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.cache = newCache
-                if merged != self.entries { self.entries = merged }
+                let shown = Self.applying(titleOverride: self.titleOverride, to: merged)
+                if shown != self.loaded { self.loaded = shown }
                 if self.gate.finish() { self.refresh() }
             }
+        }
+    }
+
+    /// The entries with each smart title in place of the title the scan read. An entry without one keeps its own.
+    static func applying(titleOverride: ((String) -> String?)?, to entries: [HistoryEntry]) -> [HistoryEntry] {
+        guard let titleOverride else { return entries }
+        return entries.map { entry in
+            guard let title = titleOverride(entry.id) else { return entry }
+            var entry = entry
+            entry.title = title
+            return entry
         }
     }
 

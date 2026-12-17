@@ -38,6 +38,8 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> Jum
 }
 
 @Suite struct CodexLaunchCwdJumpTests {
+    init() { _ = TestEnv.support }
+
     @Test func theIncidentOneTUIInTheLaunchDirectoryStartedInTheWindowIsFocused() {
         let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []

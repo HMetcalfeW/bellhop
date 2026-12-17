@@ -384,4 +384,131 @@ private func bash(_ command: String, id: String? = nil, agent: String? = nil) ->
         s.apply("PostToolUse", newestFirst ? a : b, at: at(6))
         #expect(s.attention == nil)
     }
+
+    /// A real builder call: a multi-line heredoc with quotes and `$`, a literal `\n` and a `timeout`.
+    /// The request and the tool events carry the same input, so the completion finds its request.
+    @Test(arguments: [false, true])
+    func aSubagentsHeredocRequestClearsOnItsCompletion(requestFirst: Bool) {
+        let command = """
+            cd /w/slop-tests-truth && S=/p/scratchpad; pgrep -f 'bash.*scripts/(test|gate)\\.sh' | wc -l; python3 -I - <<'EOF'
+            p='Sources/Bellhop/DecisionServer.swift'
+            a="                buffer.append(contentsOf: chunk[0..<n])"
+            open(p,'w').write(s.replace(a,"                timer?.schedule(deadline: .now() + 0.2)\\n"+a))
+            EOF
+            scripts/test.sh unit --filter slow > $S/mut1b.log 2>&1; echo exit $?; git checkout -- Sources/Bellhop/DecisionServer.swift
+            """
+        func call(id: String? = nil) -> [String: Any] {
+            var event: [String: Any] = ["agent_id": "builder1", "agent_type": "builder", "tool_name": "Bash",
+                                        "tool_input": ["command": command, "timeout": 600_000]]
+            event["tool_use_id"] = id
+            return event
+        }
+        var s = session()
+        s.apply("SubagentStart", ["agent_id": "builder1", "agent_type": "builder"], at: at(0))
+        if requestFirst {
+            s.apply("PermissionRequest", call(), at: at(1))
+            s.apply("PreToolUse", call(id: "toolu_1"), at: at(2))
+        } else {
+            s.apply("PreToolUse", call(id: "toolu_1"), at: at(1))
+            s.apply("PermissionRequest", call(), at: at(2))
+        }
+        #expect(s.phase == .attention)
+        #expect(s.attentionFrom == "builder1")
+
+        s.apply("PostToolUse", call(id: "toolu_1"), at: at(210))
+        #expect(s.attention == nil)
+        #expect(s.phase == .working)
+        s.apply("PreToolUse", call(id: "toolu_2"), at: at(213))
+        #expect(s.attention == nil)
+    }
+
+    // MARK: Auto mode
+
+    private func mode(_ mode: String, _ event: [String: Any]) -> [String: Any] {
+        var e = event
+        e["permission_mode"] = mode
+        return e
+    }
+
+    @Test(arguments: ["auto", "bypassPermissions", "dontAsk"])
+    func anUnattendedModeRequestIsNotNeedsYou(_ permissionMode: String) {
+        var s = session()
+        s.apply("PreToolUse", mode(permissionMode, bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("PermissionRequest", mode(permissionMode, bash("make", agent: "builder")), at: at(2))
+        #expect(s.attention == nil)
+        #expect(s.phase == .working)
+        s.apply("PostToolUse", mode(permissionMode, bash("make", id: "a", agent: "builder")), at: at(3))
+        #expect(s.phase == .working)
+    }
+
+    @Test(arguments: ["default", "acceptEdits", "plan"])
+    func anAttendedModeRequestStillWaits(_ permissionMode: String) {
+        var s = session()
+        s.apply("PreToolUse", mode(permissionMode, bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("PermissionRequest", mode(permissionMode, bash("make", agent: "builder")), at: at(2))
+        #expect(s.phase == .attention)
+        #expect(s.attentionFrom == "builder")
+    }
+
+    @Test func aRequestWithNoModeStillWaits() {
+        var s = session()
+        s.apply("PermissionRequest", bash("make"), at: at(1))
+        #expect(s.phase == .attention)
+    }
+
+    @Test func anAutoModeQuestionStillWaits() {
+        var s = session()
+        s.apply("PermissionRequest", mode("auto", askQuestion), at: at(1))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.kind == .question)
+    }
+
+    @Test func aPermissionPromptNotificationRaisesWhenTheClassifierDidAsk() {
+        var s = session()
+        s.apply("PermissionRequest", mode("auto", bash("make", agent: "builder")), at: at(1))
+        #expect(s.phase == .working)
+        s.apply("Notification", ["notification_type": "permission_prompt", "message": "Claude needs your permission",
+                                 "permission_mode": "auto"], at: at(2))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.kind == .permission)
+    }
+
+    @Test func autoModeDoesNotHideACodexRequest() {
+        var s = session()
+        s.agent = CodexHistory.agent
+        s.apply("PermissionRequest", mode("auto", bash("make")), at: at(1))
+        #expect(s.phase == .attention)
+    }
+
+    private func promptNotification() -> [String: Any] {
+        ["notification_type": "permission_prompt", "message": "Claude needs your permission", "permission_mode": "auto"]
+    }
+
+    @Test(arguments: ["PostToolUse", "PostToolUseFailure", "PreToolUse"])
+    func aSubagentToolEventAfterAPermissionNotificationClearsIt(_ event: String) {
+        var s = session()
+        s.apply("PreToolUse", mode("auto", bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("Notification", promptNotification(), at: at(2))
+        #expect(s.phase == .attention)
+        s.apply(event, mode("auto", bash("make", id: "b", agent: "builder")), at: at(3))
+        #expect(s.attention == nil)
+        #expect(s.phase == .working)
+    }
+
+    @Test func aToolEventBeforeThePermissionNotificationDoesNotClearIt() {
+        var s = session()
+        s.apply("PostToolUse", mode("auto", bash("make", id: "a", agent: "builder")), at: at(1))
+        s.apply("Notification", promptNotification(), at: at(2))
+        #expect(s.phase == .attention)
+        s.apply("Stop", [:], at: at(3))
+        #expect(s.attention == nil)
+    }
+
+    @Test func aSubagentToolEventDoesNotClearAnotherAgentsQuestion() {
+        var s = session()
+        s.apply("PreToolUse", askQuestion, at: at(1))
+        s.apply("PostToolUse", bash("make", id: "b", agent: "builder"), at: at(2))
+        #expect(s.phase == .attention)
+        #expect(s.attention?.kind == .question)
+    }
 }

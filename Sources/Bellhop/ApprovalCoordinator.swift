@@ -1,6 +1,7 @@
+import BellhopSupport
 import Foundation
 
-// The approval path (docs/plans/bellhop-phone-relay.md 5.1.5): turns one waiter's request into an
+// The approval path (docs/plans/bellhop-phone-relay.md): turns one waiter's request into an
 // encrypted request on the paired phone and a signed reply into allow or deny.
 //
 // It never opens the Keychain: the record, its keys and its transport come from
@@ -11,13 +12,11 @@ import Foundation
 
 @MainActor
 final class ApprovalCoordinator {
-    /// Seconds a request lives, by agent (3.7). Below each waiter's self-alarm.
-    static let expiry: [String: TimeInterval] = ["claude": 300, "codex": 120]
     static let openTimeout: TimeInterval = 5
     static let linger: TimeInterval = 30
     static let floodBlock: TimeInterval = 300
     static let maxTitle = 40
-    static let maxLine = 128 * 1024
+    static let maxLine = DecisionWire.requestLineCap
 
     private final class Waiter {
         let finish: (ReplyDecision?) -> Void
@@ -151,7 +150,7 @@ final class ApprovalCoordinator {
         linkChanged()
     }
 
-    // MARK: - One request (5.1.5 steps 1 to 12)
+    // MARK: - One request
 
     /// Takes one waiter's request line. `finish` is called exactly once: with a decision only for
     /// a verified reply to this request, otherwise with `nil`. The returned closure is for the
@@ -232,13 +231,13 @@ final class ApprovalCoordinator {
         let pending: PendingRequest
     }
 
-    /// Step 6. A throw (over 2,600 bytes, say) ends the request unanswered.
+    /// A throw (over 2,600 bytes, say) ends the request unanswered.
     private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String, place: String,
                       link: ApprovalLink, waiter: Waiter) -> Sealed? {
         guard let input = request.toolInput, let digest = canonicalDigest(input) else { return nil }
         let rid = Base64URL.encode(randomBytes(16))
-        let lifetime = Self.expiry[bucket] ?? 120
-        let exp = Int(clock.now.timeIntervalSince1970) + Int(lifetime)
+        let lifetime = DecisionWire.timing(agent: bucket).expiry
+        let exp = Int(clock.now.timeIntervalSince1970) + lifetime
         let detail = RequestDetail(rid: rid, sid: request.sessionID, agent: SoundAgent.label(bucket),
                                    title: String(title(request.sessionID).prefix(Self.maxTitle)), place: place,
                                    tool: request.tool, cat: category.rawValue, show: show, digest: digest, exp: exp)
@@ -247,7 +246,7 @@ final class ApprovalCoordinator {
             return nil
         }
         let pending = PendingRequest(rid: rid, sid: request.sessionID, digest: digest, exp: exp, ct: sealed.ct,
-                                     deadline: clock.uptime + lifetime)
+                                     deadline: clock.uptime + TimeInterval(lifetime))
         return Sealed(rid: rid, box: sealed.box, pending: pending)
     }
 
@@ -296,7 +295,7 @@ final class ApprovalCoordinator {
         end(rid, nil)
     }
 
-    // MARK: - Ends (5.1.5 step 12)
+    // MARK: - Ends
 
     /// Ends one waiting request. The only route to a waiter's `finish`.
     private func end(_ rid: String, _ decision: ReplyDecision?) {
@@ -394,10 +393,10 @@ final class ApprovalCoordinator {
         streamOpen = false
     }
 
-    /// Step 13, in order: flood count, the `open` line, then verification against a fresh link.
+    /// In order: flood count, the `open` line, then verification against a fresh link.
     private func streamLine(_ line: Data) {
         if table.noteLine(at: clock.uptime) { return flood() }
-        if Self.isOpen(line) { return markOpen() }
+        if NtfyLine.isOpen(line) { return markOpen() }
         guard let link = notifications.approvalLink else { return }
         expireDue()
         apply(table.handle(line: line, config: link.config, clock: clock))
@@ -459,7 +458,7 @@ final class ApprovalCoordinator {
         }
     }
 
-    /// Step 14: 30 seconds after the last waiting request ends, the stream closes and the table
+    /// 30 seconds after the last waiting request ends, the stream closes and the table
     /// empties. Until then ended requests stay, so a late reply gets its one `late` acknowledgement.
     private func settleIdle() {
         guard streamTask != nil, !table.hasWaiting else { return }
@@ -476,7 +475,7 @@ final class ApprovalCoordinator {
         closeStream()
     }
 
-    // MARK: - The record (step 15, D2, D11)
+    // MARK: - The record
 
     private func linkChanged() {
         let link = notifications.approvalLink
@@ -518,13 +517,7 @@ final class ApprovalCoordinator {
                     reason: reason, ms: ms))
     }
 
-    /// The same rule as pairing's: a line of at most 4,096 bytes that is an ntfy `open` event.
-    static func isOpen(_ line: Data) -> Bool {
-        struct Event: Decodable { let event: String }
-        return line.count <= NtfyLine.maxLine && (try? JSONDecoder().decode(Event.self, from: line))?.event == "open"
-    }
-
-    // MARK: - The waiter's line (step 2)
+    // MARK: - The waiter's line
 
     private static func parse(_ line: Data) -> Parsed? {
         guard line.count <= maxLine,
@@ -543,13 +536,10 @@ final class ApprovalCoordinator {
                       toolInput: oversize ? nil : input, oversize: oversize)
     }
 
-    /// D12: it goes into the text the phone signs, one field per line, and a session id is
+    /// It goes into the text the phone signs, one field per line, and a session id is
     /// attacker-influenced. 1 to 128 characters of `[A-Za-z0-9_-]`.
     static func validSessionID(_ id: String) -> Bool {
-        (1...128).contains(id.utf8.count) && id.utf8.allSatisfy {
-            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A)
-                || $0 == 0x5F || $0 == 0x2D
-        }
+        ASCIIName.isURLSafe(id, lengths: 1...128)
     }
 
     private static func boolean(_ value: Any?) -> Bool? {

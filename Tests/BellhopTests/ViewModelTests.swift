@@ -444,10 +444,13 @@ import Testing
         #expect(held[0].sessions.map(\.id) == ["b", "n", "c"])  // a is gone; new ones follow, in live order
     }
 
-    @Test func aNewSessionGoesToItsOwnSectionWhileFrozen() {
+    @Test func aNewSessionWaitsBehindEveryFrozenRowWhileFrozen() {
         let frozen = FrozenOrder(Metrics.groups(sessions([("a", .working)])))
         let held = Metrics.groups(sessions([("a", .working), ("n", .attention)]), frozen: frozen)
-        #expect(held.map(\.title) == ["Needs you", "Working"])
+        // Its own section would sit above "a" and push it down under the pointer.
+        #expect(held.map(\.title) == ["Working"])
+        #expect(held[0].sessions.map(\.id) == ["a", "n"])
+        #expect(Metrics.groups(sessions([("a", .working), ("n", .attention)])).map(\.title) == ["Needs you", "Working"])
     }
 
     @Test func releasingTheFreezeResorts() {

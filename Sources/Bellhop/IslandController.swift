@@ -110,6 +110,7 @@ final class IslandPanel: NSPanel {
                                 modifiers: event.modifierFlags, isRepeat: event.isARepeat)
             }
         case .scrollWheel:
+            controller?.noteScroll()
             super.sendEvent(event)
             DispatchQueue.main.asyncAfter(deadline: .now() + Motion.scrollSettle) { [weak self] in self?.controller?.refreshPointer() }
         default:
@@ -173,17 +174,14 @@ final class IslandController: NSObject {
     let newTaskModel = NewTaskModel()
     var startTask: (TaskLaunch, @escaping (String?) -> Void) -> Void = TaskLauncher.start
 
-    /// External actions, replaceable in tests. The defaults are the real, non-blocking ones.
-    var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
-        Jumper.jump(to: session, completion: completion)
-    }
-    var runResume: (HistoryEntry, @escaping (JumpIssue?) -> Void) -> Void = { entry, completion in
-        Jumper.resume(entry, completion: completion)
-    }
+    /// External actions, replaceable in tests. The defaults (set in `init`) are the real, non-blocking
+    /// ones, and each passes what the store knows about the thread (`SessionStore.jumpHints`).
+    var runJump: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
+    var runResume: (HistoryEntry, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
     /// Resumes a live Codex row whose terminal closed, after looking for its TUI once more.
-    var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { session, completion in
-        Jumper.resumeClosed(session, completion: completion)
-    }
+    var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
+    /// What those defaults act through; tests replace it to record instead of acting.
+    var jumpIO: JumpIO = .live
     /// Whether there is a codex command to resume with.
     var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
     /// Opens the Automation pane of System Settings and says whether it was handed over.
@@ -227,10 +225,17 @@ final class IslandController: NSObject {
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
     var presentSettingsMenu: ((NSMenu) -> Void)?
+    /// The smart text service the Smart Titles pages talk to. Set by the app before the first gear press.
+    var smartText: SmartTextService?
     /// Receives every `.settings` target. Nil until the window is built or `wireSettings()` runs; settings controls do nothing before.
     var settingsAction: ((SettingsAction) -> Void)?
     /// The settings state the island's settings view reads. Nil until the first gear press (or `wireSettings()`).
     private(set) var settingsModel: SettingsModel?
+    /// What the Agents page reads Claude Code's and Codex's settings through. Inert until `App` installs the
+    /// live one; set it before `wireSettings()`, which builds the page's model around it.
+    var harnessStore: HarnessSettingsStore = .inert
+    /// Shows a settings file in Finder. The Agents model has checked the path; tests replace this.
+    var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 
     /// Sound settings, the tone list and the player. Built on first use; `show()` touches them
     /// off the first frame's path. Tests replace them to keep audio out.
@@ -314,6 +319,16 @@ final class IslandController: NSObject {
     /// until the pointer actually moves.
     private var keyHighlighted = false
     private var lastPointer: CGPoint?
+    /// The target under the pointer at the last sample, and when rows last moved under a pointer
+    /// that stood still. A click on a session's row soon after is aimed at the row that was there.
+    private var targetUnderPointer: IslandTarget?
+    private var targetChangedAt: TimeInterval?
+    /// Where the pointer stood when the rows last moved under it; moving away from it is a new aim.
+    private var changeAnchor: CGPoint?
+    /// The last scroll event, so rows that moved with a scroll are not mistaken for a reflow.
+    private var lastScrollAt: TimeInterval?
+    /// Whether the latest read of the pointer found it moved by more than `Motion.reaimDistance`.
+    private var pointerReaimed = false
 
     /// A page change made the island shorter and the pointer is now outside it: leaving does not
     /// close the island until the pointer has been inside again. A click outside, Esc and the hot
@@ -344,6 +359,19 @@ final class IslandController: NSObject {
         sharedHooks.codex = codexHooks.state
         followCodexHooks()
         followClaudeStatus()
+        runJump = { [weak self] session, completion in
+            guard let self else { return completion(nil) }
+            Jumper.jump(to: session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+        }
+        runResume = { [weak self] entry, completion in
+            guard let self else { return completion(nil) }
+            let hints = self.store.jumpHints(forThread: entry.id, activeAt: entry.lastActive)
+            Jumper.resume(entry, hints: hints, io: self.jumpIO, completion: completion)
+        }
+        runResumeClosed = { [weak self] session, completion in
+            guard let self else { return completion(nil) }
+            Jumper.resumeClosed(session, hints: self.store.jumpHints(for: session), io: self.jumpIO, completion: completion)
+        }
         newTaskModel.holdsChanged = { [weak self] in
             guard let self, self.ui.newTaskOpen else { return }
             self.holdsChanged()
@@ -383,6 +411,11 @@ final class IslandController: NSObject {
             // Not inside the SwiftUI update that produced it (finding 3).
             DispatchQueue.main.async { self?.frameReported(size, mode) }
         }
+        // Rows moving under a resting pointer must move the highlight with them. Hopped out of the
+        // SwiftUI update that reported the frames, like the frame report above.
+        ui.onTargetsChanged = { [weak self] in
+            DispatchQueue.main.async { self?.refreshPointer() }
+        }
         panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
         panel.ignoresMouseEvents = true
@@ -415,9 +448,14 @@ final class IslandController: NSObject {
                 guard let self else { return }
                 self.phoneComparisonShownAt = self.now
             }),
+            agents: AgentsSettingsModel(
+                store: harnessStore,
+                folders: { [store] in store.sessions.values.sorted { $0.updatedAt > $1.updatedAt }.map(\.cwd) },
+                reveal: { [weak self] in self?.revealInFinder($0) }),
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
+        wireSmart(model)
         settingsModel = model
         ui.settingsModel = model  // the observed holder the mounted view reads
         settingsAction = { [weak self] action in self?.performSettings(action) }
@@ -433,6 +471,37 @@ final class IslandController: NSObject {
             if let build { $0.build = build }
         }
         readGeneral()
+    }
+
+    /// Hands the Smart Titles pages the service's state and the closures that reach it. Without a
+    /// service the pages show Off and do nothing.
+    private func wireSmart(_ model: SettingsModel) {
+        guard let service = smartText else { return }
+        let smart = model.smart
+        // The pages and the app run on the main thread; the closures are plain, so each one says so.
+        let onMain: (@MainActor () -> Void) -> Void = { MainActor.assumeIsolated($0) }
+        onMain {
+            smart.state = service.settingsState
+            service.onChange = { [weak smart, weak service] in
+                guard let smart, let service else { return }
+                smart.state = service.settingsState
+            }
+        }
+        smart.onPageOpened = { onMain { service.settingsOpened() } }
+        smart.controls = SmartControls(
+            select: { provider in onMain { service.select(provider) } },
+            pasteKey: { onMain { _ = service.pasteKey() } },
+            removeKey: { onMain { service.removeKey() } },
+            chooseCommand: { [weak self, weak model] in
+                SettingsServices.chooseCommand(above: self?.panel) { url in
+                    if let url { onMain { service.setCommand(url) } }
+                    model?.commandChosen()
+                }
+            },
+            setModel: { id in onMain { service.setModel(id) } },
+            setCommandModel: { text in onMain { service.setCommandModel(text) } },
+            sendTest: { onMain { service.startTest() } },
+            loadModels: { onMain { service.startLoadingModels() } })
     }
 
     /// Live phase changes reach sounds, phone notifications and the island peek.
@@ -638,6 +707,9 @@ final class IslandController: NSObject {
         return best?.target
     }
 
+    /// A scroll event reached the panel: rows that change under the pointer now are following it.
+    func noteScroll() { lastScrollAt = now }
+
     /// A mouse-down on the panel. Only the island body ever reaches it; everything else is click-through.
     func click(inWindow loc: NSPoint, timestamp: TimeInterval, clickCount: Int) {
         let p = host.islandPoint(fromWindow: loc)
@@ -649,12 +721,22 @@ final class IslandController: NSObject {
         if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
         triggerTime = timestamp
         defer { triggerTime = nil }
+        // What the owner saw highlighted, before the pointer is re-read: a layout pass may have
+        // moved rows under it without the highlight following yet. Re-reading refreshes the
+        // highlight and times any such move, so a click that fails the aim rule still fixes it.
+        let highlighted = ui.hovered
+        let followsKeyboard = keyHighlighted
+        refreshPointer()
         let input = ClickInput(
             shown: shown,
             target: shown == .collapsed ? nil : hit(p),
             clickCount: clickCount,
             sinceOpen: openedAt.map { timestamp - $0 },
-            sinceSettingsChange: settingsChangeSince(timestamp, for: shown == .collapsed ? nil : hit(p))
+            sinceSettingsChange: settingsChangeSince(timestamp, for: shown == .collapsed ? nil : hit(p)),
+            sinceTargetChange: targetChangedAt.map { timestamp - $0 },
+            highlighted: highlighted,
+            highlightFollowsKeyboard: followsKeyboard,
+            pointerMoved: pointerReaimed
         )
         let action = InteractionPolicy.click(input)
         JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
@@ -759,6 +841,11 @@ final class IslandController: NSObject {
         pointer(host.bounds.contains(p) ? p : nil)
     }
 
+    private static func sameRow(_ a: IslandTarget?, _ b: IslandTarget?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        return a.isSameRow(as: b)
+    }
+
     private func pointer(_ p: CGPoint?) {
         let t = now
         // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
@@ -767,6 +854,12 @@ final class IslandController: NSObject {
         let target = (inside && shown != .collapsed) ? p.flatMap(hit) : nil
         // A highlight moved by the keyboard stays until the pointer moves.
         let moved = p != lastPointer
+        let previous = lastPointer
+        if let p, let last = lastPointer {
+            pointerReaimed = hypot(p.x - last.x, p.y - last.y) >= Motion.reaimDistance
+        } else {
+            pointerReaimed = moved  // arriving or leaving
+        }
         lastPointer = p
         if moved {
             keyHighlighted = false
@@ -774,6 +867,28 @@ final class IslandController: NSObject {
         }
         if inside { leaveHeld = false }
         if !keyHighlighted, ui.hovered != target { ui.hovered = target }
+        // A different row under a pointer that did not move: the rows moved, not the pointer. The
+        // × appearing on the hovered row is the same row.
+        // Not when a scroll moved them: the highlight follows the scroll and the owner is watching it.
+        let scrolling = lastScrollAt.map { t - $0 < Motion.scrollWindow } ?? false
+        // A small nudge that crosses a row's edge changed the target by moving the pointer, not the rows:
+        // the rows are what moved only if the old spot now holds another target.
+        let rowsMoved: Bool
+        if moved, let previous, shown != .collapsed {
+            rowsMoved = !Self.sameRow(hit(previous), targetUnderPointer)
+        } else {
+            rowsMoved = !Self.sameRow(target, targetUnderPointer)
+        }
+        if !pointerReaimed, !scrolling, rowsMoved {
+            targetChangedAt = t
+            changeAnchor = p
+        }
+        // The owner moved the pointer after the rows did: that is a new aim, so nothing is held back.
+        if let anchor = changeAnchor, let p, hypot(p.x - anchor.x, p.y - anchor.y) >= Motion.reaimDistance {
+            targetChangedAt = nil
+            changeAnchor = nil
+        }
+        targetUnderPointer = target
         // Outside the body the panel is click-through: clicks go to the app underneath.
         let ignores = SettingsServices.panelIgnoresMouse(pointerInside: inside, holds: SettingsHolds(settingsModel))
         if panel.ignoresMouseEvents != ignores { panel.ignoresMouseEvents = ignores }
@@ -781,7 +896,33 @@ final class IslandController: NSObject {
             ui.hovering = inside
             hoverChanged(inside, at: t)
         }
+        syncFreeze()
         updateHoverOpen(at: t, point: p)
+    }
+
+    /// The row order holds while the pointer is in an open island, and through the short wait
+    /// before a leave closes it: a pointer that brushes out and back must find the rows where it
+    /// left them. It ends when the island collapses (`clearInteractionState`), or at once when a
+    /// leave closes nothing.
+    private func syncFreeze() {
+        guard ui.mode == .expanded else {
+            if ui.frozen != nil { ui.frozen = nil }
+            return
+        }
+        if ui.hovering, ui.frozen == nil { ui.frozen = FrozenOrder(Metrics.groups(store.ordered)) }
+    }
+
+    /// Drops a waiting leave-close. With the pointer outside, nothing is about to close, so the
+    /// frozen order has nothing left to hold it.
+    private func cancelCollapse() {
+        collapseWork?.cancel()
+        collapseWork = nil
+        if !ui.hovering { releaseFreeze() }
+    }
+
+    private func releaseFreeze() {
+        guard ui.frozen != nil else { return }
+        withAnimation(Motion.reorder) { ui.frozen = nil }
     }
 
     private func hoverChanged(_ inside: Bool, at t: TimeInterval) {
@@ -792,7 +933,11 @@ final class IslandController: NSObject {
                 peekClock.pause(at: t)
             }
         } else if ui.mode == .expanded {
-            if leaveCloseMayStart { scheduleCollapse(after: Motion.collapseExpanded, byLeave: true) }
+            if leaveCloseMayStart {
+                scheduleCollapse(after: Motion.collapseExpanded, byLeave: true)
+            } else {
+                releaseFreeze()  // nothing is about to close, so nothing holds the order
+            }
         } else if ui.mode == .peek {
             scheduleCollapse(after: peekClock.resume(at: t), byLeave: true)
         }
@@ -847,8 +992,12 @@ final class IslandController: NSObject {
         }
         // A peek that replaces the passive notice ends it: it must not come back when the peek opens.
         if mode == .peek, wasPassive { ui.jumpRecovery = nil }
-        collapseWork?.cancel()
-        collapseWork = nil
+        if mode == .expanded {
+            cancelCollapse()
+        } else {
+            collapseWork?.cancel()
+            collapseWork = nil
+        }
         if mode != .peek {
             peekWork?.cancel()
             peekWork = nil
@@ -912,6 +1061,11 @@ final class IslandController: NSObject {
     private func clearInteractionState() {
         keyHighlighted = false
         leaveHeld = false
+        ui.frozen = nil
+        targetUnderPointer = nil
+        targetChangedAt = nil
+        changeAnchor = nil
+        lastScrollAt = nil
         ui.targets = []
         ui.listRegion = nil
         ui.nativeRegions = []
@@ -921,6 +1075,7 @@ final class IslandController: NSObject {
         ui.finderQuery = ""
         ui.scrollRequest = nil
         panel?.makeFirstResponder(nil)  // before the close path hands key back
+        newTaskModel.closeTransients()
         newTaskModel.focus(false)
         settingsModel?.islandClosed()
         ui.hovered = nil
@@ -946,7 +1101,11 @@ final class IslandController: NSObject {
     private func scheduleCollapse(after delay: TimeInterval, byLeave: Bool) {
         collapseWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.ui.hovering, self.ui.mode != .collapsed, self.leaveCloseMayStart else { return }
+            guard let self, !self.ui.hovering, self.ui.mode != .collapsed else { return }
+            guard self.leaveCloseMayStart else {
+                self.releaseFreeze()
+                return
+            }
             if self.ui.mode == .peek {
                 self.finishPeek(byLeave: byLeave)
             } else {
@@ -1073,6 +1232,11 @@ final class IslandController: NSObject {
 
     private func presentPeek(_ s: AgentSession, at t: TimeInterval) {
         let duration = PeekClock.duration(for: s.phase)
+        // Another session's row now sits under a pointer that may be resting on the peek.
+        if ui.mode == .peek, let shownID = ui.peekID, shownID != s.id {
+            targetChangedAt = t
+            changeAnchor = lastPointer
+        }
         ui.peekID = s.id
         // The series start only ever stays or is set; a stale alert must not pull it earlier.
         ui.peekSince = ui.peekSince ?? s.phaseSince
@@ -1135,7 +1299,7 @@ final class IslandController: NSObject {
         clearJumpRecovery()
         preserveFinderOnResign = preserveEditor && ui.finderOpen
         if preserveEditor {
-            collapseWork?.cancel()
+            cancelCollapse()
             leaveHeld = true
         } else {
             set(.collapsed)
@@ -1557,7 +1721,10 @@ final class IslandController: NSObject {
         }
         panel?.makeFirstResponder(nil)
         withAnimation(Motion.open) { ui.newTaskOpen = open }
-        if !open { newTaskModel.focus(false) }
+        if !open {
+            newTaskModel.closeTransients()
+            newTaskModel.focus(false)
+        }
         syncFrame(for: ui.mode)
         refreshPointer()
     }
@@ -1576,6 +1743,16 @@ final class IslandController: NSObject {
         case .back: setNewTaskOpen(false)
         case .selectHarness(let harness): newTaskModel.select(harness)
         case .recentFolder(let index): newTaskModel.selectRecent(index)
+        case .modelList: newTaskModel.toggleList(.model)
+        case .effortList: newTaskModel.toggleList(.effort)
+        case .pickModel(let index):
+            newTaskModel.pickModel(index)
+            if newTaskModel.customEditing { ensureKeyForTyping() }  // Custom… opens a field that takes typing focus
+        case .pickEffort(let index): newTaskModel.pickEffort(index)
+        case .commitCustom:
+            newTaskModel.commitCustom()
+            if !newTaskModel.customEditing { panel?.makeFirstResponder(nil) }
+        case .retryModels: newTaskModel.retryModels()
         case .chooseFolder:
             guard newTaskModel.beginChoosing() else { return }
             SettingsServices.chooseFolder(above: panel) { [weak self] url in self?.newTaskModel.finishChoosing(url) }
@@ -1711,7 +1888,7 @@ final class IslandController: NSObject {
         preserveFinderOnResign = false
         if open {
             ensureKeyForTyping()
-            collapseWork?.cancel()
+            cancelCollapse()
         } else {
             panel?.makeFirstResponder(nil)
         }
@@ -1804,8 +1981,23 @@ final class IslandController: NSObject {
     }
 
     private func handleNewTaskKey(_ action: KeyAction) {
+        // An open list takes the arrows, Return and Space; Esc closes it (or the custom field) before the panel.
+        let listTargets = newTaskModel.listTargets
         switch action {
-        case .close: setNewTaskOpen(false)
+        case .close:
+            guard newTaskModel.dismissTransient() else { return setNewTaskOpen(false) }
+            keyHighlighted = false
+            if !newTaskModel.textFocused { panel?.makeFirstResponder(nil) }
+        case .move(let delta) where !listTargets.isEmpty:
+            let current = ui.hovered.flatMap { listTargets.contains($0) ? $0 : nil }
+            guard let next = KeyPolicy.next(current: current, order: listTargets, delta: delta) else { return }
+            selectWithKeyboard(next)
+        case .activate, .space:
+            guard listTargets.isEmpty else {
+                if let target = ui.hovered, listTargets.contains(target) { perform(target) }
+                return
+            }
+            if let target = highlightedRecovery { perform(target) }
         case .move(let delta):
             guard let next = KeyPolicy.next(current: highlightedRecovery, order: recoveryKeys, delta: delta) else { return }
             if newTaskModel.textFocused {
@@ -1813,8 +2005,6 @@ final class IslandController: NSObject {
                 newTaskModel.focus(false)
             }
             selectWithKeyboard(next)
-        case .activate, .space:
-            if let target = highlightedRecovery { perform(target) }
         default: break
         }
     }

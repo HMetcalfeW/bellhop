@@ -41,6 +41,7 @@ enum CodexRPCError: Error, CustomStringConvertible {
     case malformed(String)
     case backup
     case notTrusted
+    case tooLarge
 
     var description: String {
         switch self {
@@ -51,6 +52,7 @@ enum CodexRPCError: Error, CustomStringConvertible {
         case .malformed(let m): return "unexpected reply: \(m)"
         case .backup: return "could not back up config.toml"
         case .notTrusted: return "hooks are still untrusted after the trust write"
+        case .tooLarge: return "codex app-server reply is over \(CodexRPC.replyCap) bytes"
         }
     }
 }
@@ -61,13 +63,21 @@ enum CodexRPCError: Error, CustomStringConvertible {
 final class CodexRPC {
     static let perCall: TimeInterval = 10
     static let overall: TimeInterval = 20
+    /// The most one call may take in from the child, and the most an unfinished line may hold. A child
+    /// that floods stdout is stopped here instead of growing the buffer until the deadline.
+    static let replyCap = 2 * 1024 * 1024
 
     private let process = Process()
     private let toChild = Pipe()
     private let fromChild = Pipe()
     private var buffer = Data()
+    private var receivedThisCall = 0
     private var nextID = 0
     private let hardDeadline: Date
+    /// A reply line that is not a JSON object fails the call at once instead of being skipped. Skipping
+    /// suits notifications, but a reply Foundation cannot parse (a number such as `1e400`) would
+    /// otherwise leave the caller waiting out the deadline for it.
+    var rejectsUnparseableLines = false
 
     init(codex: URL, home: URL, overall: TimeInterval = CodexRPC.overall) throws {
         signal(SIGPIPE, SIG_IGN)
@@ -128,21 +138,31 @@ final class CodexRPC {
             let n = read(fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { throw CodexRPCError.closed }
+            receivedThisCall += n
             buffer.append(contentsOf: chunk[0..<n])
+            if receivedThisCall > Self.replyCap || buffer.count > Self.replyCap { throw CodexRPCError.tooLarge }
         }
     }
 
     /// Sends a request and returns its `result`, skipping everything that is not its reply.
     func call(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
+        try call(method, anyParams: params)
+    }
+
+    /// `params` is any JSON value: a method the schema gives `null` parameters takes `NSNull()`.
+    func call(_ method: String, anyParams params: Any) throws -> [String: Any] {
         let id = nextID
         nextID += 1
+        receivedThisCall = 0
         try send(["id": id, "method": method, "params": params])
         let deadline = min(Date().addingTimeInterval(Self.perCall), hardDeadline)
         while true {
             let line = try readLine(until: deadline, waitingFor: method)
-            guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                  obj["method"] == nil, (obj["id"] as? Int) == id
-            else { continue }
+            guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+                if rejectsUnparseableLines && !line.isEmpty { throw CodexRPCError.malformed("\(method): a line that is not JSON") }
+                continue
+            }
+            guard obj["method"] == nil, (obj["id"] as? Int) == id else { continue }
             if let err = obj["error"] as? [String: Any] {
                 throw CodexRPCError.server(err["message"] as? String ?? "\(err)")
             }
@@ -175,7 +195,66 @@ final class CodexRPC {
         }
     }
 
+    /// Every model `model/list` returns for the signed-in account, following `nextCursor`. Hidden
+    /// models are not asked for. A server that keeps paging past `maxModelPages` is malformed.
+    static let maxModelPages = 10
+
+    func listModels() throws -> [[String: Any]] {
+        var models: [[String: Any]] = []
+        var cursor: String?
+        for _ in 0..<Self.maxModelPages {
+            var params: [String: Any] = ["limit": 100, "includeHidden": false]
+            if let cursor { params["cursor"] = cursor }
+            let result = try call("model/list", params)
+            guard let page = result["data"] as? [[String: Any]] else { throw CodexRPCError.malformed("model/list") }
+            models += page
+            guard let next = result["nextCursor"] as? String, !next.isEmpty else { return models }
+            cursor = next
+        }
+        throw CodexRPCError.malformed("model/list paged past \(Self.maxModelPages) pages")
+    }
+
+    /// `config/read` with every layer, for `cwd`'s project layers when a folder is given.
+    func readConfig(cwd: String?) throws -> [String: Any] {
+        var params: [String: Any] = ["includeLayers": true]
+        if let cwd { params["cwd"] = cwd }
+        return try call("config/read", params)
+    }
+
+    /// Every profile `permissionProfile/list` returns for `cwd`, following `nextCursor`. A server that
+    /// keeps paging past `maxProfilePages` is malformed.
+    static let maxProfilePages = 10
+
+    func listProfiles(cwd: String?) throws -> [[String: Any]] {
+        var profiles: [[String: Any]] = []
+        var cursor: String?
+        for _ in 0..<Self.maxProfilePages {
+            var params: [String: Any] = [:]
+            if let cwd { params["cwd"] = cwd }
+            if let cursor { params["cursor"] = cursor }
+            let result = try call("permissionProfile/list", params)
+            guard let page = result["data"] as? [[String: Any]] else { throw CodexRPCError.malformed("permissionProfile/list") }
+            profiles += page
+            guard let next = result["nextCursor"] as? String, !next.isEmpty else { return profiles }
+            cursor = next
+        }
+        throw CodexRPCError.malformed("permissionProfile/list paged past \(Self.maxProfilePages) pages")
+    }
+
+    /// The `configRequirements/read` result whole. The caller keeps only the allow-lists.
+    func readRequirements() throws -> [String: Any] {
+        try call("configRequirements/read", anyParams: NSNull())
+    }
+
     // MARK: Whole operations
+
+    /// The account's models, within `overall` seconds for the whole exchange.
+    static func modelList(codex: URL, home: URL, overall: TimeInterval) throws -> [[String: Any]] {
+        let rpc = try CodexRPC(codex: codex, home: home, overall: overall)
+        defer { rpc.close() }
+        try rpc.handshake()
+        return try rpc.listModels()
+    }
 
     /// Bellhop's hooks as Codex sees them, with their trust status (`bare`: the 0.1.0 form instead).
     static func ourHooks(codex: URL, home: URL, bare: Bool = false) throws -> [CodexHook] {
@@ -196,7 +275,7 @@ final class CodexRPC {
         let pending = ours.filter { !$0.isTrusted }
         if pending.isEmpty { return ours }
 
-        if FileManager.default.fileExists(atPath: config.path), !Installer.backUp(config) {
+        if FileManager.default.fileExists(atPath: config.path), !ConfigFile.backUp(config) {
             throw CodexRPCError.backup
         }
         let edits: [[String: Any]] = pending.map {
@@ -218,7 +297,7 @@ final class CodexRPC {
     /// A key is a quoted path segment because it holds dots and slashes.
     static func apply(_ plan: TrustPlan, codex: URL, home: URL, config: URL) throws {
         if plan.isEmpty { return }
-        if FileManager.default.fileExists(atPath: config.path), !Installer.backUp(config) {
+        if FileManager.default.fileExists(atPath: config.path), !ConfigFile.backUp(config) {
             throw CodexRPCError.backup
         }
         let rpc = try CodexRPC(codex: codex, home: home)

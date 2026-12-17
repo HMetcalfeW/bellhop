@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 /// Adds or removes Bellhop's entries in ~/.claude/settings.json, leaving every
@@ -26,10 +27,6 @@ enum Installer {
         let exe = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         return exe.resolvingSymlinksInPath().path
     }
-
-    /// How long the agent waits for the phone-approval hook (3.7): the entry timeout, a little over
-    /// the 300 s expiry.
-    static let awaitTimeout = 320
 
     /// A hook entry Bellhop wrote: its command is exactly the one `command()` builds now, or is
     /// an older install's (see `isOurCommand`). A command that merely mentions the name is not.
@@ -98,25 +95,7 @@ enum Installer {
         return isThisBinary(command, arguments: argument) || suffixAfterOurPath(command) == " " + argument
     }
 
-    /// `url` with any symlinks followed, including a dangling one, so a write lands on the file the
-    /// link points at and leaves the link in place.
-    static func resolvedTarget(_ url: URL) -> URL {
-        let fm = FileManager.default
-        var current = url
-        for _ in 0..<32 {
-            guard let dest = try? fm.destinationOfSymbolicLink(atPath: current.path) else { break }
-            current = dest.hasPrefix("/")
-                ? URL(fileURLWithPath: dest)
-                : current.deletingLastPathComponent().appendingPathComponent(dest)
-        }
-        return current.standardizedFileURL
-    }
-
-    static func load() -> [String: Any]? {
-        guard let data = try? Data(contentsOf: settingsURL) else { return [:] }
-        if data.isEmpty { return [:] }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    }
+    static func load() -> [String: Any]? { ConfigFile.loadObject(at: settingsURL) }
 
     static func status() -> Int32 {
         guard let settings = load() else {
@@ -126,7 +105,7 @@ enum Installer {
         let hooks = settings["hooks"] as? [String: Any] ?? [:]
         // 0.1.0's bare entries, every event of them, still work while this program is there: they
         // count as installed, with a second line saying they are outdated. Anything less than all of
-        // them, or a mix with current entries, is reported by what is current, as before.
+        // them, or a mix with current entries, is reported by what is current.
         let outdated = isOutdated(hooks, among: events)
         let installed = outdated ? events : installedEvents(in: hooks, among: events, exact: true)
         print("Bellhop hooks: \(installed.count)/\(events.count) events installed")
@@ -292,68 +271,10 @@ enum Installer {
         }
     }
 
-    /// Copies `url` (the file a symlink points at, not the link) to `<name>.bellhop-backup-<stamp>`
-    /// beside it, never overwriting an earlier backup.
-    @discardableResult
-    static func backUp(_ url: URL) -> Bool {
-        let fm = FileManager.default
-        let url = resolvedTarget(url)
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
-        let base = url.lastPathComponent + ".bellhop-backup-" + stamp
-        var backup = url.deletingLastPathComponent().appendingPathComponent(base)
-        var n = 1
-        while fm.fileExists(atPath: backup.path) {
-            n += 1
-            backup = url.deletingLastPathComponent().appendingPathComponent("\(base)-\(n)")
-        }
-        guard (try? fm.copyItem(at: url, to: backup)) != nil else { return false }
-        pruneBackups(of: url, keeping: backup)
-        return true
-    }
-
-    /// How many `<name>.bellhop-backup-*` files of one config file are kept.
-    static let backupsKept = 3
-
-    /// Deletes all but the newest `backupsKept` of Bellhop's own backups of `url`, never `keeping`
-    /// (the one just made). Only regular files named exactly `<name>.bellhop-backup-<stamp>` or
-    /// `<stamp>-<n>`, as `backUp` writes them, are touched: a file that merely looks similar, a
-    /// symlink, a directory or another file's backup stays.
-    private static func pruneBackups(of url: URL, keeping: URL) {
-        let fm = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        let prefix = url.lastPathComponent + ".bellhop-backup-"
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path),
-              let pattern = try? NSRegularExpression(pattern: "^(\\d{4}-\\d{2}-\\d{2}T\\d{6}Z)(?:-([2-9]|[1-9]\\d+))?\\z") else { return }
-        var backups: [(name: String, stamp: String, n: Int)] = []
-        for name in names where name.hasPrefix(prefix) {
-            let rest = String(name.dropFirst(prefix.count))
-            let whole = NSRange(rest.startIndex..., in: rest)
-            guard let match = pattern.firstMatch(in: rest, range: whole),
-                  let stamp = Range(match.range(at: 1), in: rest).map({ String(rest[$0]) }),
-                  (try? fm.attributesOfItem(atPath: directory.appendingPathComponent(name).path))?[.type] as? FileAttributeType == .typeRegular
-            else { continue }
-            let n = Range(match.range(at: 2), in: rest).flatMap { Int(rest[$0]) } ?? 1
-            backups.append((name, stamp, n))
-        }
-        let newestFirst = backups.sorted { ($0.stamp, $0.n) > ($1.stamp, $1.n) }
-        var kept = Set([keeping.lastPathComponent])
-        for backup in newestFirst where kept.count < backupsKept { kept.insert(backup.name) }
-        for backup in newestFirst where !kept.contains(backup.name) {
-            try? fm.removeItem(at: directory.appendingPathComponent(backup.name))
-        }
-    }
-
     static func run(install: Bool) -> Int32 {
         guard var settings = load() else {
             print("Could not parse \(settingsURL.path); not touching it.")
             return 1
-        }
-        let fm = FileManager.default
-        let target = resolvedTarget(settingsURL)
-        if fm.fileExists(atPath: target.path) {
-            backUp(target)
-        } else {
-            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
 
         // Uninstall takes out Bellhop's entries, keeping everything else; install rewrites them in place.
@@ -362,17 +283,12 @@ enum Installer {
 
         if install {
             hooks = settingOurs(in: hooks, events: events.map { ($0, 5) }, command: command()).hooks
-            hooks = refreshingApproval(hooks, argument: "await", timeout: awaitTimeout)
+            hooks = refreshingApproval(hooks, argument: "await", timeout: DecisionWire.claude.hookTimeout)
         }
 
         settings["hooks"] = hooks.isEmpty ? nil : hooks
 
-        do {
-            try writeSettings(settings, to: target)
-        } catch {
-            print("Could not write \(settingsURL.path): \(error)")
-            return 1
-        }
+        guard save(settings, backup: .bestEffort) else { return 1 }
         print(install
             ? "Installed Bellhop hooks for \(events.count) events → \(hookPath)\nNew Claude Code sessions will check in; restart running ones."
             : "Removed Bellhop hooks from \(settingsURL.path)")
@@ -400,18 +316,8 @@ enum Installer {
             print("No Bellhop hooks in \(settingsURL.path)")
             return 0
         }
-        let target = resolvedTarget(settingsURL)
-        guard backUp(target) else {
-            print("Could not back up \(target.path); not touching it.")
-            return 1
-        }
         settings["hooks"] = stripped.isEmpty ? nil : stripped
-        do {
-            try writeSettings(settings, to: target)
-        } catch {
-            print("Could not write \(settingsURL.path): \(error)")
-            return 1
-        }
+        guard save(settings, backup: .required) else { return 1 }
         print("Removed Bellhop hooks from \(settingsURL.path)")
         return 0
     }
@@ -436,9 +342,13 @@ enum Installer {
         }
     }
 
-    static func writeSettings(_ settings: [String: Any], to target: URL) throws {
-        let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes])
-        try data.write(to: target, options: .atomic)
+    /// Writes settings.json; prints why and returns false when it could not be written.
+    private static func save(_ settings: [String: Any], backup: ConfigFile.BackupPolicy) -> Bool {
+        guard let failure = ConfigFile.writeObject(
+            settings, to: settingsURL, options: [.prettyPrinted, .withoutEscapingSlashes], backup: backup)
+        else { return true }
+        print(failure.message(for: settingsURL))
+        return false
     }
 
     // MARK: Phone approval (the `await` entry)
@@ -520,29 +430,14 @@ enum Installer {
             return 1
         }
         let existing = settings["hooks"] as? [String: Any] ?? [:]
-        let wanted = approvalHooks(existing, argument: "await", timeout: awaitTimeout, install: install)
+        let wanted = approvalHooks(existing, argument: "await", timeout: DecisionWire.claude.hookTimeout, install: install)
         if NSDictionary(dictionary: wanted).isEqual(to: existing) {
             print(install ? "Phone approval hook already installed in \(settingsURL.path)"
                           : "No phone approval hook in \(settingsURL.path)")
             return 0
         }
-        let fm = FileManager.default
-        let target = resolvedTarget(settingsURL)
-        if fm.fileExists(atPath: target.path) {
-            guard backUp(target) else {
-                print("Could not back up \(target.path); not touching it.")
-                return 1
-            }
-        } else {
-            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        }
         settings["hooks"] = wanted.isEmpty ? nil : wanted
-        do {
-            try writeSettings(settings, to: target)
-        } catch {
-            print("Could not write \(settingsURL.path): \(error)")
-            return 1
-        }
+        guard save(settings, backup: .required) else { return 1 }
         print(install ? "Installed the phone approval hook → \(hookPath)" : "Removed the phone approval hook from \(settingsURL.path)")
         return 0
     }

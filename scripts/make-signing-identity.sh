@@ -8,6 +8,12 @@
 #
 # Everything lives in a dedicated keychain so the login keychain is never touched.
 #
+# Trade-off: an identity that scripts can sign with unattended can be used by any process running
+# as you. A binary signed with it is treated by macOS as Bellhop and inherits whatever you granted
+# Bellhop. So the key stays in its own keychain, the certificate is trusted for code signing in the
+# user domain only, it means nothing on any other Mac, and release builds never use it (they sign
+# with a Developer ID, see scripts/release.sh).
+#
 # Env overrides (mainly for testing):
 #   BELLHOP_SIGN_KEYCHAIN  keychain path   (default ~/Library/Keychains/bellhop-signing.keychain-db)
 #   BELLHOP_SIGN_NAME      identity name   (default "Bellhop Local Signing")

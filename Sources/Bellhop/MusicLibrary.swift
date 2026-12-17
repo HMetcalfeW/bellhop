@@ -21,7 +21,7 @@ enum MusicLibraryError: Error, Equatable {
 final class MusicLibrary: SongLibrary {
     static let needsBundleMessage = "Run the bundled Bellhop app to browse your library"
     static let deniedMessage = "Bellhop can't read your Music library. Allow it in Privacy & Security > Media & Apple Music."
-    static let privacyAction = LibraryAction(id: "openPrivacy", label: "Open Privacy Settings", textPrompt: nil)
+    static let privacyAction = LibraryAction(id: "openPrivacy", label: "Open Privacy Settings")
     static let privacyURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Media")!
 
     let id = "appleMusic"

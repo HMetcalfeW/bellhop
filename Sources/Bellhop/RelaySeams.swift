@@ -1,8 +1,8 @@
 import Foundation
 
-// The four edges of the phone relay (docs/plans/bellhop-phone-relay.md section 4).
-// Later packages compile against these alone; real implementations live in the system-edge
-// package and tests use fakes. Nothing in this file touches the network, a Keychain or a clock.
+// The four edges of the phone relay (docs/plans/bellhop-phone-relay.md).
+// The relay code compiles against these alone; the real implementations are the system edges
+// and tests use fakes. Nothing in this file touches the network, a Keychain or a clock.
 
 /// Where the pairing record lives. The real one is the login Keychain; tests use memory.
 protocol SecretStore {

@@ -1,6 +1,7 @@
+import BellhopSupport
 import Foundation
 
-// The real AlertTransport: ntfy over HTTPS (docs/plans/bellhop-phone-relay.md sections 3.4, 3.5).
+// The real AlertTransport: ntfy over HTTPS (docs/plans/bellhop-phone-relay.md).
 // Errors carry no URL, topic or token, so a caller that logs one cannot leak them.
 
 enum NtfyError: Error, Equatable {
@@ -15,8 +16,6 @@ enum NtfyError: Error, Equatable {
 }
 
 final class NtfyTransport: AlertTransport {
-    /// Longest line the stream will hand on; a longer one is dropped whole.
-    static let maxLineBytes = 4_096
     static let publishTimeout: TimeInterval = 5
     /// A publish answer is read only to see it end; ntfy's is small, so anything past this is cut off.
     static let maxPublishResponseBytes = 4_096
@@ -32,9 +31,7 @@ final class NtfyTransport: AlertTransport {
 
     init(server: URL, token: String? = nil, configuration: URLSessionConfiguration = .ephemeral,
          publishTimeout: TimeInterval = NtfyTransport.publishTimeout) throws {
-        guard server.scheme?.lowercased() == "https", let host = server.host, !host.isEmpty else {
-            throw NtfyError.insecureURL
-        }
+        guard NtfyServer.isSecure(scheme: server.scheme, host: server.host) else { throw NtfyError.insecureURL }
         self.server = server
         self.token = (token?.isEmpty ?? true) ? nil : token
         self.configuration = configuration
@@ -92,7 +89,7 @@ final class NtfyTransport: AlertTransport {
                 do {
                     let (bytes, response) = try await session.bytes(for: request)
                     try Self.check(response, guardrail: guardrail)
-                    var splitter = LineSplitter(maxBytes: Self.maxLineBytes)
+                    var splitter = LineSplitter(maxBytes: NtfyLine.maxLine)
                     for try await byte in bytes {
                         guard let line = splitter.feed(byte), !Self.isHousekeeping(line) else { continue }
                         continuation.yield(line)
@@ -120,7 +117,7 @@ final class NtfyTransport: AlertTransport {
         return URLSession(configuration: config, delegate: guardrail, delegateQueue: nil)
     }
 
-    /// The hygiene of plan 3.4: no cookies, cache or stored credentials, a TLS floor, and an idle
+    /// Session hygiene: no cookies, cache or stored credentials, a TLS floor, and an idle
     /// timeout (`timeout`) plus an optional overall deadline (`total`). `base` keeps its protocol classes.
     static func makeConfiguration(base: URLSessionConfiguration, timeout: TimeInterval,
                                   total: TimeInterval? = nil) -> URLSessionConfiguration {
@@ -139,9 +136,7 @@ final class NtfyTransport: AlertTransport {
     // MARK: - Helpers
 
     private static func isName(_ s: String) -> Bool {
-        !s.isEmpty && s.utf8.count <= 64 && s.utf8.allSatisfy {
-            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x5F || $0 == 0x2D
-        }
+        ASCIIName.isURLSafe(s, lengths: 1...64)
     }
 
     private static func failed(_ error: NtfyError) -> AsyncThrowingStream<Data, Error> {
@@ -169,7 +164,7 @@ final class NtfyTransport: AlertTransport {
     }
 
     /// `keepalive` carries nothing. `open` is passed on: it is the coordinator's proof that the
-    /// stream is up (the 5 s open check of plan 3.5). Everything else, even unparseable, goes through.
+    /// stream is up (the coordinator's 5 s open check). Everything else, even unparseable, goes through.
     private static func isHousekeeping(_ line: Data) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let event = object["event"] as? String else { return false }
