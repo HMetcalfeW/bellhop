@@ -12,10 +12,10 @@
 #
 # --events FILE names a file the command writes Swift Testing's JSON event records to. It counts as
 # output (its growth is progress), TEXT is looked for in it too, and so is Swift Testing's run-started
-# record, which arms the guard even when the console text is missing. On a hang the unfinished
-# tests are read from it. `swift test` holds its console output back in large blocks when stdout is
-# a pipe, so the console shows neither the marker nor progress until the end; the event file is
-# written as the events happen.
+# or test-started record (any JSON spacing), which arms the guard even when the console text is
+# missing. On a hang the unfinished tests are read from it. `swift test` holds its console output
+# back in large blocks when stdout is a pipe, so the console shows neither the marker nor progress
+# until the end; the event file is written as the events happen.
 #
 # On a hang the guard prints FAIL, stops the process group and every descendant of it (TERM, then
 # KILL after five seconds), prints the tests that started and did not finish to stderr, and exits
@@ -26,6 +26,10 @@
 # because COMMAND is in another process group, so a terminal's Ctrl-C reaches only the guard. The
 # descendants matter: swiftpm-testing-helper makes its own process group, so a group kill alone
 # leaves it running. Usage errors exit 2.
+#
+# However the guard ends, a command still running is stopped first, so a failure inside the guard
+# (a `sleep` or `ps` that cannot fork, a diagnostic that cannot be written) never leaves it behind.
+# Such a failure exits non-zero, or with the command's own status when the command had already ended.
 #
 # COMMAND reads /dev/null: a background process group that reads the terminal is stopped by the kernel.
 #
@@ -222,7 +226,7 @@ stop_group() {
       [ -z "${targets// /}" ] || kill -"$sig" -- $targets 2>/dev/null || true
       # shellcheck disable=SC2086
       all_gone $seen && return 0
-      sleep 0.2
+      sleep 0.2 || true
     done
   done
 }
@@ -234,12 +238,13 @@ output_size() {
   echo "$total"
 }
 
-# The marker is the text in the console or in the event file, or the run-started record, which the
-# event file holds whatever the console says.
+# The marker is the text in the console or in the event file, or a run-started or test-started
+# record, which the event file holds whatever the console says. The record is matched whatever the
+# JSON spacing.
 marker_seen() {
   grep -qF -- "$after" "$log" && return 0
   [ -n "$events" ] && [ -e "$events" ] || return 1
-  grep -qF -- "$after" "$events" || grep -qF -- '"kind":"runStarted"' "$events"
+  grep -qF -- "$after" "$events" || grep -qE -- '"kind"[[:space:]]*:[[:space:]]*"(runStarted|testStarted)"' "$events"
 }
 
 # The guard and its ancestors: a shell that launched the guard may itself name the directory.
@@ -254,8 +259,10 @@ ancestors() {
 
 # Pids whose command line names a path under the run directory (with its trailing slash, so a
 # sibling that shares the prefix does not match) and that belong to the run: a descendant of the
-# guard, or an orphan. The match is in bash, on the literal path: an awk or grep given the path would
-# show up in this very listing, and a regex would misread it.
+# guard, or an orphan. Only the run creates and knows the directory, and the guard deletes it at exit,
+# so an orphan that still names it is a leftover of the run or is already broken. The match is in
+# bash, on the literal path: an awk or grep given the path would show up in this very listing, and a
+# regex would misread it.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 run_pids() {
   local skip tree listing pid ppid args
@@ -285,17 +292,35 @@ sweep_run_dir() {
   [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
 }
 
-# The one exit path: every way the guard ends runs this, so no path can leave the sweep out. Signals
-# are ignored while it runs so that a second one cannot cut the removal short.
+# The one exit path: every way the guard ends runs this, so no path can leave the stop or the sweep
+# out. A command still running is stopped first, then the run directory is swept. Errexit is off so
+# that no step can skip the ones after it. When the guard fails on its own (`settled` is 0) and the
+# command had already ended, the guard exits with the command's status. Signals are ignored while it
+# runs so that a second one cannot cut the removal short.
 # shellcheck disable=SC2329  # reached through the EXIT trap
 cleanup() {
+  local status=$? ended=0
   trap '' HUP INT TERM
+  set +e
   rm -f "$log"
-  [ -n "$run_dir" ] || return 0
-  sweep_run_dir || true
-  rm -rf "$run_dir"
+  if [ -n "$leader" ]; then
+    if kill -0 -- "-$leader" 2>/dev/null; then
+      stop_group
+    elif [ "$settled" -eq 0 ]; then
+      wait "$leader" 2>/dev/null
+      ended=$?
+      # 127: not a child of this shell, so there is no status to take.
+      [ "$ended" -eq 127 ] || status=$ended
+    fi
+  fi
+  if [ -n "$run_dir" ]; then
+    sweep_run_dir
+    rm -rf "$run_dir"
+  fi
+  exit "$status"
 }
 
+settled=0
 trap cleanup EXIT
 # Until the group's leader is recorded, a signal is only noted: the handler that stops the group
 # needs the leader, and the job can start a moment before `leader=$!` runs.
@@ -315,11 +340,12 @@ set +m
 
 for sig in HUP:129 INT:130 TERM:143; do
   # shellcheck disable=SC2064
-  trap "stop_group; exit ${sig#*:}" "${sig%%:*}"
+  trap "stop_group || true; settled=1; exit ${sig#*:}" "${sig%%:*}"
 done
-if [ -n "$pending" ]; then stop_group; exit "$pending"; fi
+if [ -n "$pending" ]; then stop_group || true; settled=1; exit "$pending"; fi
 
-# Ticks of 0.2 s so a command that ends is noticed at once; the limit is counted in ticks.
+# Ticks of 0.2 s so a command that ends is noticed at once; the limit is counted in ticks, not read
+# from a clock, so a loaded machine stretches the limit and never shortens it.
 size=0
 silent=0
 armed=0
@@ -332,13 +358,16 @@ while kill -0 "$leader" 2>/dev/null; do
   if [ "$armed" -eq 1 ] && [ "$silent" -ge $((limit * 5)) ]; then
     # A command that ended during the last tick has not hung.
     kill -0 "$leader" 2>/dev/null || break
-    echo "FAIL: no output for $limit s" >&2
-    stop_group
+    echo "FAIL: no output for $limit s" >&2 || true
+    stop_group || true
     report >&2 || true
+    settled=1
     exit 124
   fi
 done
 
 status=0
 wait "$leader" || status=$?
+leader=""
+settled=1
 exit "$status"

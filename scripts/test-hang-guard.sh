@@ -57,26 +57,28 @@ err_lacks() { ! err_has "$1"; }
 err_empty() { [ -z "$err" ]; }
 # shellcheck disable=SC2329
 not() { ! "$@"; }
-# A process that has exited but is not yet reaped by its parent (a child of this script, say) is a
-# zombie: kill -0 still succeeds, so the state decides.
+# running PID: 0 running, 1 not running, 2 cannot tell. A process that has exited but is not yet
+# reaped by its parent (a child of this script, say) is a zombie: kill -0 still succeeds, so the
+# state decides. When `ps` fails the state is unknown, unless the process is gone by then.
 # shellcheck disable=SC2329  # invoked through alive and gone
 running() { # PID
   local state
   kill -0 "$1" 2>/dev/null || return 1
-  state="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  state="$(ps -o stat= -p "$1" 2>/dev/null)" || { kill -0 "$1" 2>/dev/null || return 1; return 2; }
   case "$state" in ''|Z*) return 1 ;; *) return 0 ;; esac
 }
 # shellcheck disable=SC2329
 alive() { running "$(cat "$dir/$1.pid")"; }
 # A helper counts as gone only if it was recorded with a valid pid, was alive when it was recorded,
-# and is not running now. A helper that never started, or whose pid file is missing or empty, is not gone.
+# and is definitely not running now: a `ps` that fails does not make a process gone.
 # shellcheck disable=SC2329
 gone() {
-  local pid
+  local pid state=0
   [ -s "$dir/$1.pid" ] && [ -e "$dir/$1.alive" ] || return 1
   pid="$(cat "$dir/$1.pid")"
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  ! running "$pid"
+  running "$pid" || state=$?
+  [ "$state" -eq 1 ]
 }
 # Ends each named helper by its exact pid and forgets it, so a case that failed cannot leave a
 # helper running or hide it from the cleanup.
@@ -209,7 +211,7 @@ run "" -- "$fakes/talk"
 check "an empty limit is a usage error" code_is 2
 check "a usage error says what to pass" err_has "BELLHOP_TEST_HANG_SECONDS"
 
-# 8. Wiring: scripts/test.sh runs swift through the guard, and both hook stages too.
+# 8. Wiring: scripts/test.sh runs swift through the guard, and every script stage too.
 mkdir -p "$fakes/bin"
 cat > "$fakes/bin/swift" <<'STUB'
 #!/bin/bash
@@ -236,12 +238,21 @@ check "test.sh says the guard stopped swift test" out_has "swift test exited 124
 check "test.sh names the test that did not finish" out_has "wiredThrough()"
 check "test.sh leaves no swift process behind" gone swift
 check "test.sh gives swift test an event file" grep -q -- '--event-stream-output-path .* --event-stream-version 0' "$dir/swift.args"
+# Every script stage in test.sh goes through the one guarded_stage helper, which runs the guard.
 # shellcheck disable=SC2016  # the $stages in each pattern is text in test.sh, not an expansion
-check "test.sh runs test-hook.sh through the guard" grep -qF 'hang-guard.sh -- bash "$stages/test-hook.sh"' "$TEST_SH"
+stage_lines="$(grep -cF '"$stages/' "$TEST_SH" || true)"
 # shellcheck disable=SC2016
-check "test.sh runs test-task-hook.py through the guard" grep -qF 'hang-guard.sh -- python3 -I "$stages/test-task-hook.py"' "$TEST_SH"
+guarded_lines="$(grep -cE '^ *stage "[a-z-]+" guarded_stage .*"\$stages/' "$TEST_SH" || true)"
+check "test.sh has a stage line for every stage script" test "$stage_lines" -ge 14
+check "test.sh runs every script stage through the guard" test "$stage_lines" -eq "$guarded_lines"
+check "the guarded stage helper runs the guard" grep -qE '^guarded_stage\(\) \{ guarded /dev/null -- ' "$TEST_SH"
+check "the guarded helper starts scripts/hang-guard.sh" grep -qF 'scripts/hang-guard.sh "$@"' "$TEST_SH"
 # shellcheck disable=SC2016
-check "test.sh runs this test in the full run" grep -qF 'bash "$stages/test-hang-guard.sh"' "$TEST_SH"
+check "test.sh runs test-hook.sh through the guard" grep -qE 'stage "hook" guarded_stage bash "\$stages/test-hook.sh"' "$TEST_SH"
+# shellcheck disable=SC2016
+check "test.sh runs test-task-hook.py through the guard" grep -qF 'guarded_stage python3 -I "$stages/test-task-hook.py"' "$TEST_SH"
+# shellcheck disable=SC2016
+check "test.sh runs this test in the full run" grep -qE 'stage "hang-guard" guarded_stage bash "\$stages/test-hang-guard.sh"' "$TEST_SH"
 
 # 9. A signal to the guard stops the group the same way. The guard is started with job control so it
 # has its own process group, as a shell job has, and does not inherit an ignored SIGINT. INT-GROUP
@@ -296,14 +307,23 @@ def emit(kind, test_id=None, **extra):
 
 
 print("Test run started.")  # block-buffered: stdout is a pipe, and nothing flushes it
-if os.environ.get("FAKE_ESCAPE") and os.fork() == 0:
-    os.setsid()
-    with open(os.environ["FAKE_DIR"] + "/escaped.alive", "w") as alive_file:
-        alive_file.write("alive")
-    with open(os.environ["FAKE_DIR"] + "/escaped.pid", "w") as pid_file:
-        pid_file.write(str(os.getpid()))
-    time.sleep(300)
-    sys.exit(0)
+if os.environ.get("FAKE_ESCAPE"):
+    # The first event is not written until the child has recorded itself, or has died trying: the
+    # guard counts silence from that event.
+    ready_read, ready_write = os.pipe()
+    if os.fork() == 0:
+        os.close(ready_read)
+        os.setsid()
+        with open(os.environ["FAKE_DIR"] + "/escaped.alive", "w") as alive_file:
+            alive_file.write("alive")
+        with open(os.environ["FAKE_DIR"] + "/escaped.pid", "w") as pid_file:
+            pid_file.write(str(os.getpid()))
+        os.write(ready_write, b"1")
+        time.sleep(300)
+        sys.exit(0)
+    os.close(ready_write)
+    os.read(ready_read, 1)
+    os.close(ready_read)
 emit("suite", "M.Stuck", name="Stuck")
 for name in ("a()", "b()", "c()"):
     emit("function", "M.Stuck/" + name, name=name)
@@ -521,6 +541,32 @@ kill -KILL "$probe_pid"
 wait "$probe_pid" 2>/dev/null || true
 check "a recorded helper that has ended is gone" gone probe
 forget probe
+# A `ps` that fails does not make a live process gone, and a process that is gone stays gone.
+mkdir -p "$fakes/psfail"
+cat > "$fakes/psfail/ps" <<'STUB'
+#!/bin/bash
+exit 1
+STUB
+chmod +x "$fakes/psfail/ps"
+# shellcheck disable=SC2329  # invoked through check
+with_failing_ps() {
+  local saved="$PATH" status=0
+  PATH="$fakes/psfail:$PATH"
+  "$@" || status=$?
+  PATH="$saved"
+  return "$status"
+}
+# shellcheck disable=SC2329
+running_status_is() { local status=0; with_failing_ps running "$1" || status=$?; [ "$status" -eq "$2" ]; }
+sleep 300 >/dev/null 2>&1 &
+probe_pid=$!
+FAKE_DIR="$dir" "$fakes/record" probe "$probe_pid"
+check "a live process is not gone when ps fails" not with_failing_ps gone probe
+check "a live process is unknown, not gone, when ps fails" running_status_is "$probe_pid" 2
+kill -KILL "$probe_pid"
+wait "$probe_pid" 2>/dev/null || true
+check "a process that has ended is gone even when ps fails" with_failing_ps gone probe
+forget probe
 
 # 14. Cleanup stays inside the run. A process that names the run directory but has a live parent
 # outside the run, and one that names a lookalike path, must survive; an orphan that names the
@@ -561,12 +607,6 @@ forget live lookalike orphan
 
 # 15. A failing ps costs the descendant list and nothing else: the group is still stopped and the
 # exit status stays 124 or the signal's.
-mkdir -p "$fakes/psfail"
-cat > "$fakes/psfail/ps" <<'STUB'
-#!/bin/bash
-exit 1
-STUB
-chmod +x "$fakes/psfail/ps"
 forget fake grandchild
 PATH="$fakes/psfail:$PATH" run 2 --after "Test run started" -- "$fakes/hang"
 check "a hang with a failing ps exits 124" code_is 124
@@ -661,6 +701,9 @@ forget fake helper
 
 # 18. A command that ends during the last tick of the limit has not hung. The sleep the guard takes
 # between ticks is replaced for its fifth call by one that lets the command end and be reaped first.
+# The command says explicitly whether it found its process group: a lookup that fails is a failed
+# check, never a wait for a file that will not come. With FAKE_SLEEP_FAIL the same sleep then fails,
+# as a sleep that cannot fork does.
 mkdir -p "$fakes/sleepbin"
 cat > "$fakes/sleepbin/sleep" <<'STUB'
 #!/bin/bash
@@ -671,45 +714,139 @@ echo "$n" > "$FAKE_DIR/sleeps"
 if [ "$n" -eq 5 ]; then
   : > "$FAKE_DIR/go"
   until [ -s "$FAKE_DIR/pgid" ]; do /bin/sleep 0.05; done
-  while kill -0 -- "-$(cat "$FAKE_DIR/pgid")" 2>/dev/null; do /bin/sleep 0.05; done
+  case "$(cat "$FAKE_DIR/pgid")" in
+    ''|*[!0-9]*) ;;
+    *) while kill -0 -- "-$(cat "$FAKE_DIR/pgid")" 2>/dev/null; do /bin/sleep 0.05; done ;;
+  esac
+  [ -z "${FAKE_SLEEP_FAIL:-}" ] || exit 1
 fi
 exec /bin/sleep "$@"
 STUB
 cat > "$fakes/finish-late" <<'STUB'
 #!/bin/bash
-ps -o pgid= -p $$ | tr -d ' ' > "$FAKE_DIR/pgid"
+pgid="$(ps -o pgid= -p $$ | tr -d ' ')" || pgid=""
+echo "${pgid:-lookup-failed}" > "$FAKE_DIR/pgid"
 until [ -e "$FAKE_DIR/go" ]; do /bin/sleep 0.05; done
+exit "${FAKE_EXIT:-0}"
 STUB
 chmod +x "$fakes/sleepbin/sleep" "$fakes/finish-late"
+# shellcheck disable=SC2329  # invoked through check
+found_its_group() { case "$(cat "$dir/pgid" 2>/dev/null)" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
 PATH="$fakes/sleepbin:$PATH" run 1 -- "$fakes/finish-late"
 check "the fifth tick was the one the command ended in" test "$(cat "$dir/sleeps")" -eq 5
+check "the command found its process group" found_its_group
 check "a command that ends in the last tick exits with its own status" code_is 0
 check "a command that ends in the last tick is not called a hang" err_lacks "FAIL"
+# A failed lookup ends the fixture and fails the check; it cannot leave the guard waiting.
+rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
+PATH="$fakes/sleepbin:$fakes/psfail:$PATH" run 1 -- "$fakes/finish-late"
+check "a failed group lookup is a failed check" not found_its_group
+check "a failed group lookup still ends the run" test -s "$dir/sleeps"
 
-# 19. The run-started record in the event file arms the guard when the console has no marker text.
+# 19. A run-started or test-started record in the event file arms the guard when the console has no
+# marker text, whatever the JSON spacing. Events with neither leave it unarmed.
 cat > "$fakes/structured" <<'STUB'
 #!/bin/bash
 "$FAKE_DIR/fakes/record" fake $$
 {
   echo '{"kind":"test","payload":{"id":"M.S/b()/F.swift:1:1","kind":"function","name":"b()"},"version":0}'
-  [ -n "${FAKE_NO_RUNSTART:-}" ] || echo '{"kind":"event","payload":{"kind":"runStarted"},"version":0}'
-  echo '{"kind":"event","payload":{"kind":"testStarted","testID":"M.S/b()/F.swift:1:1"},"version":0}'
+  case "${FAKE_RECORDS:-compact}" in
+    compact) echo '{"kind":"event","payload":{"kind":"runStarted"},"version":0}'
+             echo '{"kind":"event","payload":{"kind":"testStarted","testID":"M.S/b()/F.swift:1:1"},"version":0}' ;;
+    spaced)  echo '{ "kind" : "event", "payload" : { "kind" : "runStarted" }, "version" : 0 }'
+             echo '{ "kind" : "event", "payload" : { "kind" : "testStarted", "testID" : "M.S/b()/F.swift:1:1" }, "version" : 0 }' ;;
+    started-only) echo '{ "kind" : "event", "payload" : { "kind" : "testStarted", "testID" : "M.S/b()/F.swift:1:1" }, "version" : 0 }' ;;
+    none) ;;
+  esac
 } >> "$FAKE_EVENTS"
 # Bounded so a guard that never fires ends the run with status 0.
 exec /bin/sleep "${FAKE_SILENCE:-15}"
 STUB
 chmod +x "$fakes/structured"
+for records in compact spaced started-only; do
+  : > "$dir/events.jsonl"
+  forget fake
+  FAKE_RECORDS="$records" FAKE_EVENTS="$dir/events.jsonl" run 1 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/structured"
+  check "$records event records arm the guard" code_is 124
+  check "the armed guard names the unfinished test ($records)" err_has "Test b()"
+done
+forget fake
 : > "$dir/events.jsonl"
+FAKE_RECORDS=none FAKE_SILENCE=3 FAKE_EVENTS="$dir/events.jsonl" run 1 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/structured"
+check "events without a run-started or test-started record leave the guard unarmed" code_is 0
 forget fake
-FAKE_EVENTS="$dir/events.jsonl" run 1 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/structured"
-check "a run-started record without the English message arms the guard" code_is 124
-check "the armed guard names the unfinished test" err_has "Test b()"
-forget fake
-: > "$dir/events.jsonl"
-FAKE_NO_RUNSTART=1 FAKE_SILENCE=3 FAKE_EVENTS="$dir/events.jsonl" run 1 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/structured"
-check "events without a run-started record leave the guard unarmed" code_is 0
-forget fake
+
+# 20. A failure inside the guard stops the command and everything it started before the guard ends,
+# so a reader of the guard's output (test.sh's tee on a fifo) is never left waiting.
+cat > "$fakes/quiet" <<'STUB'
+#!/bin/bash
+echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
+"$FAKE_DIR/fakes/record" fake $$
+/bin/sleep 300 &
+"$FAKE_DIR/fakes/record" grandchild $!
+exec /bin/sleep 300
+STUB
+chmod +x "$fakes/quiet"
+mkdir -p "$fakes/sleepfail"
+cat > "$fakes/sleepfail/sleep" <<'STUB'
+#!/bin/bash
+n=0
+[ ! -s "$FAKE_DIR/failsleeps" ] || n="$(cat "$FAKE_DIR/failsleeps")"
+n=$((n + 1))
+echo "$n" > "$FAKE_DIR/failsleeps"
+if [ "$n" -eq 3 ]; then
+  # The command is up before the sleep fails, so that there is something to stop.
+  until [ -s "$FAKE_DIR/grandchild.pid" ] || ! kill -0 "$PPID" 2>/dev/null; do /bin/sleep 0.05; done
+  exit 1
+fi
+exec /bin/sleep "$@"
+STUB
+chmod +x "$fakes/sleepfail/sleep"
+# shellcheck disable=SC2329  # invoked through check
+reader_ended() { [ "$reader_state" = ended ]; }
+forget fake grandchild
+rm -f "$dir/failsleeps" "$dir/tmpdir" "$dir/reader.fifo"
+mkfifo "$dir/reader.fifo"
+tee "$dir/reader.out" <"$dir/reader.fifo" >/dev/null &
+reader=$!
+code=0
+PATH="$fakes/sleepfail:$PATH" BELLHOP_TEST_HANG_SECONDS=60 FAKE_DIR="$dir" "$GUARD" -- "$fakes/quiet" >"$dir/reader.fifo" 2>"$dir/err" </dev/null || code=$?
+out="$(cat "$dir/out" 2>/dev/null || true)"
+err="$(cat "$dir/err")"
+# The reader ends once every writer has closed the fifo. It is waited for only when the command and
+# its grandchild are gone, so that a guard that left them running fails the check instead of hanging.
+reader_state=left-open
+if gone fake && gone grandchild; then
+  wait "$reader" && reader_state=ended
+else
+  kill "$reader" 2>/dev/null || true
+  wait "$reader" 2>/dev/null || true
+fi
+check "a sleep that fails inside the guard makes it exit non-zero" not code_is 0
+check "the guard did not fail by its sleep alone" test "$(cat "$dir/failsleeps")" -ge 3
+check "a sleep that fails inside the guard stops the command" gone fake
+check "a sleep that fails inside the guard stops its grandchild" gone grandchild
+check "a sleep that fails inside the guard leaves the output reader to end" reader_ended
+check "a sleep that fails inside the guard removes the run directory" run_dir_gone
+forget fake grandchild
+
+# A diagnostic that cannot be written does not stop the stop: with stderr closed the hang message
+# fails, and the command is still stopped and the status is still 124.
+rm -f "$dir/tmpdir"
+code=0
+BELLHOP_TEST_HANG_SECONDS=1 FAKE_DIR="$dir" "$GUARD" -- "$fakes/quiet" >"$dir/out" 2>&- </dev/null || code=$?
+check "a hang whose diagnostics cannot be written exits 124" code_is 124
+check "a hang whose diagnostics cannot be written stops the command" gone fake
+check "a hang whose diagnostics cannot be written stops its grandchild" gone grandchild
+check "a hang whose diagnostics cannot be written removes the run directory" run_dir_gone
+forget fake grandchild
+
+# A command that had already ended keeps its own status when the guard then fails.
+rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
+FAKE_EXIT=3 FAKE_SLEEP_FAIL=1 PATH="$fakes/sleepbin:$PATH" run 60 -- "$fakes/finish-late"
+check "the failing sleep came after the command ended" test "$(cat "$dir/sleeps")" -eq 5
+check "a command that ended before the guard failed keeps its status" code_is 3
 
 [ "$fail" -eq 0 ] && echo "hang-guard tests passed"
 exit "$fail"

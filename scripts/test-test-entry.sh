@@ -8,7 +8,8 @@ SCRIPT="$PWD/scripts/test.sh"
 # BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
-      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT \
+      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT FAKE_SILENT_STAGE FAKE_STAGE_KILL \
+      FAKE_MKFIFO_SIGNAL \
       BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
@@ -76,8 +77,10 @@ fi
 exec /bin/rm "$@"
 STUB
 # Fake stage scripts: one per `bash "$stages/test-*.sh"` stage in test.sh (read from it, so a new
-# stage needs no edit here), each logging the homes it ran under and failing when FAKE_FAIL_STAGE
-# names it. test-task-hook.py is the one python stage, faked below.
+# stage needs no edit here), each logging the homes it ran under and the TMPDIR it saw (the guard
+# gives its command a directory of its own), and failing when FAKE_FAIL_STAGE names it. The stage that
+# FAKE_SILENT_STAGE names stays alive and silent after sending test.sh the signal in FAKE_STAGE_KILL,
+# and records its pid in silent.pid. test-task-hook.py is the one python stage, faked below.
 shell_stages=()
 # shellcheck disable=SC2016  # the $stages in the pattern is text to match, not an expansion
 while IFS= read -r name; do shell_stages+=("$name"); done \
@@ -91,6 +94,17 @@ for name in "${shell_stages[@]}"; do
 name="$(basename "$0")"
 echo "$name|$HOME|$BELLHOP_HOME|$CODEX_HOME|$CFFIXED_USER_HOME" >> "$FAKE_DIR/stages.log"
 echo "${BELLHOP_TEST_REAL_HOME-UNSET}" >> "$FAKE_DIR/realhome.log"
+echo "${TMPDIR-UNSET}" >> "$FAKE_DIR/stagetmp.log"
+if [ "${FAKE_SILENT_STAGE:-}" = "$name" ]; then
+  echo $$ > "$FAKE_DIR/silent.pid"
+  # The stage runs under the guard, so the signal goes to the first ancestor that is not the guard.
+  target="$PPID"
+  while case "$(ps -o args= -p "$target")" in *hang-guard.sh*) true ;; *) false ;; esac; do
+    target="$(ps -o ppid= -p "$target" | tr -d ' ')"
+  done
+  kill "-$FAKE_STAGE_KILL" "$target"
+  exec /bin/sleep 300
+fi
 [ "${FAKE_FAIL_STAGE:-}" != "$name" ]
 STUB
 done
@@ -101,6 +115,8 @@ if not sys.argv[1].endswith(".build/debug/bellhop-hook"):
     sys.exit("task-hook stage got the wrong binary: %s" % sys.argv[1:])
 with open(os.environ["FAKE_DIR"] + "/stages.log", "a") as f:
     f.write("|".join([name, os.environ["HOME"], os.environ["BELLHOP_HOME"], os.environ["CODEX_HOME"], os.environ["CFFIXED_USER_HOME"]]) + "\n")
+with open(os.environ["FAKE_DIR"] + "/stagetmp.log", "a") as f:
+    f.write(os.environ.get("TMPDIR", "UNSET") + "\n")
 sys.exit(1 if os.environ.get("FAKE_FAIL_STAGE") == name else 0)
 STUB
 chmod +x "$fakes/mount" "$fakes/detach" "$fakes/rm" "$fakes/swift" "$fakes"/stages/*
@@ -113,7 +129,7 @@ GOOD="Test run with 2870 tests in 100 suites passed after 3.2 seconds."
 # run ARGS... : fresh state; runs test.sh with the fakes as a caller whose real HOME is
 # $dir/caller-home. Extra variables come from the environment of the call (FAKE_*, BELLHOP_*).
 run() {
-  rm -rf "$dir"/{swift.log,stages.log,realhome.log,detach.log,rm.log,silent.pid} "$dir/tmp" "$dir/caller-home"
+  rm -rf "$dir"/{swift.log,stages.log,realhome.log,stagetmp.log,detach.log,rm.log,silent.pid} "$dir/tmp" "$dir/caller-home"
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
   out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
@@ -163,6 +179,7 @@ check "all green exits 0" test "$code" -eq 0
 check "all green says so" has "all stages passed"
 check "the count is shown" has "swift test ran 2870 tests (floor 2000)"
 check "every scripted stage ran once" test "$(stage_count)" -eq "$n_stages"
+check "every script stage ran under the guard (its own TMPDIR)" test "$(grep -Ec '^/tmp/bellhop-run\.[A-Za-z0-9]+/$' "$dir/stagetmp.log")" -eq "$n_stages"
 check "a stage prints one line with name, result and seconds" grep -Eqx '== release: PASS \([0-9]+s\)' <<<"$out"
 check "the summary table has its own row for the release stage" grep -Eqx 'PASS +[0-9]+s  release' <<<"$out"
 check "the summary table has its own row for the swift stage" grep -Eqx 'PASS +[0-9]+s  swift tests' <<<"$out"
@@ -404,6 +421,50 @@ done
 RUN_WRAP=()
 RUN_ENV=()
 
+# The same for a script stage: a signal to test.sh alone while a stage is silent stops the stage, and
+# no later stage runs. The case runs under a guard of its own so that a test.sh that does not react
+# fails the check instead of hanging this file.
+for spec in $silent_specs; do
+  sig="${spec%%:*}"
+  want="${spec#*:}"
+  RUN_WRAP=("$PWD/scripts/hang-guard.sh" -- env "TMPDIR=$dir/tmp")
+  RUN_ENV=(BELLHOP_TEST_HANG_SECONDS=20)
+  FAKE_SILENT_STAGE=test-hook.sh FAKE_STAGE_KILL="$sig" run
+  check "SIG$sig to test.sh alone, with a silent script stage, exits $want" test "$code" -eq "$want"
+  check "SIG$sig to test.sh alone had a script stage to stop" silent_fake_started
+  check "SIG$sig to test.sh alone stops the script stage" silent_fake_gone
+  check "SIG$sig to test.sh alone is acted on at once, not when the guard gives up on the stage" lacks "no output for"
+  check "SIG$sig to test.sh alone runs no stage after the silent one" never_ran test-release.sh
+  check "SIG$sig to test.sh alone, in a script stage, leaves no temp file or temp home" leftovers_none
+  if [ -s "$dir/silent.pid" ] && running "$(cat "$dir/silent.pid")"; then kill -KILL "$(cat "$dir/silent.pid")" 2>/dev/null || true; fi
+done
+RUN_WRAP=()
+RUN_ENV=()
+
+# A signal that arrives while a stage is being set up is acted on even when the setup then fails: the
+# fake mkfifo sends test.sh the signal and fails. Without a signal the failure is the stage's only.
+mkdir -p "$fakes/mkfifobin"
+cat > "$fakes/mkfifobin/mkfifo" <<'STUB'
+#!/bin/bash
+[ -z "${FAKE_MKFIFO_SIGNAL:-}" ] || kill "-$FAKE_MKFIFO_SIGNAL" "$PPID"
+exit 1
+STUB
+chmod +x "$fakes/mkfifobin/mkfifo"
+RUN_ENV=("PATH=$fakes/mkfifobin:$PATH")
+for spec in TERM:143 HUP:129; do
+  sig="${spec%%:*}"
+  want="${spec#*:}"
+  FAKE_MKFIFO_SIGNAL="$sig" run
+  check "SIG$sig during a failed stage setup exits $want" test "$code" -eq "$want"
+  check "SIG$sig during a failed stage setup runs no stage" test "$(stage_count)" -eq 0
+  check "SIG$sig during a failed stage setup leaves no temp file or temp home" test -z "$(ls -A "$dir/tmp")"
+done
+run
+check "a failed stage setup without a signal fails the stage" has "== swift tests: FAIL ("
+check "a failed stage setup without a signal does not stop the run" has "== hang-guard: FAIL ("
+check "a failed stage setup without a signal exits 1" test "$code" -eq 1
+RUN_ENV=()
+
 # (g) Homes made by the gate are used as given, and none are created.
 prov="$dir/provided-home"
 mkdir -p "$prov"
@@ -454,6 +515,7 @@ check "a usage error runs nothing" test "$(stage_count)" -eq 0
 
 # Self-check: the same script, started the way a nested run is, with the caller's environment full of
 # another test.sh's homes and BELLHOP_TEST_* values, must still pass.
+# One dot per line of the nested run, so that the guard test.sh runs this script under sees output.
 if [ -z "${BELLHOP_TEST_ENTRY_NESTED:-}" ]; then
   nested=0
   mkdir -p "$dir/nested-home/bellhop" "$dir/nested-home/codex"
@@ -462,7 +524,8 @@ if [ -z "${BELLHOP_TEST_ENTRY_NESTED:-}" ]; then
     CODEX_HOME="$dir/nested-home/codex" BELLHOP_TEST_MIN_TESTS=1 BELLHOP_TEST_SWIFT=/usr/bin/false \
     BELLHOP_TEST_STAGE_DIR=/nowhere BELLHOP_TEST_MOUNT=/usr/bin/false BELLHOP_TEST_DETACH=/usr/bin/false \
     BELLHOP_TEST_RM=/usr/bin/false FAKE_MOUNTS=1 FAKE_RM_FAILS=1 BELLHOP_SWIFTPM_FLAGS=--bogus FAKE_FAIL_STAGE=test-hook.sh \
-    bash "$0" > "$dir/nested.log" 2>&1 || nested=$?
+    bash "$0" 2>&1 | tee "$dir/nested.log" | while IFS= read -r _; do printf .; done || nested=$?
+  echo
   code=$nested; out="$(grep -v '^ok' "$dir/nested.log" | tail -n 14)"
   check "the script passes with another test.sh's environment in its caller" test "$nested" -eq 0
 fi
