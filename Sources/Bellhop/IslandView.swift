@@ -27,9 +27,9 @@ struct JumpRecovery {
             if isRecent {
                 if issue != .invalidSessionID { buttons.append(("Try Again", .retryJump)) }
             } else {
-                // Not for `codexNoTerminal`: that run has no terminal and no recorded origin yet, so it may
-                // still be going under another tool and a resume would start a second one on its thread.
-                // Retry can succeed once the originator has been read.
+                // Not for `codexNoTerminal`: that run has no terminal and an origin Bellhop cannot place, so it
+                // may still be going under another tool and a resume would start a second one on its thread.
+                // Retry helps only when the originator had not been read yet.
                 if issue == .codexTerminalClosed { buttons.append(("Resume in Terminal", .resumeClosedSession)) }
                 if issue != .codexCommandMissing { buttons.append(("Retry jump", .retryJump)) }
             }

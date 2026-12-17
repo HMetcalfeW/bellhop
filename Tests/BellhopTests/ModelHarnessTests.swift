@@ -449,15 +449,40 @@ private enum Files {
         #expect(store.sessions["a"]?.origin == .unknown)
     }
 
+    /// The re-read must carry a newer revision than the first read, or a lookup that recorded only a
+    /// branch (so the originator slot is already current) would discard the originator found later.
     @MainActor
-    @Test func aJumpDoesNotReadAgainWhenATerminalOrAnOriginatorIsKnown() {
+    @Test func aLateOriginatorIsAppliedEvenAfterAnEarlierReadRecordedOnlyABranch() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var rollout = TitleLookup.Details(branch: "main")
+        store.detailsLookup = { _, _, _ in rollout }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(store.sessions["a"]?.originator == nil)
+        rollout = .init(originator: "codex_vscode")
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(store.sessions["a"]?.origin == .vscode)
+    }
+
+    @MainActor
+    @Test func aJumpDoesNotReadAgainForASessionWithATerminal() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }  // no originator, so only the terminal rules it out
+        store.ingest(agentEnvelope("SessionStart", session: "tty", agent: "codex", ts: 1, tty: "ttys004"))
+        #expect(store.sessions["tty"]?.originator == nil)
+        #expect(store.sessions["tty"]?.origin == .cli)
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("tty") { _ in })
+        #expect(reads == before)
+    }
+
+    @MainActor
+    @Test func aJumpDoesNotReadAgainForASessionWhoseOriginatorIsKnown() {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         var reads = 0
         store.detailsLookup = { _, _, _ in reads += 1; return .init(originator: "codex_cli_rs") }
-        store.ingest(agentEnvelope("SessionStart", session: "tty", agent: "codex", ts: 1, tty: "ttys004"))
         store.ingest(agentEnvelope("SessionStart", session: "known", agent: "codex", ts: 1))
         let before = reads
-        #expect(!store.deferJumpIfNeeded("tty") { _ in })
         #expect(!store.deferJumpIfNeeded("known") { _ in })
         #expect(reads == before)
     }

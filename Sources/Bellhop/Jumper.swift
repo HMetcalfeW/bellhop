@@ -282,8 +282,9 @@ enum Jumper {
             }
             return
         }
-        // A Codex run with no terminal and no sign of VS Code (a one-shot `codex exec` another tool
-        // started) has nowhere to go: guessing the IDE would open it for a run that never was there.
+        // A Codex run with no terminal and an origin Bellhop cannot place (a one-shot `codex exec`
+        // another tool started, or an originator not read yet) has nowhere to go: guessing the IDE
+        // would open it for a run that never was there.
         if s.agent == CodexHistory.agent, s.origin == .unknown, !s.hasTerminal {
             io.trace("jump session=\(s.id): route=none, a Codex run with no terminal and no VS Code evidence")
             completion(.codexNoTerminal)

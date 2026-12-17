@@ -433,7 +433,9 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(closed.buttons(canRetry: true).map(\.label) == ["Resume in Terminal", "Retry jump"])
     }
 
-    @Test func aRetryAfterTheOriginatorArrivesOpensVSCode() {
+    /// Routing only: the same session goes to the notice before its originator is known and to VS Code
+    /// after. Reading the originator again is covered by the store tests.
+    @Test func onceTheOriginatorIsKnownTheSameJumpRoutesToVSCode() {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
         var s = live("019a-b", agent: "codex", cwd: "/work/app")
