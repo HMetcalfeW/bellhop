@@ -14,7 +14,7 @@ HOOK="$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")"
 # Unix socket paths max out near 104 bytes, so keep this short (not $TMPDIR).
 T="$(mktemp -d /tmp/bh.XXXXXX)"
 export BELLHOP_HOME="$T"
-unset BELLHOP_PID BELLHOP_DEMO CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
+unset BELLHOP_PID BELLHOP_DEMO BELLHOP_CLASSIFIER CODEX_HOME BELLHOP_APP_PATH BELLHOP_AWAIT_ALARM SWIFT_DETERMINISTIC_HASHING
 SUPPORT="$T/Library/Application Support/Bellhop"
 SOCK="$SUPPORT/bellhop.sock"
 SPOOL="$SUPPORT/sessions"
@@ -73,10 +73,13 @@ start_listener
 PAYLOAD=$(python3 -I -c '
 import json
 big="y"*5000
+# 5,000 characters: the first 1,500 carry HEAD-MARK, the 1,000 that must be dropped MIDDLE-MARK, the last 2,500 TAIL-MARK.
+message="HEAD-MARK"+"h"*1491+"MIDDLE-MARK"+"m"*989+"t"*2491+"TAIL-MARK"
+assert len(message)==5000
 print(json.dumps({"session_id":"sess-1","hook_event_name":"PostToolUse","cwd":"/tmp/p",
  "tool_name":"Bash","tool_input":{"command":big,"nested":{"a":{"b":{"c":{"d":{"e":"deep"}}}}},"list":list(range(50))},
  "tool_response":{"stdout":"HUGE"*1000},
- "last_assistant_message":big,"prompt":"short"}))')
+ "last_assistant_message":message,"prompt":"short"}))')
 out="$(BELLHOP_PID=4242 TERM_PROGRAM=TestTerm BELLHOP_TEST_UNLISTED=fixture \
   "$HOOK" <<<"$PAYLOAD" 2>"$T/stderr")"; rc=$?
 wait_lines 1 || bad "envelope received"
@@ -86,6 +89,7 @@ check "stderr empty" test ! -s "$T/stderr"
 check "envelope: v/agent" test "$(q 1 "d['v'],d['agent']")" = "1 claude"
 check "envelope: pid (BELLHOP_PID override)" test "$(q 1 "d['pid']")" = "4242"
 check "envelope: pid override alone is not synthetic" test "$(q 1 "'synthetic' in d")" = "False"
+check "envelope: no classifier flag by default" test "$(q 1 "'classifier' in d")" = "False"
 check "envelope: tty key present" test "$(q 1 "'tty' in d")" = "True"
 check "envelope: ts is recent" python3 -I -c "import json,time;d=json.loads(open('$OUT').read().splitlines()[0]);assert abs(time.time()-d['ts'])<30"
 check "envelope: env forwarded" test "$(q 1 "d['env'].get('TERM_PROGRAM')")" = "TestTerm"
@@ -96,7 +100,11 @@ check "envelope: event preserved" test "$(q 1 "d['event']['session_id'],d['event
 check "tool_response stripped" test "$(q 1 "'tool_response' in d['event']")" = "False"
 check "no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
 check "tool_input string clipped to 1500 + ellipsis" test "$(q 1 "len(d['event']['tool_input']['command'])")" = "1501"
-check "last_assistant_message clipped to 4000 + ellipsis" test "$(q 1 "len(d['event']['last_assistant_message'])")" = "4001"
+check "last_assistant_message over 4000 keeps head + join + tail (4003 characters)" test "$(q 1 "len(d['event']['last_assistant_message'])")" = "4003"
+check "last_assistant_message: the join sits at offset 1500" test "$(q 1 "d['event']['last_assistant_message'][1500:1503] == ' … '")" = "True"
+check "last_assistant_message: first 1500 and last 2500 kept, middle gone" test "$(q 1 "d['event']['last_assistant_message'] == 'HEAD-MARK'+'h'*1491+' … '+'t'*2491+'TAIL-MARK'")" = "True"
+check "last_assistant_message: head and tail markers kept" test "$(q 1 "'HEAD-MARK' in d['event']['last_assistant_message'] and 'TAIL-MARK' in d['event']['last_assistant_message']")" = "True"
+check "last_assistant_message: middle marker gone" test "$(q 1 "'MIDDLE-MARK' in d['event']['last_assistant_message']")" = "False"
 check "short fields untouched" test "$(q 1 "d['event']['prompt']")" = "short"
 check "tool_input list capped at 20" test "$(q 1 "len(d['event']['tool_input']['list'])")" = "20"
 check "tool_input depth capped" test "$(q 1 "d['event']['tool_input']['nested']['a']['b']['c']['d']")" = "…"
@@ -111,6 +119,7 @@ check "SessionEnd still forwarded" test "$(q 2 "d['event']['hook_event_name']")"
 BELLHOP_DEMO=1 "$HOOK" <<<'{"session_id":"demo","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 3
 check "demo events are marked synthetic" test "$(q 3 "d.get('synthetic')")" = "True"
+check "demo events are not marked as classifier runs" test "$(q 3 "'classifier' in d")" = "False"
 # The start time lets Bellhop tell a reused pid from the session's own process (SessionEnd: nothing is spooled).
 BELLHOP_PID=$$ "$HOOK" <<<'{"session_id":"started","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 4
@@ -122,6 +131,38 @@ print(time.mktime(time.strptime(out, '%a %b %d %H:%M:%S %Y')))
 BELLHOP_PID=2147483000 "$HOOK" <<<'{"session_id":"nopid","hook_event_name":"SessionEnd"}' >/dev/null
 wait_lines 5
 check "envelope: no pid_started for a pid that does not exist" test "$(q 5 "'pid_started' in d")" = "False"
+
+echo "== long fields"
+# Only the final message keeps its end; a prompt, a message and an error are still cut at 4000 + ellipsis.
+for n in 3000 4000 4001; do
+  python3 -I -c "
+import json
+print(json.dumps({'session_id':'len-$n','hook_event_name':'Stop','last_assistant_message':'a'*1000+'b'*($n-2000)+'c'*1000}))" | "$HOOK" >/dev/null
+done
+wait_lines 8
+check "last_assistant_message of 3000 characters is untouched" test "$(q 6 "d['event']['last_assistant_message'] == 'a'*1000+'b'*1000+'c'*1000")" = "True"
+check "last_assistant_message of exactly 4000 characters is untouched" test "$(q 7 "d['event']['last_assistant_message'] == 'a'*1000+'b'*2000+'c'*1000")" = "True"
+check "last_assistant_message of 4001 characters is cut to head + join + tail" test "$(q 8 "d['event']['last_assistant_message'] == 'a'*1000+'b'*500+' … '+'b'*1500+'c'*1000")" = "True"
+python3 -I -c "
+import json
+print(json.dumps({'session_id':'others','hook_event_name':'UserPromptSubmit','prompt':'p'*5000,'message':'m'*5000,'error':'e'*5000}))" | "$HOOK" >/dev/null
+wait_lines 9
+check "prompt, message and error are cut to 4000 + ellipsis" test "$(q 9 "[len(d['event'][k]) for k in ('prompt','message','error')]")" = "[4001, 4001, 4001]"
+check "prompt, message and error keep their start and have no join" test "$(q 9 "[d['event'][k] == c*4000+'…' for k, c in (('prompt','p'),('message','m'),('error','e'))]")" = "[True, True, True]"
+
+echo "== classifier flag"
+BELLHOP_CLASSIFIER=1 "$HOOK" <<<'{"session_id":"cls-on","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 10
+check "BELLHOP_CLASSIFIER=1 marks the envelope" test "$(q 10 "d.get('classifier')")" = "True"
+BELLHOP_CLASSIFIER=0 "$HOOK" <<<'{"session_id":"cls-zero","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 11
+check "BELLHOP_CLASSIFIER=0 does not mark it" test "$(q 11 "'classifier' in d")" = "False"
+"$HOOK" <<<'{"session_id":"cls-unset","hook_event_name":"SessionStart"}' >/dev/null
+wait_lines 12
+check "no BELLHOP_CLASSIFIER does not mark it" test "$(q 12 "'classifier' in d")" = "False"
+check "the classifier flag is not the demo flag" test "$(q 10 "'synthetic' in d")" = "False"
+# The sessions above are not what the spool checks below look at.
+rm -f "$SPOOL"/len-*.json "$SPOOL"/others.json "$SPOOL"/cls-*.json
 "$HOOK" <<<'{"session_id":"../evil","hook_event_name":"Stop"}' >/dev/null
 check "unsafe session id is not spooled" bash -c "[ ! -e '$SUPPORT/evil.json' ] && [ ! -e '$T/Library/Application Support/evil.json' ] && [ -z \"\$(ls '$SPOOL')\" ]"
 "$HOOK" <<<'{"hook_event_name":"Stop"}' >/dev/null
@@ -221,6 +262,7 @@ for item in '{}|{"conversationId":"ag-drop","hookEventName":"PreInvocation","inv
             '{}|{"conversationId":"ag-drop","hookEventName":"PostInvocation","invocationNum":1}' \
             '{}|{"conversationId":"ag-drop","rootConversationId":"ag-parent","hookEventName":"SessionStart"}' \
             '|{"conversationId":"ag-drop","hookEventName":"Notification"}' \
+            '{}|{"conversationId":"ag-drop","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false}' \
             '{}|{"hookEventName":"Stop"}'; do
   want="${item%%|*}"; ev="${item#*|}"
   out="$("$HOOK" agy <<<"$ev" 2>"$T/ag.err")"; rc=$?
@@ -230,6 +272,11 @@ done
 wait_lines 1 || bad "agy event after the dropped ones received"
 check "agy dropped events: nothing was sent (the next event is the first line)" test "$(q 1 "d['event']['session_id'],d['event']['hook_event_name']")" = "ag-next Interrupt"
 check "agy dropped events: no spool file for them" test ! -e "$SPOOL/ag-drop.json" -a "$(ls "$SPOOL")" = "ag-next.json"
+# A Stop that is fully idle is the real end of work: it is sent and spooled.
+"$HOOK" agy <<<'{"conversationId":"ag-idle","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true}' >"$T/ag.out" 2>"$T/ag.err"; rc=$?
+wait_lines 2 || bad "agy fully idle Stop received"
+check "agy fully idle Stop: exit 0, {} printed, stderr empty" test $rc -eq 0 -a "$(cat "$T/ag.out")" = "{}" -a ! -s "$T/ag.err"
+check "agy fully idle Stop: sent as a Stop and spooled" test "$(q 2 "d['event']['session_id'],d['event']['hook_event_name']")" = "ag-idle Stop" -a -f "$SPOOL/ag-idle.json"
 stop_listener
 for case in "invalid JSON" "empty stdin" "JSON array"; do
   case "$case" in
@@ -3130,12 +3177,38 @@ check "uninstall-all without codex: exit 0, hooks gone, user's Codex hooks kept"
 import json;assert json.load(open('$T/lc-user-codex.json'))==json.load(open('$HJ'))\""
 check "uninstall-all without codex: says the trust entries were left, forgot nothing" bash -c "grep -q 'Codex.s trust was left' '$T/o' && [ ! -s '$FORGET' ]"
 
-# An unreadable file is reported and left alone; the other steps still run.
+# A config that is not valid JSON is left alone and the other steps still run. It fails the command
+# only when its text mentions bellhop-hook (our hook may be stranded in it): a hand-edited or JSONC file
+# must not make `brew uninstall` fail.
 cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
 echo '{ this is not json' > "$SETTINGS"; cp "$SETTINGS" "$T/broken.json"
 "$AH" uninstall-all >"$T/o" 2>&1; rc=$?
-check "uninstall-all with a corrupt settings.json: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$SETTINGS' '$T/broken.json' && grep -q 'Could not parse' '$T/o'"
+check "uninstall-all with a corrupt settings.json that never mentions bellhop-hook: exit 0, file untouched, says so" bash -c "[ $rc -eq 0 ] && cmp -s '$SETTINGS' '$T/broken.json' && grep -q 'Left .*settings.json alone' '$T/o' && ! grep -q 'Could not' '$T/o'"
 check "uninstall-all with a corrupt settings.json: Codex was still cleaned" test -z "$(python3 -I "$T/ours.py" "$HJ" "$AHR")"
+"$AH" uninstall >/dev/null 2>&1; rc=$?
+check "uninstall with a corrupt settings.json that never mentions bellhop-hook still exits 1 (only uninstall-all is lenient)" test $rc -eq 1
+echo '{ "hooks": // jsonc, ours: /app/bellhop-hook' > "$SETTINGS"; cp "$SETTINGS" "$T/broken.json"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with a corrupt settings.json that mentions bellhop-hook: exit 1, file untouched, says so" bash -c "[ $rc -eq 1 ] && cmp -s '$SETTINGS' '$T/broken.json' && grep -q 'Could not parse .*settings.json' '$T/o' && [ \"\$(grep -c 'status line' '$T/o')\" = 0 ]"
+rm -f "$SETTINGS"
+cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1
+echo '{ this is not json' > "$HJ"; cp "$HJ" "$T/broken-h.json"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with a corrupt Codex hooks.json that never mentions bellhop-hook: exit 0, file untouched" bash -c "[ $rc -eq 0 ] && cmp -s '$HJ' '$T/broken-h.json' && grep -q 'Left .*hooks.json alone' '$T/o'"
+echo '{ "hooks": // x: /app/bellhop-hook codex' > "$HJ"; cp "$HJ" "$T/broken-h.json"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with a corrupt Codex hooks.json that mentions bellhop-hook: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$HJ' '$T/broken-h.json' && grep -q 'Could not parse .*hooks.json' '$T/o'"
+"$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
+check "codex-uninstall with a corrupt hooks.json still exits 5" bash -c "[ $rc -eq 5 ] && cmp -s '$HJ' '$T/broken-h.json'"
+# A hooks.json that exists but cannot be read is not an absent one: it is refused, never "No Bellhop hooks".
+cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1; cp "$HJ" "$T/ok-h.json"; ls "$HJ".bellhop-backup-* > "$T/ok-h.names" 2>/dev/null
+chmod 000 "$HJ"
+"$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
+check "codex-uninstall with an unreadable hooks.json (mode 000): exit 5, says it could not read" bash -c "[ $rc -eq 5 ] && grep -q 'Could not read' '$T/o' && ! grep -q 'No Bellhop hooks' '$T/o'"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with an unreadable Codex hooks.json (mode 000): exit 1, says it could not read" bash -c "[ $rc -eq 1 ] && grep -q 'Could not read' '$T/o'"
+chmod 600 "$HJ"
+check "unreadable Codex hooks.json: the file is as it was, no new backup" bash -c "cmp -s '$HJ' '$T/ok-h.json' && ls '$HJ'.bellhop-backup-* 2>/dev/null | cmp -s - '$T/ok-h.names'"
 
 # Nothing installed, nothing on disk: nothing is created.
 rm -rf "${CLAUDE:?}" "${CX:?}"
@@ -3436,7 +3509,7 @@ cp "$AGJ" "$T/ag-after1.json"
 "$HOOK" agy-install >/dev/null 2>&1; rc=$?
 check "agy second install: exit 0, no bytes changed, no backup" bash -c "[ $rc -eq 0 ] && [ \"\$(ls '$AGJ'.bellhop-backup-* 2>/dev/null | wc -l | tr -d ' ')\" = 0 ] && cmp -s '$AGJ' '$T/ag-after1.json'"
 "$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
-check "agy uninstall: exit 0, leaves an empty object, backed up" test $rc -eq 0 -a "$(cat "$AGJ" | tr -d ' \n')" = "{}" -a "$(agbackups)" = "1"
+check "agy uninstall of a file that held only Bellhop's hook: exit 0, the file is gone, no backup left" test $rc -eq 0 -a ! -e "$AGJ" -a "$(agbackups)" = "0"
 "$HOOK" agy-status >/dev/null 2>&1; rc=$?
 check "agy status after uninstall: exit 1" test $rc -eq 1
 
@@ -3510,7 +3583,7 @@ n=0
 for seed in "${SEEDS[@]}"; do
   n=$((n+1)); rm -rf "$AG"; mkdir -p "$AG/config"; printf '%s' "$seed" > "$AGJ"; cp "$AGJ" "$T/ag-taken.json"
   "$HOOK" agy-install >"$T/o" 2>&1; rc=$?
-  check "agy name taken ($n): install exits 5, says it is not Bellhop's, file untouched, no backup" bash -c "[ $rc -eq 5 ] && grep -q \"not Bellhop's\" '$T/o' && cmp -s '$AGJ' '$T/ag-taken.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
+  check "agy name taken ($n): install exits 6, says it is not Bellhop's, file untouched, no backup" bash -c "[ $rc -eq 6 ] && grep -q \"not Bellhop's\" '$T/o' && cmp -s '$AGJ' '$T/ag-taken.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
   "$HOOK" agy-status >/dev/null 2>&1; rc=$?
   check "agy name taken ($n): status 1" test $rc -eq 1
   "$HOOK" agy-uninstall >"$T/o" 2>&1; rc=$?
@@ -3525,7 +3598,7 @@ json.dump(d, open(sys.argv[1], "w"))
 PY
 cp "$AGJ" "$T/ag-taken.json"
 "$HOOK" agy-install >/dev/null 2>&1; rc=$?
-check "agy mixed handlers: install exits 5, file untouched" bash -c "[ $rc -eq 5 ] && cmp -s '$AGJ' '$T/ag-taken.json'"
+check "agy mixed handlers: install exits 6, file untouched" bash -c "[ $rc -eq 6 ] && cmp -s '$AGJ' '$T/ag-taken.json'"
 "$HOOK" agy-uninstall >/dev/null 2>&1
 check "agy mixed handlers: uninstall leaves the file as it was" cmp -s "$AGJ" "$T/ag-taken.json"
 
@@ -3539,6 +3612,39 @@ done
 echo '[1,2]' > "$AGJ"
 "$HOOK" agy-install >/dev/null 2>&1; rc=$?
 check "agy: a JSON array is not an object: install exits 5, file untouched" bash -c "[ $rc -eq 5 ] && [ \"\$(cat '$AGJ')\" = '[1,2]' ]"
+
+# A hooks.json that exists but cannot be read is not an absent one: nothing is touched, every command says 5.
+rm -rf "$AG"; mkdir -p "$AG/config"
+"$HOOK" agy-install >/dev/null 2>&1; cp "$AGJ" "$T/ag-installed.json"
+chmod 000 "$AGJ"
+rm -rf "$T/.claude" "$T/.codex"
+for cmd in agy-status agy-install agy-uninstall uninstall-all; do
+  "$HOOK" $cmd >"$T/o" 2>&1; rc=$?
+  want=5; [ "$cmd" = uninstall-all ] && want=1
+  check "agy unreadable (mode 000): $cmd exits $want, says it could not read" bash -c "[ $rc -eq $want ] && grep -q 'Could not read' '$T/o'"
+done
+chmod 600 "$AGJ"
+check "agy unreadable: the file and its folder are as they were (no backup, nothing removed)" bash -c "cmp -s '$AGJ' '$T/ag-installed.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
+# A real install, cut off mid-JSON: it fails uninstall-all while the cut still holds the hook's path, not when it does not.
+rm -rf "$AG" "$T/.claude" "$T/.codex"; "$HOOK" agy-install >/dev/null 2>&1
+python3 -I - "$AGJ" "$T/ag-cut-with.json" "$T/ag-cut-without.json" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+i = text.index("bellhop-hook")
+open(sys.argv[2], "w").write(text[:i + 20])
+open(sys.argv[3], "w").write(text[:i - 5])
+PY
+cp "$T/ag-cut-with.json" "$AGJ"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a real install cut off mid-JSON, hook path still in it: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$AGJ' '$T/ag-cut-with.json' && grep -q 'Could not parse' '$T/o'"
+cp "$T/ag-cut-without.json" "$AGJ"
+check "agy cut-off fixture without the hook path really lacks it" bash -c "! grep -q bellhop-hook '$AGJ'"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a real install cut off before the hook path: exit 0, file untouched" bash -c "[ $rc -eq 0 ] && cmp -s '$AGJ' '$T/ag-cut-without.json'"
+rm -rf "$AG"; mkdir -p "$AG/config/hooks.json"
+"$HOOK" agy-status >"$T/o" 2>&1; rc=$?
+check "agy: a directory where hooks.json should be is unreadable too (status exits 5)" test $rc -eq 5
+rm -rf "$AG"
 
 # The installed command is what agy runs through sh -c: it prints {} for SessionStart, nothing without the program.
 rm -rf "$AG"; "$HOOK" agy-install >/dev/null 2>&1
@@ -3562,7 +3668,12 @@ check "agy uninstall-all: says what it removed" grep -q "Removed Bellhop hooks f
 check "agy uninstall-all twice: exit 0, no new backup" test $rc -eq 0 -a "$(agbackups)" = "2"
 cp "$AGJ" "$T/ag-ua.json"; echo '{ this is not json' > "$AGJ"
 "$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
-check "agy uninstall-all with an unreadable hooks.json: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && grep -q 'Could not parse' '$T/o' && [ \"\$(cat '$AGJ')\" = '{ this is not json' ]"
+check "agy uninstall-all with a corrupt hooks.json that never mentions bellhop-hook: exit 0, file untouched, says so" bash -c "[ $rc -eq 0 ] && grep -q 'Left .*hooks.json alone' '$T/o' && [ \"\$(cat '$AGJ')\" = '{ this is not json' ]"
+echo '{ // bellhop-hook was here' > "$AGJ"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a corrupt hooks.json that mentions bellhop-hook: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && grep -q 'Could not parse' '$T/o' && [ \"\$(cat '$AGJ')\" = '{ // bellhop-hook was here' ]"
+"$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+check "agy-uninstall with a corrupt hooks.json still exits 5" test $rc -eq 5
 rm -rf "$AG"
 "$HOOK" uninstall-all >/dev/null 2>&1; rc=$?
 check "agy uninstall-all on a clean home: exit 0, creates no ~/.gemini" test $rc -eq 0 -a ! -e "$AG"
@@ -3576,7 +3687,30 @@ check "agy symlink: install exits 0 and hooks.json is still a link to the same t
 check "agy symlink: the target got the named hook, the backup is of the target beside it" bash -c "python3 -I '$T/agy.py' shape '$REAL/hooks.json' && cmp -s '$T/ag-seed.json' \"\$(ls '$REAL'/hooks.json.bellhop-backup-* | head -1)\" && ! ls '$AG'/config/hooks.json.bellhop-backup-* >/dev/null 2>&1"
 "$HOOK" agy-uninstall >/dev/null 2>&1
 check "agy symlink: uninstall keeps the link and cleans the target" test -L "$AGJ" -a "$(python3 -I "$T/agy.py" get "$REAL/hooks.json" bellhop)" = "null"
+# Only Bellhop's hook in a symlinked file: the link is never deleted through, the target is left as {}.
+echo '{}' > "$REAL/hooks.json"
+"$HOOK" agy-install >/dev/null 2>&1
+"$HOOK" agy-uninstall >"$T/o" 2>&1; rc=$?
+check "agy symlink, only Bellhop's hook: uninstall keeps the link and its target, now an empty object" bash -c "[ $rc -eq 0 ] && [ -L '$AGJ' ] && [ \"\$(readlink '$AGJ')\" = '../../dotfiles/hooks.json' ] && [ \"\$(tr -d ' \n' < '$REAL/hooks.json')\" = '{}' ]"
 rm -rf "${AG:?}" "${REAL:?}"
+
+# The file goes only when the result is exactly an empty object: any other key keeps it, as it was.
+for seed in '{"keep":1}' '{"other":{}}' '{"keep":null}'; do
+  rm -rf "$AG"; mkdir -p "$AG/config"; printf '%s' "$seed" > "$AGJ"; cp "$AGJ" "$T/ag-keep.json"
+  "$HOOK" agy-install >/dev/null 2>&1
+  "$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+  check "agy uninstall keeps $seed (not empty): exit 0, file stays, as it was, backed up" bash -c "[ $rc -eq 0 ] && python3 -I -c \"
+import json;assert json.load(open('$AGJ'))==json.load(open('$T/ag-keep.json'))\" && [ \"\$(ls '$AGJ'.bellhop-backup-* | wc -l | tr -d ' ')\" -ge 1 ]"
+done
+rm -rf "$AG"; mkdir -p "$AG/config"; echo '{}' > "$AGJ"
+"$HOOK" agy-install >/dev/null 2>&1
+"$HOOK" agy-uninstall >/dev/null 2>&1; rc=$?
+check "agy uninstall of an install made over an empty object: the file goes, the install's backup of {} stays" test $rc -eq 0 -a ! -e "$AGJ" -a "$(agbackups)" = "1"
+rm -rf "$AG"; mkdir -p "$AG/config"
+"$HOOK" agy-install >/dev/null 2>&1
+"$HOOK" uninstall-all >/dev/null 2>&1; rc=$?
+check "agy uninstall-all of an install on an absent file: exit 0, file gone, no backup" test $rc -eq 0 -a ! -e "$AGJ" -a "$(agbackups)" = "0"
+rm -rf "${AG:?}"
 
 # homeDirectoryForCurrentUser ignores $HOME: only BELLHOP_HOME redirects, and a plain $HOME is never written.
 H2="$(mktemp -d /tmp/bh.XXXXXX)"

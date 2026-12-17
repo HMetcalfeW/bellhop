@@ -71,9 +71,10 @@ public enum HookDialect: Equatable, Sendable {
     /// workspace lists and counters never leave the agy process's payload.
     private static func agyEvent(_ payload: [String: Any]) -> [String: Any]? {
         guard let id = payload["conversationId"] as? String, !id.isEmpty else { return nil }
-        // A subagent's events carry the parent's id as root; a row for it would be wrong. The field name
-        // is the protojson spelling seen in a spike; hooks.md's common fields do not list it, and it is
-        // unverified live for subagents.
+        // A subagent conversation emits its own SessionStart, PreInvocation and Stop, with its own
+        // conversationId and the parent's conversationId as rootConversationId (observed live); a row
+        // for it would be wrong. hooks.md's common fields do not list the field; the name is the
+        // protojson spelling.
         if let root = payload["rootConversationId"] as? String, !root.isEmpty, root != id { return nil }
         guard let name = payload["hookEventName"] as? String else { return nil }
 
@@ -110,6 +111,11 @@ public enum HookDialect: Equatable, Sendable {
             case "USER_CANCELED":
                 event["hook_event_name"] = "Interrupt"
             default:
+                // Antigravity ends the main loop while a subagent or background command still runs and
+                // wakes the agent again when it finishes; only the last Stop reports fullyIdle true. A
+                // background process that never ends (a dev server) keeps the row working until it ends
+                // or the session process exits. An absent or non-boolean value keeps the Stop.
+                if isFalse(payload["fullyIdle"]) { return nil }
                 event["hook_event_name"] = "Stop"
             }
         default:
@@ -122,6 +128,12 @@ public enum HookDialect: Equatable, Sendable {
     private static func isZero(_ value: Any?) -> Bool {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
         return number.doubleValue == 0
+    }
+
+    /// True only for a JSON boolean false; the number 0 and the string "false" are not.
+    private static func isFalse(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return !number.boolValue
     }
 
     private static func addAgyTool(_ tool: String, args: Any?, to event: inout [String: Any]) {
@@ -148,9 +160,16 @@ public enum HookDialect: Equatable, Sendable {
         event.removeValue(forKey: "tool_response")
         if let input = event["tool_input"] { event["tool_input"] = trim(input) }
         for key in messageKeys {
-            if let text = event[key] as? String { event[key] = clip(text, messageLimit) }
+            guard let text = event[key] as? String else { continue }
+            event[key] = key == "last_assistant_message" ? headAndTail(text) : clip(text, messageLimit)
         }
         return event
+    }
+
+    /// A final message keeps its beginning and its end, because an agent asks its question at the end. The app
+    /// finds the join by its length and its offset (`LastMessageTail`), so these numbers are shared with it.
+    private static func headAndTail(_ s: String) -> String {
+        s.count > messageLimit ? String(s.prefix(1500)) + " … " + String(s.suffix(2500)) : s
     }
 
     private static func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }

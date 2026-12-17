@@ -38,6 +38,7 @@ scripts/test.sh                       # the test gate: Swift tests, hook, releas
 scripts/test.sh unit                  # Swift tests only
 scripts/test.sh unit --filter <Name>  # a focused Swift run
 scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
+scripts/gate.sh --post-status         # maintainers: the same run on a clean tree, then posts the `local-gate` status for the exact HEAD it tested
 swift build -c release                # must finish with zero warnings
 ```
 
@@ -45,8 +46,9 @@ swift build -c release                # must finish with zero warnings
 while running nothing. Use `scripts/test.sh`, which passes the flags that make Swift Testing work,
 and check that its output reports a non-zero test count. A green run with no count is not a pass.
 
-CI runs `scripts/test.sh` and a release build on every pull request to `main`. The build must have
-zero warnings, because CI fails on any `warning:` line. Run `swift build -c release` before you push.
+CI runs `scripts/test.sh` and a release build on every pull request to `main` (advisory; see Pull
+requests). The build must have zero warnings, because CI fails on any `warning:` line. Run
+`swift build -c release` before you push.
 
 Do not run many builds at once. Several parallel builds and test runs can exhaust the per-user
 process limit ("fork failed: resource temporarily unavailable"). Two at a time is a sensible cap.
@@ -141,9 +143,17 @@ change. [AGENTS.md](AGENTS.md) has the full list and the reasons.
    pass and you have looked it over yourself.
 6. Keep the branch up to date with `main` by merging `main` into it. Do not rebase; `main`
    requires branches to be up to date, and a force push loses review context.
-7. Resolve every conversation. The "Swift and hook tests" check must pass, and a maintainer reviews
-   every pull request. Code-owner approval ([CODEOWNERS](.github/CODEOWNERS)) will be enforced
-   too. Pull requests are squash-merged by a maintainer.
+7. Resolve every conversation. The `local-gate` status must be green on the head. A maintainer posts
+   it with `scripts/gate.sh --post-status` from a clean checkout of that exact commit, with a new,
+   empty `--out` directory for each run, a retry included (the default is a fresh temp one), and
+   green means only that the full gate passed there. The independent review with no high findings is
+   a separate rule that the merging maintainer checks before merging. Nobody posts the status by
+   hand or for a commit that was not tested, so a new push needs a new run. Hosted CI (the "Swift
+   and hook tests" check) still runs on every pull request for visibility but is advisory: GitHub's
+   macOS runners are often unavailable, and a job that never got a runner is not a failure. A hosted
+   run that fails on a real test is still looked into. A maintainer reviews every pull request, and
+   code-owner approval ([CODEOWNERS](.github/CODEOWNERS)) will be enforced too. Pull requests are
+   squash-merged by a maintainer, never with `gh pr merge --admin`.
 
 Do not add `Co-Authored-By` trailers or "generated with" lines to commits, pull requests or files.
 

@@ -69,8 +69,11 @@ if args.count > 1 {
           bellhop-hook codex-models     print the models Codex offers as one JSON line: the account's
                                         list from `codex app-server`, else the catalog built into
                                         Codex. Exit 4 and nothing on stdout when neither answers
-          bellhop-hook agy-install      add Bellhop's named hook "bellhop" to ~/.gemini/config/hooks.json
-          bellhop-hook agy-uninstall    remove it (only when it is Bellhop's)
+          bellhop-hook agy-install      add Bellhop's named hook "bellhop" to ~/.gemini/config/hooks.json.
+                                        Exit 5 hooks.json could not be read, parsed or changed, 6 the name
+                                        "bellhop" is somebody else's
+          bellhop-hook agy-uninstall    remove it (only when it is Bellhop's); the file goes too when
+                                        nothing else was in it
           bellhop-hook agy-status       exit 0 installed, 1 not installed, 2 installed but different
                                         (needs repair), 5 hooks.json unreadable
           bellhop-hook harness-config read <claude|codex> [--cwd <folder>] [--models]
@@ -152,6 +155,8 @@ var envelope: [String: Any] = [
 ]
 if let agentStarted { envelope["pid_started"] = agentStarted }
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
+// Set only on the agents Bellhop's own classifier command starts: those sessions are not the user's.
+if processEnv["BELLHOP_CLASSIFIER"] == "1" { envelope["classifier"] = true }
 guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)
