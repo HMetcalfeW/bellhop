@@ -181,6 +181,29 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(!rec.runs[1].args[1].contains("in window 1"))
     }
 
+    @Test(arguments: ["agy", "gemini", "", "Claude", "claude "])
+    func anUnknownAgentIsNeverResumedAsClaude(_ agent: String) {
+        let rec = JumpRecorder()
+        rec.codex = URL(fileURLWithPath: "/x/codex")
+        rec.terminalIsRunning = true
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("ab", agent: agent), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.resumeUnsupported])
+        #expect(rec.untouched)
+    }
+
+    @Test func resumeUnsupportedHasItsOwnMessage() {
+        #expect(JumpIssue.resumeUnsupported.message == "Bellhop can’t resume this agent’s sessions.")
+    }
+
+    @Test func aBadIDStillWinsOverAnUnknownAgent() {
+        let rec = JumpRecorder()
+        var outcomes: [JumpIssue?] = []
+        Jumper.resume(past("a b", agent: "agy"), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.invalidSessionID])
+        #expect(rec.untouched)
+    }
+
     @Test(arguments: ["claude", "codex"])
     func terminalResumeReportsDeliveryAndScriptErrors(_ agent: String) throws {
         let rec = JumpRecorder()
