@@ -737,7 +737,7 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 }
 
-// MARK: - Finished turns (decision D7)
+// MARK: - Finished turns
 
 @Suite(.serialized) @MainActor struct SmartServiceTurnTests {
     /// A Claude session in which the user has typed a prompt: its turns are summarised, and it is never titled.

@@ -118,7 +118,7 @@ struct RedactorTests {
         #expect(Redactor.scrub(RedactorTests.hex64).hits == 1)
     }
 
-    @Test("each pattern in 3.4 is found and removed", arguments: positives)
+    @Test("each pattern is found and removed", arguments: positives)
     func finds(_ p: Positive) {
         let result = Redactor.scrub(p.input)
         #expect(result.hits >= 1)
@@ -130,7 +130,7 @@ struct RedactorTests {
         "Please rename the function to something clearer than this", // 40+ character English sentence
         "01a24721-2116-74f2-9ae4-2f61b5d05648",                      // UUID
         "background: #ff8800; color: #fff",                          // hex colours
-        "/Users/hunter/Projects/bellhop-worktrees/r2-policy/Sources/Bellhop/RelayPolicy.swift",
+        "/Users/someone/Projects/bellhop-worktrees/r2-policy/Sources/Bellhop/RelayPolicy.swift",
         "Sources/Bellhop/very-long-directory-name/another-long-directory-name/file.swift",
         "swift build -c release",
         "src-ant-hill and task-force-one-two-three-four",

@@ -87,7 +87,7 @@ final class NewTaskModel {
     var prompt = ""
     @ObservationIgnored var holdsChanged: () -> Void = {}
 
-    // The model and effort. Each harness keeps its own while the app runs (R5). Internal so a test can
+    // The model and effort. Each harness keeps its own while the app runs. Internal so a test can
     // plant a value the form's own paths would refuse.
     var choices: [TaskHarness: TaskChoice] = [:]
     private(set) var openList: NewTaskList?
@@ -189,7 +189,7 @@ final class NewTaskModel {
     // MARK: Current choice
 
     /// What would launch: the stored choice, less anything the lists no longer offer (a model that
-    /// policy now hides falls back to Default (R2); an effort the model lacks falls back to Default).
+    /// policy now hides falls back to Default; an effort the model lacks falls back to Default).
     func effective(_ harness: TaskHarness) -> TaskChoice {
         let stored = choices[harness] ?? TaskChoice()
         let available = options(for: harness, stored: stored).models
@@ -213,7 +213,7 @@ final class NewTaskModel {
     }
 
     /// Default, the catalog's models whose ID and efforts pass the launch rules, then a remembered or
-    /// typed ID the catalog lacks (R3, R4): the CLI is the judge of it.
+    /// typed ID the catalog lacks: the CLI is the judge of it.
     private func codexOptions(stored: TaskChoice) -> [TaskModelOption] {
         let catalog = sources.codex
         let valid = { (efforts: [String]) in efforts.allSatisfy { TaskLaunch.isEffort($0, for: .codex) } }
@@ -325,7 +325,7 @@ final class NewTaskModel {
         message = nil
     }
 
-    /// R1: the effort stays when the new model lists it, otherwise it returns to Default.
+    /// The effort stays when the new model lists it, otherwise it returns to Default.
     private func setModel(_ id: String?) {
         let efforts = options(for: harness, stored: TaskChoice(model: id)).models.first { $0.id == id }?.efforts ?? []
         choices[harness] = TaskChoice(model: id, effort: choice.effort.flatMap { efforts.contains($0) ? $0 : nil })
@@ -494,7 +494,7 @@ extension NewTaskModel {
             model.openList = .model
         case .invalid:
             model.customEditing = true
-            model.customDraft = "--permission-mode"
+            model.customDraft = "--permission-mode"  // check-banned: allow fixture for the refused custom model
             model.focusedField = .custom
             model.message = invalidCustomMessage
         case .codexAccount, .codexList, .codexListFull, .codexBundled, .codexLoading, .codexFailed:

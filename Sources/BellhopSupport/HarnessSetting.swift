@@ -46,7 +46,11 @@ public enum HarnessOptions: Equatable, Sendable {
 }
 /// `byRank`: a raw value's rank, lower is more careful. A value missing from the map, and the
 /// unset state when `unset` is nil, cannot be ranked.
-public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?) }
+/// `toValue`: the one value that widens what the agent can reach outside the machine. Moving to it
+/// from any other value loosens. So does removing the user's value (Default), because another layer or
+/// the harness's own default may then supply that widest value; Bellhop cannot rule it out. Moving to
+/// another value, or staying on the widest one, does not.
+public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?), toValue(HarnessValue) }
 
 public struct HarnessWrite: Equatable, Sendable {
     public let options: HarnessOptions
@@ -160,10 +164,11 @@ public enum HarnessCatalog {
         }
     }
 
-    /// True unless the change is a tightening one: both ends have a rank and the
+    /// For a `byRank` row, true unless the change is a tightening one: both ends have a rank and the
     /// target's is lower. Anything else loosens, an unchanged value included, because a change from
-    /// or to a value Bellhop cannot rank is never a tightening one. `.never` rows, and rows with no
-    /// `write`, return false.
+    /// or to a value Bellhop cannot rank is never a tightening one. For a `toValue` row, true when
+    /// the user's value is not already that value and the target is that value or the unset state.
+    /// `.never` rows, and rows with no `write`, return false.
     public static func loosens(_ setting: HarnessSetting, from current: HarnessValue?, to target: HarnessValue?) -> Bool {
         guard let write = setting.write else { return false }
         switch write.loosens {
@@ -177,6 +182,9 @@ public enum HarnessCatalog {
             }
             guard let from = rank(current), let to = rank(target) else { return true }
             return !(to < from)
+        case .toValue(let widest):
+            guard current != widest else { return false }
+            return target == widest || target == nil
         }
     }
 
@@ -381,12 +389,46 @@ private enum HarnessTable {
         parts.map { $0 == "*" ? .each : .key($0) }
     }
 
+    // MARK: Writes
+
+    static func texts(_ pairs: (String, String)...) -> [HarnessOption] {
+        pairs.map { HarnessOption(value: .string($0.0), name: $0.1) }
+    }
+
+    static let efforts = texts(("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"))
+
+    /// The token counts offered for compaction. Every one is a multiple of 1,000, so its name is
+    /// the thousands and ",000".
+    static let tokenCounts = [100_000, 150_000, 200_000, 300_000, 400_000, 500_000, 750_000]
+
+    static func tokens(auto: Bool = false) -> [HarnessOption] {
+        (auto ? [HarnessOption(value: .string("auto"), name: "Auto")] : [])
+            + tokenCounts.map { HarnessOption(value: .int($0), name: "\($0 / 1000),000") }
+    }
+
+    /// A choice among fixed values, with the entry that removes the key.
+    static func choice(_ options: [HarnessOption], unset: String, loosens: HarnessLoosens = .never,
+                       existingMembersOnly: Bool = false) -> HarnessWrite {
+        HarnessWrite(options: .fixed(options), unsetName: unset, loosens: loosens,
+                     existingMembersOnly: existingMembersOnly)
+    }
+
+    /// A switch whose "on" is the harness's default: off writes `false`, on removes the key.
+    static let defaultOn = HarnessWrite(options: .onOff(on: .remove, off: .write(.bool(false))))
+    /// A switch that is off by default: on writes `true`, off removes the key.
+    static let defaultOff = HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .remove))
+    /// Attribution: on removes the key and gets the harness's own text, off writes an empty string.
+    static let noTrailer = HarnessWrite(options: .onOff(on: .remove, off: .write(.string(""))))
+    /// A switch that always holds an explicit `true` or `false`.
+    static let explicitBool = HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .write(.bool(false))))
+
     static func row(_ harness: Harness, _ id: String, _ label: String, _ group: HarnessGroup,
                     _ path: [HarnessPathPart], _ kind: HarnessKind, _ tier: HarnessTier, _ read: HarnessRead,
                     applies: HarnessApplies = .unknown, shown: Bool = true, env: String? = nil,
-                    also: [[HarnessPathPart]] = [], unset: String? = nil) -> HarnessSetting {
+                    also: [[HarnessPathPart]] = [], unset: String? = nil,
+                    write: HarnessWrite? = nil) -> HarnessSetting {
         HarnessSetting(id: "\(harness.rawValue).\(id)", harness: harness, group: group, label: label, path: path,
-                       kind: kind, tier: tier, read: read, write: nil, applies: applies, consequence: nil,
+                       kind: kind, tier: tier, read: read, write: write, applies: applies, consequence: nil,
                        shownWhenUnset: shown, envOverride: env, alsoPaths: also, unsetText: unset)
     }
 
@@ -394,42 +436,47 @@ private enum HarnessTable {
         func r(_ id: String, _ label: String, _ group: HarnessGroup, _ path: [HarnessPathPart],
                _ kind: HarnessKind, _ tier: HarnessTier, _ read: HarnessRead, applies: HarnessApplies = .unknown,
                shown: Bool = true, env: String? = nil, also: [[HarnessPathPart]] = [],
-               unset: String? = nil) -> HarnessSetting {
+               unset: String? = nil, write: HarnessWrite? = nil) -> HarnessSetting {
             row(.claude, id, label, group, path, kind, tier, read, applies: applies, shown: shown, env: env,
-                also: also, unset: unset)
+                also: also, unset: unset, write: write)
         }
         return [
             // Model
             r("model", "Model", .model, keys("model"), .choice, .edit, .scalar, applies: .newSessions,
-              env: "ANTHROPIC_MODEL"),
+              env: "ANTHROPIC_MODEL", write: HarnessWrite(options: .models, unsetName: "Default")),
             r("effort", "Effort", .model, keys("modelSettings", "*", "effortLevel"), .choice, .edit, .scalar,
-              applies: .newSessions, env: "CLAUDE_CODE_EFFORT_LEVEL"),
+              applies: .newSessions, env: "CLAUDE_CODE_EFFORT_LEVEL",
+              write: choice(efforts, unset: "Default", existingMembersOnly: true)),
             r("effortAll", "Effort (all models)", .model, keys("effortLevel"), .info, .view, .scalar, shown: false),
-            r("effortCap", "Effort cap", .model, keys("maxEffortLevel"), .choice, .edit, .scalar, unset: "None"),
-            r("fast", "Fast mode", .model, keys("fastMode"), .toggle, .toggle, .scalar, unset: "Off"),
+            r("effortCap", "Effort cap", .model, keys("maxEffortLevel"), .choice, .edit, .scalar, unset: "None",
+              write: choice(efforts + texts(("max", "Max")), unset: "None")),
+            r("fast", "Fast mode", .model, keys("fastMode"), .toggle, .toggle, .scalar, unset: "Off",
+              write: defaultOff),
             r("fallback", "Fallback models", .model, keys("fallbackModel"), .list, .view, .names),
             r("allowedModels", "Allowed models", .model, keys("availableModels"), .list, .view, .names, shown: false),
             r("blockedModels", "Blocked models", .model, keys("deniedModels"), .list, .view, .names, shown: false),
             // Context
             // Compact at comes before Auto-compact; the per-model rows follow their own row.
-            r("compactAt", "Compact at", .context, keys("autoCompactWindow"), .choice, .edit, .scalar),
+            r("compactAt", "Compact at", .context, keys("autoCompactWindow"), .choice, .edit, .scalar,
+              write: choice(tokens(), unset: "Default")),
             r("compactAtModel", "Compact at", .context, keys("modelSettings", "*", "autoCompactWindow"),
-              .choice, .edit, .scalar),
+              .choice, .edit, .scalar, write: choice(tokens(auto: true), unset: "Default", existingMembersOnly: true)),
             r("compactOn", "Auto-compact", .context, keys("autoCompactEnabled"), .toggle, .toggle, .scalar,
-              unset: "On"),
+              unset: "On", write: defaultOn),
             r("compactPct", "Compact at percent", .context, keys("env", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"),
               .info, .view, .scalar, shown: false),
             r("idleCompact", "Idle compaction", .context, keys("idleCompaction"), .toggle, .toggle, .scalar,
-              applies: .live, unset: "On"),
+              applies: .live, unset: "On", write: defaultOn),
             r("memory", "Auto memory", .context, keys("autoMemoryEnabled"), .toggle, .toggle, .scalar,
-              unset: "On"),
+              unset: "On", write: defaultOn),
             r("memoryFolder", "Memory folder", .context, keys("autoMemoryDirectory"), .info, .never, .presence,
               shown: false),
             r("mdExcludes", "Excluded CLAUDE.md files", .context, keys("claudeMdExcludes"), .list, .never, .count,
               shown: false),
             // Subagents
             r("subagentModel", "Subagent model", .subagents, keys("env", "CLAUDE_CODE_SUBAGENT_MODEL"), .choice,
-              .edit, .scalar, applies: .newSessions, unset: "Same as session"),
+              .edit, .scalar, applies: .newSessions, unset: "Same as session",
+              write: HarnessWrite(options: .models, unsetName: "Same as session")),
             r("subagentEffort", "Subagent effort", .subagents, keys("env", "CLAUDE_CODE_SUBAGENT_EFFORT"), .info,
               .view, .scalar, shown: false),
             r("agentFiles", "Custom agents", .subagents, [], .list, .view, .fileNames(directory: "agents", suffix: ".md")),
@@ -482,13 +529,16 @@ private enum HarnessTable {
             r("statusLine", "Status line", .tools, keys("statusLine"), .info, .never, .presence, unset: "None"),
             // Git
             r("commitTrailer", "Add Claude to commits", .git, keys("attribution", "commit"), .toggle, .toggle, .scalar,
-              unset: "On"),
+              unset: "On", write: noTrailer),
             r("prLine", "Add Claude to pull requests", .git, keys("attribution", "pr"), .toggle, .toggle, .scalar,
-              unset: "On"),
+              unset: "On", write: noTrailer),
             r("coAuthored", "Co-authored-by (old key)", .git, keys("includeCoAuthoredBy"), .info, .view, .scalar,
               shown: false),
             // Notifications
-            r("notify", "Notifications", .notifications, keys("preferredNotifChannel"), .choice, .edit, .scalar),
+            r("notify", "Notifications", .notifications, keys("preferredNotifChannel"), .choice, .edit, .scalar,
+              write: choice(texts(("auto", "Automatic"), ("terminal_bell", "Terminal bell"), ("iterm2", "iTerm2"),
+                                  ("kitty", "Kitty"), ("ghostty", "Ghostty"), ("notifications_disabled", "Off")),
+                            unset: "Default")),
             r("outputStyle", "Output style", .notifications, keys("outputStyle"), .info, .view, .scalar, shown: false),
             // Privacy and updates
             r("remoteStart", "Remote Control at startup", .privacy, keys("remoteControlAtStartup"), .info, .view,
@@ -520,25 +570,31 @@ private enum HarnessTable {
     static let codex: [HarnessSetting] = {
         func r(_ id: String, _ label: String, _ group: HarnessGroup, _ path: [HarnessPathPart],
                _ kind: HarnessKind, _ tier: HarnessTier, _ read: HarnessRead, applies: HarnessApplies = .unknown,
-               shown: Bool = true, unset: String? = nil) -> HarnessSetting {
-            row(.codex, id, label, group, path, kind, tier, read, applies: applies, shown: shown, unset: unset)
+               shown: Bool = true, unset: String? = nil, write: HarnessWrite? = nil) -> HarnessSetting {
+            row(.codex, id, label, group, path, kind, tier, read, applies: applies, shown: shown, unset: unset,
+                write: write)
         }
         return [
             // Model
-            r("model", "Model", .model, keys("model"), .choice, .edit, .scalar, applies: .newSessions),
+            r("model", "Model", .model, keys("model"), .choice, .edit, .scalar, applies: .newSessions,
+              write: HarnessWrite(options: .models, unsetName: "Default")),
             r("effort", "Effort", .model, keys("model_reasoning_effort"), .choice, .edit, .scalar,
-              applies: .newSessions),
+              applies: .newSessions,
+              write: HarnessWrite(options: .efforts(ofModel: "codex.model"), unsetName: "Default")),
             r("planEffort", "Plan mode effort", .model, keys("plan_mode_reasoning_effort"), .choice, .edit, .scalar,
-              applies: .newSessions),
-            r("speed", "Speed", .model, keys("service_tier"), .choice, .edit, .scalar, applies: .newSessions),
+              applies: .newSessions,
+              write: HarnessWrite(options: .efforts(ofModel: "codex.model"), unsetName: "Default")),
+            r("speed", "Speed", .model, keys("service_tier"), .choice, .edit, .scalar, applies: .newSessions,
+              write: HarnessWrite(options: .serviceTiers(ofModel: "codex.model"), unsetName: "Default")),
             r("reviewModel", "Review model", .model, keys("review_model"), .choice, .edit, .scalar,
-              applies: .newSessions, unset: "Same as session"),
+              applies: .newSessions, unset: "Same as session",
+              write: HarnessWrite(options: .models, unsetName: "Same as session")),
             r("summary", "Reasoning summary", .model, keys("model_reasoning_summary"), .info, .view, .scalar,
               shown: false),
             r("verbosity", "Verbosity", .model, keys("model_verbosity"), .info, .view, .scalar, shown: false),
             // Context
             r("compactAt", "Compact at", .context, keys("model_auto_compact_token_limit"), .choice, .edit, .scalar,
-              applies: .newSessions),
+              applies: .newSessions, write: choice(tokens(), unset: "Default")),
             r("compactScope", "Compaction counts", .context, keys("model_auto_compact_token_limit_scope"), .info,
               .view, .scalar, shown: false),
             r("turnCompact", "Compact after a turn", .context, keys("model_post_turn_compact_threshold_percent"),
@@ -559,13 +615,17 @@ private enum HarnessTable {
               shown: false),
             // Subagents
             r("subagentModel", "Subagent model", .subagents, keys("agents", "default_subagent_model"), .choice, .edit,
-              .scalar, applies: .newSessions, unset: "Same as session"),
+              .scalar, applies: .newSessions, unset: "Same as session",
+              write: HarnessWrite(options: .models, unsetName: "Same as session")),
             r("subagentEffort", "Subagent effort", .subagents, keys("agents", "default_subagent_reasoning_effort"),
-              .choice, .edit, .scalar, applies: .newSessions, unset: "Same as session"),
+              .choice, .edit, .scalar, applies: .newSessions, unset: "Same as session",
+              write: HarnessWrite(options: .efforts(ofModel: "codex.subagentModel"), unsetName: "Same as session")),
             r("maxThreads", "Threads at once", .subagents, keys("agents", "max_concurrent_threads_per_session"),
-              .choice, .edit, .scalar, applies: .newSessions, unset: "Codex decides"),
+              .choice, .edit, .scalar, applies: .newSessions, unset: "Codex decides",
+              write: choice([1, 2, 3, 4, 6, 8].map { HarnessOption(value: .int($0), name: "\($0)") },
+                            unset: "Codex decides")),
             r("agentsOn", "Subagents", .subagents, keys("agents", "enabled"), .toggle, .toggle, .scalar,
-              applies: .newSessions, unset: "On"),
+              applies: .newSessions, unset: "On", write: defaultOn),
             r("agentFiles", "Custom agents", .subagents, [], .list, .view, .fileNames(directory: "agents", suffix: ".toml")),
             // Permissions
             r("approval", "Ask before acting", .permissions, keys("approval_policy"), .choice, .perm, .scalar,
@@ -588,9 +648,13 @@ private enum HarnessTable {
             r("loginShell", "Login shell", .permissions, keys("allow_login_shell"), .info, .view, .scalar,
               shown: false),
             // Tools
-            r("web", "Web search", .tools, keys("web_search"), .choice, .edit, .scalar, applies: .newSessions),
+            r("web", "Web search", .tools, keys("web_search"), .choice, .edit, .scalar, applies: .newSessions,
+              write: choice(texts(("disabled", "Off"), ("cached", "Cached"), ("indexed", "Indexed"), ("live", "Live")),
+                            unset: "Default", loosens: .toValue(.string("live")))),
             r("mcp", "MCP server", .tools, keys("mcp_servers", "*", "enabled"), .toggle, .toggle, .scalar,
-              applies: .reload),
+              applies: .reload,
+              write: HarnessWrite(options: .onOff(on: .write(.bool(true)), off: .write(.bool(false))),
+                                  loosens: .toValue(.bool(true)), existingMembersOnly: true)),
             r("plugins", "Plugins", .tools, keys("plugins"), .list, .view, .enabledMembers),
             r("apps", "Apps", .tools, keys("apps"), .list, .view, .enabledMembers),
             r("features", "Feature flags", .tools, keys("features"), .list, .view, .enabledMembers),
@@ -600,7 +664,7 @@ private enum HarnessTable {
               .fixed("Set in your ChatGPT account. Bellhop can't read it.")),
             // Notifications
             r("notifications", "Notifications", .notifications, keys("tui", "notifications"), .toggle, .toggle,
-              .scalar, applies: .restart, unset: "On"),
+              .scalar, applies: .restart, unset: "On", write: explicitBool),
             r("notifyMethod", "Notification method", .notifications, keys("tui", "notification_method"), .info,
               .view, .scalar, shown: false),
             r("notifyWhen", "Notify when", .notifications, keys("tui", "notification_condition"), .info, .view,

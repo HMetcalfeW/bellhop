@@ -103,6 +103,40 @@ struct SmartPrivacyTests {
         #expect(first == "look at [path] and [path] and ~/Projects/app and \"[path]\"")
     }
 
+    @Test(arguments: [
+        "~/.gemini/config/hooks.json", "${HOME}/.gemini/x", "/Users/someone/.gemini/x", "~/.agents/hooks.json",
+        "${HOME}/.agents/x", "/Users/someone/.agents/skills/x", "src/.gemini/settings.json", "docs/GEMINI.md",
+        ".agents/hooks.json",
+    ])
+    func geminiAndAgentsPathsAreMasked(_ path: String) throws {
+        let request = try #require(title(first: "please open \(path) and tell me what it does"))
+        #expect(text(request, "first_prompt") == "please open [path] and tell me what it does", "\(path)")
+    }
+
+    @Test(arguments: ["gemini/notes.md", "src/x.gemini", "agents/readme.md", "docs/agents-guide.md"])
+    func namesThatOnlyResembleGeminiAndAgentsStay(_ path: String) throws {
+        let request = try #require(title(first: "please open \(path) and tell me what it does"))
+        #expect(text(request, "first_prompt") == "please open \(path) and tell me what it does", "\(path)")
+    }
+
+    /// A combining mark right after a slash fuses with it into one Character, so a Character-level
+    /// split would not see the boundary after the protected name.
+    @Test(arguments: [
+        "~/.ssh/\u{301}x", ".git/\u{301}config", "src/.git/\u{301}config", "~/.claude/\u{301}x", "~/.gemini/\u{301}x",
+        "~/.agents/\u{301}x", "docs/\u{301}x/GEMINI.md", "app/node_modules/.bin/\u{301}x", "/Users/someone/.ssh/\u{301}x",
+        "$HOME/.ssh/\u{301}x",
+    ])
+    func aCombiningMarkAfterASlashDoesNotHideAProtectedPath(_ path: String) throws {
+        let request = try #require(title(first: "please open \(path) and tell me what it does"))
+        #expect(text(request, "first_prompt") == "please open [path] and tell me what it does", "\(path.unicodeScalars.map(\.value))")
+    }
+
+    @Test(arguments: ["gemini/\u{301}notes.md", "agents/\u{301}readme.md", "src/\u{301}main.swift", "docs/\u{301}agents-guide.md"])
+    func aCombiningMarkInAnOrdinaryPathLeavesItAlone(_ path: String) throws {
+        let request = try #require(title(first: "please open \(path) and tell me what it does"))
+        #expect(text(request, "first_prompt") == "please open \(path) and tell me what it does", "\(path.unicodeScalars.map(\.value))")
+    }
+
     @Test func everyWayOfWritingTheHomeFolderIsMasked() throws {
         let request = try #require(title(first: "check $HOME/Library/Keychains/x and ${HOME}/Library/Caches/y and ~bob/Library/Mail and /users/Alice/Library/z and $HOME/.zshrc please"))
         #expect(text(request, "first_prompt") == "check [path] and [path] and [path] and [path] and [path] please")

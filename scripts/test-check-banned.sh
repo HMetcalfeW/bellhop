@@ -1,0 +1,460 @@
+#!/usr/bin/env bash
+# Tests scripts/check-banned.sh against throwaway git repos. No network, no real repo state, and
+# no HOME: git's global and system config are switched off. Needs git and perl, which every Mac
+# has; without them it prints a SKIP line and counts it instead of passing quietly.
+set -euo pipefail
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+for tool in git perl; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP - $tool is not installed: check-banned tests did not run"
+    echo "check-banned tests: 0 passed, 0 failed, 1 skipped"
+    exit 0
+  fi
+done
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK="$HERE/check-banned.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+SKIPPED=0
+n=0
+
+# The check runs under macOS's /bin/bash (3.2) and the bash on PATH, in the C locale and en_US.UTF-8
+# (the hosted macOS runner's), and must give the same answer every time: bracket ranges and
+# character classes can be collated differently by locale.
+# Interpreters and locales for the matrix: /bin/bash, the bash on PATH, and Homebrew's bash if it is
+# installed. Shells are de-duplicated by $BASH_VERSION, not by path, so
+# the matrix is only as wide as the distinct bash versions that exist (macOS: 3.2 plus a newer one).
+# The UTF-8 locale is looked up with `locale -a` and used under whatever spelling exists. When a leg
+# is missing, a counted SKIP line says which one; the run still passes on the legs it has.
+SHELLS=()
+seen_versions=" "
+for candidate in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do
+  [ -x "$candidate" ] || continue
+  version="$("$candidate" -c 'echo "$BASH_VERSION"' 2>/dev/null)" || continue
+  case "$seen_versions" in *" $version "*) continue ;; esac
+  seen_versions="$seen_versions$version "
+  SHELLS+=("$candidate")
+done
+utf8_locale="$(locale -a 2>/dev/null | grep -iE '^en_US\.utf-?8$' | head -n 1 || true)"
+LOCALES=(C)
+[ -z "$utf8_locale" ] || LOCALES+=("$utf8_locale")
+versions_seen="${seen_versions# }"
+versions_seen="${versions_seen% }"
+if [ "${#SHELLS[@]}" -lt 2 ]; then
+  SKIPPED=$((SKIPPED + 1)); echo "SKIP - only one distinct bash version ($versions_seen): the bash 3.2 versus 5 leg of the matrix did not run"
+fi
+if [ -z "$utf8_locale" ]; then
+  SKIPPED=$((SKIPPED + 1)); echo "SKIP - no en_US UTF-8 locale in \`locale -a\`: the UTF-8 leg of the matrix did not run"
+fi
+# run_check <dir or empty> <output file>: returns the first combination's exit code and reports any
+# combination that differs. An empty dir runs the check with no argument (its default: this repo).
+run_check() {
+  local dir="$1" out="$2" sh loc rc first=""
+  for sh in "${SHELLS[@]}"; do
+    for loc in "${LOCALES[@]}"; do
+      rc=0
+      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.next" 2>&1 || rc=$?
+      if [ -z "$first" ]; then
+        first="$rc"; cp "$out.next" "$out"
+      elif [ "$rc" != "$first" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL - ${dir:-the real tree}: exit $rc under $sh with LC_ALL=$loc, but $first under the first combination"
+      fi
+    done
+  done
+  return "$first"
+}
+
+# fresh_repo <name>: an empty git work tree with a clean baseline file set.
+fresh_repo() {
+  local dir="$TMP/$1"
+  mkdir -p "$dir/Sources/App" "$dir/scripts" "$dir/docs"
+  git -C "$dir" init -q
+  echo 'let x = 1' > "$dir/Sources/App/main.swift"
+  printf '#!/usr/bin/env bash\necho hi\n' > "$dir/scripts/build.sh"
+  echo 'plain docs' > "$dir/docs/readme.md"
+  git -C "$dir" add -A
+  echo "$dir"
+}
+
+# expect <pass|fail> <description> <repo> [file content...]: write the file, track it, run the check.
+expect() {
+  local want="$1" desc="$2" dir="$3" file="${4:-}" content="${5:-}" rc=0
+  n=$((n + 1))
+  if [ -n "$file" ]; then
+    mkdir -p "$(dirname "$dir/$file")"
+    printf '%s\n' "$content" > "$dir/$file"
+    git -C "$dir" add -- "$file"
+  fi
+  run_check "$dir" "$TMP/out.$n" || rc=$?
+  if { [ "$want" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$want" = fail ] && [ "$rc" -eq 1 ]; }; then
+    PASS=$((PASS + 1))
+    echo "ok   - $desc"
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL - $desc (wanted $want, exit $rc)"
+    sed 's/^/       /' "$TMP/out.$n"
+  fi
+}
+
+# The banned strings are built from pieces so this file does not contain them contiguously.
+SKIP="--dangerously-skip-"permissions
+MODE="--permission-"mode
+BYPASS="--dangerously-bypass-approvals-and-"sandbox
+ANEVER="-a "never
+TRAILER="Co-Authored-"By
+GEN="Generated "with
+
+# --- (a) permission-skipping flags -----------------------------------------------------------
+expect pass "clean tree passes" "$(fresh_repo clean)"
+expect fail "skip-permissions flag in Sources" "$(fresh_repo a1)" Sources/App/Launch.swift "let args = [\"$SKIP\"]"
+expect fail "permission-mode flag in Sources" "$(fresh_repo a2)" Sources/App/Launch.swift "let a = \"$MODE\""
+expect fail "bypass flag in Sources" "$(fresh_repo a3)" Sources/App/Launch.swift "let a = \"$BYPASS\""
+expect fail "'-a never' as its own words in Sources" "$(fresh_repo a4)" Sources/App/Launch.swift "let a = [\"codex\", \"$ANEVER\"]"
+expect fail "'-a never' in a command-building script" "$(fresh_repo a5)" scripts/launch.sh "codex $ANEVER exec"
+expect fail "flag in a script at the start of a line" "$(fresh_repo a6)" scripts/launch.sh "$SKIP"
+expect pass "'-a never' as a prefix of a longer word is not a hit" "$(fresh_repo a7)" Sources/App/Words.swift 'let s = "-a nevertheless"'
+expect pass "'-ra never' is not a hit" "$(fresh_repo a8)" Sources/App/Words.swift 'let s = "-ra never"'
+# How Sources builds argv: Swift string arrays, split across elements and lines.
+ASKAPP="--ask-for-"approval
+TAB=$'\t'
+expect fail "argv array elements \"-a\", \"never\"" "$(fresh_repo c1)" Sources/App/Launch.swift 'let argv = ["codex", "-a", "never"]'
+expect fail "argv array \"--ask-for-approval\", \"never\"" "$(fresh_repo c2)" Sources/App/Launch.swift "let argv = [\"codex\", \"$ASKAPP\", \"never\"]"
+expect fail "argv array elements with no space after the comma" "$(fresh_repo c3)" Sources/App/Launch.swift 'let argv = ["codex","-a","never"]'
+expect fail "argv array elements, single-quoted, in a script" "$(fresh_repo c4)" scripts/launch.sh "args=('-a', 'never')"
+expect fail "argv array elements on separate lines" "$(fresh_repo c5)" Sources/App/Launch.swift 'let argv = ["codex", "-a",
+                "never"]'
+expect fail "argv array --ask-for-approval on separate lines" "$(fresh_repo c6)" Sources/App/Launch.swift "let argv = [\"codex\", \"$ASKAPP\",
+    \"never\"]"
+expect fail "'-a' then a tab then 'never'" "$(fresh_repo c7)" Sources/App/Launch.swift "let s = \"codex -a${TAB}never exec\""
+expect fail "'-a' then two spaces then 'never'" "$(fresh_repo c8)" Sources/App/Launch.swift 'let s = "codex -a  never exec"'
+expect fail "'-a' joined to 'never' with '='" "$(fresh_repo c9)" scripts/launch.sh 'codex -a=never exec'
+expect fail "'-a' joined to 'never' with nothing" "$(fresh_repo c10)" scripts/launch.sh 'codex -anever exec'
+expect fail "--ask-for-approval then a space then never, as a string" "$(fresh_repo c11)" Sources/App/Launch.swift "let s = \"codex $ASKAPP never\""
+expect fail "--ask-for-approval=never" "$(fresh_repo c12)" Sources/App/Launch.swift "let s = \"$ASKAPP=never\""
+expect fail "--ask-for-approval then two spaces then never" "$(fresh_repo c13)" scripts/launch.sh "codex $ASKAPP  never"
+expect fail "a flag that merely contains dangerously-skip-permissions" "$(fresh_repo c14)" Sources/App/Launch.swift 'let a = "--allow-dangerously-skip-permissions"'
+expect fail "a flag that merely contains dangerously-bypass-approvals-and-sandbox" "$(fresh_repo c15)" scripts/launch.sh 'codex --x-dangerously-bypass-approvals-and-sandbox'
+# File names with a space or a newline. The argv pair is split over two lines, so only the whole-file
+# pass (not git grep) can find it.
+SPLIT_ARGV='let argv = ["codex", "-a",
+    "never"]'
+expect fail "multi-line argv pair in a file name with a space" "$(fresh_repo f1)" "Sources/App/My Launch.swift" "$SPLIT_ARGV"
+expect fail "multi-line argv pair in a file name with a newline" "$(fresh_repo f2)" $'Sources/App/odd\nname.swift' "$SPLIT_ARGV"
+expect fail "single-line flag in a file name with a space" "$(fresh_repo f3)" "Sources/App/My Launch.swift" "let a = \"$SKIP\""
+expect fail "single-line flag in a file name with a newline" "$(fresh_repo f4)" $'scripts/odd\nname.sh' "codex $ANEVER exec"
+expect pass "a clean file name with a space and a newline passes" "$(fresh_repo f5)" $'Sources/App/odd name\nhere.swift' 'let ok = 1'
+
+# The whole-file pass must fail loudly when it cannot read a file, never skip it.
+repo_u="$(fresh_repo u1)"
+echo 'let x = 2' > "$repo_u/Sources/App/Gone.swift"
+git -C "$repo_u" add -A
+rm -f "$repo_u/Sources/App/Gone.swift"
+n=$((n + 1))
+rc=0
+run_check "$repo_u" "$TMP/out.$n" || rc=$?
+if [ "$rc" -eq 2 ] && grep -q 'cannot open' "$TMP/out.$n"; then
+  PASS=$((PASS + 1)); echo "ok   - a tracked file that cannot be opened exits 2 with a message"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL - unreadable tracked file (wanted exit 2 and 'cannot open', got $rc)"; sed 's/^/       /' "$TMP/out.$n"
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  repo_p="$(fresh_repo u2)"
+  echo 'let x = 3' > "$repo_p/Sources/App/Locked.swift"
+  git -C "$repo_p" add -A
+  chmod 000 "$repo_p/Sources/App/Locked.swift"
+  n=$((n + 1))
+  rc=0
+  run_check "$repo_p" "$TMP/out.$n" || rc=$?
+  chmod 600 "$repo_p/Sources/App/Locked.swift"
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    PASS=$((PASS + 1)); echo "ok   - a permission-denied file is an error, not a pass"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL - permission-denied file passed or was reported as a hit (exit $rc)"; sed 's/^/       /' "$TMP/out.$n"
+  fi
+else
+  SKIPPED=$((SKIPPED + 1)); echo "SKIP - running as root: a file with mode 000 is still readable"
+fi
+
+# The config spelling of the same policy, and Python scripts.
+POLICY="approval_"policy
+expect fail "config spelling as an array element" "$(fresh_repo p1)" Sources/App/Launch.swift "let argv = [\"codex\", \"-c\", \"$POLICY=never\"]"
+expect fail "config spelling with a quoted value in a script" "$(fresh_repo p2)" scripts/launch.sh "codex -c $POLICY=\"never\" exec"
+expect fail "config spelling with spaces around =" "$(fresh_repo p3)" Sources/App/Launch.swift "let s = \"$POLICY = never\""
+expect fail "config spelling with escaped quotes" "$(fresh_repo p4)" Sources/App/Launch.swift "let s = \"-c $POLICY=\\\"never\\\"\""
+expect fail "config spelling with single quotes" "$(fresh_repo p5)" scripts/launch.sh "codex -c '$POLICY=\"never\"'"
+expect pass "config spelling with another policy" "$(fresh_repo p6)" Sources/App/Launch.swift "let s = \"$POLICY=on-request\""
+expect pass "config spelling with a quoted other policy" "$(fresh_repo p7)" scripts/launch.sh "codex -c $POLICY=\"untrusted\""
+expect pass "config key followed by a longer word" "$(fresh_repo p8)" Sources/App/Launch.swift "let s = \"$POLICY=never-ending\""
+expect pass "the key name on its own, no value" "$(fresh_repo p9)" Sources/App/Launch.swift "// the $POLICY key is never set here"
+expect fail "banned flag in a Python script" "$(fresh_repo y1)" scripts/x.py "args = ['$SKIP']"
+expect fail "'-a never' array in a Python script" "$(fresh_repo y2)" scripts/x.py "args = ['codex', '-a', 'never']"
+expect fail "config spelling in a Python script" "$(fresh_repo y3)" scripts/x.py "args = ['codex', '-c', '$POLICY=never']"
+expect pass "banned flag in a Python test (it asserts rejection)" "$(fresh_repo y4)" scripts/test-x.py "assert rejected('$SKIP')"
+expect pass "an ordinary Python script passes" "$(fresh_repo y5)" scripts/x.py "print('-a', 'never mind')"
+
+# Vendor icons (AGENTS.md: no third-party logos). The rules are path based; see check-banned.sh.
+expect pass "Bellhop's own app icon is allowed" "$(fresh_repo v1)" Resources/AppIcon.icns "icon"
+expect fail "any other .icns is flagged" "$(fresh_repo v2)" Resources/Vendor.icns "icon"
+expect fail "an upper-case .ICNS is flagged" "$(fresh_repo v3)" docs/Thing.ICNS "icon"
+expect fail "a copied Claude Code extension folder is flagged" "$(fresh_repo v4)" "docs/anthropic.claude-code-2.0.1/icon.png" "x"
+expect fail "a copied ChatGPT extension folder is flagged" "$(fresh_repo v5)" "assets/openai.chatgpt-0.4.1/resources/icon.png" "x"
+expect fail "a copied Claude desktop app icon is flagged" "$(fresh_repo v6)" "assets/com.anthropic.claudefordesktop.png" "x"
+expect fail "a copied Codex app icon is flagged" "$(fresh_repo v7)" "assets/com.openai.codex/icon.png" "x"
+expect fail "a copied ChatGPT desktop app icon (com.openai.chat only) is flagged" "$(fresh_repo v11)" "assets/com.openai.chat.png" "x"
+expect pass "a screenshot named after an agent is not a vendor icon" "$(fresh_repo v8)" docs/screens/13-new-task-claude-off.png "x"
+expect pass "a doc that mentions the extension ids in its text only" "$(fresh_repo v9)" docs/notes.md "reads anthropic.claude-code- and openai.chatgpt- icons at run time"
+
+# The per-line allow marker. A marked line is exempt only if its path and exact text are pinned in the
+# ALLOWLIST inside check-banned.sh (one entry today). The marker alone exempts nothing.
+PIN_PATH=Sources/Bellhop/NewTaskModel.swift
+PIN_TEXT="model.customDraft = \"$MODE\"  // check-banned: allow fixture for the refused custom model"
+OK_C="// check-banned: allow fixture for a refused value"
+
+# with_pin <path> <exact text>: runs the checks below against a copy of check-banned.sh whose only
+# allowlist entry is the one given, so logic that sits behind the allowlist can be tested too.
+VARIANTS="$TMP/variants"
+mkdir -p "$VARIANTS"
+with_pin() {
+  local name="v$((n + 1))"
+  awk -v entry="$1\\\\t$2" '
+    index($0, "  $'"'"'Sources/Bellhop/NewTaskModel.swift") == 1 { print "  $'"'"'" entry "'"'"'"; next }
+    { print }
+  ' "$CHECK" > "$VARIANTS/$name.sh"
+  CHECK_SCRIPT="$VARIANTS/$name.sh"
+}
+real_script() { CHECK_SCRIPT=""; }
+
+# --- the pinned line ---
+expect pass "the pinned line in the pinned file passes" "$(fresh_repo m1)" "$PIN_PATH" "            $PIN_TEXT"
+expect pass "the pinned line passes with no indentation and trailing spaces" "$(fresh_repo m1b)" "$PIN_PATH" "$PIN_TEXT   "
+expect fail "the same text in another file fails" "$(fresh_repo m2)" Sources/Bellhop/Other.swift "            $PIN_TEXT"
+expect fail "the same text in the pinned file's name under another directory fails" "$(fresh_repo m2b)" Sources/App/NewTaskModel.swift "$PIN_TEXT"
+expect fail "a changed reason on the pinned line fails" "$(fresh_repo m3)" "$PIN_PATH" "model.customDraft = \"$MODE\"  // check-banned: allow a different reason"
+expect fail "an extra token on the pinned line fails" "$(fresh_repo m3b)" "$PIN_PATH" "$PIN_TEXT; extra()"
+expect fail "a different flag on a marked line in the pinned file fails" "$(fresh_repo m3c)" "$PIN_PATH" "model.customDraft = \"$SKIP\"  // check-banned: allow fixture for the refused custom model"
+expect fail "a marked command-building line that is not pinned fails (the reviewer's probe)" "$(fresh_repo m4)" Sources/Bellhop/Run.swift "args.append(\"$MODE\") // check-banned: allow needed for headless runs"
+expect fail "a marked line in a script is not pinned either" "$(fresh_repo m4b)" scripts/launch.sh "codex $MODE # check-banned: allow documents the refusal"
+expect fail "a marked line in a Python script is not pinned either" "$(fresh_repo m4c)" scripts/launch.py "args = ['$SKIP']  # check-banned: allow fixture"
+expect fail "a marked '-a never' / config spelling line is not pinned" "$(fresh_repo m4d)" Sources/App/Fixture.swift "let s = \"-c $POLICY=never\" $OK_C"
+expect fail "a marked split argv pair is not pinned" "$(fresh_repo m4e)" Sources/App/Fixture.swift "let argv = [\"codex\", \"-a\",
+    \"never\"] $OK_C"
+expect fail "the pinned line does not cover an unmarked flag elsewhere in the file" "$(fresh_repo m5)" "$PIN_PATH" "$PIN_TEXT
+let b = \"$SKIP\""
+repo_np="$(fresh_repo m6)"
+expect fail "(setup) unpinned marked line" "$repo_np" Sources/Bellhop/Run.swift "args.append(\"$MODE\") // check-banned: allow needed for headless runs"
+if grep -q 'exemptions need the owner and an edit to ALLOWLIST in scripts/check-banned.sh' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the failure tells the author exemptions need the owner and an allowlist edit"; else FAIL=$((FAIL + 1)); echo "FAIL - no allowlist hint in: $(cat "$TMP/out.$n")"; fi
+
+# --- the marker's own form ---
+expect fail "marker without a reason does not exempt" "$(fresh_repo m7)" "$PIN_PATH" "model.customDraft = \"$MODE\"  // check-banned: allow"
+expect fail "marker on the previous line does not exempt" "$(fresh_repo m8)" "$PIN_PATH" "$OK_C
+model.customDraft = \"$MODE\""
+expect fail "marker on the next line does not exempt" "$(fresh_repo m9)" "$PIN_PATH" "model.customDraft = \"$MODE\"
+$OK_C"
+expect fail "marker without the colon is not a marker" "$(fresh_repo m10)" "$PIN_PATH" "model.customDraft = \"$MODE\" // check-banned allow fixture"
+expect fail "marker with no space after // is not a marker" "$(fresh_repo m11)" "$PIN_PATH" "model.customDraft = \"$MODE\" //check-banned: allow fixture"
+expect fail "a flag inside the marker's own reason does not exempt" "$(fresh_repo m12)" Sources/App/Fixture.swift "let ok = 1 // check-banned: allow $MODE"
+expect fail "marker on the line before a split argv pair does not exempt it" "$(fresh_repo m14)" Sources/App/Fixture.swift "$OK_C
+let argv = [\"codex\", \"-a\",
+    \"never\"]"
+expect fail "marker without a reason on a split argv pair does not exempt it" "$(fresh_repo m15)" Sources/App/Fixture.swift "let argv = [\"codex\", \"-a\",
+    \"never\"] // check-banned: allow"
+expect fail "marker never exempts a Co-Authored-By trailer" "$(fresh_repo m16)" docs/notes.md "$TRAILER: Someone $OK_C"
+expect fail "marker never exempts a 'Generated with' line" "$(fresh_repo m17)" docs/notes.md "$GEN Tool $OK_C"
+expect fail "marker never exempts a vendor extension path" "$(fresh_repo m18)" "assets/openai.chatgpt-0.4.1/icon.png" "x $OK_C"
+expect fail "marker never exempts an extra .icns" "$(fresh_repo m19)" Resources/Vendor.icns "x $OK_C"
+
+# --- flags after the marker (pinned in a variant, so only the 'nothing may follow' rule can refuse them) ---
+AFTER1="run([\"$MODE\", \"// check-banned: allow r\", \"$SKIP\"])"
+AFTER2="codex $MODE /* // check-banned: allow r */ $SKIP"
+BEFORE_ONLY="codex $MODE # check-banned: allow only the flag before the marker"
+with_pin scripts/launch.sh "$BEFORE_ONLY"
+expect pass "(control) a pinned line with the flag only before the marker passes" "$(fresh_repo l1)" scripts/launch.sh "$BEFORE_ONLY"
+with_pin scripts/launch.sh "$AFTER1"
+expect fail "a second flag after the marker fails, even if the line is pinned (inside a string)" "$(fresh_repo l2)" scripts/launch.sh "$AFTER1"
+with_pin scripts/launch.sh "$AFTER2"
+expect fail "a second flag after the marker fails, even if the line is pinned (after a block comment)" "$(fresh_repo l3)" scripts/launch.sh "$AFTER2"
+real_script
+expect fail "the two lines above fail unpinned as well" "$(fresh_repo l4)" scripts/launch.sh "$AFTER1
+$AFTER2"
+
+# --- a path with colons cannot carry the marker or shift the line split ---
+COLON_PATH="scripts/a:b:$MODE # check-banned: allow r.sh"
+expect fail "an unmarked flag in a file whose name has colons and a marker fails" "$(fresh_repo k1)" "$COLON_PATH" "codex $SKIP"
+expect fail "a flag in a file whose name has colons fails (no marker)" "$(fresh_repo k2)" "scripts/x:1:2:3.sh" "codex $MODE"
+with_pin "$COLON_PATH" "codex $SKIP"
+expect fail "(variant pins the same text under that path) the marker is still missing from the line" "$(fresh_repo k3)" "$COLON_PATH" "codex $SKIP"
+real_script
+
+# --- counts ---
+repo_c="$(fresh_repo m20)"
+expect pass "(setup) one pinned line" "$repo_c" "$PIN_PATH" "$PIN_TEXT"
+n=$((n + 1))
+run_check "$repo_c" "$TMP/out.$n" || true
+if grep -qx 'check-banned: ok (1 line allowed by marker)' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the ok message counts one allowed line"; else FAIL=$((FAIL + 1)); echo "FAIL - ok message for one allowed line: $(cat "$TMP/out.$n")"; fi
+expect pass "(setup) the pinned text twice" "$repo_c" "$PIN_PATH" "$PIN_TEXT
+$PIN_TEXT"
+n=$((n + 1))
+run_check "$repo_c" "$TMP/out.$n" || true
+if grep -qx 'check-banned: ok (2 lines allowed by marker)' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the ok message counts two allowed lines"; else FAIL=$((FAIL + 1)); echo "FAIL - ok message for two allowed lines: $(cat "$TMP/out.$n")"; fi
+n=$((n + 1))
+run_check "$(fresh_repo m21)" "$TMP/out.$n" || true
+if grep -qx 'check-banned: ok' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - with nothing allowed the message stays plain"; else FAIL=$((FAIL + 1)); echo "FAIL - plain ok message: $(cat "$TMP/out.$n")"; fi
+
+# --- .gitattributes cannot hide a file: `-diff` and `binary` make git grep skip a file unless --text ---
+repo_a="$(fresh_repo g1)"
+expect pass "(setup) a .gitattributes marking files -diff and binary" "$repo_a" .gitattributes "Sources/App/Run.swift -diff
+Sources/App/Bin.swift binary
+docs/hidden.md -diff
+docs/hidden2.md binary
+Resources/Hidden.icns binary"
+expect fail "a flag in a -diff file is still found" "$repo_a" Sources/App/Run.swift "args.append(\"$MODE\")"
+expect fail "a flag in a binary-attributed file is still found" "$repo_a" Sources/App/Bin.swift "args.append(\"$MODE\")"
+repo_a2="$(fresh_repo g2)"
+printf '%s\n' "Sources/App/Run.swift -diff" "Sources/App/Bin.swift binary" > "$repo_a2/.gitattributes"
+git -C "$repo_a2" add .gitattributes
+expect fail "a split argv pair in a -diff file is still found" "$repo_a2" Sources/App/Run.swift "let argv = [\"codex\", \"-a\",
+    \"never\"]"
+expect fail "a split argv pair in a binary-attributed file is still found" "$repo_a2" Sources/App/Bin.swift "let argv = [\"codex\", \"-a\",
+    \"never\"]"
+expect fail "an attribution trailer in a -diff file is still found" "$repo_a" docs/hidden.md "$TRAILER: Someone"
+expect fail "an attribution line in a binary-attributed file is still found" "$repo_a" docs/hidden2.md "$GEN Tool"
+expect fail "an extra .icns marked binary is still flagged" "$repo_a" Resources/Hidden.icns "x"
+
+# --- the trim of the pinned line is the same in every locale: only space, tab and CR ---
+NBSP=$'\xc2\xa0'
+expect pass "the pinned line with a trailing tab and CR passes" "$(fresh_repo t1)" "$PIN_PATH" "$PIN_TEXT"$'\t\r'
+expect fail "the pinned line with a leading no-break space fails" "$(fresh_repo t2)" "$PIN_PATH" "${NBSP}${PIN_TEXT}"
+expect fail "the pinned line with a trailing no-break space fails" "$(fresh_repo t3)" "$PIN_PATH" "${PIN_TEXT}${NBSP}"
+
+# --- symlinks, submodules and case variants in the flag scope ---
+# expect_repo <pass|fail> <description> <dir>: runs the check on a repo that was set up by hand.
+expect_repo() { expect "$1" "$2" "$3"; }
+repo_s1="$(fresh_repo s1)"
+echo 'let x = 1' > "$repo_s1/Sources/App/Real.swift"
+ln -s Real.swift "$repo_s1/Sources/App/Link.swift"
+git -C "$repo_s1" add -A
+expect_repo fail "a file symlink under Sources fails" "$repo_s1"
+repo_s2="$(fresh_repo s2)"
+mkdir -p "$repo_s2/elsewhere" && echo 'let y = 1' > "$repo_s2/elsewhere/A.swift"
+ln -s ../../elsewhere "$repo_s2/Sources/App/Linked"
+git -C "$repo_s2" add -A
+expect_repo fail "a directory symlink under Sources fails" "$repo_s2"
+repo_s3="$(fresh_repo s3)"
+ln -s ../docs/readme.md "$repo_s3/scripts/tool.sh"
+git -C "$repo_s3" add -A
+expect_repo fail "a symlinked script under scripts/ fails" "$repo_s3"
+repo_s4="$(fresh_repo s4)"
+git -C "$repo_s4" update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,Sources/Vendor
+expect_repo fail "a submodule (gitlink) under Sources fails" "$repo_s4"
+repo_s5="$(fresh_repo s5)"
+ln -s ../docs/readme.md "$repo_s5/docs/link.md"
+git -C "$repo_s5" add docs/link.md
+expect_repo pass "a symlink outside the flag scope is not a problem" "$repo_s5"
+repo_s6="$(fresh_repo s6)"
+ln -s real-test.sh "$repo_s6/scripts/test-link.sh"
+git -C "$repo_s6" add -A
+expect_repo pass "a symlink among the exempt test scripts is not a problem" "$repo_s6"
+# Built by hand: fresh_repo creates a Sources/ directory, and on a case-insensitive file system
+# `sources/` would then be the same directory. core.ignorecase=false stops git folding the case itself.
+repo_s7="$TMP/s7"
+mkdir -p "$repo_s7/sources/App"
+git -C "$repo_s7" init -q
+git -C "$repo_s7" config core.ignorecase false
+echo "args.append(\"$MODE\")" > "$repo_s7/sources/App/Run.swift"
+git -C "$repo_s7" add -A
+expect_repo fail "a flag under a lower-case 'sources/' directory fails (case-insensitive file systems)" "$repo_s7"
+repo_s8="$(fresh_repo s8)"
+mkdir -p "$repo_s8/Scripts"
+echo "codex $MODE" > "$repo_s8/Scripts/Run.SH"
+git -C "$repo_s8" add -A
+expect_repo fail "a flag in 'Scripts/Run.SH' fails" "$repo_s8"
+repo_s9="$(fresh_repo s9)"
+echo "codex $MODE" > "$repo_s9/scripts/TEST-evil.sh"
+git -C "$repo_s9" add -A
+expect_repo fail "a case variant of an exempt test-script name is scanned" "$repo_s9"
+expect pass "a flag under Tests/ is still out of scope with the case-insensitive scope" "$(fresh_repo s10)" Tests/App/Argv.swift "let bad = \"$SKIP\""
+
+expect pass "ordinary '-a' flags do not trip it" "$(fresh_repo n1)" Sources/App/Git.swift 'let argv = ["git", "branch", "-a"]'
+expect pass "'-a' followed by another flag does not trip it" "$(fresh_repo n2)" scripts/ls.sh 'ls -a --color'
+expect pass "array '-a' then an unrelated element" "$(fresh_repo n3)" Sources/App/Git.swift 'let argv = ["ls", "-a", "nevermind"]'
+expect pass "array '-a', then 'x', then 'never' are not adjacent" "$(fresh_repo n4)" Sources/App/Git.swift 'let argv = ["-a", "x", "never"]'
+expect pass "the word never on its own" "$(fresh_repo n5)" Sources/App/Words.swift 'let never = 1 // it never fails'
+expect pass "'-a neverthe...' is a longer word" "$(fresh_repo n6)" Sources/App/Words.swift 'let s = "git -a neverthe"'
+expect pass "'-a never-ending' is a longer word" "$(fresh_repo n7)" Sources/App/Words.swift 'let s = "-a never-ending"'
+expect pass "'-a never_dir' is a longer word" "$(fresh_repo n8)" scripts/ls.sh 'ls -a never_dir'
+expect pass "--ask-for-approval with another policy" "$(fresh_repo n9)" Sources/App/Launch.swift "let argv = [\"codex\", \"$ASKAPP\", \"on-request\"]"
+expect pass "'never' then '-a' in the other order" "$(fresh_repo n10)" Sources/App/Words.swift 'let argv = ["never", "-a"]'
+expect pass "'--a never' is another option" "$(fresh_repo n11)" scripts/x.sh 'tool --a never'
+expect pass "array pair under Tests/ is out of scope" "$(fresh_repo n12)" Tests/AppTests/Argv.swift 'let bad = ["codex", "-a", "never"]'
+expect pass "flag inside a test script (it asserts the flag is rejected)" "$(fresh_repo a9)" scripts/test-launch.sh "assert_rejected $SKIP"
+expect pass "flag under Tests/ is out of scope" "$(fresh_repo a10)" Tests/AppTests/Flags.swift "let bad = \"$SKIP\""
+expect pass "flag in a plan doc is out of scope" "$(fresh_repo a11)" docs/plan.md "never pass $SKIP"
+repo_a12="$(fresh_repo a12)"
+printf '%s\n' "$SKIP" > "$repo_a12/Sources/App/Untracked.swift"
+expect pass "an untracked file with the flag is ignored" "$repo_a12"
+
+# --- (b) AI attribution ----------------------------------------------------------------------
+expect fail "attribution trailer in a doc" "$(fresh_repo b1)" docs/notes.md "$TRAILER: Someone <a@b.c>"
+expect fail "attribution trailer, lower case" "$(fresh_repo b2)" docs/notes.md "co-authored-by: Someone"
+expect fail "attribution trailer in Sources" "$(fresh_repo b3)" Sources/App/Note.swift "// $TRAILER: x"
+expect fail "'Generated with' line in a doc" "$(fresh_repo b4)" docs/notes.md "$GEN Tool"
+expect fail "'Generated with' line in a script" "$(fresh_repo b5)" scripts/x.sh "# $GEN Tool"
+expect pass "lower-case 'generated with' prose is fine" "$(fresh_repo b6)" docs/notes.md "snapshots are generated with scripts/snapshot.sh"
+# What is and is not attribution. The three real lines from the tree pass; real trailers fail.
+expect pass "prose that names the trailer rule is not a trailer (CONTRIBUTING.md:148)" "$(fresh_repo r1)" CONTRIBUTING.md "Do not add \`$TRAILER\` trailers or \"generated with\" lines to commits, pull requests or files."
+expect pass "a settings key and its label are not a trailer (HarnessSetting.swift:488)" "$(fresh_repo r2)" Sources/BellhopSupport/HarnessSetting.swift "            r(\"coAuthored\", \"Co-authored-by (old key)\", .git, keys(\"includeCoAuthoredBy\"), .info, .view, .scalar,"
+expect pass "a catalog row naming the old key is not a trailer (HarnessCatalogTests.swift:98)" "$(fresh_repo r3)" Tests/BellhopTests/HarnessCatalogTests.swift "        claude.coAuthored|Co-authored-by (old key)|includeCoAuthoredBy|info|view"
+expect pass "the token with no colon is prose" "$(fresh_repo r4)" docs/notes.md "Commits never carry a $TRAILER line."
+expect fail "a real trailer in a commit-message-like .md file fails" "$(fresh_repo r5)" docs/commit-msg.md "feat: add a thing
+
+$TRAILER: Name <a@b.example>"
+expect fail "a real trailer inside a Swift string fails" "$(fresh_repo r6)" Sources/App/Msg.swift "let message = \"fix: x\\n\\n$TRAILER: Name <a@b.example>\""
+expect fail "a trailer with the colon spaced out fails" "$(fresh_repo r7)" docs/notes.md "  $TRAILER :Name"
+expect fail "a trailer in backticks fails" "$(fresh_repo r8)" docs/notes.md "\`$TRAILER: Name <a@b.example>\`"
+expect fail "a trailer in upper case fails" "$(fresh_repo r9)" docs/notes.md "CO-AUTHORED-BY: Name <a@b.example>"
+expect fail "an emoji 'Generated with' link line fails" "$(fresh_repo r10)" docs/pr.md "🤖 $GEN [Tool](https://tool.example)"
+expect fail "a plain 'Generated with <Tool>' line fails" "$(fresh_repo r11)" docs/pr.md "$GEN Tool"
+expect fail "'Generated with' followed by a link fails" "$(fresh_repo r12)" Sources/App/Msg.swift "// $GEN [X]"
+expect pass "lower-case 'generated with' prose passes" "$(fresh_repo r13)" docs/notes.md "the picture was generated with a script"
+expect fail "'Generated with' followed by a lower-case word fails (any attribution form)" "$(fresh_repo r14)" docs/notes.md "$GEN care by the team"
+expect fail "'Generated with the help of Claude' fails" "$(fresh_repo r15)" docs/pr.md "$GEN the help of Claude"
+expect fail "'Generated with claude code' fails" "$(fresh_repo r16)" docs/pr.md "$GEN claude code"
+expect fail "'Generated with' + a backticked tool fails" "$(fresh_repo r17)" docs/pr.md "$GEN \`Claude Code\`"
+expect fail "'Generated with' + a bold tool fails" "$(fresh_repo r18)" docs/pr.md "$GEN **Claude**"
+expect fail "'Generated with' + a quoted tool fails" "$(fresh_repo r19)" docs/pr.md "$GEN \"Claude\""
+expect fail "a trailer with a quoted name fails" "$(fresh_repo r20)" docs/pr.md "$TRAILER: \"Claude\" <noreply@example.com>"
+expect fail "a trailer with a [bot] name fails" "$(fresh_repo r21)" docs/pr.md "$TRAILER: [bot] <noreply@example.com>"
+expect fail "a trailer with an emoji name fails" "$(fresh_repo r22)" docs/pr.md "$TRAILER: 🤖 Helper <noreply@example.com>"
+expect fail "a trailer with a non-ASCII name fails" "$(fresh_repo r23)" docs/pr.md "$TRAILER: Ünï Çodé <a@b.example>"
+expect fail "a trailer whose value starts with a no-break space fails" "$(fresh_repo r24)" docs/pr.md "$TRAILER:"$'\xc2\xa0'"Name"
+expect pass "AGENTS.md may state the rule" "$(fresh_repo b7)" AGENTS.md "Never add $TRAILER or \"$GEN\"."
+expect pass "check script itself is exempt" "$(fresh_repo b8)" scripts/check-banned.sh "# $TRAILER"
+expect pass "check's own test is exempt" "$(fresh_repo b9)" scripts/test-check-banned.sh "# $TRAILER"
+
+# --- error handling --------------------------------------------------------------------------
+n=$((n + 1))
+rc=0
+run_check "$TMP/not-a-repo-$$" "$TMP/out.$n" || rc=$?
+if [ "$rc" -eq 2 ]; then
+  PASS=$((PASS + 1)); echo "ok   - a directory that is not a git work tree exits 2"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL - non-repo directory (wanted exit 2, got $rc)"
+fi
+
+# --- the real tree ---------------------------------------------------------------------------
+n=$((n + 1))
+rc=0
+run_check "" "$TMP/out.$n" || rc=$?
+if [ "$rc" -eq 0 ]; then
+  PASS=$((PASS + 1)); echo "ok   - the current tree passes"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL - the current tree does not pass"; sed 's/^/       /' "$TMP/out.$n"
+fi
+
+echo "check-banned tests: $PASS passed, $FAIL failed, $SKIPPED skipped"
+[ "$FAIL" -eq 0 ]

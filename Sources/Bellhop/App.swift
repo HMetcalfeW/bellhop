@@ -19,8 +19,7 @@ enum BellhopMain {
     }
 }
 
-/// The phone-approval path: the socket the waiting hook connects to, and the coordinator behind it
-/// (docs/plans/bellhop-phone-relay.md 5.1, WP-R6c).
+/// The phone-approval path: the socket the waiting hook connects to, and the coordinator behind it.
 @MainActor
 struct ApprovalPath {
     let server: DecisionServer

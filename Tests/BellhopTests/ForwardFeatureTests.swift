@@ -162,8 +162,11 @@ private final class ForwardRig {
         let dir = soundTempDir("forward")
         usage = TaskUsage(codexRoot: dir, support: dir, hook: dir.appendingPathComponent("unused-hook"))
         let store = SessionStore(metadataWork: { _ in }, metadataDelivery: { _ in })
-        let c = IslandController(store: store, history: HistoryStore(preview: []), taskUsage: usage)
+        let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                 taskUsage: usage)
         controller = c
+        c.runHooks = { _, _ in }
+        c.general = fakeGeneralControls()
         let sound = SoundSettingsStore(file: dir.appendingPathComponent("sounds.json"), legacySound: { nil })
         let library = SoundLibrary(roots: [])
         c.soundStore = sound

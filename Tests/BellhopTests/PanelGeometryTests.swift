@@ -4,7 +4,7 @@ import Testing
 @testable import Bellhop
 
 /// The panel is created once at `Metrics.panelSize` and never resized, so the island body plus
-/// its shadow must fit in it in every mode (plan 3.1.1). Any counter-example fails.
+/// its shadow must fit in it in every mode. Any counter-example fails.
 @MainActor
 @Suite struct PanelGeometryTests {
     init() { _ = TestEnv.support }
@@ -158,7 +158,10 @@ import Testing
     }
 
     @Test func buildingWithoutADisplayPreservesTheInitialGeometry() throws {
-        let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks())
+        let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.layoutScreens = { [] }
         let notch = CGSize(width: 232, height: 38)
         controller.ui.notch = notch

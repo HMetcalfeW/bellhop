@@ -57,7 +57,8 @@ private final class Rig {
                 codexPending.value.append((args.joined(separator: " "), completion))
             })
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        c = IslandController(store: store, history: HistoryStore(preview: history), codexHooks: codex)
+        c = IslandController(store: store, history: HistoryStore(preview: history), codexHooks: codex,
+                             taskUsage: tempTaskUsage())
         self.presence = Box(presence)
         self.stored = Box(stored)
         let (runs, pending) = (runs, pending)
@@ -482,7 +483,7 @@ private final class Rig {
         #expect(rig.count("install") == 2)
     }
 
-    // The entry points of section 5.
+    // The entry points: the Hooks page, the right-click menu and opening the island.
 
     @Test func theHooksPagesSwitchAndTheGuideShareOneState() throws {
         let rig = Rig()
@@ -553,7 +554,7 @@ private final class Rig {
         #expect(rig.codexRuns.value.isEmpty)
     }
 
-    // The card returns (H2).
+    // The card returns.
 
     @Test func disconnectingEveryAgentBringsTheConnectCardBack() {
         let rig = Rig(stored: true, presence: HookPresence(claude: true))

@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-// Smart titles and summaries: the pure core (docs/plans/bellhop-smart-titles.md).
+// Smart titles and summaries: the pure core.
 // It builds requests from session text, applies the privacy pipeline and validates replies. It
 // has no clock, no network and no files, so every rule here is tested without a provider.
 
@@ -220,15 +220,17 @@ enum SmartText {
     }
 
     private static func isProtected(_ token: String) -> Bool {
-        guard token.contains("/") || token.hasPrefix("~") || token.hasPrefix(".") else { return false }
-        let parts = token.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        // Scalar-based like the approval policy: a combining mark after `/` must not hide the
+        // boundary from a Character-level split.
+        guard token.hasScalar(in: "/") || token.scalarStarts(with: "~") || token.scalarStarts(with: ".") else { return false }
+        let parts = ProjectPaths.components(of: token)
         if ProtectedPaths.contains(parts) { return true }
         // The home folder's own protected places, however the home is written: `~/Library`,
         // `~bob/.ssh`, `$HOME/Library`, `${HOME}/.codex`, `/Users/<name>/.codex` (any case).
         let below: String?
-        if let first = parts.first, first.hasPrefix("~") || first == "$HOME" || first == "${HOME}" {
+        if let first = parts.first, first.scalarStarts(with: "~") || first == "$HOME" || first == "${HOME}" {
             below = parts.dropFirst().first
-        } else if token.hasPrefix("/"), parts.first?.lowercased() == "users", parts.count >= 3 {
+        } else if token.scalarStarts(with: "/"), parts.first?.lowercased() == "users", parts.count >= 3 {
             below = parts[2]
         } else {
             below = nil

@@ -85,8 +85,9 @@ enum ClaudeModelCatalog {
     static let allEfforts = ["low", "medium", "high", "xhigh", "max"]
 
     /// `settings.json` choices for the model, `availableModels` and `deniedModels` are documented
-    /// at https://docs.claude.com/en/docs/claude-code/model-config (V1 and V2 were not re-checked
-    /// against that page for this build; the matching below is the plan's rule).
+    /// at https://docs.claude.com/en/docs/claude-code/model-config (the value shapes of the two
+    /// lists and the per-alias effort table were not re-checked against that page for this build;
+    /// the matching below is Bellhop's own rule).
     static func options(_ settings: ClaudeModelSettings, custom: String?) -> Options {
         var models = [TaskModelOption(id: nil, name: defaultName(settings), efforts: efforts(for: nil, settings: settings))]
         var seen = Set<String>()
@@ -174,7 +175,7 @@ enum ClaudeModelCatalog {
     }
 
     /// Entries come from settings files, including a project's, so only the shape `--model` can
-    /// safely take is listed (the plan's model-ID rule: 1 to 128 ASCII characters, no leading dash).
+    /// safely take is listed (1 to 128 ASCII characters, no leading dash).
     private static func isSafeID(_ id: String) -> Bool {
         guard (1...128).contains(id.utf8.count), let first = id.unicodeScalars.first,
               first.isASCII, first.properties.isAlphabetic || ("0"..."9").contains(first) else { return false }

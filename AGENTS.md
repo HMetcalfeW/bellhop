@@ -12,7 +12,7 @@ Each rule gives its reason, which usually comes from a real incident.
 - `Sources/BellhopHook/`: `bellhop-hook`, the hook binary and its installers. `Sources/BellhopSupport/`: shared code.
 - `Tests/BellhopTests/`: Swift Testing (`import Testing`, `@Test`, `@Suite`). `scripts/test-*.sh|py`:
   end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
-- `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
+- Design plans are never committed: keep a plan outside the repo and name it in its queue item. A plan file left untracked in the tree also stops `worktree.sh clean`, so it is not lost silently. `docs/screens/`: committed renders.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
@@ -21,7 +21,7 @@ Each rule gives its reason, which usually comes from a real incident.
 ## Commands
 
 ```sh
-scripts/test.sh                       # the test gate: Swift tests, hook, task-hook, release, cask, relaunch, helper scripts
+scripts/test.sh                       # the test gate: Swift tests (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
 scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
 scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
 swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
@@ -30,7 +30,8 @@ swift build -c release                # must finish with zero warnings (CI fails
 ## Toolchain traps
 
 - **Plain `swift test` runs 0 tests here.** With only the Command Line Tools it builds and passes
-  while running nothing. Use `scripts/test.sh`, and check that the output reports a non-zero test count.
+  while running nothing. Use `scripts/test.sh`, which fails when the Swift run reports no "Test run with
+  N tests" line or fewer tests than its floor.
 - **zsh: never name a variable `path`** (or `fpath`, `cdpath`, `manpath`). zsh ties `path` to `PATH`,
   so `path=...` wipes `PATH` and every later command fails with "command not found". Write scripts in
   bash (`#!/usr/bin/env bash`, `set -euo pipefail`), as `scripts/` already does.
@@ -54,7 +55,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   Script tests use fakes and never run the real install, relaunch or app.
 - **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
-  `homeDirectoryForCurrentUser` ignores it.
+  `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
   Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
   With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
@@ -66,6 +67,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   keeps only the keys named in `HarnessCatalog` and the four requirement allow-lists; the rest of a
   reply (MCP `env`, headers, instructions, provider definitions) is never printed, logged or passed
   to the app.
+  Through `bellhop-hook harness-config write` it may also call `config/batchWrite` for ordinary
+  keys the catalog names, always with `expectedVersion` and never a `filePath`.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,
@@ -74,6 +77,21 @@ swift build -c release                # must finish with zero warnings (CI fails
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
 - **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json` or
   `~/.claude/settings.json`, and don't run `bellhop-hook install`/`codex-install` against real homes, without asking.
+- **The Agents page writes harness settings only at the user's click.** It may change the settings
+  that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
+  `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of
+  `~/.claude/settings.json` (named keys only, the original and a backup kept, refused when the
+  file is unparsable or has changed), Codex through its own `config/batchWrite` with
+  `expectedVersion` and never a `filePath`. Every write is a click or key in the open island,
+  confirmed in the row. A change the catalog marks as loosening is confirmed only by a pointer click
+  or an accessibility press (VoiceOver, Full Keyboard Access), never Return, Space or another key.
+  Bellhop keeps no copy of a harness setting. It never writes a no-prompt
+  mode (Claude `bypassPermissions` or `dontAsk`; Codex `approval_policy` `never`, or
+  `default_permissions` at full access), never `approval_policy` `untrusted`, never Codex
+  `sandbox_mode` with any value, and never a hook, a provider, a credential, an MCP launch field,
+  `~/.claude.json`, or an `env` member other than the one the catalog names. Every write goes
+  through `HarnessWriteGuard`, whose second check is an allowlist. A new writable setting is a
+  catalog entry, an allowlist entry and tests; a permission setting also needs a security review.
 - **No certificates in the System keychain.** Local signing uses its own keychain
   (`scripts/make-signing-identity.sh`). Installing or trusting any certificate needs the owner's approval.
 - **Releases are the owner's.** Never run `scripts/release.sh` for real, publish a GitHub release or
@@ -99,7 +117,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 ## Design
 
 - Apple-native: flat black island, System Settings-style menus, and settings live inside the island
-  (no separate windows or NSMenu pages). Read `docs/plans/bellhop-apple-settings.md`.
+  (no separate windows or NSMenu pages).
 - **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
 - **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it

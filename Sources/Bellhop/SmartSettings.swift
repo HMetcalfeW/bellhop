@@ -1,10 +1,10 @@
 import BellhopSupport
 import Foundation
 
-// Smart Titles settings as data (docs/plans/bellhop-smart-titles.md): the provider, the
-// model table and its cost line, the key and model-id checks, the stored preferences, the state
-// the pages draw and every string on them. No views, and no shared defaults object: the defaults
-// are injected, so a test never touches the owner's settings.
+// Smart Titles settings as data: the provider, the model table and its cost line, the key and
+// model-id checks, the stored preferences, the state the pages draw and every string on them. No
+// views, and no shared defaults object: the defaults are injected, so a test never touches the
+// owner's settings.
 
 enum SmartProvider: String, CaseIterable {
     case off

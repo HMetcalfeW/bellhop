@@ -132,7 +132,7 @@ private let forbiddenFlags: Set<String> = [
         #expect(NewTaskModel.effortName("ultra") == "Ultra")
     }
 
-    // MARK: Rules R1 to R5
+    // MARK: Form rules
 
     @Test func r1EffortStaysWhenTheNewModelListsItAndResetsWhenNot() throws {
         let form = try Form()
@@ -571,6 +571,8 @@ private let forbiddenFlags: Set<String> = [
             let usage = TaskUsage(codexRoot: form.dir, support: form.dir)
             c = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
                                  codexHooks: fakeCodexHooks(), taskUsage: usage)
+            c.runHooks = { _, _ in }
+            c.general = fakeGeneralControls()
             c.ui.taskUsage = usage
             c.ui.newTaskModel = c.newTaskModel
             c.ui.mode = .expanded

@@ -432,13 +432,13 @@ enum Installer {
         let existing = settings["hooks"] as? [String: Any] ?? [:]
         let wanted = approvalHooks(existing, argument: "await", timeout: DecisionWire.claude.hookTimeout, install: install)
         if NSDictionary(dictionary: wanted).isEqual(to: existing) {
-            print(install ? "Phone approval hook already installed in \(settingsURL.path)"
-                          : "No phone approval hook in \(settingsURL.path)")
+            print(install ? "Approval hook already installed in \(settingsURL.path)"
+                          : "No approval hook in \(settingsURL.path)")
             return 0
         }
         settings["hooks"] = wanted.isEmpty ? nil : wanted
         guard save(settings, backup: .required) else { return 1 }
-        print(install ? "Installed the phone approval hook → \(hookPath)" : "Removed the phone approval hook from \(settingsURL.path)")
+        print(install ? "Installed the approval hook → \(hookPath)" : "Removed the approval hook from \(settingsURL.path)")
         return 0
     }
 }

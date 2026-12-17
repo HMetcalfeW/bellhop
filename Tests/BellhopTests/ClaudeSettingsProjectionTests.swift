@@ -1,4 +1,4 @@
-import BellhopSupport
+@testable import BellhopSupport
 import Foundation
 import Testing
 
@@ -386,7 +386,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #"{"model":"opus",}"#, #"{"model":"opus"} x"#, "// c\n{}", "/* c */ {}", #"{"a":-}"#, #"{"a":01}"#, #"{"a":1.}"#,
         #"{"a":.5}"#, #"{"a":+1}"#, #"{"a":1e}"#, #"{"a":NaN}"#, #"{"a":Infinity}"#, #"{'a':1}"#, #"{a:1}"#,
         #"{"a":tru}"#, #"{"a":nul}"#, #"{"a":"\q"}"#, #"{"a":"\u12G4"}"#, #"{"a":"x"#, #"{"a":1"#, #"{"a" 1}"#,
-        #"{"a":1 "b":2}"#, #"[1,]"#, "\u{0B}", "\u{A0}", "\u{FEFF}", " x ", "{", #"{"a":[}"#, "{\"a\":\"tab\there\"}", "{\"a\":\"line\nbreak\"}",
+        #"{"a":1 "b":2}"#, #"[1,]"#, "\u{0B}", "\u{A0}", " x ", "{", #"{"a":[}"#, "{\"a\":\"tab\there\"}", "{\"a\":\"line\nbreak\"}",
         #"{"model":"opus"}{"model":"sonnet"}"#,
         // valid JSON that is not an object has no settings in it
         "[]", #""text""#, "3", "true", "null",
@@ -438,11 +438,21 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #expect(result.readings.allSatisfy { $0.value == nil })
     }
 
+    /// The reader and the editor take the same files: nesting past the editor's limit is invalid here, so a
+    /// file that reads "ok" is never one every write would refuse as unparsable.
     @Test func nestingIsBoundedAndAnOverlongFileIsUnreadable() {
-        let fine = String(repeating: "[", count: 200) + String(repeating: "]", count: 200)
-        #expect(project(user: #"{"a":\#(fine)}"#).states[2] == "ok")
-        let deep = String(repeating: "[", count: 300) + String(repeating: "]", count: 300)
-        #expect(project(user: #"{"a":\#(deep)}"#).states[2] == "invalid")
+        func nested(_ levels: Int) -> String {
+            #"{"a":"# + String(repeating: "[", count: levels) + String(repeating: "]", count: levels) + "}"
+        }
+        #expect(project(user: nested(JSONTextEdit.maxDepth)).states[2] == "ok")
+        #expect(project(user: nested(JSONTextEdit.maxDepth + 1)).states[2] == "invalid")
+        #expect(project(user: nested(300)).states[2] == "invalid")
+        for levels in [JSONTextEdit.maxDepth, JSONTextEdit.maxDepth + 1, 100, 256, 257] {
+            let text = nested(levels)
+            let reads = project(user: text).states[2] == "ok"
+            let writes = (try? JSONTextEdit.apply(.set(json: "1"), at: ["k"], to: Data(text.utf8))) != nil
+            #expect(reads == writes, "\(levels) levels")
+        }
 
         let edge = Data((#"{"pad":""#.utf8) + [UInt8](repeating: 0x61, count: HarnessContract.maxSnapshotBytes - 10) + (#""}"#.utf8))
         #expect(edge.count <= HarnessContract.maxSnapshotBytes)
@@ -617,8 +627,152 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #expect(pick("claude.deny", in: result)?.value == .list(["ab"]))
     }
 
-    @Test func aModelIDWithControlCharactersIsCleanedAsAnInstance() throws {
-        let result = project(user: #"{"modelSettings":{"claude-a\u0007b":{"effortLevel":"low"}}}"#)
-        #expect(result.readings.filter { $0.id == "claude.effort" }.map(\.instance) == ["claude-ab"])
+    /// A member is the user's when the user's file has its table, whether or not it sets the row's own value;
+    /// a member that only a project or local file has is not.
+    @Test func aMemberIsMarkedWhenTheUserFileHoldsIt() throws {
+        let result = project(
+            user: #"{"modelSettings":{"claude-mine":{"autoCompactWindow":100000},"claude-both":{"effortLevel":"low"}}}"#,
+            project: #"{"modelSettings":{"claude-theirs":{"effortLevel":"high"},"claude-both":{"effortLevel":"high"}}}"#,
+            local: #"{"modelSettings":{"claude-local":{}}}"#)
+        func held(_ name: String, _ id: String = "claude.effort") -> Bool? { pick(id, name, in: result)?.inUserFile }
+        #expect(held("claude-mine") == true, "a sibling key only")
+        #expect(pick("claude.effort", "claude-mine", in: result)?.value == nil)
+        #expect(held("claude-mine", "claude.compactAtModel") == true)
+        #expect(held("claude-both") == true)
+        #expect(held("claude-theirs") == false)
+        #expect(held("claude-local") == false)
+        #expect(pick("claude.model", in: result)?.inUserFile == nil)
+        // No user file at all, or an invalid one: nothing is held.
+        for user in [nil, "{"] {
+            let other = project(user: user, project: #"{"modelSettings":{"claude-theirs":{}}}"#)
+            #expect(pick("claude.effort", "claude-theirs", in: other)?.inUserFile == false)
+        }
+    }
+
+    /// Cleaning keeps a zero-width space, so such a key reads like a model ID; the writer refuses it, so the
+    /// reader must not say the user's file holds it.
+    @Test(arguments: ["claude-opus-4\u{200B}", "claude\u{200B}-opus-4", "claude opus", "claude-\u{E9}", "-claude"])
+    func aMemberNameTheWriterWouldRefuseIsNotHeld(name: String) throws {
+        let result = project(user: #"{"modelSettings":{"\#(name)":{"effortLevel":"low"},"claude-ok":{"effortLevel":"low"}}}"#)
+        #expect(pick("claude.effort", name, in: result)?.inUserFile == false, "\(name.debugDescription)")
+        #expect(pick("claude.compactAtModel", name, in: result)?.inUserFile == false)
+        #expect(pick("claude.effort", "claude-ok", in: result)?.inUserFile == true)
+    }
+
+    /// `JSONDecoder` keeps one of two equal keys, so the member reads, but the editor refuses a file in
+    /// which the path repeats a key; the reader says the member is not held. Only the row whose own path
+    /// repeats is affected, and spellings that unescape to the same key count as one key.
+    @Test(arguments: [
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-a":{"effortLevel":"high"},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude\u002da":{"effortLevel":"high"},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"x":1},"claude-a":{},"claude-b":{"effortLevel":"low"}}}"#,
+    ]) func aMemberThatAppearsTwiceIsNotHeld(text: String) throws {
+        let result = project(user: text)
+        for id in ["claude.effort", "claude.compactAtModel"] {
+            #expect(pick(id, "claude-a", in: result)?.inUserFile == false, "\(id) \(text)")
+            #expect(pick(id, "claude-b", in: result)?.inUserFile == true, "\(id) \(text)")
+        }
+    }
+
+    @Test func aRepeatedKeyUnderAMemberOnlyAffectsTheRowThatEditsIt() throws {
+        let result = project(user: #"{"modelSettings":{"claude-a":{"effortLevel":"low","effortLevel":"high","autoCompactWindow":5}}}"#)
+        #expect(pick("claude.effort", "claude-a", in: result)?.inUserFile == false)
+        #expect(pick("claude.compactAtModel", "claude-a", in: result)?.inUserFile == true)
+    }
+
+    /// A repeat elsewhere in the file, or in a project file the editor never writes, changes nothing.
+    @Test func aRepeatedKeyElsewhereDoesNotUnholdAMember() throws {
+        let repeated = #"{"modelSettings":{"claude-a":{"effortLevel":"low"}},"env":{"A":"1","A":"2"},"model":"a","model":"b"}"#
+        #expect(pick("claude.effort", "claude-a", in: project(user: repeated))?.inUserFile == true)
+        let dup = #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-a":{}}}"#
+        let other = project(user: #"{"modelSettings":{"claude-a":{"effortLevel":"low"}}}"#, project: dup)
+        #expect(pick("claude.effort", "claude-a", in: other)?.inUserFile == true)
+    }
+
+    /// The reader's one pass names the members the editor would refuse for a repeated key, and no others.
+    @Test(arguments: [
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-a":{},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude\u002da":{}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low","effortLevel":"high"},"claude-b":{"autoCompactWindow":1}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"}},"modelSettings":{"claude-b":{}}}"#,
+        #"{"modelSettings":{"claude-a":{"x":{"effortLevel":1,"effortLevel":2}},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-b":{"effortLevel":"low"}},"env":{"A":1,"A":2}}"#,
+        #"{"modelSettings":{"claude-a":[1],"claude-b":{"effortLevel":{"y":1,"y":2}}}}"#,
+    ]) func theOnePassAgreesWithTheEditor(text: String) throws {
+        let data = Data(text.utf8)
+        let rows: [JSONTextEdit.MemberRow] = [(["modelSettings"], ["effortLevel"]), (["modelSettings"], ["autoCompactWindow"])]
+        let found = try #require(JSONTextEdit.repeatedMembers(in: data, rows: rows))
+        for (row, repeated) in zip(rows, found) {
+            for member in ["claude-a", "claude-b"] {
+                var refused = false
+                do { _ = try JSONTextEdit.apply(.remove, at: row.table + [member] + row.suffix, to: data) }
+                catch JSONTextEdit.Failure.duplicateKey { refused = true }
+                catch {}
+                #expect(refused == (repeated.everyMember || repeated.members.contains(member)),
+                        "\(member) \(row.suffix) \(text)")
+            }
+        }
+        #expect(JSONTextEdit.repeatedMembers(in: Data("[".utf8), rows: rows) == nil)
+    }
+
+    /// A user file at the size limit is parsed once for all its members and rows, however many members it has.
+    @Test func aLargeFileWithManyMembersIsWalkedOnce() throws {
+        let filler = String(repeating: "x", count: 1_800)
+        var members = (0..<500).map { #""claude-m\#($0)":{"effortLevel":"low","note":"\#(filler)"}"# }
+        members.append(#""claude-m499":{"effortLevel":"high"}"#)
+        let text = #"{"modelSettings":{\#(members.joined(separator: ","))}}"#
+        #expect(text.utf8.count > 900_000 && text.utf8.count <= HarnessContract.maxSnapshotBytes)
+
+        var calls = 0
+        let result = ClaudeSettingsProjection.readings(
+            layers: [(.local, nil), (.project, nil), (.user, Data(text.utf8))], fileNames: [:],
+            repeats: { data, rows in
+                calls += 1
+                return JSONTextEdit.repeatedMembers(in: data, rows: rows)
+            })
+        #expect(result.states == ["missing", "missing", "ok"])
+        #expect(calls == 1)
+        #expect(pick("claude.effort", "claude-m0", in: result)?.inUserFile == true)
+        #expect(pick("claude.effort", "claude-m499", in: result)?.inUserFile == false)
+        #expect(pick("claude.compactAtModel", "claude-m499", in: result)?.inUserFile == false)
+    }
+
+    @Test func theFileIsNotWalkedWhenItHasNoMembersOrIsNotTheUsersOwn() {
+        var calls = 0
+        let count: ClaudeSettingsProjection.RepeatFinder = { data, rows in
+            calls += 1
+            return JSONTextEdit.repeatedMembers(in: data, rows: rows)
+        }
+        _ = ClaudeSettingsProjection.readings(layers: [(.user, Data(#"{"model":"opus"}"#.utf8))], fileNames: [:], repeats: count)
+        let held = #"{"modelSettings":{"claude-a":{}}}"#
+        _ = ClaudeSettingsProjection.readings(
+            layers: [(.local, Data(held.utf8)), (.project, Data(held.utf8)), (.user, nil)], fileNames: [:], repeats: count)
+        #expect(calls == 0)
+    }
+
+    /// A byte-order mark with nothing but whitespace after it is `{}` for the reader as for the editor.
+    @Test(arguments: ["\u{FEFF}", "\u{FEFF} ", "\u{FEFF}\n\t\r ", "\u{FEFF}{}"])
+    func aByteOrderMarkAndWhitespaceIsAnEmptyDocumentInEveryLayer(text: String) {
+        let user = project(user: text)
+        #expect(user.states == ["missing", "missing", "ok"], "user \(text.debugDescription)")
+        #expect(project(user: #"{"model":"user"}"#, project: text).states == ["missing", "ok", "ok"])
+        #expect(project(user: #"{"model":"user"}"#, local: text).states == ["ok", "missing", "ok"])
+    }
+
+    @Test(arguments: ["\u{FEFF}x", "\u{FEFF}\u{FEFF}", "\u{FEFF}[]", " \u{FEFF}"])
+    func aByteOrderMarkBeforeAnythingElseIsStillChecked(text: String) {
+        let states = project(user: text).states
+        #expect(states == ["missing", "missing", "invalid"], "\(text.debugDescription)")
+    }
+
+    /// The editor matches a file's raw keys, so a member whose name cleaning would alter is not offered:
+    /// a write named after the cleaned name would create a second member beside the real one.
+    @Test func aModelIDThatCleaningWouldAlterIsNotAnInstance() throws {
+        let result = project(user: #"{"modelSettings":{"claude-a\u0007b":{"effortLevel":"low"},"claude-opus-4\u2028":{},"claude-ok":{"effortLevel":"high"}}}"#)
+        #expect(result.readings.filter { $0.id == "claude.effort" }.map(\.instance) == ["claude-ok"])
+        #expect(result.readings.filter { $0.id == "claude.compactAtModel" }.map(\.instance) == ["claude-ok"])
+        let longKey = "claude-" + String(repeating: "x", count: 600)
+        let long = project(user: #"{"modelSettings":{"\#(longKey)":{"effortLevel":"low"}}}"#)
+        #expect(long.readings.filter { $0.id == "claude.effort" }.isEmpty)
     }
 }

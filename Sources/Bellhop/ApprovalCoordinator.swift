@@ -1,14 +1,17 @@
 import BellhopSupport
 import Foundation
 
-// The approval path (docs/plans/bellhop-phone-relay.md): turns one waiter's request into an
-// encrypted request on the paired phone and a signed reply into allow or deny.
+// The approval path: one waiting hook, two channels that may answer it. The phone channel turns
+// the request into an encrypted request on the paired phone and a signed reply into allow or deny
+// (the wire protocol is in docs/remote/PROTOCOL.md). The local channel lists the request for the
+// island, which answers through `decideLocally`.
 //
 // It never opens the Keychain: the record, its keys and its transport come from
-// `PhoneNotifications.approvalLink`, read again for every use. Nothing here ever allows by
-// default. A waiter gets `.allow` or `.deny` only for a verified reply to its own request id;
+// `PhoneNotifications.approvalLink`, read again for every use, and the local switch comes in as a
+// closure. Nothing here ever allows by default. A waiter gets `.allow` or `.deny` only for a
+// verified reply to its own request id or for `decideLocally` on a request in the local list;
 // every other end (timeout, error, unknown id, replay, flood, record change, expiry, the waiter
-// leaving) closes it with `nil`, exactly once.
+// leaving, the session moving on) closes it with `nil`, exactly once.
 
 @MainActor
 final class ApprovalCoordinator {
@@ -17,12 +20,38 @@ final class ApprovalCoordinator {
     static let floodBlock: TimeInterval = 300
     static let maxTitle = 40
     static let maxLine = DecisionWire.requestLineCap
+    /// The agents Bellhop can hold a decision for: those whose descriptor declares approval timing.
+    private static let agents = AgentDescriptor.all.filter { $0.approvalTiming != nil }.map(\.id.rawValue)
+    /// How often a Codex request on the phone channel asks whether the user is back.
+    static let presencePoll: TimeInterval = 2
+
+    /// What identifies one waiter from the moment its line parses, before either channel sees it.
+    private struct Facts {
+        let rid: String
+        let agent: String
+        let sessionID: String
+        let agentID: String?
+        let tool: String
+        /// SHA-256 of the whole input; nil for an oversize request, which carries none.
+        let digest: String?
+        /// The same without `description`, which Codex adds to a request and its tool event omits.
+        let matchDigest: String?
+        let exp: Int
+        let deadline: TimeInterval
+    }
 
     private final class Waiter {
         let finish: (ReplyDecision?) -> Void
         var done = false
+        /// Holds a rate-limiter slot, from the moment the phone channel admits it.
         var admitted = false
+        /// Set once the waiter is in `waiters`, by either channel.
         var rid: String?
+        var facts: Facts!
+        /// The request in the island's list, while the local channel holds the waiter.
+        var local: LocalRequest?
+        /// The request is waiting in the pending table: the phone channel holds the waiter.
+        var phone = false
         var started: TimeInterval = 0
         var timer: Task<Void, Never>?
 
@@ -31,7 +60,9 @@ final class ApprovalCoordinator {
 
     private struct Parsed {
         let agent: String
+        let timing: DecisionWire.Timing
         let sessionID: String
+        let agentID: String?
         let cwd: String
         let mode: String
         let tool: String
@@ -40,7 +71,7 @@ final class ApprovalCoordinator {
     }
 
     /// What the policy found out about one request. It touches the file system, so it is computed
-    /// off the main queue; `place` is the project's folder name, resolved the same way.
+    /// off the main queue; `place` is the name of the project folder the policy screened.
     struct Checked {
         let verdict: Eligibility
         let place: String
@@ -86,19 +117,29 @@ final class ApprovalCoordinator {
     private let title: (String) -> String
     private let audit: (RelayAuditEntry) -> Void
     private let setListening: (Bool) -> Void
+    private let local: (String) -> Bool
+    private let sessionKnown: (String, String) -> Bool
+    private let onLocalChange: ([LocalRequest]) -> Void
+    private let onLocalDecision: (LocalRequest, ReplyDecision) -> Void
     private let limiter: RateLimiter
     private let check: Check
 
     private var table = ApprovalPending()
     private var waiters: [String: Waiter] = [:]
+    /// Every waiter that has not ended, oldest first, whichever channel holds it (or none yet).
+    private var live: [Waiter] = []
     /// Waiters whose eligibility check is still running. They have no request id yet, so this is
-    /// how `endAll` and a waiter that leaves reach them.
+    /// how `endPhone` and a waiter that leaves reach them.
     private var checking: [ObjectIdentifier: Waiter] = [:]
     /// Checks started and not yet returned, whether or not their waiter is still there. Main queue only.
     private var checksInFlight = 0
     private var awaitingOpen: [String: String] = [:]
     private var lastConfig: RelayConfig?
     private var armed = false
+    private var listening = false
+    private var lastLocal: [String: Bool] = [:]
+    private var presenceTask: Task<Void, Never>?
+    private var lastAway = false
 
     private var streamGeneration: UUID?
     private var streamOpen = false
@@ -112,8 +153,16 @@ final class ApprovalCoordinator {
          title: @escaping (String) -> String,
          audit: @escaping (RelayAuditEntry) -> Void,
          setListening: @escaping (Bool) -> Void,
+         local: @escaping (String) -> Bool = { _ in false },
+         sessionKnown: @escaping (String, String) -> Bool = { _, _ in false },
+         onLocalChange: @escaping ([LocalRequest]) -> Void = { _ in },
+         onLocalDecision: @escaping (LocalRequest, ReplyDecision) -> Void = { _, _ in },
          check: @escaping Check = ApprovalCoordinator.systemCheck) {
         self.check = check
+        self.local = local
+        self.sessionKnown = sessionKnown
+        self.onLocalChange = onLocalChange
+        self.onLocalDecision = onLocalDecision
         self.notifications = notifications
         self.presence = presence
         self.clock = clock
@@ -123,19 +172,21 @@ final class ApprovalCoordinator {
         self.audit = audit
         self.setListening = setListening
         limiter = RateLimiter(clock: clock)
+        for agent in Self.agents { lastLocal[agent] = local(agent) }
     }
 
     deinit {
+        presenceTask?.cancel()
         streamTask?.cancel()
         openTimer?.cancel()
         lingerTask?.cancel()
     }
 
     nonisolated static let systemCheck: Check = { request, config, away in
-        let verdict = ApprovalPolicy.evaluate(request: request, config: config, away: away)
-        guard case .eligible = verdict else { return Checked(verdict: verdict, place: "") }
-        let place = (ApprovalPolicy.systemResolve(request.cwd) as NSString).lastPathComponent
-        return Checked(verdict: verdict, place: place)
+        let screened = ApprovalPolicy.screen(request: request, config: config, away: away)
+        guard case .eligible = screened.verdict else { return Checked(verdict: screened.verdict, place: "") }
+        guard let place = screened.place else { return Checked(verdict: .no(.badCwd), place: "") }
+        return Checked(verdict: screened.verdict, place: place)
     }
 
     nonisolated static func systemRandom(_ count: Int) -> Data {
@@ -153,8 +204,8 @@ final class ApprovalCoordinator {
     // MARK: - One request
 
     /// Takes one waiter's request line. `finish` is called exactly once: with a decision only for
-    /// a verified reply to this request, otherwise with `nil`. The returned closure is for the
-    /// server's "the waiter went away" signal and must be called on the main queue.
+    /// a verified reply to this request or `decideLocally`, otherwise with `nil`. The returned
+    /// closure is for the server's "the waiter went away" signal and must be called on the main queue.
     func receive(_ line: Data, finish: @escaping (ReplyDecision?) -> Void) -> () -> Void {
         let waiter = Waiter(finish: finish)
         begin(line, waiter)
@@ -169,16 +220,50 @@ final class ApprovalCoordinator {
     /// Requests registered and not yet ended. For tests.
     var waitingCount: Int { waiters.count }
 
-    /// The policy runs off the main queue; `checked` carries on from the main queue. The waiter
-    /// is tracked in `checking` meanwhile, so leaving or `endAll` still concludes it, once.
+    /// Eligibility checks that have not returned or been abandoned. For tests.
+    var checkingCount: Int { checking.count }
+
+    /// Whether the presence poll for Codex requests on the phone channel is running. For tests.
+    var presencePolling: Bool { presenceTask != nil }
+
+    /// The requests the island may answer, oldest first.
+    var localRequests: [LocalRequest] { live.compactMap(\.local) }
+
+    /// Both channels see the waiter with the same id and deadline. The local channel decides
+    /// at once; the phone channel's policy runs off the main queue and `checked` carries on from
+    /// the main queue. The waiter is tracked in `checking` meanwhile, so leaving or an end still
+    /// concludes it, once.
     private func begin(_ line: Data, _ waiter: Waiter) {
-        guard let parsed = Self.parse(line), let link = notifications.approvalLink else {
-            return conclude(waiter, nil)
-        }
+        guard let parsed = Self.parse(line) else { return conclude(waiter, nil) }
+        waiter.facts = makeFacts(parsed)
+        live.append(waiter)
+        let local = offerLocally(parsed, waiter)
+        // The island's callback may already have answered it.
+        guard !waiter.done else { return }
+        let phone = offerToPhone(parsed, waiter)
+        if !local && !phone { conclude(waiter, nil) }
+    }
+
+    private func makeFacts(_ parsed: Parsed) -> Facts {
         let bucket = SoundAgent.bucket(parsed.agent)
+        let lifetime = parsed.timing.expiry
+        let matching = parsed.toolInput.map { $0.filter { $0.key != "description" } }
+        return Facts(
+            rid: Base64URL.encode(randomBytes(16)), agent: bucket, sessionID: parsed.sessionID,
+            agentID: parsed.agentID, tool: parsed.tool, digest: parsed.toolInput.flatMap { canonicalDigest($0) },
+            matchDigest: matching.flatMap { canonicalDigest($0) },
+            exp: Int(clock.now.timeIntervalSince1970) + lifetime, deadline: clock.uptime + TimeInterval(lifetime))
+    }
+
+    // MARK: - The phone channel
+
+    /// Whether the phone channel took the waiter, or has its check running.
+    private func offerToPhone(_ parsed: Parsed, _ waiter: Waiter) -> Bool {
+        guard let link = notifications.approvalLink else { return false }
+        let bucket = waiter.facts.agent
         guard checksInFlight < Self.maxChecks else {
             skipped(bucket, parsed, "busy")
-            return conclude(waiter, nil)
+            return false
         }
         let away = presence.isAway(threshold: TimeInterval(max(1, link.config.awayMinutes)) * 60)
         let request = ApprovalRequest(
@@ -200,6 +285,7 @@ final class ApprovalCoordinator {
                 }
             }
         }
+        return true
     }
 
     private func checked(_ result: Checked, _ pending: Pending) {
@@ -207,21 +293,27 @@ final class ApprovalCoordinator {
         // Concluded meanwhile (the waiter left, or the record changed): nothing is left to do.
         guard checking[ObjectIdentifier(waiter)] != nil, !waiter.done else { return }
         checking[ObjectIdentifier(waiter)] = nil
+        // The expiry timer is armed once, by whichever channel registered first. If it fired while
+        // the check ran (the island let go meanwhile), nothing would expire an entry added now.
+        guard clock.uptime < waiter.facts.deadline else {
+            if waiter.local == nil { log(.expired, rid: waiter.facts.rid, waiter: waiter) }
+            return phoneDeclined(waiter)
+        }
         let request = pending.parsed
         let bucket = pending.bucket
-        guard let link = notifications.approvalLink else { return conclude(waiter, nil) }
+        guard let link = notifications.approvalLink else { return phoneDeclined(waiter) }
         guard case .eligible(let category, let show) = result.verdict else {
             if case .no(let reason) = result.verdict { skipped(bucket, request, reason.rawValue) }
-            return conclude(waiter, nil)
+            return phoneDeclined(waiter)
         }
         if let refusal = limiter.admitApproval(session: request.sessionID) {
             skipped(bucket, request, refusal.rawValue, category: category)
-            return conclude(waiter, nil)
+            return phoneDeclined(waiter)
         }
         waiter.admitted = true
         guard let sealed = seal(request, bucket: bucket, category: category, show: show, place: result.place,
                                 link: link, waiter: waiter)
-        else { return conclude(waiter, nil) }
+        else { return phoneDeclined(waiter) }
         register(sealed, bucket: bucket, request: request, category: category, link: link, waiter: waiter)
     }
 
@@ -235,41 +327,40 @@ final class ApprovalCoordinator {
     private func seal(_ request: Parsed, bucket: String, category: ApprovalCategory, show: String, place: String,
                       link: ApprovalLink, waiter: Waiter) -> Sealed? {
         guard let input = request.toolInput, let digest = canonicalDigest(input) else { return nil }
-        let rid = Base64URL.encode(randomBytes(16))
-        let lifetime = DecisionWire.timing(agent: bucket).expiry
-        let exp = Int(clock.now.timeIntervalSince1970) + lifetime
-        let detail = RequestDetail(rid: rid, sid: request.sessionID, agent: SoundAgent.label(bucket),
+        let facts = waiter.facts!
+        let detail = RequestDetail(rid: facts.rid, sid: request.sessionID, agent: SoundAgent.label(bucket),
                                    title: String(title(request.sessionID).prefix(Self.maxTitle)), place: place,
-                                   tool: request.tool, cat: category.rawValue, show: show, digest: digest, exp: exp)
+                                   tool: request.tool, cat: category.rawValue, show: show, digest: digest, exp: facts.exp)
         guard let sealed = try? detail.sealed(keys: link.keys) else {
             skipped(bucket, request, IneligibleReason.tooLarge.rawValue, category: category)
             return nil
         }
-        let pending = PendingRequest(rid: rid, sid: request.sessionID, digest: digest, exp: exp, ct: sealed.ct,
-                                     deadline: clock.uptime + TimeInterval(lifetime))
-        return Sealed(rid: rid, box: sealed.box, pending: pending)
+        let pending = PendingRequest(rid: facts.rid, sid: request.sessionID, digest: digest, exp: facts.exp,
+                                     ct: sealed.ct, deadline: facts.deadline)
+        return Sealed(rid: facts.rid, box: sealed.box, pending: pending)
     }
 
-    /// Steps 7 to 9: the entry, its expiry timer, the reply stream, then the detail and the alert.
+    /// The entry, its expiry timer, the reply stream, then the detail and the alert.
     private func register(_ sealed: Sealed, bucket: String, request: Parsed, category: ApprovalCategory,
                           link: ApprovalLink, waiter: Waiter) {
         let info = ApprovalPending.Info(agent: bucket, tool: request.tool, category: category.rawValue)
-        guard table.insert(sealed.pending, info: info) else { return conclude(waiter, nil) }
-        waiter.rid = sealed.rid
+        // Another waiter may hold this id without a table entry (a local-only one).
+        guard waiters[sealed.rid] == nil || waiters[sealed.rid] === waiter,
+              table.insert(sealed.pending, info: info) else { return phoneDeclined(waiter) }
+        waiter.phone = true
         waiter.started = clock.uptime
-        waiters[sealed.rid] = waiter
+        track(waiter)
         lingerTask?.cancel()
-        let deadline = sealed.pending.deadline
-        waiter.timer = Task { [weak self] in await self?.expiryTimer(deadline) }
         ensureStream(link)
         if streamOpen {
             publishRequest(rid: sealed.rid, box: sealed.box)
         } else {
             awaitingOpen[sealed.rid] = sealed.box
         }
+        if bucket == "codex" { ensurePresencePoll() }
     }
 
-    /// Steps 9 to 11. Each step checks that the request is still waiting.
+    /// The detail, then the alert, then the audit entry. Each step checks that the request is still waiting.
     private func publishRequest(rid: String, box: String) {
         Task { [weak self] in await self?.publishDetailAndAlert(rid: rid, box: box) }
     }
@@ -288,16 +379,122 @@ final class ApprovalCoordinator {
         log(.approvalRequested, rid: rid)
     }
 
-    /// A publish failed: the request has no answer.
+    /// A publish failed: the phone has no request to answer.
     private func fail(_ rid: String) {
         guard table.isWaiting(rid) else { return }
         log(.relayError, rid: rid, reason: "publish_failed")
-        end(rid, nil)
+        declinePhone(rid)
+    }
+
+    // MARK: - The local channel
+
+    /// Whether the local channel took the waiter.
+    private func offerLocally(_ parsed: Parsed, _ waiter: Waiter) -> Bool {
+        let facts = waiter.facts!
+        guard local(facts.agent) else { return false }
+        let waitingInSession = live.filter {
+            $0.local != nil && $0.facts.agent == facts.agent && $0.facts.sessionID == facts.sessionID
+        }.count
+        if let reason = LocalApprovalRules.refusal(
+            tool: facts.tool, sessionKnown: sessionKnown(facts.agent, facts.sessionID),
+            waitingInSession: waitingInSession) {
+            audit(.init(.approvalSkipped, agent: facts.agent, sid: String(facts.sessionID.prefix(8)),
+                        rid: facts.rid, tool: facts.tool, reason: reason))
+            return false
+        }
+        guard waiters[facts.rid] == nil, table.request(facts.rid) == nil else { return false }
+        waiter.local = LocalRequest(
+            id: facts.rid, agent: facts.agent, sessionID: facts.sessionID, agentID: facts.agentID,
+            tool: facts.tool, cwd: parsed.cwd,
+            detail: ApprovalDetail.render(tool: parsed.tool, input: parsed.toolInput, cwd: parsed.cwd,
+                                          oversize: parsed.oversize),
+            offeredAt: clock.uptime)
+        track(waiter)
+        log(.localOffered, rid: facts.rid, waiter: waiter)
+        onLocalChange(localRequests)
+        return true
+    }
+
+    /// The island's answer for a request in the local list. False, and nothing finishes, when the
+    /// id is not in the list or the request cannot be allowed (it was not shown whole).
+    @discardableResult
+    func decideLocally(_ id: String, _ decision: ReplyDecision) -> Bool {
+        guard let waiter = waiters[id], !waiter.done, let request = waiter.local else { return false }
+        if decision == .allow && !request.canAllow { return false }
+        log(.localDecision, rid: id, waiter: waiter, decision: decision.rawValue,
+            ms: Int((clock.uptime - request.offeredAt) * 1000))
+        conclude(waiter, decision)
+        onLocalDecision(request, decision)
+        return true
+    }
+
+    /// The user went to the terminal: every waiting request of that session, for either agent,
+    /// goes back to the agent's own prompt with no decision.
+    func handBack(sessionID: String) {
+        for waiter in live where waiter.facts.sessionID == sessionID { endUnanswered(waiter, "handed_back") }
+    }
+
+    /// Call after the switch for either agent may have changed. Reads it again, audits a change,
+    /// closes the local channel for an agent that is now off and re-decides whether to listen.
+    func localSettingChanged() {
+        for agent in Self.agents {
+            let now = local(agent)
+            guard now != lastLocal[agent] else { continue }
+            lastLocal[agent] = now
+            audit(.init(now ? .localOn : .localOff, agent: agent))
+            if !now { closeLocal(agent: agent) }
+        }
+        updateListening()
+    }
+
+    /// Closes only the local channel of that agent's waiters; the phone channel keeps any it holds.
+    private func closeLocal(agent: String) {
+        var changed = false
+        for waiter in live where waiter.local != nil && waiter.facts.agent == agent {
+            log(.localAnswer, rid: waiter.facts.rid, waiter: waiter, reason: "switched_off")
+            waiter.local = nil
+            changed = true
+            if !holdsPhone(waiter) { conclude(waiter, nil) }
+        }
+        if changed { onLocalChange(localRequests) }
+    }
+
+    // MARK: - End conditions
+
+    /// A session event the fast path forwarded. It ends the waiting requests the event shows were
+    /// answered or abandoned, for both channels. A wrong match is safe either way: ending a
+    /// request that is still open only removes its card, and the terminal prompt is still there.
+    func sessionMoved(agent: String, sessionID: String, agentID: String?, event: String, tool: String?,
+                      input: [String: Any]?) {
+        let bucket = SoundAgent.bucket(agent)
+        let session = live.filter { $0.facts.agent == bucket && $0.facts.sessionID == sessionID }
+        switch event {
+        case "PostToolUse", "PostToolUseFailure":
+            guard let tool else { return }
+            let same = session.filter { $0.facts.agentID == agentID && $0.facts.tool == tool }
+            let wanted = input.flatMap { canonicalDigest($0.filter { $0.key != "description" }) }
+            let hit = wanted.flatMap { wanted in same.first { $0.facts.matchDigest == wanted } } ?? same.first
+            if let hit { endUnanswered(hit, "session_moved") }
+        case "Stop", "StopFailure", "Interrupt", "UserPromptSubmit", "SessionEnd":
+            for waiter in session { endUnanswered(waiter, "session_moved") }
+        case "SubagentStop":
+            guard let agentID else { return }
+            for waiter in session where waiter.facts.agentID == agentID { endUnanswered(waiter, "session_moved") }
+        default:
+            return
+        }
+    }
+
+    /// A waiter ends with no decision and the reason is written first, while its facts are known.
+    private func endUnanswered(_ waiter: Waiter, _ reason: String) {
+        guard !waiter.done else { return }
+        log(.localAnswer, rid: waiter.facts.rid, waiter: waiter, reason: reason)
+        conclude(waiter, nil)
     }
 
     // MARK: - Ends
 
-    /// Ends one waiting request. The only route to a waiter's `finish`.
+    /// Ends one waiting request, on both channels. Every end of the waiter itself goes through here.
     private func end(_ rid: String, _ decision: ReplyDecision?) {
         table.cancel(rid)
         awaitingOpen[rid] = nil
@@ -305,23 +502,75 @@ final class ApprovalCoordinator {
         conclude(waiter, decision)
     }
 
+    /// The only route to a waiter's `finish`.
     private func conclude(_ waiter: Waiter, _ decision: ReplyDecision?) {
         guard !waiter.done else { return }
         waiter.done = true
         waiter.timer?.cancel()
         waiter.timer = nil
-        if waiter.admitted { limiter.finishApproval() }
-        checking[ObjectIdentifier(waiter)] = nil
-        if let rid = waiter.rid { waiters[rid] = nil }
+        let wasLocal = waiter.local != nil
+        closePhone(waiter)
+        waiter.local = nil
+        live.removeAll { $0 === waiter }
+        if let rid = waiter.rid, waiters[rid] === waiter { waiters[rid] = nil }
         waiter.finish(decision)
+        if wasLocal { onLocalChange(localRequests) }
         settleIdle()
+    }
+
+    private func holdsPhone(_ waiter: Waiter) -> Bool {
+        waiter.phone || checking[ObjectIdentifier(waiter)] != nil
+    }
+
+    /// Closes the phone channel of one waiter. Its entry is consumed at once, so a signed reply
+    /// that arrives later is late and decides nothing, even while the island still holds the waiter.
+    private func closePhone(_ waiter: Waiter) {
+        checking[ObjectIdentifier(waiter)] = nil
+        if waiter.phone {
+            table.cancel(waiter.facts.rid)
+            awaitingOpen[waiter.facts.rid] = nil
+        }
+        waiter.phone = false
+        if waiter.admitted {
+            waiter.admitted = false
+            limiter.finishApproval()
+        }
+    }
+
+    /// The phone channel is done with the waiter and gave no decision. The waiter ends unless the
+    /// island holds it.
+    private func phoneDeclined(_ waiter: Waiter) {
+        closePhone(waiter)
+        if waiter.local == nil {
+            conclude(waiter, nil)
+        } else {
+            settleIdle()
+        }
+    }
+
+    private func declinePhone(_ rid: String) {
+        guard let waiter = waiters[rid] else {
+            table.cancel(rid)
+            awaitingOpen[rid] = nil
+            return
+        }
+        phoneDeclined(waiter)
+    }
+
+    /// Puts a registered waiter in `waiters` and starts its one expiry timer.
+    private func track(_ waiter: Waiter) {
+        waiter.rid = waiter.facts.rid
+        waiters[waiter.facts.rid] = waiter
+        guard waiter.timer == nil else { return }
+        let deadline = waiter.facts.deadline
+        waiter.timer = Task { [weak self] in await self?.expiryTimer(deadline) }
     }
 
     private func waiterGone(_ waiter: Waiter) {
         guard !waiter.done else { return }
         // Still being checked: nothing was published yet, so it just ends, and the check's result is dropped.
         guard let rid = waiter.rid else { return conclude(waiter, nil) }
-        log(.localAnswer, rid: rid)
+        log(.localAnswer, rid: rid, waiter: waiter, reason: "waiter_gone")
         end(rid, nil)
     }
 
@@ -335,18 +584,55 @@ final class ApprovalCoordinator {
             log(.expired, rid: rid)
             end(rid, nil)
         }
+        // A waiter only the island holds has no table entry to expire.
+        for waiter in live where waiter.local != nil && clock.uptime >= waiter.facts.deadline {
+            log(.expired, rid: waiter.facts.rid, waiter: waiter)
+            conclude(waiter, nil)
+        }
     }
 
-    /// Every waiting request ends unanswered, the stream closes and the table empties.
-    private func endAll() {
-        for rid in table.cancelAll() { end(rid, nil) }
-        for waiter in Array(waiters.values) + Array(checking.values) { conclude(waiter, nil) }
+    /// The phone channel of every waiter closes and the stream and table go. A waiter the island
+    /// holds stays.
+    private func endPhone() {
+        for waiter in live where holdsPhone(waiter) { phoneDeclined(waiter) }
         table.removeAll()
         awaitingOpen.removeAll()
         closeStream()
     }
 
-    // MARK: - The reply stream (steps 8, 13, 14)
+    // MARK: - Presence
+
+    private var hasCodexOnPhone: Bool { live.contains { $0.facts.agent == "codex" && $0.phone } }
+
+    /// `PresenceSource` only answers `isAway`, so the coordinator asks again while a Codex request
+    /// is on the phone. Codex hides its own prompt while a hook waits, so a user back at the Mac
+    /// would otherwise watch a prompt that is not there.
+    private func ensurePresencePoll() {
+        guard presenceTask == nil, hasCodexOnPhone, let link = notifications.approvalLink else { return }
+        lastAway = isAway(link)
+        presenceTask = Task { [weak self] in await self?.pollPresence() }
+    }
+
+    private func isAway(_ link: ApprovalLink) -> Bool {
+        presence.isAway(threshold: TimeInterval(max(1, link.config.awayMinutes)) * 60)
+    }
+
+    private func pollPresence() async {
+        while hasCodexOnPhone {
+            guard await sleepUntil(clock.uptime + Self.presencePoll) else { break }
+            guard hasCodexOnPhone, let link = notifications.approvalLink else { break }
+            let away = isAway(link)
+            defer { lastAway = away }
+            guard lastAway, !away else { continue }
+            for waiter in live where waiter.facts.agent == "codex" && waiter.phone {
+                log(.localAnswer, rid: waiter.facts.rid, waiter: waiter, reason: "returned")
+                phoneDeclined(waiter)
+            }
+        }
+        presenceTask = nil
+    }
+
+    // MARK: - The reply stream
 
     private func ensureStream(_ link: ApprovalLink) {
         guard streamTask == nil else { return }
@@ -373,13 +659,13 @@ final class ApprovalCoordinator {
         guard await sleepUntil(deadline) else { return }
         guard streamGeneration == generation, !streamOpen else { return }
         for rid in table.waitingRids { log(.relayError, rid: rid, reason: "stream_not_open") }
-        endAll()
+        endPhone()
     }
 
     private func streamFinished(_ generation: UUID) {
         guard streamGeneration == generation else { return }
         for rid in table.waitingRids { log(.relayError, rid: rid, reason: "stream_ended") }
-        endAll()
+        endPhone()
     }
 
     private func closeStream() {
@@ -417,7 +703,7 @@ final class ApprovalCoordinator {
     private func flood() {
         log(.flood)
         limiter.blockApprovals(for: Self.floodBlock)
-        endAll()
+        endPhone()
     }
 
     private func apply(_ outcome: ApprovalPending.Outcome) {
@@ -432,7 +718,7 @@ final class ApprovalCoordinator {
             log(.replyRejected, rid: rid, reason: reason.rawValue)
         case .struckOut(let rid):
             log(.replyRejected, rid: rid, reason: RejectReason.badSig.rawValue)
-            end(rid, nil)
+            declinePhone(rid)
             acknowledge(rid, .rejected)
         case .late(let rid, let reason, let endedNow, let acknowledge):
             log(.replyRejected, rid: rid, reason: reason.rawValue)
@@ -480,15 +766,23 @@ final class ApprovalCoordinator {
     private func linkChanged() {
         let link = notifications.approvalLink
         let isArmed = link.map { Self.armed($0.config) } ?? false
-        if link == nil || link?.config != lastConfig { endAll() }
+        if link == nil || link?.config != lastConfig { endPhone() }
         lastConfig = link?.config
-        guard isArmed != armed else { return }
         armed = isArmed
-        setListening(isArmed)
+        updateListening()
+    }
+
+    /// The socket listens while phone approval is armed or local approval is on for any agent, so a
+    /// default install never listens.
+    private func updateListening() {
+        let want = armed || Self.agents.contains { local($0) }
+        guard want != listening else { return }
+        listening = want
+        setListening(want)
     }
 
     private static func armed(_ config: RelayConfig) -> Bool {
-        ["claude", "codex"].contains { config.approvalEnabled(bucket: $0) }
+        agents.contains { config.approvalEnabled(bucket: $0) }
     }
 
     // MARK: - Helpers
@@ -507,13 +801,19 @@ final class ApprovalCoordinator {
     }
 
     /// An audit line for a request in the table: ids and labels only, never what it asked.
-    private func log(_ event: RelayAuditEvent, rid: String? = nil, decision: String? = nil,
+    /// A request that only the island holds has no table entry, so its own facts stand in.
+    private func log(_ event: RelayAuditEvent, rid: String? = nil, waiter: Waiter? = nil, decision: String? = nil,
                      reason: String? = nil, ms: Int? = nil) {
-        guard let rid, let request = table.request(rid), let info = table.info(rid) else {
+        if let rid, let request = table.request(rid), let info = table.info(rid) {
+            return audit(.init(event, agent: info.agent, sid: String(request.sid.prefix(8)), rid: rid, tool: info.tool,
+                               cat: info.category, digest: String(request.digest.prefix(8)), decision: decision,
+                               reason: reason, ms: ms))
+        }
+        guard let facts = (waiter ?? rid.flatMap { waiters[$0] })?.facts else {
             return audit(.init(event, rid: rid, decision: decision, reason: reason, ms: ms))
         }
-        audit(.init(event, agent: info.agent, sid: String(request.sid.prefix(8)), rid: rid, tool: info.tool,
-                    cat: info.category, digest: String(request.digest.prefix(8)), decision: decision,
+        audit(.init(event, agent: facts.agent, sid: String(facts.sessionID.prefix(8)), rid: facts.rid,
+                    tool: facts.tool, digest: facts.digest.map { String($0.prefix(8)) }, decision: decision,
                     reason: reason, ms: ms))
     }
 
@@ -523,16 +823,17 @@ final class ApprovalCoordinator {
         guard line.count <= maxLine,
               let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               integer(object["v"]) == 1,
-              let agent = object["agent"] as? String, agent == "claude" || agent == "codex",
+              let agent = object["agent"] as? String, let timing = DecisionWire.timing(for: AgentID(rawValue: agent)),
               let event = object["event"] as? [String: Any],
               let sid = event["session_id"] as? String, validSessionID(sid),
               let cwd = event["cwd"] as? String, !cwd.isEmpty,
               let mode = event["permission_mode"] as? String, !mode.isEmpty,
               let tool = event["tool_name"] as? String, !tool.isEmpty else { return nil }
+        let agentID = (event["agent_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let oversize = boolean(event["oversize"]) == true
         let input = event["tool_input"] as? [String: Any]
         guard oversize || input != nil else { return nil }
-        return Parsed(agent: agent, sessionID: sid, cwd: cwd, mode: mode, tool: tool,
+        return Parsed(agent: agent, timing: timing, sessionID: sid, agentID: agentID, cwd: cwd, mode: mode, tool: tool,
                       toolInput: oversize ? nil : input, oversize: oversize)
     }
 

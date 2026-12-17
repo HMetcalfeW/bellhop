@@ -1,10 +1,10 @@
 import AppKit
 import Foundation
 
-// The smart text service (docs/plans/bellhop-smart-titles.md sections 6 and 10): it watches live
-// session events, decides when a title, a question summary or a finished-turn summary is worth a
-// request, runs the request through the chosen provider under the limits, and writes the result
-// back to the store. It owns the cache, the daily counter, the breaker and the hard stops.
+// The smart text service: it watches live session events, decides when a title, a question
+// summary or a finished-turn summary is worth a request, runs the request through the chosen
+// provider under the limits, and writes the result back to the store. It owns the cache, the
+// daily counter, the breaker and the hard stops.
 //
 // Nothing here reads the clock, the Keychain or the network directly: the clock, the secret store,
 // the transport, the classifier factory, the clipboard and the delayed call are all injected, so a
@@ -83,7 +83,7 @@ struct SmartTitleFile: Codable, Equatable {
 
 @MainActor
 final class SmartTextService {
-    // MARK: Limits (plan section 6.4 and 6.2)
+    // MARK: Limits
 
     static let maxConcurrent = 2
     static let maxWaiting = 8

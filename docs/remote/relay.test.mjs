@@ -1,5 +1,6 @@
 // Run with: node --test docs/remote/
-// Vectors are section 6.1 of docs/plans/bellhop-phone-relay.md, shared with the Swift suite.
+// Vectors are the table in docs/remote/PROTOCOL.md, shared with the Swift suite (`RelayVectors` in
+// Tests/BellhopTests/RelayCryptoTests.swift).
 // Test input only: S is the bytes 00 01 02 ... 1f. Nothing here touches the network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -72,7 +73,7 @@ const replyFields = (over = {}) => ({
 
 const derived = await deriveAll(S);
 
-// ---------- 6.1 vectors ----------
+// ---------- vectors ----------
 
 test("vector: pid and the three topics", () => {
   assert.equal(derived.pid, V.pid);
@@ -552,7 +553,7 @@ test("parseRequest accepts a complete request and rejects the rest", () => {
   assert.throws(() => parseRequest("not json"));
 });
 
-// ---------- data topic wire format (3.4) ----------
+// ---------- data topic wire format ----------
 
 test("sortData takes a request only as the bare box; a wrapper is ignored", async () => {
   const req = {

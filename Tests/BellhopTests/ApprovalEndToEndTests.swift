@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// The hook end to end (docs/plans/bellhop-phone-relay.md). The real `bellhop-hook await`
+// The hook end to end. The real `bellhop-hook await`
 // runs against a real `DecisionServer` built by the function the app uses (`makeApprovalPath`),
 // driven by the approval fixtures: a fake relay transport and a fake phone. The hook's own peer checks
 // all run for real (audit token, executable path, sole-holder scan), with `BELLHOP_APP_PATH`
@@ -18,7 +18,7 @@ import Testing
 private let allowOutput =
     #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"# + "\n"
 private let denyOutput =
-    #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}"#
+    #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied in Bellhop"}}}"#
     + "\n"
 
 /// `bellhop-hook`, built by SwiftPM beside the test bundle (`swift test` builds every product).
