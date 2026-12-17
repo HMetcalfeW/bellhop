@@ -4,6 +4,9 @@ import BellhopSupport
 enum TaskLauncher {
     typealias Deliver = (String, @escaping (Int32, String) -> Void) -> Void
 
+    /// How long after "started" a CLI that exits is still counted as a failed launch.
+    static let settle: TimeInterval = 1
+
     static var directory: URL { Paths.support.appendingPathComponent("launch", isDirectory: true) }
 
     static func command(hook: URL, id: UUID) -> String {
@@ -11,13 +14,14 @@ enum TaskLauncher {
     }
 
     static func start(_ spec: TaskLaunch, completion: @escaping (String?) -> Void) {
-        start(spec, hook: Paths.hookBinary, directory: directory, timeout: 15, deliver: openTerminal,
+        start(spec, hook: Paths.hookBinary, directory: directory, timeout: 15, settle: settle, deliver: openTerminal,
               completion: completion)
     }
 
-    /// `now` is the clock the timeout runs on, so a test moves it by hand instead of waiting.
+    /// `now` is the clock the timeout and the settle window run on, so a test moves it by hand instead of waiting.
     static func start(_ spec: TaskLaunch, hook: URL, directory: URL, timeout: TimeInterval,
-                      now: @escaping () -> Date = Date.init, deliver: Deliver, completion: @escaping (String?) -> Void) {
+                      settle: TimeInterval = TaskLauncher.settle, now: @escaping () -> Date = Date.init,
+                      deliver: Deliver, completion: @escaping (String?) -> Void) {
         guard FileManager.default.isExecutableFile(atPath: hook.path) else {
             completion("The Bellhop launcher is missing. Reinstall Bellhop and try again.")
             return
@@ -30,7 +34,8 @@ enum TaskLauncher {
             return
         }
         let launch = PendingLaunch(id: id, directory: directory, harness: spec.harness,
-                                   deadline: now().addingTimeInterval(timeout), now: now, completion: completion)
+                                   deadline: now().addingTimeInterval(timeout), settle: settle, now: now,
+                                   completion: completion)
         deliver(command(hook: hook, id: id)) { [weak launch] status, output in
             launch?.terminalFinished(status, output)
         }
@@ -48,15 +53,19 @@ enum TaskLauncher {
         let directory: URL
         let harness: TaskHarness
         let deadline: Date
+        let settle: TimeInterval
         let now: () -> Date
         var completion: ((String?) -> Void)?
+        /// Set when "started" arrives: until then the CLI may still exit, and that is a failed launch.
+        var settleEnd: Date?
 
-        init(id: UUID, directory: URL, harness: TaskHarness, deadline: Date, now: @escaping () -> Date,
-             completion: @escaping (String?) -> Void) {
+        init(id: UUID, directory: URL, harness: TaskHarness, deadline: Date, settle: TimeInterval,
+             now: @escaping () -> Date, completion: @escaping (String?) -> Void) {
             self.id = id
             self.directory = directory
             self.harness = harness
             self.deadline = deadline
+            self.settle = settle
             self.now = now
             self.completion = completion
         }
@@ -71,12 +80,26 @@ enum TaskLauncher {
 
         func poll() {
             guard completion != nil else { return }
-            if let receipt = TaskLaunch.takeReceipt(for: id, in: directory) {
-                finish(message(for: receipt))
+            if settleEnd == nil, let receipt = TaskLaunch.takeReceipt(for: id, in: directory) {
+                guard receipt == .started else { return finish(message(for: receipt)) }
+                settleEnd = now().addingTimeInterval(settle)
+            }
+            if let settleEnd {
+                if TaskLaunch.takeExit(for: id, in: directory) != nil {
+                    finish("\(harness.name) exited right away. Check Terminal.")
+                } else if now() >= settleEnd {
+                    finish(nil)
+                } else {
+                    let wait = min(0.1, max(0, settleEnd.timeIntervalSince(now())))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + wait) { self.poll() }
+                }
             } else if now() >= deadline {
                 let revoked = TaskLaunch.revoke(id, in: directory)
                 if let receipt = TaskLaunch.takeReceipt(for: id, in: directory) {
-                    finish(message(for: receipt))
+                    // "started" that lands as the timeout ends still gets its settle window.
+                    guard receipt == .started else { return finish(message(for: receipt)) }
+                    settleEnd = now().addingTimeInterval(settle)
+                    poll()
                 } else {
                     finish(revoked ? "Terminal didn’t start the launcher in time. Try again."
                            : "Couldn’t confirm \(harness.name) started. Check Terminal before trying again.")

@@ -14,7 +14,7 @@ import SwiftUI
 // The settings root's category tiles and a real product's own icon are the other places hue appears.
 //
 // Every colour, level and fill lives here. No other file but Snapshot contains a hex literal or a
-// white opacity (the plan's gate G4).
+// white opacity.
 
 extension Color {
     init(hex: String) {
@@ -88,8 +88,8 @@ enum Theme {
     /// field, the segmented track, the header discs, a button on black and the fallback icon tile.
     static let fillRaisedHex = "1C1C1E"
     static let fillRaised = Color(hex: fillRaisedHex)
-    /// The overview strip's viewport. The slider track, the switch and the segment moved to
-    /// `fillControl`: `#2C2C2E` disappears on a group.
+    /// The overview strip's viewport. Controls on a group use `fillControl` instead, because
+    /// `#2C2C2E` disappears on a group.
     static let fillStrong = Color(hex: "2C2C2E")
     /// The clip window over the waveform.
     static let fillWindow = Color.white.opacity(0.10)
@@ -115,11 +115,15 @@ enum Theme {
     /// never decoration, except here.
     static let tileSoundsHex = "FF2D55"   // systemPink
     static let tilePhoneHex = "40C8E0"    // systemTeal (dark)
+    static let tileAgentsHex = "A2845E"   // systemBrown (light): no other tile's hue and no state's, 3.5:1 under white
     static let tileHooksHex = "5E5CE6"    // systemIndigo: Apple's link blue is the island's working colour
+    static let tileSmartHex = "BF5AF2"    // systemPurple: Smart Titles; not a state dot's hue
     static let tileNeutralHex = "8E8E93"  // systemGray: General and About
     static let tileSounds = Color(hex: tileSoundsHex)
     static let tilePhone = Color(hex: tilePhoneHex)
+    static let tileAgents = Color(hex: tileAgentsHex)
     static let tileHooks = Color(hex: tileHooksHex)
+    static let tileSmart = Color(hex: tileSmartHex)
     static let tileNeutral = Color(hex: tileNeutralHex)
 
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {

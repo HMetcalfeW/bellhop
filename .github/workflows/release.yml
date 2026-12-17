@@ -2,7 +2,7 @@ name: Release
 
 # Pushing a vX.Y.Z tag builds, signs, notarizes and publishes Bellhop. The job waits for an
 # approval on the protected `release` environment, so nothing signs without the owner's click.
-# Setup and per-release steps: docs/releasing.md.
+# Setup and per-release steps: CONTRIBUTING.md#releasing-maintainers.
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
@@ -18,7 +18,7 @@ jobs:
   # A tag push runs the workflow file from the tagged commit, so this job is the first thing that
   # looks at the tag. It has no environment and no secrets: the approval prompt for `release`
   # only appears once it passes. A tag ruleset is what keeps tags off unreviewed commits
-  # (docs/releasing.md).
+  # (CONTRIBUTING.md#releasing-maintainers).
   guard:
     name: Check the tag
     runs-on: ubuntu-latest

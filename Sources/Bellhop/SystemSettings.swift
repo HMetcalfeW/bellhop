@@ -2,7 +2,7 @@ import Carbon.HIToolbox
 import Foundation
 
 // The state and the words behind the settings menu's Hooks, General and About pages and the root's
-// four rows. Pure values and functions: nothing here reads a file, runs a command or draws.
+// rows. Pure values and functions: nothing here reads a file, runs a command or draws.
 
 // MARK: - Agents and their hook status
 
@@ -170,13 +170,13 @@ enum HookStatusLevel: Equatable {
     case secondary, tertiary
 }
 
-/// The colour of a root row's tile (8.1). The values live in the theme; this names which.
+/// The colour of a root row's tile. The values live in the theme; this names which.
 enum SettingsTileKind: Equatable {
-    case sounds, phone, hooks, neutral
+    case sounds, phone, agents, hooks, smart, neutral
 }
 
 enum RootRowKind: Equatable, CaseIterable {
-    case sounds, phone, hooks, general, about
+    case sounds, phone, agents, hooks, smart, general, about
 }
 
 struct RootRow: Equatable {
@@ -194,7 +194,7 @@ struct HooksSummary: Equatable {
     var dot: StatusDot?
 }
 
-/// One agent's row on the Hooks page (8.5's table).
+/// One agent's row on the Hooks page.
 struct HookRowModel: Equatable {
     var status: String
     var dot: StatusDot?
@@ -207,7 +207,7 @@ struct HookRowModel: Equatable {
     var offersUpdate = false
 }
 
-/// The confirm line shown before a switch is turned off (8.5).
+/// The confirm line shown before a switch is turned off.
 struct TurnOffPrompt: Equatable {
     var question: String
     var consequence: String
@@ -236,14 +236,20 @@ enum SystemRows {
 
     // MARK: Root
 
-    static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up") -> [RootRow] {
+    static func rootRows(_ state: SystemSettingsState, phoneValue: String = "Set up",
+                         agentsValue: String = "",
+                         smart: SmartLine = SmartLine("Off")) -> [RootRow] {
         let hooks = hooksSummary(state)
         return [
             RootRow(kind: .sounds, title: "Sounds", symbol: "speaker.wave.2.fill", tile: .sounds,
                     value: state.soundsOn ? "On" : "Off", dot: nil),
             RootRow(kind: .phone, title: "Phone", symbol: "iphone", tile: .phone, value: phoneValue, dot: nil),
+            RootRow(kind: .agents, title: "Agents", symbol: "slider.horizontal.3", tile: .agents,
+                    value: agentsValue.isEmpty ? nil : agentsValue, dot: agentsValue.isEmpty ? nil : .amber),
             RootRow(kind: .hooks, title: "Hooks", symbol: "link", tile: .hooks,
                     value: hooks.text, dot: hooks.dot),
+            RootRow(kind: .smart, title: "Smart Titles", symbol: "textformat", tile: .smart,
+                    value: smart.text, dot: smartDot(smart.tone)),
             RootRow(kind: .general, title: "General", symbol: "gearshape.fill", tile: .neutral,
                     value: nil, dot: nil),
             RootRow(kind: .about, title: "About", symbol: "info", tile: .neutral,
@@ -251,7 +257,16 @@ enum SystemRows {
         ]
     }
 
-    /// 8.1's table, first match wins. `trustUnknown` counts as installed and fine here.
+    /// Smart Titles' value: an amber dot for what needs the user, a red one for what stopped.
+    static func smartDot(_ tone: SmartTone) -> StatusDot? {
+        switch tone {
+        case .neutral: nil
+        case .warning: .amber
+        case .error: .red
+        }
+    }
+
+    /// First match wins. `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
         if state.claude == .unknown || state.codex == .unknown {
             return HooksSummary(text: "Checking…", dot: nil)
@@ -299,7 +314,7 @@ enum SystemRows {
 
     // MARK: Hooks page
 
-    /// 8.5's table. A running command wins over the status it will replace.
+    /// A running command wins over the status it will replace.
     static func hookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
         if let command = state.command(for: agent) {
             return HookRowModel(status: command.statusText, dot: nil, level: .tertiary,

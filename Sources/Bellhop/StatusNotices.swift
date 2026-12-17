@@ -156,9 +156,6 @@ struct UpdateWatch {
     /// Reads the bundle on disk. Tests replace it; nil means it is gone or unreadable.
     let readDisk: () -> BundleVersion?
 
-    /// Whether the app on disk differs from this process. A bundle that is gone shows nothing.
-    func needsRestart() -> Bool { notice() != nil }
-
     /// The notice for what is on disk: none when it is the same or gone, "was updated" when it is
     /// newer, and "a different version" for a downgrade or anything that cannot be ordered.
     func notice() -> StatusNotice? {

@@ -65,6 +65,31 @@ func makeApprovalPath(
     return ApprovalPath(server: server, coordinator: coordinator)
 }
 
+extension NewTaskSources {
+    /// Runs the hook binary for `codex-models`. Stdout only: the helper prints a note on stderr when
+    /// the account's list did not answer, and that note must not land in front of the JSON.
+    static let hookRunner: CodexModelCatalog.Runner = { executable, args, completion in
+        Run.detached(executable, args, discardStderr: true, completion: completion)
+    }
+
+    /// What the running app gives the New Task form: Claude's settings files, the hook binary's
+    /// `codex-models`, and the remembered choice in Bellhop's support folder. Only `BELLHOP_HOME` is
+    /// read from the environment.
+    static func live() -> NewTaskSources {
+        let override = ProcessInfo.processInfo.environment["BELLHOP_HOME"] ?? ""
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return NewTaskSources(
+            claudeSettings: { folder in
+                ClaudeModelSettings.read(ClaudeModelCatalog.settingsFiles(
+                    folder: folder, environment: ["BELLHOP_HOME": override], home: home))
+            },
+            // The child inherits the environment: bellhop-hook builds its own allow-listed one for Codex
+            // and needs PATH and CODEX_HOME to find it.
+            codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
+            memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")))
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
     let history = HistoryStore()
@@ -74,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var island: IslandController?
     private var hotKey: HotKey?
     private var pullRequests: PullRequestWatcher?
+    private var smartText: SmartTextService?
     private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -104,8 +130,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Bound before anything else, as it always was; a failure is said in the island once it exists.
         let socketFailure = EventSocket.bind(server.start, replaying: store)
 
+        let smartText = makeSmartText()
+        self.smartText = smartText
         history.start()
+        history.hide(whileRunningIn: store)
         store.onRemove = { [weak self] id in
+            self?.smartText?.sessionEnded(id)
             self?.history.refresh(touched: id)
             self?.island?.sessionRemoved(id)
         }
@@ -125,6 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let island = IslandController(store: store, history: history, taskUsage: usage,
                                       phoneNotifications: phoneNotifications)
+        island.harnessStore = .live()
+        island.smartText = smartText
         let pullRequests = PullRequestWatcher(store: store)
         pullRequests.enabled = Prefs.showPullRequests
         island.pullRequests = pullRequests
@@ -141,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.hotKey = hotKey
 
+        island.newTaskModel.use(.live())
         island.show()
         self.island = island
 
@@ -157,6 +190,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.startHousekeeping()
     }
 
+    /// Smart titles and summaries: Off until the user picks a provider in Settings. Its key is Bellhop's own
+    /// Keychain item, pasted by the user; the only calls are `POST /v1/messages` and `GET /v1/models`, and
+    /// only while the Claude API source is on.
+    @MainActor private func makeSmartText() -> SmartTextService {
+        let service = SmartTextService(
+            store: store, prefs: SmartPrefs(defaults: .standard),
+            secrets: KeychainSecretStore(service: "dev.bellhop.app.smart", account: "anthropic-api-key"),
+            http: LiveSmartHTTP(), cacheURL: Paths.support.appendingPathComponent("smart-titles.json"),
+            clock: Date.init,
+            schedule: { seconds, work in
+                DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { MainActor.assumeIsolated { work() } }
+            })
+        service.restoreTitles()
+        store.onLiveEvent = { [weak service] session, event in
+            MainActor.assumeIsolated { service?.sessionEvent(session, event) }
+        }
+        history.titleOverride = { [weak service] id in
+            MainActor.assumeIsolated { service?.cachedTitle(for: id) }
+        }
+        service.onCleared = { [weak history] in history?.refresh() }
+        return service
+    }
+
     /// Finder, Spotlight or `open -a Bellhop` while Bellhop is running: show the island.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         island?.reopened()
@@ -171,5 +227,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         approval?.server.stop()
+    }
+}
+
+extension HarnessSettingsStore {
+    /// The app's runner: `bellhop-hook harness-config read` runs detached, with a 25 s timeout, and its stderr
+    /// never reaches the output the store decodes. The reader accepts a snapshot of at most 1 MB, so more output
+    /// than that ends as `Run.outputTooLarge` at the source and is never held in memory. The child inherits
+    /// the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude and Codex
+    /// through HOME, PATH and CODEX_HOME, and reads nothing else from it.
+    static let liveRunner: Runner = { executable, args, completion in
+        Run.detached(executable, args, timeout: 25, discardStderr: true,
+                     outputLimit: HarnessContract.maxSnapshotBytes, completion: completion)
+    }
+
+    /// The app's store. A hook that is missing, too old to know the subcommand or slow ends as a failed
+    /// read, which the Agents page shows with Try Again; nothing here can crash.
+    static func live(binary: String = Paths.hookBinary.path) -> HarnessSettingsStore {
+        HarnessSettingsStore(binary: binary, runner: liveRunner)
     }
 }

@@ -303,9 +303,9 @@ struct NtfyTransportTests {
     @Test func streamKeepsALineOfExactlyTheCap() async throws {
         let prefix = #"{"event":"message","message":""#
         let suffix = #""}"#
-        let padding = NtfyTransport.maxLineBytes - prefix.utf8.count - suffix.utf8.count
+        let padding = NtfyLine.maxLine - prefix.utf8.count - suffix.utf8.count
         let exact = prefix + String(repeating: "a", count: padding) + suffix
-        #expect(exact.utf8.count == NtfyTransport.maxLineBytes)
+        #expect(exact.utf8.count == NtfyLine.maxLine)
         let over = prefix + String(repeating: "a", count: padding + 1) + suffix
         let (t, _) = try transport(host: "stream-cap.test") { _, _ in
             .response(status: 200, chunks: lines(exact, over) + [Data("\n".utf8)])

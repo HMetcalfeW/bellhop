@@ -35,6 +35,22 @@ enum IslandTarget: Hashable {
         }
     }
 
+    /// A row that names one session: its jump, or its ×. A click on one acts on that session, so it
+    /// must land on the row the pointer was aimed at (`InteractionPolicy.click`).
+    var namesSession: Bool {
+        switch self {
+        case .jump, .resume, .dismiss: true
+        default: false
+        }
+    }
+
+    /// The same row, whether the pointer is on the row or on its ×.
+    func isSameRow(as other: IslandTarget) -> Bool {
+        if self == other { return true }
+        guard let id = sessionID else { return false }
+        return id == other.sessionID
+    }
+
     /// Whether this target is a row of the scrolling list, so a row scrolled out of view cannot
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {

@@ -14,6 +14,8 @@ Each rule gives its reason, which usually comes from a real incident.
   end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
 - `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
+- `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
+  dependency, framework, system tool or external service updates it in the same PR.
 - CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`.
 
 ## Commands
@@ -36,6 +38,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   ("fork failed: resource temporarily unavailable"), and that breaks every session on the Mac. Run
   at most two `scripts/test.sh` or release builds at once across all sessions. Give builders
   focused runs; one session runs the full gate. If a shell says "fork failed", wait 30 s and retry.
+- **The first build in a fresh worktree or build path downloads Sparkle's binary** (about 10 MB, from
+  GitHub). A session with no network cannot do it, so build in a worktree that has `.build` or hand it on.
 - **Sandboxed sessions** (Codex sets `CODEX_SANDBOX`). Set `BELLHOP_SWIFTPM_FLAGS=--disable-sandbox`;
   `scripts/test.sh` and `scripts/gate.sh` pass it to SwiftPM. A sandbox may still be unable to bind
   the hook test's Unix socket, reach DNS or `gh`, remove worktrees (EPERM) or launch the app bundle
@@ -51,8 +55,17 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it.
-- **Credentials:** never read `~/.codex/auth.json`, Keychain items or OAuth tokens. Never call usage
-  or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+- **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
+  Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
+  With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
+  source is on. Never use Claude Code's login, an `ant` profile or any other credential, and never
+  call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+  Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
+  Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
+  and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook
+  keeps only the keys named in `HarnessCatalog` and the four requirement allow-lists; the rest of a
+  reply (MCP `env`, headers, instructions, provider definitions) is never printed, logged or passed
+  to the app.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,
@@ -94,18 +107,28 @@ swift build -c release                # must finish with zero warnings (CI fails
   Include long-title and real notch fixtures.
 - **Keep `docs/screens/` in step.** Every shot in `Snapshot.swift` has a committed PNG. Re-render
   after any UI change and every merge from `main`, and commit the shots that changed.
+- **Comments explain a non-obvious why.** No plan, finding, review or PR IDs and no history ("used
+  to", "now", "after the fix") in comments: they go stale, and the git log already holds history.
 
 ## Git and PRs
 
 - **This repo overrides the global "never commit or push" rule.** Agents commit with
-  `git commit --signoff`, push their own branches and open **draft** PRs (`gh pr create --draft`).
-  A sandbox that cannot push or reach `gh` hands those steps to a host session.
+  `git commit -S --signoff`, push their own branches and open **draft** PRs (`gh pr create --draft`).
+  Commits must be signed (`main` rejects unsigned ones; the sign-off is the DCO). A session that
+  cannot sign, push or reach `gh` hands the commit, push or PR to a host session.
 - Branch from a fresh `origin/main` (`git fetch origin` first). Sync with `main` by merge, never by rebase.
   Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
   Conventional commits: `fix(scope): …`, under 72 characters.
-- **`main` is branch-protected:** a PR is required, the "Swift and hook tests" check must pass, and
-  admins have no bypass. Never rename that CI job, and never use `gh pr merge --admin`. A red check
-  is fixed, not bypassed.
+- **`main` is branch-protected:** a PR is required, commits must be signed, the branch must be up to
+  date with `main`, every conversation must be resolved, the "Swift and hook tests" check must pass,
+  and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner approval
+  will be enforced). Admins have no bypass.
+  Never rename that CI job, and never use `gh pr merge --admin`. A red check is fixed, not bypassed.
+- **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
+  a rebase. Resolve review conversations before merge.
+- **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
+  after @HMetcalfeW approves; until then the grade-and-merge flow below applies. Agents never approve
+  or dismiss reviews.
 - **"Ready for review" means safe to merge.** Only `gh pr ready <n>` after the PR passes the grade,
   and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
   could not release.
@@ -117,6 +140,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   head (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR
   comments that start with the reviewer's tool and role, because `gh` comments show the owner's
   account, and link the review from the queue item.
+- **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.
 - **The everyday app is the source build in `~/Applications`**, installed after each merge that
   changes `Sources/`, `Resources/` or `Package.swift` by running `scripts/install-main.sh` on the
   owner's Mac. The Homebrew cask copy is not used on the dev Mac. Never install from a feature worktree.
@@ -130,28 +154,37 @@ swift build -c release                # must finish with zero warnings (CI fails
 Repo skills live in `.agents/skills/<name>/` (Codex reads that path; `.claude/skills/<name>` links
 to it for Claude Code). Use them instead of improvising the steps:
 
-- `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge, install.
+- `bellhop-grade-pr`: grade a PR, merge main into it, mark it ready, merge (after the owner's approval once the bot account is in place), install.
 - `bellhop-snapshots`: render the UI, open the changed images, keep `docs/screens` in step.
-- `bellhop-workstream`: claim, hand over and close queue items; worktrees; `queue-check.py` lint.
+- `bellhop-workstream`: Bellhop's states and close-out for queue items, and worktrees.
 
 They hold only Bellhop specifics; the owner's user-level `implement`, `review` and `playbook` skills still apply.
 
 ## Coordination: the workstream queue
 
 The queue is `.workstreams/` in the **main checkout**. It is git-excluded, so linked worktrees do
-not contain it. From any worktree:
+not contain it. The queue and the `ws` command that manages it are the owner's local setup:
+neither is in this repo, and outside contributors do not need them. Agents on the owner's Mac
+reach the queue from any worktree through `ws`, which finds the main checkout itself.
 
-```sh
-Q="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.workstreams"
-```
-
-- Read `$Q/README.md`, then `$Q/BOARD.md`, before starting or resuming work. The README sets out the
-  claim protocol, states and item template. Use `mkdir "$Q/claims/<id>"` to claim atomically. If it
-  fails, someone else owns the item. The `bellhop-workstream` skill walks through it.
-- Every state change updates the item log and the board row: claimed, PR opened, graded, merged, installed.
-- **Hand over, don't hold.** When you pass work to another tool, move `claims/<id>/owner.txt` and
-  the item's `owner:` in the same step. Release claims as soon as you stop. A stale claim blocked a
-  Codex session for an hour.
+- Read `$(ws where)/README.md`, then run `ws ready` and `ws list`, before starting or resuming
+  work. The README sets out the protocol, states and item template; the user-level `workstream`
+  skill and the `bellhop-workstream` skill cover the commands and Bellhop's states.
+- Change the queue only through `ws`: `ws claim <id> --as <name>` before any work, `ws state <id>
+  <state>` at each stage (`building`, `review`, `ci`, `merged`, `installed`), `ws handover` when you
+  pass work on, `ws release` when you stop. Events that are not states, such as "PR opened" or
+  "graded", go in with `ws log <id> "<text>"` or a `-m` message. `ws` is the only writer and
+  generates the board, so a hand edit of the board table, `claims/` or an item's front matter is
+  overwritten or flagged as inconsistent.
+- **Hand over, don't hold.** When you pass work to another tool, run `ws handover` so the claim
+  and the item's owner move in the same step. Release claims as soon as you stop. A stale claim
+  blocked a Codex session for an hour. `ws takeover` works only on a stale claim, or with
+  `--force --reason` when you can say why the owner's claim is dead.
+- **The session that merges and installs must hold the claim**, because only the holder can set
+  `installed` (exit 3 otherwise). When the author hands a PR over to be graded, it runs
+  `ws handover <id> --to <grader> -m "<PR link>"` in the same step. If it did not, the host runs
+  `ws takeover <id>` (stale claim) or `ws takeover <id> --force --reason "merged and installed
+  <sha>"` (live claim, owner confirms the merge); the `bellhop-workstream` skill has the commands.
 - Facts private to the owner's machine (absolute paths, account names, CI logs) go in the queue, never in committed files.
 
 ## Worktrees

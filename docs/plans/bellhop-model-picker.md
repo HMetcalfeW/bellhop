@@ -36,7 +36,7 @@ Decided. `host decided` rows were settled by the lead session after the plan's r
 | M10 | **No CLI version probing.** | An older CLI that lacks `--effort` or an alias exits with its own message in Terminal, and M7 keeps the draft. |
 | M11 | **One PR** for all four packages, on `feat/model-picker`. | Owner rule: fold related work into one PR. |
 | M12 | `host decided`: **the picker does not wait for #49.** Whichever of #49 and `feat/model-picker` lands second merges `main`. | The two share eight files (R1) but no behaviour; holding either one costs more than one merge. |
-| M13 | **Codex's Default has no effort list.** With the model on Default, the Effort button is disabled and reads "Default". | The bundled catalog does not say which model the user's configuration selects, so Bellhop cannot know which efforts apply. Default stays whatever the CLI resolves. |
+| M13 | `owner decided`: **Codex's Default follows the account's answer.** When the account's own list answers, Default reads "Default · <default model name>" and Effort is enabled with that model's efforts. On the built-in catalog, Default reads "Default", Effort is disabled and reads "Default", and the list says "Built-in list. Your account's models didn't load." | `model/list` marks the account's default model and its efforts (H3 is approved); the built-in catalog does not say which model the user's configuration selects, so nothing can be guessed there. |
 
 ## 1. Goal
 
@@ -299,7 +299,7 @@ Rules the form applies:
 - **R3.** A remembered Codex model missing from the loaded list is kept and shown by its ID, as a
   custom entry, with its remembered effort. The catalog is not the account's list; the CLI is the judge.
 - **R4.** With the model on Default: Claude's efforts are those of the settings model, or the full
-  list. For Codex the Effort button is disabled and reads "Default", and no `-c` is passed (M13).
+  list. For Codex they are the account default model's, and with no account default (the built-in list, or none loaded) the Effort button is disabled and reads "Default", and no `-c` is passed (M13).
   A Codex custom ID that the catalog does not list offers Default only, plus its remembered effort if any.
 - **R5.** Each harness keeps its own current choice while the app runs; switching tiles switches choices.
 
@@ -418,10 +418,11 @@ A. Default. Claude selected; the user's settings.json has "model": "fable".
 │ [ Launch in Claude ]                                                       │
 └────────────────────────────────────────────────────────────────────────────┘
 
-B. Default. Codex selected (Codex's own default is not resolved, so it reads Default).
+B. Default. Codex selected. With the account's list: the default model is named and Effort is
+   enabled. On the built-in list (or before it loads): "Default", and Effort is disabled.
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ ⋮  header and tiles as in A, Codex ticked                                  │
-│ Model  [ Default ⌃⌄ ]     Effort  [ Default ⌃⌄ ]                           │
+│ Model  [ Default · GPT-6.2-Sol ⌃⌄ ]     Effort  [ Default ⌃⌄ ]             │
 │ Folder  ~/work/site                                           [ Choose… ]  │
 │   ✓ ~/work/site                                                            │
 │   ▫ ~/work/atlas                                                           │

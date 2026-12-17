@@ -1,19 +1,19 @@
 import CryptoKit
 import Foundation
 
-// Phone relay message types, strict parsers and the pure reply verifier
-// (plan sections 3.1, 3.4 and 3.5). Everything here treats relay bytes as hostile: sizes are
-// capped before parsing, objects must carry exactly the expected fields, and nothing is lenient.
+// Phone relay message types, strict parsers and the pure reply verifier. Everything here treats
+// relay bytes as hostile: sizes are capped before parsing, objects must carry exactly the expected
+// fields, and nothing is lenient.
 
 // MARK: - Config (the Keychain item's JSON)
 
-/// The pairing record plus every relay setting (plan 3.1). Missing keys decode to the defaults,
+/// The pairing record plus every relay setting. Missing keys decode to the defaults,
 /// so an older stored record keeps working after a new setting is added.
 struct RelayConfig: Codable, Equatable {
     static let defaultServer = "https://ntfy.sh"
     static let defaultPageURL = "https://hmetcalfew.github.io/bellhop/remote/"
     /// Categories that are on until the user switches them off; net is off. There is no shell
-    /// category: shell commands are never approved remotely (plan 3.8 rule 7). A stored record may
+    /// category: shell commands are never approved remotely. A stored record may
     /// still carry a `shell` key; it decodes, and nothing reads it.
     static let defaultCategories: [String: Bool] = ["edit": true, "read": true, "net": false]
 
@@ -64,8 +64,18 @@ struct RelayConfig: Codable, Equatable {
     var pairingId: String? { keys?.pid }
     var canApprove: Bool { phoneKey != nil }
 
-    func alertEnabled(bucket: String, moment: String) -> Bool { alerts[bucket]?[moment] ?? true }
-    func approvalEnabled(bucket: String) -> Bool { approval[bucket] ?? false }
+    func alertEnabled(bucket: String, moment: String) -> Bool {
+        Self.alertEnabled(alerts, bucket: bucket, moment: moment)
+    }
+
+    func approvalEnabled(bucket: String) -> Bool { Self.approvalEnabled(approval, bucket: bucket) }
+
+    /// The defaults live here once: an absent moment is on, an absent approval is off.
+    static func alertEnabled(_ alerts: [String: [String: Bool]], bucket: String, moment: String) -> Bool {
+        alerts[bucket]?[moment] ?? true
+    }
+
+    static func approvalEnabled(_ approval: [String: Bool], bucket: String) -> Bool { approval[bucket] ?? false }
     func categoryEnabled(_ category: String) -> Bool {
         categories[category] ?? Self.defaultCategories[category] ?? false
     }
@@ -92,10 +102,18 @@ enum StrictJSON {
 /// One line of an ntfy JSON stream. Only `event == "message"` carries a payload; the payload is
 /// the `message` string, capped at 512 bytes, inside a line capped at 4,096 bytes.
 enum NtfyLine {
+    /// Longest line the stream will hand on; a longer one is dropped whole.
     static let maxLine = 4096
     static let maxBody = 512
 
     private struct Wire: Decodable { let event: String; let message: String }
+    private struct Event: Decodable { let event: String }
+
+    /// The stream's first line: an ntfy `open` event. The coordinator and the pairing both take it as
+    /// proof that the stream is up.
+    static func isOpen(_ line: Data) -> Bool {
+        line.count <= maxLine && (try? JSONDecoder().decode(Event.self, from: line))?.event == "open"
+    }
 
     static func body(_ line: Data) -> Data? {
         guard line.count <= maxLine,
@@ -106,7 +124,7 @@ enum NtfyLine {
     }
 }
 
-// MARK: - Alert (clear text; plan 3.4)
+// MARK: - Alert (clear text)
 
 struct AlertMessage: Equatable {
     enum Kind: Equatable { case needsYou, finished, error, needsYouAtMac, coalesced(Int) }
@@ -149,7 +167,7 @@ struct AlertMessage: Equatable {
     }
 }
 
-// MARK: - Request detail (encrypted; plan 3.4)
+// MARK: - Request detail (encrypted)
 
 struct RequestDetail: Codable, Equatable {
     static let maxPlaintext = 2600
@@ -192,10 +210,6 @@ struct RequestDetail: Codable, Equatable {
         return Sealed(box: box, ct: contentDigest(plain))
     }
 
-    func seal(keys: RelayKeys, nonce: AES.GCM.Nonce? = nil) throws -> String {
-        try sealed(keys: keys, nonce: nonce).box
-    }
-
     static func parse(_ data: Data) -> RequestDetail? {
         let keys: Set<String> = ["v", "t", "rid", "sid", "agent", "title", "where", "tool", "cat", "show",
                                  "digest", "exp"]
@@ -210,7 +224,7 @@ struct RequestDetail: Codable, Equatable {
     }
 }
 
-// MARK: - Pairing messages (plan 3.3 steps 3 and 4)
+// MARK: - Pairing messages
 
 /// What the phone's hello carries: its public key and a fresh 32-byte nonce.
 struct HelloContents: Equatable {
@@ -226,7 +240,7 @@ struct Hello: Codable, Equatable {
 
     private struct Inner: Codable { let pub: String; let n: String }
 
-    /// What the page sends; used by tests and by the Mac when simulating a phone.
+    /// What the page sends. Only tests call this, to stand in for a phone; the Mac never builds a hello.
     static func make(pid: String, phonePublicKey: Data, pairingNonce: Data, keys: RelayKeys,
                      nonce: AES.GCM.Nonce? = nil) throws -> Hello {
         let inner = try StrictJSON.encode(Inner(pub: Base64URL.encode(phonePublicKey),
@@ -288,7 +302,7 @@ enum PairingHandshake {
     }
 }
 
-// MARK: - Ack (Mac to page; plan 3.5)
+// MARK: - Ack (Mac to page)
 
 struct Ack: Codable, Equatable {
     enum Outcome: String { case applied, late, rejected }
@@ -317,7 +331,7 @@ struct Ack: Codable, Equatable {
     }
 }
 
-// MARK: - Reply (page to Mac; plan 3.5)
+// MARK: - Reply (page to Mac)
 
 struct Reply: Codable, Equatable {
     var v = 1
@@ -343,7 +357,7 @@ struct Reply: Codable, Equatable {
     }
 }
 
-// MARK: - Verification (plan 3.5 steps 1-5)
+// MARK: - Verification
 
 enum ReplyDecision: String, Equatable { case allow, deny }
 
@@ -371,8 +385,8 @@ struct PendingRequest: Equatable {
 }
 
 enum ReplyVerifier {
-    /// Steps 1-5, in order; the first failure wins. Pure: it never changes `pending`. The caller
-    /// marks the entry `consumed` before answering the waiter and owns step 6 (`cancelled`).
+    /// The checks run in the order of the guards below; the first failure wins. Pure: it never changes
+    /// `pending`. The caller marks the entry `consumed` before answering the waiter and owns `cancelled`.
     /// `clock` is only read for `uptime`, because the phone's clock is never trusted.
     static func check(line: Data, pending: [String: PendingRequest], config: RelayConfig,
                       clock: RelayClock) -> ReplyCheck {

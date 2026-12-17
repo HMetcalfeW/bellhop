@@ -241,7 +241,7 @@ private let notchBody = [
         let strip = CGRect(x: left + 2, y: notch.height, width: 6, height: size.height - notch.height - 22)
         #expect(px.notBlack(in: strip).isEmpty, "\(phase) \(mode): \(px.notBlack(in: strip).count) pixels in the strip")
         if mode == .expanded {
-            // The footer, where the old horizon glowed, between the bottom corners.
+            // The footer, between the bottom corners, which must stay flat black.
             let footer = CGRect(x: left + 22, y: size.height - 17, width: size.width - 44, height: 16)
             #expect(px.notBlack(in: footer).isEmpty, "\(phase): \(px.notBlack(in: footer).count) pixels in the footer")
         }
@@ -436,7 +436,7 @@ private let notchBody = [
         let px = Pixels(try #require(Snapshot.render(view)))
         let size = SettingsView.bodySize(notch: notch)
         let left = (canvas.width - size.width) / 2
-        // Both side strips, clear of the content, and the foot's right half, where the old gradient rose.
+        // Both side strips, clear of the content, and the foot's right half.
         // The foot is the island's last 16 pt. The picker's list runs to the island's edge by design,
         // so its foot holds rows; what it must not hold is a gradient (the rows are one flat fill).
         let leftStrip = CGRect(x: left + 2, y: notch.height, width: 6, height: size.height - notch.height - 22)

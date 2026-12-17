@@ -97,16 +97,12 @@ diff -u "$tmp/expected" "$tap/Casks/bellhop.rb"
 generate "$archive" "$tap"
 cmp "$tmp/expected" "$tap/Casks/bellhop.rb"
 cask="$tap/Casks/bellhop.rb"
-# The stanzas the owner asked for, each on its own: quit, then the guarded uninstall-all script, zap, caveat.
-grep -q '^  uninstall quit:   "dev.bellhop.app",$' "$cask"
-grep -qF '"#{appdir}/Bellhop.app/Contents/MacOS/bellhop-hook"],' "$cask"
-grep -qF 'uninstall-all' "$cask"
-grep -q 'must_succeed: false' "$cask"
-grep -qx '    "~/Library/Application Support/Bellhop",' "$cask"
-grep -qx '    "~/Library/Preferences/dev.bellhop.app.plist",' "$cask"  # CFBundleIdentifier, where UserDefaults live
-[ "$(plutil -extract CFBundleIdentifier raw Resources/Info.plist)" = dev.bellhop.app ]
-grep -qF 'Open Bellhop (open -a Bellhop), then click Connect in the island at the' "$cask"
-! grep -qi 'before uninstalling' "$cask"
+# The diff above covers the stanzas. These tie the cask to the app it installs: the quit and
+# zap names must be the bundle identifier the shipped Info.plist declares, where UserDefaults live.
+bundle_id="$(plutil -extract CFBundleIdentifier raw Resources/Info.plist)"
+[ -n "$bundle_id" ]
+grep -qxF "  uninstall quit:   \"$bundle_id\"," "$cask"
+grep -qxF "    \"~/Library/Preferences/$bundle_id.plist\"," "$cask"
 # Valid Ruby (the system ruby only parses it; the cask DSL is Homebrew's).
 if command -v ruby >/dev/null 2>&1; then ruby -c "$cask" >/dev/null; fi
 
@@ -183,14 +179,16 @@ generate "$archive" "$tap"
 digest2="$(shasum -a 256 "$archive" | awk '{print $1}')"
 [ "$digest" != "$digest2" ]
 python3 - "$tap/Casks/bellhop.rb" "$digest2" <<'PY'
+import re
 import sys
 from pathlib import Path
 text = Path(sys.argv[1]).read_text()
 assert 'version "1.2.3,46"' in text
 assert 'sha256 "' + sys.argv[2] + '"' in text
-url = 'https://github.com/HMetcalfeW/bellhop/releases/download/v#{version.csv.first}/Bellhop-#{version.csv.first}-#{version.csv.second}.zip'
-assert url.replace('#{version.csv.first}', '1.2.3').replace('#{version.csv.second}', '46') == \
-    'https://github.com/HMetcalfeW/bellhop/releases/download/v1.2.3/Bellhop-1.2.3-46.zip'
-assert url in text
+match = re.search(r'^  url "(.*)"$', text, re.M)
+assert match, text
+assert '#{version.csv.first}' in match.group(1) and '#{version.csv.second}' in match.group(1), match.group(1)
+resolved = match.group(1).replace('#{version.csv.first}', '1.2.3').replace('#{version.csv.second}', '46')
+assert resolved == 'https://github.com/HMetcalfeW/bellhop/releases/download/v1.2.3/Bellhop-1.2.3-46.zip', resolved
 PY
 printf 'Homebrew cask tests passed.\n'

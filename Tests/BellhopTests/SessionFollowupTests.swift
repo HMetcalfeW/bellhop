@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 private func row(_ id: String, cwd: String = "/Users/h/Projects/atlas", branch: String? = nil,
                  agent: String = "claude") -> AgentSession {
@@ -200,7 +201,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m["b"]?.folder == "~/Projects")
     }
 
-    // F1: the compact form keeps the distinguishing first component and the basename.
+    // The compact form keeps the distinguishing first component and the basename.
     @Test func longSuffixesGetACompactFormThatKeepsTheFirstComponentAndTheBasename() {
         let m = meta([row("a", cwd: "/w/customer-portal/service-platform-integration-production/src"),
                       row("b", cwd: "/w/customer-admin/service-platform-integration-production/src"),
@@ -231,7 +232,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(Set(drawn).count == drawn.count)
     }
 
-    // F3: three or more rows sharing a name, and collisions under home.
+    // Three or more rows sharing a name, and collisions under home.
     @Test func threeCollidingPathsEachGetTheirOwnShortestSuffix() {
         let m = meta([row("a", cwd: "/one/api/src"), row("b", cwd: "/two/api/src"),
                       row("c", cwd: "/three/web/src"), row("d", cwd: "/four/docs")])
@@ -269,7 +270,7 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m["c"]?.folder == "opt/app")
     }
 
-    // F2: the fallback label abbreviates home with a tilde, and never names the real home.
+    // The fallback label abbreviates home with a tilde, and never names the real home.
     @Test func aPathThatIsAFullSuffixOfAnotherAbbreviatesHome() {
         let m = meta([row("a", cwd: "/Users/h/x/app"), row("b", cwd: "/mnt/Users/h/x/app")])
         #expect(m["a"]?.folder == "~/x/app")

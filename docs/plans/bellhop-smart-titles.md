@@ -1,6 +1,6 @@
 # Bellhop smart titles and question summaries
 
-Status: design, not approved. Written 2026-12-07 against `main` at `3a2401a`. Line numbers refer to that commit.
+Status: approved 2026-12-07 (owner decisions at the end); built in waves, WP1 to WP5. Written 2026-12-07 against `main` at `3a2401a`. Line numbers refer to that commit.
 
 Every open decision is marked `needs Hunter` or `architect decided: <why>`; section 15 lists them all.
 
