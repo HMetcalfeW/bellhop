@@ -659,11 +659,37 @@ struct ApprovalPathTests {
     @Test("home's Library and the other protected locations are protected whatever the project", arguments: [
         "/Users/tester/Library/Application Support/Proj", "/Users/tester/Library/Mobile Documents/x",
         "/Users/tester/library/Caches/x", "/Users/tester/.ssh/keys/x", "/Users/tester/.claude/projects/x",
-        "/Users/tester/.codex/work/x",
+        "/Users/tester/.codex/work/x", "/Users/tester/.config/git", "/Users/tester/.oh-my-zsh/custom",
+        "/Users/tester/.Kube/x",
     ])
     func projectInsideProtectedLocation(_ cwd: String) {
         #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath), "\(cwd)")
         #expect(evaluate(request("Read", ["file_path": "a.swift"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+    }
+
+    @Test("a project root inside a protected folder is refused, whatever it is asked for", arguments: [
+        "/Users/tester/work/proj/.git", "/Users/tester/work/proj/.husky", "/Users/tester/work/proj/node_modules/.bin",
+        "/Users/tester/work/proj/.GIT/hooks", "/Users/tester/work/proj/.config/mise",
+    ])
+    func projectRootInsideProtectedFolder(_ cwd: String) {
+        #expect(edit("hooks/pre-commit", cwd: cwd) == .no(.protectedPath), "\(cwd)")
+        #expect(edit("a.swift", cwd: cwd) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Read", ["file_path": "a.swift"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+        #expect(evaluate(request("Write", ["file_path": "a.swift", "content": "x"], cwd: cwd)) == .no(.protectedPath), "\(cwd)")
+    }
+
+    @Test("a project root that reaches a protected folder only through a symlink is refused")
+    func projectRootProtectedViaSymlink() {
+        let links = ["/Users/tester/work/hooks": "/Users/tester/work/proj/.git/hooks"]
+        #expect(edit("pre-commit", cwd: "/Users/tester/work/hooks", links: links) == .no(.protectedPath))
+    }
+
+    @Test("a project root beside protected folders, or in another .config folder, is fine", arguments: [
+        "/Users/tester/code/proj", "/Users/tester/code/git", "/Users/tester/code/node_modules/pkg",
+        "/Users/tester/code/.config/app", "/Users/tester/code/github/proj",
+    ])
+    func projectRootNotProtected(_ cwd: String) {
+        #expect(isEligible(edit("a.swift", cwd: cwd)), "\(cwd)")
     }
 
     @Test("an absolute path into Library or a protected location is outside the project", arguments: [
@@ -704,6 +730,16 @@ struct ApprovalPathTests {
         ".mcp.json", ".husky/pre-commit", ".husky/_/husky.sh", ".cargo/config.toml", ".yarnrc.yml",
         ".pre-commit-config.yaml", "build.rs", "crates/x/build.rs", "CLAUDE.local.md", "sub/claude.local.md",
         ".mise.toml", ".bundle/config", ".MCP.JSON", ".Husky/pre-push", "BUILD.RS",
+        ".GitHooks/pre-commit", ".Lefthook/x.sh", ".VENV/bin/activate", ".Yarn/releases/yarn.cjs", ".MVN/wrapper/x",
+        ".Mise/config.toml", ".DevContainer/devcontainer.json", ".Cursor/rules/x.mdc", ".GEMINI/settings.json",
+        ".Agents/skills/x.md", ".CircleCI/config.yml", ".Buildkite/pipeline.yml",
+        "MISE.TOML", "mise.local.toml", ".Mise.Local.Toml", ".Tool-Versions", "Lefthook.yml",
+        ".lefthook.yml", "Lefthook-Local.yml", ".lefthook-local.yml", ".Overcommit.yml", ".YARNRC", ".pnpmfile.cjs",
+        ".PNP.cjs", ".pnp.loader.mjs", "BUNFIG.toml", "Rust-Toolchain", "rust-toolchain.toml",
+        "gradle/wrapper/gradle-wrapper.properties", "Gradle/Wrapper/Gradle-Wrapper.Properties",
+        ".devcontainer.json", ".GitLab-CI.yml", "GEMINI.md", "docs/gemini.md", "Flake.nix", "sub/shell.nix",
+        "DevEnv.nix", ".venv/lib/python3.12/site-packages/x.pth", "pkgs/a/X.PTH", "pkgs/a/mise.dev.toml",
+        "pkgs/.mise.ci.toml", ".config/mise/config.toml", ".Config/Mise/conf.d/x.toml", ".config/mise.toml",
     ])
     func moreProtected(_ path: String) {
         #expect(edit(path) == .no(.protectedPath), "\(path)")
@@ -717,10 +753,22 @@ struct ApprovalPathTests {
 
     @Test("names that only resemble the new protected ones are fine", arguments: [
         "mcp.json", "src/husky.swift", "cargo.toml", "Cargo.toml", "build.rs.txt", "rebuild.swift",
-        "bundle/x.rb", "yarnrc.yml", "mise.toml", "claude.local.txt",
+        "bundle/x.rb", "yarnrc.yml", "claude.local.txt",
+        "src/venv.py", "pth.swift", "toolchain.rs", "lefthook.md", "config/app.yml", "yarn.lock", "gitlab/ci.yml",
+        "flake.lock", ".config/app/config.toml", "misery.toml", "src/mise/readme.md",
     ])
     func newLookAlikes(_ path: String) {
         #expect(isEligible(edit(path)), "\(path)")
+    }
+
+    @Test("ordinary source globs stay eligible next to the new protected patterns")
+    func ordinaryGlobsStayEligible() {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "*.swift"]))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "**/*.config.ts"]))))
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "src/**/*.swift"]))))
+        for glob in ["*.pth", "**/mise.*.toml", ".config/mise/**", "src/**/*.toml"] {
+            #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
+        }
     }
 
     @Test("look-alike names are not protected", arguments: [

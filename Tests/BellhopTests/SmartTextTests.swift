@@ -103,6 +103,11 @@ struct SmartPrivacyTests {
         #expect(first == "look at [path] and [path] and ~/Projects/app and \"[path]\"")
     }
 
+    @Test func anyDotFolderOfHomeIsMasked() throws {
+        let request = try #require(title(first: "edit ~/.config/fish/config.fish and $HOME/.oh-my-zsh/custom/x.zsh and ~/Projects/app please"))
+        #expect(text(request, "first_prompt") == "edit [path] and [path] and ~/Projects/app please")
+    }
+
     @Test func everyWayOfWritingTheHomeFolderIsMasked() throws {
         let request = try #require(title(first: "check $HOME/Library/Keychains/x and ${HOME}/Library/Caches/y and ~bob/Library/Mail and /users/Alice/Library/z and $HOME/.zshrc please"))
         #expect(text(request, "first_prompt") == "check [path] and [path] and [path] and [path] and [path] please")

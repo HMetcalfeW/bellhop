@@ -221,8 +221,8 @@ enum SmartText {
         guard token.contains("/") || token.hasPrefix("~") || token.hasPrefix(".") else { return false }
         let parts = token.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         if ProtectedPaths.contains(parts) { return true }
-        // The home folder's own protected places, however the home is written: `~/Library`,
-        // `~bob/.ssh`, `$HOME/Library`, `${HOME}/.codex`, `/Users/<name>/.codex` (any case).
+        // The home folder's own protected places (`Library` and any dot-folder), however the home is
+        // written: `~/Library`, `~bob/.ssh`, `$HOME/Library`, `${HOME}/.codex`, `/Users/<name>/.codex` (any case).
         let below: String?
         if let first = parts.first, first.hasPrefix("~") || first == "$HOME" || first == "${HOME}" {
             below = parts.dropFirst().first
@@ -232,7 +232,7 @@ enum SmartText {
             below = nil
         }
         guard let below else { return false }
-        return ProtectedPaths.homeLocations.contains { $0.caseInsensitiveCompare(below) == .orderedSame }
+        return ProtectedPaths.protectsHomeEntry(below)
     }
 
     private static let homeFolder = try! NSRegularExpression(

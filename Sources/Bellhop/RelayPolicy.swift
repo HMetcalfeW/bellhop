@@ -204,6 +204,9 @@ struct ProjectPaths {
     /// `cwd` with symlinks resolved: the real project root.
     let root: String
     private let lexicalRoot: String
+    /// True when the root sits in or below a protected folder (`proj/.git`, `proj/.husky`): every
+    /// file under such a root is a hook or config that runs later, whatever its own name.
+    private let rootProtected: Bool
     /// The home directory as written and as it resolves; the protected locations sit below both.
     private let homes: Set<String>
 
@@ -217,6 +220,9 @@ struct ProjectPaths {
         lexicalRoot = normalized
         root = resolve(normalized)
         homes = [self.home, resolve(self.home)]
+        rootProtected = [normalized, root].contains { dir in
+            ProtectedPaths.containsDirectory(dir.split(separator: "/").map(String.init))
+        }
         for dir in [normalized, root] {
             if dir == "/" || homes.contains(dir) { return nil }
             if homes.contains(where: { $0.hasPrefix(dir + "/") }) { return nil }
@@ -256,14 +262,15 @@ struct ProjectPaths {
         return resolve(here) != expected
     }
 
-    /// `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex` and everything below them, whatever the project.
+    /// Everything below `~/Library` or any dot-folder of home (`~/.ssh`, `~/.config`, `~/.oh-my-zsh`),
+    /// whatever the project: those hold the user's own tool and shell setup.
     private func inProtectedLocation(_ path: String) -> Bool {
         let lower = path.lowercased()
         return homes.contains { home in
-            ProtectedPaths.homeLocations.contains { location in
-                let place = (home + "/" + location).lowercased()
-                return lower == place || lower.hasPrefix(place + "/")
-            }
+            let prefix = home.lowercased() + "/"
+            guard lower.hasPrefix(prefix),
+                  let first = lower.dropFirst(prefix.count).split(separator: "/").first else { return false }
+            return ProtectedPaths.protectsHomeEntry(String(first))
         }
     }
 
@@ -278,6 +285,7 @@ struct ProjectPaths {
         guard !leftSymlink else { return .outside }
         let resolved = resolve(path)
         guard isInside(resolved) else { return .outside }
+        if rootProtected { return .protected }
         let candidates = [(resolved, root), (path, lexicalRoot)]
         for (full, base) in candidates where full == base || full.hasPrefix(base + "/") {
             let relative = full.dropFirst(base.count).split(separator: "/").map(String.init)
@@ -292,16 +300,25 @@ enum ProtectedPaths {
     private static let directories: Set<String> = [
         ".git", ".claude", ".codex", ".ssh", ".aws", ".gnupg", ".github", ".vscode", ".idea",
         ".husky", ".cargo", ".bundle",
+        ".githooks", ".lefthook", ".venv", ".yarn", ".mvn", ".mise", ".devcontainer", ".cursor", ".gemini",
+        ".agents", ".circleci", ".buildkite",
     ]
     private static let names: Set<String> = [
         ".envrc", ".npmrc", ".netrc", "claude.md", "agents.md",
         ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zshenv",
         ".zprofile", ".zlogin", ".zlogout", ".cshrc", ".tcshrc", ".kshrc", ".inputrc",
         ".mcp.json", ".yarnrc.yml", ".pre-commit-config.yaml", "build.rs", "claude.local.md", ".mise.toml",
+        "mise.toml", "mise.local.toml", ".mise.local.toml", ".tool-versions", "lefthook.yml", ".lefthook.yml",
+        "lefthook-local.yml", ".lefthook-local.yml", ".overcommit.yml", ".yarnrc", ".pnpmfile.cjs", ".pnp.cjs",
+        ".pnp.loader.mjs", "bunfig.toml", "rust-toolchain", "rust-toolchain.toml", "gradle-wrapper.properties",
+        ".devcontainer.json", ".gitlab-ci.yml", "gemini.md", "flake.nix", "shell.nix", "devenv.nix",
     ]
 
-    /// Directories of the home folder that no remote approval may touch.
-    static let homeLocations = ["Library", ".ssh", ".claude", ".codex"]
+    /// True for the first component below home that no remote approval may touch: `Library` and
+    /// every dot-folder, since shell, tool and credential setup all lives in hidden entries.
+    static func protectsHomeEntry(_ first: String) -> Bool {
+        first.hasPrefix(".") || first.caseInsensitiveCompare("Library") == .orderedSame
+    }
 
     /// True when a Grep `glob` names a protected directory or file, so a search cannot be aimed at
     /// one by pattern. Substring-based on purpose: it errs towards refusing.
@@ -309,9 +326,9 @@ enum ProtectedPaths {
         guard let variants = expandBraces(glob.lowercased()) else { return true }
         return variants.contains { variant in
             if directories.contains(where: { variant.contains($0) }) { return true }
-            if variant.contains("node_modules/.bin") { return true }
+            if variant.contains("node_modules/.bin") || variant.contains(".config/mise") { return true }
             if names.contains(where: { variant.contains($0) }) { return true }
-            if [".env", ".pem", ".key"].contains(where: { variant.contains($0) }) { return true }
+            if [".env", ".pem", ".key", ".pth", "mise."].contains(where: { variant.contains($0) }) { return true }
             return variant.range(of: #"(?:^|[/*?\[{,!])id_"#, options: .regularExpression) != nil
         }
     }
@@ -319,7 +336,7 @@ enum ProtectedPaths {
     /// What a glob segment is tried against: each protected name, and an example of each protected
     /// pattern (`.env*`, `id_*`, `*.pem`, `*.key`).
     private static let globExamples: [String] =
-        Array(directories) + Array(names) + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa"]
+        Array(directories) + Array(names) + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa", "a.pth", "mise.dev.toml"]
 
     /// True when a Grep `glob` or Glob `pattern` could select a protected name without spelling it.
     /// A glob is refused when it
@@ -394,15 +411,24 @@ enum ProtectedPaths {
         return sequence(insideBraces: false)
     }
 
-    /// `relative` are the path components below the project root. Names compare lower-case:
-    /// the default macOS volume is case-insensitive.
-    static func contains(_ relative: [String]) -> Bool {
-        let parts = relative.map { $0.lowercased() }
+    /// True when any of `parts` is a protected folder, or a pair of them is: `node_modules/.bin`, and
+    /// `.config/mise*` (the rest of `.config` is not protected). Names compare lower-case: the default
+    /// macOS volume is case-insensitive.
+    static func containsDirectory(_ parts: [String]) -> Bool {
+        let parts = parts.map { $0.lowercased() }
         if parts.contains(where: directories.contains) { return true }
-        for (a, b) in zip(parts, parts.dropFirst()) where a == "node_modules" && b == ".bin" { return true }
-        guard let name = parts.last else { return false }
+        return zip(parts, parts.dropFirst()).contains { a, b in
+            (a == "node_modules" && b == ".bin") || (a == ".config" && b.hasPrefix("mise"))
+        }
+    }
+
+    /// `relative` are the path components below the project root.
+    static func contains(_ relative: [String]) -> Bool {
+        if containsDirectory(relative) { return true }
+        guard let name = relative.last?.lowercased() else { return false }
         return names.contains(name) || name.hasPrefix(".env") || name.hasPrefix("id_")
-            || name.hasSuffix(".pem") || name.hasSuffix(".key")
+            || name.hasSuffix(".pem") || name.hasSuffix(".key") || name.hasSuffix(".pth")
+            || (name.hasSuffix(".toml") && (name.hasPrefix("mise.") || name.hasPrefix(".mise.")))
     }
 }
 
