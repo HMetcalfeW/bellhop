@@ -489,6 +489,23 @@ import Testing
         #expect(AgentTreeLayout(session: after[0], disclosure: disclosure).targets.count == (treeOpen ? 3 : 1))
     }
 
+    @Test func anAgentStartedUnderAFreezeTakesNoRowInTheFrozenTree() {
+        var disclosure = AgentTreeDisclosure()
+        var before = sessions([("first", .working), ("next", .working)])
+        before[0].subagents = [Subagent(id: "w0", type: "Explore", startedAt: at(1)),
+                               Subagent(id: "gone", type: "Plan", startedAt: at(2))]
+        disclosure.toggleSession("first")
+        let frozen = FrozenOrder(Metrics.groups(before), agentTree: disclosure)
+        // One agent ends and another starts: the frozen tree has room for a row, but not for the newcomer.
+        var after = before
+        after[0].subagents = [Subagent(id: "w0", type: "Explore", startedAt: at(1)),
+                              Subagent(id: "w1", type: "Review", startedAt: at(3))]
+        let held = AgentTreeLayout(session: after[0], disclosure: disclosure, frozen: frozen)
+        #expect(held.rows.map(\.id) == ["w0"])
+        #expect(held.height == AgentTreeLayout(session: before[0], disclosure: disclosure).height)
+        #expect(Set(AgentTreeLayout(session: after[0], disclosure: disclosure).rows.map(\.id)) == ["w0", "w1"])
+    }
+
     @Test func aNewSessionAppendsAndARemovedOneDisappears() {
         let before = sessions([("a", .working), ("b", .working)])
         let frozen = FrozenOrder(Metrics.groups(before))

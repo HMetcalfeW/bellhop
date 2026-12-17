@@ -2015,7 +2015,9 @@ final class IslandController: NSObject {
     /// closes to; the rows below move because the owner asked them to.
     private func refreezeAgentTree(_ id: String) {
         guard ui.frozen != nil, let session = store.sessions[id] else { return }
-        ui.frozen?.treeHeights[id] = AgentTreeLayout(session: session, disclosure: ui.agentTree).height
+        let tree = AgentTreeLayout(session: session, disclosure: ui.agentTree)
+        ui.frozen?.treeHeights[id] = tree.height
+        ui.frozen?.treeRows[id] = Set(tree.rows.map(\.id))
     }
 
     private func setAgentTreeOpen(_ open: Bool, id: String) {
@@ -2047,7 +2049,7 @@ final class IslandController: NSObject {
             } else if action == .left {
                 let parent = row.parentID.map { IslandTarget.agentNode(session: id, agent: $0) }
                 selectWithKeyboard(parent ?? tree.summary)
-            } else if let child = row.node.children.first {
+            } else if let child = row.node.children.first, tree.rows.contains(where: { $0.id == child.id }) {
                 selectWithKeyboard(.agentNode(session: id, agent: child.id))
             }
         default: break

@@ -140,6 +140,8 @@ struct FrozenOrder: Equatable {
     var heights: [String: CGFloat] = [:]
     var placements: [String: RowText.MetaPlacement] = [:]
     var treeHeights: [String: CGFloat] = [:]
+    /// The agent rows each tree drew, so an agent started under the freeze takes no row's slot.
+    var treeRows: [String: Set<String>] = [:]
 
     init(_ groups: [SessionGroup], agentTree: AgentTreeDisclosure = .init()) {
         let labels = RowLabels(groups.flatMap(\.sessions))
@@ -149,7 +151,9 @@ struct FrozenOrder: Equatable {
                 sections[s.id] = g.title
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
                 placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
-                treeHeights[s.id] = AgentTreeLayout(session: s, disclosure: agentTree).height
+                let tree = AgentTreeLayout(session: s, disclosure: agentTree)
+                treeHeights[s.id] = tree.height
+                treeRows[s.id] = Set(tree.rows.map(\.id))
                 slots[s.id] = slot
                 slot += 1
             }

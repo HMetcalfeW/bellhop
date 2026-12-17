@@ -35,6 +35,15 @@ import Testing
 
         func clean() { try? FileManager.default.removeItem(at: home) }
 
+        /// Points the store at a spool of its own: the shared one's lock is taken by every other
+        /// test that prunes, removes or dismisses.
+        func ownSpool() throws -> URL {
+            let spool = home.appendingPathComponent("spool", isDirectory: true)
+            try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
+            store.codexSpoolDirectory = spool
+            return spool
+        }
+
         func file(_ id: String) -> URL {
             home.appendingPathComponent("sessions/rollout-\(id).jsonl")
         }
@@ -725,19 +734,37 @@ import Testing
     @Test func dismissingAParentlessApprovalSupersedesItsWorkerSpool() throws {
         let h = try Harness()
         defer { h.clean() }
+        let spool = try h.ownSpool()
         let id = "20202020-2020-2020-2020-202020202051"
         let stored = agentEnvelope("PermissionRequest", session: id, agent: "codex", ts: h.time + 1,
                                    extra: ["agent_id": id, "tool_name": "Read", "tool_use_id": "read"])
-        try CodexSpool.save(stored, in: Paths.spool, home: h.home)
-        let receipt = try #require(Paths.spoolFile(id))
+        try CodexSpool.save(stored, in: spool, home: h.home)
+        let receipt = spool.appendingPathComponent("\(id).json")
         #expect(CodexSpool.read(receipt) != nil)
         h.store.ingest(stored)
         #expect(h.store.sessions[id]?.attention?.title == "Allow Read?")
         h.store.dismiss(id)
 
-        try CodexSpool.save(stored, in: Paths.spool, home: h.home)
+        try CodexSpool.save(stored, in: spool, home: h.home)
         #expect(CodexSpool.read(receipt) == nil)
         #expect(h.store.sessions[id] == nil)
+    }
+
+    @Test func removingACodexSessionDeletesItsFileInTheStoresSpoolOnly() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let spool = try h.ownSpool()
+        let id = "remove-\(UUID().uuidString)"
+        Paths.ensure()
+        let shared = try #require(Paths.spoolFile(id))
+        defer { try? FileManager.default.removeItem(at: shared) }
+        let own = spool.appendingPathComponent(shared.lastPathComponent)
+        for file in [own, shared] { try Data("{}".utf8).write(to: file) }
+        h.event("SessionStart", id, 0)
+        h.store.remove(id)
+        #expect(h.store.sessions[id] == nil)
+        #expect(!FileManager.default.fileExists(atPath: own.path))
+        #expect(FileManager.default.fileExists(atPath: shared.path), "another store's file is not this store's to delete")
     }
 
     @Test func replayedOwnIDWorkerWithAHostKeepsItsLiveApproval() throws {
@@ -1279,10 +1306,7 @@ import Testing
     func pruningAnExpiredWorkerPreservesOnlyNewerReceipts(workerWriteIsNewer: Bool, lockIsHeld: Bool) throws {
         let h = try Harness()
         defer { h.clean() }
-        // Its own spool: the shared one's lock is taken by every other test that prunes or dismisses.
-        let spool = h.home.appendingPathComponent("spool", isDirectory: true)
-        try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
-        h.store.codexSpoolDirectory = spool
+        let spool = try h.ownSpool()
         let worker = UUID().uuidString
         let file = spool.appendingPathComponent("\(worker).json")
         let start = h.time - AgentSession.subagentExpiry

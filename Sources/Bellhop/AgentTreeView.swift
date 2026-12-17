@@ -90,7 +90,12 @@ struct AgentTreeLayout {
         var running = session
         running.subagents = agents
         let visible = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? []) : []
-        rows = frozenHeight.map { Self.rows(visible, fitting: $0 - Self.summaryHeight) } ?? visible
+        if let frozenHeight {
+            let held = frozen?.treeRows[session.id] ?? []
+            rows = Self.rows(visible.filter { held.contains($0.id) }, fitting: frozenHeight - Self.summaryHeight)
+        } else {
+            rows = visible
+        }
         let deepest = rows.lazy.map(\.depth).max() ?? 0
         indentationStep = min(Self.indentPerLevel, Self.indentBudget / CGFloat(max(deepest, 1)))
     }

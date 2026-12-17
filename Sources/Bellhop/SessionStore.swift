@@ -1822,6 +1822,7 @@ final class SessionStore {
     }
 
     private func removeSession(_ id: String, deleteSpool: Bool = true, preserveDetachedWorker: Bool = false) {
+        let agent = sessions[id]?.agent
         sessions[id] = nil
         codexOwnRolloutChecks.remove(id)
         codexWorkerRollouts[id] = nil
@@ -1843,7 +1844,10 @@ final class SessionStore {
         originatorRevision[id] = nil
         pendingDetails[id] = nil
         codexRequestCutoffs[id] = nil
-        if deleteSpool, let f = Paths.spoolFile(id) { try? FileManager.default.removeItem(at: f) }
+        if deleteSpool, let f = Paths.spoolFile(id) {
+            let file = agent == "codex" ? codexSpool.appendingPathComponent(f.lastPathComponent) : f
+            try? FileManager.default.removeItem(at: file)
+        }
         onRemove?(id)
     }
 }

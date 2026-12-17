@@ -244,6 +244,27 @@ import Testing
         #expect(c.hit(CGPoint(x: noticeFrame.midX, y: noticeFrame.midY)) == notice)
     }
 
+    @Test(arguments: [false, true])
+    func rightOnAnOpenRowMovesOnlyToAChildTheTreeDraws(trimmed: Bool) throws {
+        let rig = try Rig()
+        let c = rig.controller
+        c.handle(.move(1))
+        c.handle(.right)
+        c.handle(.right)
+        try #require(c.ui.hovered == review)
+        c.handle(.activate)
+        if trimmed {
+            // A freeze with room for review's row and its details only, so its child is not drawn.
+            var frozen = FrozenOrder(Metrics.groups(rig.store.ordered), agentTree: c.ui.agentTree)
+            frozen.treeHeights["tree"] = AgentTreeLayout.summaryHeight + AgentTreeLayout.rowHeight
+                + AgentTreeLayout.detailHeight
+            c.ui.frozen = frozen
+            try #require(!c.keyRows().contains(coverage))
+        }
+        c.handle(.right)
+        #expect(c.ui.hovered == (trimmed ? review : coverage))
+    }
+
     @Test func keyboardBacktracksAndReopeningStartsAtTheSessionList() throws {
         let rig = try Rig()
         let c = rig.controller
