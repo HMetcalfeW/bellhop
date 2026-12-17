@@ -8,29 +8,34 @@ import Testing
     @Test func theKnownAgentsKeepTheirPersistedRawValues() {
         #expect(AgentID.claude.rawValue == "claude")
         #expect(AgentID.codex.rawValue == "codex")
+        #expect(AgentID.agy.rawValue == "agy")
+        #expect(AgentID.agy.description == "agy")
+        #expect(AgentID.agy != AgentID.claude)
+        #expect(AgentID.agy != AgentID.codex)
         #expect(AgentID.claude.description == "claude")
         #expect(AgentID.claude != AgentID.codex)
     }
 
     @Test func anAgentEncodesAsABareString() throws {
-        let data = try JSONEncoder().encode([AgentID.claude, .codex])
-        #expect(String(decoding: data, as: UTF8.self) == #"["claude","codex"]"#)
+        let data = try JSONEncoder().encode([AgentID.claude, .codex, .agy])
+        #expect(String(decoding: data, as: UTF8.self) == #"["claude","codex","agy"]"#)
         struct Holder: Codable { let agent: AgentID }
         let holder = try JSONEncoder().encode(Holder(agent: .codex))
         #expect(String(decoding: holder, as: UTF8.self) == #"{"agent":"codex"}"#)
     }
 
     @Test func aKnownNameDecodesToTheKnownAgent() throws {
-        let decoded = try JSONDecoder().decode([AgentID].self, from: Data(#"["claude","codex"]"#.utf8))
-        #expect(decoded == [.claude, .codex])
+        let decoded = try JSONDecoder().decode([AgentID].self, from: Data(#"["claude","codex","agy"]"#.utf8))
+        #expect(decoded == [.claude, .codex, .agy])
+        #expect(decoded.allSatisfy { $0.descriptor != nil })
     }
 
     @Test func anUnknownNameDecodesAndIsKeptAsItCame() throws {
-        let decoded = try JSONDecoder().decode([AgentID].self, from: Data(#"["agy","Claude",""]"#.utf8))
-        #expect(decoded.map(\.rawValue) == ["agy", "Claude", ""])
+        let decoded = try JSONDecoder().decode([AgentID].self, from: Data(#"["future","Claude",""]"#.utf8))
+        #expect(decoded.map(\.rawValue) == ["future", "Claude", ""])
         #expect(decoded.allSatisfy { $0.descriptor == nil })
         let again = try JSONEncoder().encode(decoded)
-        #expect(String(decoding: again, as: UTF8.self) == #"["agy","Claude",""]"#)
+        #expect(String(decoding: again, as: UTF8.self) == #"["future","Claude",""]"#)
     }
 
     @Test func aNonStringFailsToDecode() {
@@ -51,12 +56,14 @@ import Testing
         }
         #expect(AgentDescriptor.claude.approvalTiming == DecisionWire.claude)
         #expect(AgentDescriptor.codex.approvalTiming == DecisionWire.codex)
+        #expect(AgentDescriptor.agy.approvalTiming == nil)
     }
 
-    @Test func theKnownAgentsAreTheseTwoInOrder() {
-        #expect(AgentDescriptor.all.map(\.id) == [.claude, .codex])
+    @Test func theKnownAgentsAreTheseThreeInOrder() {
+        #expect(AgentDescriptor.all.map(\.id) == [.claude, .codex, .agy])
         #expect(AgentID.claude.descriptor == .claude)
         #expect(AgentID.codex.descriptor == .codex)
+        #expect(AgentID.agy.descriptor == .agy)
     }
 
     @Test func namesAndProcessModels() {
@@ -66,6 +73,9 @@ import Testing
         #expect(AgentDescriptor.codex.name == "Codex")
         #expect(AgentDescriptor.codex.shortName == "Codex")
         #expect(AgentDescriptor.codex.processModel == .sharedHost)
+        #expect(AgentDescriptor.agy.name == "Antigravity CLI")
+        #expect(AgentDescriptor.agy.shortName == "Antigravity")
+        #expect(AgentDescriptor.agy.processModel == .ownProcess)
     }
 
     @Test func theHookScenariosAreTheFirstEightFeaturesInOrder() {
@@ -114,6 +124,25 @@ import Testing
         }
     }
 
+    private static func expectedAgy(_ feature: AgentDescriptor.Feature) -> AgentDescriptor.Support {
+        switch feature {
+        case .sessionStart: .native
+        case .prompt: .emulated("PreInvocation with invocationNum 0 is the user's prompt")
+        case .shell: .emulated("run_command is shown as Bash")
+        case .edit: .unsupported("edit tools are undocumented; they show under their native name")
+        case .permissionRequest: .unsupported("agy sends no event while it waits for approval")
+        case .question: .unsupported("agy has no question event")
+        case .subagent: .unsupported("subagent hooks are unverified; their events are dropped")
+        case .stop: .native
+        case .hookInstall: .native
+        case .phoneAlerts: .unsupported("not offered for Antigravity yet")
+        case .phoneApprovals: .unsupported("comes with notch approvals")
+        case .launch: .unsupported("not offered for Antigravity yet")
+        case .resume: .unsupported("not offered for Antigravity yet")
+        case .harnessSettings: .unsupported("not offered for Antigravity yet")
+        }
+    }
+
     @Test(arguments: AgentDescriptor.Feature.allCases)
     func claudeSupportMatchesTheDeclaredTable(feature: AgentDescriptor.Feature) {
         #expect(AgentID.claude.support(feature) == Self.expectedClaude(feature))
@@ -125,8 +154,19 @@ import Testing
     }
 
     @Test(arguments: AgentDescriptor.Feature.allCases)
+    func antigravitySupportMatchesTheDeclaredTable(feature: AgentDescriptor.Feature) {
+        #expect(AgentID.agy.support(feature) == Self.expectedAgy(feature))
+    }
+
+    @Test(arguments: AgentDescriptor.Feature.allCases)
     func anUnknownAgentSupportsNothing(feature: AgentDescriptor.Feature) {
-        #expect(AgentID(rawValue: "agy").support(feature) == .unsupported("unknown agent"))
+        #expect(AgentID(rawValue: "future").support(feature) == .unsupported("unknown agent"))
+    }
+
+    @Test func antigravityCanBeSeenButNotLaunchedOrApproved() {
+        let available = AgentDescriptor.Feature.allCases.filter { AgentID.agy.support($0).isAvailable }
+        #expect(available == [.sessionStart, .prompt, .shell, .stop, .hookInstall])
+        #expect(DecisionWire.timing(for: .agy) == nil)
     }
 
     @Test func availabilityIsTrueForNativeAndEmulatedOnly() {
@@ -137,7 +177,7 @@ import Testing
 
     // MARK: Unknown agents
 
-    @Test(arguments: ["Claude", "", "claude ", "gemini", "agy", "other", "CODEX"])
+    @Test(arguments: ["Claude", "", "claude ", "gemini", "future", "AGY", "agy ", "other", "CODEX"])
     func anUnknownNameHasNoDescriptorAndSupportsNothing(name: String) {
         let agent = AgentID(rawValue: name)
         #expect(agent.descriptor == nil)
@@ -152,6 +192,7 @@ import Testing
 
     @Test func aTaskHarnessKeepsItsRawValuesAndTakesItsNameFromTheDescriptor() {
         #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
+        #expect(TaskHarness(rawValue: "agy") == nil)
         #expect(TaskHarness.claude.descriptor == .claude)
         #expect(TaskHarness.codex.descriptor == .codex)
         #expect(TaskHarness.claude.name == "Claude")
@@ -173,7 +214,7 @@ import Testing
     }
 
     @Test func aLaunchWithAnUnknownHarnessDoesNotDecode() {
-        let json = #"{"v":1,"harness":"agy","cwd":"/tmp","prompt":"hi","created":0}"#
+        let json = #"{"v":1,"harness":"future","cwd":"/tmp","prompt":"hi","created":0}"#
         #expect(throws: DecodingError.self) { try JSONDecoder().decode(TaskLaunch.self, from: Data(json.utf8)) }
     }
 

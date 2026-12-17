@@ -14,6 +14,11 @@ import Testing
 
     private func text(_ value: Any?) -> String { value as? String ?? "" }
 
+    /// The canonical dialect never drops, so tests that exercise trimming read the event directly.
+    private func claude(_ payload: [String: Any]) -> [String: Any] {
+        HookDialect.claudeV1.event(from: payload) ?? [:]
+    }
+
     // MARK: Lookup
 
     @Test func claudeAndCodexSpeakTheCanonicalDialect() {
@@ -21,9 +26,15 @@ import Testing
         #expect(HookDialect.of(.codex) == .claudeV1)
     }
 
+    @Test func antigravitySpeaksItsOwnDialect() {
+        #expect(HookDialect.of(.agy) == .agy)
+        #expect(HookDialect.of(AgentID(rawValue: "agy")) == .agy)
+    }
+
     @Test func anAgentWithoutADialectHasNone() {
-        #expect(HookDialect.of(AgentID(rawValue: "agy")) == nil)
+        #expect(HookDialect.of(AgentID(rawValue: "future")) == nil)
         #expect(HookDialect.of(AgentID(rawValue: "")) == nil)
+        #expect(HookDialect.of(AgentID(rawValue: "AGY")) == nil)
     }
 
     // MARK: Mapping
@@ -34,7 +45,7 @@ import Testing
         for fixture in fixtures {
             for raw in fixture.events {
                 let event = object(raw)
-                #expect(same(HookDialect.claudeV1.canonical(event), event), "\(fixture.testDescription)")
+                #expect(HookDialect.claudeV1.canonical(event).map { same($0, event) } == true, "\(fixture.testDescription)")
                 seen += 1
             }
         }
@@ -46,62 +57,71 @@ import Testing
             let dialect = HookDialect.of(fixture.agent)
             for raw in fixture.events {
                 let event = object(raw)
-                #expect(dialect.map { same($0.event(from: event), event) } == true, "\(fixture.testDescription)")
+                #expect(dialect?.event(from: event).map { same($0, event) } == true, "\(fixture.testDescription)")
             }
         }
+    }
+
+    @Test func theCanonicalDialectNeverDropsAnEvent() {
+        for fixture in claudeScenarioFixtures + codexScenarioFixtures {
+            for raw in fixture.events {
+                #expect(HookDialect.claudeV1.event(from: object(raw)) != nil, "\(fixture.testDescription)")
+            }
+        }
+        #expect(HookDialect.claudeV1.event(from: [:]) != nil)
     }
 
     // MARK: Trimming
 
     @Test func toolResponseIsRemoved() {
-        let out = HookDialect.claudeV1.event(from: ["tool_response": ["stdout": "huge"], "session_id": "a"])
+        let out = claude(["tool_response": ["stdout": "huge"], "session_id": "a"])
         #expect(out["tool_response"] == nil)
         #expect(out["session_id"] as? String == "a")
     }
 
     @Test func toolResponseIsNotAddedWhenAbsent() {
-        let out = HookDialect.claudeV1.event(from: ["session_id": "a"])
+        let out = claude(["session_id": "a"])
         #expect(Set(out.keys) == ["session_id"])
     }
 
     @Test(arguments: [(1500, 1500), (1501, 1501), (1499, 1499), (5000, 1501)])
     func aToolInputStringIsClippedPastTheLimit(length: Int, expected: Int) {
-        let out = HookDialect.claudeV1.event(from: ["tool_input": ["command": String(repeating: "x", count: length)]])
+        let out = claude(["tool_input": ["command": String(repeating: "x", count: length)]])
         let command = text((out["tool_input"] as? [String: Any])?["command"])
         #expect(command.count == expected)
         #expect(command.hasSuffix("…") == (length > 1500))
     }
 
     @Test func aClippedStringCountsCharactersNotBytes() {
-        let out = HookDialect.claudeV1.event(from: ["tool_input": ["command": String(repeating: "😀", count: 1501)]])
+        let out = claude(["tool_input": ["command": String(repeating: "😀", count: 1501)]])
         let command = text((out["tool_input"] as? [String: Any])?["command"])
         #expect(command == String(repeating: "😀", count: 1500) + "…")
     }
 
     @Test(arguments: ["e\u{301}", "🇺🇸", "👨\u{200D}👩\u{200D}👧"])
     func aClippedStringCountsGraphemesNotScalars(grapheme: String) {
-        let out = HookDialect.claudeV1.event(from: ["tool_input": ["command": String(repeating: grapheme, count: 1501)]])
+        let out = claude(["tool_input": ["command": String(repeating: grapheme, count: 1501)]])
         let command = text((out["tool_input"] as? [String: Any])?["command"])
         #expect(command == String(repeating: grapheme, count: 1500) + "…")
-        let exact = HookDialect.claudeV1.event(from: ["tool_input": ["command": String(repeating: grapheme, count: 1500)]])
+        let exact = claude(["tool_input": ["command": String(repeating: grapheme, count: 1500)]])
         #expect(text((exact["tool_input"] as? [String: Any])?["command"]) == String(repeating: grapheme, count: 1500))
     }
 
     @Test func aListKeepsItsFirstTwentyItems() {
-        let out = HookDialect.claudeV1.event(from: ["tool_input": ["list": Array(0..<25)]])
+        let out = claude(["tool_input": ["list": Array(0..<25)]])
         let list = (out["tool_input"] as? [String: Any])?["list"] as? [Int]
         #expect(list == Array(0..<20))
-        let short = HookDialect.claudeV1.event(from: ["tool_input": ["list": Array(0..<20)]])
+        let short = claude(["tool_input": ["list": Array(0..<20)]])
         #expect(((short["tool_input"] as? [String: Any])?["list"] as? [Int])?.count == 20)
     }
 
     @Test func nestingPastFourLevelsBecomesAnEllipsis() {
         let input = object(#"{"a":{"b":{"c":{"d":{"e":"deep"}}}}}"#)
-        let out = HookDialect.claudeV1.event(from: ["tool_input": input])
+        let out = claude(["tool_input": input])
         let a = (out["tool_input"] as? [String: Any])?["a"] as? [String: Any]
         let d = ((a?["b"] as? [String: Any])?["c"] as? [String: Any])?["d"] as? [String: Any]
         #expect(d?["e"] as? String == "deep")
-        let deeper = HookDialect.claudeV1.event(from: ["tool_input": ["a": ["b": ["c": ["d": ["e": ["f": "x"]]]]]]])
+        let deeper = claude(["tool_input": ["a": ["b": ["c": ["d": ["e": ["f": "x"]]]]]]])
         let e = ((((deeper["tool_input"] as? [String: Any])?["a"] as? [String: Any])?["b"] as? [String: Any])?["c"]
             as? [String: Any])?["d"] as? [String: Any]
         #expect(e?["e"] as? String == "…")
@@ -109,9 +129,9 @@ import Testing
 
     @Test(arguments: ["last_assistant_message", "prompt", "message", "error"])
     func aMessageKeyIsClippedPastFourThousand(key: String) {
-        let long = HookDialect.claudeV1.event(from: [key: String(repeating: "m", count: 4001)])
+        let long = claude([key: String(repeating: "m", count: 4001)])
         #expect(text(long[key]) == String(repeating: "m", count: 4000) + "…")
-        let exact = HookDialect.claudeV1.event(from: [key: String(repeating: "m", count: 4000)])
+        let exact = claude([key: String(repeating: "m", count: 4000)])
         #expect(text(exact[key]) == String(repeating: "m", count: 4000))
     }
 
@@ -119,7 +139,7 @@ import Testing
         let error: [String: Any] = ["code": 7, "text": String(repeating: "e", count: 5000)]
         let input: [String: Any] = ["count": 3, "flag": true, "ratio": 1.5]
         let id = String(repeating: "s", count: 5000)
-        let out = HookDialect.claudeV1.event(from: [
+        let out = claude([
             "error": error, "tool_input": input, "session_id": id, "unknown": String(repeating: "u", count: 5000),
         ])
         #expect(same(out["error"] as? [String: Any] ?? [:], error))
@@ -151,5 +171,325 @@ import Testing
             #expect(HookDialect.spool(for: ["session_id": id, "hook_event_name": name]) == .skip, "\(id)")
         }
         #expect(HookDialect.spool(for: ["hook_event_name": name]) == .skip)
+    }
+
+    // MARK: Antigravity
+
+    private let convo = "ec33ebf9-0cba-4100-8142-c61503f6c587"
+
+    /// A native agy payload: the common fields plus whatever the event adds.
+    private func agyPayload(_ name: String?, _ extra: [String: Any] = [:]) -> [String: Any] {
+        var payload: [String: Any] = [
+            "conversationId": convo, "workspacePaths": ["/Users/tester/app"],
+            "transcriptPath": "/Users/tester/app/.gemini/antigravity-cli/transcript.jsonl",
+            "artifactDirectoryPath": "/Users/tester/app/.gemini/antigravity-cli/artifacts",
+            "modelName": "auto", "lastUserInput": "Fix the failing unit test", "cwd": "/Users/tester/app",
+        ]
+        if let name { payload["hookEventName"] = name }
+        for (key, value) in extra { payload[key] = value }
+        return payload
+    }
+
+    private func agy(_ name: String?, _ extra: [String: Any] = [:]) -> [String: Any]? {
+        HookDialect.agy.event(from: agyPayload(name, extra))
+    }
+
+    private func keys(_ event: [String: Any]?) -> Set<String> { Set(event?.keys.map { $0 } ?? []) }
+
+    private func call(_ name: String, id: String = "toolu_01", args: Any? = nil) -> [String: Any] {
+        var call: [String: Any] = ["id": id, "name": name]
+        if let args { call["args"] = args }
+        return call
+    }
+
+    /// A JSON fragment as a value; arguments of a parameterized test must be Sendable, so they travel as text.
+    private func fragment(_ raw: String) -> Any {
+        (try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed)) ?? NSNull()
+    }
+
+    private let nativeOnlyKeys = [
+        "conversationId", "workspacePaths", "transcriptPath", "artifactDirectoryPath", "modelName",
+        "lastUserInput", "hookEventName", "stepIdx", "invocationNum", "executionNum", "fullyIdle",
+        "continuationActive", "terminationReason", "toolCall", "rootConversationId",
+    ]
+
+    @Test func aSessionStartMapsToTheStartupEvent() {
+        let out = agy("SessionStart")
+        #expect(out?["hook_event_name"] as? String == "SessionStart")
+        #expect(out?["source"] as? String == "startup")
+        #expect(out?["session_id"] as? String == convo)
+        #expect(out?["cwd"] as? String == "/Users/tester/app")
+        #expect(out?["model"] as? String == "auto")
+        #expect(keys(out) == ["hook_event_name", "session_id", "cwd", "model", "source"])
+    }
+
+    @Test(arguments: [nil, "0", "0.0"] as [String?])
+    func theFirstModelCallOfATurnIsThePrompt(count: String?) {
+        let extra: [String: Any] = count.map { ["invocationNum": fragment($0)] } ?? [:]
+        let out = agy("PreInvocation", extra)
+        #expect(out?["hook_event_name"] as? String == "UserPromptSubmit")
+        #expect(out?["prompt"] as? String == "Fix the failing unit test")
+        #expect(keys(out) == ["hook_event_name", "session_id", "cwd", "model", "prompt"])
+    }
+
+    @Test func aPromptThatIsNotAStringIsLeftOut() {
+        let out = agy("PreInvocation", ["lastUserInput": 7])
+        #expect(out?["hook_event_name"] as? String == "UserPromptSubmit")
+        #expect(out?["prompt"] == nil)
+        #expect(agy("PreInvocation", ["lastUserInput": NSNull()])?["prompt"] == nil)
+    }
+
+    @Test(arguments: [1, 2, 40])
+    func aLaterModelCallOfATurnIsDropped(count: Int) {
+        #expect(agy("PreInvocation", ["invocationNum": count]) == nil)
+    }
+
+    @Test func aModelCallCountThatIsNotANumberIsDropped() {
+        #expect(agy("PreInvocation", ["invocationNum": "0"]) == nil)
+        #expect(agy("PreInvocation", ["invocationNum": NSNull()]) == nil)
+    }
+
+    @Test func aPostInvocationIsDropped() {
+        #expect(agy("PostInvocation") == nil)
+        #expect(agy("PostInvocation", ["invocationNum": 0]) == nil)
+    }
+
+    @Test(arguments: ["Notification", "SubagentStart", "SubagentStop", "SessionEnd", "", "pretooluse", "PreCompact"])
+    func anUnknownEventNameIsDropped(name: String) {
+        #expect(agy(name) == nil)
+    }
+
+    @Test func aMissingOrNonStringEventNameIsDropped() {
+        #expect(agy(nil) == nil)
+        #expect(agy(nil, ["hookEventName": 5]) == nil)
+        #expect(agy(nil, ["hookEventName": ["Stop"]]) == nil)
+    }
+
+    @Test func aRunCommandShowsAsBash() {
+        let out = agy("PostToolUse", ["toolCall": call("run_command", args: ["CommandLine": "swift build", "Cwd": "/x"])])
+        #expect(out?["hook_event_name"] as? String == "PostToolUse")
+        #expect(out?["tool_name"] as? String == "Bash")
+        #expect(out?["tool_use_id"] as? String == "toolu_01")
+        #expect(same(out?["tool_input"] as? [String: Any] ?? [:], ["command": "swift build"]))
+        #expect(keys(out) == ["hook_event_name", "session_id", "cwd", "model", "tool_name", "tool_use_id", "tool_input"])
+    }
+
+    @Test(arguments: [#"{"CommandLine":7}"#, #"{"Other":"x"}"#, "{}", #"{"CommandLine":null}"#])
+    func aRunCommandWithoutAStringCommandHasNoInput(args: String) {
+        let out = agy("PostToolUse", ["toolCall": call("run_command", args: fragment(args))])
+        #expect(out?["tool_name"] as? String == "Bash")
+        #expect(out?["tool_input"] == nil)
+    }
+
+    @Test func aRunCommandWithNoArgsHasNoInput() {
+        let out = agy("PostToolUse", ["toolCall": call("run_command")])
+        #expect(out?["tool_name"] as? String == "Bash")
+        #expect(out?["tool_input"] == nil)
+        let odd = agy("PostToolUse", ["toolCall": call("run_command", args: "ls")])
+        #expect(odd?["tool_input"] == nil)
+    }
+
+    @Test func anotherToolKeepsItsNameAndArguments() {
+        let args: [String: Any] = ["TargetFile": "/Users/tester/app/main.go", "Depth": 3]
+        let out = agy("PostToolUse", ["toolCall": call("view_file", args: args)])
+        #expect(out?["tool_name"] as? String == "view_file")
+        #expect(same(out?["tool_input"] as? [String: Any] ?? [:], args))
+    }
+
+    @Test func argumentsThatAreNotAnObjectAreLeftOut() {
+        #expect(agy("PostToolUse", ["toolCall": call("view_file", args: "x")])?["tool_input"] == nil)
+        #expect(agy("PostToolUse", ["toolCall": call("view_file")])?["tool_input"] == nil)
+    }
+
+    @Test func aToolCallIdThatIsNotAStringIsLeftOut() {
+        let out = agy("PostToolUse", ["toolCall": ["id": 9, "name": "view_file"] as [String: Any]])
+        #expect(out?["tool_name"] as? String == "view_file")
+        #expect(out?["tool_use_id"] == nil)
+    }
+
+    @Test func aPreToolUseFromAStaleConfigStillMapsSafely() {
+        let out = agy("PreToolUse", ["toolCall": call("run_command", args: ["CommandLine": "npm test"])])
+        #expect(out?["hook_event_name"] as? String == "PreToolUse")
+        #expect(out?["tool_name"] as? String == "Bash")
+        #expect(same(out?["tool_input"] as? [String: Any] ?? [:], ["command": "npm test"]))
+        #expect(agy("PreToolUse", ["toolCall": call("run_command"), "error": "boom"])?["hook_event_name"] as? String == "PreToolUse")
+    }
+
+    @Test(arguments: ["PreToolUse", "PostToolUse"])
+    func aToolEventWithoutAToolNameIsDropped(name: String) {
+        #expect(agy(name) == nil)
+        #expect(agy(name, ["toolCall": "run_command"]) == nil)
+        #expect(agy(name, ["toolCall": ["id": "t"] as [String: Any]]) == nil)
+        #expect(agy(name, ["toolCall": ["name": 4] as [String: Any]]) == nil)
+        #expect(agy(name, ["toolCall": ["name": ""] as [String: Any]]) == nil)
+    }
+
+    @Test(arguments: [nil, ""] as [String?])
+    func aToolThatSucceededStaysAPostToolUse(error: String?) {
+        var extra: [String: Any] = ["toolCall": call("run_command", args: ["CommandLine": "ls"])]
+        if let error { extra["error"] = error }
+        let out = agy("PostToolUse", extra)
+        #expect(out?["hook_event_name"] as? String == "PostToolUse")
+        #expect(out?["error"] == nil)
+    }
+
+    @Test func aToolThatFailedIsAPostToolUseFailureWithItsError() {
+        let out = agy("PostToolUse", ["toolCall": call("run_command", args: ["CommandLine": "npm test"]), "error": "exit status 1"])
+        #expect(out?["hook_event_name"] as? String == "PostToolUseFailure")
+        #expect(out?["error"] as? String == "exit status 1")
+        #expect(out?["tool_name"] as? String == "Bash")
+        #expect(keys(out) ==
+                ["hook_event_name", "session_id", "cwd", "model", "tool_name", "tool_use_id", "tool_input", "error"])
+    }
+
+    @Test func aNonStringToolErrorIsNotACanonicalError() {
+        let out = agy("PostToolUse", ["toolCall": call("view_file"), "error": 1])
+        #expect(out?["hook_event_name"] as? String == "PostToolUse")
+        #expect(out?["error"] == nil)
+    }
+
+    struct StopCase: Sendable, CustomTestStringConvertible {
+        let reason: String?
+        let expected: String
+        var testDescription: String { "\(reason ?? "absent") -> \(expected)" }
+    }
+
+    @Test(arguments: [
+        StopCase(reason: "\"NO_TOOL_CALL\"", expected: "Stop"),
+        StopCase(reason: "\"MAX_INVOCATIONS\"", expected: "Stop"),
+        StopCase(reason: "\"TERMINAL_STEP_TYPE\"", expected: "Stop"),
+        StopCase(reason: "\"USER_CANCELED\"", expected: "Interrupt"),
+        StopCase(reason: "\"\"", expected: "Stop"),
+        StopCase(reason: "3", expected: "Stop"),
+        StopCase(reason: nil, expected: "Stop"),
+    ])
+    func aStopMapsByItsTerminationReason(_ item: StopCase) {
+        let extra: [String: Any] = item.reason.map { ["terminationReason": fragment($0)] } ?? [:]
+        let expected = item.expected
+        let out = agy("Stop", extra)
+        #expect(out?["hook_event_name"] as? String == expected)
+        #expect(out?["error"] == nil)
+        #expect(keys(out) == ["hook_event_name", "session_id", "cwd", "model"])
+    }
+
+    @Test func anErroredStopIsAStopFailureWithItsError() {
+        let out = agy("Stop", ["terminationReason": "ERROR", "error": "quota exceeded"])
+        #expect(out?["hook_event_name"] as? String == "StopFailure")
+        #expect(out?["error"] as? String == "quota exceeded")
+        #expect(keys(out) == ["hook_event_name", "session_id", "cwd", "model", "error"])
+    }
+
+    @Test(arguments: [nil, "\"\"", "5", "null"] as [String?])
+    func anErroredStopWithoutTextHasNoError(error: String?) {
+        var extra: [String: Any] = ["terminationReason": "ERROR"]
+        if let error { extra["error"] = fragment(error) }
+        let out = agy("Stop", extra)
+        #expect(out?["hook_event_name"] as? String == "StopFailure")
+        #expect(out?["error"] == nil)
+    }
+
+    @Test func anErrorOnACleanStopIsNotCopied() {
+        let out = agy("Stop", ["terminationReason": "NO_TOOL_CALL", "error": "stale"])
+        #expect(out?["hook_event_name"] as? String == "Stop")
+        #expect(out?["error"] == nil)
+    }
+
+    // MARK: Antigravity sessions
+
+    @Test(arguments: [nil, "\"\"", "7", "null", "[\"a\"]"] as [String?])
+    func aMissingEmptyOrNonStringConversationIdDropsTheEvent(id: String?) {
+        var payload = agyPayload("SessionStart")
+        payload["conversationId"] = id.map(fragment)
+        #expect(HookDialect.agy.event(from: payload) == nil)
+    }
+
+    @Test func aSubagentWhoseRootIsAnotherConversationIsDropped() {
+        for name in ["SessionStart", "Stop"] {
+            #expect(agy(name, ["rootConversationId": "11111111-2222-4333-8444-555555555555"]) == nil, "\(name)")
+        }
+        #expect(agy("PostToolUse", ["toolCall": call("view_file"), "rootConversationId": "other"]) == nil)
+    }
+
+    @Test(arguments: [nil, "\"\"", "\"ec33ebf9-0cba-4100-8142-c61503f6c587\"", "5"] as [String?])
+    func aRootThatIsAbsentEmptyOrTheSameConversationIsKept(root: String?) {
+        let out = agy("SessionStart", root.map { ["rootConversationId": fragment($0)] } ?? [:])
+        #expect(out?["session_id"] as? String == convo)
+    }
+
+    @Test func nativeOnlyFieldsAreNeverCopied() {
+        let extras: [[String: Any]] = [
+            ["stepIdx": 19, "invocationNum": 0, "executionNum": 1, "fullyIdle": true, "continuationActive": false,
+             "terminationReason": "NO_TOOL_CALL", "toolCall": call("view_file", args: ["x": 1])],
+        ]
+        for name in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"] {
+            let out = agy(name, extras[0]) ?? [:]
+            #expect(!out.isEmpty, "\(name)")
+            for key in nativeOnlyKeys { #expect(out[key] == nil, "\(name) \(key)") }
+            #expect(out.keys.allSatisfy { !$0.contains(where: \.isUppercase) }, "\(name) \(out.keys)")
+        }
+    }
+
+    @Test func cwdAndModelAreOnlyCopiedAsStrings() {
+        let out = agy("SessionStart", ["cwd": 4, "modelName": ["x"]])
+        #expect(out?["cwd"] == nil)
+        #expect(out?["model"] == nil)
+        #expect(out?["session_id"] as? String == convo)
+    }
+
+    @Test func theAntigravityPathTrimsLikeTheOthers() {
+        let out = agy("PostToolUse", ["toolCall": call("run_command", args: ["CommandLine": String(repeating: "x", count: 1501)])])
+        let command = text((out?["tool_input"] as? [String: Any])?["command"])
+        #expect(command == String(repeating: "x", count: 1500) + "…")
+        let long = agy("Stop", ["terminationReason": "ERROR", "error": String(repeating: "e", count: 4001)])
+        #expect(text(long?["error"]) == String(repeating: "e", count: 4000) + "…")
+        let prompt = agy("PreInvocation", ["lastUserInput": String(repeating: "p", count: 4001)])
+        #expect(text(prompt?["prompt"]) == String(repeating: "p", count: 4000) + "…")
+    }
+
+    @Test func toolOutputInAnAntigravityPayloadNeverSurvives() {
+        let out = agy("PostToolUse", ["toolCall": call("view_file"), "tool_response": "huge"])
+        #expect(out?["tool_response"] == nil)
+    }
+
+    @Test func anAntigravityEventGetsASpoolFileByItsConversation() {
+        let event = agy("SessionStart") ?? [:]
+        #expect(HookDialect.spool(for: event) == .write("\(convo).json"))
+    }
+
+    // MARK: Reply
+
+    @Test func claudeAndCodexGetNoReplyForAnyEvent() {
+        for fixture in claudeScenarioFixtures + codexScenarioFixtures {
+            for raw in fixture.events {
+                #expect(HookDialect.claudeV1.reply(to: object(raw)) == nil, "\(fixture.testDescription)")
+            }
+        }
+        #expect(HookDialect.claudeV1.reply(to: ["hookEventName": "Stop"]) == nil)
+        #expect(HookDialect.claudeV1.reply(to: [:]) == nil)
+    }
+
+    @Test(arguments: ["SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop", "SubagentStop", "Unknown"])
+    func antigravityRepliesWithAnEmptyObject(name: String) {
+        #expect(HookDialect.agy.reply(to: agyPayload(name)) == "{}")
+    }
+
+    @Test func antigravityRepliesWithNothingToAPreToolUse() {
+        #expect(HookDialect.agy.reply(to: agyPayload("PreToolUse")) == nil)
+        #expect(HookDialect.agy.reply(to: agyPayload("PreToolUse", ["toolCall": call("run_command")])) == nil)
+    }
+
+    @Test func antigravityRepliesWithNothingWhenTheEventNameIsMissing() {
+        #expect(HookDialect.agy.reply(to: agyPayload(nil)) == nil)
+        #expect(HookDialect.agy.reply(to: agyPayload(nil, ["hookEventName": 5])) == nil)
+        #expect(HookDialect.agy.reply(to: [:]) == nil)
+    }
+
+    @Test func aDroppedAntigravityEventStillGetsItsReply() {
+        let payload = agyPayload("PostInvocation")
+        #expect(HookDialect.agy.event(from: payload) == nil)
+        #expect(HookDialect.agy.reply(to: payload) == "{}")
+        let later = agyPayload("PreInvocation", ["invocationNum": 2])
+        #expect(HookDialect.agy.event(from: later) == nil)
+        #expect(HookDialect.agy.reply(to: later) == "{}")
     }
 }
