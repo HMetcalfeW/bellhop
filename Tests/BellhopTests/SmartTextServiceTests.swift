@@ -564,7 +564,7 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 }
 
-// MARK: - Finished turns (decision D7)
+// MARK: - Finished turns
 
 @Suite(.serialized) @MainActor struct SmartServiceTurnTests {
     @Test func aFinishedTurnsLastMessageIsSummarisedAndShownOnTheRow() async throws {

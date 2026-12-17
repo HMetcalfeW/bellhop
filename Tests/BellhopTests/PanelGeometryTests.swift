@@ -4,7 +4,7 @@ import Testing
 @testable import Bellhop
 
 /// The panel is created once at `Metrics.panelSize` and never resized, so the island body plus
-/// its shadow must fit in it in every mode (plan 3.1.1). Any counter-example fails.
+/// its shadow must fit in it in every mode. Any counter-example fails.
 @MainActor
 @Suite struct PanelGeometryTests {
     init() { _ = TestEnv.support }

@@ -11,6 +11,8 @@ struct ExpectedState: Sendable {
     var tool: ToolActivity?
     var runningSubagents = 0
     var lastMessage: String?
+    /// What `lastPrompt` must hold. Nil leaves it unchecked.
+    var prompt: String?
     /// Index of the event whose timestamp `lastSessionStartAt` must hold. Only a real `SessionStart`
     /// sets it, so it tells that event apart from one the store does not know, which also leaves an
     /// idle session. Nil leaves it unchecked.
@@ -23,6 +25,8 @@ struct ScenarioFixture: Sendable, CustomTestStringConvertible {
     let scenario: AgentDescriptor.Feature
     let events: [String]
     let expect: ExpectedState
+    /// Indices of the events the agent's dialect drops: nothing is sent for them, so the store never sees them.
+    var droppedEvents: Set<Int> = []
 
     var testDescription: String { "\(agent) \(scenario)" }
 }
@@ -124,6 +128,7 @@ enum ConformanceMatrix {
         check("tool", session.tool, fixture.expect.tool)
         check("running subagents", session.runningSubagentCount, fixture.expect.runningSubagents)
         check("last message", session.lastMessage, fixture.expect.lastMessage)
+        if let prompt = fixture.expect.prompt { check("last prompt", session.lastPrompt, prompt) }
         if let index = fixture.expect.sessionStartEvent {
             check("last session start", session.lastSessionStartAt, ScenarioRunner.date(ofEvent: index))
         }
@@ -137,14 +142,18 @@ enum ScenarioRunner {
 
     /// Feeds the payloads, one second apart, through a fresh store the way the app's event server
     /// does. No pid, so no process checks; no title or details lookup, so nothing reads `~/.claude`
-    /// or `~/.codex`. Nil when the payloads are not JSON objects or open no session.
+    /// or `~/.codex`. Each payload goes through the agent's hook dialect first, as `bellhop-hook`
+    /// does, and one it drops never reaches the store. Nil when the payloads are not JSON objects,
+    /// the agent has no dialect, or no session opens.
     static func run(_ fixture: ScenarioFixture) -> AgentSession? {
         _ = TestEnv.support
+        guard let dialect = HookDialect.of(fixture.agent) else { return nil }
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.branchLookup = { _ in nil }
         var sessionID: String?
         for (index, raw) in fixture.events.enumerated() {
-            guard let event = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
+            guard let native = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
+            guard let event = dialect.event(from: native) else { continue }
             sessionID = event["session_id"] as? String ?? sessionID
             store.ingest(["v": 1, "agent": fixture.agent.rawValue, "event": event,
                           "ts": date(ofEvent: index).timeIntervalSince1970])
@@ -167,7 +176,7 @@ private func complete(_ descriptors: [AgentDescriptor]) -> [ScenarioFixture] {
     }
 }
 
-let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
+let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures + agyScenarioFixtures
 
 @Suite struct AgentConformanceTests {
     init() { _ = TestEnv.support }
@@ -182,23 +191,55 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
         }
     }
 
-    @Test func everyFixtureEventIsAJSONObjectNamingItsHookEvent() {
+    @Test func everyFixtureEventIsAJSONObjectWhoseCanonicalFormNamesItsHookEventUnlessTheFixtureListsItAsDropped() {
         for fixture in allScenarioFixtures {
-            for raw in fixture.events {
-                let object = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
-                #expect(object?["hook_event_name"] is String, "\(fixture.testDescription)")
-                #expect(object?["session_id"] is String, "\(fixture.testDescription)")
+            let dialect = HookDialect.of(fixture.agent)
+            #expect(dialect != nil, "\(fixture.testDescription)")
+            for (index, raw) in fixture.events.enumerated() {
+                let native = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                #expect(native != nil, "\(fixture.testDescription)")
+                let event = native.flatMap { dialect?.event(from: $0) }
+                if fixture.droppedEvents.contains(index) {
+                    #expect(event == nil, "\(fixture.testDescription) event \(index) is listed as dropped")
+                    continue
+                }
+                #expect(event?["hook_event_name"] is String, "\(fixture.testDescription) event \(index)")
+                #expect(event?["session_id"] is String, "\(fixture.testDescription) event \(index)")
             }
         }
     }
 
-    @Test func theCodexQuestionGapIsTheOnlyUndeclaredPair() {
+    @Test func onlyAntigravityFixturesDropEvents() {
+        for fixture in allScenarioFixtures where fixture.agent != .agy {
+            #expect(fixture.droppedEvents.isEmpty, "\(fixture.testDescription)")
+        }
+        #expect(agyScenarioFixtures.contains { !$0.droppedEvents.isEmpty })
+    }
+
+    @Test func everyKnownAgentHasAHookDialect() {
+        for descriptor in AgentDescriptor.all {
+            #expect(HookDialect.of(descriptor.id) != nil, "\(descriptor.id)")
+        }
+    }
+
+    @Test func aFixtureForAnAgentWithNoDialectOpensNoSession() {
+        let event = #"{"session_id":"s-1","hook_event_name":"Stop"}"#
+        #expect(ScenarioRunner.run(stub("claude", .stop, events: [event])) != nil)
+        #expect(ScenarioRunner.run(stub("future", .stop, events: [event])) == nil)
+    }
+
+    @Test func aDroppedEventReachesNoSession() {
+        let events = [#"{"conversationId":"c-1","hookEventName":"PostInvocation","invocationNum":2}"#]
+        #expect(ScenarioRunner.run(stub("agy", .stop, events: events)) == nil)
+    }
+
+    @Test func theDeclaredGapsAreExactlyTheKnownOnes() {
         let gaps = AgentDescriptor.all.flatMap { descriptor in
             AgentDescriptor.Feature.hookScenarios
                 .filter { descriptor.support[$0]?.isAvailable != true }
                 .map { "\(descriptor.id) \($0)" }
         }
-        #expect(gaps == ["codex question"])
+        #expect(gaps == ["codex question", "agy edit", "agy permissionRequest", "agy question", "agy subagent"])
     }
 
     // MARK: The check itself must fail when a pair is neither covered nor declared a gap.
@@ -226,9 +267,9 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
     }
 
     @Test func aFixtureForAnAgentWithNoDescriptorIsReported() {
-        let extra = complete(AgentDescriptor.all) + [stub("agy", .stop)]
+        let extra = complete(AgentDescriptor.all) + [stub("future", .stop)]
         #expect(ConformanceMatrix.problems(AgentDescriptor.all, extra)
-            == ["agy stop: fixture for an agent with no descriptor"])
+            == ["future stop: fixture for an agent with no descriptor"])
     }
 
     @Test func aFixtureForAFeatureThatIsNotAHookScenarioIsReported() {
@@ -240,13 +281,13 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
     @Test func aNewAgentMustCoverEveryScenarioItDeclares() {
         var support = AgentDescriptor.claude.support
         support[.subagent] = .unsupported("test")
-        let agy = AgentDescriptor(id: AgentID(rawValue: "agy"), name: "Agy", shortName: "Agy",
-                                  processModel: .ownProcess, approvalTiming: DecisionWire.claude, support: support)
-        let descriptors = AgentDescriptor.all + [agy]
+        let future = AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future", shortName: "Future",
+                                     processModel: .ownProcess, approvalTiming: DecisionWire.claude, support: support)
+        let descriptors = AgentDescriptor.all + [future]
         let problems = ConformanceMatrix.problems(descriptors, complete(AgentDescriptor.all))
         #expect(problems.count == AgentDescriptor.Feature.hookScenarios.count - 1)
-        #expect(problems.allSatisfy { $0.hasPrefix("agy ") && $0.hasSuffix("declared supported but has no fixture") })
-        #expect(!problems.contains { $0.hasPrefix("agy subagent") })
+        #expect(problems.allSatisfy { $0.hasPrefix("future ") && $0.hasSuffix("declared supported but has no fixture") })
+        #expect(!problems.contains { $0.hasPrefix("future subagent") })
     }
 
     // MARK: The sanitization and state checks must fail on bad input.

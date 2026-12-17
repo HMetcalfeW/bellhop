@@ -28,7 +28,7 @@ struct RelayAuditTests {
 
     private func cleanup() { try? FileManager.default.removeItem(at: dir) }
 
-    @Test("a full entry is one JSON line with exactly the plan's fields")
+    @Test("a full entry is one JSON line with exactly the audit fields")
     func fullEntry() throws {
         defer { cleanup() }
         let ok = audit.log(RelayAuditEntry(

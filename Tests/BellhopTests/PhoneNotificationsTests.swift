@@ -644,7 +644,7 @@ private struct NotificationRig {
         #expect(rig.secrets.data == before)
     }
 
-    @Test(arguments: ["agy", "gemini", "", "Claude", "claude "])
+    @Test(arguments: ["future", "gemini", "", "Claude", "claude "])
     func anUnknownAgentCanNeverHaveApprovalSwitchedOnOrAnAlertSent(_ name: String) async throws {
         let rig = try ApprovalRig(approval: [:], start: false)
         let before = rig.secrets.data
@@ -657,9 +657,23 @@ private struct NotificationRig {
         #expect(alerts(approving).isEmpty)
     }
 
+    @Test func antigravityIsKnownButNeverGetsAnAlertOrAnApprovalSwitch() async throws {
+        let rig = try ApprovalRig(approval: [:], start: false)
+        let before = rig.secrets.data
+        #expect(throws: PhoneNotifications.Failure.approvalUnavailable) {
+            try rig.notifications.setApprovalEnabled(true, bucket: "agy")
+        }
+        #expect(rig.secrets.data == before)
+        #expect(transition(rig, agent: "agy") == nil)
+        let approving = try ApprovalRig(start: false)
+        #expect(await !approving.notifications.sendApprovalAlert(sessionID: "session-1", bucket: "agy", requestID: "RID1"))
+        await approvalSettle()
+        #expect(alerts(rig).isEmpty && alerts(approving).isEmpty)
+    }
+
     @Test func anUnknownAgentGetsNoAttentionAlertEvenWithEveryMomentOn() async throws {
         let rig = try ApprovalRig(approval: [:], start: false)
-        #expect(transition(rig, agent: "agy") == nil)
+        #expect(transition(rig, agent: "future") == nil)
         await approvalSettle()
         #expect(alerts(rig).isEmpty && rig.scheduler.sleepRequests.isEmpty)
         let known = try #require(transition(rig, agent: "codex"))

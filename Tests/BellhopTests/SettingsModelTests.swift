@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 import SwiftUI
 import Testing
@@ -1545,5 +1546,150 @@ private final class Rig {
         let tmp = TestEnv.foundationTemporaryDirectory.path
         #expect(m.store.clipsDir.path.hasPrefix(tmp))
         #expect(m.tones.sections.allSatisfy { $0.root.url.path.hasPrefix(tmp) })
+    }
+}
+
+// MARK: - Agents changes through the settings model
+
+/// The Agents page's choices and switches reach the sub-model only through `SettingsModel.perform`,
+/// the keyboard methods and `islandClosed`, so these run that path with a fake hook runner.
+@MainActor @Suite struct AgentsSettingsViaSettingsModelTests {
+    private let modelRow = HarnessRowID("claude.model")
+    private let fast = HarnessRowID("claude.fast")
+
+    private func rig() -> (SettingsModel, FakeHarnessRunner) {
+        let fake = FakeHarnessRunner()
+        let agents = AgentsSettingsModel(
+            store: HarnessSettingsStore(binary: "/fake/bellhop-hook", runner: fake.runner), home: "/Users/you")
+        let model = SettingsModel.demo(route: .agents(.home), agents: agents)
+        agents.pageDidOpen()
+        fake.answer(0, 0, harnessJSON(HarnessSnapshot(
+            harness: AgentHarness.claude, version: "sha256:t",
+            files: [HarnessFile(layer: .user, path: "/Users/you/.claude/settings.json", state: "ok")],
+            readings: [HarnessReading(id: "claude.model", value: .string("fable"), origin: .user,
+                                      layers: [HarnessLayerValue(layer: .user, value: .string("fable"))])])))
+        return (model, fake)
+    }
+
+    private func writes(_ fake: FakeHarnessRunner) -> [[String]] {
+        fake.calls.map(\.args).filter { $0.count > 1 && $0[1] == "write" }
+    }
+
+    private func opus(_ model: SettingsModel) -> Int {
+        guard let snapshot = model.agents.snapshot, let setting = HarnessCatalog.setting("claude.model"),
+              let index = HarnessCatalog.options(for: setting, instance: nil, in: snapshot)
+                .firstIndex(where: { $0.value == .string("opus") }) else { return -1 }
+        return index
+    }
+
+    @Test func aChoiceRowOpensItsPageThroughTheSettingsModel() {
+        let (model, _) = rig()
+        model.perform(.agents(.open(modelRow)))
+        #expect(model.route == .agents(.list(modelRow)))
+    }
+
+    @Test func aPickAsksAndAConfirmWritesOnceThroughTheStore() throws {
+        let (model, fake) = rig()
+        model.perform(.agents(.open(modelRow)))
+        model.perform(.agents(.pick(opus(model))))
+        #expect(model.agents.question != nil)
+        #expect(writes(fake).isEmpty, "a pick is not a write")
+        model.perform(.agents(.confirm))
+        let sent = try #require(writes(fake).last)
+        #expect(sent.count == 3)
+        let request = try #require(HarnessWriteRequest.decode(sent[2]))
+        #expect(request.id == "claude.model" && request.value == .string("opus") && request.op == "set")
+        model.perform(.agents(.confirm))
+        #expect(writes(fake).count == 1, "the question is gone and a write is running")
+    }
+
+    @Test func aSwitchClickAsksOnHomeAndAConfirmWrites() throws {
+        let (model, fake) = rig()
+        model.perform(.agents(.toggle(fast)))
+        #expect(model.agents.question?.row == fast)
+        model.perform(.agents(.confirm))
+        let request = try #require(writes(fake).last.flatMap { HarnessWriteRequest.decode($0[2]) })
+        #expect(request.id == "claude.fast" && request.value == .bool(true))
+    }
+
+    @Test(arguments: [
+        AgentsAction.pick(0), .confirm, .cancel, .toggle(HarnessRowID("claude.hooks")),
+        .toggle(HarnessRowID("claude.model")), .toggle(HarnessRowID("codex.notifications")),
+        .open(HarnessRowID("claude.hooks")), .pickFolder("/nowhere"),
+    ])
+    func anActionNoTargetDrawsIsDroppedAndWritesNothing(_ action: AgentsAction) {
+        let (model, fake) = rig()
+        let route = model.route
+        model.perform(.agents(action))
+        #expect(model.agents.question == nil && model.agents.saving == nil)
+        #expect(writes(fake).isEmpty)
+        #expect(model.route == route)
+    }
+
+    @Test func aChoiceActionOnAnotherPageOrAChoicePageThatIsNotOpenIsDropped() {
+        let (model, fake) = rig()
+        model.perform(.agents(.openFolder))
+        model.perform(.agents(.pick(opus(model))))
+        model.perform(.agents(.toggle(fast)))
+        #expect(model.agents.question == nil, "the Folder page draws neither")
+        model.perform(.back)
+        model.perform(.agents(.open(modelRow)))
+        model.perform(.agents(.pick(opus(model))))
+        model.perform(.back)  // Back closes the question and the page
+        model.perform(.agents(.confirm))
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test(arguments: ["claude.mode", "claude.allow", "claude.hooks", "claude.permissionRules"])
+    func aPermissionOrRuleRowStaysReadOnly(_ id: String) {
+        let (model, fake) = rig()
+        model.perform(.agents(.toggle(HarnessRowID(id))))
+        model.perform(.agents(.open(HarnessRowID(id))))
+        model.perform(.agents(.confirm))
+        #expect(model.agents.question == nil && model.agents.saving == nil)
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func returnOnTheAskedChoiceConfirmsAndOnAnotherChoiceDoesNot() {
+        let (model, fake) = rig()
+        model.perform(.agents(.open(modelRow)))
+        let index = opus(model)
+        #expect(model.activation(of: .agents(.pick(index))) == .agents(.pick(index)), "nothing asked yet")
+        model.perform(.agents(.pick(index)))
+        #expect(model.activation(of: .agents(.pick(index))) == .agents(.confirm))
+        #expect(model.spaceAction(of: .agents(.pick(index))) == .agents(.confirm))
+        #expect(model.activation(of: .agents(.pick(index + 1))) == .agents(.pick(index + 1)))
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func escapeAndLeftCloseTheQuestionBeforeTheyGoBack() {
+        let (model, fake) = rig()
+        model.perform(.agents(.open(modelRow)))
+        model.perform(.agents(.pick(opus(model))))
+        #expect(model.keyBack() == nil, "the question closed")
+        #expect(model.agents.question == nil)
+        #expect(model.keyBack() == .back, "then Back goes up")
+        #expect(writes(fake).isEmpty)
+    }
+
+    @Test func movingTheHighlightClosesAQuestionThatBelongsToAnotherRow() {
+        let (model, _) = rig()
+        model.perform(.agents(.open(modelRow)))
+        let index = opus(model)
+        model.perform(.agents(.pick(index)))
+        model.highlight(.agents(.pick(index)))
+        #expect(model.agents.question != nil, "the asked row itself")
+        model.highlight(.agents(.pick(index + 1)))
+        #expect(model.agents.question == nil)
+    }
+
+    @Test func closingTheIslandClosesAnOpenQuestion() {
+        let (model, fake) = rig()
+        model.perform(.agents(.toggle(fast)))
+        #expect(model.agents.question != nil)
+        model.islandClosed()
+        #expect(model.agents.question == nil)
+        model.perform(.agents(.confirm))
+        #expect(writes(fake).isEmpty)
     }
 }

@@ -42,6 +42,9 @@ enum CodexRPCError: Error, CustomStringConvertible {
     case backup
     case notTrusted
     case tooLarge
+    /// A `config/batchWrite` refusal. Codex names the reason in `config_write_error_code`; its message
+    /// can quote the file it parsed, so callers branch on the code and never print the message.
+    case configWrite(code: String, message: String)
 
     var description: String {
         switch self {
@@ -53,6 +56,7 @@ enum CodexRPCError: Error, CustomStringConvertible {
         case .backup: return "could not back up config.toml"
         case .notTrusted: return "hooks are still untrusted after the trust write"
         case .tooLarge: return "codex app-server reply is over \(CodexRPC.replyCap) bytes"
+        case .configWrite(_, let m): return "codex app-server error: \(m)"
         }
     }
 }
@@ -164,6 +168,9 @@ final class CodexRPC {
             }
             guard obj["method"] == nil, (obj["id"] as? Int) == id else { continue }
             if let err = obj["error"] as? [String: Any] {
+                if let code = (err["data"] as? [String: Any])?["config_write_error_code"] as? String {
+                    throw CodexRPCError.configWrite(code: code, message: err["message"] as? String ?? "\(err)")
+                }
                 throw CodexRPCError.server(err["message"] as? String ?? "\(err)")
             }
             guard let result = obj["result"] as? [String: Any] else { throw CodexRPCError.malformed(method) }
@@ -244,6 +251,13 @@ final class CodexRPC {
     /// The `configRequirements/read` result whole. The caller keeps only the allow-lists.
     func readRequirements() throws -> [String: Any] {
         try call("configRequirements/read", anyParams: NSNull())
+    }
+
+    /// One `config/batchWrite` of ordinary keys to the user's `config.toml`, refused by Codex unless
+    /// the file is still at `expectedVersion`. No file path is sent, so Codex can only write its own
+    /// user layer; a reply is returned whole and the caller reads what it needs.
+    func writeConfig(edits: [[String: Any]], expectedVersion: String, reload: Bool) throws -> [String: Any] {
+        try call("config/batchWrite", ["edits": edits, "expectedVersion": expectedVersion, "reloadUserConfig": reload])
     }
 
     // MARK: Whole operations

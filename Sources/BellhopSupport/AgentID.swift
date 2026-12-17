@@ -12,6 +12,7 @@ public struct AgentID: RawRepresentable, Hashable, Codable, Sendable, CustomStri
 
     public static let claude = AgentID(rawValue: "claude")
     public static let codex = AgentID(rawValue: "codex")
+    public static let agy = AgentID(rawValue: "agy")
 
     /// Nil for an agent Bellhop does not know.
     public var descriptor: AgentDescriptor? { AgentDescriptor.all.first { $0.id == self } }
@@ -59,9 +60,9 @@ public struct AgentDescriptor: Equatable, Sendable {
     }
 
     public let id: AgentID
-    /// "Claude Code", "Codex".
+    /// "Claude Code", "Codex", "Antigravity CLI".
     public let name: String
-    /// "Claude", "Codex".
+    /// "Claude", "Codex", "Antigravity".
     public let shortName: String
     public let processModel: ProcessModel
     /// Nil exactly when `phoneApprovals` is unsupported.
@@ -78,6 +79,11 @@ public struct AgentDescriptor: Equatable, Sendable {
         id: .codex, name: "Codex", shortName: "Codex", processModel: .sharedHost,
         approvalTiming: DecisionWire.codex,
         support: Dictionary(uniqueKeysWithValues: Feature.allCases.map { ($0, codexSupport($0)) }))
+
+    public static let agy = AgentDescriptor(
+        id: .agy, name: "Antigravity CLI", shortName: "Antigravity", processModel: .ownProcess,
+        approvalTiming: nil,
+        support: Dictionary(uniqueKeysWithValues: Feature.allCases.map { ($0, agySupport($0)) }))
 
     // Each table lists every feature and has no `default`, so a new `Feature` does not compile
     // until each agent says whether it supports it.
@@ -101,5 +107,28 @@ public struct AgentDescriptor: Equatable, Sendable {
         }
     }
 
-    public static let all: [AgentDescriptor] = [.claude, .codex]
+    private static func agySupport(_ feature: Feature) -> Support {
+        switch feature {
+        case .sessionStart, .stop, .hookInstall:
+            .native
+        case .prompt:
+            .emulated("PreInvocation with invocationNum 0 is the user's prompt")
+        case .shell:
+            .emulated("run_command is shown as Bash once it finishes (PostToolUse); no running-tool line or approval-wait state is shown")
+        case .edit:
+            .unsupported("edit tools are undocumented; they show under their native name")
+        case .permissionRequest:
+            .unsupported("agy sends no event while it waits for approval")
+        case .question:
+            .unsupported("agy has no question event")
+        case .subagent:
+            .unsupported("subagent hooks are unverified; their events are dropped")
+        case .phoneAlerts, .launch, .resume, .harnessSettings:
+            .unsupported("not offered for Antigravity yet")
+        case .phoneApprovals:
+            .unsupported("comes with notch approvals")
+        }
+    }
+
+    public static let all: [AgentDescriptor] = [.claude, .codex, .agy]
 }

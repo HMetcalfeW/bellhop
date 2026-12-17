@@ -50,7 +50,7 @@ enum SettingsEffect: Equatable {
     case chooseFile
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
-    case refreshHookStatus   // settings became visible: read both agents' hook status again
+    case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
@@ -522,6 +522,8 @@ final class SettingsModel {
         dragging = false
         volumeDraft = nil
         confirmingHookOff = nil
+        // A question left open would still be there, ready to write, when the island opens again.
+        _ = agents.closeQuestion()
         reveal = nil
         keyFocus = nil
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
@@ -792,11 +794,7 @@ extension SettingsModel {
     /// An Agents action is valid only on the Agents page that draws its target. A page it opens is
     /// entered through `go`, like every other route change.
     private func performAgents(_ action: AgentsAction) {
-        guard isShown, case .agents(let page) = route else { return }
-        switch (page, action) {
-        case (.home, .tab), (.home, .openFolder), (.home, .open), (.home, .retry), (.home, .reveal), (.folder, .pickFolder): break
-        default: return
-        }
+        guard isShown, case .agents(let page) = route, agents.accepts(action, on: page) else { return }
         if let next = agents.perform(action) { go(.agents(next)) }
     }
 
@@ -922,6 +920,7 @@ extension SettingsModel {
         keyFocus = row
         reveal = row
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
+        if case .agents(let action) = row { agents.highlightMoved(to: action) }
     }
 
     /// The pointer moved: the keyboard highlight is gone.
@@ -931,6 +930,8 @@ extension SettingsModel {
     /// asking, where it is "Turn Off".
     func activation(of row: SettingsAction) -> SettingsAction {
         if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
+        // A key confirms an Agents question only when the change does not loosen what the agent asks.
+        if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
         return row
     }
 
@@ -948,6 +949,7 @@ extension SettingsModel {
             confirmingHookOff = nil
             return nil
         }
+        if agents.closeQuestion() { return nil }
         return backAction
     }
 }
@@ -1785,7 +1787,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
-    case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving"
+    case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
@@ -1797,7 +1799,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
-             .hooksReceiving: .hooks
+             .hooksReceiving, .hooksAntigravity: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
@@ -1812,6 +1814,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksRunning: .running
         case .hooksNone: .nothingInstalled
         case .hooksUpdate: .outdated
+        case .hooksAntigravity: .allInstalled
         case .general:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed; return s }()
         case .generalUsageOff:

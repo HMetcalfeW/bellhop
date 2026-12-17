@@ -372,7 +372,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
         rig.controller.handle(.activate)
         #expect(rig.model.route == .hooks)
-        #expect(rig.hookRuns.value == ["status"], "opening Hooks does not install anything")
+        #expect(rig.hookRuns.value == ["status", "agy-status"], "opening Hooks only reads each agent's status")
 
         rig.ui.hovered = .settings(.openHooks)
         let runs = rig.hookRuns.value.count

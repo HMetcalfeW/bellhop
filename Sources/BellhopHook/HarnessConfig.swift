@@ -3,7 +3,8 @@ import Darwin
 import Foundation
 
 /// `bellhop-hook harness-config read <claude|codex> [--cwd <absolute folder>] [--models]`: one
-/// versioned JSON snapshot of a harness's settings, for the app's Agents page.
+/// versioned JSON snapshot of a harness's settings, for the app's Agents page. `write` is
+/// `HarnessConfigWrite`.
 ///
 /// The files and replies this reads hold secrets (a Claude `env` block, a hook command, a Codex MCP
 /// server's `env` and headers, instructions, provider tables). The projections in `BellhopSupport`
@@ -33,7 +34,10 @@ enum HarnessConfig {
 
     static func run(_ arguments: ArraySlice<String>) -> Int32 {
         signal(SIGPIPE, SIG_IGN)
-        guard arguments.first == "read" else { return fail(badArguments, "usage: harness-config read <claude|codex> [--cwd <folder>] [--models]") }
+        if arguments.first == "write" { return HarnessConfigWrite.run(arguments.dropFirst()) }
+        guard arguments.first == "read" else {
+            return fail(badArguments, "usage: harness-config read <claude|codex> [--cwd <folder>] [--models] | write '<request>'")
+        }
         switch parse(arguments.dropFirst()) {
         case .failure(let refusal):
             return fail(badArguments, refusal.message)
@@ -96,9 +100,27 @@ enum HarnessConfig {
 
     // MARK: Claude
 
-    private enum FileRead { case missing, unreadable, bytes(Data) }
+    enum FileRead { case missing, unreadable, bytes(Data) }
+
+    /// What a Claude read found: the snapshot, and the user file's bytes the snapshot's version is
+    /// the hash of, so a write can compare against the very bytes it was shown.
+    struct ClaudeLoad {
+        let snapshot: HarnessSnapshot
+        let userData: Data?
+        /// "ok", "missing" or "invalid".
+        let userState: String
+        /// The user's file with links followed: where a write lands.
+        let userTarget: URL
+    }
 
     static func readClaude(_ request: Request) -> Int32 {
+        guard let load = loadClaude(request) else { return fail(unreadable, "the settings file cannot be read") }
+        if load.userState == "invalid" { return fail(notJSON, "the settings file is not valid JSON") }
+        return emit(load.snapshot, tooLargeExit: unreadable)
+    }
+
+    /// Nil when the user's file exists and cannot be read.
+    static func loadClaude(_ request: Request) -> ClaudeLoad? {
         let claudeDir = Installer.home.appendingPathComponent(".claude", isDirectory: true)
         // Highest precedence first; the user's file is always last. `shown` is the path the app is told.
         var paths: [(layer: HarnessLayer, url: URL, shown: String)] = []
@@ -128,7 +150,7 @@ enum HarnessConfig {
             case .missing:
                 layers.append((entry.layer, nil))
             case .unreadable:
-                if index == userIndex { return fail(unreadable, "the settings file cannot be read") }
+                if index == userIndex { return nil }
                 unreadableLayers.insert(index)
                 layers.append((entry.layer, nil))
             case .bytes(let data):
@@ -136,7 +158,6 @@ enum HarnessConfig {
             }
         }
         let (readings, states) = ClaudeSettingsProjection.readings(layers: layers, fileNames: fileNames)
-        if states[userIndex] == "invalid" { return fail(notJSON, "the settings file is not valid JSON") }
 
         let files = paths.enumerated().map { index, entry in
             HarnessFile(layer: entry.layer, path: entry.shown, state: unreadableLayers.contains(index) ? "unreadable" : states[index])
@@ -144,12 +165,13 @@ enum HarnessConfig {
         let snapshot = HarnessSnapshot(
             harness: .claude, version: ClaudeSettingsProjection.version(of: layers[userIndex].data), cwd: request.cwd,
             files: files, readings: readings, blind: ["managed", "shellEnvironment", "settingsFlag"])
-        return emit(snapshot, tooLargeExit: unreadable)
+        return ClaudeLoad(snapshot: snapshot, userData: layers[userIndex].data, userState: states[userIndex],
+                          userTarget: userFile)
     }
 
     /// Opened without blocking and read once: a project's file can be a FIFO, and a blocking open
     /// or read would hang the hook for good. Only a regular file of at most 1 MB is read.
-    private static func readSettings(_ url: URL) -> FileRead {
+    static func readSettings(_ url: URL) -> FileRead {
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return errno == ENOENT || errno == ENOTDIR ? .missing : .unreadable }
         defer { close(fd) }
@@ -239,7 +261,7 @@ enum HarnessConfig {
 
     /// True only when the path is known not to exist (a dangling link included). A path that cannot
     /// be checked for another reason, such as a folder with no search permission, is not missing.
-    private static func isMissing(_ path: String) -> Bool {
+    static func isMissing(_ path: String) -> Bool {
         var info = stat()
         return stat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
@@ -264,7 +286,7 @@ enum HarnessConfig {
 
     /// The first executable codex, as `CodexInstaller.findCodex` finds it, without its stderr line:
     /// a failed read prints one line only.
-    private static func locateCodex() -> URL? {
+    static func locateCodex() -> URL? {
         let env = ProcessInfo.processInfo.environment
         return CodexLocator.resolve(environment: env, home: Installer.home,
                                     systemBinDirs: CodexLocator.systemBinDirs(forHook: env))?.url
@@ -279,6 +301,7 @@ enum HarnessConfig {
         case .server?: return "codex app-server returned an error"
         case .tooLarge?: return "codex app-server reply is too large"
         case .malformed?: return "codex app-server sent a reply this version does not read"
+        case .configWrite?: return "codex app-server refused the write"
         default: return "codex app-server failed"
         }
     }
@@ -297,12 +320,12 @@ enum HarnessConfig {
         return 0
     }
 
-    private static func fail(_ code: Int32, _ message: String) -> Int32 {
+    static func fail(_ code: Int32, _ message: String) -> Int32 {
         note(message)
         return code
     }
 
-    private static func note(_ message: String) {
+    static func note(_ message: String) {
         FileHandle.standardError.write(Data("bellhop-hook harness-config: \(message)\n".utf8))
     }
 }

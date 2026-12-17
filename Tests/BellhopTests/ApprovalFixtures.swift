@@ -3,9 +3,9 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Shared fixtures for the approval path (docs/plans/bellhop-phone-relay.md). Internal so
-// the end-to-end tests can reuse them. Nothing here touches a network, a Keychain, a
-// notification, the real home or the real support directory.
+// Shared fixtures for the approval path. Internal so the end-to-end tests can reuse them.
+// Nothing here touches a network, a Keychain, a notification, the real home or the real support
+// directory.
 
 // MARK: - Time
 
