@@ -421,6 +421,82 @@ private enum Files {
         await pastDeferralTimers(of: store)
         #expect(calls == 1)  // the session was replaced, so there is nothing to jump to
     }
+
+    @MainActor
+    @Test func aJumpReadsAgainForARunWithNoTerminalWhoseRolloutAppearedLate() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var rollout: TitleLookup.Details?
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return rollout }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(store.sessions["a"]?.origin == .unknown)
+        #expect(reads == 1)
+        rollout = .init(originator: "codex_vscode")
+        #expect(!store.deferJumpIfNeeded("a") { _ in })  // settled before the click proceeds
+        #expect(reads == 2)
+        #expect(store.sessions["a"]?.origin == .vscode)
+    }
+
+    @MainActor
+    @Test func aRunWithNoRolloutIsReadOncePerClickAndStaysUnknown() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(reads == 3)
+        #expect(store.sessions["a"]?.origin == .unknown)
+    }
+
+    /// The re-read must carry a newer revision than the first read, or a lookup that recorded only a
+    /// branch (so the originator slot is already current) would discard the originator found later.
+    @MainActor
+    @Test func aLateOriginatorIsAppliedEvenAfterAnEarlierReadRecordedOnlyABranch() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var rollout = TitleLookup.Details(branch: "main")
+        store.detailsLookup = { _, _, _ in rollout }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(store.sessions["a"]?.originator == nil)
+        rollout = .init(originator: "codex_vscode")
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(store.sessions["a"]?.origin == .vscode)
+    }
+
+    @MainActor
+    @Test func aJumpDoesNotReadAgainForASessionWithATerminal() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }  // no originator, so only the terminal rules it out
+        store.ingest(agentEnvelope("SessionStart", session: "tty", agent: "codex", ts: 1, tty: "ttys004"))
+        #expect(store.sessions["tty"]?.originator == nil)
+        #expect(store.sessions["tty"]?.origin == .cli)
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("tty") { _ in })
+        #expect(reads == before)
+    }
+
+    @MainActor
+    @Test func aJumpDoesNotReadAgainForASessionWhoseOriginatorIsKnown() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return .init(originator: "codex_cli_rs") }
+        store.ingest(agentEnvelope("SessionStart", session: "known", agent: "codex", ts: 1))
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("known") { _ in })
+        #expect(reads == before)
+    }
+
+    @MainActor
+    @Test func aClaudeJumpNeverReadsTheRolloutAgain() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }
+        store.ingest(agentEnvelope("SessionStart", session: "c", ts: 1))
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("c") { _ in })
+        #expect(reads == before)
+    }
 }
 
 @Suite struct CodexResumeByRolloutTests {
@@ -517,14 +593,13 @@ private enum Files {
         #expect(rec.apps.isEmpty)
     }
 
-    @Test func anUnknownSessionWithoutATtyOpensVSCodeOnlyWhenSomethingHandlesIt() {
-        let withHandler = recorder()
-        Jumper.jump(to: live(originator: nil), io: withHandler.io)
-        #expect(withHandler.urls.map(\.absoluteString) == ["vscode://file/work/app"])
-
-        let without = recorder(handler: false)
-        Jumper.jump(to: live(originator: nil), io: without.io)
-        #expect(without.urls.isEmpty)
+    @Test(arguments: [true, false])
+    func anUnknownSessionWithoutATtyNeverOpensVSCode(handler: Bool) {
+        let rec = recorder(handler: handler)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(originator: nil), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.untouched)
     }
 }
 

@@ -480,15 +480,14 @@ private func uuid7(at date: Date) -> String {
         #expect(outcomes == [nil])
     }
 
-    @Test func noTUIForASessionOfUnknownOriginStillFallsBackToTheEnvelopesApp() {
+    @Test func noTUIForASessionOfUnknownOriginAndNoTerminalHasNowhereToGo() {
         let rec = JumpRecorder()
         let lookup = Lookup()
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: liveCodex(), io: io(rec, lookup)) { outcomes.append($0) }
         lookup.completions[0](.unjudged)
-        #expect(rec.runs.isEmpty)
-        #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
-        #expect(outcomes == [nil])
+        #expect(rec.untouched)
+        #expect(outcomes == [.codexNoTerminal])
     }
 
     /// The real matching over a fixed process table, as the app runs it.

@@ -281,11 +281,12 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(outcomes == [nil])
     }
 
-    @Test func aCodexSessionWithAnEmptyTtyStillOpensTheExtension() {
+    @Test func aCodexSessionWithAnEmptyTtyAndNoRolloutDoesNotOpenTheExtension() {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        Jumper.jump(to: codexSession(tty: "", env: [:]), io: rec.io)
-        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
-        #expect(rec.runs.isEmpty)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: codexSession(tty: "", env: [:]), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.untouched)
     }
 }

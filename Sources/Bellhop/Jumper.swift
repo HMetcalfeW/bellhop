@@ -147,6 +147,7 @@ enum JumpIssue: Equatable {
     case threadUnavailable
     case appUnavailable
     case codexTerminalClosed
+    case codexNoTerminal
     case codexTabNotFound
     case codexCommandMissing
     case invalidSessionID
@@ -161,6 +162,7 @@ enum JumpIssue: Equatable {
         case .threadUnavailable: "Bellhop couldn’t open this Codex thread in VS Code."
         case .appUnavailable: "Bellhop couldn’t open an app for this session."
         case .codexTerminalClosed: "This Codex session’s terminal is closed."
+        case .codexNoTerminal: "This Codex run has no terminal Bellhop can open."
         case .codexTabNotFound: "Couldn’t find this Codex session’s tab."
         case .codexCommandMissing: "Couldn’t find the codex command."
         case .invalidSessionID: "This session’s ID is invalid."
@@ -273,11 +275,19 @@ enum Jumper {
     }
 
     private static func jumpToApp(_ s: AgentSession, io: JumpIO, completion: @escaping (JumpIssue?) -> Void) {
-        if opensInVSCode(s, io: io) {
+        if opensInVSCode(s) {
             io.trace("jump session=\(s.id): route=vscode-url")
             openCodexThread(cwd: s.cwd, id: s.id, io: io) { opened in
                 completion(opened ? nil : .threadUnavailable)
             }
+            return
+        }
+        // A Codex run with no terminal and an origin Bellhop cannot place (a one-shot `codex exec`
+        // another tool started, or an originator not read yet) has nowhere to go: guessing the IDE
+        // would open it for a run that never was there.
+        if s.agent == CodexHistory.agent, s.origin == .unknown, !s.hasTerminal {
+            io.trace("jump session=\(s.id): route=none, a Codex run with no terminal and no VS Code evidence")
+            completion(.codexNoTerminal)
             return
         }
         focusTerminal(of: s, io: io, completion: completion)
@@ -409,16 +419,10 @@ enum Jumper {
         io.openApp(bundle, [folder], completion)
     }
 
-    /// A Codex session belongs in VS Code when its rollout says so, or when it has no terminal
-    /// and nothing says otherwise while VS Code can handle `vscode://`. A CLI session takes the
-    /// terminal path even without a tty.
-    private static func opensInVSCode(_ s: AgentSession, io: JumpIO) -> Bool {
-        guard s.agent == CodexHistory.agent else { return false }
-        switch s.origin {
-        case .vscode: return true
-        case .cli: return false
-        case .unknown: return (s.tty ?? "").isEmpty && io.hasHandler("vscode")
-        }
+    /// A Codex session belongs in VS Code only when its rollout says so. Having no terminal is not
+    /// evidence: headless `codex exec` runs have none either.
+    private static func opensInVSCode(_ s: AgentSession) -> Bool {
+        s.agent == CodexHistory.agent && s.origin == .vscode
     }
 
     static func bundleID(forTermProgram term: String?) -> String? {

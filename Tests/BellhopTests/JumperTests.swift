@@ -60,6 +60,13 @@ private func live(_ id: String = "019a-b", agent: String = "claude", cwd: String
     return s
 }
 
+/// A Codex thread the VS Code extension started: its rollout names the extension as the originator.
+private func vscodeCodex(_ id: String = "019a-b", cwd: String = "/work/app") -> AgentSession {
+    var s = live(id, agent: "codex", cwd: cwd)
+    s.originator = "codex_vscode"
+    return s
+}
+
 private func past(_ id: String, agent: String = "claude", cwd: String = "/work/app") -> HistoryEntry {
     HistoryEntry(id: id, agent: agent, cwd: cwd, title: "t", lastActive: t0)
 }
@@ -376,7 +383,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
     @Test func liveCodexSessionOpensTheFolderThenTheThread() {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        Jumper.jump(to: live("019a-b", agent: "codex", cwd: "/work/my app"), io: rec.io)
+        Jumper.jump(to: vscodeCodex("019a-b", cwd: "/work/my app"), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
         #expect(rec.runs.isEmpty && rec.apps.isEmpty)
         rec.urlCompletions[0](false)  // even if the first open reports failure
@@ -388,7 +395,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
         var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: live(agent: "codex", cwd: ""), io: rec.io) { outcomes.append($0) }
+        Jumper.jump(to: vscodeCodex(cwd: ""), io: rec.io) { outcomes.append($0) }
         rec.urlCompletions[0](false)
         #expect(outcomes == [.threadUnavailable])
     }
@@ -396,7 +403,7 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
     @Test func liveCodexSessionWithoutAFolderOpensTheThreadOnly() {
         let rec = JumpRecorder()
         rec.handlers = ["vscode"]
-        Jumper.jump(to: live("019a-b", agent: "codex", cwd: ""), io: rec.io)
+        Jumper.jump(to: vscodeCodex("019a-b", cwd: ""), io: rec.io)
         #expect(rec.urls.map(\.absoluteString) == ["vscode://openai.chatgpt/local/019a-b"])
     }
 
@@ -409,6 +416,115 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         Jumper.jump(to: s, io: io) { outcomes.append($0) }
         #expect(outcomes == [.codexTerminalClosed])
         #expect(rec.untouched)
+    }
+
+    @Test func headlessCodexRunWithNoEvidenceOfVSCodeNeverOpensTheIDE() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var outcomes: [JumpIssue?] = []
+        let s = live("019a-b", agent: "codex", cwd: "/work/app")  // no tty, no rollout, no originator
+        #expect(s.origin == .unknown)
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.untouched)
+        #expect(rec.traces.contains { $0.contains("route=none") })
+        #expect(!rec.traces.contains { $0.contains("vscode-url") })
+    }
+
+    @Test(arguments: ["", "??", "?"])
+    func aTtyThatIsNotATerminalIsNoTerminalEither(_ tty: String) {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(agent: "codex", tty: tty), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.untouched)
+    }
+
+    @Test func unknownOriginWithAnUnrecognisedOriginatorAndNoTerminalIsStillNoTerminal() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var s = live(agent: "codex")
+        s.originator = "some_other_client"
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.untouched)
+    }
+
+    @Test func unknownOriginWithATerminalKeepsItsTerminalBehaviour() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var s = live(agent: "codex", tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"])
+        s.originator = "some_other_client"
+        #expect(s.origin == .unknown)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(rec.urls.isEmpty)
+        #expect(rec.runs.count == 1)
+        #expect(rec.runs[0].args[1].contains(#"tty of tab tabNumber of targetWindow is "/dev/ttys004""#))
+        rec.finishRun(0, output: "true\n")
+        #expect(outcomes == [nil])
+    }
+
+    @Test func codexExecOriginatorTakesTheTerminalPathNotTheIDE() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var s = live(agent: "codex")
+        s.originator = "codex_exec"
+        #expect(s.origin == .cli)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(rec.urls.isEmpty)
+        #expect(!outcomes.contains(.codexNoTerminal))
+    }
+
+    @Test func vscodeOriginStillOpensTheThreadWithoutATerminal() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: vscodeCodex(), io: rec.io) { outcomes.append($0) }
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
+        rec.urlCompletions[0](true)
+        #expect(rec.urls.last?.absoluteString == "vscode://openai.chatgpt/local/019a-b")
+        rec.urlCompletions[1](true)
+        #expect(outcomes == [nil])
+    }
+
+    @Test func aRunWhoseOriginatorIsStillBeingReadKeepsThePendingResult() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var s = live(agent: "codex")
+        s.jumpMetadataPending = true
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexTabNotFound])
+        #expect(rec.untouched)
+    }
+
+    @Test func noTerminalNoticeOffersRetryAndNeverResume() {
+        #expect(JumpIssue.codexNoTerminal.message == "This Codex run has no terminal Bellhop can open.")
+        let live = JumpRecovery(sessionID: "s1", issue: .codexNoTerminal)
+        #expect(live.buttons(canRetry: true).map(\.label) == ["Retry jump"])
+        #expect(live.buttons(canRetry: true).map(\.target) == [.retryJump])
+        #expect(live.buttons(canRetry: false).isEmpty)
+        let closed = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
+        #expect(closed.buttons(canRetry: true).map(\.label) == ["Resume in Terminal", "Retry jump"])
+    }
+
+    /// Routing only: the same session goes to the notice before its originator is known and to VS Code
+    /// after. Reading the originator again is covered by the store tests.
+    @Test func onceTheOriginatorIsKnownTheSameJumpRoutesToVSCode() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var s = live("019a-b", agent: "codex", cwd: "/work/app")
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.urls.isEmpty)
+        s.originator = "codex_vscode"
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
     }
 
     @Test func terminalTabFoundDoesNothingMore() {
