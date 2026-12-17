@@ -801,6 +801,7 @@ Names and shapes the packages build against. Bodies are the builders'.
 | WP-A1 | `struct LocalApprovals { var requests: () -> [LocalRequest]; var decide: (String, ReplyDecision) -> Bool; var handBack: (String) -> Void }` (`handBack` takes a session id) : the seam the island holds. Default: no requests, refuses everything. |
 | WP-A2 | On `ApprovalCoordinator`: init gains `local: (String) -> Bool`, `sessionKnown: (String, String) -> Bool`, `onLocalChange: ([LocalRequest]) -> Void`, `onLocalDecision: (LocalRequest, ReplyDecision) -> Void`, each with a default that leaves today's behaviour. `var localRequests`, `func decideLocally(_:_:) -> Bool`, `func handBack(sessionID:)`, `func localSettingChanged()`, `func sessionMoved(agent:sessionID:agentID:event:tool:input:)`. |
 | WP-A4 | `SessionStore.permissionAnswered(sessionID:agentID:transcriptPath:tool:)`. |
+| WP-A7 | `Await.eventFields` gains `transcript_path`; `ApprovalCoordinator.Parsed` and `LocalRequest` gain `transcriptPath: String?`, which `onLocalDecision` hands to `permissionAnswered`. |
 | WP-A5 | `IslandController.approvals: LocalApprovals`, `func approvalsChanged()`; target `IslandTarget.approval(ApprovalAction)` with `.allow(id)`, `.deny(id)`, `.claim`, `.terminal(sessionID)`, `.show(sessionID)`; `IslandTarget.approvalCard` (the card's keyboard stop: no session id, not `inList`, performs nothing); `KeyAction.allow`, `.deny`, `.tab(Int)`. |
 | WP-A6 | `enum LocalApprovalSetting { static func isOn(_ agent:) ; static func set(_:agent:) }`; `struct ApprovalHooks { func sync(_ agent:, completion:) }` behind a protocol, taking "hooks on", "local on" and "phone on" as closures. |
 
@@ -1116,12 +1117,19 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 ### WP-A7: wiring, end to end, docs
 
 - **Owns:** `Sources/Bellhop/App.swift`, `Tests/BellhopTests/ApprovalEndToEndTests.swift`,
-  `README.md`, `docs/TODO.md`, `AGENTS.md` (section 12, once the owner has approved the wording).
+  `README.md`, `docs/TODO.md`, `AGENTS.md` (section 12, once the owner has approved the wording),
+  and the path of a Codex worker's `transcript_path`: `Sources/BellhopHook/Await.swift`,
+  `Sources/Bellhop/ApprovalCoordinator.swift`, `Sources/Bellhop/LocalApproval.swift`,
+  `scripts/test-hook.sh` and the tests of those files.
 - **Depends on:** A2, A3, A4, A5, A6.
 - **Spec.** `makeApprovalPath` hands the coordinator the setting, the store's "live session of
   this agent" and the two callbacks; `onLocalChange` reaches the island, `onLocalDecision` reaches
-  `permissionAnswered`, passing the request's `agent_id` and its `transcript_path` (a Codex
-  worker sends no `agent_id`, so the coordinator must carry the path through);
+  `permissionAnswered`, passing the request's `agent_id` and its `transcript_path`. A Codex
+  worker sends no `agent_id`, and today its path never reaches the store: `Await.eventFields`
+  does not send it, `ApprovalCoordinator`'s `Parsed` does not read it and `LocalRequest` has no
+  field for it. A7 adds `transcript_path` to `Await.eventFields` (bounded by `fieldLimit`, like
+  the other string fields), a `transcriptPath` to `Parsed` and to `LocalRequest`, and a
+  `scripts/test-hook.sh` check that the request the hook sends carries it for `codex-await`;
   the event socket's handler also calls `sessionMoved`; the settings page
   gets `localSettingChanged`. README: a section "Allow and Deny in the notch" with how to turn it
   on, the keys, what is never done for you, the Codex sentence, and the limits in risks 2 and 6.

@@ -62,12 +62,12 @@ private final class Transitions {
     }
 
     private func send(_ store: SessionStore, _ harness: AnsweredHarness, _ name: String, _ ts: Double,
-                      _ fields: [String: Any] = [:]) {
+                      _ fields: [String: Any] = [:], replay: Bool = false) {
         var fields = fields
         if harness == .codex, fields["transcript_path"] == nil { fields["transcript_path"] = codexMainThread }
         var e = envelope(name, session: harness.sessionID, ts: ts, extra: fields)
         e["agent"] = harness.rawValue
-        store.ingest(e)
+        store.ingest(e, replay: replay)
     }
 
     private func row(_ store: SessionStore, _ harness: AnsweredHarness) -> AgentSession? {
@@ -366,6 +366,19 @@ private final class Transitions {
         #expect(row(store, .claude) == before)
     }
 
+    /// The fallback is for the notification, which names no tool. The main thread's own request for
+    /// the same tool is a different prompt and stays.
+    @Test func aSubagentWithNothingOfItsOwnLeavesTheMainThreadsNamedRequest() {
+        let store = makeStore()
+        send(store, .claude, "UserPromptSubmit", 1)
+        askBash(store, .claude, "make main", callID: "m1", from: 2)
+        let before = row(store, .claude)
+
+        answer(store, .claude, .worker)
+        #expect(row(store, .claude) == before)
+        #expect(row(store, .claude)?.attention?.detail == "make main")
+    }
+
     // MARK: Transitions
 
     @Test(arguments: AnsweredHarness.allCases)
@@ -400,6 +413,20 @@ private final class Transitions {
 
         answer(store, harness)
         #expect(row(store, harness)?.phase == .attention)
+        #expect(transitions.calls.isEmpty)
+    }
+
+    /// A restored session never sounds or peeks, so answering it reports no change of phase either.
+    @Test(arguments: AnsweredHarness.allCases)
+    func aRestoredSessionReportsNoTransition(_ harness: AnsweredHarness) {
+        let transitions = Transitions()
+        let store = makeStore(transitions)
+        send(store, harness, "PreToolUse", 1, harness.start("swift build", id: "c1"), replay: true)
+        send(store, harness, "PermissionRequest", 2, harness.request("swift build"), replay: true)
+        #expect(row(store, harness)?.phase == .attention)
+
+        answer(store, harness)
+        #expect(row(store, harness)?.phase == .working)
         #expect(transitions.calls.isEmpty)
     }
 }
