@@ -9,6 +9,13 @@ public enum HarnessContract {
     public static let maxSnapshotBytes = 1_048_576
     /// The most a write request may be; the hook answers a larger one `malformed`.
     public static let maxRequestBytes = 16 * 1024
+
+    /// The only texts the hook sends for a value Codex refused. Codex's own message is never relayed, so the
+    /// app and its tests name these and not copies.
+    public static let codexValueRefused = "Codex did not accept that value."
+    public static let codexSettingUnknown = "Codex does not know that setting."
+    public static let codexSettingNotFound = "Codex could not find that setting."
+    public static let codexRefusalPhrases = [codexValueRefused, codexSettingUnknown, codexSettingNotFound]
 }
 
 public enum HarnessLayer: String, Codable, Sendable { case user, project, local, environment, managed, flags }

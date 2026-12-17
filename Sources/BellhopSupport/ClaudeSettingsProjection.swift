@@ -107,7 +107,7 @@ public enum ClaudeSettingsProjection {
     typealias RepeatFinder = (Data, [JSONTextEdit.MemberRow]) -> [JSONTextEdit.RepeatedMembers]?
 
     /// The members of each `each` table that the editor cannot address because a key on the way to the row's
-    /// leaf appears more than once in the file. `JSONDecoder` keeps the last of two equal keys, but the editor
+    /// leaf appears more than once in the file. `JSONDecoder` keeps one of two equal keys, but the editor
     /// refuses the file there, so such a member reads but cannot be written. One pass over the file's tokens,
     /// by the editor's own notion of an equal key, answers for every row; a file with no members is not parsed.
     private static func repeatedMembers(in data: Data, _ facts: LayerFacts,

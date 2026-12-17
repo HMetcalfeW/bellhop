@@ -1461,6 +1461,18 @@ wres "harness-config/write claude: a member written with an escape is the same m
 check "harness-config/write claude: the escaped member took the setting, and no second member was made" expect_edit "$T/hw-d1.json" "$DH/.claude/settings.json" '"autoCompactWindow": 100000' '"autoCompactWindow": 100000, "effortLevel": "low"'
 rm -rf "$DH"
 
+# A member whose key appears twice reads but cannot be addressed: the editor refuses such a file, so the read
+# says the user's file does not hold it and the write is refused before it touches anything.
+RH="$T/hw-repeat-home"; mkdir -p "$RH/.claude"
+printf '{\n  "modelSettings": {\n    "claude-a": {"effortLevel": "low"},\n    "claude-a": {"effortLevel": "high"}\n  }\n}\n' > "$RH/.claude/settings.json"
+cp "$RH/.claude/settings.json" "$T/hw-r0.json"
+HCH="$RH" runhc read claude
+check "harness-config/read claude: a member whose key appears twice is not held by the user's file" hjq "R[('claude.effort','claude-a')]['inUserFile'] is False"
+HCH="$RH" runhc write "$(mkreq claude claude.effort set "$(cver "$RH/.claude/settings.json")" '{"string":"xhigh"}' claude-a)"
+wres "harness-config/write claude: a member whose key appears twice is refused" 1 "d=={'v':1,'status':'refused','reason':'badInstance'}"
+check "harness-config/write claude: that member: byte-identical, no backup, no original" bash -c "cmp -s '$T/hw-r0.json' '$RH/.claude/settings.json' && [ \"\$(ls -A '$RH/.claude')\" = settings.json ]"
+rm -rf "$RH"
+
 # Symlinked settings: written through the link, backed up beside the real file.
 SLH="$T/hw-link-home"; SLR="$T/hw-link-real"
 mkdir -p "$SLH/.claude" "$SLR"; printf '{\n  "model": "opus"\n}\n' > "$SLR/settings.json"; ln -s "$SLR/settings.json" "$SLH/.claude/settings.json"

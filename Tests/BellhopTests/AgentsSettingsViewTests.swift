@@ -719,10 +719,8 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
 
     /// The refused-value shot shows only text the hook sends: it relays one fixed phrase, never Codex's own.
     @Test func theRefusedChoiceShotShowsAPhraseTheHookSends() throws {
-        let hookPhrases = ["Codex did not accept that value.", "Codex does not know that setting.",
-                           "Codex could not find that setting."]
         let status = try #require(AgentsSettingsModel.demo(.choiceRefused).writeStatus)
-        #expect(hookPhrases.contains(status.text), "\(status.text)")
+        #expect(HarnessContract.codexRefusalPhrases.contains(status.text), "\(status.text)")
     }
 
     @Test func aLongModelListScrollsAndItsNamesAreCutInsideTheRow() throws {

@@ -659,7 +659,7 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         #expect(pick("claude.effort", "claude-ok", in: result)?.inUserFile == true)
     }
 
-    /// `JSONDecoder` keeps the last of two equal keys, so the member reads, but the editor refuses a file in
+    /// `JSONDecoder` keeps one of two equal keys, so the member reads, but the editor refuses a file in
     /// which the path repeats a key; the reader says the member is not held. Only the row whose own path
     /// repeats is affected, and spellings that unescape to the same key count as one key.
     @Test(arguments: [

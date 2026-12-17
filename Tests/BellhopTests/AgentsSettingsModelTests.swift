@@ -1883,8 +1883,7 @@ private let openModel = HarnessRowID("claude.model")
     }
 
     /// The hook's phrases already say that Codex refused, so the page shows one sentence and not two.
-    @Test(arguments: ["Codex did not accept that value.", "Codex does not know that setting.",
-                      "Codex could not find that setting."])
+    @Test(arguments: HarnessContract.codexRefusalPhrases)
     func aCodexRefusalIsOneSentenceNotTwo(message: String) {
         let shown = status(HarnessWriteResult(status: "invalid", message: message), harness: .codex, id: "codex.model")
         #expect(shown.text == message)

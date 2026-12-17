@@ -1440,7 +1440,7 @@ extension AgentsSettingsModel {
             writeStatus = result(HarnessWriteResult(status: "conflict"), "claude.model", value: opus)
         case .choiceRefused:
             // One of the fixed phrases `bellhop-hook` sends for a value Codex refused; it never relays Codex's text.
-            writeStatus = result(HarnessWriteResult(status: "invalid", message: "Codex did not accept that value."),
+            writeStatus = result(HarnessWriteResult(status: "invalid", message: HarnessContract.codexValueRefused),
                                  "codex.model", value: .string("gpt-6.2-astra"))
         case .choiceReadonly:
             writeStatus = result(HarnessWriteResult(status: "readonly"), "codex.web", value: .string("live"))

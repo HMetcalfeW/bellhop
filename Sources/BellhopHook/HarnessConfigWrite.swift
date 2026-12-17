@@ -462,9 +462,9 @@ enum HarnessConfigWrite {
         }
         switch code {
         case "configVersionConflict": return Outcome("conflict")
-        case "configValidationError": return Outcome("invalid", message: "Codex did not accept that value.")
-        case "configSchemaUnknownKey": return Outcome("invalid", message: "Codex does not know that setting.")
-        case "configPathNotFound": return Outcome("invalid", message: "Codex could not find that setting.")
+        case "configValidationError": return Outcome("invalid", message: HarnessContract.codexValueRefused)
+        case "configSchemaUnknownKey": return Outcome("invalid", message: HarnessContract.codexSettingUnknown)
+        case "configPathNotFound": return Outcome("invalid", message: HarnessContract.codexSettingNotFound)
         case "configRequirementReadonly", "configLayerReadonly": return Outcome("readonly")
         default: return failed("codex app-server refused the write")
         }
