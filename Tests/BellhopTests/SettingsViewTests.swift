@@ -344,7 +344,9 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
     /// A test that reads a list region or a native region passes the one it reads.
     private func controller(for model: SettingsModel, ready: (IslandUI) -> Bool = { _ in true }) async throws -> IslandController {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                 history: HistoryStore(preview: []))
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        c.runHooks = { _, _ in }
+        c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         let ui = c.ui
         ui.notch = pxNotch

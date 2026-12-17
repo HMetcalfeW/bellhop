@@ -113,7 +113,9 @@ import Testing
     @Test func aControllerBuiltInATestNeverReadsTheMachinesCursor() {
         _ = TestEnv.support
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        c.runHooks = { _, _ in }
+        c.general = fakeGeneralControls()
         #expect(c.pointerLocation() == NSPoint(x: -5000, y: -5000))
     }
 

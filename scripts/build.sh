@@ -188,7 +188,7 @@ install_app() {
   mv "$staged" "$DEST"
   swapped=1
   scripts/relaunch.sh start "$DEST"
-  install_state=done
+  install_state="done"
 
   if [ -n "$old_root" ]; then
     rm -rf "$old_root" || echo "warning: could not remove the previous app at $old_root; delete it by hand" >&2

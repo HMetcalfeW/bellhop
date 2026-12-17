@@ -205,7 +205,9 @@ private final class Rig {
         _ = TestEnv.support
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-notice-\(UUID().uuidString).json")
         let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, _, completion in completion(0, "") })
-        controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: codex)
+        controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: codex,
+                                      taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
         controller.general = GeneralControls(
             loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
             keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in }, showPullRequests: { false },

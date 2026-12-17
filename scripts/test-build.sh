@@ -392,7 +392,7 @@ check "install starts the installed app" calls_have "relaunch start $APPS/Bellho
 check "install reports success" has "Installed and launched $APPS/Bellhop.app"
 check "install signs before it stops the running app" ordered 'id=dev.bellhop.app' 'relaunch stop'
 check "a first install moves nothing aside" calls_lack "mv $APPS/Bellhop.app"
-check "a first install leaves no install siblings" test -z "$(ls -A "$APPS" | grep -F .Bellhop.app. || true)"
+check "a first install leaves no install siblings" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.Bellhop.app.*')"
 check "install releases its lock" test ! -e "$LOCK"
 
 # Replacing an existing app, the order is: stage, verify, stop, move the old aside, move the new in,
@@ -408,7 +408,7 @@ check "the old bundle is moved aside before the new one is moved in" ordered "mv
 check "the new bundle is moved in before the start" ordered "/Bellhop.app $APPS/Bellhop.app" "relaunch start $APPS/Bellhop.app"
 check "the start comes before the old copy is removed" ordered "relaunch start $APPS/Bellhop.app" "rm -rf $APPS/.Bellhop.app.old."
 check "the app is started exactly once" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 1
-check "no install siblings are left after success" test -z "$(ls -A "$APPS" | grep -F .Bellhop.app. || true)"
+check "no install siblings are left after success" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.Bellhop.app.*')"
 check "the lock is released after success" test ! -e "$LOCK"
 check "no launch-check dir is left in TMPDIR after an install" test -z "$(ls -A "$dir/tmp")"
 
@@ -416,7 +416,7 @@ check "no launch-check dir is left in TMPDIR after an install" test -z "$(ls -A 
 # app, the staging copy is removed, and the build fails with ditto's own error shown.
 relaunch_seq() { grep '^relaunch ' "$dir/calls.log" | sed 's/^relaunch //' | tr '\n' '|'; }
 old_kept() { [ "$(cat "$APPS/Bellhop.app/Contents/Info.plist")" = old ]; }
-no_siblings() { [ -z "$(ls -A "$APPS" | grep -F .Bellhop.app. || true)" ]; }
+no_siblings() { [ -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.Bellhop.app.*')" ]; }
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_DITTO_FAILS=1 build install
 check "a failing ditto fails the install" test "$code" -ne 0
 check "a failing ditto shows ditto's error" has "Operation not permitted"
@@ -529,7 +529,7 @@ check "the stale lock is released at the end" test ! -e "$LOCK"
 SEED_OLD=1 SEED_LOCK=reused FAKE_IDENTITY=1 build install
 check "a lock held by a reused pid is taken over" test "$code" -eq 0
 check "a lock held by a reused pid is reported" has "Removing the install lock left by a finished run"
-check "a taken-over lock leaves no stale lock sibling" test -z "$(ls -A "$APPS" | grep -F .bellhop-install.lock || true)"
+check "a taken-over lock leaves no stale lock sibling" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.bellhop-install.lock*')"
 # Another install gets to the stale lock first. Losing the rename: refuse, delete nothing.
 SEED_OLD=1 SEED_LOCK=stale FAKE_LOCK_RACE=lost FAKE_IDENTITY=1 build install
 check "losing the stale-lock rename fails the install" test "$code" -ne 0
@@ -542,14 +542,14 @@ SEED_OLD=1 SEED_LOCK=stale FAKE_LOCK_RACE=swapped FAKE_LOCK_PID="$holder_pid" FA
 check "a swapped lock fails the install" test "$code" -ne 0
 check "a swapped lock says another install won" has "took over the stale lock first"
 check "a swapped lock is handed back with its owner's pid" test "$(cat "$LOCK/pid")" = "$holder_pid"
-check "a swapped lock leaves no stale-lock sibling" test -z "$(ls -A "$APPS" | grep -F .bellhop-install.lock. || true)"
+check "a swapped lock leaves no stale-lock sibling" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.bellhop-install.lock.*')"
 check "a swapped lock builds nothing" calls_lack "swift "
 check "a swapped lock leaves the app alone" old_kept
 # A pidless lock that is brand new by the time it is moved is handed back too.
 SEED_OLD=1 SEED_LOCK=nopid-old FAKE_LOCK_RACE=fresh FAKE_IDENTITY=1 build install
 check "a pidless lock found fresh after the rename fails the install" test "$code" -ne 0
 check "a pidless lock found fresh after the rename is handed back" test -d "$LOCK"
-check "a pidless lock found fresh leaves no stale-lock sibling" test -z "$(ls -A "$APPS" | grep -F .bellhop-install.lock. || true)"
+check "a pidless lock found fresh leaves no stale-lock sibling" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.bellhop-install.lock.*')"
 check "a pidless lock found fresh builds nothing" calls_lack "swift "
 # A lock with no pid is stale only once its directory is old enough.
 SEED_OLD=1 SEED_LOCK=nopid-old FAKE_IDENTITY=1 build install

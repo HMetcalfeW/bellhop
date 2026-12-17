@@ -168,12 +168,13 @@ phone and gives it two channels.
    for any agent. A default install still never listens.
 
 **Every close of the phone channel consumes its entry.** Whatever closes the phone channel of a
-waiter (a card answer, a hand-back, an end condition, expiry, a pause, Codex's presence return, a
+waiter (a card answer, a hand-back, an end condition, expiry, Codex's presence return, a
 failed publish) also calls `table.cancel` for that id at that moment, whether or not the island
 still holds the waiter. A valid signed reply that arrives afterwards therefore gets no decision,
 and one `late` acknowledgement while the pairing still stands. Without this a locally held waiter
 whose phone channel was "closed" could still be allowed from the phone. Closes that drop the
-whole table (unpair, a changed record, a flood, a stream failure) leave no entry to reply to.
+whole table (unpair, a pause, a changed record, a flood, a stream failure) leave no entry to reply
+to: a paused record has no link to read a reply with.
 
 Phone bookkeeping is otherwise unchanged for a waiter the phone channel took: `finishApproval`
 once, when its phone channel closes, and the 30 s linger.
@@ -895,7 +896,7 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 - **Depends on:** A1.
 - **Spec.** Sections 5.1, 5.2 and 5.9. The new init parameters default to "local approval off",
   so `App.swift` compiles unchanged until A7. Every existing coordinator test passes with no
-  change to what it expects: with the defaults the behaviour is today's, byte for byte. The
+  change to what it expects: with the defaults the behaviour is today's, byte for byte except the end conditions of 5.2. The
   coordinator stays free of `UserDefaults`.
 - **Tests** (injected clock and sleep; no wall-clock waits).
   - Local only, no pairing: a request is offered; `decideLocally` allow and deny each reach
@@ -908,11 +909,11 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
     and ends one that is not; the local switch going off leaves a phone-held waiter waiting.
   - **A reply after the phone channel closed, one test per close path**, each with a waiter the
     island still holds and each sending a valid signed `allow` afterwards: a card answer (allow
-    and deny), a hand-back, each end condition of 5.2, expiry, a pause, Codex's presence return
+    and deny), a hand-back, each end condition of 5.2, expiry, Codex's presence return
     and a failed publish. In every one the reply reaches no `finish`, the local request is
     unchanged or already gone, and exactly one `late` acknowledgement is published. After an
-    unpair, a changed record, a flood and a stream failure the reply is not read at all and
-    nothing is decided.
+    unpair, a pause, a changed record, a flood and a stream failure the reply is not read at all
+    and nothing is decided.
   - Hand-back: `handBack(sessionID:)` ends every waiting request of that session, Claude and
     Codex, with `local_answer` and `handed_back`, and none of another session.
   - End conditions, for a Claude and a Codex request each: every event of 5.2 ends the right

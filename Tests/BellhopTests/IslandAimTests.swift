@@ -143,13 +143,15 @@ import Testing
         init(sessions: [String] = ["a", "b", "n"], expanded: Bool = true) async throws {
             _ = TestEnv.support
             let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-            let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                     taskUsage: tempTaskUsage())
             controller = c
             let (pointer, clock, jumps, closes) = (pointer, clock, jumps, closes)
             c.pointerLocation = { pointer.value }
             c.uptime = { clock.value }
             c.scheduleClose = { _, work in closes.value.append(work) }
             c.runHooks = { _, _ in }
+            c.general = fakeGeneralControls()
             c.runJump = { session, done in
                 jumps.value.append(session.id)
                 done(nil)

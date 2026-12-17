@@ -4,7 +4,7 @@
 #   scripts/test.sh unit                  Swift tests only
 #   scripts/test.sh unit --filter PATTERN Swift tests whose id matches PATTERN (swift test --filter), for focused runs
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
-#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, test-entry, hang-guard)
+#   (the full run also covers the other scripts/test-*.sh: release, release-workflow, relaunch, build, cask, gate, worktree, install-main, check-banned, ci-workflows, test-entry, hang-guard)
 #
 # Every stage runs even when an earlier one fails. Each stage ends with one "== name: PASS|FAIL (Ns)"
 # line, a summary table closes the run, and the exit status is non-zero if any stage failed or was
@@ -235,6 +235,8 @@ if [ "$what" = all ]; then
   stage "gate" bash "$stages/test-gate.sh"
   stage "worktree" bash "$stages/test-worktree.sh"
   stage "install-main" bash "$stages/test-install-main.sh"
+  stage "check-banned" bash "$stages/test-check-banned.sh"
+  stage "ci-workflows" bash "$stages/test-ci-workflows.sh"
   stage "test-entry" bash "$stages/test-test-entry.sh"
   stage "hang-guard" bash "$stages/test-hang-guard.sh"
 fi

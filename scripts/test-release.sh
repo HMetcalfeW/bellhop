@@ -496,12 +496,12 @@ TRACE
 # entitlements only on Downloader.xpc, and no --deep beside --sign.
 [ "$(grep -c '<--force>' "$case_dir/trace")" -eq 7 ] || fail 'expected exactly seven signatures'
 [ "$(grep -Fc '<--entitlements>' "$case_dir/trace")" -eq 1 ] &&
-  grep -F '<--entitlements>' "$case_dir/trace" | grep -Fq '<STAGE/Bellhop.app>' ||
+  grep -Fq '<STAGE/Bellhop.app>' < <(grep -F '<--entitlements>' "$case_dir/trace") ||
   fail 'the entitlements file is not on the app alone'
 [ "$(grep -Fc '<--preserve-metadata=entitlements>' "$case_dir/trace")" -eq 1 ] &&
-  grep -F '<--preserve-metadata=entitlements>' "$case_dir/trace" | grep -Fq 'Downloader.xpc' ||
+  grep -Fq 'Downloader.xpc' < <(grep -F '<--preserve-metadata=entitlements>' "$case_dir/trace") ||
   fail 'preserved entitlements are not on Downloader.xpc alone'
-if grep -F '<--sign>' "$case_dir/trace" | grep -Fq '<--deep>'; then fail 'a signature used --deep'; fi
+if grep -Fq '<--deep>' < <(grep -F '<--sign>' "$case_dir/trace"); then fail 'a signature used --deep'; fi
 # Five Sparkle parts, verified against the team's Developer ID in the stage and again in the extracted archive.
 [ "$(grep -Fc '<--strict><-R><=anchor apple generic' "$case_dir/trace")" -eq 10 ] ||
   fail 'expected ten Sparkle part verifications'

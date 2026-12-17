@@ -26,7 +26,7 @@ PW="${BELLHOP_SIGN_PW:-bellhop}"
 
 # --- search list helpers (bash 3.2 safe, handles spaces) ---------------------------------
 list_kcs() { security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'; }
-in_list()  { list_kcs | grep -Fxq "$KC"; }
+in_list()  { grep -Fxq "$KC" <<<"$(list_kcs)"; }
 set_list() { # args: keychain paths
   security list-keychains -d user -s "$@"
 }
@@ -114,7 +114,7 @@ fi
 rm -rf "$P"
 
 # --- 5. verify ---------------------------------------------------------------------------
-if security find-identity -v -p codesigning | grep -Fq "\"$NAME\""; then
+if grep -Fq "\"$NAME\"" <<<"$(security find-identity -v -p codesigning)"; then
   echo "OK: '$NAME' is a valid codesigning identity. scripts/build.sh will now use it."
 else
   echo "ERROR: '$NAME' is not a valid codesigning identity" >&2; exit 1

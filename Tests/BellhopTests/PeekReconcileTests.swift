@@ -24,7 +24,10 @@ private struct Rig {
             : SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         self.jobs = jobs
         self.jumps = jumps
-        controller = IslandController(store: store, history: HistoryStore(preview: []))
+        controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                      taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         // No wall-clock timer closes anything here (a peek's fuse is 3-6 s, the passive notice's 6 s):
         // on a slow machine those would fire mid-test. Tests read `peekFuseArmed` or fire a close themselves.
         controller.scheduleClose = { _, _ in }
