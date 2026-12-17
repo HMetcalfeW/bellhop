@@ -150,16 +150,24 @@ let agyScenarioFixtures: [ScenarioFixture] = [
     /// the agent with a first-call PreInvocation carrying the same prompt, and ends with a fully idle Stop.
     @Test func aBackgroundCommandKeepsTheRowWorkingUntilTheFullyIdleStop() {
         let store = makeStore()
+        var moves: [[Phase]] = []
+        store.onTransition = { session, old in moves.append([old, session.phase]) }
         send(store, start, at: 0)
         send(store, prompt, at: 1)
+        let workingSince = ScenarioRunner.date(ofEvent: 1)
+        #expect(store.sessions[cid]?.phaseSince == workingSince)
         send(store, toolEvent("PostToolUse"), at: 2)
         send(store, stopEvent(reason: "NO_TOOL_CALL", fullyIdle: false), at: 3)
         #expect(store.sessions[cid]?.phase == .working)
+        #expect(store.sessions[cid]?.phaseSince == workingSince, "the dropped Stop leaves the clock alone")
         send(store, prompt, at: 4)
         #expect(store.sessions[cid]?.phase == .working)
+        #expect(store.sessions[cid]?.phaseSince == workingSince, "the re-prompt does not restart the clock")
         #expect(store.sessions[cid]?.lastPrompt == "Run the unit tests")
+        #expect(moves == [[.idle, .working]], "no turn end before the fully idle Stop")
         send(store, stopEvent(reason: "NO_TOOL_CALL", fullyIdle: true), at: 5)
         #expect(store.sessions[cid]?.phase == .yourTurn)
+        #expect(moves == [[.idle, .working], [.working, .yourTurn]], "the turn ends exactly once")
     }
 
     @Test func aStopThatIsNotFullyIdleStillReportsAFailureOrACancel() {

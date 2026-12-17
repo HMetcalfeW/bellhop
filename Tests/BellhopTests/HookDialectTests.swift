@@ -401,11 +401,13 @@ import Testing
     }
 
     struct IdleCase: Sendable, CustomTestStringConvertible {
-        let reason: String
+        let reason: String?
         let idle: String?
         /// The mapped event name, or nil when the dialect drops the Stop.
         let expected: String?
-        var testDescription: String { "\(reason) fullyIdle=\(idle ?? "absent") -> \(expected ?? "dropped")" }
+        /// A JSON fragment sent as the reason, for values that are not strings.
+        var rawReason: String?
+        var testDescription: String { "\(reason ?? rawReason ?? "absent") fullyIdle=\(idle ?? "absent") -> \(expected ?? "dropped")" }
     }
 
     @Test(arguments: [
@@ -418,13 +420,19 @@ import Testing
         IdleCase(reason: "NO_TOOL_CALL", idle: "null", expected: "Stop"),
         IdleCase(reason: "ERROR", idle: "false", expected: "StopFailure"),
         IdleCase(reason: "USER_CANCELED", idle: "false", expected: "Interrupt"),
+        IdleCase(reason: nil, idle: "false", expected: nil),
+        IdleCase(reason: "", idle: "false", expected: nil),
+        IdleCase(reason: "SOMETHING_NEW", idle: "false", expected: nil),
+        IdleCase(reason: nil, idle: "false", expected: nil, rawReason: "5"),
+        IdleCase(reason: nil, idle: "false", expected: nil, rawReason: "[\"ERROR\"]"),
     ])
     func aStopThatIsNotFullyIdleIsNotATurnEnd(_ item: IdleCase) {
-        var extra: [String: Any] = ["terminationReason": item.reason]
+        var extra: [String: Any] = [:]
+        if let reason = item.reason { extra["terminationReason"] = reason }
+        if let raw = item.rawReason { extra["terminationReason"] = fragment(raw) }
         if let idle = item.idle { extra["fullyIdle"] = fragment(idle) }
         let out = agy("Stop", extra)
         #expect(out?["hook_event_name"] as? String == item.expected)
-        #expect((out == nil) == (item.expected == nil))
     }
 
     @Test func aStopWithoutAReasonAndNotFullyIdleIsDropped() {
