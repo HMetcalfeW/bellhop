@@ -5,7 +5,7 @@
 # ~/.codex and ~/Library/Application Support/Bellhop are never touched.
 #   scripts/test-hook.sh [path/to/bellhop-hook]
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit
 HOOK="${1:-${BELLHOP_HOOK_BIN:-.build/debug/bellhop-hook}}"
 [ -x "$HOOK" ] || { echo "build it first: swift build --product bellhop-hook ($HOOK missing)"; exit 2; }
 HOOK="$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")"
@@ -720,6 +720,8 @@ for line in sys.stdin:
         for ev, groups in doc.get("hooks", {}).items():
             for gi, g in enumerate(groups):
                 for hi, h in enumerate(g["hooks"]):
+                    if h["command"].endswith("codex-await") and os.path.exists(os.path.join(home, "fake-list-mode")):
+                        continue    # the list leaves the await entry out
                     key = "user:%s:%d:%d" % (ev, gi, hi)
                     cmds[key] = h["command"]
                     ch = "h:" + h["command"] + str(h.get("timeout"))
@@ -1094,7 +1096,7 @@ d = sys.argv[1]
 for i in range(20000):
     open(os.path.join(d, "a%05d.md" % i if i % 40 == 0 else "f%05d.txt" % i), "w").close()
 PY
-check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(ls "$HCH/.claude/agents" | grep -c '\.md$')" = 500 -a "$(ls "$HCH/.claude/agents" | wc -l | tr -d ' ')" = 20000
+check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' -name '*.md' | wc -l | tr -d ' ')" = 500 -a "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l | tr -d ' ')" = 20000
 runhc read claude
 check "harness-config/claude: a folder of 20000 entries is cut at the cap, not walked to its end (fewer than the 500 agent files listed)" hjq "len(R[('claude.agentFiles',None)]['value']['list'])<500"
 rm -rf "$HCH/.claude/agents"
@@ -1182,7 +1184,7 @@ done
 
 # --- Codex
 mkdir -p "$HCX/agents" "$HCX/rules"
-check "harness-config/fixtures: the Codex home holds nothing but the folders the test made" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$')"
+check "harness-config/fixtures: the Codex home holds nothing but the folders the test made" test -z "$(find "$HCX" -mindepth 1 -maxdepth 1 ! -name agents ! -name rules)"
 printf 'x' > "$HCX/agents/reviewer.toml"; printf 'x' > "$HCX/agents/notes.md"; printf 'x' > "$HCX/rules/default.rules"
 printf 'model = "gpt-6.2-sol"\n' > "$HCX/config.toml"
 export BELLHOP_TEST_SECRET_TOKEN=x
@@ -1207,7 +1209,7 @@ check "harness-config/codex --models: the models, the hidden one dropped, the de
 check "harness-config/codex --models: the profiles of both pages with their allowed flag" hjq "[(p['id'],p['allowed']) for p in d['profiles']]==[(':workspace',True),(':read-only',False),('corp',True)]"
 check "harness-config/codex --models: requirements hold the four allow-lists and nothing else, a granular policy by name" hjq "d['requirements']=={'allowedApprovalPolicies':['on-request','granular'],'allowedWebSearchModes':['disabled','cached'],'allowedPermissionProfiles':{':workspace':True}}"
 check "harness-config/codex --models: agent and rule file names, by their own suffix" bash -c "grep -q reviewer.toml '$T/hc.out' && grep -q default.rules '$T/hc.out' && ! grep -q notes.md '$T/hc.out'"
-check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$' -e '^config.toml$')"
+check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(find "$HCX" -mindepth 1 -maxdepth 1 ! -name agents ! -name rules ! -name config.toml)"
 check "harness-config/codex --models: a layer's file that is not there is missing, one that is there is ok" hjq "[f['state'] for f in d['files']]==['missing','ok','missing']"
 
 # Without --models model/list is never sent; without --cwd no folder is sent anywhere.
@@ -1992,7 +1994,7 @@ p = subprocess.run(sys.argv[2:], stdin=sys.stdin, stdout=open(sys.argv[1], "wb")
 print(int((time.time() - t) * 1000), p.returncode)' "$@"; }
 PERM='{"session_id":"s-await","hook_event_name":"PermissionRequest","cwd":"/tmp/proj","permission_mode":"default","tool_name":"Edit","tool_input":{"file_path":"/tmp/proj/a.swift","old_string":"a","new_string":"b","replace_all":false},"agent_id":"sub-1","transcript_path":"/tmp/secret.jsonl"}'
 ALLOW_JSON='{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'
-DENY_JSON='{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}'
+DENY_JSON='{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied in Bellhop"}}}'
 # await_as MODE ARG [stdin]: runs the waiter against the fake app; sets AOUT and ARC.
 await_as() {
   echo "$1" > "$DMODE"
@@ -2009,9 +2011,19 @@ check "await, fake answers allow: exit 0, stderr empty" test $ARC -eq 0 -a ! -s 
 await_as deny await
 check "await, fake answers deny: exact deny JSON" test "$AOUT" = "$DENY_JSON"
 check "await, fake answers deny: exit 0" test $ARC -eq 0
+await_as deny codex-await
+check "codex-await, fake answers deny: exact deny JSON" test "$AOUT" = "$DENY_JSON"
+check "codex-await, fake answers deny: exit 0" test $ARC -eq 0
+# $AOUT is codex-await's own output, so the hook's wording, not this script's copy of it, is what is tested.
+check "the hook's deny message is exactly 'Denied in Bellhop' (parsed from its output)" python3 -I -c "
+import json,sys
+d=json.loads(sys.argv[1])['hookSpecificOutput']['decision']
+assert d=={'behavior':'deny','message':'Denied in Bellhop'}, d" "$AOUT"
 for mode in none garbage extra twice close spaced upper noeol huge allowdeny allowallow allowdeny1 allowjunk allowjunk2; do
   await_as $mode await
   check "await, fake answers '$mode': stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
+  await_as $mode codex-await
+  check "codex-await, fake answers '$mode': stdout empty, exit 0" test $ARC -eq 0 -a -z "$AOUT"
 done
 # The reply counts only as one line followed by EOF. 'allowlate' sends its byte 500 ms in, past
 # the old 100 ms drain; 'allowhold' never closes, so the waiter must give up at its EOF window.
@@ -2153,6 +2165,7 @@ for inherit in 0 1; do
   check "exec after listen (inherited $inherit): the hook connected and sent nothing (refused after the connect)" test "$(cat "$T/exec.conns")" = "accepted, 0 bytes received"
   check "exec after listen (inherited $inherit): the answerer never saw the request" bash -c "! grep -q s-await '$T/exec.out'"
   check "exec after listen (inherited $inherit): the parent really is the expected executable now" test "$(ps -o comm= -p $EXECPEER | sed 's|.*/||')" = "expected-app"
+  # shellcheck disable=SC2046 # exec.pids holds one pid per line; each must be its own argument
   kill $EXECPEER $(cat "$T/exec.pids") 2>/dev/null; wait $EXECPEER 2>/dev/null; rm -f "$DSOCK"
 done
 
@@ -2536,6 +2549,51 @@ for bad in "" "gemini"; do
   check "approve-uninstall '$bad': usage, exit 1" bash -c "[ $rc -eq 1 ] && grep -q usage '$T/o'"
 done
 rm -rf "${CLAUDE:?}"
+
+echo "== approval hook wording: no printed line says phone, exit codes unchanged"
+: > "$T/wording.all"
+HOOKREAL="$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$HOOK")"
+# wording RC EXPECTED cmd...: runs cmd; its whole stdout must equal EXPECTED line for line (the hook's
+# path is @HOOK@, settings.json @S@, hooks.json @H@) and it must exit RC. Everything the command prints,
+# stderr too, also goes into the "phone" sweep.
+wording() {
+  local want="$1" exp="$2"; shift 2
+  "$@" >"$T/wo" 2>"$T/we"; local rc=$?
+  cat "$T/wo" "$T/we" >> "$T/wording.all"
+  local got; got="$(<"$T/wo")"
+  got="${got//"$HOOKREAL"/@HOOK@}"; got="${got//"$HOOK"/@HOOK@}"; got="${got//"$SETTINGS"/@S@}"; got="${got//"$HJ"/@H@}"
+  check "wording: '$*' exits $want and prints exactly: ${exp//$'\n'/ | }" test "$got" = "$exp" -a $rc -eq "$want"
+}
+# The fake app-server lists no await entry when this file says so, as an old Codex might.
+HIDE="$CX/fake-list-mode"
+rm -rf "${CLAUDE:?}" "${CX:?}"; mkdir -p "$CLAUDE" "$CX"; cp "$T/original.json" "$SETTINGS"; cp "$T/cx-seed.json" "$HJ"
+wording 0 'Installed the approval hook → @HOOK@' "$HOOK" approve-install claude
+wording 0 'Approval hook already installed in @S@' "$HOOK" approve-install claude
+wording 0 'Removed the approval hook from @S@' "$HOOK" approve-uninstall claude
+wording 0 'No approval hook in @S@' "$HOOK" approve-uninstall claude
+NOCODEX=$'Installed the approval hook for Codex → @HOOK@\nCodex approval hook installed; trust unknown (codex not found)'
+wording 4 "$NOCODEX" "$HOOK" approve-install codex
+wording 4 "$NOCODEX" "$HOOK" approve-install codex
+wording 0 'Removed the approval hook from @H@' "$HOOK" approve-uninstall codex
+wording 0 'No approval hook in @H@' "$HOOK" approve-uninstall codex
+# With the stand-in app-server: trusted (0), the await entry missing from Codex's list (2: untrusted),
+# and a Codex that started before hooks.json changed (3: restart it).
+WH=$'Installed the approval hook for Codex → @HOOK@\nCodex approval hook installed, trusted'
+export BELLHOP_CODEX="$T/fake-codex"
+wording 0 "$WH" "$HOOK" approve-install codex
+rm -f "$CX/fake-trusted.json"; cp "$T/cx-seed.json" "$HJ"; echo hideawait > "$HIDE"
+wording 2 $'Installed the approval hook for Codex → @HOOK@\nCodex approval hook installed, untrusted; run bellhop-hook approve-install codex' "$HOOK" approve-install codex
+rm -f "$HIDE" "$CX/fake-trusted.json"; cp "$T/cx-seed.json" "$HJ"
+mkdir -p "$T/wfake"; cp /bin/sleep "$T/wfake/codex"; codesign -s - -f "$T/wfake/codex" >/dev/null 2>&1
+CODEX_HOME="$CX" "$T/wfake/codex" 300 & WFAKE=$!
+sleep 1.2
+wording 3 $'Installed the approval hook for Codex → @HOOK@\nCodex approval hook installed, trusted; restart Codex (VS Code or terminal sessions)' "$HOOK" approve-install codex
+kill "$WFAKE" 2>/dev/null; wait "$WFAKE" 2>/dev/null
+unset BELLHOP_CODEX
+check "wording: the runs printed something to search" test -s "$T/wording.all"
+check "wording: no line approve-install or approve-uninstall printed, for either agent, contains 'phone'" bash -c "! grep -qi phone '$T/wording.all'"
+check "wording: no printed string literal in the installers says 'phone'" bash -c "! grep -n '\"[^\"]*phone' Sources/BellhopHook/Installer.swift Sources/BellhopHook/CodexInstaller.swift | grep -qi phone"
+rm -rf "${CLAUDE:?}" "${CX:?}"
 
 echo "== phone approval: Codex hooks.json"
 rm -rf "$CX"; mkdir -p "$CX"; cp "$T/cx-seed.json" "$HJ"
@@ -3201,7 +3259,7 @@ done
 cx_markers_by_name() { ls "$HJ".bellhop-backup-* | sort -V | while read -r f; do grep -o '"marker": *[0-9]*' "$f" | tr -d ' '; done | tr '\n' ' '; }
 check "backups: hooks.json keeps the newest three after eight changing runs" test "$(cxbackups "$HJ")" = 3
 check "backups: ... they are runs 6, 7 and 8, and in name order they run oldest to newest" test "$(cx_markers_by_name)" = '"marker":6 "marker":7 "marker":8 '
-check "backups: ... and it is Bellhop's own names only" test "$(ls "$CX" | grep -Ec '^hooks\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[0-9]+)?$')" = 3
+check "backups: ... and it is Bellhop's own names only" test "$(cd "$CX" && printf '%s\n' hooks.json.bellhop-backup-* | grep -Ec '^hooks\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[0-9]+)?$')" = 3
 rm -rf "${CX:?}" "${CLAUDE:?}"
 
 echo "== symlinked config files keep their link"
@@ -3231,7 +3289,7 @@ check "symlink: a dangling link is filled in, not replaced" test -L "$HJ" -a "$(
 rm -rf "${CX:?}" "${CLAUDE:?}" "${REAL:?}"
 
 echo "== codex trust (real bundled codex, sandboxed wrapper)"
-REAL_CODEX="$(ls -d "$HOME"/.vscode/extensions/openai.chatgpt-*/bin/*/codex 2>/dev/null | sort -V | tail -1)"
+REAL_CODEX="$(ls -d "${BELLHOP_TEST_REAL_HOME:-$HOME}"/.vscode/extensions/openai.chatgpt-*/bin/*/codex 2>/dev/null | sort -V | tail -1)"
 if [ -z "$REAL_CODEX" ] || [ ! -x "$REAL_CODEX" ]; then
   echo "  SKIP codex trust checks: bundled codex binary not found"
   skip=$((skip+1))

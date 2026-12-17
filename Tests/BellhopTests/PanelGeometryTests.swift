@@ -158,7 +158,10 @@ import Testing
     }
 
     @Test func buildingWithoutADisplayPreservesTheInitialGeometry() throws {
-        let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks())
+        let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.layoutScreens = { [] }
         let notch = CGSize(width: 232, height: 38)
         controller.ui.notch = notch
