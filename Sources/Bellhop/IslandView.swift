@@ -23,6 +23,8 @@ struct JumpRecovery {
 
     func buttons(canRetry: Bool) -> [(label: String, target: IslandTarget)] {
         var buttons: [(String, IslandTarget)] = []
+        // A run another tool owns: resuming would start a second one on its thread, and a retry finds the same nothing.
+        if issue == .codexNoTerminal { return buttons }
         if canRetry {
             if isRecent {
                 if issue != .invalidSessionID { buttons.append(("Try Again", .retryJump)) }

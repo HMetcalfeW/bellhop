@@ -517,14 +517,13 @@ private enum Files {
         #expect(rec.apps.isEmpty)
     }
 
-    @Test func anUnknownSessionWithoutATtyOpensVSCodeOnlyWhenSomethingHandlesIt() {
-        let withHandler = recorder()
-        Jumper.jump(to: live(originator: nil), io: withHandler.io)
-        #expect(withHandler.urls.map(\.absoluteString) == ["vscode://file/work/app"])
-
-        let without = recorder(handler: false)
-        Jumper.jump(to: live(originator: nil), io: without.io)
-        #expect(without.urls.isEmpty)
+    @Test(arguments: [true, false])
+    func anUnknownSessionWithoutATtyNeverOpensVSCode(handler: Bool) {
+        let rec = recorder(handler: handler)
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: live(originator: nil), io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.untouched)
     }
 }
 
