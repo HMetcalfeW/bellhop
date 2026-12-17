@@ -132,7 +132,7 @@ private let forbiddenFlags: Set<String> = [
         #expect(NewTaskModel.effortName("ultra") == "Ultra")
     }
 
-    // MARK: Rules R1 to R5
+    // MARK: Form rules
 
     @Test func r1EffortStaysWhenTheNewModelListsItAndResetsWhenNot() throws {
         let form = try Form()

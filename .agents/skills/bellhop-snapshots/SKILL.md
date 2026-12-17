@@ -52,7 +52,7 @@ For each image check:
 - colour only where the design allows it (state dots, provider icons, settings tiles)
 - light text contrast
 - hover and focus states where the shot has them
-- the Apple-native direction in `docs/plans/bellhop-apple-settings.md`
+- the Apple-native direction in the Design section of AGENTS.md
 
 ## 3. Report
 

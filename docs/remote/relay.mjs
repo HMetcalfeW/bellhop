@@ -1,6 +1,6 @@
-// Bellhop Remote: crypto and protocol helpers (section 3 of docs/plans/bellhop-phone-relay.md),
+// Bellhop Remote: crypto and protocol helpers (the wire protocol is in docs/remote/PROTOCOL.md),
 // followed by the browser-only page wiring. The helpers are pure over
-// globalThis.crypto.subtle so Node can run them against the section 6.1 vectors.
+// globalThis.crypto.subtle so Node can run them against the test vectors in that document.
 // No third-party code. The page never stores, shows or logs the pairing secret.
 
 const enc = new TextEncoder();
@@ -226,7 +226,7 @@ export async function sealHello(kEnc, pid, publicKeyRaw, pairingNonce, nonce) {
   return { v: 1, t: "hello", p: pid, box: await sealBox(kEnc, pid, "hello", plain, nonce) };
 }
 
-// ---------- pairing code (3.3 step 4) ----------
+// ---------- pairing code ----------
 // The Mac commits to a 32-byte nonce before it sees the phone's key, then reveals it. Neither
 // side can pick its half of the six digits after seeing the other's, so a holder of the QR who
 // controls the relay cannot search for a key that makes the codes agree.
@@ -498,7 +498,7 @@ export async function poll(pairing, topic, since = "10m") {
 }
 
 // Sorts data-topic bodies into requests that decrypt and acks that verify. A request is the bare
-// base64url box and nothing else (3.4): a body that starts with "{" can only be an ack, so a
+// base64url box and nothing else: a body that starts with "{" can only be an ack, so a
 // wrapped request is ignored rather than parsed. Each request carries `ct`, the SHA-256 of its
 // exact plaintext, which the reply signature covers. A rid that arrives with two different
 // plaintexts (someone holding the QR re-sealed it) is in `conflicts` and in neither map entry:
@@ -646,7 +646,7 @@ function boot() {
     return showList(pairings);
   }
 
-  // ----- pairing (3.3 steps 2-6) -----
+  // ----- pairing -----
   // Nothing is stored until the person confirms that the two numbers match.
 
   const PAIR_POLLS = 8;
@@ -749,7 +749,7 @@ function boot() {
     await attempt();
   }
 
-  // ----- list mode (3.6) -----
+  // ----- list mode -----
 
   async function showList(pairings) {
     show("list");
@@ -851,7 +851,7 @@ function boot() {
     text("list-status", "That request has expired or was already answered.");
   }
 
-  // ----- request view (3.6) -----
+  // ----- request view -----
 
   function showRequest(pairing, req, pairings) {
     clearTimers();
@@ -923,7 +923,7 @@ function boot() {
     deny.onclick = () => decide("deny");
   }
 
-  // Three polls over six seconds (3.5).
+  // Three polls over six seconds.
   async function awaitAck(pairing, req) {
     const messages = {
       applied: "Applied on your Mac",

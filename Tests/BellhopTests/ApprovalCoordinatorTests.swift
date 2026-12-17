@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Plan 6.5.3: the coordinator over a real PhoneNotifications and fakes. Time is the manual
+// The coordinator over a real PhoneNotifications and fakes. Time is the manual
 // scheduler; every wait is on an event, never on wall time.
 
 private func settled(_ probe: WaiterProbe) async -> Bool {

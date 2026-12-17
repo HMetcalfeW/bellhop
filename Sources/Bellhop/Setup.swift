@@ -2,7 +2,7 @@ import BellhopSupport
 import Foundation
 
 // The first-run guide's model: what the island's empty state says while an agent is not connected,
-// and the rules for when it shows. Pure values and functions (docs/plans/bellhop-onboarding.md).
+// and the rules for when it shows. Pure values and functions.
 // Nothing here draws, runs a command or reads a file; `AgentDetection` reads only
 // through closures. The controller feeds `SetupInputs` in, and the view draws the `SetupGuide`.
 
