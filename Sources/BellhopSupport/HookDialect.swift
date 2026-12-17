@@ -72,9 +72,9 @@ public enum HookDialect: Equatable, Sendable {
     private static func agyEvent(_ payload: [String: Any]) -> [String: Any]? {
         guard let id = payload["conversationId"] as? String, !id.isEmpty else { return nil }
         // A subagent conversation emits its own SessionStart, PreInvocation and Stop, with its own
-        // conversationId and the parent's conversationId as rootConversationId (observed live, agy
-        // 1.5.32); a row for it would be wrong. hooks.md's common fields do not list the field; the
-        // name is the protojson spelling.
+        // conversationId and the parent's conversationId as rootConversationId (observed live); a row
+        // for it would be wrong. hooks.md's common fields do not list the field; the name is the
+        // protojson spelling.
         if let root = payload["rootConversationId"] as? String, !root.isEmpty, root != id { return nil }
         guard let name = payload["hookEventName"] as? String else { return nil }
 

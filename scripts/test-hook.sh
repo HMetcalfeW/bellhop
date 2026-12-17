@@ -3200,6 +3200,15 @@ echo '{ "hooks": // x: /app/bellhop-hook codex' > "$HJ"; cp "$HJ" "$T/broken-h.j
 check "uninstall-all with a corrupt Codex hooks.json that mentions bellhop-hook: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$HJ' '$T/broken-h.json' && grep -q 'Could not parse .*hooks.json' '$T/o'"
 "$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
 check "codex-uninstall with a corrupt hooks.json still exits 5" bash -c "[ $rc -eq 5 ] && cmp -s '$HJ' '$T/broken-h.json'"
+# A hooks.json that exists but cannot be read is not an absent one: it is refused, never "No Bellhop hooks".
+cp "$T/lc-user-codex.json" "$HJ"; BELLHOP_CODEX="$T/fake-codex" "$AH" codex-install >/dev/null 2>&1; cp "$HJ" "$T/ok-h.json"; ls "$HJ".bellhop-backup-* > "$T/ok-h.names" 2>/dev/null
+chmod 000 "$HJ"
+"$AH" codex-uninstall >"$T/o" 2>&1; rc=$?
+check "codex-uninstall with an unreadable hooks.json (mode 000): exit 5, says it could not read" bash -c "[ $rc -eq 5 ] && grep -q 'Could not read' '$T/o' && ! grep -q 'No Bellhop hooks' '$T/o'"
+"$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all with an unreadable Codex hooks.json (mode 000): exit 1, says it could not read" bash -c "[ $rc -eq 1 ] && grep -q 'Could not read' '$T/o'"
+chmod 600 "$HJ"
+check "unreadable Codex hooks.json: the file is as it was, no new backup" bash -c "cmp -s '$HJ' '$T/ok-h.json' && ls '$HJ'.bellhop-backup-* 2>/dev/null | cmp -s - '$T/ok-h.names'"
 
 # Nothing installed, nothing on disk: nothing is created.
 rm -rf "${CLAUDE:?}" "${CX:?}"
@@ -3616,6 +3625,22 @@ for cmd in agy-status agy-install agy-uninstall uninstall-all; do
 done
 chmod 600 "$AGJ"
 check "agy unreadable: the file and its folder are as they were (no backup, nothing removed)" bash -c "cmp -s '$AGJ' '$T/ag-installed.json' && [ \"\$(ls '$AG/config' | wc -l | tr -d ' ')\" = 1 ]"
+# A real install, cut off mid-JSON: it fails uninstall-all while the cut still holds the hook's path, not when it does not.
+rm -rf "$AG" "$T/.claude" "$T/.codex"; "$HOOK" agy-install >/dev/null 2>&1
+python3 -I - "$AGJ" "$T/ag-cut-with.json" "$T/ag-cut-without.json" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+i = text.index("bellhop-hook")
+open(sys.argv[2], "w").write(text[:i + 20])
+open(sys.argv[3], "w").write(text[:i - 5])
+PY
+cp "$T/ag-cut-with.json" "$AGJ"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a real install cut off mid-JSON, hook path still in it: exit 1, file untouched" bash -c "[ $rc -eq 1 ] && cmp -s '$AGJ' '$T/ag-cut-with.json' && grep -q 'Could not parse' '$T/o'"
+cp "$T/ag-cut-without.json" "$AGJ"
+check "agy cut-off fixture without the hook path really lacks it" bash -c "! grep -q bellhop-hook '$AGJ'"
+"$HOOK" uninstall-all >"$T/o" 2>&1; rc=$?
+check "agy uninstall-all with a real install cut off before the hook path: exit 0, file untouched" bash -c "[ $rc -eq 0 ] && cmp -s '$AGJ' '$T/ag-cut-without.json'"
 rm -rf "$AG"; mkdir -p "$AG/config/hooks.json"
 "$HOOK" agy-status >"$T/o" 2>&1; rc=$?
 check "agy: a directory where hooks.json should be is unreadable too (status exits 5)" test $rc -eq 5

@@ -70,7 +70,7 @@ if args.count > 1 {
                                         list from `codex app-server`, else the catalog built into
                                         Codex. Exit 4 and nothing on stdout when neither answers
           bellhop-hook agy-install      add Bellhop's named hook "bellhop" to ~/.gemini/config/hooks.json.
-                                        Exit 5 hooks.json is not JSON or cannot be read, 6 the name
+                                        Exit 5 hooks.json could not be read, parsed or changed, 6 the name
                                         "bellhop" is somebody else's
           bellhop-hook agy-uninstall    remove it (only when it is Bellhop's); the file goes too when
                                         nothing else was in it

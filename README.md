@@ -500,8 +500,8 @@ status and can install or remove the hooks.
 ### Antigravity CLI
 
 ```sh
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # adds the "bellhop" hook to ~/.gemini/config/hooks.json; 5 not valid JSON or unreadable, 6 the name "bellhop" is someone else's
-~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 not valid JSON or unreadable
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # adds the "bellhop" hook to ~/.gemini/config/hooks.json; 5 could not read, parse or change it, 6 the name "bellhop" is someone else's
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 could not read, parse or change it
 ~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-uninstall  # removes it, only when it is Bellhop's; deletes hooks.json if nothing else was in it
 ```
 

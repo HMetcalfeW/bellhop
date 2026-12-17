@@ -105,6 +105,10 @@ enum CodexInstaller {
     static func uninstallAll() -> Int32 { removeOurs(forgetRemoved: true) }
 
     private static func removeOurs(forgetRemoved: Bool) -> Int32 {
+        if Installer.existsUnreadable(hooksURL) {
+            print("Could not read \(hooksURL.path); not touching it.")
+            return 5
+        }
         guard let existing = load() else {
             return forgetRemoved ? Installer.unparseableInUninstallAll(hooksURL, failure: 5) : unparseable()
         }

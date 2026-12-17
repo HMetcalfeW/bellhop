@@ -6,9 +6,9 @@ import Foundation
 /// written before any change. A project's `.agents/hooks.json` is never touched.
 ///
 /// Status codes: 0 installed as this binary writes it, 1 not installed (no such name, or the name is
-/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json is not valid JSON or
-/// exists but cannot be read (nothing is touched), 6 (`agy-install` only) the name `"bellhop"` is
-/// somebody else's, which no repair can change.
+/// somebody else's), 2 Bellhop's but different (needs repair), 5 hooks.json could not be read, parsed
+/// or changed (nothing is touched when it is unreadable or unparseable), 6 (`agy-install` only) the
+/// name `"bellhop"` is somebody else's, which no repair can change.
 enum AgyInstaller {
     static let hookName = "bellhop"
 
@@ -39,7 +39,7 @@ enum AgyInstaller {
     /// the command (5), printing why. With `lenient` (`uninstall-all`), an unparseable file that never
     /// mentions the hook binary is left alone and the command ends with 0.
     private static func loadDocument(lenient: Bool = false) -> Result<[String: Any], Stop> {
-        if FileManager.default.fileExists(atPath: hooksURL.path), (try? Data(contentsOf: hooksURL)) == nil {
+        if Installer.existsUnreadable(hooksURL) {
             print("Could not read \(hooksURL.path); not touching it.")
             return .failure(Stop(status: 5))
         }

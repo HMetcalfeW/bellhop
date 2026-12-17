@@ -97,10 +97,17 @@ enum Installer {
 
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: settingsURL) }
 
-    /// Whether the file at `url` has the hook binary's name anywhere in it. A file that cannot be
-    /// read counts as yes: nothing says our hook is not in it.
+    /// True when `url` exists but its bytes cannot be read (no permission, a directory in its place).
+    /// `ConfigFile.loadObject` answers an empty object for such a file, so a command that acts on the
+    /// file checks this first: treating it as absent would leave a hook that is there unnoticed.
+    static func existsUnreadable(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path) && (try? Data(contentsOf: url)) == nil
+    }
+
+    /// Whether the file at `url` has the hook binary's name anywhere in it. Callers have already
+    /// ruled out an unreadable file (`existsUnreadable`), so a read that fails here has no text to mention it.
     static func mentionsHook(at url: URL) -> Bool {
-        guard let data = try? Data(contentsOf: url) else { return true }
+        guard let data = try? Data(contentsOf: url) else { return false }
         return data.range(of: Data("bellhop-hook".utf8)) != nil
     }
 
