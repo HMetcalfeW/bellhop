@@ -293,9 +293,8 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
 
     // MARK: - Rules every row obeys
 
-    @Test func tierAndWriteAgreeAndNothingIsWritableYet() {
+    @Test func tierAndWriteAgree() {
         for setting in HarnessCatalog.all {
-            #expect(setting.write == nil, "\(setting.id) has a write, and no row is writable yet")
             if setting.write != nil {
                 #expect([HarnessTier.edit, .toggle, .perm].contains(setting.tier), "\(setting.id)")
             }
@@ -350,6 +349,152 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
     }
 }
 
+@Suite struct HarnessCatalogWriteTests {
+    /// Every row that can be written. Permission rows and rule lists are absent on purpose.
+    static let writable: [String] = [
+        "claude.model", "claude.effort", "claude.effortCap", "claude.fast", "claude.compactAt",
+        "claude.compactAtModel", "claude.compactOn", "claude.idleCompact", "claude.memory",
+        "claude.subagentModel", "claude.commitTrailer", "claude.prLine", "claude.notify",
+        "codex.model", "codex.effort", "codex.planEffort", "codex.speed", "codex.reviewModel",
+        "codex.compactAt", "codex.subagentModel", "codex.subagentEffort", "codex.maxThreads", "codex.agentsOn",
+        "codex.web", "codex.mcp", "codex.notifications",
+    ]
+
+    private func writes(_ id: String) -> HarnessWrite? { HarnessCatalog.setting(id)?.write }
+
+    private func fixed(_ id: String) -> [HarnessOption] {
+        guard case .fixed(let options)? = writes(id)?.options else { return [] }
+        return options
+    }
+
+    @Test func exactlyTheListedRowsAreWritable() {
+        #expect(HarnessCatalog.all.filter { $0.write != nil }.map(\.id) == Self.writable)
+    }
+
+    @Test func everyEditAndToggleRowIsWritableAndNoPermissionRowIs() {
+        for setting in HarnessCatalog.all {
+            switch setting.tier {
+            case .edit, .toggle: #expect(setting.write != nil, "\(setting.id) is waiting on nothing and must be writable")
+            case .perm: #expect(setting.write == nil, "\(setting.id): permission writes are not enabled")
+            case .view, .never: #expect(setting.write == nil, "\(setting.id)")
+            }
+        }
+    }
+
+    @Test func permissionAndRuleRowsStayReadOnly() {
+        let ids = ["claude.mode", "claude.allow", "claude.ask", "claude.deny", "claude.extraFolders",
+                   "claude.blockBypass", "claude.autoRules", "claude.sandboxNetwork", "claude.sandboxFiles",
+                   "codex.approval", "codex.reviewer", "codex.profile", "codex.sandbox", "codex.sandboxNetwork",
+                   "codex.sandboxFolders", "codex.rules"]
+        for id in ids { #expect(writes(id) == nil, "\(id)") }
+        #expect(HarnessCatalog.all.filter { $0.path.first == .key("permissions") }.allSatisfy { $0.write == nil })
+        let keys: Set<String> = ["approval_policy", "sandbox_mode", "default_permissions", "approvals_reviewer"]
+        for setting in HarnessCatalog.all {
+            if case .key(let first)? = setting.path.first, keys.contains(first) { #expect(setting.write == nil, "\(setting.id)") }
+        }
+    }
+
+    @Test func aRowThatRemovesItsKeyNamesTheEntryTheSameAsItsUnsetText() {
+        for setting in HarnessCatalog.all {
+            guard let name = setting.write?.unsetName else { continue }
+            #expect(setting.unsetText == nil || setting.unsetText == name, "\(setting.id)")
+        }
+    }
+
+    @Test func aMemberRowNeverCreatesAMemberAndNoOtherRowSaysSo() {
+        for setting in HarnessCatalog.all {
+            guard let write = setting.write else { continue }
+            #expect(write.existingMembersOnly == setting.path.contains(.each), "\(setting.id)")
+        }
+    }
+
+    @Test func aToggleSwitchesAndAChoiceChooses() {
+        for setting in HarnessCatalog.all {
+            guard let write = setting.write else { continue }
+            if case .onOff = write.options {
+                #expect(setting.kind == .toggle, "\(setting.id)")
+                #expect(write.unsetName == nil, "\(setting.id): a switch has no separate unset entry")
+            } else {
+                #expect(setting.kind == .choice, "\(setting.id)")
+            }
+            #expect(write.loosens == .never, "\(setting.id)")
+        }
+    }
+
+    @Test func fixedChoicesHaveUniqueStringOrIntValuesAndNeverAnEmptyName() {
+        for id in Self.writable {
+            for option in fixed(id) {
+                #expect(option.value != nil, "\(id): the unset entry comes from unsetName")
+                #expect(!option.name.isEmpty, "\(id)")
+            }
+            let values = fixed(id).compactMap(\.value)
+            #expect(values.count == Set(values.map { "\($0)" }).count, "\(id)")
+        }
+    }
+
+    @Test func rowsThatFollowAModelNameARealRow() {
+        for id in Self.writable {
+            switch writes(id)?.options {
+            case .efforts(let model)?, .serviceTiers(let model)?:
+                #expect(HarnessCatalog.setting(model)?.write?.options == .models, "\(id) follows \(model)")
+            default: break
+            }
+        }
+    }
+
+    @Test func claudeEffortOffersTheFourDocumentedLevelsAndTheCapAlsoOffersMax() {
+        #expect(strings(fixed("claude.effort")) == ["low", "medium", "high", "xhigh"])
+        #expect(fixed("claude.effort").map(\.name) == ["Low", "Medium", "High", "Extra high"])
+        #expect(strings(fixed("claude.effortCap")) == ["low", "medium", "high", "xhigh", "max"])
+        #expect(writes("claude.effortCap")?.unsetName == "None")
+        #expect(writes("claude.effort")?.unsetName == "Default")
+    }
+
+    @Test func autoIsOfferedForAModelsCompactionWindowAndNotForTheTopLevelOne() {
+        let counts: [HarnessValue?] = [100_000, 150_000, 200_000, 300_000, 400_000, 500_000, 750_000].map { .int($0) }
+        #expect(fixed("claude.compactAt").map(\.value) == counts)
+        #expect(fixed("claude.compactAtModel").map(\.value) == [.string("auto")] + counts)
+        #expect(fixed("codex.compactAt").map(\.value) == counts)
+        #expect(fixed("claude.compactAt").map(\.name) == ["100,000", "150,000", "200,000", "300,000", "400,000", "500,000", "750,000"])
+        #expect(fixed("claude.compactAtModel").first?.name == "Auto")
+    }
+
+    @Test func switchesWriteTheSidesTheHarnessDocuments() {
+        func sides(_ id: String) -> (HarnessSide, HarnessSide)? {
+            guard case .onOff(let on, let off)? = writes(id)?.options else { return nil }
+            return (on, off)
+        }
+        for id in ["claude.compactOn", "claude.idleCompact", "claude.memory", "codex.agentsOn"] {
+            #expect(sides(id)?.0 == .remove && sides(id)?.1 == .write(.bool(false)), "\(id)")
+        }
+        #expect(sides("claude.fast")?.0 == .write(.bool(true)) && sides("claude.fast")?.1 == .remove)
+        for id in ["claude.commitTrailer", "claude.prLine"] {
+            #expect(sides(id)?.0 == .remove && sides(id)?.1 == .write(.string("")), "\(id)")
+        }
+        for id in ["codex.mcp", "codex.notifications"] {
+            #expect(sides(id)?.0 == .write(.bool(true)) && sides(id)?.1 == .write(.bool(false)), "\(id)")
+        }
+    }
+
+    @Test func notificationChannelsAreTheDocumentedOnesTheRowOffers() {
+        #expect(strings(fixed("claude.notify")) == ["auto", "terminal_bell", "iterm2", "kitty", "ghostty", "notifications_disabled"])
+        #expect(fixed("claude.notify").map(\.name) == ["Automatic", "Terminal bell", "iTerm2", "Kitty", "Ghostty", "Off"])
+    }
+
+    @Test func codexWebSearchAndThreadsAreTheDocumentedValues() {
+        #expect(strings(fixed("codex.web")) == ["disabled", "cached", "indexed", "live"])
+        #expect(fixed("codex.maxThreads").map(\.value) == [1, 2, 3, 4, 6, 8].map { HarnessValue.int($0) })
+        #expect(writes("codex.maxThreads")?.unsetName == "Codex decides")
+    }
+
+    @Test func theSubagentModelRowsWriteTheNamedKeysOnly() {
+        #expect(HarnessCatalog.setting("claude.subagentModel")?.path == [.key("env"), .key("CLAUDE_CODE_SUBAGENT_MODEL")])
+        #expect(HarnessCatalog.setting("claude.subagentEffort")?.write == nil)
+        #expect(HarnessCatalog.setting("claude.compactPct")?.write == nil)
+        #expect(HarnessCatalog.setting("codex.sandbox")?.write == nil)
+    }
+}
+
 @Suite struct HarnessCatalogAliasTests {
     /// The picker lists these in this order, and `TaskModelCatalogOptionsTests` feeds the same
     /// cases through `family` by way of `isDenied`.
@@ -396,7 +541,7 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
     // MARK: Rows with no write
 
     @Test func aRowWithNoWriteHasNoChoices() {
-        for setting in HarnessCatalog.all {
+        for setting in HarnessCatalog.all where setting.write == nil {
             let snapshot = HarnessSnapshot(harness: setting.harness)
             #expect(HarnessCatalog.options(for: setting, instance: nil, in: snapshot).isEmpty, "\(setting.id)")
         }
