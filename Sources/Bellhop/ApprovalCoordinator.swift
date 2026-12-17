@@ -1,10 +1,10 @@
 import BellhopSupport
 import Foundation
 
-// The approval path (docs/plans/bellhop-phone-relay.md, docs/plans/bellhop-notch-approvals.md):
-// one waiting hook, two channels that may answer it. The phone channel turns the request into an
-// encrypted request on the paired phone and a signed reply into allow or deny. The local channel
-// lists the request for the island, which answers through `decideLocally`.
+// The approval path: one waiting hook, two channels that may answer it. The phone channel turns
+// the request into an encrypted request on the paired phone and a signed reply into allow or deny
+// (the wire protocol is in docs/remote/PROTOCOL.md). The local channel lists the request for the
+// island, which answers through `decideLocally`.
 //
 // It never opens the Keychain: the record, its keys and its transport come from
 // `PhoneNotifications.approvalLink`, read again for every use, and the local switch comes in as a
@@ -338,7 +338,7 @@ final class ApprovalCoordinator {
         return Sealed(rid: facts.rid, box: sealed.box, pending: pending)
     }
 
-    /// Steps 7 to 9: the entry, its expiry timer, the reply stream, then the detail and the alert.
+    /// The entry, its expiry timer, the reply stream, then the detail and the alert.
     private func register(_ sealed: Sealed, bucket: String, request: Parsed, category: ApprovalCategory,
                           link: ApprovalLink, waiter: Waiter) {
         let info = ApprovalPending.Info(agent: bucket, tool: request.tool, category: category.rawValue)
@@ -358,7 +358,7 @@ final class ApprovalCoordinator {
         if bucket == "codex" { ensurePresencePoll() }
     }
 
-    /// Steps 9 to 11. Each step checks that the request is still waiting.
+    /// The detail, then the alert, then the audit entry. Each step checks that the request is still waiting.
     private func publishRequest(rid: String, box: String) {
         Task { [weak self] in await self?.publishDetailAndAlert(rid: rid, box: box) }
     }
@@ -630,7 +630,7 @@ final class ApprovalCoordinator {
         presenceTask = nil
     }
 
-    // MARK: - The reply stream (steps 8, 13, 14)
+    // MARK: - The reply stream
 
     private func ensureStream(_ link: ApprovalLink) {
         guard streamTask == nil else { return }

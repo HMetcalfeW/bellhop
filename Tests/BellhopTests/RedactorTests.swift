@@ -118,7 +118,7 @@ struct RedactorTests {
         #expect(Redactor.scrub(RedactorTests.hex64).hits == 1)
     }
 
-    @Test("each pattern in 3.4 is found and removed", arguments: positives)
+    @Test("each pattern is found and removed", arguments: positives)
     func finds(_ p: Positive) {
         let result = Redactor.scrub(p.input)
         #expect(result.hits >= 1)

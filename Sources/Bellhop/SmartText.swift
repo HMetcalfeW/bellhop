@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-// Smart titles and summaries: the pure core (docs/plans/bellhop-smart-titles.md).
+// Smart titles and summaries: the pure core.
 // It builds requests from session text, applies the privacy pipeline and validates replies. It
 // has no clock, no network and no files, so every rule here is tested without a provider.
 

@@ -28,8 +28,8 @@ Where things live:
   `Sources/BellhopSupport/`: code they share.
 - `Tests/BellhopTests/`: Swift Testing (`import Testing`, `@Test`, `@Suite`).
 - `scripts/test-*.sh|py`: end-to-end checks for the hook, release, relaunch, cask and helper scripts.
-- `docs/plans/`: approved designs. Read the plan before building a feature it covers.
-  `docs/screens/`: committed renders.
+- `docs/screens/`: committed renders. `docs/remote/`: the phone page and its wire protocol
+  (`PROTOCOL.md`). Design plans are not committed to the repo.
 
 ## Build and test
 
@@ -86,9 +86,9 @@ change and commit the shots that changed. Committed renders use the fallback gly
 third-party logo ends up in the repository. `--local-icons` renders this Mac's real icons; never
 commit that output or any vendor icon file.
 
-UI work follows the Apple-native direction in `docs/plans/bellhop-apple-settings.md`: a flat black
-island, settings inside the island, and colour only on state dots, provider icons and the settings
-root tiles. All other text and fills are `Theme` greys.
+UI work follows the Apple-native direction: a flat black island, settings inside the island, and
+colour only on state dots, provider icons and the settings root tiles. All other text and fills are
+`Theme` greys.
 
 ### Stable code signing
 

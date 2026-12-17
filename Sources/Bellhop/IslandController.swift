@@ -4,7 +4,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-/// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
+/// What caused the island to open. Logged with the time to first frame.
 enum Opener: String {
     case click, hover, hotKey, peek, jumpRecovery, notice
     /// The island opened itself at launch because nothing is connected yet. Never takes the keyboard.
@@ -406,9 +406,9 @@ final class IslandController: NSObject {
     /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
     /// tests call this alone to get a real panel.
     func buildWindow() {
-        // Before the host exists, so the first report cannot be lost (finding 9).
+        // Before the host exists, so the first report cannot be lost.
         ui.onFrame = { [weak self] size, mode in
-            // Not inside the SwiftUI update that produced it (finding 3).
+            // Not inside the SwiftUI update that produced it.
             DispatchQueue.main.async { self?.frameReported(size, mode) }
         }
         // Rows moving under a resting pointer must move the highlight with them. Hopped out of the
@@ -518,7 +518,7 @@ final class IslandController: NSObject {
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
-    /// screen, so the first real open is not the slow one. Nothing stays resident (plan 3.1.2).
+    /// screen, so the first real open is not the slow one. Nothing stays resident.
     /// Reads the usage once at launch and again as the island collapses, so the readings are cached
     /// before the first expand and the strip does not grow after the island opens. Throttled by `TaskUsage`.
     func warmUsage() { taskUsage.refresh() }
@@ -2009,7 +2009,7 @@ final class IslandController: NSObject {
         }
     }
 
-    /// Keys in settings (plan section 10). The rows are the model's, in layout order, so the
+    /// Keys in settings. The rows are the model's, in layout order, so the
     /// arrows reach rows that are scrolled out of view. Digits and Delete do nothing.
     private func handleSettingsKey(_ action: KeyAction) {
         guard let model = settingsModel else {

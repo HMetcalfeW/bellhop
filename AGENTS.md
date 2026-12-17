@@ -12,7 +12,7 @@ Each rule gives its reason, which usually comes from a real incident.
 - `Sources/BellhopHook/`: `bellhop-hook`, the hook binary and its installers. `Sources/BellhopSupport/`: shared code.
 - `Tests/BellhopTests/`: Swift Testing (`import Testing`, `@Test`, `@Suite`). `scripts/test-*.sh|py`:
   end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
-- `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
+- Design plans are never committed: keep a plan outside the repo and name it in its queue item. A plan file left untracked in the tree also stops `worktree.sh clean`, so it is not lost silently. `docs/screens/`: committed renders.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
@@ -100,7 +100,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 ## Design
 
 - Apple-native: flat black island, System Settings-style menus, and settings live inside the island
-  (no separate windows or NSMenu pages). Read `docs/plans/bellhop-apple-settings.md`.
+  (no separate windows or NSMenu pages).
 - **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
 - **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it
