@@ -102,15 +102,15 @@ private final class CardRig {
 
     /// A rig with the island opened the way `opener` says, and its card laid out.
     static func make(_ list: [LocalRequest], sessions: [String]? = nil, opener: Opener? = .click,
-                     agents: [String: String] = [:]) async -> CardRig {
+                     agents: [String: String] = [:]) async throws -> CardRig {
         let rig = CardRig(list, sessions: sessions, agents: agents)
         if let opener {
             rig.controller.set(.expanded, opener: opener)
-            await rig.settle {
+            try await rig.settle {
                 rig.ui.targets.contains { $0.target == .approvalCard || $0.target == .approval(.claim) }
                     || (list.isEmpty && rig.ui.targets.contains { $0.target.inList })
             }
-            await rig.settleStable()
+            try await rig.settleStable()
         }
         return rig
     }
@@ -169,22 +169,21 @@ private final class CardRig {
     }
 
     /// Lets the view lay out and the controller's queued hops run until `until` holds. It waits on
-    /// state; the short sleep only lets the run loop go idle so the view commits, and the deadline
-    /// only stops a hung run. A nested `RunLoop.run` here would starve other suites' async tests.
-    func settle(_ until: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
-        while !until(), Date() < deadline {
-            try? await Task.sleep(nanoseconds: 5_000_000)
+    /// state; the short sleep only lets the run loop go idle so the view commits. A hung wait is
+    /// stopped by the run guard in scripts/test.sh. A nested `RunLoop.run` here would starve other
+    /// suites' async tests.
+    func settle(_ until: () -> Bool) async throws {
+        while !until() {
+            try await Task.sleep(nanoseconds: 5_000_000)
             await turn()
         }
     }
 
-    /// Until the frames stop changing. It waits on state; the deadline only stops a hung run.
-    func settleStable() async {
+    /// Until the frames stop changing. It waits on state, not on time.
+    func settleStable() async throws {
         var last = ui.targets, same = 0
-        let deadline = Date().addingTimeInterval(5)
-        while same < 6, Date() < deadline {
-            try? await Task.sleep(nanoseconds: 5_000_000)
+        while same < 6 {
+            try await Task.sleep(nanoseconds: 5_000_000)
             await turn()
             same = ui.targets == last ? same + 1 : 0
             last = ui.targets
@@ -208,12 +207,12 @@ private final class CardRig {
     /// A second goes by, and the timer the controller set for the end of it fires.
     func armTheCard(settleAfter: Bool = true, requireArmed: Bool = true) async throws {
         // Until the card is laid out and still: a frame that moves after the second starts restarts it.
-        if requireArmed { await settle { self.frame(.approvalCard) != nil } }
-        if settleAfter { await settleStable() }
+        if requireArmed { try await settle { self.frame(.approvalCard) != nil } }
+        if settleAfter { try await settleStable() }
         clock.value += ApprovalArming.delay + 0.01
         for work in timers.value where !work.isCancelled { work.perform() }
         timers.value = []
-        if settleAfter { await settleStable() }
+        if settleAfter { try await settleStable() }
         if requireArmed { try requireCard(armed: true) }
     }
 
@@ -250,12 +249,12 @@ private final class CardRig {
         controller.key(keyCode: 125, characters: nil)
     }
 
-    func reopen() async {
+    func reopen() async throws {
         controller.set(.collapsed)
-        await settleStable()
+        try await settleStable()
         controller.set(.expanded, opener: .click)
-        await settle { self.frame(.approvalCard) != nil }
-        await settleStable()
+        try await settle { self.frame(.approvalCard) != nil }
+        try await settleStable()
     }
 }
 
@@ -275,7 +274,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         let r = request("r1", session: "a", input: ["command": lines(rows)])
         #expect(r.detail.rows.count == rows)
         #expect(r.canAllow)
-        let rig = await CardRig.make([r])
+        let rig = try await CardRig.make([r])
         let card = try rig.rect(.approvalCard)
         #expect(abs(card.height - shape(r)) <= 0.5, "\(card.height) vs \(shape(r))")
         #expect(abs(card.minY - (rig.ui.notch.height + ApprovalLayout.blockTop)) <= 0.5)
@@ -285,7 +284,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test func aRequestTooLongToShowWholeHasItsNoticeLine() async throws {
         let r = request("r1", session: "a", tool: "Write", input: ["file_path": "f.txt", "content": lines(30)])
         #expect(!r.canAllow)
-        let rig = await CardRig.make([r])
+        let rig = try await CardRig.make([r])
         let card = try rig.rect(.approvalCard)
         #expect(abs(card.height - shape(r)) <= 0.5)
         #expect(card.height > ApprovalLayout.cardHeight(directoryRows: 1, detailRows: ApprovalDetail.maxRows, complete: true))
@@ -298,7 +297,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test(arguments: [0, 1, 3])
     func stubsStackUnderTheCardAtTheirOwnHeight(stubs: Int) async throws {
         let list = [request("r0", session: "s0", age: 100)] + (0..<stubs).map { request("r\($0 + 1)", session: "s\($0 + 1)", age: 50 - Double($0)) }
-        let rig = await CardRig.make(list)
+        let rig = try await CardRig.make(list)
         let ui = rig.ui
         let size = Metrics.approvalBlock(ui)
         #expect(size.visibleStubs == stubs)
@@ -314,7 +313,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 
     @Test func moreStubsThanThreeBecomeOneLine() async throws {
         let list = (0..<6).map { request("r\($0)", session: "s\($0)", age: 100 - Double($0)) }
-        let rig = await CardRig.make(list)
+        let rig = try await CardRig.make(list)
         let size = Metrics.approvalBlock(rig.ui)
         #expect(size.visibleStubs == ApprovalLayout.maxStubs)
         #expect(size.hiddenStubs == 2)
@@ -339,7 +338,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test func noCardMeansNoBlock() async throws {
         let ui = IslandUI()
         #expect(Metrics.approvalHeight(ui) == 0)
-        let rig = await CardRig.make([], sessions: ["a"])
+        let rig = try await CardRig.make([], sessions: ["a"])
         #expect(rig.ui.approval.open == nil)
         #expect(rig.frame(.approvalCard) == nil)
     }
@@ -350,7 +349,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 @MainActor
 @Suite struct ApprovalCardKeyTests {
     @Test func noApprovalControlIsInTheKeyboardOrder() async throws {
-        let rig = await CardRig.make([request("r1", session: "a"), request("r2", session: "b", age: 5)])
+        let rig = try await CardRig.make([request("r1", session: "a"), request("r2", session: "b", age: 5)])
         try await rig.armTheCard()
         let rows = rig.controller.keyRows()
         #expect(!rows.contains { if case .approval = $0 { true } else { false } })
@@ -359,7 +358,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aNoticeComesBeforeTheCardInTheOrder() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         rig.ui.notices.raise(.restartAfterUpdate)
         let rows = rig.controller.keyRows()
         #expect(rows.first == .notice(.restart))
@@ -367,12 +366,12 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func theCardIsNotAStopOnAHoverOpenedIsland() async throws {
-        let rig = await CardRig.make(one(), opener: .hover)
+        let rig = try await CardRig.make(one(), opener: .hover)
         #expect(!rig.controller.keyRows().contains(.approvalCard))
     }
 
     @Test func theCardIsNotAStopWithoutARequest() async throws {
-        let rig = await CardRig.make([], sessions: ["a"])
+        let rig = try await CardRig.make([], sessions: ["a"])
         #expect(!rig.controller.keyRows().contains(.approvalCard))
     }
 
@@ -383,7 +382,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         .approval(.terminal("a")), .approval(.show("b")), .approvalCard,
     ])
     func plainKeysNeverPressACardControl(highlighted: IslandTarget) async throws {
-        let rig = await CardRig.make([request("r1", session: "a"), request("r2", session: "b", age: 5)])
+        let rig = try await CardRig.make([request("r1", session: "a"), request("r2", session: "b", age: 5)])
         try await rig.readyForChord()
         rig.ui.hovered = highlighted
         for (code, characters) in [(36, "\r"), (76, "\u{3}"), (49, " "), (18, "1"), (19, "2"), (20, "3")] as [(Int, String)] {
@@ -393,7 +392,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func theHighlightedCardDoesNothingOnReturnSpaceOrDelete() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.readyForChord()
         #expect(rig.ui.hovered == .approvalCard)
         for (code, characters) in [(36, "\r"), (76, "\u{3}"), (49, " "), (51, "\u{7F}"), (117, "")] as [(Int, String)] {
@@ -405,7 +404,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func digitsStillCountSessionsOnly() async throws {
-        let rig = await CardRig.make([request("r1", session: "a")], sessions: ["a", "b"])
+        let rig = try await CardRig.make([request("r1", session: "a")], sessions: ["a", "b"])
         let first = rig.controller.keyRows().first { if case .jump = $0 { true } else { false } }!.sessionID!
         rig.controller.key(keyCode: 18, characters: "1")
         await rig.turn()
@@ -414,7 +413,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func tabAndShiftTabWalkTheListLikeDownAndUp() async throws {
-        let rig = await CardRig.make([request("r1", session: "a")], sessions: ["a", "b"])
+        let rig = try await CardRig.make([request("r1", session: "a")], sessions: ["a", "b"])
         let rows = rig.controller.keyRows()
         rig.controller.key(keyCode: 48, characters: "\t")
         #expect(rig.ui.hovered == rows[0])
@@ -425,7 +424,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func tabDoesNothingInSettingsTheFinderAndNewTask() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         for open in [\IslandUI.settingsOpen, \IslandUI.finderOpen, \IslandUI.newTaskOpen] {
             rig.ui[keyPath: open] = true
             rig.ui.hovered = nil
@@ -441,21 +440,21 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 @MainActor
 @Suite struct ApprovalCardChordTests {
     @Test func commandReturnAllowsAndCommandDDeniesOnAnArmedFocusedCard() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.readyForChord()
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow"])
 
-        let other = await CardRig.make(one())
+        let other = try await CardRig.make(one())
         try await other.readyForChord()
         other.denyChord()
         #expect(other.events.value == ["decide r1 deny"])
     }
 
     @Test func theHotKeyThenAnImmediateChordDecidesNothing() async throws {
-        let rig = await CardRig.make(one(), opener: nil)
+        let rig = try await CardRig.make(one(), opener: nil)
         rig.controller.hotKeyPressed()
-        await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settle { rig.frame(.approvalCard) != nil }
         rig.chord()
         #expect(rig.decisions.isEmpty, "inside the first second")
         try await rig.armTheCard()
@@ -467,13 +466,13 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 
     @Test func aStillPointerUnderAnIslandThatOpensIsNotATouch() async throws {
         // Where the card will be, from an identical rig; the pointer rests there before the island opens.
-        let probe = await CardRig.make(one())
+        let probe = try await CardRig.make(one())
         let spot = try probe.rect(.approvalCard)
-        let rig = await CardRig.make(one(), opener: nil)
+        let rig = try await CardRig.make(one(), opener: nil)
         rig.pointer.value = NSPoint(x: rig.panel.frame.minX + spot.midX, y: rig.panel.frame.maxY - spot.midY)
         rig.controller.hotKeyPressed()
-        await rig.settle { rig.frame(.approvalCard) != nil }
-        await rig.settleStable()
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
         #expect(rig.ui.hovered == .approvalCard, "the pointer is on the card, so focus is there")
         try await rig.armTheCard()
         rig.chord()
@@ -486,7 +485,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aPointerThatStartsOutsideAndMovesOntoTheCardIsATouch() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         rig.chord()
         #expect(rig.decisions.isEmpty)
@@ -496,7 +495,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aPointerOutsideTheIslandIsNoTouch() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         rig.ui.hovered = .approvalCard
         rig.pointer.value = NSPoint(x: -4000, y: -4000)
@@ -508,7 +507,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 
     @Test(arguments: [(125, "Down"), (48, "Tab")])
     func keyboardOnlyReachesTheCardWithTheHighlightKeys(code: Int, name: String) async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         rig.controller.key(keyCode: code, characters: code == 48 ? "\t" : nil)
         #expect(rig.ui.hovered == .approvalCard, Comment(rawValue: name))
@@ -517,9 +516,9 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func withANoticeTheCardIsTheSecondStop() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         rig.ui.notices.raise(.restartAfterUpdate)
-        await rig.settleStable()
+        try await rig.settleStable()
         try await rig.armTheCard()
         rig.controller.key(keyCode: 125, characters: nil)
         #expect(rig.ui.hovered == .notice(.restart))
@@ -532,7 +531,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func focusOnASessionRowRefusesTheChord() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         rig.controller.key(keyCode: 125, characters: nil)
         rig.controller.key(keyCode: 125, characters: nil)
@@ -543,7 +542,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aClickInTheIslandIsATouchButNeedsFocusToo() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         try rig.click(.approvalCard)
         #expect(rig.ui.hovered == .approvalCard)
@@ -555,7 +554,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     /// unmeasured: a report is neither a touch nor focus, whoever made the move.
     @Test(arguments: [(true, true), (true, false), (false, true)])
     func voiceOverReportsDoNotArmTheChord(onCard: Bool, byUser: Bool) async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         rig.ui.onApprovalVoiceOver?(onCard, byUser)
         await rig.turn()
@@ -565,7 +564,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func voiceOverDoesNotLendFocusToAKeyboardTouch() async throws {
-        let rig = await CardRig.make(one(), sessions: ["a", "b"])
+        let rig = try await CardRig.make(one(), sessions: ["a", "b"])
         try await rig.armTheCard()
         rig.ui.onApprovalVoiceOver?(true, true)
         await rig.turn()
@@ -578,14 +577,14 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 
     /// With the switch on, only a move the user made onto the card arms the chord.
     @Test func withTheSwitchOnAUserMoveArmsAndBellhopsOwnMoveDoesNot() async throws {
-        let ours = await CardRig.make(one())
+        let ours = try await CardRig.make(one())
         ours.controller.voiceOverArmsChord = true
         try await ours.armTheCard()
         ours.ui.onApprovalVoiceOver?(true, false)
         await ours.turn()
         ours.chord()
         #expect(ours.decisions.isEmpty)
-        let users = await CardRig.make(one())
+        let users = try await CardRig.make(one())
         users.controller.voiceOverArmsChord = true
         try await users.armTheCard()
         users.ui.onApprovalVoiceOver?(true, true)
@@ -595,9 +594,9 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func reopeningClearsTheTouchAndTheFocus() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.readyForChord()
-        await rig.reopen()
+        try await rig.reopen()
         try await rig.armTheCard()
         rig.ui.hovered = nil
         rig.chord()
@@ -608,19 +607,19 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aHeldChordAnswersAtMostOnce() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.readyForChord()
         rig.chord(isRepeat: true)
         rig.denyChord()
         #expect(rig.events.value == ["decide r1 deny"])
-        let held = await CardRig.make(one())
+        let held = try await CardRig.make(one())
         try await held.readyForChord()
         held.chord(isRepeat: true)
         #expect(held.decisions.isEmpty)
     }
 
     @Test func theChordIsRefusedInsideTheFirstSecond() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try rig.requireCard(armed: false)
         rig.controller.key(keyCode: 125, characters: nil)
         rig.advance(ApprovalArming.delay - 0.1)
@@ -629,7 +628,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func theChordNeverActsWithoutTheKeyboard() async throws {
-        let rig = await CardRig.make(one(), opener: .hover)
+        let rig = try await CardRig.make(one(), opener: .hover)
         try await rig.armTheCard(requireArmed: false)
         try #require(rig.frame(.approval(.claim)) != nil, "the card is on screen as Click to answer")
         rig.chord()
@@ -640,7 +639,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 
     @Test func theChordDoesNothingInSettingsTheFinderOrNewTask() async throws {
         for open in [\IslandUI.settingsOpen, \IslandUI.finderOpen, \IslandUI.newTaskOpen] {
-            let rig = await CardRig.make(one())
+            let rig = try await CardRig.make(one())
             try await rig.readyForChord()
             rig.ui[keyPath: open] = true
             rig.chord()
@@ -650,14 +649,14 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aTextFieldKeepsTheChord() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         rig.ui.finderOpen = true
         #expect(rig.controller.keyGoesToField(keyCode: 36, action: .allow))
         #expect(rig.controller.keyGoesToField(keyCode: 2, action: .deny))
     }
 
     @Test func aChordForAnIncompleteRequestNeverAllows() async throws {
-        let rig = await CardRig.make([request("r1", session: "a", tool: "Write", input: ["file_path": "f", "content": lines(30)])])
+        let rig = try await CardRig.make([request("r1", session: "a", tool: "Write", input: ["file_path": "f", "content": lines(30)])])
         try await rig.readyForChord()
         rig.chord()
         #expect(rig.decisions.isEmpty)
@@ -671,7 +670,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 @MainActor
 @Suite struct ApprovalCardControllerTests {
     @Test func anArmedClickOnAllowDecidesOnceWithTheCardsID() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         try rig.click(.approval(.allow("r1")))
         #expect(rig.events.value == ["decide r1 allow"])
@@ -679,14 +678,14 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func anArmedClickOnDenyDecidesDeny() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         try rig.click(.approval(.deny("r1")))
         #expect(rig.events.value == ["decide r1 deny"])
     }
 
     @Test func theButtonsAreTargetsOnlyOnceTheCardIsArmed() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         #expect(!rig.ui.approval.armed)
         #expect(rig.frame(.approval(.allow("r1"))) == nil)
         #expect(rig.frame(.approval(.deny("r1"))) == nil)
@@ -697,7 +696,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aClickInTheFirstSecondDecidesNothing() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try rig.requireCard(armed: false)
         rig.advance(0.5)
         try rig.click(.approvalCard)
@@ -707,14 +706,14 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aSecondClickDecidesNothing() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         try rig.click(.approval(.allow("r1")), count: 2)
         #expect(rig.decisions.isEmpty)
     }
 
     @Test func aRefusedDecisionLeavesTheCardWhereItWas() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         rig.accepts.value = false
         try await rig.armTheCard()
         try rig.click(.approval(.allow("r1")))
@@ -723,7 +722,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aDecisionForAnotherIDIsRefused() async throws {
-        let rig = await CardRig.make([request("r1", session: "a"), request("r2", session: "b", age: 5)])
+        let rig = try await CardRig.make([request("r1", session: "a"), request("r2", session: "b", age: 5)])
         try await rig.armTheCard()
         rig.controller.performApproval(.allow("r2"), input: .buttonClick)
         rig.controller.performApproval(.deny("nope"), input: .buttonClick)
@@ -731,7 +730,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aChangedRequestStartsTheSecondAgain() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         #expect(rig.ui.approval.armed)
         rig.requests.value = [request("r9", session: "a", input: ["command": "rm -rf build"])]
@@ -740,28 +739,28 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         rig.controller.performApproval(.allow("r1"), input: .buttonClick)
         rig.controller.performApproval(.allow("r9"), input: .buttonClick)
         #expect(rig.decisions.isEmpty, "neither the old id nor the new one, inside the new second")
-        await rig.settleStable()
+        try await rig.settleStable()
         try await rig.armTheCard()
         rig.controller.performApproval(.allow("r9"), input: .buttonClick)
         #expect(rig.events.value == ["decide r9 allow"])
     }
 
     @Test func aMovedCardStartsTheSecondAgain() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.armTheCard()
         rig.ui.notices.raise(.restartAfterUpdate)
-        await rig.settle { !rig.ui.approval.armed }
+        try await rig.settle { !rig.ui.approval.armed }
         #expect(!rig.ui.approval.armed, "the card moved down by a notice")
         rig.controller.performApproval(.allow("r1"), input: .buttonClick)
         #expect(rig.decisions.isEmpty)
-        await rig.settleStable()
+        try await rig.settleStable()
         try await rig.armTheCard()
         rig.controller.performApproval(.allow("r1"), input: .buttonClick)
         #expect(rig.events.value == ["decide r1 allow"])
     }
 
     @Test func openingAStubStartsTheSecondForItsCard() async throws {
-        let rig = await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "b", age: 5)])
+        let rig = try await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "b", age: 5)])
         try await rig.armTheCard()
         try rig.click(.approval(.show("b")))
         #expect(rig.ui.approval.open?.id == "r2")
@@ -770,14 +769,14 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         rig.controller.performApproval(.allow("r2"), input: .buttonClick)
         rig.controller.performApproval(.allow("r1"), input: .buttonClick)
         #expect(rig.decisions.isEmpty)
-        await rig.settleStable()
+        try await rig.settleStable()
         try await rig.armTheCard()
         rig.controller.performApproval(.allow("r2"), input: .buttonClick)
         #expect(rig.events.value == ["decide r2 allow"])
     }
 
     @Test func aHoverOpenedIslandOffersClickToAnswerAndNothingElse() async throws {
-        let rig = await CardRig.make(one(), opener: .hover)
+        let rig = try await CardRig.make(one(), opener: .hover)
         #expect(!rig.ui.approval.userOpened)
         #expect(rig.frame(.approval(.claim)) != nil)
         #expect(rig.frame(.approvalCard) == nil)
@@ -788,12 +787,12 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func clickToAnswerClaimsTheIslandAndDoesNotDecide() async throws {
-        let rig = await CardRig.make(one(), opener: .hover)
+        let rig = try await CardRig.make(one(), opener: .hover)
         rig.advance(1)
         try rig.click(.approval(.claim))
         #expect(rig.events.value.isEmpty)
         #expect(rig.controller.userOpened)
-        await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settle { rig.frame(.approvalCard) != nil }
         #expect(rig.ui.approval.userOpened)
         #expect(!rig.ui.approval.armed, "a claimed card arms afresh")
         rig.controller.performApproval(.allow("r1"), input: .buttonClick)
@@ -802,11 +801,11 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aClaimIsNotATouchForTheChord() async throws {
-        let rig = await CardRig.make(one(), opener: .hover)
+        let rig = try await CardRig.make(one(), opener: .hover)
         rig.advance(1)
         try rig.click(.approval(.claim))
-        await rig.settle { rig.frame(.approvalCard) != nil }
-        await rig.settleStable()
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
         try await rig.armTheCard()
         rig.ui.hovered = .approvalCard
         rig.chord()
@@ -814,7 +813,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aPeekNeverDecides() async throws {
-        let rig = await CardRig.make(one(), opener: nil)
+        let rig = try await CardRig.make(one(), opener: nil)
         rig.controller.set(.peek, opener: .peek)
         try await rig.armTheCard(settleAfter: false, requireArmed: false)
         try #require(rig.ui.mode == .peek)
@@ -826,7 +825,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func theAccessibilityActionIsRefusedUnarmedAndAcceptedArmedWithNoTouch() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         rig.controller.perform(.approval(.allow("r1")))
         #expect(rig.decisions.isEmpty, "unarmed")
         try await rig.armTheCard()
@@ -838,7 +837,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test func answerInTerminalHandsBackThenJumps() async throws {
         for agent in ["claude", "codex"] {
             let list = [request("r1", session: "a", agent: agent, tool: agent == "codex" ? "shell" : "Bash")]
-            let rig = await CardRig.make(list, agents: ["a": agent])
+            let rig = try await CardRig.make(list, agents: ["a": agent])
             try await rig.armTheCard()
             try rig.click(.approval(.terminal("a")))
             await rig.turn()
@@ -849,7 +848,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 
     @Test func clickingTheRowOfAWaitingSessionHandsBackThenJumps() async throws {
         for agent in ["claude", "codex"] {
-            let rig = await CardRig.make([request("r1", session: "a", agent: agent, tool: agent == "codex" ? "shell" : "Bash")],
+            let rig = try await CardRig.make([request("r1", session: "a", agent: agent, tool: agent == "codex" ? "shell" : "Bash")],
                               agents: ["a": agent])
             try await rig.armTheCard()
             rig.controller.perform(.jump("a"))
@@ -860,14 +859,14 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aRowOfASessionWithNothingWaitingJumpsWithoutAHandBack() async throws {
-        let rig = await CardRig.make([request("r1", session: "a")], sessions: ["a", "b"])
+        let rig = try await CardRig.make([request("r1", session: "a")], sessions: ["a", "b"])
         rig.controller.perform(.jump("b"))
         await rig.turn()
         #expect(rig.events.value == ["jump b"])
     }
 
     @Test func theRowOfAWaitingSessionInAPeekOpensTheIslandInsteadOfJumping() async throws {
-        let rig = await CardRig.make(one(), opener: nil)
+        let rig = try await CardRig.make(one(), opener: nil)
         rig.controller.set(.peek, opener: .peek)
         rig.controller.perform(.jump("a"))
         #expect(rig.events.value.isEmpty)
@@ -875,7 +874,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func anEmptyCoordinatorChangesNothing() async throws {
-        let rig = await CardRig.make([], sessions: ["a"])
+        let rig = try await CardRig.make([], sessions: ["a"])
         rig.controller.approvals = .none
         rig.controller.approvalsChanged()
         #expect(rig.ui.approval.open == nil)
@@ -891,12 +890,12 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aRowClickInsideTheGuardAfterTheCardChangedHeightDoesNothing() async throws {
-        let rig = await CardRig.make([], sessions: ["a", "b"])
+        let rig = try await CardRig.make([], sessions: ["a", "b"])
         rig.advance(5)
         let before = try rig.rect(.jump("a"))
         rig.requests.value = one()
         rig.controller.approvalsChanged()
-        await rig.settleStable()
+        try await rig.settleStable()
         #expect(try rig.rect(.jump("a")).minY > before.minY, "the list moved down under the pointer")
         rig.advance(0.05)
         try rig.click(.jump("a"))
@@ -913,11 +912,11 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 @MainActor
 @Suite struct ApprovalCardCarryOverTests {
     @Test func theQueueAdvancingWithinASessionNeedsANewInteraction() async throws {
-        let rig = await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "a", age: 10)])
+        let rig = try await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "a", age: 10)])
         try await rig.readyForChord()
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow"])
-        await rig.settleStable()
+        try await rig.settleStable()
         try #require(rig.ui.approval.open?.id == "r2")
         try await rig.armTheCard()
         rig.chord()
@@ -933,10 +932,10 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     /// Decided: a highlight key pressed on the card counts as acting even when the highlight cannot move
     /// (Up at the top), because it is a deliberate key press after this request appeared.
     @Test func aClampedUpOnTheCardIsAKeyPressThatCounts() async throws {
-        let rig = await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "a", age: 10)])
+        let rig = try await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "a", age: 10)])
         try await rig.readyForChord()
         rig.chord()
-        await rig.settleStable()
+        try await rig.settleStable()
         try #require(rig.ui.approval.open?.id == "r2")
         try await rig.armTheCard()
         try #require(rig.ui.hovered == .approvalCard, "the highlight stayed on the card")
@@ -949,17 +948,17 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aNewCardUnderARestingPointerThatAlreadyTouchedTheIslandIsRefused() async throws {
-        let probe = await CardRig.make(one())
+        let probe = try await CardRig.make(one())
         let spot = try probe.rect(.approvalCard)
-        let rig = await CardRig.make([], sessions: ["a"])
+        let rig = try await CardRig.make([], sessions: ["a"])
         // The user moves the pointer inside the island, then rests it where the card will appear.
         rig.point(spot.midX, spot.midY)
         rig.point(spot.midX + 1, spot.midY)
         rig.advance(5)
         rig.requests.value = one()
         rig.controller.approvalsChanged()
-        await rig.settle { rig.frame(.approvalCard) != nil }
-        await rig.settleStable()
+        try await rig.settle { rig.frame(.approvalCard) != nil }
+        try await rig.settleStable()
         rig.controller.refreshPointer()
         try await rig.armTheCard()
         try #require(rig.ui.hovered == .approvalCard, "the resting pointer is on the card: focus is there")
@@ -973,12 +972,12 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aPointerTouchOnOneRequestDoesNotCarryToTheNext() async throws {
-        let rig = await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "a", age: 10)])
+        let rig = try await CardRig.make([request("r1", session: "a", age: 20), request("r2", session: "a", age: 10)])
         try await rig.armTheCard()
         try rig.pointOn(.approvalCard)
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow"])
-        await rig.settleStable()
+        try await rig.settleStable()
         try #require(rig.ui.approval.open?.id == "r2")
         rig.controller.refreshPointer()
         try await rig.armTheCard()
@@ -994,7 +993,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
 
     /// The outer guard in `decide`: the island must be the user's even when every other rule says yes.
     @Test func aCardThatIsNotTheUsersIsNeverAnswered() async throws {
-        let rig = await CardRig.make(one())
+        let rig = try await CardRig.make(one())
         try await rig.readyForChord()
         rig.controller.revokeUserOpenedForTests()
         try #require(!rig.controller.userOpened)
@@ -1005,7 +1004,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
         rig.controller.performApproval(.deny("r1"), input: .buttonClick)
         #expect(rig.decisions.isEmpty)
         // The same state, once the user opens the island again, answers.
-        await rig.reopen()
+        try await rig.reopen()
         try await rig.readyForChord()
         rig.chord()
         #expect(rig.events.value == ["decide r1 allow"])
@@ -1026,7 +1025,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     @Test(arguments: ["claude", "codex"])
     func theWaitingHotKeyHandsBackThenJumps(agent: String) async throws {
         let tool = agent == "codex" ? "shell" : "Bash"
-        let rig = await CardRig.make([request("r1", session: "a", agent: agent, tool: tool)], agents: ["a": agent])
+        let rig = try await CardRig.make([request("r1", session: "a", agent: agent, tool: tool)], agents: ["a": agent])
         waiting(rig, session: "a", agent: agent)
         try #require(rig.controller.store.sessions["a"]?.phase == .attention)
         rig.controller.jumpToNextWaitingSession()
@@ -1037,7 +1036,7 @@ private func one() -> [LocalRequest] { [request("r1", session: "a")] }
     }
 
     @Test func aWaitingSessionWithNoRequestJumpsWithoutAHandBack() async throws {
-        let rig = await CardRig.make([], sessions: ["a"])
+        let rig = try await CardRig.make([], sessions: ["a"])
         waiting(rig, session: "a", agent: "claude")
         try #require(rig.controller.store.sessions["a"]?.phase == .attention)
         rig.controller.jumpToNextWaitingSession()
