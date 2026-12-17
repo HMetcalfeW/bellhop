@@ -6,18 +6,38 @@ import Foundation
 public enum HookDialect: Equatable, Sendable {
     /// Claude Code's hook schema v1: the canonical form. Codex writes it too.
     case claudeV1
+    /// Antigravity CLI's hooks: camelCase protojson payloads that need mapping, and a reply on stdout.
+    case agy
 
     /// Nil for an agent Bellhop has no hook dialect for.
     public static func of(_ agent: AgentID) -> HookDialect? {
         switch agent {
         case .claude, .codex: .claudeV1
+        case .agy: .agy
         default: nil
         }
     }
 
-    /// The native payload as a canonical v1 event, trimmed for the wire and the spool.
-    public func event(from payload: [String: Any]) -> [String: Any] {
-        Self.trimmed(canonical(payload))
+    /// The native payload as a canonical v1 event, trimmed for the wire and the spool. Nil drops the
+    /// event: nothing is sent and nothing is spooled. `.claudeV1` never drops.
+    public func event(from payload: [String: Any]) -> [String: Any]? {
+        canonical(payload).map(Self.trimmed)
+    }
+
+    /// What the hook prints on stdout for this native payload, or nil to print nothing. Antigravity
+    /// parses stdout as JSON and treats `{}` on a decision-bearing event as an allow, so only the
+    /// events hooks.md lists as non-deciding get a reply; `PreToolUse` and any name Bellhop does not
+    /// know get no output at all (an empty reply fails open and leaves its own prompt in place).
+    /// Claude can add hook stdout to the model's context, so it gets none.
+    public func reply(to payload: [String: Any]) -> String? {
+        switch self {
+        case .claudeV1: nil
+        case .agy:
+            switch payload["hookEventName"] as? String {
+            case "SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop": "{}"
+            default: nil
+            }
+        }
     }
 
     /// What to do with the spool file of one event.
@@ -38,9 +58,81 @@ public enum HookDialect: Equatable, Sendable {
     }
 
     // No default: a new dialect must say how it maps.
-    func canonical(_ payload: [String: Any]) -> [String: Any] {
+    func canonical(_ payload: [String: Any]) -> [String: Any]? {
         switch self {
         case .claudeV1: payload
+        case .agy: Self.agyEvent(payload)
+        }
+    }
+
+    // MARK: Antigravity
+
+    /// An allowlist mapping: only the fields below reach the canonical event, so transcript paths,
+    /// workspace lists and counters never leave the agy process's payload.
+    private static func agyEvent(_ payload: [String: Any]) -> [String: Any]? {
+        guard let id = payload["conversationId"] as? String, !id.isEmpty else { return nil }
+        // A subagent's events carry the parent's id as root; a row for it would be wrong. The field name
+        // is the protojson spelling seen in a spike; hooks.md's common fields do not list it, and it is
+        // unverified live for subagents.
+        if let root = payload["rootConversationId"] as? String, !root.isEmpty, root != id { return nil }
+        guard let name = payload["hookEventName"] as? String else { return nil }
+
+        var event: [String: Any] = ["session_id": id]
+        if let cwd = payload["cwd"] as? String { event["cwd"] = cwd }
+        if let model = payload["modelName"] as? String { event["model"] = model }
+
+        switch name {
+        case "SessionStart":
+            event["hook_event_name"] = "SessionStart"
+            event["source"] = "startup"
+        case "PreInvocation":
+            // protojson omits a zero, so a missing count is the first model call of the turn.
+            let count = payload["invocationNum"]
+            guard count == nil || isZero(count) else { return nil }
+            event["hook_event_name"] = "UserPromptSubmit"
+            if let prompt = payload["lastUserInput"] as? String { event["prompt"] = prompt }
+        case "PreToolUse", "PostToolUse":
+            guard let call = payload["toolCall"] as? [String: Any], let tool = call["name"] as? String,
+                  !tool.isEmpty else { return nil }
+            event["hook_event_name"] = name
+            if let callID = call["id"] as? String { event["tool_use_id"] = callID }
+            addAgyTool(tool, args: call["args"], to: &event)
+            if name == "PostToolUse", let error = payload["error"] as? String, !error.isEmpty {
+                event["hook_event_name"] = "PostToolUseFailure"
+                event["error"] = error
+            }
+        case "Stop":
+            let error = payload["error"] as? String ?? ""
+            switch payload["terminationReason"] as? String {
+            case "ERROR":
+                event["hook_event_name"] = "StopFailure"
+                if !error.isEmpty { event["error"] = error }
+            case "USER_CANCELED":
+                event["hook_event_name"] = "Interrupt"
+            default:
+                event["hook_event_name"] = "Stop"
+            }
+        default:
+            return nil
+        }
+        return event
+    }
+
+    /// A JSON `false` decodes to an NSNumber that bridges to Int 0, so booleans are refused by type.
+    private static func isZero(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+        return number.doubleValue == 0
+    }
+
+    private static func addAgyTool(_ tool: String, args: Any?, to event: inout [String: Any]) {
+        guard tool == "run_command" else {
+            event["tool_name"] = tool
+            if let args = args as? [String: Any] { event["tool_input"] = args }
+            return
+        }
+        event["tool_name"] = "Bash"
+        if let command = (args as? [String: Any])?["CommandLine"] as? String {
+            event["tool_input"] = ["command": command]
         }
     }
 
