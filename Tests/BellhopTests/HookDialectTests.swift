@@ -400,6 +400,44 @@ import Testing
         #expect(out?["error"] == nil)
     }
 
+    struct IdleCase: Sendable, CustomTestStringConvertible {
+        let reason: String
+        let idle: String?
+        /// The mapped event name, or nil when the dialect drops the Stop.
+        let expected: String?
+        var testDescription: String { "\(reason) fullyIdle=\(idle ?? "absent") -> \(expected ?? "dropped")" }
+    }
+
+    @Test(arguments: [
+        IdleCase(reason: "NO_TOOL_CALL", idle: "false", expected: nil),
+        IdleCase(reason: "MAX_INVOCATIONS", idle: "false", expected: nil),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "true", expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: nil, expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "\"false\"", expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "0", expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "null", expected: "Stop"),
+        IdleCase(reason: "ERROR", idle: "false", expected: "StopFailure"),
+        IdleCase(reason: "USER_CANCELED", idle: "false", expected: "Interrupt"),
+    ])
+    func aStopThatIsNotFullyIdleIsNotATurnEnd(_ item: IdleCase) {
+        var extra: [String: Any] = ["terminationReason": item.reason]
+        if let idle = item.idle { extra["fullyIdle"] = fragment(idle) }
+        let out = agy("Stop", extra)
+        #expect(out?["hook_event_name"] as? String == item.expected)
+        #expect((out == nil) == (item.expected == nil))
+    }
+
+    @Test func aStopWithoutAReasonAndNotFullyIdleIsDropped() {
+        #expect(agy("Stop", ["fullyIdle": false]) == nil)
+        #expect(agy("Stop", ["fullyIdle": true])?["hook_event_name"] as? String == "Stop")
+    }
+
+    @Test func aDroppedNotIdleStopStillGetsItsReply() {
+        let payload = agyPayload("Stop", ["terminationReason": "NO_TOOL_CALL", "fullyIdle": false])
+        #expect(HookDialect.agy.event(from: payload) == nil)
+        #expect(HookDialect.agy.reply(to: payload) == "{}")
+    }
+
     // MARK: Antigravity sessions
 
     @Test(arguments: [nil, "\"\"", "7", "null", "[\"a\"]"] as [String?])

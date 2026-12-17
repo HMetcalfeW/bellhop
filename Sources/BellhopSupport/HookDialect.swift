@@ -110,6 +110,11 @@ public enum HookDialect: Equatable, Sendable {
             case "USER_CANCELED":
                 event["hook_event_name"] = "Interrupt"
             default:
+                // Antigravity ends the main loop while a subagent or background command still runs and
+                // wakes the agent again when it finishes; only the last Stop reports fullyIdle true. A
+                // background process that never ends (a dev server) keeps the row working until it ends
+                // or the session process exits. An absent or non-boolean value keeps the Stop.
+                if isFalse(payload["fullyIdle"]) { return nil }
                 event["hook_event_name"] = "Stop"
             }
         default:
@@ -122,6 +127,12 @@ public enum HookDialect: Equatable, Sendable {
     private static func isZero(_ value: Any?) -> Bool {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
         return number.doubleValue == 0
+    }
+
+    /// True only for a JSON boolean false; the number 0 and the string "false" are not.
+    private static func isFalse(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return !number.boolValue
     }
 
     private static func addAgyTool(_ tool: String, args: Any?, to event: inout [String: Any]) {
