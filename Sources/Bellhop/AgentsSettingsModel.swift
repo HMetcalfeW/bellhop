@@ -1385,7 +1385,7 @@ extension AgentsSettingsModel {
         case .choiceModels: loads[.codex] = .loaded(AgentsDemoData.codexManyModels())
         case .choiceCompact: loads[.codex] = .loaded(AgentsDemoData.codex(compactAt: 350_000))
         case .choiceUnknownModel: loads[.codex] = .loaded(AgentsDemoData.codex(model: "gpt-6.2-unlisted"))
-        case .toggleConfirm: tab = .claude
+        case .toggleConfirm: loads[.codex] = .loaded(AgentsDemoData.codexMCP())
         case .folder:
             folder = AgentsDemoData.folders[1]
             tab = .claude
@@ -1418,7 +1418,7 @@ extension AgentsSettingsModel {
                                           folder: folder.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
         }
         guard case .list(let id)? = state.route else {
-            if state == .toggleConfirm { perform(.toggle(HarnessRowID("claude.fast"))) }
+            if state == .toggleConfirm { perform(.toggle(HarnessRowID("codex.mcp", "linear"))) }
             return
         }
         perform(.open(id))
@@ -1550,6 +1550,13 @@ private enum AgentsDemoData {
         snapshot.cwd = folders[0]
         snapshot.readings[0] = reading("codex.model", .string(longModel))
         snapshot.readings.append(reading("codex.profile", .string(longProfile)))
+        return snapshot
+    }
+
+    /// An MCP server that is on, for the switch that asks before it turns it off.
+    static func codexMCP() -> HarnessSnapshot {
+        var snapshot = codex()
+        snapshot.readings.append(reading("codex.mcp", .bool(true), instance: "linear"))
         return snapshot
     }
 

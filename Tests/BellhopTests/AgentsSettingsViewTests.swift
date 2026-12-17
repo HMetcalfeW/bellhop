@@ -670,7 +670,9 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     }
 
     @Test func aSwitchIsA44By32TargetEndingAtX540AndTheQuestionOpensUnderItsRow() throws {
-        let agents = AgentsSettingsModel.demo(.toggleConfirm)
+        let agents = AgentsSettingsModel.demo(.claude)
+        agents.perform(.toggle(fast))
+        #expect(agents.question?.row == fast)
         let probe = live(agents)
         let frame = try #require(probe.frame(.toggle(fast)))
         #expect(frame.width == 44 && frame.height == 32)
@@ -730,6 +732,9 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         #expect(AgentsSettingsModel.demo(.choiceCompact).choicePage(HarnessRowID("codex.compactAt"))?
             .rows.contains { $0.note == "Set by hand" && $0.ticked } == true)
         #expect(AgentsSettingsModel.demo(.choiceReadonly).choicePage(HarnessRowID("codex.web"))?.locked == true)
-        #expect(AgentsSettingsModel.demo(.toggleConfirm).question?.confirm == "Turn On")
+        let mcp = AgentsSettingsModel.demo(.toggleConfirm)
+        #expect(mcp.question?.text == "Turn off MCP server · linear for Codex?")
+        #expect(mcp.question?.confirm == "Turn Off")
+        #expect(mcp.question?.detail == "Open Codex sessions reload it.")
     }
 }

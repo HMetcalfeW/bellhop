@@ -66,6 +66,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   keeps only the keys named in `HarnessCatalog` and the four requirement allow-lists; the rest of a
   reply (MCP `env`, headers, instructions, provider definitions) is never printed, logged or passed
   to the app.
+  Through `bellhop-hook harness-config write` it may also call `config/batchWrite` for ordinary
+  keys the catalog names, always with `expectedVersion` and never a `filePath`.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,
