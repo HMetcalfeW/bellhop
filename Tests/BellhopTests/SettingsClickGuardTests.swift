@@ -30,7 +30,12 @@ import Testing
                                      taskUsage: tempTaskUsage(), phoneNotifications: phoneNotifications)
             self.c = c
             let (runs, completions, quits) = (runs, completions, quits)
-            c.runHooks = { cmd, done in runs.value.append(cmd); completions.value.append(done) }
+            // Antigravity's status is answered at once, so Claude's runs and completions keep their order.
+            c.runHooks = { cmd, done in
+                if cmd == "agy-status" { done(1, ""); return }
+                runs.value.append(cmd)
+                completions.value.append(done)
+            }
             c.general = fakeGeneralControls()
             c.quitApp = { quits.value += 1 }
             c.openExternal = { _ in }
@@ -113,7 +118,7 @@ import Testing
     func changingHooksResetsOnlyItsHarnessUnlessAnEventArrivedOrTheCommandFailed(
         agent: HookAgent, command: HookCommand
     ) throws {
-        let sibling: HookAgent = agent == .claude ? .codex : .claude
+        let siblings = Set(HookAgent.allCases).subtracting([agent])
         for outcome in HookConfigurationOutcome.allCases {
             let rig = Rig(holdCodex: true)
             func deliver(_ harness: HookAgent, at ts: Double) {
@@ -126,7 +131,7 @@ import Testing
             if outcome == .eventDuringUpdate { deliver(agent, at: 2) }
 
             switch agent {
-            case .claude:
+            case .claude, .agy:
                 let finish = try #require(rig.completions.value.first)
                 finish(outcome == .failure ? 1 : 0, "")
             case .codex:
@@ -134,7 +139,7 @@ import Testing
                 finish(outcome == .failure ? 5 : 0, "")
             }
 
-            let expected: Set<HookAgent> = outcome == .success ? [sibling] : [agent, sibling]
+            let expected: Set<HookAgent> = outcome == .success ? siblings : siblings.union([agent])
             #expect(rig.c.store.liveHookAgents == expected, "\(outcome)")
         }
     }

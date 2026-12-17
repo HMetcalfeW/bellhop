@@ -337,6 +337,8 @@ final class IslandController: NSObject {
     private(set) var leaveHeld = false
     /// Bumped by each Claude `status` request, so only the latest answer is applied.
     private var claudeEpoch = 0
+    /// The same for Antigravity's `agy-status`.
+    private var agyEpoch = 0
     /// The one copy of the hook state. Settings → Hooks, the right-click menu and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
@@ -465,6 +467,7 @@ final class IslandController: NSObject {
         model.updateSystem {
             $0.claude = sharedHooks.claude
             $0.codex = sharedHooks.codex
+            $0.agy = sharedHooks.agy
             $0.claudeOutdated = sharedHooks.claudeOutdated
             $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
@@ -1511,7 +1514,22 @@ final class IslandController: NSObject {
     /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
     private func refreshHookStatus() {
         readClaudeStatus(thenEnd: false)
+        readAgyStatus(thenEnd: false)
         codexHooks.refresh(force: true)
+    }
+
+    /// Asks Antigravity's `agy-status`. Only the latest request's answer counts, and `thenEnd` also
+    /// ends the install or removal that asked, whatever the answer.
+    private func readAgyStatus(thenEnd: Bool) {
+        agyEpoch += 1
+        let epoch = agyEpoch
+        runHooks("agy-status") { [weak self] code, _ in
+            guard let self, self.agyEpoch == epoch else { return }
+            self.changeHooks {
+                $0.agy = AgyHookState(exitCode: code)
+                if thenEnd { $0.running[.agy] = nil }
+            }
+        }
     }
 
     /// Asks Claude's `status`. Only the latest request's answer counts.
@@ -1543,6 +1561,26 @@ final class IslandController: NSObject {
         case (.claude, .installing): runClaudeHook("install", command)
         case (.claude, .removing): runClaudeHook("uninstall", command)
         case (.codex, _): runCodexHook(command)
+        case (.agy, .installing): runAgyHook("agy-install", command)
+        case (.agy, .removing): runAgyHook("agy-uninstall", command)
+        }
+    }
+
+    private func runAgyHook(_ name: String, _ command: HookCommand) {
+        let revision = store.hookReceiptRevision(for: .agy)
+        runHooks(name) { [weak self] code, _ in
+            guard let self else { return }
+            guard code == 0 else {
+                // Exit 5: hooks.json is unreadable, or the name "bellhop" is somebody else's.
+                self.agyEpoch += 1
+                self.changeHooks {
+                    $0.agy = .error
+                    $0.running[.agy] = nil
+                }
+                return
+            }
+            self.store.resetHookReceipt(for: .agy, ifUnchangedSince: revision)
+            self.readAgyStatus(thenEnd: true)
         }
     }
 
@@ -1582,6 +1620,7 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             if now.claude != before.claude { $0.claude = now.claude }
             if now.codex != before.codex { $0.codex = now.codex }
+            if now.agy != before.agy { $0.agy = now.agy }
             if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
             if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
             if now.running != before.running { $0.running = now.running }
