@@ -19,9 +19,9 @@ private func toolEvent(_ name: String, command: String = "swift build", error: S
     return #"{\#(common),"hookEventName":"\#(name)","toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"\#(command)"}},"stepIdx":19\#(failure)}"#
 }
 
-private func stopEvent(reason: String, error: String? = nil) -> String {
+private func stopEvent(reason: String, error: String? = nil, fullyIdle: Bool = true) -> String {
     let failure = error.map { #","error":"\#($0)""# } ?? ""
-    return #"{\#(common),"hookEventName":"Stop","executionNum":1,"terminationReason":"\#(reason)","fullyIdle":true\#(failure)}"#
+    return #"{\#(common),"hookEventName":"Stop","executionNum":1,"terminationReason":"\#(reason)","fullyIdle":\#(fullyIdle)\#(failure)}"#
 }
 
 let agyScenarioFixtures: [ScenarioFixture] = [
@@ -144,6 +144,35 @@ let agyScenarioFixtures: [ScenarioFixture] = [
 
     @Test func aSucceededToolKeepsTheTurnWorking() {
         #expect(run([start, prompt, toolEvent("PreToolUse"), toolEvent("PostToolUse")])?.phase == .working)
+    }
+
+    /// A background command outlives the main loop: agy sends a Stop that is not fully idle, then wakes
+    /// the agent with a first-call PreInvocation carrying the same prompt, and ends with a fully idle Stop.
+    @Test func aBackgroundCommandKeepsTheRowWorkingUntilTheFullyIdleStop() {
+        let store = makeStore()
+        var moves: [[Phase]] = []
+        store.onTransition = { session, old in moves.append([old, session.phase]) }
+        send(store, start, at: 0)
+        send(store, prompt, at: 1)
+        let workingSince = ScenarioRunner.date(ofEvent: 1)
+        #expect(store.sessions[cid]?.phaseSince == workingSince)
+        send(store, toolEvent("PostToolUse"), at: 2)
+        send(store, stopEvent(reason: "NO_TOOL_CALL", fullyIdle: false), at: 3)
+        #expect(store.sessions[cid]?.phase == .working)
+        #expect(store.sessions[cid]?.phaseSince == workingSince, "the dropped Stop leaves the clock alone")
+        send(store, prompt, at: 4)
+        #expect(store.sessions[cid]?.phase == .working)
+        #expect(store.sessions[cid]?.phaseSince == workingSince, "the re-prompt does not restart the clock")
+        #expect(store.sessions[cid]?.lastPrompt == "Run the unit tests")
+        #expect(moves == [[.idle, .working]], "no turn end before the fully idle Stop")
+        send(store, stopEvent(reason: "NO_TOOL_CALL", fullyIdle: true), at: 5)
+        #expect(store.sessions[cid]?.phase == .yourTurn)
+        #expect(moves == [[.idle, .working], [.working, .yourTurn]], "the turn ends exactly once")
+    }
+
+    @Test func aStopThatIsNotFullyIdleStillReportsAFailureOrACancel() {
+        #expect(run([start, prompt, stopEvent(reason: "ERROR", error: "boom", fullyIdle: false)])?.phase == .error)
+        #expect(run([start, prompt, stopEvent(reason: "USER_CANCELED", fullyIdle: false)])?.phase == .yourTurn)
     }
 
     @Test func aSubagentOpensNoRowAndLeavesTheParentAlone() {

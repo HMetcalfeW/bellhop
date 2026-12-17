@@ -152,6 +152,8 @@ var envelope: [String: Any] = [
 ]
 if let agentStarted { envelope["pid_started"] = agentStarted }
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
+// Set only on the agents Bellhop's own classifier command starts: those sessions are not the user's.
+if processEnv["BELLHOP_CLASSIFIER"] == "1" { envelope["classifier"] = true }
 guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)

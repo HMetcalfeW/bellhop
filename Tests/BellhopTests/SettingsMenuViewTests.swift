@@ -1550,6 +1550,16 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             return true
         }
         icons.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
+        // A cache miss would look the app up on this Mac, and `inject(nil)` is a miss. Every other
+        // row gets a grey stand-in so nothing is looked up; it adds no hue of its own.
+        let grey = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor(white: 0.5, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        for agent in HookAgent.allCases where agent != .claude {
+            icons.inject(AgentIcon.Found(image: grey, fullBleed: true), agent: agent.rawValue)
+        }
         let ui = IslandUI()
         ui.notch = notch
         ui.mode = .expanded
@@ -1567,7 +1577,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             shot.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(shot.width), height: CGFloat(shot.height)), over: 24)
                 .filter { !icon.insetBy(dx: -1, dy: -1).contains($0) }
         }
-        #expect(stray.isEmpty, "Codex has no icon installed and shows a glyph tile \(stray.prefix(3))")
+        #expect(stray.isEmpty, "only the provider icon carries hue \(stray.prefix(3))")
     }
 
     @Test func thePointerNeverLightsAHooksRowButTheKeyboardDoes() async throws {

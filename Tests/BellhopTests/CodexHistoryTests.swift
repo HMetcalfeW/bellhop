@@ -62,11 +62,12 @@ final class CodexFixture {
 
 extension CodexFixture {
     /// A thread as discovery reads it: its creation time (`created`, ms) and `source`.
-    func codexThread(_ id: String, title: String? = nil, first: String? = nil, cwd: String = "/work/app",
-                     created: Int, source: String = "cli", archived: Bool = false) {
+    func codexThread(_ id: String, name: String? = nil, title: String? = nil, first: String? = nil,
+                     cwd: String = "/work/app", created: Int, source: String = "cli", archived: Bool = false) {
         exec("""
-            INSERT INTO threads (id, title, first_user_message, cwd, created_at_ms, updated_at_ms, archived, source)
-            VALUES ('\(id)', \(title.map { "'\($0)'" } ?? "NULL"), \(first.map { "'\($0)'" } ?? "NULL"), '\(cwd)',
+            INSERT INTO threads (id, name, title, first_user_message, cwd, created_at_ms, updated_at_ms, archived, source)
+            VALUES ('\(id)', \(name.map { "'\($0)'" } ?? "NULL"), \(title.map { "'\($0)'" } ?? "NULL"),
+                    \(first.map { "'\($0)'" } ?? "NULL"), '\(cwd)',
                     \(created), \(created), \(archived ? 1 : 0), '\(source.replacingOccurrences(of: "'", with: "''"))')
             """)
     }
@@ -141,7 +142,8 @@ extension CodexFixture {
     @Test func missingFileGivesNothing() {
         let f = CodexFixture()
         #expect(CodexHistory.load(db: f.dir.appendingPathComponent("absent.sqlite")).isEmpty)
-        #expect(CodexHistory.title(forThread: "x", db: f.dir.appendingPathComponent("absent.sqlite")) == nil)
+        #expect(CodexHistory.name(forThread: "x", db: f.dir.appendingPathComponent("absent.sqlite")) == nil)
+        #expect(CodexHistory.generatedTitle(forThread: "x", db: f.dir.appendingPathComponent("absent.sqlite")) == nil)
     }
 
     @Test func nonDatabaseFileGivesNothing() throws {
@@ -149,7 +151,8 @@ extension CodexFixture {
         let junk = f.dir.appendingPathComponent("junk.sqlite")
         try Data(String(repeating: "this is not a database\n", count: 500).utf8).write(to: junk)
         #expect(CodexHistory.load(db: junk).isEmpty)
-        #expect(CodexHistory.title(forThread: "x", db: junk) == nil)
+        #expect(CodexHistory.name(forThread: "x", db: junk) == nil)
+        #expect(CodexHistory.generatedTitle(forThread: "x", db: junk) == nil)
         let empty = f.dir.appendingPathComponent("empty.sqlite")
         try Data().write(to: empty)
         #expect(CodexHistory.load(db: empty).isEmpty)
@@ -166,7 +169,8 @@ extension CodexFixture {
         let f = CodexFixture(schema: "CREATE TABLE other (x INTEGER)")
         f.close()
         #expect(CodexHistory.load(db: f.db).isEmpty)
-        #expect(CodexHistory.title(forThread: "a", db: f.db) == nil)
+        #expect(CodexHistory.name(forThread: "a", db: f.db) == nil)
+        #expect(CodexHistory.generatedTitle(forThread: "a", db: f.db) == nil)
     }
 
     @Test func walDatabaseWithOpenWriterReadsUncheckpointedRows() {
@@ -175,7 +179,8 @@ extension CodexFixture {
         f.thread("b", name: "Second", ms: 20)
         #expect(FileManager.default.fileExists(atPath: f.db.path + "-wal"))
         #expect(CodexHistory.load(db: f.db).map(\.title) == ["Second", "In the WAL"])
-        #expect(CodexHistory.title(forThread: "a", db: f.db) == "In the WAL")
+        #expect(CodexHistory.generatedTitle(forThread: "a", db: f.db) == "In the WAL")
+        #expect(CodexHistory.name(forThread: "b", db: f.db) == "Second")
         f.thread("c", title: "Later", ms: 30)       // the writer is still live
         #expect(CodexHistory.load(db: f.db).map(\.id) == ["c", "b", "a"])
     }
@@ -191,7 +196,7 @@ extension CodexFixture {
         let names = try FileManager.default.contentsOfDirectory(atPath: f.dir.path).sorted()
 
         #expect(CodexHistory.load(db: f.db).map(\.id) == ["a", "b"])
-        #expect(CodexHistory.title(forThread: "b", db: f.db) == "Colder")
+        #expect(CodexHistory.generatedTitle(forThread: "b", db: f.db) == "Colder")
 
         #expect(try Data(contentsOf: f.db) == before)
         #expect(try FileManager.default.contentsOfDirectory(atPath: f.dir.path).sorted() == names)
@@ -204,31 +209,93 @@ extension CodexFixture {
         let before = try Data(contentsOf: f.db)
         let names = try FileManager.default.contentsOfDirectory(atPath: f.dir.path).sorted()
         _ = CodexHistory.load(db: f.db)
-        _ = CodexHistory.title(forThread: "a", db: f.db)
+        _ = CodexHistory.name(forThread: "a", db: f.db)
+        _ = CodexHistory.generatedTitle(forThread: "a", db: f.db)
         #expect(try Data(contentsOf: f.db) == before)
         #expect(try FileManager.default.contentsOfDirectory(atPath: f.dir.path).sorted() == names)
     }
 
-    @Test func titleForThreadPrefersNameThenTitle() {
+    @Test func theNameAndTheGeneratedTitleAreReadApart() {
         let f = CodexFixture()
         f.thread("both", name: "Named", title: "Generated", first: "Prompt")
         f.thread("titleOnly", name: "", title: "Generated", first: "Prompt")
         f.thread("nameNull", name: nil, title: "Generated")
+        f.thread("blankTitle", name: "Named", title: "   ")
+        f.thread("messy", name: "  Fix   the\n bug ", title: " Generated\ttitle ")
         f.thread("promptOnly", first: "Prompt")
         f.close()
-        #expect(CodexHistory.title(forThread: "both", db: f.db) == "Named")
-        #expect(CodexHistory.title(forThread: "titleOnly", db: f.db) == "Generated")
-        #expect(CodexHistory.title(forThread: "nameNull", db: f.db) == "Generated")
-        #expect(CodexHistory.title(forThread: "promptOnly", db: f.db) == nil)   // no first_user_message fallback here
-        #expect(CodexHistory.title(forThread: "unknown", db: f.db) == nil)
-        #expect(CodexHistory.title(forThread: "", db: f.db) == nil)
+        #expect(CodexHistory.name(forThread: "both", db: f.db) == "Named")
+        #expect(CodexHistory.generatedTitle(forThread: "both", db: f.db) == "Generated")
+        #expect(CodexHistory.name(forThread: "titleOnly", db: f.db) == nil)   // a generated title is never a name
+        #expect(CodexHistory.generatedTitle(forThread: "titleOnly", db: f.db) == "Generated")
+        #expect(CodexHistory.name(forThread: "nameNull", db: f.db) == nil)
+        #expect(CodexHistory.generatedTitle(forThread: "nameNull", db: f.db) == "Generated")
+        #expect(CodexHistory.name(forThread: "blankTitle", db: f.db) == "Named")
+        #expect(CodexHistory.generatedTitle(forThread: "blankTitle", db: f.db) == nil)
+        #expect(CodexHistory.name(forThread: "messy", db: f.db) == "Fix the bug")
+        #expect(CodexHistory.generatedTitle(forThread: "messy", db: f.db) == "Generated title")
+        // No first_user_message fallback here, and nothing for a thread that is not there.
+        for id in ["promptOnly", "unknown", ""] {
+            #expect(CodexHistory.name(forThread: id, db: f.db) == nil, "\(id)")
+            #expect(CodexHistory.generatedTitle(forThread: id, db: f.db) == nil, "\(id)")
+        }
     }
 
-    @Test func titleLookupIsNotSqlInjectable() {
-        let f = CodexFixture()
-        f.thread("a", title: "A")
+    @Test func aDatabaseWithoutATitleColumnStillGivesTheName() {
+        let f = CodexFixture(schema: "CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, first_user_message TEXT)")
+        f.exec("INSERT INTO threads VALUES ('a', 'Named', 'Prompt')")
         f.close()
-        #expect(CodexHistory.title(forThread: "a' OR '1'='1", db: f.db) == nil)
+        #expect(CodexHistory.name(forThread: "a", db: f.db) == "Named")
+        #expect(CodexHistory.generatedTitle(forThread: "a", db: f.db) == nil)
+    }
+
+    @Test func aThreadRecordKeepsTheNameAndTheGeneratedTitleApart() {
+        let f = CodexFixture()
+        f.codexThread("both", name: "Named", title: "Generated", first: "Prompt", created: 1)
+        f.codexThread("generatedOnly", title: "Generated", first: "Prompt", created: 2)
+        f.codexThread("promptOnly", first: "  Fix   the\n bug ", created: 3)
+        f.close()
+        let both = CodexHistory.record(forThread: "both", db: f.db)
+        #expect(both?.name == "Named" && both?.generatedTitle == "Generated" && both?.firstPrompt == "Prompt")
+        let generated = CodexHistory.record(forThread: "generatedOnly", db: f.db)
+        #expect(generated?.name == nil && generated?.generatedTitle == "Generated")
+        let prompt = CodexHistory.record(forThread: "promptOnly", db: f.db)
+        #expect(prompt?.name == nil && prompt?.generatedTitle == nil && prompt?.firstPrompt == "Fix the bug")
+        #expect(CodexHistory.records(createdAfter: Date(timeIntervalSince1970: 0), db: f.db).map(\.id).count == 3)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aThreadRecordHoldsOnlyTheUsersWordsOfItsTitleAndFirstMessage(form: RelayedForm) {
+        // Longer than the 600 characters `clean` keeps, so a cut first would leave the start of the element behind.
+        let long = form.message(String(repeating: "peer words ", count: 80))
+        #expect(long.count > 600)
+        let f = CodexFixture()
+        f.codexThread("mixed", name: "Mine", title: "Fix the hover.\n" + long, first: "Fix the hover.\n" + long, created: 1)
+        f.codexThread("onlyRelayed", title: form.message("review this"), first: form.message("review this"), created: 2)
+        f.close()
+        let mixed = CodexHistory.record(forThread: "mixed", db: f.db)
+        #expect(mixed?.generatedTitle == "Fix the hover." && mixed?.firstPrompt == "Fix the hover." && mixed?.name == "Mine")
+        let onlyRelayed = CodexHistory.record(forThread: "onlyRelayed", db: f.db)
+        #expect(onlyRelayed?.generatedTitle == nil && onlyRelayed?.firstPrompt == nil)
+        #expect(CodexHistory.generatedTitle(forThread: "mixed", db: f.db) == "Fix the hover.")
+        #expect(CodexHistory.generatedTitle(forThread: "onlyRelayed", db: f.db) == nil)
+    }
+
+    @Test func aThreadNameIsTheUsersOwnAndIsNeverCutDownToItsWords() {
+        let named = RelayedForm.channel.element("release notes")
+        let f = CodexFixture()
+        f.codexThread("named", name: named, created: 1)
+        f.close()
+        #expect(CodexHistory.name(forThread: "named", db: f.db) == named)
+        #expect(CodexHistory.record(forThread: "named", db: f.db)?.name == named)
+    }
+
+    @Test func theLookupsAreNotSqlInjectable() {
+        let f = CodexFixture()
+        f.thread("a", name: "A", title: "A")
+        f.close()
+        #expect(CodexHistory.name(forThread: "a' OR '1'='1", db: f.db) == nil)
+        #expect(CodexHistory.generatedTitle(forThread: "a' OR '1'='1", db: f.db) == nil)
     }
 
     @Test func defaultDatabaseIsStateFiveInCodexDirectory() {
