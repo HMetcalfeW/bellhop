@@ -15,7 +15,7 @@ enum CodexInstaller {
         ("Interrupt", 3), ("SessionEnd", 3),
     ]
 
-    /// The phone-approval entry (3.7): its own PermissionRequest hook, kept apart from the fast path.
+    /// The phone-approval entry: its own PermissionRequest hook, kept apart from the fast path.
     static let awaitArgument = "codex-await"
 
     // MARK: Paths

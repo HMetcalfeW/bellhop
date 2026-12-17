@@ -2,8 +2,7 @@ import AppKit
 import CoreText
 import Foundation
 
-// What a local approval card shows and when a decision counts
-// (docs/plans/bellhop-notch-approvals.md).
+// What a local approval card shows and when a decision counts.
 //
 // Pure: no I/O, no `UserDefaults`, no view. The one system call is Core Text measuring text in
 // `ApprovalDetail.font`. The safety rule of the whole file: when anything is unsure, the request

@@ -1,7 +1,7 @@
 import SwiftUI
 
-// The three Smart Titles pages, built from the settings kit (docs/plans/bellhop-smart-titles.md
-// section 5): the page that picks where the inference runs, the Model page and What Gets Sent.
+// The three Smart Titles pages, built from the settings kit: the page that picks where the
+// inference runs, the Model page and What Gets Sent.
 // What every row says comes from `SmartCopy`; what a click does is a `SmartAction` the model
 // answers. Colour is never decoration: a dot carries a state's hue, everything else is a Theme grey.
 // This file holds layout and drawing only.

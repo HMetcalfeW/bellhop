@@ -694,6 +694,7 @@ extension Snapshot {
         case .noPrompt: 250      // Permissions, under the model and context groups
         case .longProfile: 250   // the long permission profile name, in the same group
         case .managed: 640       // Web search, under TOOLS
+        case .toggleConfirm: 640 // the MCP server row, under Web search
         default: 0
         }
     }
