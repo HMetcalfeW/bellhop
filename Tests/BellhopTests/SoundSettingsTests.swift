@@ -294,7 +294,7 @@ private func unreadable(in dir: URL) -> [URL] {
 
     static let rows: [SettingsAction] = [
         .choose(.none), .choose(.builtin("system/Hero")), .clipTone("system/Hero"), .chooseFile,
-        .deleteClip("A"), .libraryPlaylists, .libraryPlaylist("P"), .libraryMore, .librarySong("S"), .libraryAction("x"),
+        .deleteClip("A"), .libraryPlaylists, .libraryPlaylist("P"), .librarySong("S"), .libraryAction("x"),
         .searchResult(0),
     ]
     static let controls: [SettingsAction] = [

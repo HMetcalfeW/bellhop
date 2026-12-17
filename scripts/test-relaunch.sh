@@ -50,7 +50,7 @@ fail=0
 out=""
 code=0
 
-# run NAME MODE OPEN_FAILS SUBCOMMAND... : fresh state, runs relaunch.sh with fakes.
+# run MODE OPEN_FAILS SUBCOMMAND... : fresh state, runs relaunch.sh with fakes.
 run() {
   local mode="$1" fails="$2"; shift 2
   rm -f "$dir"/{polls,killed,launched,opens,pkill.log,pgrep.log}

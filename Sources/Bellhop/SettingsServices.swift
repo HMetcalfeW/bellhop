@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 // pure decisions the controller makes about holds, pass-through and keys. Every decision that
 // is more than a guard lives here as a static function so it is tested without a window.
 
-/// The three things that keep the island open while the pointer is away (decision 8).
+/// The three things that keep the island open while the pointer is away.
 struct SettingsHolds: Equatable {
     var textFocused = false
     var dragging = false
@@ -103,6 +103,15 @@ enum SettingsServices {
         chooser.allowsMultipleSelection = false
         chooser.canChooseDirectories = false
         chooser.message = "Choose a sound to clip"
+        choose(chooser, above: island, completion: completion)
+    }
+
+    /// Presents a chooser for the program that writes smart titles: any one file. The caller checks that it runs.
+    static func chooseCommand(above island: NSWindow?, completion: @escaping (URL?) -> Void) {
+        let chooser = NSOpenPanel()
+        chooser.allowsMultipleSelection = false
+        chooser.canChooseDirectories = false
+        chooser.message = "Choose the program that writes titles"
         choose(chooser, above: island, completion: completion)
     }
 

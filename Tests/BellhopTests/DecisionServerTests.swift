@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 import Testing
@@ -249,8 +250,8 @@ private func drainMain() {
         connection.finish(second)
         let (bytes, eof) = client.readToEnd()
         let expected: Data = switch first {
-        case .allow?: Data(DecisionServer.allowLine.utf8)
-        case .deny?: Data(DecisionServer.denyLine.utf8)
+        case .allow?: Data(DecisionWire.allowLine.utf8)
+        case .deny?: Data(DecisionWire.denyLine.utf8)
         case nil: Data()
         }
         #expect(bytes == expected)
@@ -270,7 +271,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         #expect(r.seen.line(0).count == 120 * 1024)
         r.seen.connection(0).finish(.deny)
-        #expect(client.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
+        #expect(client.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
 
     @Test(arguments: [128 * 1024 + 1, 300 * 1024])
@@ -336,15 +337,49 @@ private func drainMain() {
         #expect(r.seen.count == 0)
     }
 
-    @Test func aSlowDripDoesNotExtendTheDeadline() throws {
-        let r = try rig(limits: .init(readTimeout: 0.05))
-        defer { cleanUp(r) }
-        let client = try #require(Client(path: r.path))
-        for _ in 0..<10 {
-            if !client.send("a") { break }
+    private enum Drip { case closedInTime, closedAfterAStall, neverClosed }
+
+    /// Sends one byte every 20 ms until a send fails. A close counts for the deadline only when no
+    /// gap since `start` reached `timeout`; after a longer gap even a deadline that restarts on every
+    /// byte would have closed the connection.
+    private func drip(_ client: Client, timeout: Duration, since start: ContinuousClock.Instant) -> Drip {
+        let clock = ContinuousClock()
+        var last = start
+        var stalled = false
+        let giveUp = Date(timeIntervalSinceNow: hangGuard)
+        while Date() < giveUp {
+            let now = clock.now
+            if now - last >= timeout { stalled = true }
+            last = now
+            if !client.send("a") {
+                // A stall between reading the clock and the send is a gap too.
+                if clock.now - last >= timeout { stalled = true }
+                return stalled ? .closedAfterAStall : .closedInTime
+            }
             usleep(20_000)
         }
-        let (bytes, eof) = client.readToEnd()
+        return .neverClosed
+    }
+
+    @Test func aSlowDripDoesNotExtendTheDeadline() throws {
+        let timeout: TimeInterval = 0.2
+        let r = try rig(limits: .init(readTimeout: timeout))
+        defer { cleanUp(r) }
+        // One absolute deadline closes the connection while the client is still dripping, so a send
+        // fails. A deadline that restarted on every byte would leave the loop running to the hang
+        // guard. A runner stall can stretch one gap past the timeout and close any server, so such an
+        // attempt proves nothing and is repeated on a fresh connection.
+        var outcome = Drip.closedAfterAStall
+        var client: Client?
+        for _ in 0..<5 where outcome == .closedAfterAStall {
+            let start = ContinuousClock().now
+            let attempt = try #require(Client(path: r.path))
+            client = attempt
+            outcome = drip(attempt, timeout: .seconds(timeout), since: start)
+        }
+        try #require(outcome != .closedAfterAStall, "every attempt had a gap as long as the timeout")
+        try #require(outcome == .closedInTime, "the server kept reading a client that never finished its line")
+        let (bytes, eof) = try #require(client).readToEnd()
         #expect(bytes.isEmpty)
         #expect(eof)
         drainMain()
@@ -361,7 +396,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         usleep(1_300_000)
         r.seen.connection(0).finish(.allow)
-        #expect(client.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(client.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
     }
 
     // MARK: Two clients, peers that leave
@@ -378,8 +413,8 @@ private func drainMain() {
             let wanted: ReplyDecision = r.seen.line(i) == Data("{\"n\":1}".utf8) ? .allow : .deny
             r.seen.connection(i).finish(wanted)
         }
-        #expect(first.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
-        #expect(second.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
+        #expect(first.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
+        #expect(second.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
 
     @Test func aPeerThatClosesBeforeFinishFiresGoneOnceOnMain() throws {
@@ -441,7 +476,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 9))
         #expect(r.seen.line(8) == Data("{\"n\":10}".utf8))
         r.seen.connection(8).finish(.allow)
-        #expect(tenth.readToEnd().bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(tenth.readToEnd().bytes == Data(DecisionWire.allowLine.utf8))
     }
 
     @Test func aPeerThatIsNotAllowedIsClosedUnanswered() throws {
@@ -503,7 +538,7 @@ private func drainMain() {
 
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
-        #expect(bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
         #expect(eof)
         #expect(kill(pid, 0) == 0)
     }
@@ -580,7 +615,7 @@ private func drainMain() {
         again.send(line("{\"n\":2}"))
         try #require(r.seen.wait(lines: 2))
         r.seen.connection(1).finish(.deny)
-        #expect(again.readToEnd().bytes == Data(DecisionServer.denyLine.utf8))
+        #expect(again.readToEnd().bytes == Data(DecisionWire.denyLine.utf8))
     }
 
     @Test func stopWhileAClientIsStillSendingClosesIt() throws {
@@ -614,7 +649,7 @@ private func drainMain() {
         r.seen.connection(0).finish(nil)
     }
 
-    // MARK: A stop between admit and start (F1)
+    // MARK: A stop between admit and start
 
     @Test func aStopBetweenAdmitAndStartClosesTheDescriptorAndStartsNothing() throws {
         let directory = try makeTempDirectory()
@@ -660,7 +695,7 @@ private func drainMain() {
         #expect(connection.descriptorReleased)
     }
 
-    // MARK: What is at the socket path (F2, F3)
+    // MARK: What is at the socket path
 
     private func fileMode(_ path: String) -> mode_t? {
         var info = stat()
@@ -740,7 +775,7 @@ private func drainMain() {
         #expect(Client(path: path) != nil)
     }
 
-    // MARK: The socket directory (F2)
+    // MARK: The socket directory
 
     @Test func aSymlinkAsTheSocketDirectoryFailsTheStartAndNothingIsCreatedThroughIt() throws {
         let directory = try makeTempDirectory()
@@ -774,7 +809,7 @@ private func drainMain() {
         #expect(Client(path: directory + "/d.sock") != nil)
     }
 
-    // MARK: A failed listen removes only the socket it bound (F3)
+    // MARK: A failed listen removes only the socket it bound
 
     @Test func aFailedListenRemovesTheSocketItBound() throws {
         let directory = try makeTempDirectory()
@@ -834,7 +869,7 @@ private func drainMain() {
         #expect(!FileManager.default.fileExists(atPath: path))
     }
 
-    // MARK: A reply that cannot be written at once (F5)
+    // MARK: A reply that cannot be written at once
 
     /// A `write` that fails with `errors` first, then writes `chunk` bytes at a time.
     private final class FlakyWrite: @unchecked Sendable {
@@ -876,7 +911,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
-        #expect(bytes == Data(DecisionServer.allowLine.utf8))
+        #expect(bytes == Data(DecisionWire.allowLine.utf8))
         #expect(eof)
         #expect(flaky.calls >= errors.count + 1)
     }
@@ -956,7 +991,7 @@ private func drainMain() {
         try #require(r.seen.wait(lines: 1))
         r.seen.connection(0).finish(.allow)
         let (bytes, eof) = client.readToEnd()
-        #expect(bytes == Data(DecisionServer.allowLine.utf8.prefix(5)))
+        #expect(bytes == Data(DecisionWire.allowLine.utf8.prefix(5)))
         #expect(bytes.last != 0x0A)
         #expect(eof)
         #expect(client.hookReply() == nil)

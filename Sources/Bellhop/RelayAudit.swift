@@ -1,6 +1,7 @@
+import BellhopSupport
 import Foundation
 
-/// The events of plan 3.11, and only those.
+/// The audit events, and only those.
 enum RelayAuditEvent: String, CaseIterable {
     case paired, unpaired, paused, resumed
     case approvalOn = "approval_on"
@@ -41,7 +42,7 @@ struct RelayAuditEntry {
     }
 }
 
-/// Append-only audit log (plan 3.11): `relay-audit.jsonl`, mode 0600, rotated at 1 MB.
+/// Append-only audit log: `relay-audit.jsonl`, mode 0600, rotated at 1 MB.
 /// It records what happened and to which request, never what the request said.
 final class RelayAudit: @unchecked Sendable {
     static let fileName = "relay-audit.jsonl"
@@ -99,20 +100,21 @@ final class RelayAudit: @unchecked Sendable {
             "event": entry.event.rawValue,
         ]
         if let agent = entry.agent { object["agent"] = SoundAgent.bucket(agent) }
-        if let sid = clean(entry.sid, allowed: idChars, limit: 8, prefix: true) { object["sid"] = sid }
-        if let rid = clean(entry.rid, allowed: idChars, limit: 32) { object["rid"] = rid }
+        if let sid = clean(entry.sid, allowed: ASCIIName.isURLSafe, limit: 8, prefix: true) { object["sid"] = sid }
+        if let rid = clean(entry.rid, allowed: ASCIIName.isURLSafe, limit: 32) { object["rid"] = rid }
         if let tool = entry.tool { object["tool"] = toolLabel(tool) }
         if let cat = entry.cat, ["edit", "read", "net"].contains(cat) { object["cat"] = cat }
-        if let digest = clean(entry.digest, allowed: hexChars, limit: 8, prefix: true) { object["digest"] = digest }
+        if let digest = clean(entry.digest, allowed: isHex, limit: 8, prefix: true) { object["digest"] = digest }
         if let decision = entry.decision, ["allow", "deny", "none"].contains(decision) { object["decision"] = decision }
-        if let reason = clean(entry.reason, allowed: reasonChars, limit: 32) { object["reason"] = reason }
+        if let reason = clean(entry.reason, allowed: isReasonChar, limit: 32) { object["reason"] = reason }
         if let ms = entry.ms { object["ms"] = max(0, ms) }
         return try JSONSerialization.data(
             withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
     }
 
-    private static let idChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-    private static let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+    private static func isHex(_ byte: UInt8) -> Bool {
+        (0x30...0x39).contains(byte) || (0x41...0x46).contains(byte) || (0x61...0x66).contains(byte)
+    }
     private static let knownTools: Set<String> = [
         "Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "Read", "Glob", "Grep",
         "WebFetch", "WebSearch",
@@ -124,16 +126,19 @@ final class RelayAudit: @unchecked Sendable {
         if knownTools.contains(tool) { return tool }
         return tool.hasPrefix("mcp__") ? "mcp" : "other"
     }
-    private static let reasonChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_")
+    private static func isReasonChar(_ byte: UInt8) -> Bool {
+        (0x61...0x7A).contains(byte) || (0x30...0x39).contains(byte) || byte == 0x5F
+    }
 
-    /// Keeps `value` only if it is non-empty and made of `allowed`. With `prefix` a longer value
-    /// is cut to `limit` (a session id keeps its first 8 characters); otherwise it is dropped,
-    /// because a value longer than any real id is not an id.
-    private static func clean(_ value: String?, allowed: CharacterSet, limit: Int, prefix: Bool = false) -> String? {
+    /// An empty or missing value is omitted. With `prefix` a longer value is first cut to `limit`
+    /// (a session id keeps its first 8 characters). The kept value is written as itself only if it
+    /// is within `limit` and made of `allowed`; anything else is written as `invalid`, because it
+    /// is not an id.
+    private static func clean(_ value: String?, allowed: (UInt8) -> Bool, limit: Int, prefix: Bool = false) -> String? {
         guard let value, !value.isEmpty else { return nil }
         let kept = prefix ? String(value.prefix(limit)) : value
         guard kept.count <= limit,
-              kept.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return "invalid" }
+              kept.utf8.allSatisfy(allowed) else { return "invalid" }
         return kept
     }
 }

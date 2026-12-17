@@ -46,10 +46,14 @@ class TaskHookTests(unittest.TestCase):
         spec.write_text(json.dumps(fields), encoding="utf-8")
         spec.chmod(0o600)
         self.receipt(token).touch(mode=0o600)
+        self.exit_file(token).touch(mode=0o600)
         return token, spec
 
     def receipt(self, token):
         return self.launch / f"{token}.receipt"
+
+    def exit_file(self, token):
+        return self.launch / f"{token}.exit"
 
     def assert_receipt(self, token, expected):
         receipt = self.receipt(token)
@@ -77,6 +81,74 @@ class TaskHookTests(unittest.TestCase):
                 self.assertFalse((self.workspace / "should-not-run").exists())
                 self.assertNotEqual(self.invoke("launch", token).returncode, 0)
                 self.assert_receipt(token, "started")
+
+    def test_model_and_effort_reach_each_cli_as_separate_arguments(self):
+        prompt = "fix the build"
+        cases = (("claude", "opus", "high", [b"5", b"--model", b"opus", b"--effort", b"high", prompt.encode()]),
+                 ("claude", "claude-opus-5-5", None, [b"3", b"--model", b"claude-opus-5-5", prompt.encode()]),
+                 ("claude", None, "max", [b"3", b"--effort", b"max", prompt.encode()]),
+                 ("codex", "gpt-6.2-sol", "high",
+                  [b"5", b"-m", b"gpt-6.2-sol", b"-c", b'model_reasoning_effort="high"', prompt.encode()]),
+                 ("codex", "gpt-6.2-sol", None, [b"3", b"-m", b"gpt-6.2-sol", prompt.encode()]),
+                 ("codex", None, "ultra", [b"3", b"-c", b'model_reasoning_effort="ultra"', prompt.encode()]))
+        for harness, model, effort, expected in cases:
+            with self.subTest(harness=harness, model=model, effort=effort):
+                self.fake_cli(harness)
+                changes = {key: value for key, value in (("model", model), ("effort", effort)) if value}
+                token, _ = self.spec(harness=harness, prompt=prompt, **changes)
+                result = self.invoke("launch", token)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(b"\0"),
+                                 [os.fsencode(self.workspace.resolve()), *expected, b""])
+                self.assert_receipt(token, "started")
+
+    def test_a_bad_model_or_effort_is_refused_and_the_cli_never_runs(self):
+        marker = self.home / "cli-ran"
+        for harness in ("claude", "codex"):
+            self.fake_cli(harness, f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n")
+        for harness, changes in (
+            ("claude", {"model": "--dangerously-skip-permissions"}),
+            ("claude", {"model": "opus sonnet"}),
+            ("claude", {"model": 'opus"'}),
+            ("claude", {"model": ""}),
+            ("claude", {"effort": "extreme"}),
+            ("claude", {"effort": "High"}),
+            ("codex", {"model": "-p"}),
+            ("codex", {"model": "gpt\nx"}),
+            ("codex", {"effort": 'high"\napproval_policy="never'}),
+            ("codex", {"effort": "a" * 17}),
+            ("codex", {"effort": ""}),
+        ):
+            with self.subTest(harness=harness, changes=changes):
+                token, spec = self.spec(harness=harness, prompt="hello", **changes)
+                result = self.invoke("launch", token)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"could not be read", result.stderr)
+                self.assertFalse(spec.exists())
+                # `request`, not empty: an empty receipt would mean the catch-all took the failure.
+                self.assert_receipt(token, "request")
+                self.assertFalse(marker.exists())
+
+    def test_the_exit_status_is_left_in_the_exit_file_once(self):
+        for status in (3, 130):
+            with self.subTest(status=status):
+                self.fake_cli("claude", f"#!/bin/sh\nexit {status}\n")
+                token, _ = self.spec()
+                self.assertEqual(self.invoke("launch", token).returncode, status)
+                self.assert_receipt(token, "started")
+                self.assertEqual(self.exit_file(token).read_text(encoding="utf-8"), str(status))
+                self.assertEqual(self.exit_file(token).stat().st_mode & 0o777, 0o600)
+        self.fake_cli("claude", "#!/bin/sh\nexit 0\n")
+        token, _ = self.spec()
+        self.assertEqual(self.invoke("launch", token).returncode, 0)
+        self.assertEqual(self.exit_file(token).read_text(encoding="utf-8"), "")
+
+    def test_an_exit_after_the_app_discarded_the_launch_creates_nothing(self):
+        self.fake_cli("claude", "#!/bin/sh\nexit 3\n")
+        token, _ = self.spec()
+        self.exit_file(token).unlink()
+        self.assertEqual(self.invoke("launch", token).returncode, 3)
+        self.assertFalse(self.exit_file(token).exists())
 
     def test_empty_and_single_word_prompts(self):
         # Every single word stays a prompt, including subcommands missing from any list

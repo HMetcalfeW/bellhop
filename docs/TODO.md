@@ -38,6 +38,10 @@ it's DRM-protected and Spotify removed previews for new apps.
   `user-library-read`, `playlist-read-private`).
 - Match by ISRC to the iTunes preview, falling back to artist + title.
 - README: explain that each user needs their own client ID and why.
+- Restore the library seams Spotify needs: the text-prompt action (Client ID entry), the
+  secondary Disconnect link, "Load more" paging and ISRC preview matching. They were removed
+  because no library used them; they can be restored from the dead-code cleanup commit on
+  `refactor/dead-code`.
 
 ## Phone relay replies
 
