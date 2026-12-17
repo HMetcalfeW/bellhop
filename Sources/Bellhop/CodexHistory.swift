@@ -39,7 +39,8 @@ enum CodexHistory {
     static let rolloutHeadSize = 16 * 1024
 
     private static let columnsSQL = "PRAGMA table_info(threads)"
-    private static let titleSQL = "SELECT name, title FROM threads WHERE id = ? LIMIT 1"
+    private static let nameSQL = "SELECT name FROM threads WHERE id = ? LIMIT 1"
+    private static let generatedTitleSQL = "SELECT title FROM threads WHERE id = ? LIMIT 1"
 
     /// Optional columns are read only when they exist, so an older database still lists its threads.
     private static func listSQL(_ columns: Set<String>) -> String {
@@ -80,12 +81,31 @@ enum CodexHistory {
         }
     }
 
-    /// The thread's own name, else its generated title, for live Codex rows.
-    static func title(forThread id: String, db: URL = defaultDB) -> String? {
-        let rows = query(db, titleSQL, bind: { bindText($0, 1, id) }) { stmt -> String? in
-            [text(stmt, 0), text(stmt, 1)].first(where: { !blank($0) }).map(AgentSession.clean)
+    /// The thread's own name, for live Codex rows; nil when it has none.
+    static func name(forThread id: String, db: URL = defaultDB) -> String? {
+        oneText(nameSQL, id, db)
+    }
+
+    /// The title Codex generated for the thread, for live Codex rows; nil when it has none or it is only a
+    /// message another program relayed. It may be the thread's first message, so a row shows it below every
+    /// other title.
+    static func generatedTitle(forThread id: String, db: URL = defaultDB) -> String? {
+        oneText(generatedTitleSQL, id, db, ownWordsOnly: true)
+    }
+
+    private static func oneText(_ sql: String, _ id: String, _ db: URL, ownWordsOnly: Bool = false) -> String? {
+        let rows = query(db, sql, bind: { bindText($0, 1, id) }) { stmt -> String? in
+            line(text(stmt, 0), ownWordsOnly: ownWordsOnly)
         }
         return rows.first
+    }
+
+    /// A column's text as one clean line; nil when nothing is left. A column Codex fills from what the user
+    /// typed is cut to the user's own words first: `clean` keeps only the start of a long text, which can strand
+    /// the opening of a relayed element that runs past the cut.
+    private static func line(_ raw: String, ownWordsOnly: Bool = false) -> String? {
+        guard let kept = ownWordsOnly ? PromptOrigin.userText(raw) : raw, !blank(kept) else { return nil }
+        return AgentSession.clean(kept)
     }
 
     /// The thread's model (nil when empty) and rollout file path, for live Codex rows.
@@ -111,8 +131,11 @@ enum CodexHistory {
     struct ThreadRecord: Equatable {
         var id: String
         var cwd: String
-        /// The thread's own name, else its generated title; nil when neither is set.
-        var title: String?
+        /// The thread's own name; nil when it has none.
+        var name: String?
+        /// The title Codex generated, without relayed text; nil when it has none or nothing else.
+        var generatedTitle: String?
+        /// The thread's first message, without relayed text; nil when it has none or nothing else.
         var firstPrompt: String?
         var createdAt: Date?
         /// The raw `source`: "cli", "vscode" or a JSON spec for a subagent thread.
@@ -132,12 +155,12 @@ enum CodexHistory {
     private static func recordRow(_ stmt: OpaquePointer) -> ThreadRecord? {
         let id = text(stmt, 0)
         guard !id.isEmpty else { return nil }
-        let title = [text(stmt, 1), text(stmt, 2)].first(where: { !blank($0) }).map(AgentSession.clean)
-        let prompt = blank(text(stmt, 3)) ? nil : AgentSession.clean(text(stmt, 3))
         let created = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil
             : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5) / 1000)
-        return ThreadRecord(id: id, cwd: text(stmt, 4), title: title, firstPrompt: prompt, createdAt: created,
-                            source: text(stmt, 6))
+        return ThreadRecord(id: id, cwd: text(stmt, 4), name: line(text(stmt, 1)),
+                            generatedTitle: line(text(stmt, 2), ownWordsOnly: true),
+                            firstPrompt: line(text(stmt, 3), ownWordsOnly: true),
+                            createdAt: created, source: text(stmt, 6))
     }
 
     /// The non-archived thread with this id; nil when it is missing or the database cannot be read.

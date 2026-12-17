@@ -44,6 +44,9 @@ never prints to stdout and has a 3 second alarm, so it cannot hold an agent up. 
 Code, 130 for Codex; `Await.swift`), and `bellhop-hook statusline` prints the usage line with a
 2 second limit (`ClaudeStatusLine.swift`).
 
+Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
+A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500.
+
 Not in the shipping code: the Codex `model/list` call. It is gated in
 [the model picker plan](docs/plans/bellhop-model-picker.md) and appears nowhere under `Sources/`.
 

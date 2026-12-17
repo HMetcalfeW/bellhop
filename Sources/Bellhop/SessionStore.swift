@@ -59,6 +59,9 @@ final class SessionStore {
     @ObservationIgnored var onRemove: ((String) -> Void)?
     /// Finds a title outside the hook stream: (agent, session id, transcript path) -> title.
     @ObservationIgnored var titleLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> String?)?
+    /// Finds the title the agent generated for a thread, same arguments as `titleLookup`. Nil (the default, so
+    /// tests never read the real `~/.codex`) turns it off.
+    @ObservationIgnored var generatedTitleLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> String?)?
     /// Finds a model and a Codex originator outside the hook stream, same arguments as `titleLookup`.
     @ObservationIgnored var detailsLookup: ((_ agent: String, _ id: String, _ transcriptPath: String?) -> TitleLookup.Details?)?
     @ObservationIgnored private var timer: Timer?
@@ -191,10 +194,13 @@ final class SessionStore {
 
         let isNew = sessions[id] == nil
         var s = sessions[id] ?? AgentSession(id: id, at: ts, followingEnd: endedSessions[id]?.at)
+        // Sticky: a session the classifier command started stays one, whichever event says so first.
+        if envelope["classifier"] as? Bool == true { s.classifierRun = true }
         let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
         if ts < s.updatedAt {
             let old = s.phase
             let applied = s.applyOvertakenAttention(name, ev, at: ts)
+            if name == "UserPromptSubmit" { s.noteLatePrompt(ev, at: ts) }
             let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
             guard applied != .ignored || recoveredAttention else { return }
             if !replay, applied == .applied || recoveredAttention { recordHookReceipt(envelope) }
@@ -334,8 +340,9 @@ final class SessionStore {
         let branchToken = branch ? branchRequests[id] : nil
         let titleContext = titleContexts[id]
         let lookup = title ? titleLookup : nil
+        let generatedLookup = title ? generatedTitleLookup : nil
         let details = title ? detailsLookup : nil
-        guard branch || lookup != nil || details != nil else { return }
+        guard branch || lookup != nil || generatedLookup != nil || details != nil else { return }
         let branchLookup = self.branchLookup
         let deliver = metadataDelivery
         if details != nil { pendingDetails[id] = revision }
@@ -343,6 +350,7 @@ final class SessionStore {
             let checkout = branch ? Git.checkout(for: cwd) : nil
             let foundBranch = branch ? branchLookup?(cwd) : nil
             let foundTitle = lookup?(agent, id, transcriptPath)
+            let foundGenerated = generatedLookup?(agent, id, transcriptPath)
             let foundDetails = details?(agent, id, transcriptPath)
             deliver { [weak self] in
                 guard let self, var current = self.sessions[id] else { return }
@@ -355,11 +363,19 @@ final class SessionStore {
                     applyBranch = true
                 }
                 // An unrelated hook must not throw away a useful title. A newer nil or
-                // empty lookup also leaves the last successful lookup intact.
-                if lookup != nil, self.titleContexts[id] == titleContext,
-                   revision > (self.titleApplied[id] ?? 0), let foundTitle, !foundTitle.isEmpty {
-                    current.foundTitle = foundTitle
-                    self.titleApplied[id] = revision
+                // empty lookup also leaves the last successful lookup intact. Both titles are judged
+                // against the revision applied before this reply, so neither hides the other.
+                if self.titleContexts[id] == titleContext, revision > (self.titleApplied[id] ?? 0) {
+                    var applied = false
+                    if lookup != nil, let foundTitle, !foundTitle.isEmpty {
+                        current.foundTitle = foundTitle
+                        applied = true
+                    }
+                    if generatedLookup != nil, let foundGenerated, !foundGenerated.isEmpty {
+                        current.generatedTitle = foundGenerated
+                        applied = true
+                    }
+                    if applied { self.titleApplied[id] = revision }
                 }
                 if self.titleContexts[id] == titleContext, let foundDetails {
                     if let model = foundDetails.model, !model.isEmpty,
@@ -388,6 +404,7 @@ final class SessionStore {
                     current.recordedBranch != self.sessions[id]?.recordedBranch ||
                     current.pullRequest != self.sessions[id]?.pullRequest ||
                     current.foundTitle != self.sessions[id]?.foundTitle ||
+                    current.generatedTitle != self.sessions[id]?.generatedTitle ||
                     current.model != self.sessions[id]?.model || current.originator != self.sessions[id]?.originator ||
                     current.launchCwd != self.sessions[id]?.launchCwd {
                     self.sessions[id] = current
@@ -650,7 +667,8 @@ final class SessionStore {
             var s = AgentSession(id: id, at: proc.started)
             s.agent = CodexHistory.agent
             s.cwd = item.record.cwd.isEmpty ? proc.cwd : item.record.cwd
-            s.foundTitle = item.record.title
+            s.foundTitle = item.record.name
+            s.generatedTitle = item.record.generatedTitle
             s.firstPrompt = item.record.firstPrompt
             s.pid = proc.pid
             s.tty = proc.tty

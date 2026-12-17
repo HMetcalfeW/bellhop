@@ -118,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let launchDirectory = TaskLauncher.directory
         DispatchQueue.global(qos: .utility).async { TaskLaunch.removeExpired(in: launchDirectory) }
         store.titleLookup = TitleLookup.resolve
+        store.generatedTitleLookup = TitleLookup.generated
         store.detailsLookup = TitleLookup.details
         store.codexThreads = .live
         store.loadSpool()

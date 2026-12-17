@@ -74,6 +74,7 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         let row = try #require(store.sessions[resumed])
         #expect(row.agent == "codex")
         #expect(row.displayTitle == "Fix the build")
+        #expect(row.foundTitle == nil && row.generatedTitle == "Fix the build", "Codex's own title is not a thread name")
         #expect(row.cwd == "/work/app")
         #expect(row.tty == "ttys002")
         #expect(row.pid == 500)
@@ -89,6 +90,58 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         let store = makeStore(machine, db: db)
         store.sweepCodexTerminals(now: at(5))
         #expect(try #require(store.sessions[resumed]).displayTitle == "Make the island wider")
+    }
+
+    @Test func aThreadNameBeatsTheGeneratedTitleAndTheTwoStayApart() throws {
+        let db = fixture { $0.codexThread(resumed, name: "Island width", title: "Generated", first: "make the island wider",
+                                          created: millis(at(-60))) }
+        let machine = Machine()
+        machine.procs = [resume(resumed)]
+        let store = makeStore(machine, db: db)
+        store.sweepCodexTerminals(now: at(5))
+        let row = try #require(store.sessions[resumed])
+        #expect(row.foundTitle == "Island width" && row.generatedTitle == "Generated")
+        #expect(row.displayTitle == "Island width")
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aRelayedGeneratedTitleNeverBecomesANameAndTheHeadlineShowsInstead(form: RelayedForm) throws {
+        let relayedTitle = form.message("please review the diff")
+        let db = fixture { $0.codexThread(resumed, title: relayedTitle, first: "make the island wider", created: millis(at(-60))) }
+        let machine = Machine()
+        machine.procs = [resume(resumed)]
+        let store = makeStore(machine, db: db)
+        store.sweepCodexTerminals(now: at(5))
+        let row = try #require(store.sessions[resumed])
+        #expect(row.foundTitle == nil && row.generatedTitle == nil)
+        #expect(row.displayTitle == "Make the island wider")
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aRelayedFirstMessageTitlesNothing(form: RelayedForm) throws {
+        let relayedFirst = form.message("please review the diff")
+        let db = fixture { $0.codexThread(resumed, first: relayedFirst, created: millis(at(-60))) }
+        let machine = Machine()
+        machine.procs = [resume(resumed)]
+        let store = makeStore(machine, db: db)
+        store.sweepCodexTerminals(now: at(5))
+        let row = try #require(store.sessions[resumed])
+        #expect(row.firstPrompt == nil && row.displayTitle == nil)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aRelayedElementLongerThanTheCutLeavesNoOpenTagInTheFirstMessageOrTheTitle(form: RelayedForm) throws {
+        let relayed = form.message(String(repeating: "peer words ", count: 80))
+        #expect(relayed.count > 600, "longer than the 600 characters `clean` keeps")
+        let text = "Fix the hover.\n" + relayed
+        let db = fixture { $0.codexThread(resumed, title: text, first: text, created: millis(at(-60))) }
+        let machine = Machine()
+        machine.procs = [resume(resumed)]
+        let store = makeStore(machine, db: db)
+        store.sweepCodexTerminals(now: at(5))
+        let row = try #require(store.sessions[resumed])
+        #expect(row.firstPrompt == "Fix the hover." && row.generatedTitle == "Fix the hover.")
+        #expect(row.displayTitle == "Fix the hover.")
     }
 
     @Test func aResumeWhoseThreadIsNotInTheDatabaseIsSkipped() {

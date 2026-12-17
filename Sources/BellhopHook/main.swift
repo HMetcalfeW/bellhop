@@ -92,6 +92,12 @@ guard var payload = (try? JSONSerialization.jsonObject(with: input)) as? [String
 
 func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
 
+/// A final message keeps its beginning and its end, because an agent asks its question at the end. The app
+/// finds the join by its length and its offset (`LastMessageTail`), so these numbers are shared with it.
+func headAndTail(_ s: String) -> String {
+    s.count > 4000 ? String(s.prefix(1500)) + " … " + String(s.suffix(2500)) : s
+}
+
 func trim(_ v: Any, depth: Int = 0) -> Any {
     switch v {
     case let s as String: return clip(s, 1500)
@@ -105,7 +111,8 @@ func trim(_ v: Any, depth: Int = 0) -> Any {
 payload.removeValue(forKey: "tool_response")
 if let ti = payload["tool_input"] { payload["tool_input"] = trim(ti) }
 for key in ["last_assistant_message", "prompt", "message", "error"] {
-    if let s = payload[key] as? String { payload[key] = clip(s, 4000) }
+    guard let s = payload[key] as? String else { continue }
+    payload[key] = key == "last_assistant_message" ? headAndTail(s) : clip(s, 4000)
 }
 
 // MARK: Which process and terminal is this?
@@ -147,6 +154,8 @@ var envelope: [String: Any] = [
 ]
 if let agentStarted { envelope["pid_started"] = agentStarted }
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
+// Set only on the agents Bellhop's own classifier command starts: those sessions are not the user's.
+if processEnv["BELLHOP_CLASSIFIER"] == "1" { envelope["classifier"] = true }
 guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)

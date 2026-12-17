@@ -197,8 +197,11 @@ struct AgentSession: Identifiable, Equatable {
     var agent = "claude"
     var cwd = ""
     var title: String?
-    /// A title looked up outside the hook stream (transcript ai-title, Codex database).
+    /// A title looked up outside the hook stream (transcript ai-title, Codex thread name).
     var foundTitle: String?
+    /// The title Codex generated for the thread. It ranks below every other title: it can be the thread's
+    /// first message, and no alert carries it.
+    var generatedTitle: String?
     var firstPrompt: String?
     /// The model id, from a hook payload or looked up (transcript tail, Codex database).
     var model: String?
@@ -244,6 +247,18 @@ struct AgentSession: Identifiable, Equatable {
     var shells: [BackgroundShell] = []
     var pendingSubagents: [PendingSubagent] = []
     var lastPrompt: String?
+    /// How many prompts the user typed on the main thread. A prompt that only carries a relayed message, a
+    /// worker's prompt and any prompt of a classifier-run session count for none. In memory only.
+    private(set) var userPromptSerial = 0
+    /// When the newest of those prompts was sent.
+    private(set) var lastPromptAt: Date?
+    /// The newest main-thread prompt, whoever wrote it, looked like it held a secret. It is judged on the whole
+    /// prompt, relayed text included, before `clean` cuts it. A classifier-run session never sets it.
+    private(set) var lastPromptHadSecret = false
+    /// When that prompt was sent.
+    private var promptJudgedAt: Date?
+    /// Started by Bellhop's own classifier command, so it has no prompt of the user's. Set by the store.
+    var classifierRun = false
     var lastMessage: String?
     /// A title a model wrote for `smart titles`; set by the store, never by a hook.
     var smartTitle: String?
@@ -469,6 +484,45 @@ extension AgentSession {
         return before == after ? .orderingOnly : .applied
     }
 
+    /// A main-thread prompt that arrived after newer events. The phase, the requests, the clock and the last
+    /// message belong to the events that overtook it, so it changes only what it is newer than the last one for:
+    /// the user's own prompt, and whether the newest prompt held a secret.
+    mutating func noteLatePrompt(_ ev: [String: Any], at ts: Date) {
+        guard !classifierRun, effectiveAgentID("UserPromptSubmit", ev) == nil else { return }
+        let prompt = ev["prompt"] as? String
+        if ts > (promptJudgedAt ?? .distantPast) { judgeSecret(in: prompt, at: ts) }
+        if ts > (lastPromptAt ?? .distantPast) { noteUserPrompt(prompt, at: ts) }
+    }
+
+    /// What a main-thread prompt changes. A classifier-run session has no prompt of the user's at all.
+    private mutating func notePrompt(_ prompt: String?, at ts: Date) {
+        guard !classifierRun else { return }
+        judgeSecret(in: prompt, at: ts)
+        noteUserPrompt(prompt, at: ts)
+    }
+
+    /// The agent is handed the whole prompt, text another program relayed into it included, and may repeat it
+    /// later. So the flag is judged on all of it, and a prompt that is only relayed text sets it from its own.
+    private mutating func judgeSecret(in prompt: String?, at ts: Date) {
+        lastPromptHadSecret = prompt.map(SmartText.hasSecret) ?? false
+        promptJudgedAt = ts
+    }
+
+    /// The user's own part of a prompt. Text relayed into the prompt is not the user's: a prompt that is nothing
+    /// else changes none of this (the turn still starts), and in a longer one only the user's words are kept.
+    private mutating func noteUserPrompt(_ prompt: String?, at ts: Date) {
+        var text: String?
+        if let prompt {
+            guard let own = PromptOrigin.userText(prompt) else { return }
+            text = own
+        }
+        userPromptSerial += 1
+        lastPromptAt = ts
+        guard let text else { return }
+        lastPrompt = Self.clean(text)
+        if firstPrompt == nil, let p = lastPrompt, !p.isEmpty { firstPrompt = p }
+    }
+
     func suspendAttention(after end: Date) -> SuspendedAttention? {
         guard pendingAttention.contains(where: { $0.at > end }) else { return nil }
         var shadow = self
@@ -540,12 +594,9 @@ extension AgentSession {
                 if subagents.contains(where: { $0.id == agentID }) { subagentTool(agentID, ev, "", [:], at: ts) }
                 break
             }
-            if let p = ev["prompt"] as? String {
-                lastPrompt = Self.clean(p)
-                if firstPrompt == nil, let p = lastPrompt, !p.isEmpty { firstPrompt = p }
-            }
             // A new turn: a Stop without a message must not summarise the last one.
             if agentID == nil {
+                notePrompt(ev["prompt"] as? String, at: ts)
                 lastMessageTail = nil
                 retireMainShells()
             }
@@ -1350,9 +1401,9 @@ extension AgentSession {
 // MARK: - Smart text
 
 /// The end of a finished turn's last assistant message, kept so a model can summarise the question an
-/// agent asks there. The whole message is never kept: only its last 1,200 characters, and whether the
-/// whole message looked like it held a secret, worked out while it was in hand (a cut can remove the word
-/// a secret pattern needs, so the tail alone cannot be judged).
+/// agent asks there. The whole message is never kept: only its last 1,200 characters without its fenced
+/// code blocks, and whether the whole message looked like it held a secret, worked out while it was in hand
+/// (a cut can remove the word a secret pattern needs, and code can hold one, so the tail alone cannot be judged).
 struct LastMessageTail: Equatable {
     static let limit = 1_200
     let text: String
@@ -1361,10 +1412,100 @@ struct LastMessageTail: Equatable {
     let fullMessageHadSecret: Bool
 
     init(message: String) {
-        let flat = message.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let flat = Self.prose(of: message).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         startsMidMessage = flat.count > Self.limit
         text = startsMidMessage ? String(flat.suffix(Self.limit)) : flat
         fullMessageHadSecret = SmartText.hasSecret(message)
+    }
+}
+
+// MARK: Fenced code
+
+private extension LastMessageTail {
+    /// A fence line: three or more backticks or tildes after any indentation. Markdown stops at three spaces,
+    /// but a fence inside a list item sits deeper, and mistaking prose for code only drops a few words, where
+    /// mistaking code for prose would send it.
+    struct Fence {
+        let mark: Character
+        let length: Int
+        let hasInfo: Bool
+
+        init?(_ line: Substring) {
+            let body = line.drop(while: \.isWhitespace)
+            guard let mark = body.first, mark == "`" || mark == "~" else { return nil }
+            let run = body.prefix { $0 == mark }
+            guard run.count >= 3 else { return nil }
+            self.mark = mark
+            length = run.count
+            hasInfo = body.dropFirst(run.count).contains { !$0.isWhitespace }
+        }
+
+        /// A closer repeats the mark, is at least as long and says nothing else.
+        func isClosed(by other: Fence) -> Bool { other.mark == mark && other.length >= length && !other.hasInfo }
+    }
+
+    /// What the hook writes between the first 1,500 and the last 2,500 characters of a message over 4,000.
+    static let join = Array(" … ")
+    static let headLength = 1_500
+    static let cutLength = 4_003
+
+    /// `message` without its fenced code blocks, a block that is never closed running to the end of its text.
+    ///
+    /// A message the hook cut is two texts joined by ` … `. The tail starts in the middle of a line, which is
+    /// never a fence; when it holds an odd number of fences it began inside a block, which the first one
+    /// closes. The words that touch the join may be pieces of a token, so they go and the join stays. A
+    /// ` … ` anywhere else is plain text.
+    static func prose(of message: String) -> String {
+        let chars = Array(message)
+        guard chars.count == cutLength, chars[headLength..<(headLength + join.count)].elementsEqual(join) else {
+            return outsideBlocks(lines(message)).kept.joined(separator: "\n")
+        }
+        let head = outsideBlocks(lines(String(chars[..<headLength])))
+        var headText = head.kept.joined(separator: "\n")
+        if head.endsInProse { headText = withoutLastWord(headText) }
+
+        let tailLines = lines(String(chars[(headLength + join.count)...]))
+        let fences = tailLines.indices.dropFirst().filter { Fence(tailLines[$0]) != nil }
+        let tailText: String
+        if fences.count % 2 == 1, let closer = fences.first {
+            tailText = outsideBlocks(Array(tailLines[(closer + 1)...])).kept.joined(separator: "\n")
+        } else {
+            tailText = withoutFirstWord(outsideBlocks(tailLines, firstLineIsProse: true).kept.joined(separator: "\n"))
+        }
+        return headText + String(join) + tailText
+    }
+
+    static func lines(_ text: String) -> [Substring] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    }
+
+    /// The lines outside fenced blocks, and whether the text's last line is one of them.
+    static func outsideBlocks(_ lines: [Substring], firstLineIsProse: Bool = false) -> (kept: [Substring], endsInProse: Bool) {
+        var kept: [Substring] = []
+        var open: Fence?
+        var endsInProse = false
+        for (index, line) in lines.enumerated() {
+            endsInProse = false
+            let fence = index == 0 && firstLineIsProse ? nil : Fence(line)
+            if let block = open {
+                if let fence, block.isClosed(by: fence) { open = nil }
+            } else if let fence {
+                open = fence
+            } else {
+                kept.append(line)
+                endsInProse = true
+            }
+        }
+        return (kept, endsInProse)
+    }
+
+    static func withoutLastWord(_ text: String) -> String {
+        guard let space = text.lastIndex(where: \.isWhitespace) else { return "" }
+        return String(text[...space])
+    }
+
+    static func withoutFirstWord(_ text: String) -> String {
+        String(text.drop { !$0.isWhitespace })
     }
 }
 
@@ -1421,10 +1562,10 @@ extension AgentSession {
 extension AgentSession {
     static let titleLimit = 80
 
-    /// session_title -> smart title -> found title -> headline of the first prompt -> nil. The folder never leads;
-    /// the view renders `nil` as "New session".
+    /// session_title -> found title -> smart title -> Codex's generated title -> headline of the first prompt -> nil.
+    /// The folder never leads; the view renders `nil` as "New session".
     var displayTitle: String? {
-        for candidate in [title, smartTitle, foundTitle] {
+        for candidate in [title, foundTitle, smartTitle, generatedTitle] {
             guard let c = candidate else { continue }
             let t = String(Self.clean(c).prefix(Self.titleLimit)).trimmingCharacters(in: .whitespaces)
             if !t.isEmpty { return t }

@@ -128,6 +128,8 @@ final class SmartTextService {
     private var usageCount = 0
 
     private var titleAttempts: [String: Int] = [:]
+    /// Per session, the newest `userPromptSerial` a prompt trigger has seen.
+    private var promptsSeen: [String: Int] = [:]
     private var summaryAsked: [String: Attention] = [:]
     private var turnAsked: [String: LastMessageTail] = [:]
 
@@ -303,6 +305,7 @@ final class SmartTextService {
         titles = [:]
         cache.removeAll()
         titleAttempts = [:]
+        promptsSeen = [:]
         summaryAsked = [:]
         turnAsked = [:]
         modelList = .notLoaded
@@ -365,9 +368,10 @@ final class SmartTextService {
 
     // MARK: Live events
 
-    /// A live hook event reached the store. Replay at launch never comes here.
+    /// A live hook event reached the store. Replay at launch never comes here. A session Bellhop's own
+    /// classifier command started is nobody's work to name or sum up.
     func sessionEvent(_ session: AgentSession, _ event: String) {
-        guard prefs.provider != .off else { return }
+        guard !session.classifierRun, prefs.provider != .off else { return }
         dropTitleOvertakenByAuthored(session)
         restoreTitle(for: session)
         if event == "UserPromptSubmit" { promptArrived(session) }
@@ -378,6 +382,7 @@ final class SmartTextService {
     /// A session left the store: what was kept for its triggers goes; its cached title stays for Recents.
     func sessionEnded(_ id: String) {
         titleAttempts[id] = nil
+        promptsSeen[id] = nil
         summaryAsked[id] = nil
         turnAsked[id] = nil
     }
@@ -391,8 +396,9 @@ final class SmartTextService {
         }
     }
 
-    /// The user renamed the session after a smart title was written: the harness's title wins for good
-    /// (D3), so the cached one must not come back through Recents.
+    /// The user renamed the session, or the agent named it (a Claude `ai-title`, a Codex thread name), after
+    /// a smart title was written: that title wins for good, so the cached one must not come back through
+    /// Recents.
     private func dropTitleOvertakenByAuthored(_ session: AgentSession) {
         guard !Self.isUntitled(session), titles[session.id] != nil else { return }
         titles[session.id] = nil
@@ -404,16 +410,21 @@ final class SmartTextService {
         store.setSmartTitle(entry.title, for: session.id)
     }
 
-    /// No title of the user's own: the harness's `session_title` always wins (decision D3).
+    /// No title of the user's or the agent's own: the harness's `session_title`, a transcript `ai-title` and a
+    /// thread name always win.
     private static func isUntitled(_ session: AgentSession) -> Bool {
-        (session.title ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+        [session.title, session.foundTitle].allSatisfy { ($0 ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
     // MARK: Titles
 
+    /// Only Codex threads are named here (a Claude session names itself), and only for a prompt the user typed:
+    /// the serial moves for no other.
     private func promptArrived(_ session: AgentSession) {
-        guard Self.isUntitled(session) else { return }
         let id = session.id
+        guard session.agent == CodexHistory.agent, session.userPromptSerial > promptsSeen[id, default: 0] else { return }
+        promptsSeen[id] = session.userPromptSerial
+        guard Self.isUntitled(session) else { return }
         guard var entry = titles[id] else {
             firstTitle(session)
             return
@@ -478,9 +489,12 @@ final class SmartTextService {
         }
     }
 
+    /// A turn is summarised only when the user typed a prompt in this session, and not when the newest prompt
+    /// looked like it held a secret: the agent may echo the value without the word that gives it away.
     private func turnEnded(_ session: AgentSession) {
         let id = session.id
-        guard let tail = session.lastMessageTail, tail.text.count > Self.summaryMinimum, turnAsked[id] != tail else { return }
+        guard session.userPromptSerial > 0, !session.lastPromptHadSecret,
+              let tail = session.lastMessageTail, tail.text.count > Self.summaryMinimum, turnAsked[id] != tail else { return }
         turnAsked[id] = tail
         guard let request = SmartText.turnSummaryRequest(
             agent: session.agent, lastMessageTail: tail.text, tailStartsMidMessage: tail.startsMidMessage,
