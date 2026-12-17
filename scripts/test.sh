@@ -11,7 +11,7 @@
 # not run (the two hook stages need the hook build, and show NOT RUN if it fails).
 #
 # The Swift stage also fails unless its output has a "Test run with N tests" line with N at or above
-# a floor: BELLHOP_TEST_MIN_TESTS (default 2000, at least 1; the full run is about 2,870), or 1 with
+# a floor: BELLHOP_TEST_MIN_TESTS (default 2000, at least 1; the full run is over 3,000), or 1 with
 # --filter. The count line must also say "passed", so a run that prints a failed count fails.
 # This catches the Command Line Tools trap where `swift test` passes having run nothing.
 #
