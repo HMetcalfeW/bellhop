@@ -34,6 +34,7 @@ let package = Package(
             name: "BellhopTests",
             dependencies: ["Bellhop", "BellhopSupport"],
             path: "Tests/BellhopTests",
+            resources: [.copy("Fixtures/external-v1")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]
