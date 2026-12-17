@@ -5,7 +5,7 @@
 # ~/.codex and ~/Library/Application Support/Bellhop are never touched.
 #   scripts/test-hook.sh [path/to/bellhop-hook]
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit
 HOOK="${1:-${BELLHOP_HOOK_BIN:-.build/debug/bellhop-hook}}"
 [ -x "$HOOK" ] || { echo "build it first: swift build --product bellhop-hook ($HOOK missing)"; exit 2; }
 HOOK="$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")"
@@ -1017,7 +1017,7 @@ d = sys.argv[1]
 for i in range(20000):
     open(os.path.join(d, "a%05d.md" % i if i % 40 == 0 else "f%05d.txt" % i), "w").close()
 PY
-check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(ls "$HCH/.claude/agents" | grep -c '\.md$')" = 500 -a "$(ls "$HCH/.claude/agents" | wc -l | tr -d ' ')" = 20000
+check "harness-config/claude: the agents fixture holds 500 .md files among 20000" test "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' -name '*.md' | wc -l | tr -d ' ')" = 500 -a "$(find "$HCH/.claude/agents" -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l | tr -d ' ')" = 20000
 runhc read claude
 check "harness-config/claude: a folder of 20000 entries is cut at the cap, not walked to its end (fewer than the 500 agent files listed)" hjq "len(R[('claude.agentFiles',None)]['value']['list'])<500"
 rm -rf "$HCH/.claude/agents"
@@ -1105,7 +1105,7 @@ done
 
 # --- Codex
 mkdir -p "$HCX/agents" "$HCX/rules"
-check "harness-config/fixtures: the Codex home holds nothing but the folders the test made" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$')"
+check "harness-config/fixtures: the Codex home holds nothing but the folders the test made" test -z "$(find "$HCX" -mindepth 1 -maxdepth 1 ! -name agents ! -name rules)"
 printf 'x' > "$HCX/agents/reviewer.toml"; printf 'x' > "$HCX/agents/notes.md"; printf 'x' > "$HCX/rules/default.rules"
 printf 'model = "gpt-6.2-sol"\n' > "$HCX/config.toml"
 export BELLHOP_TEST_SECRET_TOKEN=x
@@ -1130,7 +1130,7 @@ check "harness-config/codex --models: the models, the hidden one dropped, the de
 check "harness-config/codex --models: the profiles of both pages with their allowed flag" hjq "[(p['id'],p['allowed']) for p in d['profiles']]==[(':workspace',True),(':read-only',False),('corp',True)]"
 check "harness-config/codex --models: requirements hold the four allow-lists and nothing else, a granular policy by name" hjq "d['requirements']=={'allowedApprovalPolicies':['on-request','granular'],'allowedWebSearchModes':['disabled','cached'],'allowedPermissionProfiles':{':workspace':True}}"
 check "harness-config/codex --models: agent and rule file names, by their own suffix" bash -c "grep -q reviewer.toml '$T/hc.out' && grep -q default.rules '$T/hc.out' && ! grep -q notes.md '$T/hc.out'"
-check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(ls -A "$HCX" | grep -v -e '^agents$' -e '^rules$' -e '^config.toml$')"
+check "harness-config/codex --models: nothing was written to the Codex home" test -z "$(find "$HCX" -mindepth 1 -maxdepth 1 ! -name agents ! -name rules ! -name config.toml)"
 check "harness-config/codex --models: a layer's file that is not there is missing, one that is there is ok" hjq "[f['state'] for f in d['files']]==['missing','ok','missing']"
 
 # Without --models model/list is never sent; without --cwd no folder is sent anywhere.
@@ -1510,6 +1510,7 @@ for inherit in 0 1; do
   check "exec after listen (inherited $inherit): the hook connected and sent nothing (refused after the connect)" test "$(cat "$T/exec.conns")" = "accepted, 0 bytes received"
   check "exec after listen (inherited $inherit): the answerer never saw the request" bash -c "! grep -q s-await '$T/exec.out'"
   check "exec after listen (inherited $inherit): the parent really is the expected executable now" test "$(ps -o comm= -p $EXECPEER | sed 's|.*/||')" = "expected-app"
+  # shellcheck disable=SC2046 # exec.pids holds one pid per line; each must be its own argument
   kill $EXECPEER $(cat "$T/exec.pids") 2>/dev/null; wait $EXECPEER 2>/dev/null; rm -f "$DSOCK"
 done
 
@@ -2603,7 +2604,7 @@ done
 cx_markers_by_name() { ls "$HJ".bellhop-backup-* | sort -V | while read -r f; do grep -o '"marker": *[0-9]*' "$f" | tr -d ' '; done | tr '\n' ' '; }
 check "backups: hooks.json keeps the newest three after eight changing runs" test "$(cxbackups "$HJ")" = 3
 check "backups: ... they are runs 6, 7 and 8, and in name order they run oldest to newest" test "$(cx_markers_by_name)" = '"marker":6 "marker":7 "marker":8 '
-check "backups: ... and it is Bellhop's own names only" test "$(ls "$CX" | grep -Ec '^hooks\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[0-9]+)?$')" = 3
+check "backups: ... and it is Bellhop's own names only" test "$(cd "$CX" && printf '%s\n' hooks.json.bellhop-backup-* | grep -Ec '^hooks\.json\.bellhop-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z(-[0-9]+)?$')" = 3
 rm -rf "${CX:?}" "${CLAUDE:?}"
 
 echo "== symlinked config files keep their link"

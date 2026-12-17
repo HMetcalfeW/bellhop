@@ -149,7 +149,10 @@ private struct NotificationRig {
         let rig = try NotificationRig(NotificationRig.pairing())
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.branchLookup = { _ in nil }
-        let controller = IslandController(store: store, history: HistoryStore(preview: []), phoneNotifications: rig.service)
+        let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage(), phoneNotifications: rig.service)
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.scheduleClose = { _, _ in }
         let output = RecordingOutput()
         let soundSettings = SoundSettingsStore(file: soundTempDir().appendingPathComponent("sounds.json"),
@@ -639,6 +642,29 @@ private struct NotificationRig {
             try rig.notifications.setApprovalEnabled(true, bucket: "other")
         }
         #expect(rig.secrets.data == before)
+    }
+
+    @Test(arguments: ["agy", "gemini", "", "Claude", "claude "])
+    func anUnknownAgentCanNeverHaveApprovalSwitchedOnOrAnAlertSent(_ name: String) async throws {
+        let rig = try ApprovalRig(approval: [:], start: false)
+        let before = rig.secrets.data
+        #expect(throws: PhoneNotifications.Failure.approvalUnavailable) {
+            try rig.notifications.setApprovalEnabled(true, bucket: name)
+        }
+        #expect(rig.secrets.data == before)
+        let approving = try ApprovalRig(start: false)
+        #expect(await !approving.notifications.sendApprovalAlert(sessionID: "session-1", bucket: name, requestID: "RID1"))
+        #expect(alerts(approving).isEmpty)
+    }
+
+    @Test func anUnknownAgentGetsNoAttentionAlertEvenWithEveryMomentOn() async throws {
+        let rig = try ApprovalRig(approval: [:], start: false)
+        #expect(transition(rig, agent: "agy") == nil)
+        await approvalSettle()
+        #expect(alerts(rig).isEmpty && rig.scheduler.sleepRequests.isEmpty)
+        let known = try #require(transition(rig, agent: "codex"))
+        try await known.value.get()
+        #expect(alerts(rig).count == 1)
     }
 
     @Test func aRecordAsPairingLeavesItHasApprovalOffForBothAgents() throws {

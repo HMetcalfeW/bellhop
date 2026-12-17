@@ -15,6 +15,10 @@ enum RelayAuditEvent: String, CaseIterable {
     case decisionDelivered = "decision_delivered"
     case expired
     case localAnswer = "local_answer"
+    case localOn = "local_on"
+    case localOff = "local_off"
+    case localOffered = "local_offered"
+    case localDecision = "local_decision"
     case relayError = "relay_error"
     case flood
 }
