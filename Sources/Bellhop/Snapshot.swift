@@ -165,7 +165,7 @@ enum Snapshot {
                         if row.id == "d2" { row.phase = .working; row.attention = nil }
                         return row
                     }
-                    ui.frozen = FrozenOrder(Metrics.groups(before))
+                    ui.frozen = FrozenOrder(Metrics.groups(before), agentTree: ui.agentTree)
                 }
                 let hist = Metrics.historyShown(shot.history, sessions)
                 let island = shot.island(ui: ui)

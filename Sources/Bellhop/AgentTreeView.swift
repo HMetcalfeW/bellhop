@@ -72,20 +72,39 @@ struct AgentTreeLayout {
 
     let session: AgentSession
     let agents: [Subagent]
+    /// Whether the summary line is drawn: there are agents, and a frozen tree has room for it.
+    let shows: Bool
     let isOpen: Bool
     let rows: [Row]
+    /// The tree's height while the row order is frozen. Only what fits in it is drawn and hittable.
+    private let frozenHeight: CGFloat?
     private let indentationStep: CGFloat
 
-    init(session: AgentSession, disclosure: AgentTreeDisclosure) {
+    init(session: AgentSession, disclosure: AgentTreeDisclosure, frozen: FrozenOrder? = nil) {
         self.session = session
         agents = session.subagents.filter(\.holds)
+        frozenHeight = frozen?.treeHeights[session.id]
+        shows = !agents.isEmpty && (frozenHeight ?? Self.summaryHeight) >= Self.summaryHeight
         let details = disclosure.openSessions[session.id]
-        isOpen = details != nil && !agents.isEmpty
+        isOpen = details != nil && shows
         var running = session
         running.subagents = agents
-        rows = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? []) : []
+        let visible = isOpen ? Self.visibleRows(running.subagentTree, session: session, details: details ?? []) : []
+        rows = frozenHeight.map { Self.rows(visible, fitting: $0 - Self.summaryHeight) } ?? visible
         let deepest = rows.lazy.map(\.depth).max() ?? 0
         indentationStep = min(Self.indentPerLevel, Self.indentBudget / CGFloat(max(deepest, 1)))
+    }
+
+    /// The leading rows whose lines, details included, fit in `room`.
+    private static func rows(_ rows: [Row], fitting room: CGFloat) -> [Row] {
+        var used: CGFloat = 0
+        var fitting: [Row] = []
+        for row in rows {
+            used += rowHeight + (row.isOpen ? detailHeight : 0)
+            guard used <= room else { break }
+            fitting.append(row)
+        }
+        return fitting
     }
 
     static func label(_ agent: Subagent, harness: String) -> String {
@@ -95,11 +114,12 @@ struct AgentTreeLayout {
     var summary: IslandTarget { .agentTree(session.id) }
 
     var targets: [IslandTarget] {
-        agents.isEmpty ? [] : [summary] + rows.map(\.target)
+        shows ? [summary] + rows.map(\.target) : []
     }
 
     var height: CGFloat {
-        guard !agents.isEmpty else { return 0 }
+        if let frozenHeight { return frozenHeight }
+        guard shows else { return 0 }
         return Self.summaryHeight + CGFloat(rows.count) * Self.rowHeight
             + CGFloat(rows.filter(\.isOpen).count) * Self.detailHeight
     }
@@ -180,11 +200,13 @@ struct AgentTreeView: View {
     var referenceDate: Date?
 
     var body: some View {
-        let tree = AgentTreeLayout(session: session, disclosure: ui.agentTree)
-        if !tree.agents.isEmpty {
+        let tree = AgentTreeLayout(session: session, disclosure: ui.agentTree, frozen: ui.frozen)
+        if tree.height > 0 {
             VStack(spacing: 0) {
-                summary(tree)
-                    .id(tree.summary)
+                if tree.shows {
+                    summary(tree)
+                        .id(tree.summary)
+                }
                 ForEach(tree.rows) { row in
                     let indent = tree.indent(for: row)
                     VStack(spacing: 0) {
@@ -194,6 +216,7 @@ struct AgentTreeView: View {
                     .id(row.target)
                 }
             }
+            .frame(height: tree.height, alignment: .top)
         }
     }
 

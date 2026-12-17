@@ -340,6 +340,61 @@ import Testing
         #expect(abs(Self.middle(rig, "b").y - b.y) < 2)
     }
 
+    @Test func aSubagentStartingAboveAFrozenRowLeavesTheRowUnderThePointerWhereItWas() async throws {
+        let rig = Rig()
+        for id in ["a", "b", "n"] { rig.store.ingest(envelope("UserPromptSubmit", session: id, ts: 5, extra: ["prompt": "go"])) }
+        await rig.settleStable()
+        let b = Self.middle(rig, "b")
+        #expect(Self.middle(rig, "a").y < b.y)
+        rig.point(b.x, b.y)
+        #expect(rig.ui.frozen != nil)
+        rig.store.ingest(envelope("SubagentStart", session: "a", ts: 40, extra: ["agent_id": "w1", "agent_type": "Explore"]))
+        #expect(rig.store.sessions["a"]?.runningSubagentCount == 1)
+        await rig.settleHops { rig.ui.targets.contains { $0.target == .jump("b") } }
+        await rig.settleStable()
+        #expect(rig.ui.hovered == .jump("b"))
+        #expect(rig.controller.hit(CGPoint(x: b.x, y: b.y)) == .jump("b"))
+        #expect(abs(Self.middle(rig, "b").y - b.y) < 2)
+        #expect(!rig.ui.targets.contains { $0.target == .agentTree("a") }, "the tree the freeze has no room for is not drawn")
+
+        // Re-opened with the pointer outside, the freeze lets go: the tree is laid out and b sits below it.
+        rig.point(nil)
+        rig.controller.set(.expanded, opener: .click)
+        #expect(rig.ui.frozen == nil)
+        let laidOut = { [ui = rig.ui] in
+            ui.targets.contains { $0.target == .agentTree("a") } && ui.targets.contains { $0.target == .jump("b") }
+        }
+        await rig.settleHops(laidOut)
+        await rig.settleStable()
+        try #require(laidOut())
+        #expect(abs(Self.middle(rig, "b").y - (b.y + AgentTreeLayout.summaryHeight)) < 2)
+    }
+
+    @Test func openingATreeUnderAFreezeMakesRoomForItsRows() async throws {
+        let rig = Rig()
+        for id in ["a", "b", "n"] { rig.store.ingest(envelope("UserPromptSubmit", session: id, ts: 5, extra: ["prompt": "go"])) }
+        rig.store.ingest(envelope("SubagentStart", session: "a", ts: 40, extra: ["agent_id": "w1", "agent_type": "Explore"]))
+        await rig.settleHops { rig.ui.targets.contains { $0.target == .agentTree("a") } }
+        await rig.settleStable()
+        let summary = try #require(rig.ui.targets.first { $0.target == .agentTree("a") }).rect
+        let b = Self.middle(rig, "b")
+        #expect(summary.maxY <= b.y, "b sits below a's tree")
+        rig.clock.value = 500
+        rig.point(summary.midX, summary.midY)
+        #expect(rig.ui.frozen?.treeHeights["a"] == AgentTreeLayout.summaryHeight)
+        rig.clock.value = 501
+        rig.click(summary.midX, summary.midY, at: 501)
+        let opened = { [ui = rig.ui] in
+            ui.targets.contains { $0.target == .agentNode(session: "a", agent: "w1") } && ui.targets.contains { $0.target == .jump("b") }
+        }
+        await rig.settleHops(opened)
+        await rig.settleStable()
+        try #require(opened())
+        // The owner asked for the rows, so the freeze takes the open height and b moves down by one line.
+        #expect(rig.ui.frozen?.treeHeights["a"] == AgentTreeLayout.summaryHeight + AgentTreeLayout.rowHeight)
+        #expect(abs(Self.middle(rig, "b").y - (b.y + AgentTreeLayout.rowHeight)) < 2)
+    }
+
     @Test func aClickWithNoMouseMovedBeforeItLandsOnTheRowUnderThePointer() async {
         let rig = Rig()
         let a = Self.middle(rig, "a")

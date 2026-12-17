@@ -33,9 +33,7 @@ if [ "$what" != hook ]; then
            -Xlinker -rpath -Xlinker "$CLT/Frameworks"
            -Xlinker -rpath -Xlinker "$CLT/usr/lib")
   fi
-  # The hosted UI tests and relay tests share the main actor. Running them all at once can hit
-  # test time limits while that actor is busy rendering or driving AppKit.
-  swift test ${swiftpm[@]+"${swiftpm[@]}"} --no-parallel ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"}
+  swift test ${swiftpm[@]+"${swiftpm[@]}"} ${filter[@]+"${filter[@]}"} ${flags[@]+"${flags[@]}"}
 fi
 
 if [ "$what" != unit ]; then

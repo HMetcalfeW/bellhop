@@ -134,6 +134,9 @@ final class SessionStore {
     @ObservationIgnored private var codexRolloutBatches: [String: CodexRolloutBatch] = [:]
     @ObservationIgnored private var codexRolloutJobs: [String: Set<UUID>] = [:]
     @ObservationIgnored private var codexOwnRolloutChecks: Set<String> = []
+    /// Rollout paths already read as one of the session's workers, so their later events are placed
+    /// at once rather than holding the session behind another read.
+    @ObservationIgnored private var codexWorkerRollouts: [String: [String: CodexRollout.SubagentMeta]] = [:]
     @ObservationIgnored private var codexProvisionalWorkers: [String: ProvisionalCodexWorker] = [:]
     @ObservationIgnored private var approvalObservedAt = Date.distantPast
     @ObservationIgnored private var pruneAfterSpoolReplay = false
@@ -141,6 +144,9 @@ final class SessionStore {
     @ObservationIgnored private var spoolReload: URL?
     @ObservationIgnored private var liveEndsDuringSpoolRecovery: [String: [String: Date]] = [:]
     @ObservationIgnored var codexHome = CodexHistory.defaultDB.deletingLastPathComponent()
+    /// Where the hook spools Codex callbacks, when not the app's own; a test points it at its own directory.
+    @ObservationIgnored var codexSpoolDirectory: URL?
+    private var codexSpool: URL { codexSpoolDirectory ?? Paths.spool }
 
     /// Wall time for session lifetimes and spool housekeeping; tests can replace it.
     @ObservationIgnored var clock: () -> Date = Date.init
@@ -309,6 +315,10 @@ final class SessionStore {
             applyEnvelope(envelope, source: source, mainThread: true)
             return
         }
+        if let worker = codexWorkerRollouts[id]?[path] {
+            applyEnvelope(envelope, source: source, inferred: worker)
+            return
+        }
         let ownID = impliedID.caseInsensitiveCompare(id) == .orderedSame
         if ownID {
             guard !codexSubagents.knows(id), codexProvisionalWorkers[id]?.detached != true,
@@ -358,6 +368,7 @@ final class SessionStore {
         }
         guard let batch = codexRolloutBatches[id], batch.token == token else { return }
         let inferred = observed.subagent.flatMap { $0.belongs(to: id) ? $0 : nil }
+        if let inferred, !batch.ownID { noteCodexWorkerRollout(batch.path, worker: inferred, of: id) }
         guard let first = batch.pending?.first else {
             codexRolloutBatches[id] = nil
             let provisional = codexProvisionalWorkers[id]
@@ -402,6 +413,18 @@ final class SessionStore {
         applyEnvelope(envelope, source: event.source)
     }
 
+    private func noteCodexWorkerRollout(_ path: String, worker: CodexRollout.SubagentMeta, of id: String) {
+        // A bound, not an eviction policy: a session with this many worker threads just reads again.
+        if codexWorkerRollouts[id]?.count ?? 0 >= 256 { codexWorkerRollouts[id] = nil }
+        codexWorkerRollouts[id, default: [:]][path] = worker
+    }
+
+    /// The worker a rollout already read as one of this session's workers belongs to.
+    private func knownCodexWorker(_ event: [String: Any], of id: String) -> CodexRollout.SubagentMeta? {
+        guard AgentSession.agentID(event) == nil, let path = CodexRollout.transcriptPath(in: event) else { return nil }
+        return codexWorkerRollouts[id]?[path]
+    }
+
     /// The event comes from a rollout already read as this session's main thread.
     private func isCodexMainThread(_ event: [String: Any], of id: String) -> Bool {
         guard AgentSession.agentID(event) == nil, let path = CodexRollout.transcriptPath(in: event) else { return false }
@@ -441,13 +464,23 @@ final class SessionStore {
     }
 
     /// The read is still stalled a deadline after the first event was held: place what waited by its
-    /// path, so a worker's prompt is shown rather than lost.
+    /// path, so a worker's prompt is shown rather than lost. An end or interrupt from another thread
+    /// cannot be placed by its path, so it stays held for the read: the thread may yet prove to be
+    /// this session's own.
     private func releaseHeldCodexEvents(_ id: String, token: UUID) {
         defer { finishSpoolReplayIfReady() }
         guard let batch = codexRolloutBatches[id], batch.token == token, batch.pending == nil, !batch.released else { return }
         codexRolloutBatches[id]?.released = true
-        codexRolloutBatches[id]?.deferred = []
-        for event in batch.deferred { applyEnvelope(event.envelope, source: event.source) }
+        let waitsForRead = batch.deferred.filter { Self.waitsForRolloutRead($0, of: id) }
+        codexRolloutBatches[id]?.deferred = waitsForRead
+        for event in batch.deferred where !Self.waitsForRolloutRead(event, of: id) {
+            applyEnvelope(event.envelope, source: event.source)
+        }
+    }
+
+    private static func waitsForRolloutRead(_ event: QueuedCodexEvent, of id: String) -> Bool {
+        guard let fields = event.envelope["event"] as? [String: Any] else { return false }
+        return CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id)
     }
 
     private func applyProvisionalCodexEvent(_ event: QueuedCodexEvent, id: String, beginOwnID: Bool = false,
@@ -458,17 +491,21 @@ final class SessionStore {
             applyEnvelope(event.envelope, source: event.source, mainThread: true)
             return
         }
+        if let fields = event.envelope["event"] as? [String: Any], let worker = knownCodexWorker(fields, of: id) {
+            applyEnvelope(event.envelope, source: event.source, inferred: worker)
+            return
+        }
         if let fallbackToken, let batch = codexRolloutBatches[id], batch.token == fallbackToken,
            let fields = event.envelope["event"] as? [String: Any], AgentSession.agentID(fields) == nil,
            !codexSubagents.knows(id), codexProvisionalWorkers[id]?.detached != true,
            CodexRollout.blocksUnclassifiedRootEvent(fields, sessionID: id, lookupPending: true) {
             // Another thread's event, unplaceable until the read lands. Once the read is given up on,
             // the path alone places it.
-            if batch.released {
+            if batch.released, !Self.waitsForRolloutRead(event, of: id) {
                 applyEnvelope(event.envelope, source: event.source)
                 return
             }
-            if batch.deferred.isEmpty {
+            if batch.deferred.isEmpty, !batch.released {
                 scheduleRolloutFallback { [weak self] in self?.releaseHeldCodexEvents(id, token: fallbackToken) }
             }
             if let overflow = codexRolloutBatches[id]?.hold(event) {
@@ -665,7 +702,7 @@ final class SessionStore {
             guard Self.reviving.contains(name) else {
                 // The hook spools every event; keep a restart from bringing the session back.
                 if envelope["agent"] as? String == "codex" {
-                    try? CodexSpool.discard(id, worker: false, in: Paths.spool, home: codexHome, at: ts)
+                    try? CodexSpool.discard(id, worker: false, in: codexSpool, home: codexHome, at: ts)
                 } else if let file = Paths.spoolFile(id) {
                     try? FileManager.default.removeItem(at: file)
                 }
@@ -1391,10 +1428,10 @@ final class SessionStore {
         let time = session.agent == "codex" ? max(clock(), session.updatedAt) : nil
         if let time {
             codexWorkerCutoffs[id] = max(time, codexWorkerCutoffs[id] ?? .distantPast)
-            try? CodexSpool.discard(id, worker: false, in: Paths.spool, home: codexHome, at: time)
+            try? CodexSpool.discard(id, worker: false, in: codexSpool, home: codexHome, at: time)
             if codexProvisionalWorkers[id]?.detached == true {
                 codexMetadataRequests[id] = nil
-                try? CodexSpool.discard(id, worker: true, in: Paths.spool, home: codexHome, at: time)
+                try? CodexSpool.discard(id, worker: true, in: codexSpool, home: codexHome, at: time)
             }
         }
         // Its process was alive when it was last pruned; `prune` lets it go once that ends.
@@ -1780,13 +1817,14 @@ final class SessionStore {
     private func discardCodexWorker(_ child: Subagent, at time: Date? = nil) {
         codexMetadataRequests[child.id] = nil
         // The hook can already have saved its next callback before the store receives it.
-        try? CodexSpool.discard(child.id, worker: true, in: Paths.spool, home: codexHome,
+        try? CodexSpool.discard(child.id, worker: true, in: codexSpool, home: codexHome,
                                 at: time ?? child.lastSeenAt)
     }
 
     private func removeSession(_ id: String, deleteSpool: Bool = true, preserveDetachedWorker: Bool = false) {
         sessions[id] = nil
         codexOwnRolloutChecks.remove(id)
+        codexWorkerRollouts[id] = nil
         if !preserveDetachedWorker { codexProvisionalWorkers[id] = nil }
         restored.remove(id)
         tuiPins[id] = nil

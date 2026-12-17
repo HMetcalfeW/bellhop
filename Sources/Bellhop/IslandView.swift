@@ -128,17 +128,20 @@ struct SessionGroup: Identifiable {
     var id: String { title }
 }
 
-/// Each row's section, slot, height and meta placement when the pointer entered the open island.
-/// While it holds, existing hit targets stay put as phases change; new sessions append and removed
-/// ones vanish. The placement is frozen with the height because the height includes the meta line:
-/// a row that drew its meta somewhere else than its frozen height assumed would clip or gap.
+/// Each row's section, slot, height, meta placement and agent tree height when the pointer entered
+/// the open island. While it holds, existing hit targets stay put as phases change; new sessions
+/// append and removed ones vanish. The placement is frozen with the height because the height
+/// includes the meta line: a row that drew its meta somewhere else than its frozen height assumed
+/// would clip or gap. The tree under a row is frozen too, so a subagent starting or ending above
+/// the pointer does not push the rows below it.
 struct FrozenOrder: Equatable {
     var sections: [String: String] = [:]
     var slots: [String: Int] = [:]
     var heights: [String: CGFloat] = [:]
     var placements: [String: RowText.MetaPlacement] = [:]
+    var treeHeights: [String: CGFloat] = [:]
 
-    init(_ groups: [SessionGroup]) {
+    init(_ groups: [SessionGroup], agentTree: AgentTreeDisclosure = .init()) {
         let labels = RowLabels(groups.flatMap(\.sessions))
         var slot = 0
         for g in groups {
@@ -146,6 +149,7 @@ struct FrozenOrder: Equatable {
                 sections[s.id] = g.title
                 heights[s.id] = Metrics.rowHeight(s, labels: labels)
                 placements[s.id] = RowMeasure.plan(s, labels: labels, peek: false).placement
+                treeHeights[s.id] = AgentTreeLayout(session: s, disclosure: agentTree).height
                 slots[s.id] = slot
                 slot += 1
             }
@@ -289,7 +293,8 @@ enum Metrics {
         let labels = RowLabels(ss)
         var blocks: [CGFloat] = groups(ss, frozen: frozen).map { g in
             sectionHeader + g.sessions.map {
-                rowHeight($0, labels: labels, frozen: frozen) + AgentTreeLayout(session: $0, disclosure: agentTree).height
+                rowHeight($0, labels: labels, frozen: frozen)
+                    + AgentTreeLayout(session: $0, disclosure: agentTree, frozen: frozen).height
             }.reduce(0, +)
         }
         if ss.isEmpty {

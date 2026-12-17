@@ -451,6 +451,44 @@ import Testing
         #expect(!nextFrame(after, frozen: nil).contains(pointer))
     }
 
+    @Test(arguments: [false, true])
+    func aSubagentStartingAboveAFrozenRowDoesNotMoveIt(treeOpen: Bool) {
+        var disclosure = AgentTreeDisclosure()
+        var before = sessions([("first", .working), ("next", .working)])
+        if treeOpen {
+            before[0].subagents = [Subagent(id: "w0", type: "Explore", startedAt: at(1))]
+            disclosure.toggleSession("first")
+        }
+        let frozen = FrozenOrder(Metrics.groups(before), agentTree: disclosure)
+        var after = before
+        after[0].subagents.insert(Subagent(id: "w1", type: "Plan", startedAt: at(2)), at: 0)
+
+        func nextFrame(_ rows: [AgentSession], frozen: FrozenOrder?) -> CGFloat {
+            var y = Metrics.listPadTop
+            for group in Metrics.groups(rows, frozen: frozen) {
+                y += Metrics.sectionHeader
+                for row in group.sessions {
+                    if row.id == "next" { return y }
+                    y += Metrics.rowHeight(row, frozen: frozen)
+                        + AgentTreeLayout(session: row, disclosure: disclosure, frozen: frozen).height
+                }
+                y += Metrics.sectionGap
+            }
+            return 0
+        }
+        #expect(nextFrame(after, frozen: frozen) == nextFrame(before, frozen: frozen))
+        #expect(Metrics.contentHeight(after, [], frozen: frozen, agentTree: disclosure)
+                == Metrics.contentHeight(before, [], frozen: frozen, agentTree: disclosure))
+        // What the frozen tree cannot hold is not drawn, so it cannot be hit either.
+        let held = AgentTreeLayout(session: after[0], disclosure: disclosure, frozen: frozen)
+        #expect(held.targets.count == (treeOpen ? 2 : 0))
+
+        // Once the freeze lets go, the tree takes its live height and the rows below move.
+        let grown = treeOpen ? AgentTreeLayout.rowHeight : AgentTreeLayout.summaryHeight
+        #expect(nextFrame(after, frozen: nil) == nextFrame(before, frozen: nil) + grown)
+        #expect(AgentTreeLayout(session: after[0], disclosure: disclosure).targets.count == (treeOpen ? 3 : 1))
+    }
+
     @Test func aNewSessionAppendsAndARemovedOneDisappears() {
         let before = sessions([("a", .working), ("b", .working)])
         let frozen = FrozenOrder(Metrics.groups(before))

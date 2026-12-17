@@ -782,9 +782,11 @@ final class IslandController: NSObject {
             guard isCurrentAgentTarget(t, sessionID: id) else { return }
             ui.agentTree.toggleSession(id)
             ui.reconcileAgentTree(in: store.ordered)
+            refreezeAgentTree(id)
         case .agentNode(let id, let agent):
             guard isCurrentAgentTarget(t, sessionID: id) else { return }
             ui.agentTree.toggleDetail(agent, in: id)
+            refreezeAgentTree(id)
         case .resume(let id):
             resumeRecent(id: id)
         case .setup(let action):
@@ -915,7 +917,9 @@ final class IslandController: NSObject {
             if ui.frozen != nil { ui.frozen = nil }
             return
         }
-        if ui.hovering, ui.frozen == nil { ui.frozen = FrozenOrder(Metrics.groups(store.ordered)) }
+        if ui.hovering, ui.frozen == nil {
+            ui.frozen = FrozenOrder(Metrics.groups(store.ordered), agentTree: ui.agentTree)
+        }
     }
 
     /// Drops a waiting leave-close. With the pointer outside, nothing is about to close, so the
@@ -1922,7 +1926,7 @@ final class IslandController: NSObject {
         var rows = ui.notices.targets  // above the list, so first
         rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
             group.sessions.flatMap {
-                [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree).targets
+                [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen).targets
             }
         }
         // The guide's live buttons come before the history toggle; without a guide the Set Up Hooks row does.
@@ -1998,17 +2002,20 @@ final class IslandController: NSObject {
         return store.sessions[id]
     }
 
+    /// Only a line the list draws can be acted on: a frozen tree leaves out what it has no room for.
     private func isCurrentAgentTarget(_ target: IslandTarget, sessionID: String) -> Bool {
-        guard let session = displayedAgentSession(sessionID) else { return false }
-        if case .agentNode(_, let agentID) = target {
-            return ui.agentTree.openSessions[sessionID] != nil
-                && session.subagents.contains { $0.holds && $0.id == agentID }
-        }
-        return session.subagents.contains(where: \.holds)
+        agentTreeLayout(sessionID)?.targets.contains(target) ?? false
     }
 
     private func agentTreeLayout(_ id: String) -> AgentTreeLayout? {
-        displayedAgentSession(id).map { AgentTreeLayout(session: $0, disclosure: ui.agentTree) }
+        displayedAgentSession(id).map { AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen) }
+    }
+
+    /// A toggle is aimed at the tree itself, so the frozen order takes the height it opens or
+    /// closes to; the rows below move because the owner asked them to.
+    private func refreezeAgentTree(_ id: String) {
+        guard ui.frozen != nil, let session = store.sessions[id] else { return }
+        ui.frozen?.treeHeights[id] = AgentTreeLayout(session: session, disclosure: ui.agentTree).height
     }
 
     private func setAgentTreeOpen(_ open: Bool, id: String) {

@@ -20,11 +20,15 @@ import Testing
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store: SessionStore
         let time = Date().timeIntervalSince(t0)
+        /// The default store's retries and rollout deadlines: held here, so nothing reaches the store
+        /// later from another queue.
+        let retries = Jobs(), deadlines = Jobs()
 
-        init(store: SessionStore = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })) throws {
+        init(store: SessionStore? = nil) throws {
             _ = TestEnv.support
-            self.store = store
-            store.codexHome = home
+            self.store = store ?? SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() },
+                                               metadataRetry: retries.add, scheduleRolloutFallback: deadlines.add)
+            self.store.codexHome = home
             try FileManager.default.createDirectory(at: home.appendingPathComponent("sessions"),
                                                     withIntermediateDirectories: true)
         }
@@ -167,11 +171,11 @@ import Testing
         #expect(h.store.sessions[id]?.subagents.map(\.id) == [childID])
         #expect(h.store.sessions[childID] == nil)
 
+        // The child's rollout was read already, so its end is placed at once and the root's end does
+        // not wait behind another read.
         h.event("SessionEnd", id, 5, extra: ["transcript_path": h.file(childID).path])
-        h.event("SessionEnd", id, 6)
         #expect(h.store.sessions[id] != nil)
-        work.drain()
-        deliveries.drain()
+        h.event("SessionEnd", id, 6)
         #expect(h.store.sessions[id] == nil)
 
         h.event("SessionStart", id, 7)
@@ -1275,9 +1279,12 @@ import Testing
     func pruningAnExpiredWorkerPreservesOnlyNewerReceipts(workerWriteIsNewer: Bool, lockIsHeld: Bool) throws {
         let h = try Harness()
         defer { h.clean() }
+        // Its own spool: the shared one's lock is taken by every other test that prunes or dismisses.
+        let spool = h.home.appendingPathComponent("spool", isDirectory: true)
+        try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
+        h.store.codexSpoolDirectory = spool
         let worker = UUID().uuidString
-        let file = Paths.spool.appendingPathComponent("\(worker).json")
-        defer { try? FileManager.default.removeItem(at: file) }
+        let file = spool.appendingPathComponent("\(worker).json")
         let start = h.time - AgentSession.subagentExpiry
         h.event("SessionStart", "root", 0)
         h.store.ingest(agentEnvelope("SubagentStart", session: "root", agent: "codex", ts: start,
@@ -1286,18 +1293,18 @@ import Testing
         let saved = agentEnvelope("PreToolUse", session: "root", agent: "codex",
                                   ts: workerWriteIsNewer ? h.time : start,
                                   extra: ["agent_id": worker, "tool_name": "Read"])
-        try CodexSpool.save(saved, in: Paths.spool, home: h.home)
-        let lock = try FileHandle(forUpdating: Paths.spool.appendingPathComponent(".codex-root-spool.lock"))
+        try CodexSpool.save(saved, in: spool, home: h.home)
+        let lock = try FileHandle(forUpdating: spool.appendingPathComponent(".codex-root-spool.lock"))
         defer { try? lock.close() }
         if lockIsHeld { try #require(flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) == 0) }
 
         h.store.prune(now: at(h.time + 1), alive: { _ in true })
         #expect(h.tree.isEmpty)
         if lockIsHeld {
-            #expect(CodexSpool.hasPending(in: Paths.spool))
+            #expect(CodexSpool.hasPending(in: spool))
             #expect(FileManager.default.fileExists(atPath: file.path))
             try #require(flock(lock.fileDescriptor, LOCK_UN) == 0)
-            try CodexSpool.recover(in: Paths.spool, home: h.home)
+            try CodexSpool.recover(in: spool, home: h.home)
         }
         if workerWriteIsNewer {
             let record = try #require(CodexSpool.read(file))
@@ -2447,6 +2454,89 @@ import Testing
             // working; in order the row came first and stays until it expires.
             #expect(actual.1 == (ends ? (boundary == "Interrupt" ? .yourTurn : .error) : expected.1), "\(landing)")
         }
+    }
+
+    @Test func aKnownWorkerPathIsReadOnceAndNeverHoldsTheRoot() throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let worker = "20202020-2020-2020-2020-202020202020"
+        try h.rollout(worker, parent: "root", root: "root")
+        let path = h.file(worker).path
+        h.event("SessionStart", "root", 0)
+        work.drain()
+        deliveries.drain()
+
+        h.event("PreToolUse", "root", 1, extra: ["transcript_path": path, "tool_name": "Read", "tool_use_id": "r1",
+                                                 "tool_input": ["file_path": "/one"]])
+        #expect(deadlines.count == 1)
+        work.drain()
+        deliveries.drain()
+        deadlines.drain()
+        #expect(h.tree.map(\.id) == [worker])
+
+        h.event("PreToolUse", "root", 2, extra: ["transcript_path": path, "tool_name": "Read", "tool_use_id": "r2",
+                                                 "tool_input": ["file_path": "/two"]])
+        #expect(deadlines.count == 0)
+        #expect(work.count == 0)
+        #expect(h.tree.first?.agent.tool?.summary == "two")
+        h.event("UserPromptSubmit", "root", 3, extra: ["prompt": "next"])
+        #expect(h.store.sessions["root"]?.lastPrompt == "next")
+        #expect(h.tree.map(\.id) == [worker])
+
+        // Another thread's path is still read before anything is placed.
+        let other = "30303030-3030-3030-3030-303030303030"
+        try h.rollout(other, parent: "root", root: "root")
+        h.event("PreToolUse", "root", 4, extra: ["transcript_path": h.file(other).path, "tool_name": "Read",
+                                                 "tool_use_id": "o1", "tool_input": ["file_path": "/other"]])
+        #expect(deadlines.count == 1)
+        #expect(work.count == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func anEndHeldPastTheGiveUpStillLandsWithALateRead(mainThread: Bool) throws {
+        let work = Jobs(), deliveries = Jobs(), deadlines = Jobs()
+        let h = try Harness(store: SessionStore(metadataWork: work.add, metadataDelivery: deliveries.add,
+                                                scheduleRolloutFallback: deadlines.add))
+        defer { h.clean() }
+        let thread = "01a24dd4-cccc-7e70-9908-b12799ef1a07"
+        if mainThread {
+            try h.rollout(thread, parent: nil)
+        } else {
+            try h.rollout(thread, parent: "root", root: "root")
+        }
+        h.event("SessionStart", "root", 0)
+        h.event("SubagentStart", "root", 1, child: "sibling")
+        work.drain()
+        deliveries.drain()
+
+        h.event("SessionEnd", "root", 2, extra: ["transcript_path": h.file(thread).path])
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        try #require(deadlines.count == 1)
+        deadlines.runFirst()
+        // Given up on: the path alone cannot prove the end is the root's, so nothing ends yet.
+        #expect(h.store.sessions["root"] != nil)
+        #expect(h.tree.map(\.id) == ["sibling"])
+
+        work.drain()
+        deliveries.drain()
+        if mainThread {
+            #expect(h.store.sessions["root"] == nil)
+        } else {
+            #expect(h.store.sessions["root"] != nil)
+            #expect(h.tree.map(\.id) == ["sibling"])
+        }
+    }
+
+    @Test func theDefaultHarnessHoldsRetriesInsteadOfRunningThemLater() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        h.event("SessionStart", "root", 0)
+        h.event("SubagentStart", "root", 1, child: "worker")
+        #expect(h.retries.count == 1)
+        #expect(h.deadlines.count == 0)
     }
 
     @Test(arguments: [false, true])

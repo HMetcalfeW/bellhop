@@ -42,7 +42,7 @@ test_call() {
            -Xlinker -rpath -Xlinker "$clt/Frameworks"
            -Xlinker -rpath -Xlinker "$clt/usr/lib")
   fi
-  printf '%q ' test --disable-sandbox -j 2 --no-parallel "$@" ${flags[@]+"${flags[@]}"}
+  printf '%q ' test --disable-sandbox -j 2 "$@" ${flags[@]+"${flags[@]}"}
   printf '\n'
 }
 
