@@ -133,14 +133,27 @@ private final class ChangingResolver: @unchecked Sendable {
         if case .eligible = aliased.verdict {} else { Issue.record("expected eligible, got \(aliased.verdict)") }
         let stepped = check(cwd: rig.project + "/sub/..")
         #expect(stepped.verdict == .no(.badCwd) && stepped.place.isEmpty)
-        // The phone is shown the folder the screening settled. A resolver whose later answers for
-        // the cwd name another folder shows a second lookup, anywhere between the screening and the
-        // detail, as that folder, and the count shows it directly.
+    }
+
+    @Test func theScreeningLooksTheCwdUpOnceSoNoLaterLookupCanChangeWhatThePhoneIsShown() async throws {
+        // A resolver whose later answers for the cwd name another folder shows a second lookup,
+        // anywhere between the screening and the detail, as that folder, and the count shows it directly.
         let resolver = ChangingResolver(name: "project", thenAnswers: "/elsewhere")
         let watched = try ApprovalRig(check: ApprovalCoordinator.screening(resolve: resolver.resolve))
         let (_, opened) = try await watched.request()
         #expect(opened.detail.place == "project")
         #expect(resolver.lookups == 1)
+    }
+
+    @Test func thePhoneIsShownExactlyThePlaceTheCheckReturned() async throws {
+        // A place no lookup of the cwd could give: the phone shows it only if the coordinator passes
+        // on what the check returned instead of deriving the folder again.
+        let relabelled = try ApprovalRig(check: { request, config, away in
+            let checked = ApprovalCoordinator.systemCheck(request, config, away)
+            return ApprovalCoordinator.Checked(verdict: checked.verdict, place: "screened-folder")
+        })
+        let (_, opened) = try await relabelled.request()
+        #expect(opened.detail.place == "screened-folder")
     }
 
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
