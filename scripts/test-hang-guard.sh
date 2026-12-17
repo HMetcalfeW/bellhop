@@ -132,10 +132,17 @@ cat > "$fakes/exit3" <<'STUB'
 echo "about to fail"
 exit 3
 STUB
-# Silent for three limits, then prints the marker and finishes.
+# Silent, then prints the marker and finishes: after FAKE_SILENCE seconds, or, when FAKE_HOLD names a
+# file, once that file exists. The held form is bounded (60 s) so a guard that never fires ends the
+# run with status 0 instead of hanging this test.
 cat > "$fakes/slow-build" <<'STUB'
 #!/bin/bash
-sleep "$FAKE_SILENCE"
+if [ -n "${FAKE_HOLD:-}" ]; then
+  n=0
+  until [ -e "$FAKE_HOLD" ] || [ $((n += 1)) -gt 600 ]; do /bin/sleep 0.1; done
+else
+  sleep "$FAKE_SILENCE"
+fi
 echo "Test run started."
 STUB
 # Prints a line every 0.2 s for 4 s: a run that keeps making progress.
@@ -179,8 +186,19 @@ check "the output before the hang was relayed" out_has "Test b() started."
 FAKE_SILENCE=3 run 1 --after "Test run started" -- "$fakes/slow-build"
 check "silence before the marker is not a hang" code_is 0
 check "the marker was relayed" out_has "Test run started."
-FAKE_SILENCE=3 run 1 -- "$fakes/slow-build"
+# The command is held until the test has seen the guard report, so how long the guard's ticks take
+# decides nothing: the command cannot end before the guard has counted its silence.
+rm -f "$dir/release"
+BELLHOP_TEST_HANG_SECONDS=1 FAKE_DIR="$dir" FAKE_HOLD="$dir/release" "$GUARD" -- "$fakes/slow-build" >"$dir/out" 2>"$dir/err" </dev/null &
+held_pid=$!
+until grep -q 'FAIL: no output' "$dir/err" 2>/dev/null || ! kill -0 "$held_pid" 2>/dev/null; do sleep 0.1; done
+: > "$dir/release"
+code=0
+wait "$held_pid" || code=$?
+out="$(cat "$dir/out")"
+err="$(cat "$dir/err")"
 check "without --after the same silence is a hang" code_is 124
+check "without --after the hang is reported" err_has "FAIL: no output for 1 s"
 
 # 5. A line every 0.2 s outlasts a 3 s limit.
 run 3 -- "$fakes/steady"
@@ -255,10 +273,24 @@ check "test.sh runs test-task-hook.py through the guard" grep -qF 'guarded_stage
 check "test.sh runs this test in the full run" grep -qE 'stage "hang-guard" guarded_stage bash "\$stages/test-hang-guard.sh"' "$TEST_SH"
 
 # 9. A signal to the guard stops the group the same way. The guard is started with job control so it
-# has its own process group, as a shell job has, and does not inherit an ignored SIGINT. INT-GROUP
-# signals the guard's whole group, as a terminal's Ctrl-C does; the command is in another group.
+# has its own process group, as a shell job has. INT-GROUP signals the guard's whole group, as a
+# terminal's Ctrl-C does; the command is in another group.
+# A shell started in the background (a job of a script, cron) has SIGINT ignored, and job control does
+# not undo that, so the guard would never see it: the INT cases are skipped there and the rest run.
+if [ "$(bash -c 'kill -INT $$; echo ignored' 2>/dev/null)" = ignored ]; then
+  sigint_ignored=1
+  echo "SKIP SIGINT and SIGINT-GROUP cases: SIGINT is ignored in this environment"
+else
+  sigint_ignored=0
+fi
+# shellcheck disable=SC2329  # reached through the loops below
+skip_int() { # SIGNAL NAME: true, after saying so, when SIGINT cannot be delivered
+  [ "$sigint_ignored" -eq 1 ] && [ "$1" = INT ] || return 1
+  echo "SKIP $2"
+}
 for spec in TERM HUP INT INT-GROUP; do
   sig="${spec%%-*}"
+  ! skip_int "$sig" "SIG$spec stops the guard" || continue
   forget fake grandchild
   code=0
   set -m
@@ -493,6 +525,7 @@ check "the run directory is removed after a hang" run_dir_gone
 
 # (c) A signal to the guard: the signal's status, the detached helper gone, the directory removed.
 for sig in TERM HUP INT; do
+  ! skip_int "$sig" "SIG$sig with a detached helper" || continue
   forget detached fake
   rm -f "$dir/tmpdir"
   code=0
@@ -615,6 +648,7 @@ check "a hang with a failing ps stops the command" gone fake
 check "a hang with a failing ps stops its grandchild" gone grandchild
 forget fake grandchild
 for sig in TERM HUP INT; do
+  ! skip_int "$sig" "SIG$sig with a failing ps" || continue
   forget fake grandchild
   code=0
   set -m
@@ -847,6 +881,33 @@ rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
 FAKE_EXIT=3 FAKE_SLEEP_FAIL=1 PATH="$fakes/sleepbin:$PATH" run 60 -- "$fakes/finish-late"
 check "the failing sleep came after the command ended" test "$(cat "$dir/sleeps")" -eq 5
 check "a command that ended before the guard failed keeps its status" code_is 3
+
+# 21. A command that ends by itself and leaves a process in its group behind: the guard stops it, so
+# nothing outlives the run, and the command's status and relayed output are kept. One leftover ends on
+# TERM; the other ignores it and needs KILL.
+cat > "$fakes/straggler" <<'STUB'
+#!/bin/bash
+echo "before the end"
+sleep 300 >/dev/null 2>&1 &
+"$FAKE_DIR/fakes/record" straggler $!
+sh -c 'trap "" TERM; while :; do /bin/sleep 1; done' >/dev/null 2>&1 </dev/null &
+"$FAKE_DIR/fakes/record" stubborn $!
+echo "after the start"
+exit "${FAKE_EXIT:-0}"
+STUB
+chmod +x "$fakes/straggler"
+forget straggler stubborn
+run 5 -- "$fakes/straggler"
+check "a command that leaves helpers behind still exits 0" code_is 0
+check "its output is relayed in full" out_has "after the start"
+check "a helper it left behind is gone when the guard returns" gone straggler
+check "a helper that ignores TERM is gone when the guard returns" gone stubborn
+forget straggler stubborn
+FAKE_EXIT=3 run 5 -- "$fakes/straggler"
+check "a failing command that leaves helpers behind keeps its status" code_is 3
+check "the helper it left behind is gone after a failing end" gone straggler
+check "the helper that ignores TERM is gone after a failing end" gone stubborn
+forget straggler stubborn
 
 [ "$fail" -eq 0 ] && echo "hang-guard tests passed"
 exit "$fail"

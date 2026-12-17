@@ -32,7 +32,8 @@
 # BELLHOP_TEST_HANG_SECONDS (default 300) is how long swift test and each script stage may print nothing
 # before scripts/hang-guard.sh stops it, names the tests that did not finish and exits 124. For swift
 # test, silence is counted from "Test run started", not from the start of the build; for a script
-# stage, from its start.
+# stage, from its start. The hook build is guarded only for signals: silence before its "Build complete"
+# is not counted, on purpose, because a quiet cold build is healthy.
 #
 # With only the Command Line Tools (no Xcode), Swift Testing lives in a private
 # Frameworks dir that SwiftPM doesn't search, and plain `swift test` builds but
@@ -283,7 +284,13 @@ unit_stage() {
   note "swift test ran $count tests (floor $min_tests)"
 }
 
-hook_build_stage() { "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook; }
+# Run through the guard so that a signal reaches the build at once; the marker is the build's last
+# line, so the guard never counts its silence.
+hook_build_stage() {
+  guarded /dev/null --after 'Build complete' -- \
+    "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook || return 1
+  return "$guard_code"
+}
 
 if [ "$what" != hook ]; then
   stage "swift tests" unit_stage

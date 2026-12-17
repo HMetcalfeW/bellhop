@@ -8,7 +8,7 @@ SCRIPT="$PWD/scripts/test.sh"
 # BELLHOP_TEST_* values. Scrub every variable test.sh reads so each case starts from a known state.
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL \
-      FAKE_BUILD_FAILS FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT FAKE_SILENT_STAGE FAKE_STAGE_KILL \
+      FAKE_BUILD_FAILS FAKE_BUILD_SILENT FAKE_BUILD_KILL FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT FAKE_SILENT_STAGE FAKE_STAGE_KILL \
       FAKE_MKFIFO_SIGNAL \
       BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS
 
@@ -21,7 +21,8 @@ mkdir -p "$fakes/stages" "$dir/tmp" "$dir/caller-home"
 # Fake swift: logs its args and homes. `test` prints FAKE_SWIFT_OUTPUT (printf %b, so it can hold
 # glyph bytes), with no trailing newline when FAKE_SWIFT_NO_NEWLINE is set, and exits FAKE_SWIFT_EXIT, after sending test.sh the signal named in
 # FAKE_SWIFT_KILL; `build` fails when FAKE_BUILD_FAILS is set. With FAKE_SWIFT_SILENT set, `test`
-# stays alive and silent after the signal until it is stopped, and records its pid in silent.pid.
+# stays alive and silent after the signal until it is stopped, and records its pid in silent.pid; `build`
+# does the same with FAKE_BUILD_SILENT set, signalling test.sh with FAKE_BUILD_KILL.
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
@@ -38,7 +39,16 @@ case "$1" in
         # exec, so that the pid recorded above is the process that sleeps and no child is left behind.
         [ -z "${FAKE_SWIFT_SILENT:-}" ] || exec /bin/sleep 300
         exit "${FAKE_SWIFT_EXIT:-0}" ;;
-  build) [ -z "${FAKE_BUILD_FAILS:-}" ] ;;
+  build) if [ -n "${FAKE_BUILD_SILENT:-}" ]; then
+           echo $$ > "$FAKE_DIR/silent.pid"
+           target="$PPID"
+           while case "$(ps -o args= -p "$target")" in *hang-guard.sh*) true ;; *) false ;; esac; do
+             target="$(ps -o ppid= -p "$target" | tr -d ' ')"
+           done
+           kill "-$FAKE_BUILD_KILL" "$target"
+           exec /bin/sleep 300
+         fi
+         [ -z "${FAKE_BUILD_FAILS:-}" ] ;;
   *) echo "unexpected swift $*" >&2; exit 9 ;;
 esac
 STUB
@@ -436,6 +446,26 @@ for spec in $silent_specs; do
   check "SIG$sig to test.sh alone is acted on at once, not when the guard gives up on the stage" lacks "no output for"
   check "SIG$sig to test.sh alone runs no stage after the silent one" never_ran test-release.sh
   check "SIG$sig to test.sh alone, in a script stage, leaves no temp file or temp home" leftovers_none
+  if [ -s "$dir/silent.pid" ] && running "$(cat "$dir/silent.pid")"; then kill -KILL "$(cat "$dir/silent.pid")" 2>/dev/null || true; fi
+done
+RUN_WRAP=()
+RUN_ENV=()
+
+# The hook build is guarded too: a signal to test.sh alone while the build is silent stops the build
+# at once, and no hook stage runs. The build never prints "Build complete", so the guard does not
+# count its silence: only the signal can end it.
+for spec in $silent_specs; do
+  sig="${spec%%:*}"
+  want="${spec#*:}"
+  RUN_WRAP=("$PWD/scripts/hang-guard.sh" -- env "TMPDIR=$dir/tmp")
+  RUN_ENV=(BELLHOP_TEST_HANG_SECONDS=20)
+  FAKE_BUILD_SILENT=1 FAKE_BUILD_KILL="$sig" run
+  check "SIG$sig to test.sh alone, with a silent hook build, exits $want" test "$code" -eq "$want"
+  check "SIG$sig to test.sh alone had a hook build to stop" silent_fake_started
+  check "SIG$sig to test.sh alone stops the hook build" silent_fake_gone
+  check "SIG$sig to test.sh alone is acted on at once during the hook build" lacks "no output for"
+  check "SIG$sig to test.sh alone runs no hook stage after the silent build" never_ran test-hook.sh
+  check "SIG$sig to test.sh alone, in the hook build, leaves no temp file or temp home" leftovers_none
   if [ -s "$dir/silent.pid" ] && running "$(cat "$dir/silent.pid")"; then kill -KILL "$(cat "$dir/silent.pid")" 2>/dev/null || true; fi
 done
 RUN_WRAP=()

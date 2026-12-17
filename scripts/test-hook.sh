@@ -1609,15 +1609,22 @@ done
 echo "== await: no app, dead socket, silence"
 stop_fakeapp
 # The hook must not wait when no app socket exists. The only thing it could wait on is its own
-# self-alarm, which is left at its default (310 s) here: a hook that waited would print nothing for
-# longer than the run-level hang guard allows, and the guard stops it in this section. There is no
-# bound on the run's duration, so a slow start is not a failure.
-out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
-set -- $out_ms
-check "no socket: stdout empty, exit 0" test "$2" = "0" -a ! -s "$T/o"
+# self-alarm (310 s for Claude, 130 s for Codex), and a hook that waited ends at that alarm with
+# exit 0 and no output, exactly as a correct one does. So each run is under its own run guard with a
+# 60 s silence limit, well below both alarms: a waiting hook meets the guard first, which exits 124
+# and fails the check. A correct hook ends at once, so the limit is never near and a slow start is not
+# a failure. BELLHOP_AWAIT_ALARM is removed so that nothing can shorten the alarm below the limit.
+# The guard gives its command /dev/null as stdin, so the request is fed inside it.
+# guarded_await SUBCOMMAND: sets GOUT (stdout and stderr merged) and GRC.
+guarded_await() {
+  GOUT="$(env -u BELLHOP_AWAIT_ALARM BELLHOP_APP_PATH="$APP_PATH" PERM="$PERM" BELLHOP_TEST_HANG_SECONDS=60 \
+    scripts/hang-guard.sh -- bash -c 'exec "$@" <<<"$PERM"' _ "$HOOK" "$1" 2>&1)"; GRC=$?
+}
+guarded_await await
+check "no socket: stdout empty, exit 0 (not stopped by the guard)" test "$GRC" -eq 0 -a -z "$GOUT"
 python3 -I -c "import socket;s=socket.socket(socket.AF_UNIX);s.bind('$DSOCK')"  # dead inode, nobody listening
-out="$(BELLHOP_APP_PATH="$APP_PATH" "$HOOK" codex-await <<<"$PERM" 2>&1)"; rc=$?
-check "dead socket file: stdout empty, exit 0" test $rc -eq 0 -a -z "$out"
+guarded_await codex-await
+check "dead socket file: stdout empty, exit 0 (not stopped by the guard)" test "$GRC" -eq 0 -a -z "$GOUT"
 rm -f "$DSOCK"
 
 start_fakeapp

@@ -9,6 +9,8 @@
 # silence counts only once a line containing TEXT has been printed, because a build before the
 # first test has silent steps that are long and healthy. A starved run keeps finishing tests and
 # so keeps printing; a hung one prints nothing, which is why this measures silence and not total time.
+# Silence before the marker is never counted, on purpose: a hang in that phase (a build) is not
+# stopped by the guard, which still ends the command on a signal.
 #
 # --events FILE names a file the command writes Swift Testing's JSON event records to. It counts as
 # output (its growth is progress), TEXT is looked for in it too, and so is Swift Testing's run-started
@@ -26,6 +28,9 @@
 # because COMMAND is in another process group, so a terminal's Ctrl-C reaches only the guard. The
 # descendants matter: swiftpm-testing-helper makes its own process group, so a group kill alone
 # leaves it running. Usage errors exit 2.
+#
+# When COMMAND ends by itself, what is left of its process group (a helper it backgrounded) is stopped
+# too, TERM then KILL. Its own stages have ended by then, so the relayed output is already complete.
 #
 # However the guard ends, a command still running is stopped first, so a failure inside the guard
 # (a `sleep` or `ps` that cannot fork, a diagnostic that cannot be written) never leaves it behind.
@@ -68,6 +73,7 @@ fi
 # read it after the sweep has started.
 log="$(mktemp "${TMPDIR:-/tmp}/bellhop-hang-guard.XXXXXXXX")"
 leader=""
+group=""
 run_dir=""
 
 # Names whose "started" lines outnumber their "passed after" / "failed after" lines. Names are
@@ -231,6 +237,21 @@ stop_group() {
   done
 }
 
+# The command's process group after the command has ended: the leader is reaped, so only the group
+# can still name what it left behind. A group id is not reused while a member lives. The pipeline's own
+# stages (the command, tee) have ended before the leader is reaped, so none of them is cut short.
+# shellcheck disable=SC2329  # reached through the EXIT trap
+stop_leftovers() {
+  local sig pass
+  for sig in TERM KILL; do
+    for pass in $(seq 25); do
+      kill -0 -- "-$group" 2>/dev/null || return 0
+      kill -"$sig" -- "-$group" 2>/dev/null || true
+      sleep 0.1 || true
+    done
+  done
+}
+
 output_size() {
   local total
   total="$(wc -c <"$log" | tr -d ' ')"
@@ -317,6 +338,7 @@ cleanup() {
       [ "$ended" -eq 127 ] || status=$ended
     fi
   fi
+  [ -z "$group" ] || stop_leftovers
   if [ -n "$run_dir" ]; then
     sweep_run_dir
     rm -rf "$run_dir"
@@ -338,8 +360,11 @@ run_dir="$(mktemp -d /tmp/bellhop-run.XXXXXX)"
 
 # Job control gives the background job its own process group, whose id is its pid.
 set -m
+# The command inherits the caller's whole environment on purpose: it and its stages need the caller's
+# PATH, HOME, the temp homes and the test variables. Only TMPDIR is replaced.
 { TMPDIR="$run_dir/" "$@" 2>&1 | tee "$log"; } </dev/null &
 leader=$!
+group=$leader
 set +m
 
 for sig in HUP:129 INT:130 TERM:143; do
