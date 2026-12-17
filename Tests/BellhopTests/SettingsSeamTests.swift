@@ -205,7 +205,8 @@ private let sampleActions: [SettingsAction] = [
         init(enabled: Bool = true) {
             _ = TestEnv.support
             let controller = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                              history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                              history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                              taskUsage: tempTaskUsage())
             controller.runHooks = { _, _ in }
             controller.general = fakeGeneralControls()
             self.controller = controller
