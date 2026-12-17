@@ -1495,13 +1495,35 @@ struct ApprovalPathTests {
     }
 
     @Test("a link inside node_modules that leads to another node_modules, then a wildcard name, is refused", arguments: [
-        "node_modules/link/*/tool", "node_modules/link/**/x", "node_modules/link/**/*.js", "node_modules/link/.*/x",
+        "node_modules/link/*/tool", "node_modules/link/**/x", "node_modules/link/**/*.js", "node_modules/link/?/x",
         "node_modules/link/{a,b}/x", "node_modules/link/@(.bin)/x", "./node_modules/link/*/tool", "Node_Modules/link/*/tool",
     ])
     func nodeModulesLinkToNodeModules(_ glob: String) {
         let links = ["\(project)/node_modules/link": "\(project)/vendor/node_modules"]
         #expect(evaluate(request("Glob", ["pattern": glob]), links: links) == .no(.protectedPath), "\(glob)")
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob]), links: links) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a literal node_modules prefix that resolves to itself, then a plain wildcard name, stays eligible")
+    func writtenNodeModulesPrefixStaysEligible() {
+        for (glob, path) in [("node_modules/*.js", ""), ("node_modules/*.js", "sub"), ("packages/node_modules/*.js", "")] {
+            var globInput: [String: Any] = ["pattern": glob]
+            var grepInput: [String: Any] = ["pattern": "x", "glob": glob]
+            if !path.isEmpty { globInput["path"] = path; grepInput["path"] = path }
+            #expect(isEligible(evaluate(request("Glob", globInput))), "\(path) \(glob)")
+            #expect(isEligible(evaluate(request("Grep", grepInput))), "\(path) \(glob)")
+        }
+    }
+
+    @Test("a link in node_modules back to its own folder, searched from inside it, is refused below a wildcard")
+    func nodeModulesSelfLink() {
+        let links = ["\(project)/node_modules/self": "\(project)/node_modules"]
+        for tool in ["Glob", "Grep"] {
+            var input: [String: Any] = tool == "Glob" ? ["pattern": "self/*/tool"]
+                : ["pattern": "x", "glob": "self/*/tool"]
+            input["path"] = "node_modules"
+            #expect(evaluate(request(tool, input), links: links) == .no(.protectedPath), Comment(rawValue: tool))
+        }
     }
 
     @Test("a link inside node_modules to an ordinary folder, a pnpm-style package link, and scoped types stay eligible")
@@ -1531,12 +1553,23 @@ struct ApprovalPathTests {
         try fm.createSymbolicLink(atPath: proj.appendingPathComponent("node_modules/pkg").path,
                                   withDestinationPath: proj.appendingPathComponent("vendor/pkg").path)
         let fakeHome = base.appendingPathComponent("home").path
-        func glob(_ pattern: String) -> Eligibility {
-            ApprovalPolicy.evaluate(request: request("Glob", ["pattern": pattern], cwd: proj.path), config: config(),
-                                    away: true, home: fakeHome)
+        try fm.createSymbolicLink(atPath: proj.appendingPathComponent("node_modules/self").path,
+                                  withDestinationPath: proj.appendingPathComponent("node_modules").path)
+        func glob(_ pattern: String, in path: String? = nil) -> Eligibility {
+            var input: [String: Any] = ["pattern": pattern]
+            if let path { input["path"] = path }
+            return ApprovalPolicy.evaluate(request: request("Glob", input, cwd: proj.path), config: config(),
+                                           away: true, home: fakeHome)
+        }
+        func grep(_ pattern: String) -> Eligibility {
+            ApprovalPolicy.evaluate(request: request("Grep", ["pattern": "x", "glob": pattern], cwd: proj.path),
+                                    config: config(), away: true, home: fakeHome)
         }
         #expect(glob("node_modules/link/*/tool") == .no(.protectedPath))
         #expect(glob("node_modules/link/**/x") == .no(.protectedPath))
+        #expect(grep("node_modules/link/*/tool") == .no(.protectedPath))
+        #expect(isEligible(grep("node_modules/pkg/**/*.js")))
+        #expect(glob("self/*/tool", in: "node_modules") == .no(.protectedPath))
         #expect(isEligible(glob("node_modules/pkg/**/*.js")))
         #expect(isEligible(glob("node_modules/link/pkg/index.js")))
     }

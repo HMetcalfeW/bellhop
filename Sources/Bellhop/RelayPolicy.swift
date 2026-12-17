@@ -936,8 +936,9 @@ struct ToolTarget {
     /// resolved (a link inside the project can point at one) and then picks names by pattern: the
     /// pattern could name `.bin`. A prefix that cannot be settled is refused. A `node_modules` written
     /// in the prefix is left to the pattern rules, unless the prefix resolves to the end of another
-    /// `node_modules`, and only the prefix before the first wildcard
-    /// name is resolved: a link met after it is not followed.
+    /// `node_modules`. Only the prefix before the first wildcard name is resolved: a link met after
+    /// it is not followed, and neither is a wildcard inside the link's own name (`node_modules/link*/.bin/x`),
+    /// which relies on the search engines not following links while they match.
     private static func prefixLeadsIntoNodeModules(_ glob: String, grep: Bool, base: String,
                                                    _ paths: ProjectPaths) -> Bool {
         guard let prefixes = ProtectedPaths.wildcardPrefixes(glob) else { return true }
