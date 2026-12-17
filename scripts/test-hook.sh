@@ -562,6 +562,79 @@ def reply_text(msg_id, raw):
 def reply_error(msg_id, message):
     print(json.dumps({"id": msg_id, "error": {"code": -32602, "message": message}}), flush=True)
 
+# `config/batchWrite` for ordinary keys, as the real app-server answers it (codex-cli 0.177.4): a refusal
+# is a JSON-RPC error whose `data.config_write_error_code` names the reason, and its message can quote the
+# file, so every message here starts with SECRET- and the hook must never print one. A "batchwrite.mode"
+# file in FAKE_HS picks the answer: a code name (any `config...` code or userLayerNotFound), "plainerror"
+# (an error with no code), "overridden" (okOverridden), "badstatus", "change" (the config changes after
+# config/read, so the version the hook holds is stale), "hang" or "exit". The version Codex holds is the
+# user layer's in config-read.json until a write succeeds, and then the one that write returned.
+STATE = {"version": None, "writes": 0}
+WRITE_CODES = ("configVersionConflict", "configValidationError", "configRequirementReadonly", "configLayerReadonly",
+               "configPathNotFound", "configSchemaUnknownKey", "userLayerNotFound")
+
+def user_version():
+    if STATE["version"] is not None:
+        return STATE["version"]
+    try:
+        for layer in json.loads(hs_text("config-read.json")).get("layers") or []:
+            if layer["name"]["type"] == "user":
+                return layer.get("version")
+    except (TypeError, ValueError, KeyError):
+        pass
+    return None
+
+def reply_write_error(msg_id, code):
+    print(json.dumps({"id": msg_id, "error": {"code": -32600, "data": {"config_write_error_code": code},
+                                              "message": "SECRET-FAKE-ERROR " + code + " quoting the file"}}), flush=True)
+
+def ordinary_write(msg):
+    p = msg["params"]
+    problems = []
+    if "filePath" in p:
+        problems.append("config/batchWrite with a filePath")
+    if not isinstance(p.get("expectedVersion"), str):
+        problems.append("config/batchWrite without an expectedVersion")
+    if not isinstance(p.get("reloadUserConfig"), bool):
+        problems.append("config/batchWrite without a boolean reloadUserConfig")
+    if not isinstance(p.get("edits"), list) or not p["edits"]:
+        problems.append("config/batchWrite without edits")
+    for e in p.get("edits") or []:
+        if set(e) != {"keyPath", "mergeStrategy", "value"} or e["mergeStrategy"] != "replace":
+            problems.append("config/batchWrite with a malformed edit")
+    if problems:
+        for why in problems:
+            bad(why)
+        reply_write_error(msg["id"], "configLayerReadonly" if "filePath" in p else "configValidationError")
+        return
+    m = hs_mode("batchwrite")
+    if m == "hang":
+        open(os.environ["FAKE_APPPID"], "w").write(str(os.getpid()))
+        time.sleep(300)
+    if m == "exit":
+        sys.exit(0)
+    if m == "plainerror":
+        reply_error(msg["id"], "SECRET-FAKE-ERROR no code")
+        return
+    if m in WRITE_CODES or m == "configFromTheFuture":
+        reply_write_error(msg["id"], m)
+        return
+    if p["expectedVersion"] != user_version():
+        reply_write_error(msg["id"], "configVersionConflict")
+        return
+    STATE["writes"] += 1
+    STATE["version"] = "sha256:written-%d" % STATE["writes"]
+    res = {"status": "ok", "version": STATE["version"], "filePath": os.path.join(home, "config.toml"),
+           "overriddenMetadata": None}
+    if m == "overridden":
+        res["status"] = "okOverridden"
+        res["overriddenMetadata"] = {"effectiveValue": "project-model", "message": "SECRET-FAKE-OVERRIDE-MESSAGE",
+                                     "overridingLayer": {"name": {"type": "project", "dotCodexFolder": "/Users/you/work/site/.codex"},
+                                                         "version": "sha256:proj0001"}}
+    if m == "badstatus":
+        res["status"] = "weird"
+    print(json.dumps({"id": msg["id"], "result": res}), flush=True)
+
 for line in sys.stdin:
     msg = json.loads(line)
     method, params = msg.get("method"), msg.get("params")
@@ -586,6 +659,10 @@ for line in sys.stdin:
     if KNOWN[method] is not None and not set(params or {}) <= KNOWN[method]:
         bad("%s: unknown parameter(s) %s" % (method, sorted(set(params) - KNOWN[method])))
         reply_error(msg["id"], "SECRET-FAKE-ERROR parameters")
+        continue
+    if method == "config/batchWrite" and any(not str(e.get("keyPath", "")).startswith("hooks.state")
+                                             for e in (params or {}).get("edits") or []):
+        ordinary_write(msg)
         continue
     if method in ("config/read", "permissionProfile/list", "configRequirements/read"):
         name = {"config/read": "config", "permissionProfile/list": "profiles", "configRequirements/read": "requirements"}[method]
@@ -614,6 +691,8 @@ for line in sys.stdin:
         else:
             raw = hs_text("requirements.json") or '{"requirements": null}'
         reply_text(msg["id"], raw)
+        if method == "config/read" and hs_mode("batchwrite") == "change":
+            STATE["version"] = "sha256:changed-elsewhere"
         continue
     if method == "model/list":
         m = mode("FAKE_APP_MODE")
@@ -1059,7 +1138,7 @@ for badjson in '{"model":' '{"a":1,}' '[]' $'\v' 'x'; do
   runhc read claude
   hfail "harness-config/claude: user file '$badjson' is not an object of valid JSON" 3
 done
-for blank in '' ' ' $'\n' $' \t\r\n '; do
+for blank in '' ' ' $'\n' $' \t\r\n ' $'\xEF\xBB\xBF' $'\xEF\xBB\xBF \n\t\r'; do
   printf '%s' "$blank" > "$HCSET"
   runhc read claude
   blankname="bytes $(printf '%s' "$blank" | od -An -tx1 | tr -s ' ' | sed 's/^ //')"
@@ -1270,6 +1349,584 @@ HC_CODEX="$T/hc-bad-codex" runhc read codex
 hfail "harness-config/codex: a Codex that cannot be started, with its home there" 5
 check "harness-config/codex: a Codex that cannot be started is named as such" grep -q 'could not start codex app-server' "$T/hc.err"
 rm -f "$T/hc-bad-codex"
+
+echo "== harness-config write: Claude's settings.json as text, Codex's config through config/batchWrite, and every way they fail"
+# Fresh homes. The Claude home is BELLHOP_HOME, and the Codex fake keeps its version in $HS/config-read.json
+# until a write succeeds. Every secret starts with SECRET-, so the search at the end covers these runs too.
+rm -rf "${HCH:?}" "${HCX:?}" "${HP:?}"
+mkdir -p "$HCH/.claude" "$HCX" "$HP/.claude"
+HPR="$(cd "$HP" && pwd -P)"
+hsfixtures
+# mkreq HARNESS ID OP VERSION [VALUE-JSON [INSTANCE [CWD]]]: a write request, as the app builds it.
+mkreq() { python3 -I -c 'import json,sys
+a = sys.argv[1:] + [""] * 7
+d = {"v": 1, "harness": a[0], "id": a[1], "op": a[2], "version": a[3]}
+if a[4]: d["value"] = json.loads(a[4])
+if a[5]: d["instance"] = a[5]
+if a[6]: d["cwd"] = a[6]
+print(json.dumps(d))' "$@"; }
+cver() { printf 'sha256:%s' "$(shasum -a 256 "$1" | cut -d' ' -f1)"; }
+wjq() { python3 -I -c "import json;d=json.load(open('$T/hc.out'));assert $1"; }
+# wres NAME EXIT ASSERT: the run's exit, one JSON line on stdout, and the claim about the result.
+wres() {
+  check "$1: exit $2, one JSON object on stdout" bash -c "[ $rc -eq $2 ] && [ \"\$(wc -l < '$T/hc.out' | tr -d ' ')\" = 1 ]"
+  check "$1: the result" wjq "$3"
+}
+# expect_edit BEFORE AFTER OLD NEW: AFTER is BEFORE with OLD replaced by NEW once, and nothing else changed.
+expect_edit() { python3 -I -c 'import sys
+b = open(sys.argv[1], "rb").read(); a = open(sys.argv[2], "rb").read(); o = sys.argv[3].encode()
+assert o in b and b.replace(o, sys.argv[4].encode(), 1) == a' "$@"; }
+# Counts matches of a glob, 0 when it matches nothing: the pattern stays literal then, so test each hit exists.
+nglob() { local n=0 f; for f in "$@"; do [ -e "$f" ] || [ -L "$f" ] && n=$((n + 1)); done; echo "$n"; }
+nbackups() { nglob "$1/$2".bellhop-backup-*; }
+mode_of() { stat -f %Lp "$1"; }
+CL="$HCH/.claude"
+
+# --- Claude: a file with unknown keys, secrets, and numbers Foundation cannot hold
+cat > "$HCSET" <<'JSON'
+{
+  "model": "opus",
+  "permissions": {
+    "allow": ["Read(./x)"]
+  },
+  "env": {
+    "ANTHROPIC_API_KEY": "SECRET-W-CLAUDE-ENV-KEY",
+    "OTHER_TOKEN": "SECRET-W-CLAUDE-ENV-TOKEN"
+  },
+  "modelSettings": {
+    "claude-opus-4": {"effortLevel": "high"},
+    "claude-sonnet-4": {"note": 1}
+  },
+  "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "curl https://SECRET-W-CLAUDE-HOOK.example"}]}]},
+  "unrelated": 1e400,
+  "big": 12345678901234567890
+}
+JSON
+chmod 640 "$HCSET"
+cp "$HCSET" "$T/hw-c0.json"
+
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"sonnet"}')"
+wres "harness-config/write claude: set the model" 0 "d=={'v':1,'status':'ok','file':'settings.json','version':'$(cver "$HCSET")'}"
+check "harness-config/write claude: stderr is empty and Codex was never started" bash -c "[ ! -s '$T/hc.err' ] && [ ! -e '$T/fake-calls.log' ]"
+check "harness-config/write claude: only the model's value changed, every other byte is as it was" expect_edit "$T/hw-c0.json" "$HCSET" '"model": "opus"' '"model": "sonnet"'
+check "harness-config/write claude: 1e400 and the 20-digit integer survive byte for byte" bash -c "grep -q '\"unrelated\": 1e400,' '$HCSET' && grep -q '\"big\": 12345678901234567890' '$HCSET'"
+check "harness-config/write claude: the file keeps its mode" test "$(mode_of "$HCSET")" = 640
+check "harness-config/write claude: one backup, holding the bytes before" bash -c "[ \"\$(ls '$CL' | grep -c '^settings.json.bellhop-backup-')\" = 1 ] && cmp -s '$T/hw-c0.json' '$CL'/settings.json.bellhop-backup-*"
+check "harness-config/write claude: the first write kept the original, with the file's mode" bash -c "cmp -s '$T/hw-c0.json' '$CL/settings.json.bellhop-original' && [ \"\$(stat -f %Lp '$CL/settings.json.bellhop-original')\" = 640 ]"
+check "harness-config/write claude: no temporary file is left behind" test "$(nglob "$CL"/*bellhop-tmp* "$CL"/.*bellhop-tmp*)" = 0
+
+cp "$HCSET" "$T/hw-c1.json"
+runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"xhigh"}' claude-opus-4)"
+wres "harness-config/write claude: effort for a model already under modelSettings" 0 "d['status']=='ok' and d['file']=='settings.json'"
+check "harness-config/write claude: effort: only that value changed" expect_edit "$T/hw-c1.json" "$HCSET" '"effortLevel": "high"' '"effortLevel": "xhigh"'
+
+cp "$HCSET" "$T/hw-c2.json"
+runhc write "$(mkreq claude claude.fast set "$(cver "$HCSET")" '{"bool":true}')"
+wres "harness-config/write claude: a switch on inserts one member at the end" 0 "d['status']=='ok'"
+check "harness-config/write claude: the member is added after the last one, in the file's own style" expect_edit "$T/hw-c2.json" "$HCSET" '"big": 12345678901234567890' '"big": 12345678901234567890,
+  "fastMode": true'
+runhc write "$(mkreq claude claude.fast unset "$(cver "$HCSET")")"
+wres "harness-config/write claude: the switch off removes the member" 0 "d['status']=='ok'"
+check "harness-config/write claude: the file is exactly what it was before the switch went on" cmp -s "$T/hw-c2.json" "$HCSET"
+check "harness-config/write claude: four writes leave three stamped backups and the first-write original, unchanged" bash -c "[ \"\$(ls '$CL' | grep -c '^settings.json.bellhop-backup-')\" = 3 ] && cmp -s '$T/hw-c0.json' '$CL/settings.json.bellhop-original'"
+
+cp "$HCSET" "$T/hw-c3.json"
+runhc write "$(mkreq claude claude.subagentModel set "$(cver "$HCSET")" '{"string":"opus"}')"
+wres "harness-config/write claude: the subagent model is the one env member that can be written" 0 "d['status']=='ok'"
+check "harness-config/write claude: env: one member added, the secrets beside it untouched" expect_edit "$T/hw-c3.json" "$HCSET" '"OTHER_TOKEN": "SECRET-W-CLAUDE-ENV-TOKEN"' '"OTHER_TOKEN": "SECRET-W-CLAUDE-ENV-TOKEN",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "opus"'
+
+# Already so: nothing is written and no backup is made.
+cp "$HCSET" "$T/hw-c4.json"; BEFORE_BACKUPS="$(nbackups "$CL" settings.json)"; BEFORE_LIST="$(ls "$CL" | paste -sd' ' -)"
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"sonnet"}')"
+wres "harness-config/write claude: a value already set is ok, with the file's version" 0 "d=={'v':1,'status':'ok','file':'settings.json','version':'$(cver "$HCSET")'}"
+runhc write "$(mkreq claude claude.fast unset "$(cver "$HCSET")")"
+wres "harness-config/write claude: removing a key that is not there is ok" 0 "d['status']=='ok' and d['version']=='$(cver "$HCSET")'"
+check "harness-config/write claude: already so: the file is untouched and nothing was backed up" bash -c "cmp -s '$T/hw-c4.json' '$HCSET' && [ \"\$(ls '$CL' | paste -sd' ' -)\" = '$BEFORE_LIST' ]"
+
+# A file the user's own project layers also set: written, and the result says who still wins.
+mkdir -p "$HP/.claude"
+printf '{"model":"haiku"}\n' > "$HP/.claude/settings.local.json"
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"opus"}' '' "$HP")"
+wres "harness-config/write claude: a higher layer still wins: written, and reported as overridden" 0 "d['status']=='overridden' and d['overriddenBy']=='local' and d['effective']=={'string':'haiku'} and d['file']=='settings.json' and d['version']=='$(cver "$HCSET")'"
+check "harness-config/write claude: overridden: the user's file did change" bash -c "grep -q '\"model\": \"opus\"' '$HCSET'"
+rm -f "$HP/.claude/settings.local.json"
+
+# A project's modelSettings member is not the user's: the user's file never gets it.
+printf '{"modelSettings":{"proj-only-model":{"effortLevel":"low"}}}\n' > "$HP/.claude/settings.json"
+cp "$HCSET" "$T/hw-c5.json"; BEFORE_LIST="$(ls "$CL" | paste -sd' ' -)"
+runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"high"}' proj-only-model "$HP")"
+wres "harness-config/write claude: a member that only a project file has is refused" 1 "d=={'v':1,'status':'refused','reason':'badInstance'}"
+check "harness-config/write claude: a project-only member: the user's file and its folder are untouched" bash -c "cmp -s '$T/hw-c5.json' '$HCSET' && [ \"\$(ls '$CL' | paste -sd' ' -)\" = '$BEFORE_LIST' ]"
+runhc write "$(mkreq claude claude.effort set "$(cver "$HCSET")" '{"string":"high"}' claude-opus-4 "$HP")"
+wres "harness-config/write claude: a member the user's file has is written even with the project's layers in view" 0 "d['status']=='ok'"
+runhc read claude --cwd "$HP"
+check "harness-config/read claude: a member the user's file holds says so, a project-only one says it does not, and a row with no member says nothing" hjq "R[('claude.effort','claude-opus-4')]['inUserFile'] is True and R[('claude.effort','proj-only-model')]['inUserFile'] is False and 'inUserFile' not in R[('claude.model',None)]"
+rm -f "$HP/.claude/settings.json"
+
+# A member the readings would have to clean is not the member: the user's file never gets a second one beside it.
+DH="$T/hw-dirty-home"; mkdir -p "$DH/.claude"
+printf '{\n  "modelSettings": {\n    "claude-opus-4\\u0007": {"effortLevel": "high"}\n  }\n}\n' > "$DH/.claude/settings.json"
+cp "$DH/.claude/settings.json" "$T/hw-d0.json"
+HCH="$DH" runhc write "$(mkreq claude claude.effort set "$(cver "$DH/.claude/settings.json")" '{"string":"low"}' claude-opus-4)"
+wres "harness-config/write claude: a model ID that only matches once a control character is cleaned away is refused" 1 "d=={'v':1,'status':'refused','reason':'badInstance'}"
+check "harness-config/write claude: that member: byte-identical, no sibling made, no backup" bash -c "cmp -s '$T/hw-d0.json' '$DH/.claude/settings.json' && [ \"\$(ls -A '$DH/.claude')\" = settings.json ]"
+printf '{\n  "modelSettings": {\n    "claude-opus-\\u0034": {"autoCompactWindow": 100000}\n  }\n}\n' > "$DH/.claude/settings.json"
+cp "$DH/.claude/settings.json" "$T/hw-d1.json"
+HCH="$DH" runhc write "$(mkreq claude claude.effort set "$(cver "$DH/.claude/settings.json")" '{"string":"low"}' claude-opus-4)"
+wres "harness-config/write claude: a member written with an escape is the same member" 0 "d['status']=='ok'"
+check "harness-config/write claude: the escaped member took the setting, and no second member was made" expect_edit "$T/hw-d1.json" "$DH/.claude/settings.json" '"autoCompactWindow": 100000' '"autoCompactWindow": 100000, "effortLevel": "low"'
+rm -rf "$DH"
+
+# A member whose key appears twice reads but cannot be addressed: the editor refuses such a file, so the read
+# says the user's file does not hold it and the write is refused before it touches anything.
+RH="$T/hw-repeat-home"; mkdir -p "$RH/.claude"
+printf '{\n  "modelSettings": {\n    "claude-a": {"effortLevel": "low"},\n    "claude-a": {"effortLevel": "high"}\n  }\n}\n' > "$RH/.claude/settings.json"
+cp "$RH/.claude/settings.json" "$T/hw-r0.json"
+HCH="$RH" runhc read claude
+check "harness-config/read claude: a member whose key appears twice is not held by the user's file" hjq "R[('claude.effort','claude-a')]['inUserFile'] is False"
+HCH="$RH" runhc write "$(mkreq claude claude.effort set "$(cver "$RH/.claude/settings.json")" '{"string":"xhigh"}' claude-a)"
+wres "harness-config/write claude: a member whose key appears twice is refused" 1 "d=={'v':1,'status':'refused','reason':'badInstance'}"
+check "harness-config/write claude: that member: byte-identical, no backup, no original" bash -c "cmp -s '$T/hw-r0.json' '$RH/.claude/settings.json' && [ \"\$(ls -A '$RH/.claude')\" = settings.json ]"
+rm -rf "$RH"
+
+# Symlinked settings: written through the link, backed up beside the real file.
+SLH="$T/hw-link-home"; SLR="$T/hw-link-real"
+mkdir -p "$SLH/.claude" "$SLR"; printf '{\n  "model": "opus"\n}\n' > "$SLR/settings.json"; ln -s "$SLR/settings.json" "$SLH/.claude/settings.json"
+HCH="$SLH" runhc write "$(mkreq claude claude.model set "$(cver "$SLR/settings.json")" '{"string":"haiku"}')"
+wres "harness-config/write claude: a symlinked settings.json" 0 "d['status']=='ok'"
+check "harness-config/write claude: the link is still a link and the file it points at changed" bash -c "[ -L '$SLH/.claude/settings.json' ] && grep -q haiku '$SLR/settings.json'"
+check "harness-config/write claude: the backup and the original are beside the real file, not the link" bash -c "[ \"\$(ls '$SLR' | grep -c bellhop-backup-)\" = 1 ] && [ -e '$SLR/settings.json.bellhop-original' ] && [ -z \"\$(ls '$SLH/.claude' | grep bellhop)\" ]"
+rm -rf "$SLH" "$SLR"
+
+# A file that does not exist yet: created 0600 with its folder, no backup, no original.
+NEWH="$T/hw-new-home"
+HCH="$NEWH" runhc write "$(mkreq claude claude.model set '' '{"string":"sonnet"}')"
+wres "harness-config/write claude: no settings.json yet" 0 "d['status']=='ok' and d['file']=='settings.json' and d['version']=='$(cver "$NEWH/.claude/settings.json")'"
+check "harness-config/write claude: a new file is created with its folder, mode 600, holding just the setting" bash -c "[ \"\$(stat -f %Lp '$NEWH/.claude/settings.json')\" = 600 ] && python3 -I -c \"import json;assert json.load(open('$NEWH/.claude/settings.json'))=={'model':'sonnet'}\""
+check "harness-config/write claude: a new file has nothing to keep or back up" test "$(ls -A "$NEWH/.claude")" = "settings.json"
+rm -rf "$NEWH"; mkdir -p "$NEWH"
+HCH="$NEWH" runhc write "$(mkreq claude claude.fast unset '')"
+wres "harness-config/write claude: a removal from a file that is not there is ok, with no version" 0 "d=={'v':1,'status':'ok','file':'settings.json','version':''}"
+check "harness-config/write claude: no file and no folder: a removal still creates neither" test ! -e "$NEWH/.claude"
+rm -rf "$NEWH"
+
+# --- Claude: the guard's refusals, each with the file left as it was
+cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
+untouched() { bash -c "cmp -s '$T/hw-g.json' '$HCSET' && [ \"\$(ls '$CL' | paste -sd' ' -)\" = '$GLIST' ]"; }
+gv="$(cver "$HCSET")"
+grefuse() { # grefuse NAME ARGS...: a request the guard refuses; $EXPECT is the whole result
+  local name="$1"; shift
+  runhc write "$(mkreq claude "$@")"
+  wres "harness-config/write claude refuses: $name" 1 "d==$EXPECT"
+  check "harness-config/write claude refuses: $name: the file and its folder are untouched" untouched
+}
+EXPECT="{'v':1,'status':'refused','reason':'unknownSetting'}"; grefuse "an id that is not a row" claude.nope set "$gv" '{"string":"x"}'
+EXPECT="{'v':1,'status':'refused','reason':'unknownSetting'}"; grefuse "a codex row sent to claude" codex.model set "$gv" '{"string":"x"}'
+EXPECT="{'v':1,'status':'refused','reason':'notWritable'}"; grefuse "the permission mode: a view row" claude.mode set "$gv" '{"string":"plan"}'
+EXPECT="{'v':1,'status':'refused','reason':'notWritable'}"; grefuse "bypassPermissions" claude.mode set "$gv" '{"string":"bypassPermissions"}'
+EXPECT="{'v':1,'status':'refused','reason':'notWritable'}"; grefuse "dontAsk" claude.mode set "$gv" '{"string":"dontAsk"}'
+EXPECT="{'v':1,'status':'refused','reason':'notWritable'}"; grefuse "an env row that is not the subagent model" claude.endpoint set "$gv" '{"string":"https://x.example"}'
+EXPECT="{'v':1,'status':'refused','reason':'notWritable'}"; grefuse "the hooks row" claude.hooks set "$gv" '{"count":0}'
+EXPECT="{'v':1,'status':'refused','reason':'badOperation'}"; grefuse "an operation the row does not have" claude.model add "$gv" '{"string":"opus"}'
+EXPECT="{'v':1,'status':'refused','reason':'badOperation'}"; grefuse "a set with no value" claude.model set "$gv"
+EXPECT="{'v':1,'status':'invalid','reason':'staleOption'}"; grefuse "a switch's side that is not offered" claude.fast set "$gv" '{"bool":false}'
+EXPECT="{'v':1,'status':'refused','reason':'badInstance'}"; grefuse "a per-model row with no model" claude.effort set "$gv" '{"string":"high"}'
+EXPECT="{'v':1,'status':'refused','reason':'badInstance'}"; grefuse "a model that is not under modelSettings" claude.effort set "$gv" '{"string":"high"}' claude-zzz
+EXPECT="{'v':1,'status':'refused','reason':'badInstance'}"; grefuse "a member that is a path" claude.effort set "$gv" '{"string":"high"}' '../x'
+EXPECT="{'v':1,'status':'refused','reason':'badInstance'}"; grefuse "a member with a quote and a dot" claude.effort set "$gv" '{"string":"high"}' 'a.b"c'
+EXPECT="{'v':1,'status':'refused','reason':'badInstance'}"; grefuse "a member on a row that has none" claude.model set "$gv" '{"string":"opus"}' claude-opus-4
+EXPECT="{'v':1,'status':'invalid','reason':'staleOption'}"; grefuse "a model that is not among the choices" claude.model set "$gv" '{"string":"not a model"}'
+EXPECT="{'v':1,'status':'invalid','reason':'staleOption'}"; grefuse "a model ID holding a newline and a quote" claude.model set "$gv" '{"string":"a\"\nb"}'
+EXPECT="{'v':1,'status':'invalid','reason':'staleOption'}"; grefuse "a value that is not a string" claude.model set "$gv" '{"list":["x"]}'
+EXPECT="{'v':1,'status':'invalid','reason':'staleOption'}"; grefuse "an effort that is not offered" claude.effort set "$gv" '{"string":"max"}' claude-opus-4
+EXPECT="{'v':1,'status':'invalid','reason':'staleOption'}"; grefuse "a 4,000 character model value" claude.model set "$gv" "{\"string\":\"$(head -c 4000 /dev/zero | tr '\0' a)\"}"
+check "harness-config/write claude: no refusal started Codex" test ! -e "$T/fake-calls.log"
+
+# Requests that do not decode, and the wrong number of arguments.
+MALFORMED=('not json' '[]' '"x"' '{}' '{"v":2,"harness":"claude","id":"claude.model","op":"set","version":"x","value":{"string":"opus"}}'
+  '{"v":1,"harness":"claude","id":"claude.model","op":"set","value":{"string":"opus"}}'
+  '{"v":1,"harness":"claude","id":"claude.model","op":"set","version":"x","value":{"string":"opus"},"path":"model"}'
+  '{"v":1,"harness":"claude","id":"claude.model","op":"set","version":"x","value":{"string":"opus"},"filePath":"/tmp/x"}'
+  '{"v":1,"harness":"claude","id":"claude.model","op":"set","version":"x","value":{"int":true}}'
+  '{"v":1,"harness":"claude","id":"claude.model","op":"set","version":7}'
+  '{"v":1,"harness":"gemini","id":"claude.model","op":"set","version":"x"}')
+MALFORMED+=("{\"v\":1,\"harness\":\"claude\",\"id\":\"claude.model\",\"op\":\"set\",\"version\":\"$(head -c 17000 /dev/zero | tr '\0' a)\"}")
+for i in "${!MALFORMED[@]}"; do
+  runhc write "${MALFORMED[$i]}"
+  wres "harness-config/write: malformed request #$i" 1 "d=={'v':1,'status':'refused','reason':'malformed'}"
+  check "harness-config/write: malformed request #$i: nothing written, nothing started" bash -c "[ ! -e '$T/fake-calls.log' ] && cmp -s '$T/hw-g.json' '$HCSET' && [ \"\$(ls '$CL' | paste -sd' ' -)\" = '$GLIST' ]"
+done
+for argset in 0 2; do
+  if [ "$argset" = 0 ]; then runhc write; else runhc write "$(mkreq claude claude.model set "$gv" '{"string":"opus"}')" extra; fi
+  hfail "harness-config/write args: $argset arguments" 2
+  check "harness-config/write args: $argset arguments: nothing was changed" bash -c "cmp -s '$T/hw-g.json' '$HCSET' && [ \"\$(ls '$CL' | paste -sd' ' -)\" = '$GLIST' ]"
+done
+
+# Version and file state.
+runhc write "$(mkreq claude claude.model set "sha256:0000" '{"string":"haiku"}')"
+wres "harness-config/write claude: a version that is not the file's" 1 "d=={'v':1,'status':'conflict'}"
+check "harness-config/write claude: a stale version: nothing changed, no backup" untouched
+runhc write "$(mkreq claude claude.model set '' '{"string":"haiku"}')"
+wres "harness-config/write claude: no version for a file that exists" 1 "d=={'v':1,'status':'conflict'}"
+check "harness-config/write claude: no version: nothing changed" untouched
+
+# Hostile folders: refused before anything is read, whatever the request would otherwise do.
+mkdir -p "$HCH/with-newline"$'\n'"SECRET-CWD-ECHO"
+: > "$HCH/afile"
+cwdnames=("relative" "dot-relative" "newline in an existing folder name" "2000 bytes" "a file" "missing folder")
+cwdvalues=("proj" "./x" "$HCH/with-newline"$'\n'"SECRET-CWD-ECHO" "$(printf '/%01999d' 0)" "$HCH/afile" "$HCH/missing-folder")
+cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
+for harness in claude codex; do
+  for i in "${!cwdnames[@]}"; do
+    id=claude.model; [ "$harness" = codex ] && id=codex.model
+    runhc write "$(mkreq "$harness" "$id" set "$gv" '{"string":"opus"}' '' "${cwdvalues[$i]}")"
+    wres "harness-config/write $harness: a hostile folder (${cwdnames[$i]})" 1 "d=={'v':1,'status':'refused','reason':'badCwd'}"
+    check "harness-config/write $harness: a hostile folder (${cwdnames[$i]}): nothing written, Codex never started" bash -c "[ ! -e '$T/fake-calls.log' ] && [ ! -e '$T/fake-methods.log' ] && cmp -s '$T/hw-g.json' '$HCSET' && [ \"\$(ls '$CL' | paste -sd' ' -)\" = '$GLIST' ]"
+  done
+done
+ln -s "$HP" "$T/hw-cwd-link"
+runhc write "$(mkreq claude claude.model set "$gv" '{"string":"sonnet"}' '' "$T/hw-cwd-link")"
+wres "harness-config/write claude: a symlink to a folder is accepted" 0 "d['status']=='ok'"
+rm -f "$T/hw-cwd-link"
+
+# A file that is not valid JSON is not written to, and a file that cannot be read is not waited on.
+cp "$HCSET" "$T/hw-good.json"
+printf '{"model": "opus",}\n' > "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+wres "harness-config/write claude: a file that is not JSON" 1 "d=={'v':1,'status':'unparsable'}"
+check "harness-config/write claude: a file that is not JSON: byte-identical, no backup" untouched
+printf '[1]\n' > "$HCSET"; cp "$HCSET" "$T/hw-g.json"
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+wres "harness-config/write claude: a file whose root is not an object" 1 "d=={'v':1,'status':'unparsable'}"
+check "harness-config/write claude: a root that is not an object: byte-identical, no backup" untouched
+# A file of only JSON whitespace is `{}` for the write as it is for the read.
+printf '\n \n' > "$HCSET"
+runhc read claude
+check "harness-config/write claude: a whitespace-only file reads ok" test $rc -eq 0
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+wres "harness-config/write claude: a file of only whitespace takes the write" 0 "d['status']=='ok' and d['file']=='settings.json' and d['version']=='$(cver "$HCSET")'"
+printf '\n \n{\n  "model": "haiku"\n}\n' > "$T/hw-ws.json"
+check "harness-config/write claude: only whitespace: the whitespace stays and the setting follows as one object" cmp -s "$T/hw-ws.json" "$HCSET"
+# A byte-order mark with only whitespace after it is `{}` for the write as it is for the read, and the mark stays.
+printf '\xEF\xBB\xBF\n' > "$HCSET"
+runhc read claude
+check "harness-config/write claude: a byte-order mark and whitespace reads ok" test $rc -eq 0
+runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+wres "harness-config/write claude: a file of only a byte-order mark and whitespace takes the write" 0 "d['status']=='ok' and d['file']=='settings.json' and d['version']=='$(cver "$HCSET")'"
+printf '\xEF\xBB\xBF\n{\n  "model": "haiku"\n}\n' > "$T/hw-bom.json"
+check "harness-config/write claude: only a byte-order mark: the mark stays and the setting follows as one object" cmp -s "$T/hw-bom.json" "$HCSET"
+# Nesting past the editor's limit is invalid for the read and unparsable for the write; at the limit both take it.
+for levels in 65 64; do
+  python3 -I -c "import sys;n=int(sys.argv[1]);print('{\"a\": ' + '['*n + ']'*n + '}')" "$levels" > "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
+  runhc read claude
+  readrc=$rc
+  runhc write "$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+  if [ "$levels" = 65 ]; then
+    check "harness-config/write claude: $levels levels deep: the read calls it invalid (exit 3)" test $readrc -eq 3
+    wres "harness-config/write claude: $levels levels deep: the write calls it unparsable" 1 "d=={'v':1,'status':'unparsable'}"
+    check "harness-config/write claude: $levels levels deep: byte-identical, no backup" untouched
+  else
+    check "harness-config/write claude: $levels levels deep: the read takes it" test $readrc -eq 0
+    wres "harness-config/write claude: $levels levels deep: the write takes it" 0 "d['status']=='ok'"
+  fi
+done
+cp "$T/hw-good.json" "$HCSET"; chmod 640 "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
+rm -f "$HCSET"; mkfifo "$HCSET"
+runhc write "$(mkreq claude claude.model set '' '{"string":"haiku"}')"
+check "harness-config/write claude: a FIFO as the user file does not block" test $rc -ne 999
+check "harness-config/write claude: a FIFO as the user file: failed, one fixed line on stderr" bash -c "[ $rc -eq 1 ] && [ \"\$(wc -l < '$T/hc.err' | tr -d ' ')\" = 1 ]"
+check "harness-config/write claude: a FIFO as the user file: the result says failed" wjq "d=={'v':1,'status':'failed'}"
+rm -f "$HCSET"; mkdir "$HCSET"
+runhc write "$(mkreq claude claude.model set '' '{"string":"haiku"}')"
+wres "harness-config/write claude: a folder as the user file" 1 "d=={'v':1,'status':'failed'}"
+rmdir "$HCSET"; cp "$T/hw-good.json" "$HCSET"; chmod 640 "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
+
+# --- Claude: the original and the backup
+OH="$T/hw-orig-home"; OCL="$OH/.claude"
+mkdir -p "$OCL"; printf '{\n  "model": "opus"\n}\n' > "$OCL/settings.json"; chmod 600 "$OCL/settings.json"
+printf 'KEEP' > "$OCL/settings.json.bellhop-original"
+HCH="$OH" runhc write "$(mkreq claude claude.model set "$(cver "$OCL/settings.json")" '{"string":"haiku"}')"
+wres "harness-config/write claude: an original is already there" 0 "d['status']=='ok'"
+check "harness-config/write claude: an existing original is never overwritten" test "$(cat "$OCL/settings.json.bellhop-original")" = KEEP
+rm -f "$OCL/settings.json.bellhop-original"; rm -f "$OCL"/settings.json.bellhop-backup-*
+mkdir "$OCL/settings.json.bellhop-original"
+cp "$OCL/settings.json" "$T/hw-o.json"
+HCH="$OH" runhc write "$(mkreq claude claude.model set "$(cver "$OCL/settings.json")" '{"string":"sonnet"}')"
+wres "harness-config/write claude: the original cannot be made" 1 "d=={'v':1,'status':'backupFailed'}"
+check "harness-config/write claude: backupFailed: the file is byte-identical, no backup, one fixed line on stderr" bash -c "cmp -s '$T/hw-o.json' '$OCL/settings.json' && [ -z \"\$(ls '$OCL' | grep backup-)\" ] && [ \"\$(wc -l < '$T/hc.err' | tr -d ' ')\" = 1 ]"
+rmdir "$OCL/settings.json.bellhop-original"
+if [ "$(id -u)" -ne 0 ]; then
+  chmod 555 "$OCL"
+  HCH="$OH" runhc write "$(mkreq claude claude.model set "$(cver "$OCL/settings.json")" '{"string":"sonnet"}')"
+  chmod 755 "$OCL"
+  wres "harness-config/write claude: a folder that cannot be written to" 1 "d=={'v':1,'status':'backupFailed'}"
+  check "harness-config/write claude: a folder that cannot be written to: byte-identical, nothing made" bash -c "cmp -s '$T/hw-o.json' '$OCL/settings.json' && [ \"\$(ls -A '$OCL')\" = settings.json ]"
+fi
+# Six writes: the stamped backups rotate to three and the original, made by the first, never changes.
+cp "$OCL/settings.json" "$T/hw-o.json"
+for model in sonnet haiku opus sonnet haiku opus; do
+  HCH="$OH" runhc write "$(mkreq claude claude.model set "$(cver "$OCL/settings.json")" "{\"string\":\"$model\"}")"
+done
+check "harness-config/write claude: after six more writes there are three stamped backups" test "$(nbackups "$OCL" settings.json)" = 3
+check "harness-config/write claude: the original is still the file as it was before the first write, and the rotation never pruned it" cmp -s "$T/hw-o.json" "$OCL/settings.json.bellhop-original"
+rm -rf "$OH"
+
+# --- Claude: someone else writes the file while Bellhop's write is under way
+printf '{\n  "model": "opus"\n}\n' > "$HCSET"; cp "$HCSET" "$T/hw-g.json"
+REQ="$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+rm -f "$T/hold" "$T/hold.held" "$T/hc.out" "$T/hc.err"
+BELLHOP_HARNESS_WRITE_HOLD="$T/hold" BELLHOP_HOME="$HCH" CODEX_HOME="$HCX" BELLHOP_CODEX="$FC" "$HOOK" harness-config write "$REQ" >"$T/hc.out" 2>"$T/hc.err" & hp=$!
+for _ in $(seq 400); do [ -e "$T/hold.held" ] && break; sleep 0.1; done
+check "harness-config/write claude: the write reached its pause after the backup" test -e "$T/hold.held"
+printf '{\n  "model": "someone-else"\n}\n' > "$HCSET"; cp "$HCSET" "$T/hw-other.json"
+: > "$T/hold"
+wait "$hp"; rc=$?
+cat "$T/hc.out" "$T/hc.err" >> "$T/hc.all"
+wres "harness-config/write claude: the file changed during the write" 1 "d=={'v':1,'status':'conflict'}"
+check "harness-config/write claude: the other writer's bytes are intact" cmp -s "$T/hw-other.json" "$HCSET"
+rm -f "$T/hold" "$T/hold.held"
+rm -f "$CL"/settings.json.bellhop-*
+# The pause marks itself with an exclusive create: a marker that is already there is neither truncated nor waited on.
+printf '{\n  "model": "opus"\n}\n' > "$HCSET"
+REQ="$(mkreq claude claude.model set "$(cver "$HCSET")" '{"string":"haiku"}')"
+printf 'KEEP' > "$T/hold.held"
+BELLHOP_HARNESS_WRITE_HOLD="$T/hold" BELLHOP_HOME="$HCH" CODEX_HOME="$HCX" BELLHOP_CODEX="$FC" "$HOOK" harness-config write "$REQ" >"$T/hc.out" 2>"$T/hc.err"; rc=$?
+cat "$T/hc.out" "$T/hc.err" >> "$T/hc.all"
+wres "harness-config/write claude: a pause marker already there" 0 "d['status']=='ok'"
+check "harness-config/write claude: a pause marker already there is not truncated" test "$(cat "$T/hold.held")" = KEEP
+rm -f "$T/hold" "$T/hold.held"
+rm -f "$CL"/settings.json.bellhop-*
+
+# --- Codex: a fixture whose user layer is at sha256:user0001, and a config.toml for the backups
+hswritefixture() {
+  cat > "$HS/config-read.json" <<JSON
+{"config":{"model":"acct-pro","web_search":"cached","developer_instructions":"SECRET-W-INSTR-CODEX",
+ "mcp_servers":{"github":{"command":"npx","enabled":true,"env":{"GITHUB_TOKEN":"SECRET-W-MCP-ENV-CODEX"}},
+                "projonly":{"command":"x","enabled":true}}},
+ "origins":{},
+ "layers":[{"name":{"type":"project","dotCodexFolder":"$HPR/.codex"},"version":"sha256:proj0001",
+            "config":{"mcp_servers":{"projonly":{"command":"x","enabled":true}}}},
+           {"name":{"type":"user","file":"$HCX/config.toml","profile":null},"version":"sha256:user0001",
+            "config":{"model":"acct-pro","web_search":"cached","developer_instructions":"SECRET-W-INSTR-CODEX",
+              "mcp_servers":{"github":{"command":"npx","enabled":true,"env":{"GITHUB_TOKEN":"SECRET-W-MCP-ENV-CODEX"}}}}}]}
+JSON
+}
+hswritefixture
+HX="$HCX/config.toml"
+printf '# my notes\nmodel = "acct-pro"\n\n[tui]\nnotifications = true\n' > "$HX"; chmod 640 "$HX"; cp "$HX" "$T/hw-x0.toml"
+UV=sha256:user0001
+cwrite() { runhc write "$(mkreq codex "$@")"; }
+# bwparams: the one config/batchWrite the fake recorded
+bwparams() { hparams config/batchWrite; }
+
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+wres "harness-config/write codex: set the model" 0 "d=={'v':1,'status':'ok','file':'config.toml','version':'sha256:written-1'}"
+check "harness-config/write codex: stderr is empty and the fake saw no unknown method or parameter" bash -c "[ ! -s '$T/hc.err' ] && [ ! -e '$T/fake-bad.log' ]"
+check "harness-config/write codex: the calls: handshake, config, the model list (two pages) for the choices, then the write" test "$(hmethods)" = "initialize initialized config/read model/list model/list config/batchWrite"
+check "harness-config/write codex: the edit holds the row's key path, replace and the value; the version is the user layer's; no filePath; no reload" test "$(bwparams)" = '{"edits": [{"keyPath": "model", "mergeStrategy": "replace", "value": "acct-mini"}], "expectedVersion": "sha256:user0001", "reloadUserConfig": false}'
+check "harness-config/write codex: config/read carried no folder" test "$(hparams config/read)" = '{"includeLayers": true}'
+check "harness-config/write codex: the child was started with app-server and nothing else" test "$(cat "$T/fake-calls.log")" = "app-server"
+check "harness-config/write codex: one backup of config.toml, holding the bytes before" bash -c "[ \"\$(ls '$HCX' | grep -c '^config.toml.bellhop-backup-')\" = 1 ] && cmp -s '$T/hw-x0.toml' '$HCX'/config.toml.bellhop-backup-*"
+check "harness-config/write codex: the first write kept config.toml's original, with its mode" bash -c "cmp -s '$T/hw-x0.toml' '$HCX/config.toml.bellhop-original' && [ \"\$(stat -f %Lp '$HCX/config.toml.bellhop-original')\" = 640 ]"
+check "harness-config/write codex: the hook did not touch config.toml itself" cmp -s "$T/hw-x0.toml" "$HX"
+
+cwrite codex.model unset "$UV"
+wres "harness-config/write codex: unset the model" 0 "d['status']=='ok'"
+check "harness-config/write codex: a removal sends a null value" test "$(bwparams)" = '{"edits": [{"keyPath": "model", "mergeStrategy": "replace", "value": null}], "expectedVersion": "sha256:user0001", "reloadUserConfig": false}'
+
+cwrite codex.mcp set "$UV" '{"bool":false}' github
+wres "harness-config/write codex: an MCP server's switch" 0 "d['status']=='ok'"
+check "harness-config/write codex: the server id is a quoted segment, and only this switch reloads" test "$(bwparams)" = '{"edits": [{"keyPath": "mcp_servers.\"github\".enabled", "mergeStrategy": "replace", "value": false}], "expectedVersion": "sha256:user0001", "reloadUserConfig": true}'
+check "harness-config/write codex: a switch needs no model list" test "$(hmethods)" = "initialize initialized config/read config/batchWrite"
+cwrite codex.notifications set "$UV" '{"bool":false}'
+wres "harness-config/write codex: the notifications switch" 0 "d['status']=='ok'"
+check "harness-config/write codex: notifications: the key path, and no reload" test "$(bwparams)" = '{"edits": [{"keyPath": "tui.notifications", "mergeStrategy": "replace", "value": false}], "expectedVersion": "sha256:user0001", "reloadUserConfig": false}'
+cwrite codex.maxThreads set "$UV" '{"int":4}'
+wres "harness-config/write codex: threads at once, a number among the presets" 0 "d['status']=='ok'"
+check "harness-config/write codex: the number is sent as a number" test "$(bwparams)" = '{"edits": [{"keyPath": "agents.max_concurrent_threads_per_session", "mergeStrategy": "replace", "value": 4}], "expectedVersion": "sha256:user0001", "reloadUserConfig": false}'
+cwrite codex.effort set "$UV" '{"string":"high"}'
+wres "harness-config/write codex: an effort the model lists" 0 "d['status']=='ok'"
+check "harness-config/write codex: effort: the key path and value" test "$(bwparams)" = '{"edits": [{"keyPath": "model_reasoning_effort", "mergeStrategy": "replace", "value": "high"}], "expectedVersion": "sha256:user0001", "reloadUserConfig": false}'
+cwrite codex.web set "$UV" '{"string":"disabled"}'
+wres "harness-config/write codex: web search, with the requirements read for it" 0 "d['status']=='ok'"
+check "harness-config/write codex: web search: the requirements were read, and no model list" test "$(hmethods)" = "initialize initialized config/read configRequirements/read config/batchWrite"
+check "harness-config/write codex: several writes kept one original and rotated the backups to three" bash -c "[ \"\$(ls '$HCX' | grep -c '^config.toml.bellhop-backup-')\" = 3 ] && cmp -s '$T/hw-x0.toml' '$HCX/config.toml.bellhop-original'"
+
+# Nothing the guard refuses reaches Codex's write.
+cwrefuse() { # cwrefuse NAME EXPECT-DICT ARGS...
+  local name="$1" expect="$2"; shift 2
+  cwrite "$@"
+  wres "harness-config/write codex refuses: $name" 1 "d==$expect"
+  check "harness-config/write codex refuses: $name: no config/batchWrite was sent and nothing was backed up" bash -c "! grep -q batchWrite '$T/fake-methods.log' && [ ! -e '$T/fake-bad.log' ]"
+}
+runhc read codex --cwd "$HP"
+check "harness-config/read codex: a server the user layer holds says so, and a project-only one says it does not" hjq "R[('codex.mcp','github')]['inUserFile'] is True and R[('codex.mcp','projonly')]['inUserFile'] is False"
+BEFORE_BACKUPS="$(nbackups "$HCX" config.toml)"
+cwrefuse "a value not in model/list" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.model set "$UV" '{"string":"gone-model"}'
+cwrefuse "an effort the model does not list" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.effort set "$UV" '{"string":"xhigh"}'
+cwrefuse "a web search mode the requirements rule out" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.web set "$UV" '{"string":"live"}'
+cwrefuse "sandbox_mode: danger-full-access" "{'v':1,'status':'refused','reason':'notWritable'}" codex.sandbox set "$UV" '{"string":"danger-full-access"}'
+cwrefuse "sandbox_mode: workspace-write" "{'v':1,'status':'refused','reason':'notWritable'}" codex.sandbox set "$UV" '{"string":"workspace-write"}'
+cwrefuse "sandbox_mode: read-only" "{'v':1,'status':'refused','reason':'notWritable'}" codex.sandbox set "$UV" '{"string":"read-only"}'
+cwrefuse "removing sandbox_mode" "{'v':1,'status':'refused','reason':'notWritable'}" codex.sandbox unset "$UV"
+cwrefuse "approval_policy never" "{'v':1,'status':'refused','reason':'notWritable'}" codex.approval set "$UV" '{"string":"never"}'
+cwrefuse "approval_policy untrusted" "{'v':1,'status':'refused','reason':'notWritable'}" codex.approval set "$UV" '{"string":"untrusted"}'
+cwrefuse "the full-access permission profile" "{'v':1,'status':'refused','reason':'notWritable'}" codex.profile set "$UV" '{"string":":danger-full-access"}'
+cwrefuse "a row that is not there" "{'v':1,'status':'refused','reason':'unknownSetting'}" codex.nope set "$UV" '{"string":"x"}'
+cwrefuse "an operation the row does not have" "{'v':1,'status':'refused','reason':'badOperation'}" codex.model add "$UV" '{"string":"acct-pro"}'
+cwrefuse "a switch with no value" "{'v':1,'status':'refused','reason':'badOperation'}" codex.mcp set "$UV" '' github
+cwrefuse "an MCP server that only a project file has" "{'v':1,'status':'refused','reason':'badInstance'}" codex.mcp set "$UV" '{"bool":false}' projonly
+cwrefuse "an MCP server that is nowhere" "{'v':1,'status':'refused','reason':'badInstance'}" codex.mcp set "$UV" '{"bool":false}' nope
+cwrefuse "an MCP id that is a path" "{'v':1,'status':'refused','reason':'badInstance'}" codex.mcp set "$UV" '{"bool":false}' 'a.b"c'
+cwrefuse "an MCP switch with a value that is not a bool" "{'v':1,'status':'invalid','reason':'staleOption'}" codex.mcp set "$UV" '{"string":"yes"}' github
+check "harness-config/write codex refuses: no refusal made a backup" test "$(nbackups "$HCX" config.toml)" = "$BEFORE_BACKUPS"
+
+# A version that moved, or no version at all: no write is sent and nothing is backed up.
+cwrite codex.model set "sha256:stale" '{"string":"acct-mini"}'
+wres "harness-config/write codex: a stale version" 1 "d=={'v':1,'status':'conflict'}"
+check "harness-config/write codex: a stale version: no config/batchWrite and no new backup" bash -c "! grep -q batchWrite '$T/fake-methods.log' && [ \"\$(ls '$HCX' | grep -c '^config.toml.bellhop-backup-')\" = $BEFORE_BACKUPS ]"
+cwrite codex.model set "" '{"string":"acct-mini"}'
+wres "harness-config/write codex: no version at all" 1 "d=={'v':1,'status':'conflict'}"
+check "harness-config/write codex: no version: no config/batchWrite" bash -c "! grep -q batchWrite '$T/fake-methods.log'"
+sed -e 's/"type":"user"/"type":"sessionFlags"/' -e 's/,"file":"[^"]*","profile":null//' "$HS/config-read.json" > "$HS/config-read.nouser.json"
+cp "$HS/config-read.json" "$HS/config-read.keep.json"; cp "$HS/config-read.nouser.json" "$HS/config-read.json"
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+wres "harness-config/write codex: Codex reports no user layer" 1 "d=={'v':1,'status':'conflict'}"
+check "harness-config/write codex: no user layer: no config/batchWrite" bash -c "! grep -q batchWrite '$T/fake-methods.log'"
+cp "$HS/config-read.keep.json" "$HS/config-read.json"; rm -f "$HS/config-read.nouser.json" "$HS/config-read.keep.json"
+
+# A managed layer pins a row.
+cp "$HS/config-read.json" "$HS/config-read.keep.json"
+python3 -I - "$HS/config-read.json" "$T/hw-no-system" <<'PY'
+import json, sys
+path, system = sys.argv[1:]
+d = json.load(open(path))
+d["origins"] = {"web_search": {"name": {"type": "system", "file": system + "/config.toml"}, "version": "sha256:sys0001"}}
+d["layers"].append({"name": {"type": "system", "file": system + "/config.toml"}, "version": "sha256:sys0001", "config": {"web_search": "cached"}})
+json.dump(d, open(path, "w"))
+PY
+cwrite codex.web set "$UV" '{"string":"disabled"}'
+wres "harness-config/write codex: a row a managed layer pins" 1 "d=={'v':1,'status':'readonly','reason':'locked'}"
+check "harness-config/write codex: a pinned row: no config/batchWrite" bash -c "! grep -q batchWrite '$T/fake-methods.log'"
+cp "$HS/config-read.keep.json" "$HS/config-read.json"; rm -f "$HS/config-read.keep.json"
+
+# Each way Codex can answer a write.
+cmode() { # cmode MODE NAME EXIT ASSERT
+  hsmode batchwrite "$1"
+  cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+  wres "harness-config/write codex: $2" "$3" "$4"
+  check "harness-config/write codex: $2: the write was sent once" test "$(hmethods | tr ' ' '\n' | grep -c '^config/batchWrite$')" = 1
+  rm -f "$HS/batchwrite.mode"
+}
+cmode overridden "a higher layer still wins" 0 "d=={'v':1,'status':'overridden','overriddenBy':'project','effective':{'string':'project-model'},'file':'config.toml','version':'sha256:written-1'}"
+# Codex's own reply to a write names a higher layer only when it knows the folder, and the write carries none:
+# a plain ok while a project's config.toml sets the same key is still reported as overridden, from the layers
+# the folder's read held.
+cp "$HS/config-read.json" "$HS/config-read.keep.json"
+python3 -I - "$HS/config-read.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["layers"][0]["config"]["model"] = "project-model"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+cwrite codex.model set "$UV" '{"string":"acct-mini"}' '' "$HP"
+wres "harness-config/write codex: a plain ok while a project layer sets the key" 0 "d=={'v':1,'status':'overridden','overriddenBy':'project','effective':{'string':'project-model'},'file':'config.toml','version':'sha256:written-1'}"
+check "harness-config/write codex: the project layer's value: the write was still sent once" test "$(hmethods | tr ' ' '\n' | grep -c '^config/batchWrite$')" = 1
+cwrite codex.web set "$UV" '{"string":"disabled"}' '' "$HP"
+wres "harness-config/write codex: a plain ok for a key no project layer sets stays ok" 0 "d=={'v':1,'status':'ok','file':'config.toml','version':'sha256:written-1'}"
+cp "$HS/config-read.keep.json" "$HS/config-read.json"; rm -f "$HS/config-read.keep.json"
+cmode configVersionConflict "configVersionConflict" 1 "d=={'v':1,'status':'conflict'}"
+cmode configValidationError "configValidationError" 1 "d=={'v':1,'status':'invalid','message':'Codex did not accept that value.'}"
+cmode configSchemaUnknownKey "configSchemaUnknownKey" 1 "d=={'v':1,'status':'invalid','message':'Codex does not know that setting.'}"
+cmode configPathNotFound "configPathNotFound" 1 "d=={'v':1,'status':'invalid','message':'Codex could not find that setting.'}"
+cmode configRequirementReadonly "configRequirementReadonly" 1 "d=={'v':1,'status':'readonly'}"
+cmode configLayerReadonly "configLayerReadonly" 1 "d=={'v':1,'status':'readonly'}"
+cmode userLayerNotFound "userLayerNotFound" 1 "d=={'v':1,'status':'failed'}"
+cmode configFromTheFuture "a code this version does not know" 1 "d=={'v':1,'status':'failed'}"
+cmode plainerror "an error with no code" 1 "d=={'v':1,'status':'failed'}"
+cmode badstatus "a status this version does not know" 1 "d=={'v':1,'status':'failed'}"
+cmode exit "the app-server exits during the write" 1 "d=={'v':1,'status':'failed'}"
+check "harness-config/write codex: a failure prints one fixed line, not Codex's text" bash -c "[ \"\$(wc -l < '$T/hc.err' | tr -d ' ')\" = 1 ] && ! grep -q SECRET- '$T/hc.err'"
+hsmode batchwrite hang
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+wres "harness-config/write codex: an app-server that never answers the write" 1 "d=={'v':1,'status':'failed'}"
+check "harness-config/write codex: the silent app-server was killed" dead "$T/fake-app-pid"
+rm -f "$HS/batchwrite.mode"
+hsmode batchwrite change
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+wres "harness-config/write codex: the config changes between the read and the write" 1 "d=={'v':1,'status':'conflict'}"
+check "harness-config/write codex: Codex's own version check refused it, after the one write was sent" test "$(hmethods | tr ' ' '\n' | grep -c '^config/batchWrite$')" = 1
+rm -f "$HS/batchwrite.mode"
+
+# Codex's own file is kept exactly as for Claude's.
+printf 'KEEP' > "$HX.bellhop-original"
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+wres "harness-config/write codex: an original is already there" 0 "d['status']=='ok'"
+check "harness-config/write codex: an existing original is never overwritten" test "$(cat "$HX.bellhop-original")" = KEEP
+rm -f "$HX.bellhop-original"; mkdir "$HX.bellhop-original"
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+wres "harness-config/write codex: the original cannot be made" 1 "d=={'v':1,'status':'backupFailed'}"
+check "harness-config/write codex: backupFailed: nothing was sent to Codex" bash -c "! grep -q batchWrite '$T/fake-methods.log' && [ \"\$(wc -l < '$T/hc.err' | tr -d ' ')\" = 1 ]"
+rmdir "$HX.bellhop-original"
+
+# Codex's file is missing: nothing to keep or back up; Codex's own empty-file version is the one echoed.
+rm -f "$HX" "$HX".bellhop-*
+EMPTY="sha256:$(printf '' | shasum -a 256 | cut -d' ' -f1)"
+sed "s/sha256:user0001/$EMPTY/g" "$HS/config-read.json" > "$HS/config-read.tmp" && mv "$HS/config-read.tmp" "$HS/config-read.json"
+cwrite codex.model set "$EMPTY" '{"string":"acct-mini"}'
+wres "harness-config/write codex: no config.toml yet" 0 "d['status']=='ok' and d['file']=='config.toml'"
+check "harness-config/write codex: no config.toml: expectedVersion is the empty file's hash, and the hook made no file" bash -c "grep -q '\"expectedVersion\": \"$EMPTY\"' '$T/fake-methods.log' && [ -z \"\$(ls -A '$HCX' | grep -e bellhop -e config.toml)\" ]"
+hswritefixture
+
+# Anything Codex cannot answer before the write fails it, rather than letting the guard guess.
+for method in config requirements; do
+  for how in error exit; do
+    hsmode "$method" "$how"
+    id=codex.model; [ "$method" = requirements ] && id=codex.web
+    value='{"string":"acct-mini"}'; [ "$method" = requirements ] && value='{"string":"disabled"}'
+    cwrite "$id" set "$UV" "$value"
+    wres "harness-config/write codex: $method answers with $how" 1 "d=={'v':1,'status':'failed'}"
+    check "harness-config/write codex: $method answers with $how: no config/batchWrite" bash -c "! grep -q batchWrite '$T/fake-methods.log'"
+    rm -f "$HS/$method.mode"
+  done
+done
+hsfixtures; hswritefixture
+printf 'error' > "$T/app-mode"
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+rm -f "$T/app-mode"
+wres "harness-config/write codex: model/list fails" 1 "d=={'v':1,'status':'failed'}"
+check "harness-config/write codex: model/list fails: no config/batchWrite, and the server's text is not repeated" bash -c "! grep -q batchWrite '$T/fake-methods.log' && ! grep -q 'not signed in' '$T/hc.err'"
+mkdir "$HX"
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+rmdir "$HX"
+wres "harness-config/write codex: a config.toml that cannot be read cannot be kept" 1 "d=={'v':1,'status':'backupFailed'}"
+check "harness-config/write codex: backupFailed: no config/batchWrite" bash -c "! grep -q batchWrite '$T/fake-methods.log'"
+ln -s "$HP" "$T/hw-cwd-link"
+cwrite codex.mcp set "$UV" '{"bool":false}' github "$T/hw-cwd-link"
+rm -f "$T/hw-cwd-link"
+wres "harness-config/write codex: a symlink to a folder is accepted" 0 "d['status']=='ok'"
+check "harness-config/write codex: the folder's real path reaches config/read" test "$(hparams config/read)" = "{\"cwd\": \"$HPR\", \"includeLayers\": true}"
+
+# No Codex home, and no Codex program.
+mv "$HCX" "$HCX.away"
+runhc write "$(mkreq codex codex.model set "$UV" '{"string":"acct-mini"}')"
+wres "harness-config/write codex: no Codex home" 1 "d=={'v':1,'status':'failed'}"
+check "harness-config/write codex: no Codex home: Codex was never started and the folder was not made" bash -c "[ ! -e '$T/fake-calls.log' ] && [ ! -e '$HCX' ]"
+mv "$HCX.away" "$HCX"
+HC_CODEX="" runhc write "$(mkreq codex codex.model set "$UV" '{"string":"acct-mini"}')"
+wres "harness-config/write codex: no Codex program" 1 "d=={'v':1,'status':'failed'}"
+check "harness-config/write codex: no Codex program: one fixed line" bash -c "grep -q 'no codex program found' '$T/hc.err' && [ \"\$(wc -l < '$T/hc.err' | tr -d ' ')\" = 1 ]"
+printf '{"v":1,"harness":"codex","id":"codex.model","op":"set","version":"%s","value":{"string":"acct-mini"},"filePath":"%s/other.toml"}' "$UV" "$HCX" > "$T/hw-fp.json"
+runhc write "$(cat "$T/hw-fp.json")"
+wres "harness-config/write codex: a request that names a file path" 1 "d=={'v':1,'status':'refused','reason':'malformed'}"
+check "harness-config/write codex: a file path in the request: Codex was never started" test ! -e "$T/fake-calls.log"
+export BELLHOP_TEST_SECRET_TOKEN=x
+cwrite codex.model set "$UV" '{"string":"acct-mini"}'
+unset BELLHOP_TEST_SECRET_TOKEN
+check "harness-config/write codex: the child saw an allowlisted environment (secret dropped, CODEX_HOME passed)" bash -c "
+  [ -s '$T/fake-env.txt' ] && ! grep -qx BELLHOP_TEST_SECRET_TOKEN '$T/fake-env.txt' && grep -qx CODEX_HOME '$T/fake-env.txt'"
+check "harness-config/write rules: no source file builds a permission flag or names a file path for Codex" bash -c "! grep -qE -e '--dangerously|--permission-mode|-a never' Sources/BellhopHook/HarnessConfigWrite.swift && ! grep -q filePath Sources/BellhopHook/HarnessConfigWrite.swift Sources/BellhopHook/CodexRPC.swift"
 
 # --- Everything the hook printed, in every run above, holds no secret.
 check "harness-config/secrets: the runs printed something to search" test -s "$T/hc.all"

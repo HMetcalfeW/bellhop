@@ -1,8 +1,8 @@
 import SwiftUI
 
-// The Agents settings pages: home, Folder and the read-only lists. Everything shown comes from
-// `AgentsSettingsModel`; every tap is an `AgentsAction` that the controller routes, so this file
-// holds layout and drawing only. It is built from the settings kit (SettingsKit.swift) and follows
+// The Agents settings pages: home, Folder, the choice pages and the read-only lists. Everything shown
+// comes from `AgentsSettingsModel`; every tap is an `AgentsAction` that the controller routes, so this
+// file holds layout and drawing only. It is built from the settings kit (SettingsKit.swift) and follows
 // the grid the other settings pages use: groups on `fillRaised` from x 10 to 550, content from 20
 // to 540, a 16 pt foot under the last group.
 //
@@ -24,11 +24,11 @@ extension View {
     /// Registers this view as the click target for an Agents action. A row of a scrolling list also
     /// carries its action as its id, so a key can scroll it into view.
     @ViewBuilder
-    func agentsTarget(_ action: AgentsAction, _ targets: AgentsTargets) -> some View {
+    func agentsTarget(_ action: AgentsAction, _ targets: AgentsTargets, isToggle: Bool = false) -> some View {
         if action.inList {
-            islandTarget(targets.map(action)).id(action)
+            islandTarget(targets.map(action), isToggle: isToggle).id(action)
         } else {
-            islandTarget(targets.map(action))
+            islandTarget(targets.map(action), isToggle: isToggle)
         }
     }
 }
@@ -59,7 +59,12 @@ struct AgentsSettingsView: View {
         case .folder:
             AgentsFolderPage(model: model, ui: ui, targets: targets, reveal: reveal)
         case .list(let id):
-            AgentsListPageView(model: model, id: id)
+            if model.choicePage(id) != nil {
+                AgentsChoicePageView(model: model, id: id, ui: ui, targets: targets, reveal: reveal,
+                                     scrollsToEnd: scrollsToEnd)
+            } else {
+                AgentsListPageView(model: model, id: id)
+            }
         }
     }
 }
@@ -189,6 +194,8 @@ struct AgentsHomePage: View {
             groups
         case .loaded, .refreshing:
             SettingsGroupFooter(text: AgentsSettingsModel.folderFooter)
+            // Under the Folder group and not at the foot of a long page, where a result would be out of view.
+            if let result = model.writeStatus { AgentsResultLine(status: result) }
             groups
         }
     }
@@ -202,9 +209,7 @@ struct AgentsHomePage: View {
     private var groups: some View {
         ForEach(model.groups) { group in
             SettingsGroupHeader(title: group.title).accessibilityAddTraits(.isHeader)
-            ForEach(Array(group.rows.enumerated()), id: \.element.id) { index, row in
-                AgentsRowView(row: row, place: RowPlace(index, of: group.rows.count), ui: ui, targets: targets)
-            }
+            AgentsGroupLines(model: model, rows: group.rows, ui: ui, targets: targets)
         }
         if let title = model.revealTitle {
             AgentsRevealRow(title: title, harness: model.tab, ui: ui, targets: targets)
@@ -277,26 +282,76 @@ struct AgentsStatusLine: View {
 
 // MARK: - Rows
 
+/// A group's lines top to bottom: each row, and under the one that asks its question and the 8 pt that
+/// close it, as on Hooks.
+struct AgentsGroupLines: View {
+    let model: AgentsSettingsModel
+    let rows: [AgentRow]
+    let ui: IslandUI
+    let targets: AgentsTargets
+
+    private enum Line: Identifiable {
+        case row(AgentRow), question, pad(HarnessRowID)
+
+        var id: String {
+            switch self {
+            case .row(let row): "row:\(row.id.setting):\(row.id.instance ?? "")"
+            case .question: "question"
+            case .pad: "pad"
+            }
+        }
+    }
+
+    private var lines: [Line] {
+        rows.flatMap { row -> [Line] in
+            model.question?.row == row.id ? [.row(row), .question, .pad(row.id)] : [.row(row)]
+        }
+    }
+
+    var body: some View {
+        let all = lines
+        VStack(spacing: 0) {
+            ForEach(Array(all.enumerated()), id: \.element.id) { index, line in
+                let place = RowPlace(index, of: all.count)
+                switch line {
+                case .row(let row):
+                    AgentsRowView(row: row, place: place, asking: model.question?.row == row.id, ui: ui,
+                                  targets: targets)
+                case .question:
+                    if let question = model.question {
+                        AgentsQuestionView(question: question, place: place, indent: 0, ui: ui, targets: targets)
+                    }
+                case .pad:
+                    SettingsRow(height: 8, place: place, ruleFrom: nil) { EmptyView() }
+                }
+            }
+        }
+    }
+}
+
 /// A catalog row: its label, an optional dot and value, the layer it comes from, and a chevron when it
-/// opens a list. A row that is information or locked is not a target.
+/// opens a page, or a switch when it is one. A row that is information or locked is not a target.
 struct AgentsRowView: View {
     let row: AgentRow
     let place: RowPlace
+    var asking = false
     let ui: IslandUI
     let targets: AgentsTargets
 
     var body: some View {
         AgentsValueRow(label: row.label, value: row.value, spoken: row.fullValue, unset: row.valueIsUnset,
                        origin: row.origin, warning: row.warning, locked: row.locked,
-                       chevron: row.action?.hasChevron == true, action: row.action, place: place,
-                       ui: ui, targets: targets)
+                       chevron: row.action?.hasChevron == true, action: row.action, control: row.control,
+                       switchDim: !row.enabled, saving: row.saving, asking: asking, place: place, ui: ui,
+                       targets: targets)
     }
 }
 
 /// The page's one row shape: the label at x 20 keeps 160 pt; at the right, ending at x 540 (8 pt
 /// before a chevron), an optional 6 pt dot, the value in secondary and the layer in 11 tertiary. The
 /// value is cut in the middle to fit. With an `action` the whole row is the target; without one the
-/// pointer does not light it and a click does nothing.
+/// pointer does not light it and a click does nothing. A switch is the exception: the switch alone is
+/// the target, in a 44 x 32 frame that still ends at x 540.
 struct AgentsValueRow: View {
     let label: String
     let value: String
@@ -309,6 +364,13 @@ struct AgentsValueRow: View {
     var locked = false
     var chevron = false
     var action: AgentsAction?
+    var control: AgentControl?
+    /// The switch is drawn dimmed: a write is running, a read failed or it has no side to move to.
+    var switchDim = false
+    /// The write for this row is running: `Saving…` stands where the layer was.
+    var saving = false
+    /// The question is open under this row: the hairline waits for the end of it.
+    var asking = false
     var place: RowPlace = .only
     let ui: IslandUI
     let targets: AgentsTargets
@@ -317,34 +379,52 @@ struct AgentsValueRow: View {
         var parts = [spoken ?? value]
         if let origin { parts.append("from \(origin)") }
         if locked { parts.append("locked by managed settings") }
+        if saving { parts.append("saving") }
         return parts.joined(separator: ", ")
+    }
+
+    private var switchOn: Bool? {
+        if case .toggle(let on)? = control { return on }
+        return nil
     }
 
     var body: some View {
         let hot = action.map { targets.isHot($0, in: ui) } ?? false
-        let row = SettingsRow(place: place, hot: hot) {
+        let row = SettingsRow(place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
             Text(label)
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.text1)
                 .lineLimit(1)
                 .frame(minWidth: 160, alignment: .leading)
                 .layoutPriority(1)
+                .accessibilityHidden(switchOn != nil)
             Spacer(minLength: 12)
             if warning != nil {
                 SettingsDot(color: SettingsTint.dot(.amber)).padding(.trailing, 6)
             }
-            Text(value)
-                .font(.system(size: 13))
-                .foregroundStyle(unset ? SettingsText.tertiary(hot: hot) : Theme.text2)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            if let origin {
+            if switchOn == nil {
+                Text(value)
+                    .font(.system(size: 13))
+                    .foregroundStyle(unset ? SettingsText.tertiary(hot: hot) : Theme.text2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if saving {
+                Text("Saving…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(SettingsText.tertiary(hot: hot))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.leading, switchOn == nil ? SettingsGrid.gap : 0)
+                    .accessibilityHidden(switchOn != nil)
+            } else if let origin {
                 Text(origin)
                     .font(.system(size: 11))
                     .foregroundStyle(SettingsText.tertiary(hot: hot))
                     .lineLimit(1)
                     .fixedSize()
-                    .padding(.leading, SettingsGrid.gap)
+                    .padding(.leading, switchOn == nil ? SettingsGrid.gap : 0)
+                    .accessibilityHidden(switchOn != nil)
             }
             if locked {
                 Image(systemName: "lock.fill")
@@ -354,13 +434,91 @@ struct AgentsValueRow: View {
                     .accessibilityHidden(true)
             }
             if chevron { SettingsChevron().padding(.leading, SettingsGrid.gap) }
+            if let on = switchOn { toggle(on: on) }
         }
         .contentShape(Rectangle())
-        if let action {
+        if switchOn != nil {
+            // The switch is the one element: it carries the label, so the row's own texts stay quiet.
+            row
+        } else if let action {
             row.accessibilityLabel(label).accessibilityValue(accessibilityText).agentsTarget(action, targets)
         } else {
             row.accessibilityElement(children: .ignore).accessibilityLabel(label).accessibilityValue(accessibilityText)
         }
+    }
+
+    /// The switch in a 44 x 32 target; the visible switch still ends at x 540. A dimmed switch is not a target.
+    @ViewBuilder
+    private func toggle(on: Bool) -> some View {
+        let drawn = SettingsSwitch(on: on, dim: switchDim || saving)
+            .frame(width: 44, height: 32)
+            .contentShape(Rectangle())
+            .accessibilityLabel(label)
+            .accessibilityValue(accessibilityText + (on ? ", on" : ", off"))
+            .accessibilityAddTraits(.isToggle)
+        Group {
+            if let action, !switchDim, !saving {
+                drawn.agentsTarget(action, targets, isToggle: true)
+            } else {
+                drawn
+            }
+        }
+        .padding(.trailing, -6)
+    }
+}
+
+/// "Set Model to Opus for Claude Code?", what it changes and applies to, and the two buttons. `indent`
+/// aligns the text with the rows above it.
+struct AgentsQuestionView: View {
+    let question: AgentsQuestion
+    let place: RowPlace
+    var indent: CGFloat = 0
+    let ui: IslandUI
+    let targets: AgentsTargets
+
+    var body: some View {
+        SettingsRow(height: 48, place: place, ruleFrom: nil) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(question.text).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                    .truncationMode(.middle)
+                Text(question.detail).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, indent)
+            .accessibilityElement(children: .combine)
+            .modifier(MovesVoiceOverHere())
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                SettingsGroupButton(label: "Cancel", hot: targets.isHot(.cancel, in: ui))
+                    .accessibilityLabel("Cancel")
+                    .agentsTarget(.cancel, targets)
+                SettingsSmallPrimaryButton(label: question.confirm, hot: targets.isHot(.confirm, in: ui))
+                    .accessibilityLabel(question.confirm)
+                    .agentsTarget(.confirm, targets)
+            }
+        }
+    }
+}
+
+/// What a write said: a dot, if the result earns one, then the words in 11 regular. A quiet result
+/// has no dot and reads in tertiary.
+struct AgentsResultLine: View {
+    let status: AgentsResultStatus
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if let dot = status.dot { SettingsDot(color: SettingsTint.dot(dot == .red ? .red : .amber)) }
+            Text(status.text)
+                .font(.system(size: 11))
+                .foregroundStyle(status.dot == nil ? Theme.text3 : Theme.text2)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, SettingsGrid.pad)
+        .padding(.top, SettingsMetrics.sectionGap)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
@@ -439,6 +597,166 @@ struct AgentsFolderRowView: View {
         .accessibilityLabel(spoken)
         .accessibilityAddTraits(row.selected ? .isSelected : [])
         .agentsTarget(action, targets)
+    }
+}
+
+// MARK: - Choice
+
+/// A choice page: the row's choices with a tick on the user's own value, the question under the choice
+/// that was picked, the layers that set the row, and what the change applies to. Under all of it, the
+/// last write's result.
+struct AgentsChoicePageView: View {
+    let model: AgentsSettingsModel
+    let id: HarnessRowID
+    let ui: IslandUI
+    let targets: AgentsTargets
+    var reveal: AgentsAction?
+    var scrollsToEnd = false
+
+    private enum Line: Identifiable {
+        case choice(AgentChoiceRow), question, pad
+
+        var id: String {
+            switch self {
+            case .choice(let row): "choice:\(row.option.map(String.init) ?? "hand")"
+            case .question: "question"
+            case .pad: "pad"
+            }
+        }
+    }
+
+    var body: some View {
+        let page = model.choicePage(id)
+        AgentsListFrame(keyRows: { model.keyRows(for: .list(id)) }, reveal: reveal, scrollsToEnd: scrollsToEnd) {
+            if let page {
+                let lines = lines(of: page)
+                let targetsOn = model.choicesAreTargets(page)
+                ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                    let place = RowPlace(index, of: lines.count)
+                    switch line {
+                    case .choice(let row):
+                        AgentsChoiceRowView(row: row, place: place, targetsOn: targetsOn,
+                                            saving: model.saving?.row == id && model.saving?.option == row.option,
+                                            asking: model.question?.row == id && model.question?.option == row.option,
+                                            ui: ui, targets: targets)
+                    case .question:
+                        if let question = model.question {
+                            AgentsQuestionView(question: question, place: place,
+                                               indent: SettingsGrid.markEdge - SettingsGrid.marginEdge,
+                                               ui: ui, targets: targets)
+                        }
+                    case .pad:
+                        SettingsRow(height: 8, place: place, ruleFrom: nil) { EmptyView() }
+                    }
+                }
+                SettingsGroupHeader(title: "WHERE IT COMES FROM").accessibilityAddTraits(.isHeader)
+                ForEach(Array(page.sources.enumerated()), id: \.offset) { index, source in
+                    AgentsSourceRowView(source: source, place: RowPlace(index, of: page.sources.count))
+                }
+                SettingsGroupFooter(text: page.footer)
+                if let result = model.writeStatus { AgentsResultLine(status: result) }
+            }
+        }
+        .padding(.top, SettingsMetrics.pageInset)
+        .padding(.horizontal, SettingsGrid.inset)
+    }
+
+    /// The choices top to bottom, and under the asked one its question and the 8 pt that close it.
+    private func lines(of page: AgentChoicePage) -> [Line] {
+        page.rows.flatMap { row -> [Line] in
+            let asking = model.question?.row == id && model.question?.option != nil && model.question?.option == row.option
+            return asking ? [.choice(row), .question, .pad] : [.choice(row)]
+        }
+    }
+}
+
+/// One choice: a tick in the mark column, the name at x 44 and a note at the right. A value set by
+/// hand is shown and is no target.
+struct AgentsChoiceRowView: View {
+    let row: AgentChoiceRow
+    let place: RowPlace
+    let targetsOn: Bool
+    let saving: Bool
+    /// The question is open under this row: the hairline waits for the end of it.
+    let asking: Bool
+    let ui: IslandUI
+    let targets: AgentsTargets
+
+    private var action: AgentsAction? {
+        guard targetsOn, let option = row.option else { return nil }
+        return .pick(option)
+    }
+
+    private var accessibilityText: String {
+        [row.ticked ? "selected" : nil, saving ? "saving" : row.note].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    var body: some View {
+        let hot = action.map { targets.isHot($0, in: ui) } ?? false
+        let drawn = SettingsRow(place: place, hot: hot, ruleFrom: asking ? nil : SettingsGrid.markEdge) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(Theme.text1)
+                .opacity(row.ticked ? 1 : 0)
+                .frame(width: SettingsGrid.mark)
+                .accessibilityHidden(true)
+            Text(row.name)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.text1)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.leading, SettingsGrid.gap)
+            Spacer(minLength: 12)
+            if saving || row.note != nil {
+                Text(saving ? "Saving…" : row.note ?? "")
+                    .font(.system(size: 11))
+                    .foregroundStyle(SettingsText.tertiary(hot: hot))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .contentShape(Rectangle())
+        if let action {
+            drawn.accessibilityLabel(row.name).accessibilityValue(accessibilityText)
+                .accessibilityAddTraits(row.ticked ? .isSelected : [])
+                .agentsTarget(action, targets)
+        } else {
+            drawn.accessibilityElement(children: .ignore).accessibilityLabel(row.name)
+                .accessibilityValue(accessibilityText)
+                .accessibilityAddTraits(row.ticked ? .isSelected : [])
+        }
+    }
+}
+
+/// A layer that sets the row: its name, its value and, on one of them, `In effect` or `Ignored`.
+struct AgentsSourceRowView: View {
+    let source: AgentSource
+    let place: RowPlace
+
+    var body: some View {
+        SettingsRow(place: place) {
+            Text(source.layer)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.text1)
+                .lineLimit(1)
+            Spacer(minLength: 12)
+            Text(source.value)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.text2)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let note = source.note {
+                Text(note)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.text3)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.leading, SettingsGrid.gap)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(source.layer)
+        .accessibilityValue([source.value, source.note].compactMap { $0 }.joined(separator: ", "))
     }
 }
 
