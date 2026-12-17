@@ -1,11 +1,12 @@
-import BellhopSupport
 import Darwin
 import Foundation
 import Testing
+@testable import BellhopSupport
 
 /// `ReplyReader.read` over a `socketpair`, the way the hook reads the decision server's reply. A zero
 /// window makes the deadline pass before the first look, so what is already queued on the socket
-/// decides the result and no test waits on a clock.
+/// decides the result. A test whose peer acts after the line was read does it from the reader's
+/// `afterLine` hook with a window that cannot end, so no test waits on a clock or a second thread.
 @Suite struct ReplyReaderTests {
     private struct Pair {
         let hook: Int32
@@ -16,6 +17,8 @@ import Testing
             try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
             hook = fds[0]
             peer = fds[1]
+            // A process spawned by a concurrent test must not inherit the peer and hold it open.
+            for fd in fds { try #require(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) }
         }
 
         func send(_ text: String) {
@@ -23,7 +26,10 @@ import Testing
             #expect(write(peer, bytes, bytes.count) == bytes.count)
         }
 
-        func closePeer() { close(peer) }
+        func closePeer() {
+            shutdown(peer, SHUT_WR)
+            close(peer)
+        }
         func closeHook() { close(hook) }
     }
 
@@ -50,28 +56,45 @@ import Testing
         #expect(ReplyReader.read(pair.hook, eofWindow: 0) == nil)
     }
 
+    /// A window that cannot end, for the cases where the peer's EOF is certain to come.
+    private let unbounded = Int32.max
+
     @Test func aByteThatArrivesAfterTheLineIsNoAnswerEvenWithEOFBehindIt() throws {
         let pair = try Pair()
         defer { pair.closeHook() }
-        // Whether the byte lands before or after the first read, the line is not followed by EOF alone.
-        let writer = Thread {
-            pair.send("allow\n")
+        pair.send("allow\n")
+        var hookRuns = 0
+        let answer = ReplyReader.read(pair.hook, limit: ReplyReader.replyLimit, eofWindow: unbounded) {
+            hookRuns += 1
             pair.send("x")
             pair.closePeer()
         }
-        writer.start()
-        #expect(ReplyReader.read(pair.hook, eofWindow: 5000) == nil)
+        #expect(hookRuns == 1, "the byte was written after the line was read, so the EOF wait is what saw it")
+        #expect(answer == nil)
     }
 
-    @Test func aLineThenEOFThatArrivesWithinAWideWindowIsTheAnswer() throws {
+    @Test func aLineThenEOFThatArrivesAfterTheLineWasReadIsTheAnswer() throws {
         let pair = try Pair()
         defer { pair.closeHook() }
-        let writer = Thread {
-            pair.send("deny\n")
+        pair.send("deny\n")
+        var hookRuns = 0
+        let answer = ReplyReader.read(pair.hook, limit: ReplyReader.replyLimit, eofWindow: unbounded) {
+            hookRuns += 1
             pair.closePeer()
         }
-        writer.start()
-        #expect(ReplyReader.read(pair.hook, eofWindow: 5000).map { String(decoding: $0, as: UTF8.self) } == "deny")
+        #expect(hookRuns == 1)
+        #expect(answer.map { String(decoding: $0, as: UTF8.self) } == "deny")
+    }
+
+    @Test func theHookDoesNotRunWhenBytesAlreadyFollowTheLine() throws {
+        let pair = try Pair()
+        defer { pair.closeHook() }
+        pair.send("allow\ndeny")
+        pair.closePeer()
+        var hookRuns = 0
+        let answer = ReplyReader.read(pair.hook, limit: ReplyReader.replyLimit, eofWindow: unbounded) { hookRuns += 1 }
+        #expect(hookRuns == 0)
+        #expect(answer == nil)
     }
 
     @Test func eofBeforeAnyNewlineIsNoAnswer() throws {
@@ -93,6 +116,22 @@ import Testing
         let pair = try Pair()
         defer { pair.closeHook() }
         pair.send(String(repeating: "a", count: 600))
+        pair.closePeer()
+        #expect(ReplyReader.read(pair.hook, limit: 512, eofWindow: 0) == nil)
+    }
+
+    @Test func aTerminatedLineExactlyAtTheLimitIsTheAnswer() throws {
+        let pair = try Pair()
+        defer { pair.closeHook() }
+        pair.send(String(repeating: "a", count: 512) + "\n")
+        pair.closePeer()
+        #expect(ReplyReader.read(pair.hook, limit: 512, eofWindow: 0) == Data(repeating: 0x61, count: 512))
+    }
+
+    @Test func aTerminatedLineOneByteOverTheLimitIsNoAnswerWithEOFBehindIt() throws {
+        let pair = try Pair()
+        defer { pair.closeHook() }
+        pair.send(String(repeating: "a", count: 513) + "\n")
         pair.closePeer()
         #expect(ReplyReader.read(pair.hook, limit: 512, eofWindow: 0) == nil)
     }

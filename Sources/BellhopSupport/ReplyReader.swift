@@ -11,11 +11,17 @@ public enum ReplyReader {
 
     /// The one reply line (newline dropped). The app writes one reply line and closes the
     /// connection, so a reply counts only if EOF follows the newline. Nil on EOF before a line, an
-    /// error or reset, too much, any byte after the line (already read or arriving later: `allow`
-    /// then `deny` is no answer), or no EOF by the end of `eofWindow`. The window is a total
-    /// deadline, so EINTR and partial waits cannot stretch it, and it only bounds the wait: an EOF
-    /// already present when it ends still counts.
+    /// error or reset, a line longer than `limit` bytes (newline excluded), any byte after the line
+    /// (already read or arriving later: `allow` then `deny` is no answer), or no EOF by the end of
+    /// `eofWindow`. The window is a total deadline, so EINTR and partial waits cannot stretch it,
+    /// and it only bounds the wait: an EOF already present when it ends still counts.
     public static func read(_ fd: Int32, limit: Int = replyLimit, eofWindow: Int32 = replyEOFWindowMs) -> Data? {
+        read(fd, limit: limit, eofWindow: eofWindow, afterLine: {})
+    }
+
+    /// `read`, with `afterLine` run once the line is in and nothing followed it yet, before the wait
+    /// for EOF. A test writes the extra byte from there, so it always arrives after the line was read.
+    static func read(_ fd: Int32, limit: Int, eofWindow: Int32, afterLine: () -> Void) -> Data? {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 256)
         while data.count <= limit {
@@ -24,7 +30,9 @@ public enum ReplyReader {
             if n <= 0 { return nil }
             data.append(contentsOf: chunk[0..<n])
             guard let newline = data.firstIndex(of: 0x0A) else { continue }
-            guard data.index(after: newline) == data.endIndex, awaitEOF(fd, window: eofWindow) else { return nil }
+            guard newline - data.startIndex <= limit, data.index(after: newline) == data.endIndex else { return nil }
+            afterLine()
+            guard awaitEOF(fd, window: eofWindow) else { return nil }
             return Data(data[data.startIndex..<newline])
         }
         return nil

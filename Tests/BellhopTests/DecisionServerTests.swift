@@ -543,9 +543,9 @@ private func drainMain() {
         let r = try rig()
         defer { cleanUp(r) }
         var held: [Client] = []
-        for _ in 0..<8 {
+        for i in 0..<8 {
             let c = try #require(Client(path: r.path))
-            c.send(line())
+            c.send(line("{\"n\":\(i)}"))
             held.append(c)
         }
         r.seen.wait(lines: 8)
@@ -557,8 +557,11 @@ private func drainMain() {
         drainMain()
         #expect(r.seen.count == 8)
 
+        // The first request to arrive need not be the first client to connect; finish the connection
+        // that request came in on and read from the client that sent it.
+        let first = try #require(held.indices.first { r.seen.line(0) == Data("{\"n\":\($0)}".utf8) })
         r.seen.connection(0).finish(nil)
-        #expect(held[0].readToEnd().eof)
+        #expect(held[first].readToEnd().eof)
         let tenth = try #require(Client(path: r.path))
         tenth.send(line("{\"n\":10}"))
         r.seen.wait(lines: 9)
@@ -615,9 +618,11 @@ private func drainMain() {
 
         // Plain posix_spawn inherits every descriptor that is not close-on-exec.
         var pid: pid_t = 0
-        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("30"), nil]
+        let arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("30"), nil]
         defer { arguments.forEach { free($0) } }
-        #expect(posix_spawn(&pid, "/bin/sleep", nil, nil, arguments, environ) == 0)
+        // `kill(0, ...)` signals the test's own process group, so cleanup is armed only for a real child.
+        try #require(posix_spawn(&pid, "/bin/sleep", nil, nil, arguments, environ) == 0)
+        try #require(pid > 0)
         defer {
             kill(pid, SIGKILL)
             var status: Int32 = 0
@@ -959,21 +964,31 @@ private func drainMain() {
 
     // MARK: A reply that cannot be written at once
 
-    /// A `write` that fails with `errors` first, then writes `chunk` bytes at a time.
+    /// A `write` that fails with `errors` first, then writes `chunk` bytes at a time; with `forever`
+    /// set, it fails with that error on every call.
     private final class FlakyWrite: @unchecked Sendable {
         private let lock = NSLock()
         private var errors: [Int32]
+        private let forever: Int32?
         private let chunk: Int
         private(set) var calls = 0
 
         init(errors: [Int32], chunk: Int = .max) {
             self.errors = errors
+            forever = nil
             self.chunk = chunk
+        }
+
+        init(alwaysFailingWith error: Int32) {
+            errors = []
+            forever = error
+            chunk = .max
         }
 
         func callAsFunction(_ fd: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
             let fail = lock.withLock { () -> Int32? in
                 calls += 1
+                if let forever { return forever }
                 return errors.isEmpty ? nil : errors.removeFirst()
             }
             if let fail {
@@ -984,6 +999,23 @@ private func drainMain() {
         }
     }
 
+    /// A clock that moves `step` nanoseconds on every reading, so a write deadline passes after a
+    /// fixed number of retries however fast or slow the machine runs.
+    private final class SteppedClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private let step: UInt64
+        private var current: UInt64 = 0
+
+        init(step: UInt64) { self.step = step }
+
+        func callAsFunction() -> UInt64 {
+            lock.withLock {
+                defer { current += step }
+                return current
+            }
+        }
+    }
+
     @Test(arguments: [
         ([EAGAIN], Int.max), ([EAGAIN, EAGAIN, EAGAIN], Int.max), ([ENOBUFS, ENOBUFS], Int.max),
         ([EINTR, EAGAIN, ENOBUFS], Int.max), ([], 1), ([EAGAIN], 1),
@@ -991,6 +1023,7 @@ private func drainMain() {
     func aReplyThatCannotBeWrittenAtOnceIsStillDeliveredWhole(errors: [Int32], chunk: Int) throws {
         let flaky = FlakyWrite(errors: errors, chunk: chunk)
         var limits = undated()
+        limits.now = { 0 }  // the write deadline never passes, so only the retries decide the result
         limits.write = { flaky($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
@@ -1005,10 +1038,12 @@ private func drainMain() {
     }
 
     @Test(arguments: [EAGAIN, ENOBUFS])
-    func aSocketThatNeverTakesTheReplyEndsUnansweredWithinTheWriteTimeout(error: Int32) throws {
-        let flaky = FlakyWrite(errors: Array(repeating: error, count: 1_000_000))
+    func aSocketThatNeverTakesTheReplyEndsUnansweredOnceTheWriteDeadlinePasses(error: Int32) throws {
+        let flaky = FlakyWrite(alwaysFailingWith: error)
+        let clock = SteppedClock(step: 30_000_000)
         var limits = undated()
         limits.writeTimeout = 0.1
+        limits.now = { clock() }
         limits.write = { flaky($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
@@ -1019,7 +1054,7 @@ private func drainMain() {
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
         #expect(eof)
-        #expect(flaky.calls > 1)
+        #expect(flaky.calls == 4, "a retry per clock step until the deadline passes")
     }
 
     /// A `write` that sends `first` bytes of the first call, then fails with `error` for good.
@@ -1049,8 +1084,13 @@ private func drainMain() {
 
     @Test func aKernelOutOfBuffersIsRetriedAfterAPauseNotSpunOn() throws {
         let stuck = StuckWrite(first: 0, error: ENOBUFS)
+        let clock = SteppedClock(step: 300_000_000)
+        let pauses = Box<[Int32]>()
+        pauses.set([])
         var limits = undated()
         limits.writeTimeout = 1
+        limits.now = { clock() }
+        limits.pause = { ms in pauses.set((pauses.value ?? []) + [ms]) }
         limits.write = { stuck($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }
@@ -1061,16 +1101,19 @@ private func drainMain() {
         let (bytes, eof) = client.readToEnd()
         #expect(bytes.isEmpty)
         #expect(eof)
-        // A pause of about 10 ms allows about 100 calls in a second; a spin makes many thousands.
-        #expect(stuck.calls > 1)
-        #expect(stuck.calls < 200)
+        // The clock reads 0 (deadline 1 s), then 0.3, 0.6, 0.9 s: three retries, each after a 10 ms
+        // pause, and the fourth reading at 1.2 s ends the wait. A spin would make calls with no pause.
+        #expect(stuck.calls == 4)
+        #expect(pauses.value == [10, 10, 10])
     }
 
     @Test(arguments: [EAGAIN, ENOBUFS])
     func aPartlyWrittenReplyThatCannotFinishNeverLooksLikeAFullLine(error: Int32) throws {
         let stuck = StuckWrite(first: 5, error: error)
+        let clock = SteppedClock(step: 30_000_000)
         var limits = undated()
         limits.writeTimeout = 0.1
+        limits.now = { clock() }
         limits.write = { stuck($0, $1, $2) }
         let r = try rig(limits: limits)
         defer { cleanUp(r) }

@@ -91,6 +91,10 @@ fileprivate func serverWithWideSocket(
     return server
 }
 
+/// A receive timeout that cannot fire during a test, for fixtures that wait on a delivery: a sender that
+/// is held off the CPU after it connects must not lose its event to the server's real timeout.
+private let neverTimesOut: TimeInterval = 3_600
+
 @Suite(.serialized) struct EventServerTests {
     @Test func theSocketIsOwnerOnlyAndDeliversAnEvent() throws {
         let directory = try makeTempDirectory()
@@ -98,10 +102,11 @@ fileprivate func serverWithWideSocket(
         let path = directory + "/e.sock"
         let got = DispatchSemaphore(value: 0)
         let server = EventServer(path: path) { _ in got.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         #expect(fileMode(path).map { $0 & S_IFMT } == S_IFSOCK)
         #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
-        #expect(send("{\"v\":1}", to: path) == true)
+        try #require(send("{\"v\":1}", to: path) == true)
         got.wait()
     }
 
@@ -189,7 +194,7 @@ fileprivate func serverWithWideSocket(
         let server = EventServer(path: path) { _ in }
         server.afterAccept = { accepted.record(fcntl($0, F_GETFD)) }
         try server.start()
-        #expect(send("{\"v\":1}", to: path) == true)
+        try #require(send("{\"v\":1}", to: path) == true)
         accepted.seen.wait()
         let flags = try #require(accepted.value)
         #expect(flags >= 0 && flags & FD_CLOEXEC != 0)
@@ -351,6 +356,7 @@ fileprivate func serverWithWideSocket(
             return peer.value
         }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
@@ -358,7 +364,7 @@ fileprivate func serverWithWideSocket(
         #expect(checked.value == 1)
         #expect(handled.value == 0, "another uid's event is dropped")
         peer.value = getuid()
-        #expect(send("{\"v\":1}", to: path) == true)
+        try #require(send("{\"v\":1}", to: path) == true)
         delivered.wait()  // the owner is served
     }
 
@@ -375,6 +381,7 @@ fileprivate func serverWithWideSocket(
             return nil
         }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
@@ -397,13 +404,14 @@ fileprivate func serverWithWideSocket(
         let rejected = DispatchSemaphore(value: 0)
         server.peerUID = { _ in peer.value }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
         #expect(send("{\"v\":1}", to: path) { rejected.wait() } != nil, "it connected")
         #expect(handled.value == 0)
         peer.value = getuid()
-        #expect(send("{\"v\":1}", to: path) == true)
+        try #require(send("{\"v\":1}", to: path) == true)
         delivered.wait()  // the owner is served
     }
 
@@ -520,14 +528,19 @@ fileprivate func serverWithWideSocket(
         let path = directory + "/e.sock"
         let received = Received()
         let server = EventServer(path: path) { received.add($0) }
-        // Short enough to keep the test brief, long enough that a client which writes right after it connects
-        // is never cut off, however loaded the runner is. Every connection gets this timeout, not only the silent one.
-        server.readTimeout = 3
+        // The timeout is read as each connection is accepted. The silent client, accepted first, gets a short
+        // one, which is what is under test; the client behind it gets one that cannot fire, so a sender held
+        // off the CPU after it connects is never cut off.
+        let accepted = Counter()
+        server.afterAccept = { [unowned server] _ in
+            server.readTimeout = accepted.value == 0 ? 0.05 : neverTimesOut
+            accepted.increment()
+        }
         try server.start()
         let silent = try #require(connect(to: path), "the silent client connected")
         defer { close(silent) }
         // Reads are serial, so without a receive timeout this event waits behind the silent client for good.
-        #expect(send("{\"n\":2}", to: path) == true)
+        try #require(send("{\"n\":2}", to: path) == true)
         received.wait(count: 1)  // the event behind the silent client, delivered while it was still connected
         #expect(received.numbers == [2])
         // The server hung up on the silent client rather than waiting on it: end of file, not a pending read.
@@ -546,15 +559,16 @@ fileprivate func serverWithWideSocket(
         let received = Received()
         let server = EventServer(path: path) { received.add($0) }
         server.maxPayload = 1024
+        server.readTimeout = neverTimesOut
         try server.start()
         func event(_ n: Int, padding: Int) -> String {
             "{\"n\":\(n),\"pad\":\"" + String(repeating: "a", count: padding) + "\"}"
         }
-        #expect(send(event(1, padding: 500), to: path) == true)
+        try #require(send(event(1, padding: 500), to: path) == true)
         // Far past the cap plus one read buffer, so what the server keeps is cut off mid-object. The server
         // closes on the client part-way through, so the client's write may report that.
         _ = send(event(2, padding: 300_000), to: path)
-        #expect(send(event(3, padding: 500), to: path) == true)
+        try #require(send(event(3, padding: 500), to: path) == true)
         // Connections are read in order, so once the third is delivered the second has been dealt with.
         received.wait(count: 2)
         #expect(received.numbers == [1, 3])

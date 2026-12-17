@@ -574,9 +574,11 @@ alarm, their 5 s (Codex 3 s) timeouts and their contract: exit 0, empty stdout, 
      `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}`
    - anything else, EOF, error, or any byte after the reply line -> print nothing.
    The reply counts only if it is exactly one line and the app then closes the connection: after
-   the newline the waiter reads until EOF. Any byte before EOF, a read error, or no EOF within
-   2 s (total deadline) -> print nothing. The app writes one reply line and closes at once, so
-   the answer is not delayed.
+   the newline the waiter reads until EOF. Any byte before EOF, a read error, or no EOF by the
+   end of a 2 s window (total deadline) -> print nothing. The window bounds the wait, not when
+   the EOF happened: an EOF already queued when the window ends still counts, because it proves
+   the app sent one line and closed. The app writes one reply line and closes at once, so the
+   answer is not delayed. A line longer than the reply limit is rejected even when EOF follows.
 7. Exit 0 always.
 
 **`decide.sock` in the app (`DecisionServer.swift`).** Same directory, mode 0600, created after
