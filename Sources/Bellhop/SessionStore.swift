@@ -266,6 +266,14 @@ final class SessionStore {
         if !replay { onLiveEvent?(s, name) }
     }
 
+    /// A permission was answered in Bellhop: the row stops asking now, not at the session's next event.
+    /// If the harness did not take the answer its own prompt is still up, and its `permission_prompt`
+    /// notification raises the row again. Silent, since the answer is the user's own doing.
+    func permissionAnswered(sessionID: String, agentID: String?, tool: String) {
+        guard var s = sessions[sessionID], s.dropAnsweredPermission(from: agentID, tool: tool, at: clock()) else { return }
+        sessions[sessionID] = s
+    }
+
     // MARK: Smart text
 
     /// An empty title means none. Ignored for a session that is gone.
