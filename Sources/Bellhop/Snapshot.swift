@@ -74,6 +74,7 @@ enum Snapshot {
                 Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
                      recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
+                Shot(name: "11-jump-recovery-no-terminal", store: full, history: recent, mode: .expanded, recovery: .codexNoTerminal),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),

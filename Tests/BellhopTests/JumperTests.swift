@@ -423,14 +423,27 @@ private func past(_ id: String, agent: String = "claude", cwd: String = "/work/a
         #expect(rec.untouched)
     }
 
-    @Test func noTerminalNoticeOffersNeitherResumeNorRetry() {
+    @Test func noTerminalNoticeOffersRetryAndNeverResume() {
         #expect(JumpIssue.codexNoTerminal.message == "This Codex run has no terminal Bellhop can open.")
-        for isRecent in [false, true] {
-            let recovery = JumpRecovery(sessionID: "s1", issue: .codexNoTerminal, isRecent: isRecent)
-            #expect(recovery.buttons(canRetry: true).isEmpty)
-        }
+        let live = JumpRecovery(sessionID: "s1", issue: .codexNoTerminal)
+        #expect(live.buttons(canRetry: true).map(\.label) == ["Retry jump"])
+        #expect(live.buttons(canRetry: true).map(\.target) == [.retryJump])
+        #expect(live.buttons(canRetry: false).isEmpty)
         let closed = JumpRecovery(sessionID: "s1", issue: .codexTerminalClosed)
         #expect(closed.buttons(canRetry: true).map(\.label) == ["Resume in Terminal", "Retry jump"])
+    }
+
+    @Test func aRetryAfterTheOriginatorArrivesOpensVSCode() {
+        let rec = JumpRecorder()
+        rec.handlers = ["vscode"]
+        var s = live("019a-b", agent: "codex", cwd: "/work/app")
+        var outcomes: [JumpIssue?] = []
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(outcomes == [.codexNoTerminal])
+        #expect(rec.urls.isEmpty)
+        s.originator = "codex_vscode"
+        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
+        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
     }
 
     @Test func terminalTabFoundDoesNothingMore() {

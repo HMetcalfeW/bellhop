@@ -23,12 +23,13 @@ struct JumpRecovery {
 
     func buttons(canRetry: Bool) -> [(label: String, target: IslandTarget)] {
         var buttons: [(String, IslandTarget)] = []
-        // A run another tool owns: resuming would start a second one on its thread, and a retry finds the same nothing.
-        if issue == .codexNoTerminal { return buttons }
         if canRetry {
             if isRecent {
                 if issue != .invalidSessionID { buttons.append(("Try Again", .retryJump)) }
             } else {
+                // Not for `codexNoTerminal`: that run has no terminal and no recorded origin yet, so it may
+                // still be going under another tool and a resume would start a second one on its thread.
+                // Retry can succeed once the originator has been read.
                 if issue == .codexTerminalClosed { buttons.append(("Resume in Terminal", .resumeClosedSession)) }
                 if issue != .codexCommandMissing { buttons.append(("Retry jump", .retryJump)) }
             }

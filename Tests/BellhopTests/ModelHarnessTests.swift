@@ -421,6 +421,57 @@ private enum Files {
         await pastDeferralTimers(of: store)
         #expect(calls == 1)  // the session was replaced, so there is nothing to jump to
     }
+
+    @MainActor
+    @Test func aJumpReadsAgainForARunWithNoTerminalWhoseRolloutAppearedLate() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var rollout: TitleLookup.Details?
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return rollout }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(store.sessions["a"]?.origin == .unknown)
+        #expect(reads == 1)
+        rollout = .init(originator: "codex_vscode")
+        #expect(!store.deferJumpIfNeeded("a") { _ in })  // settled before the click proceeds
+        #expect(reads == 2)
+        #expect(store.sessions["a"]?.origin == .vscode)
+    }
+
+    @MainActor
+    @Test func aRunWithNoRolloutIsReadOncePerClickAndStaysUnknown() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }
+        store.ingest(agentEnvelope("SessionStart", session: "a", agent: "codex", ts: 1))
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(!store.deferJumpIfNeeded("a") { _ in })
+        #expect(reads == 3)
+        #expect(store.sessions["a"]?.origin == .unknown)
+    }
+
+    @MainActor
+    @Test func aJumpDoesNotReadAgainWhenATerminalOrAnOriginatorIsKnown() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return .init(originator: "codex_cli_rs") }
+        store.ingest(agentEnvelope("SessionStart", session: "tty", agent: "codex", ts: 1, tty: "ttys004"))
+        store.ingest(agentEnvelope("SessionStart", session: "known", agent: "codex", ts: 1))
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("tty") { _ in })
+        #expect(!store.deferJumpIfNeeded("known") { _ in })
+        #expect(reads == before)
+    }
+
+    @MainActor
+    @Test func aClaudeJumpNeverReadsTheRolloutAgain() {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var reads = 0
+        store.detailsLookup = { _, _, _ in reads += 1; return nil }
+        store.ingest(agentEnvelope("SessionStart", session: "c", ts: 1))
+        let before = reads
+        #expect(!store.deferJumpIfNeeded("c") { _ in })
+        #expect(reads == before)
+    }
 }
 
 @Suite struct CodexResumeByRolloutTests {

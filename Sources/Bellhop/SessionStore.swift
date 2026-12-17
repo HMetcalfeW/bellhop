@@ -404,6 +404,7 @@ final class SessionStore {
     /// metadata queue has not got there within `jumpDeferralLimit`, the jump goes ahead with
     /// what is known, so a click is never swallowed by a slow lookup.
     func deferJumpIfNeeded(_ id: String, completion: @escaping (AgentSession) -> Void) -> Bool {
+        if let session = sessions[id] { rereadMissingOriginator(session) }
         guard let session = sessions[id], needsJumpMetadata(session), let context = titleContexts[id] else { return false }
         let deliver = metadataDelivery
         let settled = Flag()
@@ -418,6 +419,16 @@ final class SessionStore {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + jumpDeferralLimit) { [weak self] in finish(self) }
         return true
+    }
+
+    /// A Codex run with no terminal and no originator yet may be a VS Code thread whose rollout was
+    /// written after the last hook read it. Hooks are the only other trigger, so a click reads again;
+    /// otherwise the jump would give up on a thread that is in VS Code.
+    private func rereadMissingOriginator(_ session: AgentSession) {
+        guard session.agent == CodexHistory.agent, session.originator == nil, !session.hasTerminal,
+              detailsLookup != nil, pendingDetails[session.id] == nil else { return }
+        metadataRevision += 1
+        refreshMetadata(session, revision: metadataRevision, branch: false, title: true, transcriptPath: nil)
     }
 
     /// Routing metadata can settle while a prepared jump waits for an earlier focus action.
