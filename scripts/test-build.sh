@@ -21,7 +21,8 @@ mkdir -p "$sparkle/XPCServices/Installer.xpc" "$sparkle/XPCServices/Downloader.x
 : > "$sparkle/Sparkle"
 : > "$sparkle/Autoupdate"
 ln -s B "$dir/bin/Sparkle.framework/Versions/Current"
-# The fake app binary logs how it was run. FAKE_LAUNCH_FAILS=1 makes it die as dyld does when
+# The fake app binary logs how it was run, including the --snapshot directory it was given, which
+# must exist while it runs. FAKE_LAUNCH_FAILS=1 makes it die as dyld does when
 # library validation rejects a framework.
 cat > "$dir/bin/Bellhop" <<'STUB'
 #!/bin/bash
@@ -128,7 +129,8 @@ chmod +x "$proj/scripts/relaunch.sh"
 export FAKE_DIR="$dir"
 # A temp HOME and keychain path keep the owner's ~/Applications and signing keychain out of reach.
 export HOME="$dir/home"
-# The launch check's temp dirs land here, so the tests can see that they are removed.
+# The launch check's snapshot directory must be created here (the build's TMPDIR) and removed
+# again, so the tests can tell a leak from a clean-up.
 mkdir -p "$dir/tmp"
 export TMPDIR="$dir/tmp"
 export BELLHOP_SIGN_KEYCHAIN="$dir/no-such.keychain-db"
@@ -170,7 +172,8 @@ ordered() {
 }
 
 # With the stable identity: every signature carries the hardened runtime, and Sparkle's parts are
-# signed with the same identity first, inside out, so library validation loads the framework.
+# signed with the app's identity first, inside out, as scripts/release.sh does. The app's dev
+# entitlements, not the matching identity, are what let it load them.
 SP="build/Bellhop.app/Contents/Frameworks/Sparkle.framework"
 FAKE_IDENTITY=1 build
 check "build with the identity succeeds" test "$code" -eq 0
@@ -227,23 +230,38 @@ check "ad hoc signs the hook before the app" ordered 'id=dev.bellhop.hook' 'id=d
 check "ad hoc signs Sparkle's parts ad hoc too" calls_have "codesign sign=- id= options=runtime entitlements= target=$SP/Versions/B/Autoupdate"
 check "ad hoc build signs five Sparkle parts, the hook and the app" test "$(codesigns)" -eq 7
 
-# The launch check runs the signed bundle's own binary as --snapshot into a temp dir, after every
-# signature and before "Built"; a bundle that dyld rejects fails the build before any install.
+# The launch check runs only for install: the signed bundle's own binary as --snapshot into a temp
+# dir under TMPDIR, after every signature and before the running app is stopped. A plain build never
+# launches. A bundle that dyld rejects fails the install before anything is stopped or replaced.
+# launched_dir: the --snapshot directory the fake app was given, or nothing.
+launched_dir() { sed -n 's/^launch --snapshot //p' "$dir/calls.log" | head -1; }
 FAKE_IDENTITY=1 build
-check "the launch check runs the built binary in snapshot mode" calls_have "launch --snapshot "
+check "a plain build succeeds" test "$code" -eq 0
+check "a plain build does not launch the app" calls_lack "launch "
+check "a plain build creates no launch-check dir" test -z "$(ls -A "$dir/tmp")"
+FAKE_IDENTITY=1 FAKE_LAUNCH_FAILS=1 build
+check "a plain build is not failed by a launch it never makes" test "$code" -eq 0
+FAKE_IDENTITY=1 build install
+check "install succeeds with a passing launch check" test "$code" -eq 0
+check "install runs the built binary in snapshot mode" calls_have "launch --snapshot "
 check "the launch check runs once" test "$(grep -c '^launch ' "$dir/calls.log")" -eq 1
 check "the launch check runs after the app is signed" ordered 'id=dev.bellhop.app' 'launch --snapshot'
-check "the launch check renders into a temp dir that is removed" test -z "$(ls -d "$dir/tmp"/bellhop-launch-check.* 2>/dev/null)"
-check "a passing launch check lets the build report success" has "Built build/Bellhop.app"
+check "the launch check runs before the running app is stopped" ordered 'launch --snapshot' 'relaunch stop'
+check "the launch check runs before the bundle is copied" ordered 'launch --snapshot' 'ditto build/Bellhop.app'
+check "the launch check renders into a dir under the build's TMPDIR" test "$(dirname "$(launched_dir)")" = "$dir/tmp"
+check "the launch check dir is removed after the build" test -n "$(launched_dir)" -a ! -e "$(launched_dir)"
+check "no launch-check dir is left in TMPDIR" test -z "$(ls -A "$dir/tmp")"
 FAKE_IDENTITY=1 FAKE_LAUNCH_FAILS=1 build install
-check "a failing launch fails the build" test "$code" -ne 0
+check "a failing launch fails the install" test "$code" -ne 0
 check "a failing launch shows the loader error" has "different Team IDs"
 check "a failing launch says the bundle does not launch" has "does not launch"
 check "a failing launch is not reported as built" lacks "Built "
 check "a failing launch does not stop the running app" calls_lack "relaunch"
+check "a failing launch does not copy the bundle" calls_lack "ditto build/Bellhop.app"
 check "a failing launch does not install" test ! -e "$dir/home/Applications"
 check "a failing launch still signed everything first" test "$(codesigns)" -eq 7
-check "a failing launch cleans up its temp dir" test -z "$(ls -d "$dir/tmp"/bellhop-launch-check.* 2>/dev/null)"
+check "a failing launch removes its dir" test -n "$(launched_dir)" -a ! -e "$(launched_dir)"
+check "a failing launch leaves nothing in TMPDIR" test -z "$(ls -A "$dir/tmp")"
 
 # A failing codesign fails the build, and nothing is reported as built or installed.
 FAKE_IDENTITY=1 FAKE_CODESIGN_FAILS=app build install

@@ -55,14 +55,18 @@ plutil -insert 'com\.apple\.security\.cs\.disable-library-validation' -bool true
 codesign --force --sign "$SIGN" --identifier dev.bellhop.app --options runtime \
   --entitlements "$DEV_ENTITLEMENTS" "$APP"
 
-# dyld rejects a bundle whose libraries fail validation, and only at launch. Rendering the snapshots
-# (the one safe way to run the app: it exits and starts no island) proves the bundle loads.
-launch_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-launch-check.XXXXXXXX")"
-trap 'rm -rf "$launch_dir"' EXIT
-if ! launch_out="$("$APP/Contents/MacOS/Bellhop" --snapshot "$launch_dir" 2>&1)"; then
-  echo "$launch_out" >&2
-  echo "error: the signed $APP does not launch (see above); not installing it" >&2
-  exit 1
+# dyld rejects a bundle whose libraries fail validation, and only at launch. Before an install
+# replaces the working app, rendering the snapshots (the one safe way to run the app: it exits and
+# starts no island) proves the new bundle loads. A plain build never launches, so sandboxes and
+# headless sessions can still build.
+if [ "${1:-}" = "install" ]; then
+  launch_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-launch-check.XXXXXXXX")"
+  trap 'rm -rf "$launch_dir"' EXIT
+  if ! launch_out="$("$APP/Contents/MacOS/Bellhop" --snapshot "$launch_dir" 2>&1)"; then
+    echo "$launch_out" >&2
+    echo "error: the signed $APP does not launch (see above); not installing it" >&2
+    exit 1
+  fi
 fi
 echo "Built $APP"
 
