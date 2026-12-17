@@ -91,7 +91,8 @@ enum ApprovalPolicy {
     /// the rest. A dangling symlink is followed to where it points: writing through it would
     /// create the target, wherever that is. Nil whenever the answer is uncertain: a link loop, a
     /// link target whose `..` steps out of anything but a real directory (a link's `..` is its
-    /// target's parent, not the text's), or a name that exists but cannot be examined.
+    /// target's parent, not the text's), a name below something that is not a directory, or a name
+    /// that exists but cannot be examined.
     static func realPath(_ path: String, depth: Int = 0) -> String? {
         guard depth < 16 else { return nil }
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
@@ -110,13 +111,21 @@ enum ApprovalPolicy {
             }
             return realPath(next, depth: depth + 1)
         }
-        // A missing name is appended to its resolved parent. Below a file nothing can exist, so the
-        // same holds; any other failure (a loop, no permission) leaves the path unknown.
+        // A missing name is appended to its resolved parent. Any other failure leaves the path
+        // unknown: below a regular file (ENOTDIR) the path names nothing a tool could create, and a
+        // loop or a denied lookup hides where it leads.
         let failure = errno
-        guard failure == ENOENT || failure == ENOTDIR, path != "/",
+        guard failure == ENOENT, path != "/",
               let name = ProjectPaths.components(of: path).last,
               let parent = realPath(ProjectPaths.parent(of: path), depth: depth) else { return nil }
         return (parent == "/" ? "" : parent) + "/" + name
+    }
+
+    /// True when `path` exists and is a directory, following links. The session's working
+    /// directory must be one: `realPath` settles a missing name too, for targets a tool will create.
+    static let isExistingDirectory: (String) -> Bool = { path in
+        var info = stat()
+        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
     }
 
     /// True when `path` is a directory and not a link to one, so `..` below it lands where the text says.
@@ -138,7 +147,8 @@ enum ApprovalPolicy {
     static func evaluate(
         request: ApprovalRequest, config: ApprovalPolicyConfig, away: Bool,
         home: String = NSHomeDirectory(),
-        resolve: @escaping (String) -> String? = resolvePath
+        resolve: @escaping (String) -> String? = resolvePath,
+        isDirectory: (String) -> Bool = isExistingDirectory
     ) -> Eligibility {
         if let reason = gate(request, config, away) { return .no(reason) }
         if isShellTool(request.toolName) { return .no(.shellNotRemote) }
@@ -146,7 +156,7 @@ enum ApprovalPolicy {
         guard config.allows(category) else { return .no(.categoryOff) }
         guard !request.oversize else { return .no(.oversize) }
         guard let input = request.toolInput else { return .no(.malformed) }
-        guard let paths = ProjectPaths(cwd: request.cwd, home: home, resolve: resolve) else {
+        guard let paths = ProjectPaths(cwd: request.cwd, home: home, resolve: resolve, isDirectory: isDirectory) else {
             return .no(.badCwd)
         }
         let target: ToolTarget
@@ -237,15 +247,15 @@ struct ProjectPaths {
     private let homes: Set<String>
 
     /// Nil when `cwd` is not absolute, steps `..` out of a symlinked directory (the shell would
-    /// start somewhere other than the path written), cannot be resolved, or is the home directory,
-    /// any ancestor of it (`/`, `/Users`), or a direct child of home. Nil too when home cannot be
-    /// resolved, since its protected locations could not be placed.
-    init?(cwd: String, home: String, resolve: @escaping (String) -> String?) {
+    /// start somewhere other than the path written), cannot be resolved, is not an existing
+    /// directory, or is the home directory, any ancestor of it (`/`, `/Users`), or a direct child of
+    /// home. Nil too when home cannot be resolved, since its protected locations could not be placed.
+    init?(cwd: String, home: String, resolve: @escaping (String) -> String?, isDirectory: (String) -> Bool) {
         guard cwd.scalarStarts(with: "/"),
               let home = ProjectPaths.lexical(home, base: "/", home: home),
               let lexicalRoot = ProjectPaths.lexical(cwd, base: "/", home: home,
                                                      canStepOut: ProjectPaths.stepOutTest(resolve)),
-              let root = resolve(lexicalRoot), let realHome = resolve(home) else { return nil }
+              let root = resolve(lexicalRoot), isDirectory(root), let realHome = resolve(home) else { return nil }
         self.home = home
         self.resolve = resolve
         self.lexicalRoot = lexicalRoot
@@ -325,15 +335,24 @@ struct ProjectPaths {
 
     /// Where `.claude` sits when the root is a Claude Code worktree, `<repo>/.claude/worktrees/<name>`,
     /// or any folder inside one. A repository name must come before it (a worktree at `/` is no
-    /// repository's), and not `node_modules`, whose `.claude` belongs to a package, not to the user.
+    /// repository's), and no `node_modules` anywhere above it: such a `.claude` belongs to a package,
+    /// not to the user. The exemption needs the marker's exact names, ASCII case aside; the volume's
+    /// wider folding would also accept `worktreeſ`, which on a case-sensitive volume is another
+    /// folder inside the protected `.claude`.
     static func worktreeMarker(_ rootParts: [String]) -> Int? {
-        let names = rootParts.map(ProtectedPaths.fold)
-        guard names.count >= 4 else { return nil }
-        for at in stride(from: names.count - 3, through: 1, by: -1)
-        where names[at] == ".claude" && names[at + 1] == "worktrees" {
-            return names[at - 1] == "node_modules" ? nil : at
+        guard rootParts.count >= 4 else { return nil }
+        for at in stride(from: rootParts.count - 3, through: 1, by: -1)
+        where asciiLowercased(rootParts[at]) == ".claude" && asciiLowercased(rootParts[at + 1]) == "worktrees" {
+            let above = rootParts[..<at].map(ProtectedPaths.fold)
+            return above.contains("node_modules") ? nil : at
         }
         return nil
+    }
+
+    /// `name` with ASCII letters lowercased, or nil when it holds anything but ASCII.
+    private static func asciiLowercased(_ name: String) -> String? {
+        guard name.unicodeScalars.allSatisfy(\.isASCII) else { return nil }
+        return name.lowercased()
     }
 
     /// True when a protected directory sits anywhere in `full`, above the root or below it. A
@@ -352,13 +371,15 @@ struct ProjectPaths {
         return ProtectedPaths.hasProtectedDirectory(components: parts)
     }
 
-    /// `pattern` without the project root it begins with, so a protected name in the root's own
-    /// path (a worktree's `.claude`) is not taken for the pattern's target. A root spelled with
-    /// glob syntax is never removed, because the pattern could then match more than the root.
+    /// `pattern` without the worktree root it begins with, so the worktree's own `.claude` is not
+    /// taken for the pattern's target. Any other root stays, so a protected name in its path (a
+    /// project named `demo.env`) still counts. A root spelled with glob syntax is never removed,
+    /// because the pattern could then match more than the root.
     func belowRoot(_ pattern: String) -> String {
         var text = pattern
         if text.scalarStarts(with: "~/") { text = home + String(text.unicodeScalars.dropFirst()) }
-        for spelling in rootSpellings where !spelling.hasScalar(in: ProtectedPaths.globSyntax) {
+        for spelling in rootSpellings where !spelling.hasScalar(in: ProtectedPaths.globSyntax)
+            && ProjectPaths.worktreeMarker(ProjectPaths.components(of: spelling)) != nil {
             guard text.scalarStarts(with: spelling) else { continue }
             let rest = text.unicodeScalars.dropFirst(spelling.unicodeScalars.count)
             guard rest.isEmpty || rest.first == "/" else { continue }
@@ -458,7 +479,11 @@ enum ProtectedPaths {
     /// one by pattern. Search patterns are matched conservatively by substring on purpose, so
     /// `src/x.agents` is refused as a glob although the same path is an eligible edit target.
     static func mentions(_ glob: String) -> Bool {
-        guard let variants = expandBraces(fold(glob)) else { return true }
+        readings(of: glob).contains(where: mentionsReading)
+    }
+
+    private static func mentionsReading(_ glob: String) -> Bool {
+        guard let variants = expandBraces(glob) else { return true }
         let spelled = directories.union(names).union(["node_modules/.bin", ".env", ".pem", ".key"])
         return variants.contains { variant in
             if spelled.contains(where: variant.scalarContains) { return true }
@@ -484,7 +509,17 @@ enum ProtectedPaths {
     ///   recurses and is skipped, so `Sources/**/*.swift` stays eligible; or
     /// - mentions a protected name (`mentions`).
     static func globRefused(_ raw: String) -> Bool {
-        let glob = fold(raw)
+        readings(of: raw).contains(where: refusedReading)
+    }
+
+    /// A pattern as written and as folded. Folding can change what a pattern selects (`[!ſ]` lets
+    /// `s` through, folded `[!s]` does not), so a test refuses when either reading would.
+    private static func readings(of raw: String) -> [String] {
+        let folded = fold(raw)
+        return folded == raw ? [raw] : [raw, folded]
+    }
+
+    private static func refusedReading(_ glob: String) -> Bool {
         if glob.hasScalar(in: "\\?[") || mentions(glob) { return true }
         guard let variants = expandBraces(glob) else { return true }
         if variants.contains(where: { segments(of: $0).allSatisfy { $0 == "**" } }) { return true }
@@ -501,7 +536,10 @@ enum ProtectedPaths {
     /// aims at hidden names with a wildcard dot segment (`.e*`, `.*`). A Glob lists file names only,
     /// so `**`, `*` and `*.md` pass; `globRefused` is the stricter test for what reads contents.
     static func globTargetsProtected(_ raw: String) -> Bool {
-        let glob = fold(raw)
+        readings(of: raw).contains(where: targetsProtectedReading)
+    }
+
+    private static func targetsProtectedReading(_ glob: String) -> Bool {
         if glob.hasScalar(in: "\\") || mentions(glob) { return true }
         guard let variants = expandBraces(glob) else { return true }
         for candidate in [glob] + variants {
@@ -742,7 +780,15 @@ struct ToolTarget {
         for variant in variants {
             if let reason = directoryProblem(variant, in: base, belowBaseOnly: false, paths) { return reason }
         }
-        return ProtectedPaths.globTargetsProtected(paths.belowRoot(pattern)) ? .protectedPath : nil
+        // Each alternative is judged without the worktree root it begins with, so a brace of two
+        // absolute paths inside one worktree is judged path by path. The pattern is judged whole as
+        // well, for what only its unexpanded form shows (`.{a,b}` picks hidden names by pattern),
+        // unless the root begins only its alternatives: whole, it would still spell `.claude`.
+        let below = variants.map(paths.belowRoot)
+        if below.contains(where: ProtectedPaths.globTargetsProtected) { return .protectedPath }
+        let whole = paths.belowRoot(pattern)
+        if whole == pattern && below != variants { return nil }
+        return ProtectedPaths.globTargetsProtected(whole) ? .protectedPath : nil
     }
 
     /// A Grep `glob` filters what the search finds, so its directories are checked below the search path.
@@ -755,12 +801,27 @@ struct ToolTarget {
     }
 
     /// The directory one brace alternative names before its first wildcard, through the same check
-    /// as any path. A Glob reads an absolute or `~/` pattern as written and any other below `base`;
-    /// ripgrep (`belowBaseOnly`) reads every glob below `base`, a leading `/` included, and never
-    /// expands `~`.
+    /// as any path. ripgrep takes `!` as negation only as a glob's first character, so `/!x` names
+    /// `!x`; an engine that strips every leading `!` would name `x`, so both readings are checked.
     private static func directoryProblem(_ variant: String, in base: String, belowBaseOnly: Bool,
                                          _ paths: ProjectPaths) -> IneligibleReason? {
-        var text = dropLeading("!", from: variant)
+        let once = variant.scalarStarts(with: "!")
+            ? String(String.UnicodeScalarView(variant.unicodeScalars.dropFirst())) : variant
+        let every = dropLeading("!", from: variant)
+        for text in once == every ? [once] : [once, every] {
+            if let reason = readingProblem(text, in: base, belowBaseOnly: belowBaseOnly, paths) { return reason }
+        }
+        return nil
+    }
+
+    /// One reading of an alternative with its negation removed. A Glob reads an absolute or `~/`
+    /// pattern as written and any other below `base`. A Grep glob (`belowBaseOnly`) only filters
+    /// what ripgrep finds below the search path already checked (it walks `path` alone and follows
+    /// no symlink unless asked), so this is defence in depth: every directory it names is checked
+    /// below `base`, a leading `/` included, and `~` is never expanded.
+    private static func readingProblem(_ reading: String, in base: String, belowBaseOnly: Bool,
+                                       _ paths: ProjectPaths) -> IneligibleReason? {
+        var text = reading
         if ProjectPaths.components(of: text).contains("..") { return .outsideProject }
         var anchored = false
         if belowBaseOnly {
@@ -791,7 +852,7 @@ struct ToolTarget {
     /// directory, so `/work/proj*/x` names `/work`, not the project `/work/proj` that the
     /// wildcard may extend to `/work/proj2`.
     private static func literalDirectory(_ glob: String) -> String? {
-        var scalars = Array(glob.unicodeScalars.drop { $0 == "!" })
+        var scalars = Array(glob.unicodeScalars)
         if let wildcard = scalars.firstIndex(where: { "*?[{".unicodeScalars.contains($0) }) {
             guard let slash = scalars[..<wildcard].lastIndex(of: "/") else { return nil }
             scalars = Array(scalars[...slash])

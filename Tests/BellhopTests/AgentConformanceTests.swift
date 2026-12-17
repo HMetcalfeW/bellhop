@@ -84,7 +84,7 @@ enum ConformanceMatrix {
 
     /// `@@` alone on a line (Codex `apply_patch`), or a unified-diff header `@@ -a,b +c,d @@` (the
     /// counts optional) at the start of a line, followed by the end of the line or a space.
-    private static let hunkMarker = #"(?m)^@@(?:$| -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?=$| ))"#
+    private static let hunkMarker = #"(?m)^@@(?:$| -[0-9]+(?:,[0-9]+)? \+[0-9]+(?:,[0-9]+)? @@(?=$| ))"#
 
     /// The payload decoded and written out again, so every escape is resolved in place; nil when it is not JSON.
     private static func reserialised(_ json: String) -> String? {
@@ -270,6 +270,9 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures
         #"{"patch":"@@ -1 +1 @@x\n-a"}"#,
         #"{"patch":"@@ -a +b @@\n-a"}"#,
         #"{"patch":"@@ \n-a"}"#,
+        // ICU's `\d` takes any decimal digit; a hunk header counts in ASCII digits only.
+        #"{"patch":"@@ -\u0661 +\u0661 @@\n-a"}"#,
+        #"{"patch":"@@ -1,\u0662 +1 @@ by\n-a"}"#,
         #"{"cwd":"/users/someone/proj"}"#,
         #"{"cwd":"/USERS/someone/proj"}"#,
         #"{"cwd":"/users/\u0073omeone/proj"}"#,
