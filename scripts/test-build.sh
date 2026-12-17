@@ -146,6 +146,18 @@ STUB
 cat > "$fakes/mv" <<'STUB'
 #!/bin/bash
 echo "mv $*" >> "$FAKE_DIR/calls.log"
+# FAKE_LOCK_RACE=lost|swapped|fresh: another install gets to the stale install lock around the
+# takeover. lost: the rename fails because the other run renamed it first. swapped: the rename works
+# but the lock now holds the pid FAKE_LOCK_PID. fresh: the rename works but the lock is brand new.
+if [ -n "${FAKE_LOCK_RACE:-}" ] && [ "$1" = "$HOME/Applications/.bellhop-install.lock" ] && [[ "$2" == *".bellhop-install.lock.stale."* ]]; then
+  if [ "$FAKE_LOCK_RACE" = lost ]; then
+    echo "mv: rename $1 to $2: No such file or directory" >&2
+    exit 1
+  fi
+  /bin/mv "$@" || exit 1
+  if [ "$FAKE_LOCK_RACE" = swapped ]; then echo "$FAKE_LOCK_PID" > "$2/pid"; else touch "$2"; fi
+  exit 0
+fi
 fails=",${FAKE_MV_FAILS:-},"
 if { [[ "$fails" == *,swap,* ]] && [[ "$1" == *"/.Bellhop.app.install."*"/Bellhop.app" ]]; } ||
    { [[ "$fails" == *,aside,* ]] && [ "$1" = "$HOME/Applications/Bellhop.app" ] && [[ "$2" == */failed.app ]]; } ||
@@ -192,13 +204,13 @@ export HOME="$dir/home"
 mkdir -p "$dir/tmp"
 export TMPDIR="$dir/tmp"
 export BELLHOP_SIGN_KEYCHAIN="$dir/no-such.keychain-db"
-unset FAKE_IDENTITY FAKE_CODESIGN_FAILS FAKE_LAUNCH_FAILS FAKE_VERIFY_FAILS FAKE_DITTO_FAILS FAKE_MV_FAILS FAKE_RM_FAILS FAKE_START_FAILS_FIRST FAKE_DITTO_DROPS_PLIST SEED_OLD SEED_LOCK SEED_STALE_STAGE SEED_KEPT_OLD
+unset FAKE_IDENTITY FAKE_CODESIGN_FAILS FAKE_LAUNCH_FAILS FAKE_VERIFY_FAILS FAKE_DITTO_FAILS FAKE_MV_FAILS FAKE_RM_FAILS FAKE_START_FAILS_FIRST FAKE_DITTO_DROPS_PLIST FAKE_LOCK_RACE FAKE_LOCK_PID SEED_OLD SEED_LOCK SEED_STALE_STAGE SEED_KEPT_OLD
 
 # Owners for the install lock: a running build.sh, a running process that is not a build (as a pid
 # the system reused would be), and a finished one. The loop ends when the test kills it.
-mkdir "$dir/holder"
-printf '#!/bin/bash\nwhile :; do sleep 1; done\n' > "$dir/holder/build.sh"
-bash "$dir/holder/build.sh" & holder_pid=$!
+mkdir -p "$dir/holder/scripts"
+printf '#!/bin/bash\nwhile :; do sleep 1; done\n' > "$dir/holder/scripts/build.sh"
+bash "$dir/holder/scripts/build.sh" & holder_pid=$!
 sleep 600 & other_pid=$!
 disown "$holder_pid" "$other_pid"
 trap 'kill "$holder_pid" "$other_pid" 2>/dev/null || true; rm -rf "$dir"' EXIT
@@ -353,6 +365,7 @@ check "a failing launch does not install" test ! -e "$dir/home/Applications/Bell
 check "a failing launch still signed everything first" test "$(codesigns)" -eq 7
 check "a failing launch removes its dir" test -n "$(launched_dir)" -a ! -e "$(launched_dir)"
 check "a failing launch leaves nothing in TMPDIR" test -z "$(ls -A "$dir/tmp")"
+check "a failing launch releases the install lock" test ! -e "$LOCK"
 
 # A failing codesign fails the build, and nothing is reported as built or installed.
 FAKE_IDENTITY=1 FAKE_CODESIGN_FAILS=app build install
@@ -361,6 +374,7 @@ check "a failing app signature is not reported as built" lacks "Built "
 check "a failing app signature does not relaunch" calls_lack "relaunch"
 check "a failing app signature does not install" test ! -e "$dir/home/Applications/Bellhop.app"
 check "a failing app signature skips the launch check" calls_lack "launch "
+check "a failing app signature releases the install lock" test ! -e "$LOCK"
 FAKE_CODESIGN_FAILS=hook build
 check "a failing hook signature fails the build" test "$code" -ne 0
 check "a failing hook signature stops before the app is signed" test "$(codesigns)" -eq 6
@@ -516,6 +530,27 @@ SEED_OLD=1 SEED_LOCK=reused FAKE_IDENTITY=1 build install
 check "a lock held by a reused pid is taken over" test "$code" -eq 0
 check "a lock held by a reused pid is reported" has "Removing the install lock left by a finished run"
 check "a taken-over lock leaves no stale lock sibling" test -z "$(ls -A "$APPS" | grep -F .bellhop-install.lock || true)"
+# Another install gets to the stale lock first. Losing the rename: refuse, delete nothing.
+SEED_OLD=1 SEED_LOCK=stale FAKE_LOCK_RACE=lost FAKE_IDENTITY=1 build install
+check "losing the stale-lock rename fails the install" test "$code" -ne 0
+check "losing the stale-lock rename says another install won" has "took over the stale lock first"
+check "losing the stale-lock rename leaves the lock alone" test "$(cat "$LOCK/pid")" = "$dead_pid"
+check "losing the stale-lock rename builds nothing" calls_lack "swift "
+check "losing the stale-lock rename leaves the app alone" old_kept
+# A live run's pid turns up in the lock that was moved: it is handed back and this run refuses.
+SEED_OLD=1 SEED_LOCK=stale FAKE_LOCK_RACE=swapped FAKE_LOCK_PID="$holder_pid" FAKE_IDENTITY=1 build install
+check "a swapped lock fails the install" test "$code" -ne 0
+check "a swapped lock says another install won" has "took over the stale lock first"
+check "a swapped lock is handed back with its owner's pid" test "$(cat "$LOCK/pid")" = "$holder_pid"
+check "a swapped lock leaves no stale-lock sibling" test -z "$(ls -A "$APPS" | grep -F .bellhop-install.lock. || true)"
+check "a swapped lock builds nothing" calls_lack "swift "
+check "a swapped lock leaves the app alone" old_kept
+# A pidless lock that is brand new by the time it is moved is handed back too.
+SEED_OLD=1 SEED_LOCK=nopid-old FAKE_LOCK_RACE=fresh FAKE_IDENTITY=1 build install
+check "a pidless lock found fresh after the rename fails the install" test "$code" -ne 0
+check "a pidless lock found fresh after the rename is handed back" test -d "$LOCK"
+check "a pidless lock found fresh leaves no stale-lock sibling" test -z "$(ls -A "$APPS" | grep -F .bellhop-install.lock. || true)"
+check "a pidless lock found fresh builds nothing" calls_lack "swift "
 # A lock with no pid is stale only once its directory is old enough.
 SEED_OLD=1 SEED_LOCK=nopid-old FAKE_IDENTITY=1 build install
 check "an old lock without a pid is taken over" test "$code" -eq 0

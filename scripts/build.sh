@@ -58,7 +58,7 @@ lock_holder_alive() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
   # If ps itself fails, assume the holder is live: refusing an install is safer than a double one.
   cmd="$(ps -p "$pid" -o command= 2>/dev/null)" || return 0
-  case "$cmd" in *build.sh*) return 0 ;; *) return 1 ;; esac
+  case "$cmd" in *scripts/build.sh*) return 0 ;; *) return 1 ;; esac
 }
 
 # One install at a time, from before the build to the swap: the build writes the shared build/
@@ -79,7 +79,10 @@ acquire_install_lock() {
     moved="$APPS_DIR/.bellhop-install.lock.stale.$$"
     mv "$LOCK" "$moved" 2>/dev/null || {
       echo "error: another install took over the stale lock first; not installing" >&2; exit 1; }
-    if [ "$(cat "$moved/pid" 2>/dev/null || true)" != "$holder" ]; then
+    # Another run may have replaced the lock between the check above and the rename, so confirm
+    # that what was moved is still what was judged stale, and hand it back if not.
+    if [ "$(cat "$moved/pid" 2>/dev/null || true)" != "$holder" ] \
+       || { [ -z "$holder" ] && [ -z "$(find "$moved" -maxdepth 0 -mmin +5 2>/dev/null)" ]; }; then
       mv "$moved" "$LOCK" 2>/dev/null || true
       echo "error: another install took over the stale lock first; not installing" >&2
       exit 1
