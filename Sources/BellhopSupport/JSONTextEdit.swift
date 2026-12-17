@@ -83,6 +83,70 @@ public enum JSONTextEdit {
     }
 }
 
+// MARK: - Repeated keys
+
+extension JSONTextEdit {
+    /// One `each` row: the keys of the table that holds the members, and the keys under a member to the
+    /// leaf the row edits.
+    typealias MemberRow = (table: [String], suffix: [String])
+
+    /// The members of a row's table that `apply` would refuse for a repeated key.
+    struct RepeatedMembers: Equatable {
+        /// The table's own path repeats a key, so no member can be addressed.
+        var everyMember = false
+        /// Members whose key repeats in the table, or that repeat a key on the way to the row's leaf.
+        var members: Set<String> = []
+    }
+
+    /// For each row, which members `apply` would refuse with `duplicateKey`, from one parse of the document and
+    /// a walk that is linear in its size. Keys are equal as `apply` compares them: on unescaped UTF-16 units.
+    /// Nil when the document is not an object of valid JSON.
+    static func repeatedMembers(in document: Data, rows: [MemberRow]) -> [RepeatedMembers]? {
+        guard document.count <= maxDocumentBytes,
+              let root = try? JSONParser.document(Array(document)).root else { return nil }
+        return rows.map { repeatedMembers(of: $0, in: root) }
+    }
+
+    private static func values(of key: String, in container: JSONToken) -> [JSONToken] {
+        guard case .object(let members) = container.value else { return [] }
+        let units = Array(key.utf16)
+        return members.filter { $0.key == units }.map(\.value)
+    }
+
+    private static func repeatedMembers(of row: MemberRow, in root: JSONToken) -> RepeatedMembers {
+        var result = RepeatedMembers()
+        var table = root
+        for key in row.table {
+            let hits = values(of: key, in: table)
+            if hits.count > 1 {
+                result.everyMember = true
+                return result
+            }
+            guard let hit = hits.first, case .object = hit.value else { return result }
+            table = hit
+        }
+        guard case .object(let members) = table.value else { return result }
+        var byKey: [[UInt16]: [JSONToken]] = [:]
+        for member in members { byKey[member.key, default: []].append(member.value) }
+        for (key, tokens) in byKey where tokens.count > 1 || repeatsKey(under: tokens[0], row.suffix) {
+            result.members.insert(String(decoding: key, as: UTF16.self))
+        }
+        return result
+    }
+
+    /// Whether a key on the way down `suffix`, the leaf included, appears twice in its object.
+    private static func repeatsKey(under member: JSONToken, _ suffix: [String]) -> Bool {
+        var container = member
+        for key in suffix {
+            let hits = values(of: key, in: container)
+            if hits.count > 1 { return true }
+            guard let hit = hits.first else { return false }
+            container = hit
+        }
+        return false
+    }
+}
+
 // MARK: - Tokenizer
 
 fileprivate struct JSONMember {

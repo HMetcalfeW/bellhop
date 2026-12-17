@@ -1,4 +1,4 @@
-import BellhopSupport
+@testable import BellhopSupport
 import Foundation
 import Testing
 
@@ -687,6 +687,67 @@ private func encoded(_ readings: [HarnessReading]) throws -> String {
         let dup = #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-a":{}}}"#
         let other = project(user: #"{"modelSettings":{"claude-a":{"effortLevel":"low"}}}"#, project: dup)
         #expect(pick("claude.effort", "claude-a", in: other)?.inUserFile == true)
+    }
+
+    /// The reader's one pass names the members the editor would refuse for a repeated key, and no others.
+    @Test(arguments: [
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-a":{},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude\u002da":{}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low","effortLevel":"high"},"claude-b":{"autoCompactWindow":1}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"}},"modelSettings":{"claude-b":{}}}"#,
+        #"{"modelSettings":{"claude-a":{"x":{"effortLevel":1,"effortLevel":2}},"claude-b":{"effortLevel":"low"}}}"#,
+        #"{"modelSettings":{"claude-a":{"effortLevel":"low"},"claude-b":{"effortLevel":"low"}},"env":{"A":1,"A":2}}"#,
+        #"{"modelSettings":{"claude-a":[1],"claude-b":{"effortLevel":{"y":1,"y":2}}}}"#,
+    ]) func theOnePassAgreesWithTheEditor(text: String) throws {
+        let data = Data(text.utf8)
+        let rows: [JSONTextEdit.MemberRow] = [(["modelSettings"], ["effortLevel"]), (["modelSettings"], ["autoCompactWindow"])]
+        let found = try #require(JSONTextEdit.repeatedMembers(in: data, rows: rows))
+        for (row, repeated) in zip(rows, found) {
+            for member in ["claude-a", "claude-b"] {
+                var refused = false
+                do { _ = try JSONTextEdit.apply(.remove, at: row.table + [member] + row.suffix, to: data) }
+                catch JSONTextEdit.Failure.duplicateKey { refused = true }
+                catch {}
+                #expect(refused == (repeated.everyMember || repeated.members.contains(member)),
+                        "\(member) \(row.suffix) \(text)")
+            }
+        }
+        #expect(JSONTextEdit.repeatedMembers(in: Data("[".utf8), rows: rows) == nil)
+    }
+
+    /// A user file at the size limit is parsed once for all its members and rows, however many members it has.
+    @Test func aLargeFileWithManyMembersIsWalkedOnce() throws {
+        let filler = String(repeating: "x", count: 1_800)
+        var members = (0..<500).map { #""claude-m\#($0)":{"effortLevel":"low","note":"\#(filler)"}"# }
+        members.append(#""claude-m499":{"effortLevel":"high"}"#)
+        let text = #"{"modelSettings":{\#(members.joined(separator: ","))}}"#
+        #expect(text.utf8.count > 900_000 && text.utf8.count <= HarnessContract.maxSnapshotBytes)
+
+        var calls = 0
+        let result = ClaudeSettingsProjection.readings(
+            layers: [(.local, nil), (.project, nil), (.user, Data(text.utf8))], fileNames: [:],
+            repeats: { data, rows in
+                calls += 1
+                return JSONTextEdit.repeatedMembers(in: data, rows: rows)
+            })
+        #expect(result.states == ["missing", "missing", "ok"])
+        #expect(calls == 1)
+        #expect(pick("claude.effort", "claude-m0", in: result)?.inUserFile == true)
+        #expect(pick("claude.effort", "claude-m499", in: result)?.inUserFile == false)
+        #expect(pick("claude.compactAtModel", "claude-m499", in: result)?.inUserFile == false)
+    }
+
+    @Test func theFileIsNotWalkedWhenItHasNoMembersOrIsNotTheUsersOwn() {
+        var calls = 0
+        let count: ClaudeSettingsProjection.RepeatFinder = { data, rows in
+            calls += 1
+            return JSONTextEdit.repeatedMembers(in: data, rows: rows)
+        }
+        _ = ClaudeSettingsProjection.readings(layers: [(.user, Data(#"{"model":"opus"}"#.utf8))], fileNames: [:], repeats: count)
+        let held = #"{"modelSettings":{"claude-a":{}}}"#
+        _ = ClaudeSettingsProjection.readings(
+            layers: [(.local, Data(held.utf8)), (.project, Data(held.utf8)), (.user, nil)], fileNames: [:], repeats: count)
+        #expect(calls == 0)
     }
 
     /// A byte-order mark with nothing but whitespace after it is `{}` for the reader as for the editor.

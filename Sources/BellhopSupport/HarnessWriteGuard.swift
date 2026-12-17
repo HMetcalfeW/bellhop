@@ -205,7 +205,7 @@ public enum HarnessWriteGuard {
 
     /// A Claude member is a model ID. A Codex member is an MCP server id: 1 to 64 letters, digits,
     /// `_` or `-`.
-    private static func isMember(_ text: String, of harness: Harness) -> Bool {
+    static func isMember(_ text: String, of harness: Harness) -> Bool {
         switch harness {
         case .claude:
             return HarnessCatalog.isModelID(text)
