@@ -345,15 +345,16 @@ struct ProjectPaths {
     /// clusters, so a combining mark after a slash (`/\u{301}`) would fuse with it and hide the
     /// boundary the filesystem honours.
     ///
-    /// A leading `/System/Volumes/Data` is dropped: the firmlink spells every user path a second
-    /// way (`/System/Volumes/Data/Users/x` is `/Users/x`), and a name that differs only there would
-    /// slip past every comparison with the home folder or the project root.
+    /// A leading `/System/Volumes/Data` of an absolute path is dropped: the firmlink spells every
+    /// user path a second way (`/System/Volumes/Data/Users/x` is `/Users/x`), and a name that
+    /// differs only there would slip past every comparison with the home folder or the project
+    /// root. A relative text (a glob `System/Volumes/Data/**`) names a folder of the project and
+    /// stays as written.
     static func components(of path: String) -> [String] {
         let names = path.unicodeScalars.split(separator: "/", omittingEmptySubsequences: true)
             .map { String(String.UnicodeScalarView($0)) }
-        guard names.count >= 3, names.prefix(3).map(ProtectedPaths.fold) == ["system", "volumes", "data"] else {
-            return names
-        }
+        guard path.scalarStarts(with: "/"), names.count >= 3,
+              names.prefix(3).map(ProtectedPaths.fold) == ["system", "volumes", "data"] else { return names }
         return Array(names.dropFirst(3))
     }
 
@@ -383,8 +384,10 @@ struct ProjectPaths {
         }
     }
 
+    /// Exact names: the resolver answers with the spelling on disk, and on a case-sensitive volume
+    /// `Proj` and `proj` are two folders, so a name that only folds alike is not inside.
     func isInside(_ resolved: String) -> Bool {
-        ProjectPaths.foldedComponents(of: resolved).starts(with: ProjectPaths.foldedComponents(of: root))
+        ProjectPaths.components(of: resolved).starts(with: ProjectPaths.components(of: root))
     }
 
     /// The root as resolved and as written. A path below either is checked against that spelling.
@@ -419,11 +422,9 @@ struct ProjectPaths {
     /// a protected pair such as `node_modules/.bin`.
     private func hasProtectedDirectory(_ full: String) -> Bool {
         let parts = ProjectPaths.components(of: full)
-        let foldedParts = parts.map(ProtectedPaths.fold)
         for base in rootSpellings {
             let baseParts = ProjectPaths.components(of: base)
-            guard foldedParts.starts(with: baseParts.map(ProtectedPaths.fold)),
-                  let at = ProjectPaths.worktreeMarker(baseParts) else { continue }
+            guard parts.starts(with: baseParts), let at = ProjectPaths.worktreeMarker(baseParts) else { continue }
             return ProtectedPaths.hasProtectedDirectory(components: Array(parts[..<at]))
                 || ProtectedPaths.hasProtectedDirectory(components: Array(parts[(at + 2)...]))
         }
@@ -470,16 +471,26 @@ struct ProjectPaths {
         for full in [resolved, path] {
             let parts = ProjectPaths.components(of: full)
             let foldedParts = parts.map(ProtectedPaths.fold)
+            var below = false
             for base in rootSpellings {
                 let baseParts = ProjectPaths.components(of: base)
                 guard foldedParts.starts(with: baseParts.map(ProtectedPaths.fold)) else { continue }
+                below = true
                 if ProtectedPaths.contains(Array(parts.dropFirst(baseParts.count))) { return .protected }
             }
+            // A path spelled through a linked ancestor (`/tmp/proj` for `/private/tmp/proj`) matches no
+            // root spelling, but the name it ends in is still the one that was asked for.
+            if !below, let last = parts.last, ProtectedPaths.contains([last]) { return .protected }
         }
+        // The resolved path, set under the root as written: a root that is a link splits a pair
+        // (`proj/mise` -> `real`, then `config.toml`) that neither spelling holds whole.
+        let rootParts = ProjectPaths.components(of: root)
+        let mixed = "/" + (ProjectPaths.components(of: lexicalRoot)
+            + ProjectPaths.components(of: resolved).dropFirst(rootParts.count)).joined(separator: "/")
         if [resolved, path].contains(where: inProtectedLocation) { return .protected }
         // The project root can itself sit inside a protected directory (a session started in
         // `.agents/skills/x`), which the checks below the root never see, so the whole path counts.
-        if [resolved, path].contains(where: hasProtectedDirectory) { return .protected }
+        if [resolved, path, mixed].contains(where: hasProtectedDirectory) { return .protected }
         return .ok(resolved)
     }
 }
@@ -529,6 +540,14 @@ enum ProtectedPaths {
         ".circleci", ".buildkite",
         ".lefthook-local", ".git-hooks", ".direnv", ".tox", ".virtualenv", ".env", ".windsurf", ".zed", ".opencode",
         ".kiro", ".cline", ".roo", ".continue", ".gitlab", ".gitea", ".forgejo", ".woodpecker", "node_modules",
+        ".clinerules", ".helix", "mise-tasks", ".mise-tasks", ".semaphore", ".amazonq", ".amp", ".junie", ".goose",
+        ".nox", ".gradle", ".flox",
+    ]
+    /// The folders `mentions` has always matched anywhere in a search pattern. The others match at
+    /// the start of a name, so `*.room.ts` and `**/*.zed.rs` are not mistaken for `.roo` and `.zed`.
+    private static let anywhereDirectories: Set<String> = [
+        ".git", ".claude", ".codex", ".gemini", ".agents", ".ssh", ".aws", ".gnupg", ".github", ".vscode",
+        ".idea", ".husky", ".cargo", ".bundle",
     ]
     private static let names: Set<String> = [
         ".envrc", ".npmrc", ".netrc", "claude.md", "agents.md", "gemini.md",
@@ -544,17 +563,21 @@ enum ProtectedPaths {
         "gradlew", "gradlew.bat", "mvnw", "mvnw.cmd", "gradle-wrapper.jar", "hk.pkl", "hk.local.pkl", ".hk.pkl",
         ".pnp.js", ".pnp.mjs", "yarn.config.cjs", "jenkinsfile", "azure-pipelines.yml", "bitbucket-pipelines.yml",
         ".travis.yml",
+        ".nvim.lua", ".nvimrc", ".exrc", ".vimrc", ".dir-locals.el", ".dir-locals-2.el", ".hk.local.pkl",
+        ".bunfig.toml", ".pre-commit-config.yml", "prek.toml", ".gdbinit", ".lldbinit", ".irbrc", ".pryrc", ".rvmrc",
+        ".woodpecker.yml", ".woodpecker.yaml", ".azure-pipelines.yml", ".drone.yml", "buildspec.yml",
+        "cloudbuild.yaml", "cloudbuild.json", ".cirrus.yml", ".cirrus.star", ".goosehints", "devbox.json",
     ]
 
     /// Tools that read one config under several extensions: the file name minus its last extension
     /// (the stem) maps to the extensions that count, `""` being the bare name.
     private static let stemConfigs: [String: [String]] = {
         let rc = ["", "js", "cjs", "mjs", "json", "yaml", "yml"]
-        var out = [".huskyrc": rc, ".lintstagedrc": rc, "lint-staged.config": ["js", "cjs", "mjs"]]
+        var out = [".huskyrc": rc, ".lintstagedrc": rc, "lint-staged.config": ["js", "cjs", "mjs", "ts", "cts", "mts"]]
         for stem in ["lefthook", ".lefthook", "lefthook-local", ".lefthook-local"] {
             out[stem] = ["yml", "yaml", "toml", "json", "jsonc"]
         }
-        for stem in [".simple-git-hooks", "simple-git-hooks"] { out[stem] = ["js", "cjs", "json"] }
+        for stem in [".simple-git-hooks", "simple-git-hooks"] { out[stem] = ["js", "cjs", "mjs", "json"] }
         return out
     }()
 
@@ -576,18 +599,19 @@ enum ProtectedPaths {
 
     /// True when the components of a path hold a protected directory, or two neighbours that are
     /// protected together: `.config/mise*`, `.config/lefthook*`, `mise/conf.d`, `mise/tasks`,
-    /// `mise/config*.toml`, `venv/bin` and `venv/lib`. Pairs are what let a folder be harmless
-    /// alone (`.config`, `mise`, `venv`).
+    /// `mise/config*.toml`, `venv/bin`, `venv/lib` and `venv/pip.conf`. Pairs are what let a folder
+    /// be harmless alone (`.config`, `mise`, `venv`). A name that starts `.env` is protected at any
+    /// depth: a folder of that name holds a virtualenv or secrets (`.env/bin`, `.envs/.local`).
     static func hasProtectedDirectory(components parts: [String]) -> Bool {
         let folded = parts.map(fold)
-        if folded.contains(where: directories.contains) { return true }
+        if folded.contains(where: { directories.contains($0) || $0.scalarStarts(with: ".env") }) { return true }
         return zip(folded, folded.dropFirst()).contains { first, second in
             switch first {
             case ".config": return second.scalarStarts(with: "mise") || second.scalarStarts(with: "lefthook")
             case "mise":
                 return second == "conf.d" || second == "tasks"
                     || (second.scalarStarts(with: "config") && second.scalarEnds(with: ".toml"))
-            case "venv": return second == "bin" || second == "lib"
+            case "venv": return second == "bin" || second == "lib" || second == "pip.conf"
             default: return false
             }
         }
@@ -611,39 +635,71 @@ enum ProtectedPaths {
 
     private static func mentionsReading(_ glob: String) -> Bool {
         guard let variants = expandBraces(glob) else { return true }
-        let spelled = directories.union(names).union(stemConfigs.keys).union([
+        let spelled = anywhereDirectories.union(names).union(stemConfigs.keys).union([
             ".env", ".pem", ".key", ".pth", ".config/mise", "mise/conf", "mise/tasks", "mise/config", "venv/bin",
-            "venv/lib", "lefthook",
+            "venv/lib", "venv/pip.conf", "lefthook",
         ])
+        let atNameStart = directories.subtracting(anywhereDirectories)
         return variants.contains { variant in
             if spelled.contains(where: variant.scalarContains) { return true }
+            let scalars = Array(variant.unicodeScalars)
+            // A folder name counts only where a name starts, after a separator: `*.room.ts` is not `.roo`.
+            if atNameStart.contains(where: { name in
+                variant.scalarOffsets(of: name).contains { $0 == 0 || scalars[$0 - 1] == "/" }
+            }) { return true }
             // `id_` and `mise.` only where a name can start: the beginning, after a separator, a
             // wildcard or a brace. `Promise.swift` is not a mise config.
-            let scalars = Array(variant.unicodeScalars)
             return ["id_", "mise."].contains { prefix in
                 variant.scalarOffsets(of: prefix).contains { $0 == 0 || "/*?[{,".unicodeScalars.contains(scalars[$0 - 1]) }
             }
         }
     }
 
-    /// What a glob segment is tried against: each protected name, and an example of each protected
-    /// pattern (`.env*`, `id_*`, `*.pem`, `*.key`).
-    private static let globExamples: [String] =
-        Array(directories) + Array(names) + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa", "a.pth", "mise.dev.toml"]
-        + stemConfigs.flatMap { stem, extensions in extensions.map { $0.isEmpty ? stem : stem + "." + $0 } }
+    /// What a wildcard segment is tried against: the hidden names (`.env*`, `.npmrc`, `.netrc`, the
+    /// credential and tool folders), the instruction files, and an example of each secret pattern
+    /// (`*.pem`, `*.key`, `id_*`). Auto-run names that are not hidden (`sitecustomize.py`,
+    /// `gradlew`, `flake.nix`) are refused when a glob spells them, not when a wildcard could reach
+    /// them, or `*.py` and `*.js` could never be searched. `.js` and `.py` hidden names stay off
+    /// the list for the same reason.
+    private static let globExamples: [String] = (Array(directories) + Array(names)).filter { name in
+        (name.scalarStarts(with: ".") && !name.scalarEnds(with: ".js") && !name.scalarEnds(with: ".py"))
+            || name.scalarEnds(with: ".md")
+    } + [".env", ".env.local", ".pem", "a.pem", ".key", "a.key", "id_rsa"]
+
+    /// True when a segment made of literals and `*` can end `.pem` or `.key` (what follows its last
+    /// `*` and the suffix overlap at their ends: `server.p*m`) or can start `id_` (what precedes its
+    /// first `*` is a non-empty start of it: `i*_ed25519`). `*.swift`, `*.ts` and `*promise.ts` cannot.
+    /// A segment that ends in `*` (`Relay*`, `src/*`) has no tail to overlap: a search with no glob
+    /// reaches a non-hidden `.pem` file anyway.
+    private static func wildcardReachesSecret(_ segment: String) -> Bool {
+        let scalars = Array(segment.unicodeScalars)
+        guard let first = scalars.firstIndex(of: "*"), let last = scalars.lastIndex(of: "*") else { return false }
+        var tail = ""
+        tail.unicodeScalars.append(contentsOf: scalars[(last + 1)...])
+        if !tail.isEmpty, [".pem", ".key"].contains(where: { $0.scalarEnds(with: tail) || tail.scalarEnds(with: $0) }) {
+            return true
+        }
+        var head = ""
+        head.unicodeScalars.append(contentsOf: scalars[..<first])
+        return !head.isEmpty && "id_".scalarStarts(with: head)
+    }
 
     /// True when a Grep `glob` or Glob `pattern` could select a protected name without spelling it.
     /// A glob is refused when it
     /// - holds `!` anywhere (`bangRefused`);
-    /// - uses `\`, `?`, `[` or an extended glob character (`(`, `)`, `@`, `+`, `|`), or does not
-    ///   brace-expand to at most 64 variants;
+    /// - uses `\`, `?`, `[`, `(` or `)`, or does not brace-expand to at most 64 variants;
     /// - has a segment that starts with `.` and holds `*`, `?`, `[` or `{`, since such a segment
     ///   chooses a hidden name by pattern;
     /// - is empty of names (only `**` segments), so it reaches everything;
-    /// - has a segment that, as an `fnmatch` pattern with the leading dot not special, matches a
-    ///   protected name (`*` matches `.env`, `*.pe*` matches `.pem`). A bare `**` segment only
+    /// - has a segment that, as an `fnmatch` pattern with the leading dot not special, matches an
+    ///   example name (`globExamples`: `*` matches `.env`, `*.pe*` matches `.pem`), or that can end
+    ///   `.pem` or `.key` or start `id_` (`wildcardReachesSecret`). A bare `**` segment only
     ///   recurses and is skipped, so `Sources/**/*.swift` stays eligible; or
     /// - mentions a protected name (`mentions`).
+    ///
+    /// Two reads stay open: a Grep `type` is not looked at, and a pair split by a plain `*` inside a
+    /// segment (`mi*/config.toml`) is not found. Both reach config that holds no secret, and a Grep
+    /// with no glob reads the same files.
     static func globRefused(_ raw: String) -> Bool {
         bangRefused(raw) || readings(of: raw).contains(where: refusedReading)
     }
@@ -655,12 +711,21 @@ enum ProtectedPaths {
         glob.hasScalar(in: "!")
     }
 
-    /// A pattern as written and as folded. Folding can change what a pattern selects (`[^ſ]` lets
+    /// A pattern as written and as folded, each with `//` and `/./` collapsed to `/`, which an
+    /// engine reads as one separator. Folding can change what a pattern selects (`[^ſ]` lets
     /// `s` through, folded `[^s]` does not), so a test refuses when either reading would. Both are
     /// always kept: `==` on strings treats canonically equivalent spellings as equal, so a precomposed
     /// `.enṽ` would lose the folded reading whose scalars begin `.env`.
     private static func readings(of raw: String) -> [String] {
-        [raw, fold(raw)]
+        [collapsed(raw), collapsed(fold(raw))]
+    }
+
+    /// `glob` with empty and `.` names dropped, so `mise//config.toml` and `venv/./bin/x` read as the
+    /// paths they are. A leading `/` stays.
+    private static func collapsed(_ glob: String) -> String {
+        let names = glob.unicodeScalars.split(separator: "/", omittingEmptySubsequences: true)
+            .map { String(String.UnicodeScalarView($0)) }.filter { $0 != "." }
+        return (glob.scalarStarts(with: "/") ? "/" : "") + names.joined(separator: "/")
     }
 
     private static func refusedReading(_ glob: String) -> Bool {
@@ -671,14 +736,16 @@ enum ProtectedPaths {
             for segment in segments(of: candidate) where segment != "**" {
                 if segment.scalarStarts(with: "."), segment.hasScalar(in: "*?[{") { return true }
                 if globExamples.contains(where: { fnmatch(segment, $0, FNM_CASEFOLD) == 0 }) { return true }
+                if wildcardReachesSecret(segment) { return true }
             }
         }
         return false
     }
 
     /// Characters that let a pattern spell a name without writing it: an escape, a single-character
-    /// wildcard, a class, and the extended-glob operators some engines add (`@(a|b)`, `+(a)`).
-    private static let unspellable = "\\?[()@+|"
+    /// wildcard, a class, and the parentheses of an extended glob (`@(a|b)`, `+(a)`). The operators
+    /// alone (`+`, `@`, `|`) are ordinary in a name (`NSString+Ext.h`, `@scope`).
+    private static let unspellable = "\\?[()"
 
     /// True when a Glob `pattern` holds `!`, names a protected path, spells one with an
     /// `unspellable` character, or aims at hidden names with a wildcard dot segment (`.e*`, `.*`).
@@ -740,16 +807,13 @@ enum ProtectedPaths {
         return sequence(insideBraces: false)
     }
 
-    /// `relative` are the path components below the project root. A name that starts `.env` is
-    /// protected at any depth: a folder of that name holds a virtualenv or secrets (`.env/bin`,
-    /// `.envs/.local/.postgres`), and everything in it counts.
+    /// `relative` are the path components below the project root.
     static func contains(_ relative: [String]) -> Bool {
         if hasProtectedDirectory(components: relative) { return true }
-        if relative.contains(where: { fold($0).scalarStarts(with: ".env") }) { return true }
         guard let last = relative.last else { return false }
         let name = fold(last)
         return names.contains(name) || name.scalarStarts(with: "id_")
-            || name.scalarEnds(with: ".pem") || name.scalarEnds(with: ".key") || name.scalarEnds(with: ".pth")
+            || name.scalarEnds(with: ".pem") || name.scalarEnds(with: ".key") || name.scalarEnds(with: ".pth") || name.scalarEnds(with: ".code-workspace")
             || (name.scalarEnds(with: ".toml") && (name.scalarStarts(with: "mise.") || name.scalarStarts(with: ".mise.")))
             || isStemConfig(name)
     }
@@ -1010,7 +1074,7 @@ struct ToolTarget {
     /// wildcard may extend to `/work/proj2`.
     private static func literalDirectory(_ glob: String) -> String? {
         var scalars = Array(glob.unicodeScalars)
-        if let wildcard = scalars.firstIndex(where: { "*?[{()@+|".unicodeScalars.contains($0) }) {
+        if let wildcard = scalars.firstIndex(where: { "*?[{()".unicodeScalars.contains($0) }) {
             guard let slash = scalars[..<wildcard].lastIndex(of: "/") else { return nil }
             scalars = Array(scalars[...slash])
         }

@@ -346,8 +346,7 @@ struct ApprovalGateTests {
     }
 
     @Test("a Glob that could spell a name with ?, [ or an extended-glob operator is refused", arguments: [
-        "[a-b]*.swift", "file?.swift", "@(.en|x)vrc", "@(.gi|x)t/**", "+(a|b).swift", "src/(a|b).swift", "a@b.swift",
-        "a|b.swift", "src/x+.swift",
+        "[a-b]*.swift", "file?.swift", "Foo?.swift", "@(.en|x)vrc", "@(.gi|x)t/**", "+(a|b).swift", "src/(a|b).swift",
     ])
     func globCannotSpellANameByOperator(_ glob: String) {
         #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
@@ -855,6 +854,14 @@ struct ApprovalPathTests {
         ".simple-git-hooks.js", ".simple-git-hooks.cjs", ".Simple-Git-Hooks.json", "simple-git-hooks.js",
         "simple-git-hooks.cjs", "simple-git-hooks.json", ".pnp.js", ".pnp.mjs", "yarn.config.cjs", "Jenkinsfile",
         "ci/JENKINSFILE", "azure-pipelines.yml", "bitbucket-pipelines.yml", ".travis.yml",
+        ".ClineRules/x.md", ".Helix/languages.toml", "mise-tasks/build", "Mise-Tasks/x", ".MISE-TASKS/x", ".Semaphore/semaphore.yml",
+        ".AmazonQ/rules/x.md", ".Amp/x", ".Junie/x", ".Goose/x", ".Nox/x", ".Gradle/gradle.properties", ".Flox/env/x",
+        ".nvim.lua", ".NVIMRC", ".exrc", ".vimrc", "sub/.dir-locals.el", ".dir-locals-2.el", ".hk.local.pkl",
+        ".bunfig.toml", ".pre-commit-config.yml", "prek.toml", ".gdbinit", ".lldbinit", ".irbrc", ".pryrc", ".rvmrc",
+        ".woodpecker.yml", ".woodpecker.yaml", ".azure-pipelines.yml", ".drone.yml", "buildspec.yml", "cloudbuild.yaml",
+        "cloudbuild.json", ".cirrus.yml", ".cirrus.star", ".goosehints", "devbox.json", "proj.code-workspace",
+        "sub/My.Code-Workspace", "lint-staged.config.ts", "lint-staged.config.cts", "Lint-Staged.Config.MTS",
+        ".simple-git-hooks.mjs", "simple-git-hooks.mjs", "venv/pip.conf", "Venv/Pip.Conf",
     ])
     func moreProtected(_ path: String) {
         #expect(edit(path) == .no(.protectedPath), "\(path)")
@@ -876,11 +883,13 @@ struct ApprovalPathTests {
         "mise/xconfig.toml", "mise/src/config.md", "config/mise/x.toml", "src/config.toml", "config/mise.md",
         "src/direnv.py", "tox.ini", "src/zed/x.rs", "continue.swift", "src/roo.swift", "gitlab.md", "src/gitea.go",
         "venv.md", "venvs/bin/x", "env/x.sh", "src/envelope/x.swift", "mise/conf/x.toml", "mise/readme.md",
-        "huskyrc.js", ".huskyrc.txt", "lint-staged.md", "lintstagedrc.json", ".lintstagedrc.toml", "lint-staged.config.ts",
+        "huskyrc.js", ".huskyrc.txt", "lint-staged.md", "lintstagedrc.json", ".lintstagedrc.toml", "lint-staged.config.tsx",
         "hk.md", "src/hk.swift", "gradlew.txt", "mvnw.sh", "jenkinsfile.md", "opencode.md", "opencode.toml", ".pnp.txt",
         "agents.override.txt", "usercustomize.pyc", "simple-git-hooks.md", ".simple-git-hooks.toml", "Promise.swift",
         "src/compromise.js", "yarn.config.ts", ".cursorrules.md", "lefthook-local", ".lefthook-local.md",
         "mise.d/readme.md",
+        "venv/readme.md", "venv/src/pip.py", "src/helix.swift", "gradle.properties", "src/amp.swift", "nox.py",
+        "mise-tasks.md", "lint-staged.config.tsx", ".simple-git-hooks.toml", "workspace.code", "x.code-workspaces",
     ])
     func newLookAlikes(_ path: String) {
         #expect(isEligible(edit(path)), "\(path)")
@@ -909,15 +918,76 @@ struct ApprovalPathTests {
     /// Wildcards that could land on a protected name are caught by trying the segment against an
     /// example of each protected name, not only by spotting the spelled name.
     @Test("a wildcard that can reach a protected name is refused as a search glob", arguments: [
-        "*.pt*", "lefthook.y*", "**/mise.d*.toml", "l*hook.yml", "*.pth", "src/**/*.toml", "*.json", "*.yml", "*.nix",
-        "*.cjs", "hk.p*", "gradle*", "src/**/.huskyrc.*", "*.mjs", ".pnp.*",
+        "lefthook.y*", "**/mise.d*.toml", "*.pth", "src/**/*.toml", "*.json", "*.yml", "*.md", "*.cjs", "*.mjs",
+        "*.lua", ".pnp.*", "src/**/.huskyrc.*", "*rc", "*env", "*.pe*", "*.ke*", "server.p*m", "private.k*y",
+        "i*_ed25519", "id*ed25519", "id_*",
     ])
     func wildcardReachesProtectedName(_ glob: String) {
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
     }
 
+    /// Hidden names and secrets are reached by wildcard; plain auto-run names (`flake.nix`, `gradlew`,
+    /// `sitecustomize.py`) are refused only when a glob spells them, so source globs stay usable.
+    @Test("a wildcard no longer reaches a plain auto-run name", arguments: [
+        "*.py", "**/*.py", "*.js", "*.{js,jsx}", "*.nix", "l*hook.yml", "*.swift", "*.ts", "*promise.ts", "**/*.rs",
+        "src/**/*.go", "*.h", "*.m", "**/*+*.swift", "NSString+*.h", "libs/@scope/**/*.ts",
+        "src/routes/**/+page.svelte", "a@b.swift", "a|b.swift", "src/x+.swift", "*.room.ts", "**/*.root.js",
+        "**/*.zed.rs", "**/*.tox.py", "src/**/*.nox.ts",
+    ])
+    func wildcardSparesPlainAutoRunNames(_ glob: String) {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob]))), "\(glob)")
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+    }
+
+    /// A segment that ends in `*` has no tail to compare with `.pem` or `.key`, so it is not refused
+    /// for that. (A Grep glob that is a bare `*` segment still is, since `*` reaches hidden names.)
+    @Test("a segment that ends in a star is not refused as a secret suffix", arguments: [
+        "Relay*", "Sources/Bellhop/Relay*", "foo*", "src/Relay*/**", "{Relay*,Smart*}",
+    ])
+    func trailingStarIsNotASecretSuffix(_ glob: String) {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": glob]))), "\(glob)")
+        #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+    }
+
+    @Test("a Glob lists names only, so src/* and docs/* are eligible; a Grep glob is refused where a secret suffix is split")
+    func trailingStarGlobs() {
+        for glob in ["src/*", "docs/*", "Relay*"] {
+            #expect(isEligible(evaluate(request("Glob", ["pattern": glob]))), "\(glob)")
+        }
+        for glob in ["server.p*m", "private.k*y"] {
+            #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
+        }
+    }
+
+    @Test("a plain auto-run name spelled in a glob is refused", arguments: [
+        "sitecustomize.py", "**/sitecustomize.py", "lint-staged.config.js", "gradlew", "**/gradlew", "flake.nix",
+        "**/Jenkinsfile", "devbox.json", "src/**/mvnw", ".roo/**", "**/.zed/x", "x/.tox/**", "{a,.nox}/**", ".helix/**",
+        "mise-tasks/**", "**/node_modules/**",
+    ])
+    func spellingAPlainAutoRunNameIsRefused(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
+    }
+
+    @Test("a glob with `//` or `/./` reads as the path it is", arguments: [
+        "**/mise//config.toml", "**/venv/./bin/x", "mise///tasks/x", "./venv//./lib/**", ".//.config//mise/**",
+        "**/.git//hooks", "src//.husky/x",
+    ])
+    func collapsedSeparators(_ glob: String) {
+        #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
+        #expect(evaluate(request("Glob", ["pattern": glob])) == .no(.protectedPath), "\(glob)")
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "src//./a/**/*.swift"]))))
+    }
+
+    @Test("a glob under System/Volumes/Data is the project's own folder, not the firmlink")
+    func firmlinkNameInAGlob() {
+        #expect(isEligible(evaluate(request("Grep", ["pattern": "x", "glob": "System/Volumes/Data/**"]))))
+        #expect(isEligible(evaluate(request("Glob", ["pattern": "System/Volumes/Data/*.swift"]))))
+        #expect(isEligible(edit("System/Volumes/Data/a.swift")))
+        #expect(isEligible(edit("System/Volumes/Data/Users/tester/a.swift")))
+    }
+
     @Test("a glob with an extended-glob operator is refused", arguments: [
-        "@(.en|x)vrc", "@(.gi|x)t/**", "+(.en)vrc", "src/!(a)", "**/@(a|b).swift", "x|y", "(a)", "a@b",
+        "@(.en|x)vrc", "@(.gi|x)t/**", "+(.en)vrc", "src/!(a)", "**/@(a|b).swift", "(a)", "*(a|b).swift", "a)b",
     ])
     func extglobRefused(_ glob: String) {
         #expect(evaluate(request("Grep", ["pattern": "x", "glob": glob])) == .no(.protectedPath), "\(glob)")
@@ -1947,10 +2017,14 @@ struct ApprovalPathTests {
     // MARK: A protected root reached through a link, case, the firmlink, and `.env` folders
 
     /// Every tool, with its input, that could touch `file` (or search the project) from the cwd.
-    private func everyTool(_ file: String) -> [(String, [String: Any])] {
-        [("Edit", ["file_path": file, "old_string": "a", "new_string": "b"]),
-         ("Write", ["file_path": file, "content": "x"]), ("Read", ["file_path": file]),
-         ("Grep", ["pattern": "x"]), ("Grep", ["pattern": "x", "glob": "*.sh"]), ("Glob", ["pattern": "**/*"])]
+    private func everyTool(_ file: String) -> [(String, [String: Any], String)] {
+        [("Edit", ["file_path": file, "old_string": "a", "new_string": "b"], "claude"),
+         ("Write", ["file_path": file, "content": "x"], "claude"), ("Read", ["file_path": file], "claude"),
+         ("MultiEdit", ["file_path": file, "edits": [["old_string": "a", "new_string": "b"]]], "claude"),
+         ("NotebookEdit", ["notebook_path": file, "new_source": "x"], "claude"),
+         ("apply_patch", ["command": "*** Begin Patch\n*** Update File: \(file)\n*** End Patch"], "codex"),
+         ("Grep", ["pattern": "x"], "claude"), ("Grep", ["pattern": "x", "glob": "*.sh"], "claude"),
+         ("Glob", ["pattern": "**/*"], "claude")]
     }
 
     @Test("a session started in a link to a protected folder may touch nothing, however it names the target")
@@ -1958,8 +2032,8 @@ struct ApprovalPathTests {
         let links = ["/Users/tester/work/proj/.husky": "/Users/tester/work/shared-husky"]
         let cwd = "/Users/tester/work/proj/.husky"
         for file in ["pre-commit", "/Users/tester/work/shared-husky/pre-commit", "/Users/tester/work/shared-husky/new-hook"] {
-            for (tool, input) in everyTool(file) {
-                #expect(evaluate(request(tool, input, cwd: cwd), links: links) == .no(.protectedPath), "\(tool) \(file)")
+            for (tool, input, agent) in everyTool(file) {
+                #expect(evaluate(request(tool, input, cwd: cwd, agent: agent), links: links) == .no(.protectedPath), "\(tool) \(file)")
             }
         }
         // The same session in an ordinary folder is fine, so the refusal is the root's.
@@ -1980,8 +2054,8 @@ struct ApprovalPathTests {
         let fakeHome = base.appendingPathComponent("home").path
         for file in ["pre-commit", work.appendingPathComponent("shared-husky/pre-commit").path,
                      work.appendingPathComponent("shared-husky/new-hook").path] {
-            for (tool, input) in everyTool(file) {
-                let req = request(tool, input, cwd: cwd)
+            for (tool, input, agent) in everyTool(file) {
+                let req = request(tool, input, cwd: cwd, agent: agent)
                 #expect(ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
                         == .no(.protectedPath), "\(tool) \(file)")
             }
@@ -2004,8 +2078,8 @@ struct ApprovalPathTests {
         let cwd = fakeHome.appendingPathComponent(".config/fish").path
         try fm.createSymbolicLink(atPath: cwd, withDestinationPath: "../dotfiles/fish")
         for file in ["config.fish", fakeHome.appendingPathComponent("dotfiles/fish/config.fish").path] {
-            for (tool, input) in everyTool(file) {
-                let req = request(tool, input, cwd: cwd)
+            for (tool, input, agent) in everyTool(file) {
+                let req = request(tool, input, cwd: cwd, agent: agent)
                 #expect(ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome.path)
                         == .no(.protectedPath), "\(tool) \(file)")
             }
@@ -2020,16 +2094,142 @@ struct ApprovalPathTests {
         #expect(isEligible(edit("tools/hooks/pre-commit", links: links)))
     }
 
+    /// A resolver that answers with the spelling on disk, as `realpath` does: a path written in another
+    /// case comes back as the folder it names, and the link `.envrc` still points at `ok.txt`.
+    private func caseFoldingResolver(spelling: String) -> (String) -> String? {
+        { path in
+            if path == "\(spelling)/.envrc" || path == "\(project)/.envrc" { return "\(project)/ok.txt" }
+            if path == spelling || path.hasPrefix(spelling + "/") { return project + path.dropFirst(spelling.count) }
+            return path
+        }
+    }
+
     @Test("a path respelled in another case is judged as the folder it names", arguments: [
         "/USERS/TESTER/WORK/PROJ", "/users/tester/work/proj", "/Users/Tester/Work/Proj",
     ])
     func respelledInAnotherCase(_ spelling: String) {
-        // Only the exact respelling is a link, as on a volume that lets one folder go by either case.
-        for (link, target) in [(".envrc", "ok.txt"), (".npmrc", "ok.txt"), (".husky/x", "ok.txt")] {
-            let links = ["\(spelling)/\(link)": "\(project)/\(target)"]
-            #expect(edit("\(spelling)/\(link)", links: links) == .no(.protectedPath), "\(spelling) \(link)")
+        func verdict(_ file: String) -> Eligibility {
+            let req = request("Edit", ["file_path": file, "old_string": "a", "new_string": "b"])
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: home,
+                                           resolve: caseFoldingResolver(spelling: spelling), isDirectory: { _ in true })
         }
-        #expect(isEligible(edit("\(spelling)/ok.txt")), "\(spelling)")
+        for file in [".envrc", ".npmrc", ".husky/x"] {
+            #expect(verdict("\(spelling)/\(file)") == .no(.protectedPath), "\(spelling) \(file)")
+        }
+        #expect(isEligible(verdict("\(spelling)/ok.txt")), "\(spelling)")
+    }
+
+    @Test("a name that only folds like the project's folder is another folder", arguments: [
+        ("/Users/tester/work/Proj", "/Users/tester/work/proj/x"),
+        ("/Users/tester/work/pass", "/Users/tester/work/pa\u{DF}/x"),
+        ("/Users/tester/work/proj", "/Users/tester/work/PROJ/x"),
+        ("/Users/tester/work/stra\u{DF}e", "/Users/tester/work/STRASSE/x"),
+    ])
+    func foldedNameIsNotInside(_ cwd: String, _ file: String) {
+        // The resolver answers with the spelling it was given, as a case-sensitive volume does.
+        #expect(edit(file, cwd: cwd) == .no(.outsideProject), "\(cwd) \(file)")
+        #expect(evaluate(request("Read", ["file_path": file], cwd: cwd)) == .no(.outsideProject), "\(cwd) \(file)")
+    }
+
+    @Test("a respelled worktree marker is not the worktree the root is", arguments: [
+        "/Users/tester/work/repo/.claude/WORKTREES/feature/x", "/Users/tester/work/repo/.claude/worktree\u{17F}/feature/x",
+        "/Users/tester/work/repo/.CLAUDE/worktrees/feature/x", "/Users/tester/work/repo/.claude/worktrees/FEATURE/x",
+    ])
+    func respelledWorktreeIsOutside(_ file: String) {
+        let cwd = "\(Self.repo)/.claude/worktrees/feature"
+        #expect(edit(file, cwd: cwd) == .no(.outsideProject), "\(file)")
+        #expect(evaluate(request("Read", ["file_path": file], cwd: cwd)) == .no(.outsideProject), "\(file)")
+        #expect(isEligible(edit("x", cwd: cwd)))
+    }
+
+    @Test("a worktree marker spelled in another case is not exempt, even when it resolves into the worktree")
+    func respelledWorktreeMarkerThatResolvesInside() {
+        let cwd = "\(Self.repo)/.claude/worktrees/feature"
+        // The resolver answers with the spelling on disk, as `realpath` does.
+        let resolve: (String) -> String? = { $0.replacingOccurrences(of: "/.CLAUDE/", with: "/.claude/") }
+        func verdict(_ file: String) -> Eligibility {
+            let req = request("Edit", ["file_path": file, "old_string": "a", "new_string": "b"], cwd: cwd)
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: home, resolve: resolve,
+                                           isDirectory: { _ in true })
+        }
+        #expect(verdict("\(Self.repo)/.CLAUDE/worktrees/feature/x") == .no(.protectedPath))
+        #expect(isEligible(verdict("\(Self.repo)/.claude/worktrees/feature/x")))
+    }
+
+    @Test("on disk, on a case-sensitive volume: a folder named in another case is outside the project")
+    func respelledFolderOnACaseSensitiveVolume() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("Proj")
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        // A case-insensitive volume has no second folder to be outside to.
+        guard !fm.fileExists(atPath: base.appendingPathComponent("proj").path) else { return }
+        try fm.createDirectory(at: base.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        let fakeHome = base.appendingPathComponent("home").path
+        for tool in ["Edit", "Read"] {
+            let file = base.appendingPathComponent("proj/x").path
+            let input: [String: Any] = tool == "Edit"
+                ? ["file_path": file, "old_string": "a", "new_string": "b"] : ["file_path": file]
+            let req = request(tool, input, cwd: proj.path)
+            #expect(ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+                    == .no(.outsideProject), "\(tool)")
+        }
+    }
+
+    @Test("a protected leaf reached through a linked ancestor of the root is still protected")
+    func protectedLeafThroughALinkedAncestor() {
+        // `/tmp` is a link to `/private/tmp`; the root is spelled with the real path, the request without it.
+        let resolve: (String) -> String? = { path in
+            if path == "/tmp/proj/.npmrc" || path == "/private/tmp/proj/.npmrc" { return "/private/tmp/proj/ok.txt" }
+            if path == "/tmp" || path.hasPrefix("/tmp/") { return "/private" + path }
+            return path
+        }
+        let cwd = "/private/tmp/proj"
+        for tool in ["Edit", "Write", "Read"] {
+            let input: [String: Any] = ["file_path": "/tmp/proj/.npmrc", "old_string": "a", "new_string": "b", "content": "x"]
+            let req = request(tool, input, cwd: cwd)
+            #expect(ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: home, resolve: resolve,
+                                            isDirectory: { _ in true }) == .no(.protectedPath), "\(tool)")
+        }
+        let plain = request("Edit", ["file_path": "/tmp/proj/ok.txt", "old_string": "a", "new_string": "b"], cwd: cwd)
+        #expect(isEligible(ApprovalPolicy.evaluate(request: plain, config: config(), away: true, home: home,
+                                                   resolve: resolve, isDirectory: { _ in true })))
+    }
+
+    /// A root that is a link splits a pair: `proj/mise` -> `real`, and `config.toml` below it.
+    @Test("a pair split by a linked root is refused by the relative and by the resolved absolute path", arguments: [
+        ("mise", "config.toml"), ("mise", "conf.d/x.toml"), ("mise", "tasks/build"), (".config", "mise.toml"),
+        (".config", "lefthook.yml"), ("venv", "bin/activate"), ("venv", "lib/x.py"), ("venv", "pip.conf"),
+    ])
+    func pairSplitByALinkedRoot(_ link: String, _ below: String) {
+        let cwd = "\(project)/\(link)"
+        let links = [cwd: "/Users/tester/work/real"]
+        let absolute = "/Users/tester/work/real/\(below)"
+        for file in [below, absolute] {
+            for (tool, input, agent) in everyTool(file) where !["Grep", "Glob"].contains(tool) {
+                #expect(evaluate(request(tool, input, cwd: cwd, agent: agent), links: links) == .no(.protectedPath),
+                        "\(tool) \(file)")
+            }
+            let grep = request("Grep", ["pattern": "x", "path": file], cwd: cwd)
+            #expect(evaluate(grep, links: links) == .no(.protectedPath), "Grep \(file)")
+            let glob = request("Glob", ["pattern": file], cwd: cwd)
+            #expect(evaluate(glob, links: links) == .no(.protectedPath), "Glob \(file)")
+        }
+        // The same link with a harmless name below it is an ordinary file.
+        let harmless = request("Edit", ["file_path": "/Users/tester/work/real/readme.md", "old_string": "a",
+                                        "new_string": "b"], cwd: cwd)
+        #expect(isEligible(evaluate(harmless, links: links)))
+    }
+
+    @Test("a project root inside a .env folder is refused", arguments: [
+        "/Users/tester/work/proj/.envs", "/Users/tester/work/proj/.env.d", "/Users/tester/work/proj/.env-py312",
+        "/Users/tester/work/proj/.envrc.d", "/Users/tester/work/proj/.ENV/x",
+    ])
+    func rootInsideAnEnvFolder(_ cwd: String) {
+        for (tool, input, agent) in everyTool("a.swift") {
+            #expect(evaluate(request(tool, input, cwd: cwd, agent: agent)) == .no(.protectedPath), "\(tool) \(cwd)")
+        }
     }
 
     @Test("on disk: a protected file reached through a respelled folder is still protected")
