@@ -2072,6 +2072,21 @@ private let openModel = HarnessRowID("claude.model")
         #expect(writes(fake).isEmpty)
     }
 
+    @Test(arguments: ["disabled", "cached", "indexed"])
+    func pickingDefaultNeedsAClickBecauseAnotherLayerMaySupplyLive(from: String) throws {
+        let snapshot = codex(web: from)
+        let (model, settings, fake) = page(snapshot)
+        model.perform(.open(web))
+        let none = webIndex(nil, in: snapshot)
+        model.perform(.pick(none))
+        #expect(model.question?.pointerOnly == true)
+        #expect(settings.activation(of: .agents(.pick(none))) == .agents(.pick(none)), "Return")
+        #expect(settings.spaceAction(of: .agents(.pick(none))) == .agents(.pick(none)), "Space")
+        #expect(writes(fake).isEmpty)
+        model.perform(.confirm)
+        #expect(sentRequest(fake)?.op == "unset", "a click does")
+    }
+
     @Test func movingBetweenTheOtherWebSearchValuesKeepsKeyConfirmation() throws {
         let snapshot = codex(web: "cached")
         let (model, _, _) = page(snapshot)
@@ -2089,9 +2104,14 @@ private let openModel = HarnessRowID("claude.model")
         #expect(question.text == "Turn on MCP server · github for Codex?")
         #expect(question.pointerOnly)
         #expect(question.detail.hasPrefix("Codex starts this server again."))
-        #expect(model.keyActivation(of: .toggle(server)) == .toggle(server))
-        #expect(settings.activation(of: .agents(.toggle(server))) == .agents(.toggle(server)), "Return")
-        #expect(settings.spaceAction(of: .agents(.toggle(server))) == .agents(.toggle(server)), "Space")
+        // A key on the asking switch must change nothing: its own action would close the question.
+        #expect(model.keyActivation(of: .toggle(server)) == .tab(.codex))
+        #expect(settings.activation(of: .agents(.toggle(server))) == .agents(.tab(.codex)), "Return")
+        #expect(settings.spaceAction(of: .agents(.toggle(server))) == .agents(.tab(.codex)), "Space")
+        for key in [settings.activation(of: .agents(.toggle(server))), settings.spaceAction(of: .agents(.toggle(server)))] {
+            settings.perform(key)
+            #expect(model.question?.pointerOnly == true, "the question stays open after the key")
+        }
         #expect(writes(fake).isEmpty)
         model.perform(.confirm)
         let sent = try #require(sentRequest(fake))

@@ -46,8 +46,10 @@ public enum HarnessOptions: Equatable, Sendable {
 }
 /// `byRank`: a raw value's rank, lower is more careful. A value missing from the map, and the
 /// unset state when `unset` is nil, cannot be ranked.
-/// `toValue`: the one value that widens what the agent can reach outside the machine; moving to it
-/// from any other value loosens, and moving anywhere else, or staying on it, does not.
+/// `toValue`: the one value that widens what the agent can reach outside the machine. Moving to it
+/// from any other value loosens. So does removing the user's value (Default), because another layer or
+/// the harness's own default may then supply that widest value; Bellhop cannot rule it out. Moving to
+/// another value, or staying on the widest one, does not.
 public enum HarnessLoosens: Equatable, Sendable { case never, byRank([String: Int], unset: Int?), toValue(HarnessValue) }
 
 public struct HarnessWrite: Equatable, Sendable {
@@ -165,8 +167,8 @@ public enum HarnessCatalog {
     /// For a `byRank` row, true unless the change is a tightening one: both ends have a rank and the
     /// target's is lower. Anything else loosens, an unchanged value included, because a change from
     /// or to a value Bellhop cannot rank is never a tightening one. For a `toValue` row, true when
-    /// the target is that value and the current one is not. `.never` rows, and rows with no
-    /// `write`, return false.
+    /// the user's value is not already that value and the target is that value or the unset state.
+    /// `.never` rows, and rows with no `write`, return false.
     public static func loosens(_ setting: HarnessSetting, from current: HarnessValue?, to target: HarnessValue?) -> Bool {
         guard let write = setting.write else { return false }
         switch write.loosens {
@@ -181,7 +183,8 @@ public enum HarnessCatalog {
             guard let from = rank(current), let to = rank(target) else { return true }
             return !(to < from)
         case .toValue(let widest):
-            return target == widest && current != widest
+            guard current != widest else { return false }
+            return target == widest || target == nil
         }
     }
 

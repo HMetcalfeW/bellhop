@@ -565,9 +565,51 @@ import Testing
             rig.click(CGPoint(x: rect.midX, y: rect.midY), count: 1)
         }
 
-        /// What a click on a row does, for a row the hosted island lays out below its fold: the controller
-        /// performs the action a click on it would.
+        /// For a test of a key, which needs no layout: the controller performs the action a click on the row
+        /// would.
         func perform(_ action: AgentsAction) { rig.c.perform(.settings(.agents(action))) }
+
+        /// A click as the controller treats it: the click policy with the controller's own settings-change
+        /// age for the target, so a click inside the guard window is dropped. Returns what the policy decided.
+        @discardableResult
+        func guardedClick(_ action: AgentsAction) throws -> ClickAction {
+            let rect = try #require(rig.rect(.agents(action)), "\(action) is not laid out")
+            let point = CGPoint(x: rect.midX, y: rect.midY)
+            let target = rig.c.hit(point)
+            let decision = InteractionPolicy.click(ClickInput(
+                shown: .expanded, target: target, clickCount: 1, sinceOpen: 5,
+                sinceSettingsChange: rig.c.settingsChangeSince(clock.value, for: target)))
+            if case .perform(let performed) = decision { rig.c.perform(performed) }
+            return decision
+        }
+
+        /// Scrolls the hosted page down through its scroll view, as a wheel would, until the row is laid
+        /// out and inside the list's visible region, so it can be hit-tested. False when it never gets there.
+        func scroll(to action: AgentsAction) -> Bool {
+            guard let host = rig.host as? NSView, let scroller = Self.scrollView(in: host) else { return false }
+            for _ in 0..<60 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                if let rect = rig.rect(.agents(action)), let region = rig.c.ui.listRegion,
+                   region.contains(CGPoint(x: rect.midX, y: rect.midY)) { return true }
+                let clip = scroller.contentView
+                clip.scroll(to: NSPoint(x: 0, y: clip.bounds.origin.y + 60))
+                scroller.reflectScrolledClipView(clip)
+                host.layoutSubtreeIfNeeded()
+            }
+            return false
+        }
+
+        /// The tallest scroll view: the page's list, not the short strip above it.
+        private static func scrollView(in view: NSView) -> NSScrollView? {
+            var best: NSScrollView?
+            func visit(_ v: NSView) {
+                if let found = v as? NSScrollView,
+                   (found.documentView?.frame.height ?? 0) > (best?.documentView?.frame.height ?? 0) { best = found }
+                v.subviews.forEach(visit)
+            }
+            visit(view)
+            return best
+        }
     }
 
     /// An island with the Agents page open on a loaded Claude snapshot.
@@ -664,14 +706,21 @@ import Testing
     @Test func aClickConfirmsTurningAServerOnAndReturnAndSpaceDoNot() throws {
         let s = try setupCodex(web: "cached", server: false)
         let server = HarnessRowID("codex.mcp", "github")
-        s.perform(.toggle(server))
+        #expect(s.scroll(to: .toggle(server)), "the MCP row scrolls into view")
+        try s.guardedClick(.toggle(server))
         #expect(s.agents.question?.pointerOnly == true)
         s.rig.c.settingsModel?.highlight(.agents(.toggle(server)))
-        s.rig.c.handle(.activate)
-        s.rig.c.handle(.space)
-        #expect(s.agents.question != nil && s.agents.saving == nil, "no key confirmed it")
+        for key in [KeyAction.activate, .space] {
+            s.rig.c.handle(key)
+            #expect(s.agents.question?.pointerOnly == true, "\(key) leaves the question open")
+            #expect(s.agents.saving == nil)
+            #expect(s.writes().isEmpty)
+        }
+        #expect(s.scroll(to: .confirm), "the question's button scrolls into view")
+        #expect(try s.guardedClick(.confirm) == .none, "a click inside the guard window is dropped")
         #expect(s.writes().isEmpty)
-        s.perform(.confirm)
+        s.clock.value += Motion.rowClickGuard + 0.05
+        try s.guardedClick(.confirm)
         let request = try #require(s.writes().last.flatMap { HarnessWriteRequest.decode($0[2]) })
         #expect(request.id == "codex.mcp" && request.instance == "github" && request.value == .bool(true))
     }

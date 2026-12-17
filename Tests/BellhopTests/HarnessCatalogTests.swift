@@ -934,7 +934,10 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         // Web search loosens only on the way to live, from any other value, the unset state included.
         (nil, "live", true), ("disabled", "live", true), ("cached", "live", true), ("indexed", "live", true),
         ("live", "cached", false), ("live", "disabled", false), ("live", "indexed", false), ("live", nil, false),
-        ("cached", "indexed", false), ("disabled", "cached", false), (nil, "cached", false), ("cached", nil, false),
+        ("cached", "indexed", false), ("disabled", "cached", false), (nil, "cached", false),
+        // Default can supply live from another layer or the harness, so leaving a value for it loosens,
+        // unless the user's value is already live.
+        ("disabled", nil, true), ("cached", nil, true), ("indexed", nil, true), (nil, nil, true),
         // Staying on live is no change, so nothing widens.
         ("live", "live", false),
     ] as [(String?, String?, Bool)])
@@ -953,6 +956,12 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
     @Test func aServerWithNoValueInTheFileLoosensWhenTurnedOnAndNotWhenTurnedOff() throws {
         #expect(HarnessCatalog.loosens(try shipped("codex.mcp"), from: nil, to: .bool(true)))
         #expect(!HarnessCatalog.loosens(try shipped("codex.mcp"), from: nil, to: .bool(false)))
+    }
+
+    @Test func removingAServersEnabledKeyLoosensBecauseTheDefaultIsOn() throws {
+        // `enabled = false` removed: the server then runs by default.
+        #expect(HarnessCatalog.loosens(try shipped("codex.mcp"), from: .bool(false), to: nil))
+        #expect(!HarnessCatalog.loosens(try shipped("codex.mcp"), from: .bool(true), to: nil), "already on")
     }
 
     @Test func aValueOfTheWrongKindNeverMatchesTheWideningOne() throws {

@@ -1279,7 +1279,14 @@ final class AgentsSettingsModel {
     /// asks, unless the change loosens what the agent asks (then only a click on the button writes it),
     /// else the row's own action.
     func keyActivation(of action: AgentsAction) -> AgentsAction {
-        guard let question, !question.pointerOnly else { return action }
+        guard let question else { return action }
+        if question.pointerOnly {
+            // A key does nothing on a loosening question. The row's own action would close a switch's
+            // question (and a second key reopen it), so a key on the asking switch is the shown tab again,
+            // a step that changes nothing.
+            if case .toggle(let id) = action, question.option == nil, question.row == id { return .tab(tab) }
+            return action
+        }
         switch action {
         case .pick(let index) where question.option == index && question.row == openChoice: return .confirm
         case .toggle(let id) where question.option == nil && question.row == id: return .confirm
