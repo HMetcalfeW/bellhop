@@ -263,7 +263,7 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> Jum
         var issues: [JumpIssue?] = []
         Jumper.resumeClosed(movedSession(), io: realIO(rec, [])) { issues.append($0) }
         try #require(rec.runs.count == 1)
-        #expect(rec.runs[0].args[1].contains("cd '/work' && '/opt/homebrew/bin/codex' resume \(thread)"))
+        #expect(rec.runs[0].args[1].contains("cd -- '/work' && '/opt/homebrew/bin/codex' resume \(thread)"))
         #expect(!rec.runs[0].args[1].contains("feature-map"))
         #expect(issues.isEmpty)
         rec.finishRun(0)
