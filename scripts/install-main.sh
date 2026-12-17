@@ -4,8 +4,9 @@
 #
 # Steps: fetch; refuse if the build installed last is not an ancestor of origin/main (installing
 # would drop fixes the Mac already has) unless --force; move the install worktree to origin/main;
-# scripts/build.sh install (which stops Bellhop, replaces ~/Applications/Bellhop.app and verifies
-# the relaunch); fast-forward the main checkout when it is clean and on main.
+# scripts/build.sh install (which stages and verifies a copy, then stops Bellhop, swaps it into
+# ~/Applications/Bellhop.app and restores the old app if anything fails); fast-forward the main checkout when it is clean and
+# on main.
 # Host only: it replaces and relaunches the user's running app.
 # The everyday app on the dev Mac is this source build in ~/Applications; the Homebrew cask copy is not used.
 # Env: BELLHOP_INSTALL_WORKTREE (default: <main checkout>-worktrees/install-main)
