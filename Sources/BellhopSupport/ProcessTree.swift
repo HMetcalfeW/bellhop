@@ -9,6 +9,8 @@ public enum ProcessTree {
         public let ppid: pid_t
         public let tdev: dev_t
         public let comm: String
+        /// Seconds since 1970 when it started; with the pid it tells a process from a later one that reused the pid.
+        public let started: Double
     }
 
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh"]
@@ -95,7 +97,9 @@ public enum ProcessTree {
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-        return Entry(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name(of: info))
+        let start = info.kp_proc.p_starttime
+        let started = Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000
+        return Entry(pid: pid, ppid: info.kp_eproc.e_ppid, tdev: info.kp_eproc.e_tdev, comm: name(of: info), started: started)
     }
 
     /// `pid` itself unless it is a shell, else the first ancestor that is not one: Claude may run

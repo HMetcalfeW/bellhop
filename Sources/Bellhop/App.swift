@@ -138,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let smartText = makeSmartText()
         self.smartText = smartText
         history.start()
+        history.hide(whileRunningIn: store)
         store.onRemove = { [weak self] id in
             self?.smartText?.sessionEnded(id)
             self?.history.refresh(touched: id)
