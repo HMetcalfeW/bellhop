@@ -267,11 +267,17 @@ final class SessionStore {
     }
 
     /// A permission was answered in Bellhop: the row stops asking now, not at the session's next event.
-    /// If the harness did not take the answer its own prompt is still up, and its `permission_prompt`
-    /// notification raises the row again. Silent, since the answer is the user's own doing.
-    func permissionAnswered(sessionID: String, agentID: String?, tool: String) {
-        guard var s = sessions[sessionID], s.dropAnsweredPermission(from: agentID, tool: tool, at: clock()) else { return }
+    /// `agentID` and `transcriptPath` are the request's own, so a Codex worker's request is found by
+    /// the thread it came from. If the harness did not take the answer its own prompt is still up, and
+    /// its `permission_prompt` notification raises the row again. A change of phase is reported so the
+    /// phone and peek follow it; leaving attention for working is no moment that sounds or peeks.
+    func permissionAnswered(sessionID: String, agentID: String?, transcriptPath: String?, tool: String) {
+        guard var s = sessions[sessionID] else { return }
+        let old = s.phase
+        guard s.dropAnsweredPermission(from: agentID, transcriptPath: transcriptPath, tool: tool, at: clock())
+        else { return }
         sessions[sessionID] = s
+        if old != s.phase, !restored.contains(sessionID) { onTransition?(s, old) }
     }
 
     // MARK: Smart text

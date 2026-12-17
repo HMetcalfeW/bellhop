@@ -410,7 +410,11 @@ handing back the open one. VoiceOver reaches both as buttons.
 - **The row stops asking.** The store learns that a permission was answered only from the next
   event, and for a long command that is its end. So `App.swift` tells the store on a local
   decision, and the session drops its oldest pending permission for that subagent and tool
-  (WP-A4), returning the row to "working" at once. If the harness did not take the answer, its
+  (WP-A4), returning the row to "working" at once. The subagent is named as the store names it
+  from an event: Claude's `agent_id`, or for a Codex worker (no `agent_id`) its `transcript_path`.
+  A subagent with nothing of its own falls back to the main thread's `permission_prompt`
+  notification, which is how Claude reports a subagent's prompt. A change of phase reaches
+  `onTransition`, so the phone and the peek follow it. If the harness did not take the answer, its
   own prompt is still up and Claude's `permission_prompt` notification raises the row again
   within seconds. `architect decided`: matched by tool name and age, not by input, for the
   reasons in 5.2; a wrong match only mislabels a row until the next event and never changes
@@ -795,7 +799,7 @@ Names and shapes the packages build against. Bodies are the builders'.
 | WP-A1 | `struct ApprovalQueues` : pure; from `[LocalRequest]` and the session the user last opened, the open card, its position in its session's queue and the stubs. |
 | WP-A1 | `struct LocalApprovals { var requests: () -> [LocalRequest]; var decide: (String, ReplyDecision) -> Bool; var handBack: (String) -> Void }` (`handBack` takes a session id) : the seam the island holds. Default: no requests, refuses everything. |
 | WP-A2 | On `ApprovalCoordinator`: init gains `local: (String) -> Bool`, `sessionKnown: (String, String) -> Bool`, `onLocalChange: ([LocalRequest]) -> Void`, `onLocalDecision: (LocalRequest, ReplyDecision) -> Void`, each with a default that leaves today's behaviour. `var localRequests`, `func decideLocally(_:_:) -> Bool`, `func handBack(sessionID:)`, `func localSettingChanged()`, `func sessionMoved(agent:sessionID:agentID:event:tool:input:)`. |
-| WP-A4 | `SessionStore.permissionAnswered(sessionID:agentID:tool:)`. |
+| WP-A4 | `SessionStore.permissionAnswered(sessionID:agentID:transcriptPath:tool:)`. |
 | WP-A5 | `IslandController.approvals: LocalApprovals`, `func approvalsChanged()`; target `IslandTarget.approval(ApprovalAction)` with `.allow(id)`, `.deny(id)`, `.claim`, `.terminal(sessionID)`, `.show(sessionID)`; `IslandTarget.approvalCard` (the card's keyboard stop: no session id, not `inList`, performs nothing); `KeyAction.allow`, `.deny`, `.tab(Int)`. |
 | WP-A6 | `enum LocalApprovalSetting { static func isOn(_ agent:) ; static func set(_:agent:) }`; `struct ApprovalHooks { func sync(_ agent:, completion:) }` behind a protocol, taking "hooks on", "local on" and "phone on" as closures. |
 
@@ -954,13 +958,19 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 - **Depends on:** nothing.
 - **Spec.** Section 5.6. `permissionAnswered` drops the oldest pending permission of that
   session and subagent whose tool has that name (or the oldest permission raised by a
-  notification, which has no tool), then settles the phase. It touches nothing else: no tool
-  receipt is recorded, so the real `PostToolUse` is applied as it is today.
+  notification, which has no tool), then settles the phase. The subagent comes from the
+  request's `agent_id` and `transcript_path` through the reducer's own `effectiveAgentID`, so a
+  Codex worker is found by its thread. With nothing of its own, a subagent drops the main
+  thread's notification permission. It reports a phase change through `onTransition` and
+  touches nothing else: no tool receipt is recorded, so the real `PostToolUse` is applied as it
+  is today.
 - **Tests.** A waiting row returns to working; with two pending, one remains and the row still
   asks; another tool's name, another subagent and an unknown session change nothing; a question
   or a plan is never dropped; a later `PostToolUse` for the same call changes nothing further; a
-  later `permission_prompt` notification raises the row again. Claude and Codex fixtures (Codex
-  from `CodexPermissionMatchTests`' builders).
+  later `permission_prompt` notification raises the row again; a Codex worker's request is dropped
+  by its thread; no receipt is recorded; a subagent falls back to the main thread's notification;
+  a phase change reaches `onTransition`. Claude and Codex fixtures (Codex from the shared
+  `codexTool`/`codexRequest` builders).
 - **Acceptance:** `scripts/test.sh unit --filter 'PermissionAnswered|CodexPermissionMatchTests|AttentionTests|ReducerTests|StoreTests'`
   (the suites of `SessionTests.swift` and `StoreTests.swift` are `ReducerTests` and `StoreTests`).
 
@@ -1109,7 +1119,9 @@ Run the way S2 and S5 were: a scratch project with a project-local settings file
 - **Depends on:** A2, A3, A4, A5, A6.
 - **Spec.** `makeApprovalPath` hands the coordinator the setting, the store's "live session of
   this agent" and the two callbacks; `onLocalChange` reaches the island, `onLocalDecision` reaches
-  `permissionAnswered`; the event socket's handler also calls `sessionMoved`; the settings page
+  `permissionAnswered`, passing the request's `agent_id` and its `transcript_path` (a Codex
+  worker sends no `agent_id`, so the coordinator must carry the path through);
+  the event socket's handler also calls `sessionMoved`; the settings page
   gets `localSettingChanged`. README: a section "Allow and Deny in the notch" with how to turn it
   on, the keys, what is never done for you, the Codex sentence, and the limits in risks 2 and 6.
   `docs/TODO.md`: the on-device checks of 9.3.

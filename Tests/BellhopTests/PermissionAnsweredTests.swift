@@ -2,68 +2,117 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-/// The two harnesses' hook shapes for a Bash call. Claude's PermissionRequest carries no
-/// `tool_use_id` and `{command}`; Codex's carries no `tool_use_id` and `{command, description}`.
+/// Who raised a request. Claude names a subagent with `agent_id`. A Codex worker sends the parent's
+/// `session_id`, no `agent_id` and its own rollout, so its transcript path is its identity.
+enum AnsweredWho {
+    case main, worker, otherWorker
+}
+
+/// The two harnesses' hook shapes for a Bash call; Codex's come from the shared fixtures.
 enum AnsweredHarness: String, CaseIterable {
     case claude, codex
 
-    func start(_ command: String, id: String, agent: String? = nil) -> [String: Any] {
+    var sessionID: String { self == .codex ? codexSessionID : "s1" }
+
+    /// What the coordinator reads off a request to tell the store whose it was.
+    func owner(_ who: AnsweredWho) -> (agentID: String?, transcriptPath: String?) {
+        switch (self, who) {
+        case (.claude, .main): (nil, nil)
+        case (.claude, .worker): ("w1", nil)
+        case (.claude, .otherWorker): ("w2", nil)
+        case (.codex, .main): (nil, codexMainThread)
+        case (.codex, .worker): (nil, codexWorkerThread)
+        case (.codex, .otherWorker): (nil, codexOtherWorker)
+        }
+    }
+
+    func start(_ command: String, id: String, who: AnsweredWho = .main) -> [String: Any] {
+        guard self == .claude else { return codexTool(command, id: id, thread: owner(who).transcriptPath) }
         var event: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": command], "tool_use_id": id]
-        mark(&event, agent: agent)
+        mark(&event, who)
         return event
     }
 
-    func request(_ command: String, agent: String? = nil) -> [String: Any] {
-        var input: [String: Any] = ["command": command]
-        if self == .codex { input["description"] = "Run \(command) to check the result" }
-        var event: [String: Any] = ["tool_name": "Bash", "tool_input": input]
-        mark(&event, agent: agent)
+    func request(_ command: String, who: AnsweredWho = .main) -> [String: Any] {
+        guard self == .claude else { return codexRequest(command, thread: owner(who).transcriptPath) }
+        var event: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": command]]
+        mark(&event, who)
         return event
     }
 
-    private func mark(_ event: inout [String: Any], agent: String?) {
-        guard let agent else { return }
+    private func mark(_ event: inout [String: Any], _ who: AnsweredWho) {
+        guard let agent = owner(who).agentID else { return }
         event["agent_id"] = agent
-        event["agent_type"] = self == .codex ? "worker" : "general-purpose"
+        event["agent_type"] = "general-purpose"
     }
+}
+
+private final class Transitions {
+    var calls: [(from: Phase, to: Phase)] = []
 }
 
 @Suite struct PermissionAnsweredTests {
     init() { _ = TestEnv.support }
 
-    private let id = "s1"
-
-    private func makeStore() -> SessionStore {
+    private func makeStore(_ transitions: Transitions? = nil) -> SessionStore {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.clock = { at(1000) }
+        if let transitions { store.onTransition = { s, old in transitions.calls.append((old, s.phase)) } }
         return store
     }
 
     private func send(_ store: SessionStore, _ harness: AnsweredHarness, _ name: String, _ ts: Double,
                       _ fields: [String: Any] = [:]) {
-        var e = envelope(name, session: id, ts: ts, extra: fields)
+        var fields = fields
+        if harness == .codex, fields["transcript_path"] == nil { fields["transcript_path"] = codexMainThread }
+        var e = envelope(name, session: harness.sessionID, ts: ts, extra: fields)
         e["agent"] = harness.rawValue
         store.ingest(e)
     }
 
+    private func row(_ store: SessionStore, _ harness: AnsweredHarness) -> AgentSession? {
+        store.sessions[harness.sessionID]
+    }
+
+    /// Answers the way the coordinator would for a request raised by `who`.
+    private func answer(_ store: SessionStore, _ harness: AnsweredHarness, _ who: AnsweredWho = .main,
+                        tool: String = "Bash", session: String? = nil) {
+        let owner = harness.owner(who)
+        store.permissionAnswered(sessionID: session ?? harness.sessionID, agentID: owner.agentID,
+                                 transcriptPath: owner.transcriptPath, tool: tool)
+    }
+
     /// A Bash call that has started and is waiting on a permission.
     private func askBash(_ store: SessionStore, _ harness: AnsweredHarness, _ command: String = "swift build",
-                         callID: String = "c1", agent: String? = nil, from ts: Double = 1) {
-        send(store, harness, "PreToolUse", ts, harness.start(command, id: callID, agent: agent))
-        send(store, harness, "PermissionRequest", ts + 1, harness.request(command, agent: agent))
+                         callID: String = "c1", who: AnsweredWho = .main, from ts: Double = 1) {
+        send(store, harness, "PreToolUse", ts, harness.start(command, id: callID, who: who))
+        send(store, harness, "PermissionRequest", ts + 1, harness.request(command, who: who))
     }
 
     // MARK: The drop
 
     @Test(arguments: AnsweredHarness.allCases)
-    func aWaitingRowReturnsToWorking(_ harness: AnsweredHarness) {
+    func aWaitingRowReturnsToWorkingAndNothingElseMoves(_ harness: AnsweredHarness) throws {
         let store = makeStore()
         askBash(store, harness)
-        #expect(store.sessions[id]?.phase == .attention)
+        let before = try #require(row(store, harness))
+        #expect(before.phase == .attention)
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id]?.phase == .working)
-        #expect(store.sessions[id]?.attention == nil)
+        answer(store, harness)
+        let after = try #require(row(store, harness))
+        #expect(after.phase == .working)
+        #expect(after.phaseSince == at(1000))
+        #expect(after.attention == nil)
+        #expect(after.tool == before.tool)
+        #expect(after.subagents == before.subagents)
+        #expect(after.shells == before.shells)
+        #expect(after.pendingSubagents == before.pendingSubagents)
+        #expect(after.awaitedAgentCalls == before.awaitedAgentCalls)
+        #expect(after.basePhase == before.basePhase)
+        #expect(after.updatedAt == before.updatedAt)
+        #expect(after.lastPrompt == before.lastPrompt)
+        #expect(after.cwd == before.cwd)
+        #expect(after.startedAt == before.startedAt)
     }
 
     @Test(arguments: AnsweredHarness.allCases)
@@ -73,15 +122,15 @@ enum AnsweredHarness: String, CaseIterable {
         send(store, harness, "PreToolUse", 2, harness.start("make b", id: "b"))
         send(store, harness, "PermissionRequest", 3, harness.request("make a"))
         send(store, harness, "PermissionRequest", 4, harness.request("make b"))
-        #expect(store.sessions[id]?.attention?.detail == "make b")
+        #expect(row(store, harness)?.attention?.detail == "make b")
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id]?.phase == .attention)
-        #expect(store.sessions[id]?.attention?.detail == "make b")
+        answer(store, harness)
+        #expect(row(store, harness)?.phase == .attention)
+        #expect(row(store, harness)?.attention?.detail == "make b")
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id]?.phase == .working)
-        #expect(store.sessions[id]?.attention == nil)
+        answer(store, harness)
+        #expect(row(store, harness)?.phase == .working)
+        #expect(row(store, harness)?.attention == nil)
     }
 
     @Test(arguments: AnsweredHarness.allCases)
@@ -92,28 +141,61 @@ enum AnsweredHarness: String, CaseIterable {
         send(store, harness, "PreToolUse", 3, harness.start("make b", id: "b"))
         send(store, harness, "PermissionRequest", 4, harness.request("make b"))
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
+        answer(store, harness)
         // The newest request is the one that is left, and its own completion clears it.
         send(store, harness, "PostToolUse", 5, harness.start("make b", id: "b"))
-        #expect(store.sessions[id]?.phase == .working)
-        #expect(store.sessions[id]?.attention == nil)
+        #expect(row(store, harness)?.phase == .working)
+        #expect(row(store, harness)?.attention == nil)
     }
 
     @Test(arguments: AnsweredHarness.allCases)
     func aSubagentsRequestIsDroppedForThatSubagentOnly(_ harness: AnsweredHarness) {
         let store = makeStore()
-        askBash(store, harness, agent: "w1")
-        #expect(store.sessions[id]?.attentionFrom == "w1")
-        let before = store.sessions[id]
+        askBash(store, harness, who: .worker)
+        #expect(row(store, harness)?.attentionFrom != nil)
+        let before = row(store, harness)
 
-        store.permissionAnswered(sessionID: id, agentID: "w2", tool: "Bash")
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id] == before)
+        answer(store, harness, .otherWorker)
+        answer(store, harness, .main)
+        #expect(row(store, harness) == before)
 
-        store.permissionAnswered(sessionID: id, agentID: "w1", tool: "Bash")
-        #expect(store.sessions[id]?.attention == nil)
-        #expect(store.sessions[id]?.attentionFrom == nil)
-        #expect(store.sessions[id]?.phase == .working)
+        answer(store, harness, .worker)
+        #expect(row(store, harness)?.attention == nil)
+        #expect(row(store, harness)?.attentionFrom == nil)
+        #expect(row(store, harness)?.phase == .working)
+    }
+
+    @Test(arguments: [false, true])
+    func aCodexWorkersRequestIsFoundByItsThreadAndTheMainThreadsStays(_ mainAlsoAsks: Bool) {
+        let store = makeStore()
+        send(store, .codex, "UserPromptSubmit", 1, ["prompt": "go"])
+        if mainAlsoAsks { askBash(store, .codex, "make main", callID: "m1", from: 2) }
+        askBash(store, .codex, "make w", callID: "w1", who: .worker, from: 4)
+        #expect(row(store, .codex)?.attention?.detail == "make w")
+        #expect(row(store, .codex)?.attentionFrom == codexWorkerThread)
+
+        // The worker sends no `agent_id`; only its transcript path says whose request it is.
+        answer(store, .codex, .worker)
+        if mainAlsoAsks {
+            #expect(row(store, .codex)?.phase == .attention)
+            #expect(row(store, .codex)?.attention?.detail == "make main")
+            #expect(row(store, .codex)?.attentionFrom == nil)
+        } else {
+            #expect(row(store, .codex)?.phase == .working)
+            #expect(row(store, .codex)?.attention == nil)
+        }
+    }
+
+    @Test func theMainThreadsAnswerLeavesACodexWorkersRequestAlone() {
+        let store = makeStore()
+        send(store, .codex, "UserPromptSubmit", 1, ["prompt": "go"])
+        askBash(store, .codex, "make main", callID: "m1", from: 2)
+        askBash(store, .codex, "make w", callID: "w1", who: .worker, from: 4)
+
+        answer(store, .codex, .main)
+        #expect(row(store, .codex)?.phase == .attention)
+        #expect(row(store, .codex)?.attention?.detail == "make w")
+        #expect(row(store, .codex)?.attentionFrom == codexWorkerThread)
     }
 
     // MARK: What it leaves alone
@@ -122,13 +204,13 @@ enum AnsweredHarness: String, CaseIterable {
     func anotherToolsNameChangesNothing(_ harness: AnsweredHarness) {
         let store = makeStore()
         askBash(store, harness)
-        let before = store.sessions[id]
+        let before = row(store, harness)
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Edit")
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "bash")
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "")
-        #expect(store.sessions[id] == before)
-        #expect(store.sessions[id]?.phase == .attention)
+        answer(store, harness, tool: "Edit")
+        answer(store, harness, tool: "bash")
+        answer(store, harness, tool: "")
+        #expect(row(store, harness) == before)
+        #expect(row(store, harness)?.phase == .attention)
     }
 
     @Test(arguments: AnsweredHarness.allCases)
@@ -137,7 +219,7 @@ enum AnsweredHarness: String, CaseIterable {
         askBash(store, harness)
         let before = store.sessions
 
-        store.permissionAnswered(sessionID: "other", agentID: nil, tool: "Bash")
+        answer(store, harness, session: "other")
         #expect(store.sessions == before)
     }
 
@@ -147,14 +229,14 @@ enum AnsweredHarness: String, CaseIterable {
         let input: [String: Any] = tool == "ExitPlanMode"
             ? ["plan": "# Plan\nDo the thing"] : (askQuestion["tool_input"] as? [String: Any] ?? [:])
         send(store, harness, "PreToolUse", 1, ["tool_name": tool, "tool_input": input, "tool_use_id": "q1"])
-        let kind = store.sessions[id]?.attention?.kind
+        let kind = row(store, harness)?.attention?.kind
         #expect(kind == .question || kind == .plan)
-        let before = store.sessions[id]
+        let before = row(store, harness)
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: tool)
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id] == before)
-        #expect(store.sessions[id]?.phase == .attention)
+        answer(store, harness, tool: tool)
+        answer(store, harness, tool: "Bash")
+        #expect(row(store, harness) == before)
+        #expect(row(store, harness)?.phase == .attention)
     }
 
     @Test(arguments: AnsweredHarness.allCases)
@@ -163,9 +245,9 @@ enum AnsweredHarness: String, CaseIterable {
         send(store, harness, "PreToolUse", 1, askQuestion.merging(["tool_use_id": "q1"]) { $1 })
         askBash(store, harness, from: 2)
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id]?.phase == .attention)
-        #expect(store.sessions[id]?.attention?.kind == .question)
+        answer(store, harness)
+        #expect(row(store, harness)?.phase == .attention)
+        #expect(row(store, harness)?.attention?.kind == .question)
     }
 
     // MARK: What follows
@@ -174,36 +256,150 @@ enum AnsweredHarness: String, CaseIterable {
     func theRealCompletionAfterTheDropChangesNothingFurther(_ harness: AnsweredHarness) {
         let store = makeStore()
         askBash(store, harness)
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        let phase = store.sessions[id]?.phase
+        answer(store, harness)
+        let phase = row(store, harness)?.phase
 
         send(store, harness, "PostToolUse", 3, harness.start("swift build", id: "c1"))
-        #expect(store.sessions[id]?.phase == phase)
-        #expect(store.sessions[id]?.phase == .working)
-        #expect(store.sessions[id]?.attention == nil)
+        #expect(row(store, harness)?.phase == phase)
+        #expect(row(store, harness)?.phase == .working)
+        #expect(row(store, harness)?.attention == nil)
+    }
+
+    /// The answer is not a completion: a request for the same command that the harness raises later
+    /// is a new prompt. The store clock is far ahead of the events, so a receipt recorded at the
+    /// answer would hide it.
+    @Test(arguments: AnsweredHarness.allCases)
+    func aFreshRequestForTheSameCommandStillAsks(_ harness: AnsweredHarness) {
+        let store = makeStore()
+        askBash(store, harness)
+        answer(store, harness)
+        #expect(row(store, harness)?.phase == .working)
+
+        send(store, harness, "PermissionRequest", 5, harness.request("swift build"))
+        #expect(row(store, harness)?.phase == .attention)
+        #expect(row(store, harness)?.attention?.detail == "swift build")
+    }
+
+    /// With no started call to tie it to, a request is judged by the receipts alone.
+    @Test(arguments: AnsweredHarness.allCases)
+    func aRequestWithNoStartedCallStillAsksAfterTheAnswer(_ harness: AnsweredHarness) {
+        let store = makeStore()
+        send(store, harness, "PermissionRequest", 2, harness.request("swift build"))
+        #expect(row(store, harness)?.phase == .attention)
+        answer(store, harness)
+        #expect(row(store, harness)?.phase != .attention)
+
+        send(store, harness, "PermissionRequest", 5, harness.request("swift build"))
+        #expect(row(store, harness)?.phase == .attention)
     }
 
     @Test func aLaterPermissionPromptNotificationRaisesTheRowAgain() {
         let store = makeStore()
         askBash(store, .claude)
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id]?.phase == .working)
+        answer(store, .claude)
+        #expect(row(store, .claude)?.phase == .working)
 
         send(store, .claude, "Notification", 10,
              ["notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"])
-        #expect(store.sessions[id]?.phase == .attention)
-        #expect(store.sessions[id]?.attention?.kind == .permission)
+        #expect(row(store, .claude)?.phase == .attention)
+        #expect(row(store, .claude)?.attention?.kind == .permission)
     }
+
+    // MARK: Notifications
 
     @Test func aPermissionRaisedByANotificationIsDroppedForAnyToolName() {
         let store = makeStore()
         send(store, .claude, "UserPromptSubmit", 1)
         send(store, .claude, "Notification", 2,
              ["notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"])
-        #expect(store.sessions[id]?.phase == .attention)
+        #expect(row(store, .claude)?.phase == .attention)
 
-        store.permissionAnswered(sessionID: id, agentID: nil, tool: "Bash")
-        #expect(store.sessions[id]?.phase == .working)
-        #expect(store.sessions[id]?.attention == nil)
+        answer(store, .claude)
+        #expect(row(store, .claude)?.phase == .working)
+        #expect(row(store, .claude)?.attention == nil)
+    }
+
+    /// In auto mode a subagent's own request raises nothing, and its `permission_prompt` arrives with
+    /// no `agent_id`, so the row asks as the main thread.
+    @Test func aSubagentsAnswerFallsBackToTheMainThreadsNotification() {
+        let store = makeStore()
+        send(store, .claude, "UserPromptSubmit", 1)
+        var tool = AnsweredHarness.claude.start("make", id: "c1", who: .worker)
+        tool["permission_mode"] = "auto"
+        send(store, .claude, "PreToolUse", 2, tool)
+        var request = AnsweredHarness.claude.request("make", who: .worker)
+        request["permission_mode"] = "auto"
+        send(store, .claude, "PermissionRequest", 3, request)
+        #expect(row(store, .claude)?.phase == .working)
+        send(store, .claude, "Notification", 9,
+             ["notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"])
+        #expect(row(store, .claude)?.phase == .attention)
+        #expect(row(store, .claude)?.attentionFrom == nil)
+
+        answer(store, .claude, .worker)
+        #expect(row(store, .claude)?.phase == .working)
+        #expect(row(store, .claude)?.attention == nil)
+    }
+
+    @Test func aSubagentsOwnRequestWinsOverTheMainThreadsOlderNotification() {
+        let store = makeStore()
+        send(store, .claude, "UserPromptSubmit", 1)
+        send(store, .claude, "PreToolUse", 2, AnsweredHarness.claude.start("make", id: "c1", who: .worker))
+        send(store, .claude, "Notification", 3,
+             ["notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"])
+        send(store, .claude, "PermissionRequest", 4, AnsweredHarness.claude.request("make", who: .worker))
+        #expect(row(store, .claude)?.attentionFrom == "w1")
+
+        answer(store, .claude, .worker)
+        // The notification is older, but the subagent's own request is the one that was answered.
+        #expect(row(store, .claude)?.phase == .attention)
+        #expect(row(store, .claude)?.attentionFrom == nil)
+        #expect(row(store, .claude)?.attention?.title == "Claude needs your permission to use Bash")
+    }
+
+    @Test func theMainThreadNeverFallsBackToASubagentsRequest() {
+        let store = makeStore()
+        askBash(store, .claude, who: .worker)
+        let before = row(store, .claude)
+
+        answer(store, .claude, .main)
+        #expect(row(store, .claude) == before)
+    }
+
+    // MARK: Transitions
+
+    @Test(arguments: AnsweredHarness.allCases)
+    func aChangeOfPhaseIsReportedOnceAndANoOpIsNot(_ harness: AnsweredHarness) {
+        let transitions = Transitions()
+        let store = makeStore(transitions)
+        askBash(store, harness)
+        transitions.calls.removeAll()
+
+        answer(store, harness, tool: "Edit")
+        answer(store, harness, session: "other")
+        #expect(transitions.calls.isEmpty)
+
+        answer(store, harness)
+        #expect(transitions.calls.count == 1)
+        #expect(transitions.calls.first?.from == .attention)
+        #expect(transitions.calls.first?.to == .working)
+
+        answer(store, harness)
+        #expect(transitions.calls.count == 1)
+    }
+
+    @Test(arguments: AnsweredHarness.allCases)
+    func aDropThatLeavesTheRowAskingIsNotATransition(_ harness: AnsweredHarness) {
+        let transitions = Transitions()
+        let store = makeStore(transitions)
+        send(store, harness, "PreToolUse", 1, harness.start("make a", id: "a"))
+        send(store, harness, "PreToolUse", 2, harness.start("make b", id: "b"))
+        send(store, harness, "PermissionRequest", 3, harness.request("make a"))
+        send(store, harness, "PermissionRequest", 4, harness.request("make b"))
+        transitions.calls.removeAll()
+
+        answer(store, harness)
+        #expect(row(store, harness)?.phase == .attention)
+        #expect(transitions.calls.isEmpty)
     }
 }
