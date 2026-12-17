@@ -27,13 +27,14 @@ enum AgentIcon {
         static let installed = Lookup(app: { AgentIcon.appIcon($0) }, extensionIcon: { AgentIcon.extensionIcon(prefix: $0) })
     }
 
-    /// The order icons are tried in: the agent's own desktop app, then its editor extension. The
-    /// host app is never tried: the mark means "harness", and a Terminal icon on a Claude row
-    /// would mislabel it.
+    /// The order icons are tried in: the agent's own desktop app, then its editor extension where it
+    /// has one (Antigravity is the app only). The host app is never tried: the mark means "harness",
+    /// and a Terminal icon on a Claude row would mislabel it.
     static func order(agent: String) -> [Source] {
         switch agent {
         case "codex": [.app("com.openai.codex"), .app("com.openai.chat"), .extensionIcon("openai.chatgpt-")]
         case "claude": [.app("com.anthropic.claudefordesktop"), .extensionIcon("anthropic.claude-code-")]
+        case "agy": [.app("com.google.antigravity")]
         default: []
         }
     }
@@ -55,7 +56,7 @@ enum AgentIcon {
         switch agent {
         case "claude": "asterisk"
         case "codex": "chevron.left.forwardslash.chevron.right"
-        case "agy": "arrow.up"
+        case "agy": "atom"
         default: "terminal"
         }
     }

@@ -205,6 +205,28 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(SystemRows.hookRow(agent: .agy, rig.settings).status == "Couldn’t read hooks.json")
     }
 
+    @Test func aTakenNameIsItsOwnErrorWithNoRepairAndReadsNoStatus() {
+        let rig = Rig()
+        rig.c.runHook(.agy, .installing)
+        rig.answer("agy-install", code: 6)
+        #expect(rig.hooks.agy == .nameTaken)
+        #expect(rig.settings.agy == .nameTaken)
+        #expect(rig.hooks.running[.agy] == nil)
+        #expect(rig.count("agy-status") == 0)
+        let row = SystemRows.hookRow(agent: .agy, rig.settings)
+        #expect(row.status == "Another hook is already named bellhop")
+        #expect(!row.offersRepair && !row.switchOn)
+    }
+
+    @Test func aTakenNameDropsAStatusThatWasStillOnItsWay() {
+        let rig = Rig()
+        rig.c.runSettingsEffect(.refreshHookStatus)
+        rig.c.runHook(.agy, .installing)
+        rig.answer("agy-install", code: 6)
+        rig.answer("agy-status", code: 1)
+        #expect(rig.hooks.agy == .nameTaken)
+    }
+
     @Test func aFailedUninstallIsAnError() {
         let rig = Rig()
         rig.c.runHook(.agy, .removing)
@@ -278,6 +300,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(!Hooks.logsFailure("status", code: 1))
         #expect(!Hooks.logsFailure("agy-install", code: 0))
         #expect(Hooks.logsFailure("agy-install", code: 5))
+        #expect(Hooks.logsFailure("agy-install", code: 6))
         #expect(Hooks.logsFailure("install", code: 1))
     }
 }
@@ -307,7 +330,7 @@ private final class LaunchStatusItem: StatusItemPresenting {
         session.agent = "agy"
         #expect(session.harnessLabel == "Antigravity CLI")
         #expect(Harness.label(agent: "agy", origin: .unknown) == "Antigravity CLI")
-        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "arrow.up")
+        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "atom")
         #expect(AgentIcon.fallbackSymbol(agent: "claude") == "asterisk")
         #expect(AgentIcon.fallbackSymbol(agent: "future") == "terminal")
     }

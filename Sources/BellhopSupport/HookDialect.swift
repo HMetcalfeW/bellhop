@@ -71,9 +71,10 @@ public enum HookDialect: Equatable, Sendable {
     /// workspace lists and counters never leave the agy process's payload.
     private static func agyEvent(_ payload: [String: Any]) -> [String: Any]? {
         guard let id = payload["conversationId"] as? String, !id.isEmpty else { return nil }
-        // A subagent's events carry the parent's id as root; a row for it would be wrong. The field name
-        // is the protojson spelling seen in a spike; hooks.md's common fields do not list it, and it is
-        // unverified live for subagents.
+        // A subagent conversation emits its own SessionStart, PreInvocation and Stop, with its own
+        // conversationId and the parent's conversationId as rootConversationId (observed live); a row
+        // for it would be wrong. hooks.md's common fields do not list the field; the name is the
+        // protojson spelling.
         if let root = payload["rootConversationId"] as? String, !root.isEmpty, root != id { return nil }
         guard let name = payload["hookEventName"] as? String else { return nil }
 
@@ -110,6 +111,11 @@ public enum HookDialect: Equatable, Sendable {
             case "USER_CANCELED":
                 event["hook_event_name"] = "Interrupt"
             default:
+                // Antigravity ends the main loop while a subagent or background command still runs and
+                // wakes the agent again when it finishes; only the last Stop reports fullyIdle true. A
+                // background process that never ends (a dev server) keeps the row working until it ends
+                // or the session process exits. An absent or non-boolean value keeps the Stop.
+                if isFalse(payload["fullyIdle"]) { return nil }
                 event["hook_event_name"] = "Stop"
             }
         default:
@@ -122,6 +128,12 @@ public enum HookDialect: Equatable, Sendable {
     private static func isZero(_ value: Any?) -> Bool {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
         return number.doubleValue == 0
+    }
+
+    /// True only for a JSON boolean false; the number 0 and the string "false" are not.
+    private static func isFalse(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return !number.boolValue
     }
 
     private static func addAgyTool(_ tool: String, args: Any?, to event: inout [String: Any]) {

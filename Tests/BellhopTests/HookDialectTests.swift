@@ -415,6 +415,52 @@ import Testing
         #expect(out?["error"] == nil)
     }
 
+    struct IdleCase: Sendable, CustomTestStringConvertible {
+        let reason: String?
+        let idle: String?
+        /// The mapped event name, or nil when the dialect drops the Stop.
+        let expected: String?
+        /// A JSON fragment sent as the reason, for values that are not strings.
+        var rawReason: String?
+        var testDescription: String { "\(reason ?? rawReason ?? "absent") fullyIdle=\(idle ?? "absent") -> \(expected ?? "dropped")" }
+    }
+
+    @Test(arguments: [
+        IdleCase(reason: "NO_TOOL_CALL", idle: "false", expected: nil),
+        IdleCase(reason: "MAX_INVOCATIONS", idle: "false", expected: nil),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "true", expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: nil, expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "\"false\"", expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "0", expected: "Stop"),
+        IdleCase(reason: "NO_TOOL_CALL", idle: "null", expected: "Stop"),
+        IdleCase(reason: "ERROR", idle: "false", expected: "StopFailure"),
+        IdleCase(reason: "USER_CANCELED", idle: "false", expected: "Interrupt"),
+        IdleCase(reason: nil, idle: "false", expected: nil),
+        IdleCase(reason: "", idle: "false", expected: nil),
+        IdleCase(reason: "SOMETHING_NEW", idle: "false", expected: nil),
+        IdleCase(reason: nil, idle: "false", expected: nil, rawReason: "5"),
+        IdleCase(reason: nil, idle: "false", expected: nil, rawReason: "[\"ERROR\"]"),
+    ])
+    func aStopThatIsNotFullyIdleIsNotATurnEnd(_ item: IdleCase) {
+        var extra: [String: Any] = [:]
+        if let reason = item.reason { extra["terminationReason"] = reason }
+        if let raw = item.rawReason { extra["terminationReason"] = fragment(raw) }
+        if let idle = item.idle { extra["fullyIdle"] = fragment(idle) }
+        let out = agy("Stop", extra)
+        #expect(out?["hook_event_name"] as? String == item.expected)
+    }
+
+    @Test func aStopWithoutAReasonAndNotFullyIdleIsDropped() {
+        #expect(agy("Stop", ["fullyIdle": false]) == nil)
+        #expect(agy("Stop", ["fullyIdle": true])?["hook_event_name"] as? String == "Stop")
+    }
+
+    @Test func aDroppedNotIdleStopStillGetsItsReply() {
+        let payload = agyPayload("Stop", ["terminationReason": "NO_TOOL_CALL", "fullyIdle": false])
+        #expect(HookDialect.agy.event(from: payload) == nil)
+        #expect(HookDialect.agy.reply(to: payload) == "{}")
+    }
+
     // MARK: Antigravity sessions
 
     @Test(arguments: [nil, "\"\"", "7", "null", "[\"a\"]"] as [String?])
