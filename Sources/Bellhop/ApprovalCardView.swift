@@ -233,8 +233,8 @@ struct ApprovalCardView: View {
         .padding(.horizontal, ApprovalLayout.cardInset)
         .padding(.vertical, ApprovalLayout.cardVertical)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.fillRaised))
         .background(HoverFill(hot: lit, radius: 12))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.fillRaised))
         .modifier(ApprovalFrame(target: user ? .approvalCard : .approval(.claim)))
         .accessibilityElement(children: .contain)
         .modifier(CardVoiceOver(request: request, summary: summary, focus: $focus, asked: $asked, ui: ui,
@@ -275,6 +275,28 @@ struct ApprovalCardView: View {
         }
     }
 
+    /// The meta a row of this session draws, cut the same way. The title gives way before it does, but
+    /// it never takes more than `metaWidth`, so a long title still leaves the harness readable.
+    static func headerMeta(_ session: AgentSession, labels: RowLabels) -> RowText.MetaPlan {
+        RowMeasure.plan(session, labels: labels, peek: false)
+    }
+
+    @ViewBuilder
+    private var meta: some View {
+        if let session {
+            let plan = Self.headerMeta(session, labels: labels)
+            MetaText(text: plan.text, fullFolder: plan.fullFolder, fullBranch: plan.fullBranch,
+                     spokenText: plan.spokenText,
+                     keepsEnd: labels.metas[session.id]?.branch != nil || labels.trailing(session.id) != nil)
+                .layoutPriority(2)
+                .frame(maxWidth: Self.metaWidth, alignment: .leading)
+        } else {
+            Text(harness).font(.system(size: 11)).foregroundStyle(Theme.text3).lineLimit(1).fixedSize()
+        }
+    }
+
+    private static let metaWidth: CGFloat = 230
+
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)
@@ -282,12 +304,7 @@ struct ApprovalCardView: View {
                 .foregroundStyle(session?.displayTitle == nil ? Theme.text2 : Theme.text1)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            // The harness is never the part that gives way: the title does.
-            Text(harness)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.text3)
-                .lineLimit(1)
-                .fixedSize()
+            meta
             Spacer(minLength: 0)
             HStack(spacing: 4) {
                 if let position, position.count > 1 {

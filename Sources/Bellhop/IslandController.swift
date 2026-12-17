@@ -309,7 +309,9 @@ final class IslandController: NSObject {
     /// Whether the island is the user's: a click or the hot key opened it, or a click claimed it. The
     /// same condition under which the panel may take the keyboard, and the only one in which the
     /// approval card draws buttons.
-    private(set) var userOpened = false
+    /// Written by the controller alone; a test sets it to reach the guard in `decide` that the view's
+    /// own check makes unreachable through the island.
+    var userOpened = false
     private var arming = ApprovalArming()
     /// The request id the user opened by clicking a stub, until it ends.
     private var chosenCard: String?
@@ -813,15 +815,10 @@ final class IslandController: NSObject {
                 return
             }
             JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
-            if hasWaitingRequest(id) {
-                // A peek's click opens the island so the request can be read; the click never jumps past it.
-                if ui.mode == .peek {
-                    set(.expanded, opener: .click)
-                    return
-                }
-                // The terminal is where this session's request goes now, so the agent's own prompt takes it back.
-                approvals.handBack(id)
-                approvalsChanged()
+            // A peek's click opens the island so the request can be read; the click never jumps past it.
+            if hasWaitingRequest(id), ui.mode == .peek {
+                set(.expanded, opener: .click)
+                return
             }
             jump(s)
         case .resume(let id):
@@ -1341,6 +1338,12 @@ final class IslandController: NSObject {
 
     private func startLiveJump(_ s: AgentSession, waitingOnly: Bool = false, preserveEditor: Bool = false,
                                action: @escaping (AgentSession, @escaping (JumpIssue?) -> Void) -> Void) {
+        // The terminal is where this session's request goes now, so the agent's own prompt takes it
+        // back. Every way into a session's terminal passes here, the waiting hot key included.
+        if hasWaitingRequest(s.id) {
+            approvals.handBack(s.id)
+            approvalsChanged()
+        }
         let attempt = beginJump(preserveEditor: preserveEditor)
         let run: (AgentSession) -> Void = { [weak self] session in
             self?.queueJump(attempt, sessionID: session.id) { [weak self] done in
@@ -2263,9 +2266,15 @@ final class IslandController: NSObject {
         arming.focus(onCard: voiceOverOnCard || ApprovalCardView.isHighlighted(ui.hovered, request: open))
     }
 
+    /// Whether VoiceOver cursor reports arm the chord. Off: whether the panel reports the cursor at
+    /// all, and reports each move Bellhop makes exactly once, is unmeasured, so a report is neither a
+    /// touch nor focus. A VoiceOver user answers with the button press or the arrow keys.
+    var voiceOverArmsChord = false
+
     /// The card view reports where VoiceOver's cursor went. A move Bellhop asked for is not the user
     /// acting; any other arrival on the card is.
     func voiceOverMoved(onCard: Bool, byUser: Bool) {
+        guard voiceOverArmsChord else { return }
         voiceOverOnCard = onCard
         if onCard, byUser { arming.touched(at: now) }
         syncApprovalFocus()

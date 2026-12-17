@@ -112,6 +112,20 @@ extension EnvironmentValues {
     }
 }
 
+private struct SnapshotContrastKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// Set by Snapshot to draw Increase Contrast: the system's own value is read-only, so a render
+    /// cannot ask for it.
+    var bellhopSnapshotContrast: Bool {
+        get { self[SnapshotContrastKey.self] }
+        set { self[SnapshotContrastKey.self] = newValue }
+    }
+
+    /// Increase Contrast is on, in the system or in a snapshot.
+    var contrastIncreased: Bool { colorSchemeContrast == .increased || bellhopSnapshotContrast }
+}
+
 extension Attention {
     /// Whether the row carries a third line of its own: option hints, or the command.
     var hasAction: Bool { kind == .question ? !options.isEmpty : !(detail ?? "").isEmpty }

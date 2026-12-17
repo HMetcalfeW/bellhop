@@ -335,12 +335,14 @@ it:
    nothing; a key repeat does nothing.
 4. **The decision is bound to the request id the card was armed for.** The target, the chord and
    the press all carry that id; the coordinator refuses an id that is not waiting locally.
-5. **For the chord only: the user has acted inside the island since it opened, and the card
-   has focus.** Both are checked when the chord arrives.
-   - *An interaction in this open.* One of: the pointer is inside the island at a position
+5. **For the chord only: the user has acted inside the island since this request appeared,
+   and the card has focus.** Both are checked when the chord arrives.
+   - *An interaction since this request appeared.* One of: the pointer is inside the island at a position
      **on screen** different from where it was when the island opened, or a click landed in
      the island; the keyboard moved the highlight (Up, Down, Tab or Shift-Tab); or the user
-     moved the VoiceOver cursor onto the card or within it. Opening the island is not one, so
+     moved the VoiceOver cursor onto the card or within it (not counted until S12 passes, 5.10).
+     Opening the island is not one, and neither is an interaction made on an earlier request:
+     the next card, in the same session or another, starts with none, so
      a hot-key open followed straight away by the chord does nothing, however long the card
      has been armed. A pointer that has not moved on screen is not one, whatever the island
      does under it: the island opening, growing, shrinking or moving changes the pointer's
@@ -536,7 +538,9 @@ it; for Claude it does not prove the harness used it (risk 2).
   arming second Command-Return allows and Command-D denies. Return on the card does nothing;
   Return on the session's row goes to its terminal and hands the request back. No pointer is
   needed at any step.
-- **VoiceOver.** A press of Allow or Deny needs nothing but rules 1 to 4. The chords work as
+- **VoiceOver.** A press of Allow or Deny needs nothing but rules 1 to 4. *Until S12 passes,
+  VoiceOver cursor reports count neither as an interaction nor as focus for the chord, and A5
+  ships that way.* Once S12 passes the chords work as
   well once the user has moved the VoiceOver cursor onto the card or within it. The card's
   elements report the cursor through `AccessibilityFocusState`; the first report after
   Bellhop's own request, naming the element it asked for, is dropped, and every other arrival
@@ -565,7 +569,7 @@ Each is `architect decided`.
 | L7 | Shell commands, MCP tools and files outside the project are approvable locally. | 5.3. |
 | L8 | A pinned card above the list, not a row that grows. | K8: rows are frozen under the pointer. A fixed place also makes arming a statement about one frame. |
 | L9 | One open card; a queue per session, oldest first within it; other sessions as stubs the user opens. | 5.4. A single queue lets one request block every session. Opening another card is not a decision and re-arms. |
-| L10 | Command-Return and Command-D, only with focus on the card after the pointer, the keyboard or VoiceOver moved in this open; plain Return never. | T8; 5.5 rules 3 and 5. Keyboard-only and VoiceOver users must be able to decide (decided in review). |
+| L10 | Command-Return and Command-D, only with focus on the card after the pointer or the keyboard acted inside the island since this request appeared (VoiceOver does not count until S12 passes); plain Return never. | T8; 5.5 rules 3 and 5. Keyboard-only and VoiceOver users must be able to decide (decided in review). |
 | L11 | "Deny" and "Allow". | The hooks' own words and the roadmap's; Deny sits left, Allow at the trailing edge as the primary button, as the kit's confirm lines do. |
 | L12 | One neutral deny message for both channels. | 5.6; no third reply line on a protocol that is exact bytes. |
 | L13 | After a decision the store is told, by tool name and age. | 5.6. |
@@ -1202,8 +1206,8 @@ No test can show these, and each is unverified until done:
 7. A command with a pasted right-to-left or zero-width character shows it as a chip.
 8. VoiceOver: the card reads the whole command; Allow is refused in the first second; a second
    request is announced; a press of Allow works with no pointer. The hot key followed at once
-   by Command-Return does nothing; after moving the VoiceOver cursor within the card it allows
-   (if S12 passed).
+   by Command-Return does nothing. Until S12 passes, moving the VoiceOver cursor does not arm
+   the chord either: the press of Allow and the arrow keys are the way.
 9. Switch off: a new session's requests show no card.
 
 ## 10. Risks

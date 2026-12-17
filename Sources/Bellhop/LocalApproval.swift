@@ -712,9 +712,17 @@ struct ApprovalArming: Equatable {
     init() {}
 
     /// The open card was drawn, with its buttons at `frame`. The clock restarts when the request
-    /// or the frame is not the one already shown.
+    /// or the frame is not the one already shown. A card for another request starts with no touch
+    /// and no pointer baseline: what the user did on the last one is not this request's
+    /// interaction, and the pointer's next sample is its baseline, so a pointer resting under the
+    /// new card is not a touch either. Focus follows the highlight and is left alone.
     mutating func shown(id: String, frame: CGRect, at time: TimeInterval) {
         if shownID != id || shownFrame != frame || shownSince == nil { shownSince = time }
+        if shownID != id {
+            touch = false
+            keptPointer = nil
+            hasBaseline = false
+        }
         shownID = id
         shownFrame = frame
     }

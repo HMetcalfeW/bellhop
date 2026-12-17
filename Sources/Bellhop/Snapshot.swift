@@ -179,11 +179,8 @@ enum Snapshot {
                 .frame(width: w, height: h)
                 .environment(\.colorScheme, .dark)
                 .environment(\.bellhopSnapshot, true)
-                if shot.approval == .contrast {
-                    writeHighContrast(view, size: CGSize(width: w, height: h), out.appendingPathComponent("\(shot.name).png"))
-                } else {
-                    write(view, out.appendingPathComponent("\(shot.name).png"))
-                }
+                write(view.environment(\.bellhopSnapshotContrast, shot.approval == .contrast),
+                      out.appendingPathComponent("\(shot.name).png"))
             }
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
@@ -203,18 +200,6 @@ enum Snapshot {
     @MainActor static func write(_ view: some View, _ url: URL) {
         guard let img = render(view) else { return }
         writeCG(img, url)
-    }
-
-    /// The view drawn under the system's Increase Contrast appearance. The environment value is read
-    /// only, so the render goes through a hosting view whose appearance carries it.
-    @MainActor static func writeHighContrast(_ view: some View, size: CGSize, _ url: URL) {
-        let host = NSHostingView(rootView: view)
-        host.frame = CGRect(origin: .zero, size: size)
-        host.appearance = NSAppearance(named: .accessibilityHighContrastDarkAqua)
-        host.layoutSubtreeIfNeeded()
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
-        host.cacheDisplay(in: host.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
     @MainActor static func render(_ view: some View) -> CGImage? {
