@@ -53,7 +53,7 @@ swift build -c release                # must finish with zero warnings (CI fails
   owner's, `--help` included. `scripts/install-main.sh` (it relaunches the app) runs only on the
   owner's Mac after a merge. `scripts/demo.sh` drives the real app, so leave it to the owner.
   Script tests use fakes and never run the real install, relaunch or app.
-- **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
+- **Tests never touch the real `~/.claude`, `~/.codex`, `~/.gemini` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
@@ -75,8 +75,9 @@ swift build -c release                # must finish with zero warnings (CI fails
   `CODEX_HOME`). Never log or persist the environment. A child that inherits it needs a comment saying why.
 - **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
-- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json` or
-  `~/.claude/settings.json`, and don't run `bellhop-hook install`/`codex-install` against real homes, without asking.
+- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json`,
+  `~/.claude/settings.json` or `~/.gemini/config/hooks.json`, and don't run `bellhop-hook
+  install`/`codex-install`/`agy-install` against real homes, without asking.
 - **The Agents page writes harness settings only at the user's click.** It may change the settings
   that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
   `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of
