@@ -3,7 +3,7 @@ import Testing
 @testable import Bellhop
 
 private func tempDir() -> URL {
-    let dir = FileManager.default.temporaryDirectory
+    let dir = TestEnv.temporaryDirectory
         .appendingPathComponent("bellhop-modelcatalog-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir

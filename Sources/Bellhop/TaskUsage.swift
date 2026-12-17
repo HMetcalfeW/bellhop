@@ -23,11 +23,14 @@ final class TaskUsage {
     @ObservationIgnored private let codexRoot: URL
     @ObservationIgnored private let usageDirectory: URL
     @ObservationIgnored private let hook: URL
+    /// Injected so a test decides when the status-read throttle's window has passed.
+    @ObservationIgnored private let clock: () -> Date
     @ObservationIgnored private let worker = DispatchQueue(label: "bellhop.usage", qos: .utility)
 
     init(codexRoot: URL = CodexUsage.sessions, support: URL = Paths.support, hook: URL = Paths.hookBinary,
-         claudeStatus: ClaudeStatus? = nil, showCodex: Bool = true) {
+         claudeStatus: ClaudeStatus? = nil, showCodex: Bool = true, clock: @escaping () -> Date = Date.init) {
         self.showCodex = showCodex
+        self.clock = clock
         self.codexRoot = codexRoot
         usageDirectory = support.appendingPathComponent("usage", isDirectory: true)
         self.hook = hook
@@ -57,7 +60,7 @@ final class TaskUsage {
     /// the answer is also handed to `completion`, which settings use to draw the switch.
     func refreshClaudeStatus(force: Bool = false, completion: ((ClaudeStatus) -> Void)? = nil) {
         guard !changingClaude else { return }
-        let now = Date()
+        let now = clock()
         guard force || (lastClaudeStatusAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
         lastClaudeStatusAt = now
         let revision = claudeRevision
@@ -103,7 +106,7 @@ final class TaskUsage {
                 guard let self else { return }
                 let status = ClaudeStatus(rawValue: statusCode) ?? .unavailable
                 self.changingClaude = false
-                self.lastClaudeStatusAt = Date()
+                self.lastClaudeStatusAt = self.clock()
                 self.claudeStatus = status
                 let succeeded = code == 0 && (status == .installed) == install
                 if succeeded, !install { self.readings[.claude] = nil }

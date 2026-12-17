@@ -347,7 +347,7 @@ private func uuid7(at date: Date) -> String {
     }
 
     @Test func openFilePathsListsAFileThisProcessHolds() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-fd-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-fd-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("rollout-x-\(threadB).jsonl")

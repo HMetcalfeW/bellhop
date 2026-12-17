@@ -282,7 +282,7 @@ import Testing
         let suite = "bellhop-history-smart-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("smart-history-" + UUID().uuidString + ".json")
+        let url = TestEnv.temporaryDirectory.appendingPathComponent("smart-history-" + UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: url) }
         let file = SmartTitleFile(titles: ["a": .init(title: "Fix island stuck open", at: at(0).timeIntervalSince1970, prompts: 0)])
         try? JSONEncoder().encode(file).write(to: url)

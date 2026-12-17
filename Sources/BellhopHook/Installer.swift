@@ -97,6 +97,33 @@ enum Installer {
 
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: settingsURL) }
 
+    /// True when `url` exists but its bytes cannot be read (no permission, a directory in its place).
+    /// `ConfigFile.loadObject` answers an empty object for such a file, so a command that acts on the
+    /// file checks this first: treating it as absent would leave a hook that is there unnoticed.
+    static func existsUnreadable(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path) && (try? Data(contentsOf: url)) == nil
+    }
+
+    /// Whether the file at `url` has the hook binary's name anywhere in it. Callers have already
+    /// ruled out an unreadable file (`existsUnreadable`), so a read that fails here has no text to mention it.
+    static func mentionsHook(at url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url) else { return false }
+        return data.range(of: Data("bellhop-hook".utf8)) != nil
+    }
+
+    /// What `uninstall-all` does with a config file that is not valid JSON, so a hand-edited or
+    /// commented file cannot make the Homebrew cask's uninstall fail. The file is never touched. When
+    /// the text never mentions `bellhop-hook` there is nothing of ours to strand and the answer is 0;
+    /// otherwise it is `failure`, because our hook may still be in there.
+    static func unparseableInUninstallAll(_ url: URL, failure: Int32) -> Int32 {
+        if mentionsHook(at: url) {
+            print("Could not parse \(url.path); not touching it, and it mentions bellhop-hook.")
+            return failure
+        }
+        print("Left \(url.path) alone: it is not valid JSON and does not mention bellhop-hook")
+        return 0
+    }
+
     static func status() -> Int32 {
         guard let settings = load() else {
             print("Could not parse \(settingsURL.path)")
@@ -300,16 +327,18 @@ enum Installer {
     /// usage status line when it is Bellhop's, Codex's hooks with their trust, and Antigravity's
     /// named hook. The user's own hooks, status line and settings stay. 0 when nothing went wrong,
     /// 1 when a file could not be read or written (what was done is still done); every step prints one line.
+    /// A config that is not valid JSON is left as it is and fails the command only when its text
+    /// mentions `bellhop-hook` (see `unparseableInUninstallAll`).
     static func uninstallAll() -> Int32 {
-        let steps = [removeClaudeHooks(), removeStatusLine(), CodexInstaller.uninstallAll(), AgyInstaller.uninstall()]
+        let hooks = removeClaudeHooks()
+        // The status line lives in the same file; a file that did not parse was already reported on.
+        let statusLine = load() == nil ? 0 : removeStatusLine()
+        let steps = [hooks, statusLine, CodexInstaller.uninstallAll(), AgyInstaller.uninstall(lenient: true)]
         return steps.contains { $0 != 0 } ? 1 : 0
     }
 
     private static func removeClaudeHooks() -> Int32 {
-        guard var settings = load() else {
-            print("Could not parse \(settingsURL.path); not touching it.")
-            return 1
-        }
+        guard var settings = load() else { return unparseableInUninstallAll(settingsURL, failure: 1) }
         let existing = settings["hooks"] as? [String: Any] ?? [:]
         let stripped = strippingOurs(existing, awaitArgument: "await")
         if NSDictionary(dictionary: stripped).isEqual(to: existing) {

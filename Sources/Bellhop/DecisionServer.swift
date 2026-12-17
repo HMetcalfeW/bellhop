@@ -21,8 +21,21 @@ final class DecisionServer {
         var maxConnections = 8
         /// The whole time a reply has to be written once `finish` is called with a decision.
         var writeTimeout: TimeInterval = 2
+        /// The monotonic clock, in nanoseconds, that the write deadline is measured on. Replaceable so a
+        /// test decides when the deadline passes.
+        var now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+        /// Sleeps for the given milliseconds between retries after `ENOBUFS`. Replaceable so a test can
+        /// record the pause without waiting for it.
+        var pause: (Int32) -> Void = { _ = poll(nil, 0, $0) }
         /// `write(2)`; replaceable so tests can make it fail the way a full or exhausted socket does.
         var write: (Int32, UnsafeRawPointer, Int) -> Int = { Darwin.write($0, $1, $2) }
+        /// Arms a connection's read deadline: `fire` runs on `queue` after the delay unless the returned
+        /// closure was called first. Replaceable so a test decides when, and whether, it fires.
+        var deadline: (TimeInterval, DispatchQueue, @escaping () -> Void) -> () -> Void = { delay, queue, fire in
+            let item = DispatchWorkItem(block: fire)
+            queue.asyncAfter(deadline: .now() + delay, execute: item)
+            return item.cancel
+        }
     }
 
     /// One waiting hook. The handler keeps it until the request ends, then calls `finish` once.
@@ -34,7 +47,7 @@ final class DecisionServer {
         private let lock = NSLock()
         private var fd: Int32
         private var source: DispatchSourceRead?
-        private var timer: DispatchSourceTimer?
+        private var cancelDeadline: (() -> Void)?
         private var buffer = Data()
         private var delivered = false
         private var finished = false
@@ -43,6 +56,9 @@ final class DecisionServer {
         private let lineCap: Int
         private let writeTimeout: TimeInterval
         private let writeBytes: (Int32, UnsafeRawPointer, Int) -> Int
+        private let now: () -> UInt64
+        private let pause: (Int32) -> Void
+        private let armDeadline: (TimeInterval, DispatchQueue, @escaping () -> Void) -> () -> Void
         private let deliver: (Data, Connection) -> Void
         private let onClosed: (Connection) -> Void
 
@@ -52,6 +68,9 @@ final class DecisionServer {
             lineCap = limits.lineCap
             writeTimeout = limits.writeTimeout
             writeBytes = limits.write
+            now = limits.now
+            pause = limits.pause
+            armDeadline = limits.deadline
             self.deliver = deliver
             self.onClosed = onClosed
         }
@@ -93,13 +112,9 @@ final class DecisionServer {
                 close(fd)
                 self?.markReleased()
             }
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler { [weak self] in self?.timedOut() }
             source = src
-            self.timer = timer
             src.resume()
-            timer.resume()
+            cancelDeadline = armDeadline(timeout, queue) { [weak self] in self?.timedOut() }
         }
 
         /// Closes without writing and without telling the handler (a `stop()`).
@@ -165,8 +180,8 @@ final class DecisionServer {
             let line = Data(buffer[0..<newline])
             buffer = Data()
             delivered = true
-            timer?.cancel()
-            timer = nil
+            cancelDeadline?()
+            cancelDeadline = nil
             deliver(line, self)
         }
 
@@ -176,7 +191,7 @@ final class DecisionServer {
         /// closes the connection, and a hook takes a line without its newline as no answer.
         private func writeLine(_ decision: ReplyDecision) {
             let bytes = Array((decision == .allow ? DecisionWire.allowLine : DecisionWire.denyLine).utf8)
-            let deadline = DispatchTime.now() + writeTimeout
+            let deadline = now() + UInt64(min(max(writeTimeout, 0), 1e9) * 1_000_000_000)
             var offset = 0
             while offset < bytes.count {
                 let n = bytes.withUnsafeBytes { writeBytes(fd, $0.baseAddress! + offset, bytes.count - offset) }
@@ -187,13 +202,13 @@ final class DecisionServer {
                 let error = errno
                 if n < 0 && error == EINTR { continue }
                 guard n < 0, error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS else { return }
-                let now = DispatchTime.now().uptimeNanoseconds
-                guard deadline.uptimeNanoseconds > now else { return }
-                let remaining = Int32(clamping: (deadline.uptimeNanoseconds - now) / 1_000_000 + 1)
+                let current = now()
+                guard deadline > current else { return }
+                let remaining = Int32(clamping: (deadline - current) / 1_000_000 + 1)
                 if error == ENOBUFS {
                     // A socket stays writable while the kernel is out of buffers, so `poll` would
                     // return at once and spin; sleep instead.
-                    _ = poll(nil, 0, min(remaining, 10))
+                    pause(min(remaining, 10))
                     continue
                 }
                 var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
@@ -206,8 +221,8 @@ final class DecisionServer {
         private func endLocked(notifyGone: Bool) {
             guard !closed else { return }
             closed = true
-            timer?.cancel()
-            timer = nil
+            cancelDeadline?()
+            cancelDeadline = nil
             shutdown(fd, SHUT_RDWR)
             source?.cancel()
             source = nil

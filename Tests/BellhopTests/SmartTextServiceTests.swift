@@ -36,7 +36,7 @@ private final class FakeClassifier: SmartClassifier, @unchecked Sendable {
     private let lock = NSLock()
     private var seen: [SmartRequest] = []
     private var held: [CheckedContinuation<Result<String, SmartFailure>, Never>] = []
-    private var startWaiters: [(id: UUID, count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var startWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private var script: (SmartRequest) -> Behaviour = { _ in .reply("") }
 
     var requests: [SmartRequest] { lock.withLock { seen } }
@@ -69,31 +69,17 @@ private final class FakeClassifier: SmartClassifier, @unchecked Sendable {
         for continuation in ready { continuation.resume() }
     }
 
-    /// Returns once `count` requests have reached the classifier. A regression that never sends one would
-    /// hang the run, so a guard that only such a failure reaches gives up (the test's own expectations then fail).
+    /// Returns once `count` requests have reached the classifier. A request that never arrives leaves
+    /// the caller waiting.
     func waitForRequests(_ count: Int) async {
-        let id = UUID()
-        let guardTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
-            self?.giveUp(id)
-        }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let ready = lock.withLock { () -> Bool in
                 if seen.count >= count { return true }
-                startWaiters.append((id, count, continuation))
+                startWaiters.append((count, continuation))
                 return false
             }
             if ready { continuation.resume() }
         }
-        guardTask.cancel()
-    }
-
-    private func giveUp(_ id: UUID) {
-        let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-            guard let index = startWaiters.firstIndex(where: { $0.id == id }) else { return nil }
-            return startWaiters.remove(at: index).continuation
-        }
-        waiter?.resume()
     }
 
     func releaseOldest(_ result: Result<String, SmartFailure>) {
@@ -189,7 +175,7 @@ private final class Harness {
     init(provider: SmartProvider = .claudeAPI, key: Bool = true, makeClassifier: ((SmartClassifierConfig) -> SmartClassifier?)? = nil,
          seed: ((URL) -> Void)? = nil) {
         _ = TestEnv.support
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-smart-service-" + UUID().uuidString, isDirectory: true)
+        directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-smart-service-" + UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         prefs.provider = provider
         if key {
@@ -1312,7 +1298,7 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 
     @Test func aMissingCommandIsAHardStop() async throws {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
+        let scratch = TestEnv.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let script = scratch.appendingPathComponent("classify.sh")
@@ -1426,7 +1412,7 @@ private func titleOf(_ request: SmartRequest) -> String {
 
     @Test func aCommandsTimeoutIsTwentySeconds() async {
         let h = Harness(provider: .command, key: false)
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
+        let scratch = TestEnv.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
         try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let script = scratch.appendingPathComponent("classify.sh")
