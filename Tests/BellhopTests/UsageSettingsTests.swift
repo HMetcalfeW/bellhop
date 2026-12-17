@@ -20,7 +20,7 @@ import Testing
 /// writes to that test's folder, never to this one's.
 private final class FakeStatusLineHook {
     private static let script: URL = {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("bellhop-hook")
         let body = """
@@ -72,6 +72,15 @@ private final class FakeStatusLineHook {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("bellhop-hook"), withDestinationURL: Self.script)
     }
+}
+
+/// The usage throttle's clock: it moves only when a test moves it, so a test, not the machine's load, decides
+/// whether the 60-second window has passed.
+private final class UsageClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = Date(timeIntervalSince1970: 1_800_000_000)
+    func now() -> Date { lock.withLock { current } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
 }
 
 private func reading(_ used: Double = 40, at seen: Date = Date()) -> UsageReading {
@@ -140,8 +149,9 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 @MainActor @Suite(.serialized) struct UsageHookProcessTests {
     init() { _ = TestEnv.support }
 
-    private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil) -> TaskUsage {
-        TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: status)
+    private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil,
+                       clock: UsageClock = UsageClock()) -> TaskUsage {
+        TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: status, clock: clock.now)
     }
 
     @Test func switchingOnInstallsTheStatusLineAndShowsClaude() async {
@@ -210,7 +220,8 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     @Test func aForcedReadReportsTheStatusAndAnUnforcedOneWithinAMinuteIsThrottled() async {
         let fake = FakeStatusLineHook.using(state: "installed")
-        let usage = usage(fake)
+        let clock = UsageClock()
+        let usage = usage(fake, clock: clock)
         let first = await read(usage)
         #expect(first == .installed && usage.claudeStatus == .installed)
         var asked = false
@@ -219,6 +230,36 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let forced = await read(usage)
         #expect(forced == .absent && !asked, "the throttled call never started")
         #expect(fake.calls == ["statusline-status", "statusline-status"])
+    }
+
+    @Test func anUnforcedReadIsRefusedInsideTheWindowAndAdmittedOnceItHasPassed() async {
+        let fake = FakeStatusLineHook.using(state: "installed")
+        let clock = UsageClock()
+        let usage = usage(fake, clock: clock)
+        _ = await read(usage)
+        clock.advance(59)
+        var refused = true
+        usage.refreshClaudeStatus { _ in refused = false }
+        clock.advance(1)
+        fake.state = "absent"
+        let admitted = await read(usage, force: false)
+        #expect(admitted == .absent, "the read after the window ran")
+        #expect(refused, "the read inside the window never started")
+        #expect(fake.calls == ["statusline-status", "statusline-status"])
+    }
+
+    @Test func aFinishedChangeOpensTheWindowAtTheClockNotBefore() async {
+        let fake = FakeStatusLineHook.using(state: "absent")
+        let clock = UsageClock()
+        let usage = usage(fake, status: .absent, clock: clock)
+        _ = await change(usage, install: true)
+        clock.advance(59)
+        var refused = true
+        usage.refreshClaudeStatus { _ in refused = false }
+        clock.advance(1)
+        let admitted = await read(usage, force: false)
+        #expect(admitted == .installed && refused)
+        #expect(fake.calls == ["statusline-install", "statusline-status", "statusline-status"])
     }
 
     @Test func claudeIsOnForAnInstallThatAlreadyHasTheStatusLine() async {
@@ -500,13 +541,14 @@ extension UsageHookProcessTests {
         let controller: IslandController
         let fake: FakeStatusLineHook
         let usage: TaskUsage
+        let clock = UsageClock()
         let prefs = Prefs_()
         var model: SettingsModel { controller.settingsModel! }
 
         init(state: String, codexStored: Bool = true, cached: TaskUsage.ClaudeStatus? = nil, openSettings: Bool = true) {
             _ = TestEnv.support
             fake = FakeStatusLineHook.using(state: state)
-            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached)
+            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached, clock: clock.now)
             prefs.codex = codexStored
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: usage)

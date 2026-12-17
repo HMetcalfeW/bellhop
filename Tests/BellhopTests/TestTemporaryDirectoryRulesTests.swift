@@ -21,9 +21,6 @@ private enum BannedTemporaryDirectory {
     static let foundationHelper = "static var foundationTemporary" + "Directory: URL { FileManager.default.temporary" + "Directory }"
     static let helperRead = #"guard let value = ProcessInfo.processInfo.environment["TM"# + #"PDIR"], !value.isEmpty else {"#
 
-    /// Temporary: another change is moving these two files to the helper. Remove the names once it has.
-    static let allowlist: Set<String> = ["NtfyTransportTests.swift", "UsageSettingsTests.swift"]
-
     /// `file:line` and the reason, for every banned construct in `source`; the line is where it starts.
     static func violations(in source: String, file: String) -> [String] {
         let allowed = [helperFallback, helperRead, foundationHelper]
@@ -53,7 +50,7 @@ private enum BannedTemporaryDirectory {
 }
 
 @Suite struct TestTemporaryDirectoryRulesTests {
-    @Test(arguments: BannedTemporaryDirectory.files.filter { !BannedTemporaryDirectory.allowlist.contains($0) })
+    @Test(arguments: BannedTemporaryDirectory.files)
     func aTestSourceMakesItsFilesUnderTheRunsTemporaryDirectory(file: String) throws {
         let source = try String(contentsOf: BannedTemporaryDirectory.directory.appendingPathComponent(file), encoding: .utf8)
         let found = BannedTemporaryDirectory.violations(in: source, file: file)
@@ -64,7 +61,6 @@ private enum BannedTemporaryDirectory {
     @Test func theScanCoversTheTestSourcesAndTheHelperPasses() throws {
         #expect(BannedTemporaryDirectory.files.count > 50)
         #expect(BannedTemporaryDirectory.files.contains("Support.swift"))
-        #expect(BannedTemporaryDirectory.allowlist.isSubset(of: BannedTemporaryDirectory.files))
         let support = try String(contentsOf: BannedTemporaryDirectory.directory.appendingPathComponent("Support.swift"), encoding: .utf8)
         #expect(support.contains(BannedTemporaryDirectory.helperFallback))
         #expect(support.contains(BannedTemporaryDirectory.helperRead))

@@ -37,30 +37,13 @@ private final class Latch: @unchecked Sendable {
 private final class StubProbe: @unchecked Sendable {
     private let lock = NSLock()
     private let stoppedLatch = Latch()
-    private let settledLatch = Latch()
     private var pushed = 0
-    private var lastPushAt: UInt64?
-    private var gap: TimeInterval = 0
     var bytesPushed: Int { lock.withLock { pushed } }
     var stopped: Bool { stoppedLatch.fired }
     func push(_ n: Int) { lock.withLock { pushed += n } }
-    /// The longest time between two chunks the stub handed to the transport.
-    var largestGap: TimeInterval { lock.withLock { gap } }
-    func pushChunk(_ n: Int) {
-        let now = DispatchTime.now().uptimeNanoseconds
-        lock.withLock {
-            pushed += n
-            if let last = lastPushAt { gap = max(gap, Double(now - last) / 1e9) }
-            lastPushAt = now
-        }
-    }
     /// The transport cancelled the load, or the load failed or ended.
-    func stop() { stoppedLatch.fire(); settledLatch.fire() }
+    func stop() { stoppedLatch.fire() }
     func waitUntilStopped() async { await stoppedLatch.wait() }
-    /// A flood's body has been handed over in full and the stub has ended it.
-    func delivered(_ n: Int) { push(n); settledLatch.fire() }
-    /// Returns once the flood was delivered, or the load was stopped first: then `bytesPushed` is short.
-    func waitUntilSettled() async { await settledLatch.wait() }
 }
 
 private enum StubReply {
@@ -70,8 +53,8 @@ private enum StubReply {
     /// Sends the headers and exactly `bytes` bytes, then holds the connection open without ever ending the body.
     case held(status: Int, bytes: Int, probe: StubProbe)
     case redirect(to: URL)
-    /// Delivers `body`, ends the body, then reports it to `probe`. A load stopped first settles the probe short.
-    case flood(status: Int, body: Data, probe: StubProbe)
+    /// Delivers `body` in one piece and ends it.
+    case flood(status: Int, body: Data)
     case fail(URLError.Code)
 }
 
@@ -117,13 +100,11 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(repeating: 0x61, count: bytes))
             probe.push(bytes)
-        case .flood(let status, let body, let probe):
-            self.probe = probe
+        case .flood(let status, let body):
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
             client?.urlProtocolDidFinishLoading(self)
-            probe.delivered(body.count)
         case .response(let status, let chunks):
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -142,7 +123,7 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         DispatchQueue.global().async { [weak self] in
             while !probe.stopped, let self {
                 self.client?.urlProtocol(self, didLoad: chunk)
-                probe.pushChunk(chunk.count)
+                probe.push(chunk.count)
                 Thread.sleep(forTimeInterval: interval)
             }
         }
@@ -176,7 +157,8 @@ private func stubbedConfig() -> URLSessionConfiguration {
 private let patientPublishTimeout: TimeInterval = 86_400
 
 private func transport(host: String, token: String? = nil, scheme: String = "https",
-                       publishTimeout: TimeInterval = patientPublishTimeout,
+                       publishTimeout: TimeInterval = patientPublishTimeout, publishDeadline: TimeInterval? = nil,
+                       streamEnded: (@Sendable () -> Void)? = nil,
                        _ handler: @escaping (URLRequest, Data) -> StubReply) throws -> (NtfyTransport, StubRecorder) {
     let recorder = StubRecorder()
     StubProtocol.register(host: host) { request, body in
@@ -184,7 +166,7 @@ private func transport(host: String, token: String? = nil, scheme: String = "htt
         return handler(request, body)
     }
     let t = try NtfyTransport(server: URL(string: "\(scheme)://\(host)")!, token: token, configuration: stubbedConfig(),
-                               publishTimeout: publishTimeout)
+                               publishTimeout: publishTimeout, publishDeadline: publishDeadline, streamEnded: streamEnded)
     return (t, recorder)
 }
 
@@ -386,25 +368,41 @@ struct NtfyTransportTests {
     // MARK: deadline, body cap, hygiene, bounded buffer
 
     @Test func publishWithATricklingBodyEndsAtTheTotalDeadline() async throws {
-        // One value is both the idle timeout and the overall deadline. The chunks come far more often
-        // than the idle timeout, so a timeout can only be the overall deadline; an attempt in which the
-        // stub itself stalled for half the idle timeout cannot tell the two apart, and is repeated.
-        // The body grows 200 bytes a second, so a transport with no overall deadline reaches the 4 KB
-        // read cap, and returns without an error, long after the deadline.
-        let timeout: TimeInterval = 2
-        var attempt = 0
-        while true {
-            let probe = StubProbe()
-            let (t, _) = try transport(host: "publish-trickle-\(attempt).test", publishTimeout: timeout) { _, _ in
-                .endless(status: 200, chunk: Data(repeating: 0x78, count: 20), interval: 0.1, probe: probe)
-            }
-            // The stub's body never ends by itself, so a throw shows the deadline cut a body that was still open.
-            await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
-            await probe.waitUntilStopped()
-            #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
-            if probe.largestGap < timeout / 2 { return }
-            attempt += 1
+        // The idle limit is one a run cannot reach, so only the overall deadline can end this publish.
+        // The body keeps growing, and a transport with no overall deadline reads on until the 4 KB cap
+        // (about four seconds at this rate) and returns without an error.
+        let probe = StubProbe()
+        let (t, _) = try transport(host: "publish-trickle.test", publishTimeout: patientPublishTimeout, publishDeadline: 0.2) { _, _ in
+            .endless(status: 200, chunk: Data(repeating: 0x78, count: 50), interval: 0.05, probe: probe)
         }
+        // The stub's body never ends by itself, so a throw shows the deadline cut a body that was still open.
+        await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
+        await probe.waitUntilStopped()
+        #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
+    }
+
+    @Test func publishWithASilentBodyEndsAtTheIdleLimit() async throws {
+        // The overall deadline is one a run cannot reach, so only the idle limit can end this publish: the
+        // body stops after 100 bytes and never ends.
+        let probe = StubProbe()
+        let (t, _) = try transport(host: "publish-idle.test", publishTimeout: 0.2, publishDeadline: patientPublishTimeout) { _, _ in
+            .held(status: 200, bytes: 100, probe: probe)
+        }
+        await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
+        await probe.waitUntilStopped()
+        #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
+    }
+
+    @Test func theTwoPublishLimitsDefaultToTheSamePublishTimeout() async throws {
+        // No `publishDeadline`: the overall deadline follows `publishTimeout`. The idle limit cannot fire
+        // here, because a chunk arrives well inside it, so only the overall deadline can cut this body.
+        let probe = StubProbe()
+        let (t, _) = try transport(host: "publish-same-limit.test", publishTimeout: 0.2) { _, _ in
+            .endless(status: 200, chunk: Data(repeating: 0x78, count: 50), interval: 0.05, probe: probe)
+        }
+        await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
+        await probe.waitUntilStopped()
+        #expect(probe.stopped)
     }
 
     @Test func publishStopsReadingAtTheCapInsteadOfWaitingForTheBodyToEnd() async throws {
@@ -484,27 +482,25 @@ struct NtfyTransportTests {
         let flood = (0..<2_000).map { #"{"event":"message","n":\#($0)}"# }
         let body = Data((flood.joined(separator: "\n") + "\n").utf8)
         let newest = Array(flood.suffix(NtfyTransport.streamBuffer))
-        // The stub cannot tell when the transport has read the body: URLSession reports it finished
-        // as soon as it is delivered, whatever the reader has done. So the consumer starts a little
-        // after delivery, and an attempt that started too early (the producer still running, so
-        // lines were taken before the buffer filled) is repeated with a longer pause. The newest
-        // line survives any interleaving, so that is checked every time; the exact newest lines
-        // are checked once an attempt was slow enough to be conclusive.
-        var attempt = 0
-        while true {
-            let probe = StubProbe()
-            let (t, _) = try transport(host: "stream-flood-\(attempt).test") { _, _ in
-                .flood(status: 200, body: body, probe: probe)
-            }
-            let stream = t.stream(topic: "bhreply", since: "30s")
-            await probe.waitUntilSettled()
-            try #require(probe.bytesPushed == body.count, "the stub delivered the whole flood before the load stopped")
-            try await Task.sleep(for: .milliseconds(10 << min(attempt, 7)))
-            let got = try await collect(stream)
-            try #require(got.last == flood.last, "the newest line is always kept")
-            if got == newest { return }
-            attempt += 1
+        // URLSession reports the body finished as soon as it is delivered, whatever the reader has done,
+        // so only the transport can say when it has taken every line. The consumer starts after that.
+        let read = Latch()
+        let (t, _) = try transport(host: "stream-flood.test", streamEnded: { read.fire() }) { _, _ in
+            .flood(status: 200, body: body)
         }
+        let stream = t.stream(topic: "bhreply", since: "30s")
+        await read.wait()
+        #expect(try await collect(stream) == newest)
+    }
+
+    @Test func aStreamThatFailsStillReportsItsEnd() async throws {
+        let read = Latch()
+        let (t, _) = try transport(host: "stream-flood-fail.test", streamEnded: { read.fire() }) { _, _ in
+            .fail(.networkConnectionLost)
+        }
+        let stream = t.stream(topic: "bhreply", since: "30s")
+        await read.wait()
+        await #expect(throws: NtfyError.network(code: URLError.networkConnectionLost.rawValue)) { _ = try await collect(stream) }
     }
 
     // MARK: line splitter and errors
