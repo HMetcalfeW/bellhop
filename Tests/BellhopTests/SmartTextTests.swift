@@ -297,6 +297,32 @@ struct SmartCacheKeyTests {
     }
 }
 
+/// Replies that talk to the user or label the title: the reply is not a title.
+private let chatterReplies = [
+    "Sure! Here's a title: Fix hover", "Sure, Fix hover delay", "Here is a title", "Here's Fix hover",
+    "Sorry, I can't name this", "I can't name this session", "I cannot name this session",
+    "Certainly, Fix hover", "Okay, Fix hover", "OK: Fix hover", "Yes, Fix hover", "No, Fix hover",
+    "Here are some titles", "As requested, Fix hover", "Unfortunately no title", "I'm not sure",
+    "I'll call it Fix hover", "I've named it Fix hover", "I'd call it Fix hover", "Title: Fix hover", "title: fix hover",
+    "Fix hover, as an AI would", "Fix hover, I can\u{2019}t say",
+    // Openers with no comma, and answers to a prompt that gave nothing to name.
+    "Okay here's a title", "OK here is a title", "Here you go: Fix hover delay", "Here goes: Fix hover delay",
+    "You asked for a title", "No title", "No title here", "No session to name", "Of course! Fix hover",
+    "Let me suggest: Fix hover", "The title is Fix hover", "A title for this session: Fix hover",
+    // Labels, with markdown bold and dashes.
+    "Title - Fix hover", "Title \u{2013} Fix hover", "**Title:** Fix hover", "Task: Add toggle for subagents only sound off",
+    "Session Title: Resize Path Length", "Task: Notch detection explanation", "**Task:** Fix hover",
+]
+
+/// Titles that merely start like chatter or like a label.
+private let realTitles = [
+    "Here-doc parser fix", "Heredoc parser fix", "Notes page layout", "Assets folder cleanup", "Add has an AI helper",
+    "Ok-button hover fix", "Youtube embed fix", "Title bar hover fix", "Isolate the parser test",
+    "Fix the Title: header parse", "No results page layout", "Here docs parser fix", "As const assertions",
+    "OK button style fix", "Yes votes counter fix", "You can rename sessions", "No-op fix for the hover",
+    "Task list sorting fix", "Session titles from the agent", "Let meters scale", "Of coursework import fix",
+]
+
 struct SmartReplyTests {
     private struct Case: CustomTestStringConvertible {
         let name: String
@@ -335,23 +361,21 @@ struct SmartReplyTests {
         #expect(SmartText.accept(item.raw, for: item.task) == item.expected)
     }
 
-    @Test(arguments: ["Sure! Here's a title: Fix hover", "Sure, Fix hover delay", "Here is a title", "Here's Fix hover",
-                      "Sorry, I can't name this", "I can't name this session", "I cannot name this session",
-                      "Certainly, Fix hover", "Okay, Fix hover", "OK: Fix hover", "Yes, Fix hover", "No, Fix hover",
-                      "Here are some titles", "As requested, Fix hover", "Unfortunately no title", "I'm not sure",
-                      "I'll call it Fix hover", "I've named it Fix hover", "Title: Fix hover", "title: fix hover",
-                      "Fix hover, as an AI would", "Fix hover, I can\u{2019}t say"])
+    @Test(arguments: chatterReplies)
     func chatterIsNotATitle(_ reply: String) {
         #expect(SmartText.accept(reply, for: .title) == nil, "\(reply)")
         #expect(SmartText.check(reply, for: .title) == .failure(.notATitle), "\(reply)")
     }
 
-    @Test(arguments: ["Here-doc parser fix", "Heredoc parser fix", "Notes page layout", "Assets folder cleanup", "Add has an AI helper",
-                      "Ok-button hover fix", "Youtube embed fix", "Title bar hover fix", "Isolate the parser test",
-                      "Fix the Title: header parse", "No results page layout", "Here docs parser fix", "As const assertions",
-                      "OK button style fix", "Yes votes counter fix", "You can rename sessions", "No title for empty prompts"])
+    @Test(arguments: realTitles)
     func aTitleThatOnlyBeginsLikeChatterIsKept(_ reply: String) {
         #expect(SmartText.accept(reply, for: .title) == reply, "\(reply)")
+    }
+
+    /// What a file holds was shown before: it loads as it is, however it begins.
+    @Test(arguments: chatterReplies + realTitles)
+    func aStoredTitleIsNeverJudgedForChatter(_ stored: String) {
+        #expect(SmartText.acceptStored(stored) == stored, "\(stored)")
     }
 
     @Test func aTurnLineIsNotJudgedForChatter() {

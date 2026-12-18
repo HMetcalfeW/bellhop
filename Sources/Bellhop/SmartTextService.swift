@@ -181,6 +181,9 @@ final class SmartTextService {
     /// A Send Test Request that waits for the one slot a provider that answers one request at a time has.
     private var slotWaiters: [CheckedContinuation<Void, Never>] = []
 
+    /// A Send Test Request is parked until the provider's slot frees.
+    var testWaitsForSlot: Bool { !slotWaiters.isEmpty }
+
     private var refusal: Refusal?
     private var taskRuns: [SmartTask: TaskRun] = [:]
     private var onDeviceStatus: OnDeviceStatus = .available
@@ -741,17 +744,18 @@ final class SmartTextService {
         releaseRefusalIfCommandChanged()
         let state = settingsState
         guard test != .running, state.isReady, let classifier = makeClassifier(classifierConfig()) else { return test }
-        guard countRequest() else {
-            test = .failed(reason: SmartCopy.problemText(.dailyLimit))
-            onChange?()
-            return test
-        }
         test = .running
         onChange?()
         let before = epoch
         await takeSlot()
         defer { releaseSlot() }
+        // A test that a settings change voided while it waited was never sent, so it uses none of today's cap.
         guard before == epoch else { return test }
+        guard countRequest() else {
+            test = .failed(reason: SmartCopy.problemText(.dailyLimit))
+            onChange?()
+            return test
+        }
         let started = clock()
         let result = await classifier.classify(SmartText.testRequest)
         guard before == epoch else { return test }

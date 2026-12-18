@@ -275,28 +275,40 @@ enum SmartText {
 
     /// Openers that are never the start of a title.
     private static let chatterOpeners: Set<String> = [
-        "i", "i'm", "i'll", "i've", "here's", "sure", "certainly", "sorry", "unfortunately",
+        "i", "i'm", "i'll", "i've", "i'd", "here's", "sure", "certainly", "sorry", "unfortunately",
     ]
     /// Words that begin real titles ("No results page layout", "OK button style fix") and are chatter only
     /// with a conversational signal: punctuation right after them ("No, ...", "OK: ...") or, for "Here",
     /// "is" or "are" after it.
     private static let plainOpeners: Set<String> = ["no", "yes", "ok", "okay", "as", "you", "here"]
+    /// A reply that starts with these words talks to the user. "No title" and "No session" are answers to
+    /// a prompt that gave nothing to name, not titles.
+    private static let chatterStarts: [[String]] = [
+        ["the", "title", "is"], ["a", "title", "for"], ["here", "you", "go"], ["here", "goes"], ["let", "me"],
+        ["of", "course"], ["you", "asked"], ["no", "title"], ["no", "session"],
+    ]
     private static let chatterPhrases = ["i can't", "i cannot", "as an ai", "as requested"]
+    /// A label the model puts before the title. "Task list sorting fix" has no colon and is a title.
+    private static let chatterLabels = ["title:", "title -", "title \u{2013}", "title \u{2014}", "task:", "session title:"]
 
     /// A reply that talks to the user instead of naming the session: a first-person or polite opener, a
-    /// refusal, a "Title:" label, or a plain opener with a conversational signal. Whole words only, so
-    /// "Here-doc parser fix" and "Here docs parser fix" pass.
+    /// refusal, a label such as "Title:" or "Task:" (markdown bold removed), or a plain opener with a
+    /// conversational signal. Whole words only, so "Here-doc parser fix" and "Here docs parser fix" pass.
     static func isChatter(_ line: String) -> Bool {
         let text = line.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
-        if text.hasPrefix("title:") { return true }
+            .replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "__", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        if chatterLabels.contains(where: text.hasPrefix) { return true }
         let tokens = text.split(separator: " ")
         let words = tokens.map { $0.trimmingCharacters(in: chatterPunctuation) }
         guard let first = words.first else { return true }
         if chatterOpeners.contains(first) { return true }
+        if chatterStarts.contains(where: { Array(words.prefix($0.count)) == $0 }) { return true }
         if plainOpeners.contains(first) {
             let punctuated = tokens[0].count != first.count
             let second = words.dropFirst().first
             if punctuated || (first == "here" && (second == "is" || second == "are")) { return true }
+            if first == "ok" || first == "okay", second?.hasPrefix("here") == true { return true }
         }
         // Padded, so a phrase matches whole words: "has an AI helper" does not hold "as an ai".
         let padded = " " + words.joined(separator: " ") + " "

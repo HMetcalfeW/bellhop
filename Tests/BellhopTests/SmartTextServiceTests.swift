@@ -1929,8 +1929,11 @@ private func titleOf(_ request: SmartRequest) -> String {
         h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
         await h.classifier.waitForRequests(1)
         h.service.startTest()
-        for _ in 0..<5 { await Task.yield() }
-        #expect(h.classifier.requests.count == 1, "the model is busy with the title")
+        // `.running` is set just before the test asks for the slot, in the same step: once it shows, the
+        // test is parked on the slot, or it is not waiting at all.
+        while h.service.test != .running { await Task.yield() }
+        #expect(h.service.testWaitsForSlot, "the model is busy with the title, so the test waits")
+        #expect(h.classifier.requests.count == 1)
         #expect(h.service.test == .running && h.service.runningCount == 1)
         h.classifier.releaseOldest(.success("Speed up island hover"))
         await h.classifier.waitForRequests(2)
@@ -1939,6 +1942,25 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.test == .passed(title: "Speed up hover", seconds: 0))
         #expect(h.service.runningCount == 0)
         #expect(h.service.settingsState.problem == nil, "no rate-limit failure was provoked")
+    }
+
+    @Test func aTestVoidedWhileItWaitsForTheSlotUsesNoneOfToday() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        #expect(h.service.requestsToday == 1)
+        h.service.startTest()
+        while h.service.test != .running { await Task.yield() }
+        #expect(h.service.testWaitsForSlot)
+        h.service.setModel("claude-opus-5-5")
+        #expect(h.service.test == .idle, "a settings change voids the test")
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 1, "the test was never sent")
+        #expect(h.service.requestsToday == 1, "so it was never counted")
+        #expect(h.service.test == .idle && h.service.runningCount == 0)
     }
 
     @Test func aTitleWaitsWhileATestHoldsTheSlot() async {
