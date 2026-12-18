@@ -184,7 +184,7 @@ final class IslandController: NSObject {
     var jumpIO: JumpIO = .live
     /// Stops one session's process for the Agents page's Restart, and says how it ended. The default is
     /// the live engine, which signals a process; tests replace it so nothing is signalled.
-    var runStop: (StopRequest, @escaping () -> Bool, @escaping (StopOutcome) -> Void) -> Void = { request, recheck, done in
+    var runStop: (StopRequest, @escaping (StopTarget) -> Bool, @escaping (StopOutcome) -> Void) -> Void = { request, recheck, done in
         SessionStop.stop(request, io: .live, recheck: recheck, completion: done)
     }
     /// What Restart checks before it stops anything; tests replace it so no Automation probe runs.
@@ -506,7 +506,8 @@ final class IslandController: NSObject {
                 return SessionStop.preflight(session: session, io: self.preflightIO)
             },
             sessions: { [store] in Array(store.sessions.values) },
-            contextFor: { [store] in store.restartContext(for: $0) })
+            contextFor: { [store] in store.restartContext(for: $0) },
+            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) })
     }
 
     /// Hands the Smart Titles pages the service's state and the closures that reach it. Without a

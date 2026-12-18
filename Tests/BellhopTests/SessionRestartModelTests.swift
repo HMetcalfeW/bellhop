@@ -15,6 +15,8 @@ private final class RestartFake {
     var preflights: [String] = []
     var stops: [(request: StopRequest, recheck: SessionRestartModel.Recheck, done: (StopOutcome) -> Void)] = []
     var resumes: [(entry: HistoryEntry, done: (JumpIssue?) -> Void)] = []
+    /// Every timer the model asked for; a test fires one by hand, so no clock is read.
+    var timers: [(delay: TimeInterval, fire: () -> Void)] = []
 
     init(_ sessions: [AgentSession]) {
         self.sessions = sessions
@@ -31,6 +33,7 @@ private final class RestartFake {
             sessions: { self.sessions },
             now: { self.clock },
             contextFor: { self.contexts[$0] },
+            after: { self.timers.append(($0, $1)) },
             tracker: StaleTracker(changes: [
                 SettingsChange(harness: .claude, label: "Model", at: at, exempt: nil),
                 SettingsChange(harness: .codex, label: "Model", at: at, exempt: nil),
@@ -87,7 +90,7 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         #expect(stop.request == StopRequest(
             sessionID: "a", agent: .claude, pid: 4_100, pidStart: restartAt(-3_600), tty: "ttys001", thread: nil,
             pin: nil, tuiBound: false, hints: .init()))
-        #expect(stop.recheck())
+        #expect(stop.recheck(restartTarget(restartClaude("a"))))
         #expect(fake.resumes.isEmpty)
 
         stop.done(.exited)
@@ -231,9 +234,9 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
             let model = fake.model()
             startRestart(model, "a")
             let stop = try #require(fake.stops.first, "\(name)")
-            #expect(stop.recheck(), "\(name): idle until it changed")
+            #expect(stop.recheck(restartTarget(restartClaude("a"))), "\(name): idle until it changed")
             fake.update("a", change)
-            #expect(!stop.recheck(), "\(name)")
+            #expect(!stop.recheck(restartTarget(restartClaude("a"))), "\(name)")
             // The engine reports what the recheck decided, and signals nothing.
             stop.done(.refused(.changed))
             #expect(model.progress(for: "a") == .failed(.changed), "\(name)")
@@ -252,7 +255,7 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         // Past the quiet window and still idle, but not the row the click saw.
         fake.update("a") { $0.updatedAt = restartAt(-30) }
         #expect(model.verdict(for: "a") == .ready)
-        #expect(!stop.recheck())
+        #expect(!stop.recheck(restartTarget(restartClaude("a"))))
         stop.done(.refused(.changed))
         #expect(model.progress(for: "a") == .failed(.changed))
         #expect(fake.resumes.isEmpty)
@@ -265,12 +268,12 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         startRestart(model, "a")
         let stop = try #require(fake.stops.first)
         fake.clock = restartAt(3_600)
-        #expect(stop.recheck())
+        #expect(stop.recheck(restartTarget(restartClaude("a"))))
         fake.remove("a")
-        #expect(!stop.recheck())
+        #expect(!stop.recheck(restartTarget(restartClaude("a"))))
         fake.sessions.append(restartClaude("a"))
         fake.contexts["a"] = nil
-        #expect(!stop.recheck())
+        #expect(!stop.recheck(restartTarget(restartClaude("a"))))
     }
 
     @Test("the recheck does not count the restart itself as another restart")
@@ -279,7 +282,7 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         let model = fake.model()
         startRestart(model, "a")
         #expect(model.runningID == "a")
-        #expect(try #require(fake.stops.first).recheck())
+        #expect(try #require(fake.stops.first).recheck(restartTarget(restartClaude("a"))))
     }
 
     @Test("a session that turns busy between Restart and the confirming click is not stopped")
@@ -507,15 +510,18 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         #expect(second.progress(for: "a") == .done)
     }
 
-    @Test("a failure other than a failed resume leaves with the session")
+    @Test("a failure that asked nothing of the process leaves with the session")
     func failureLeavesWithSession() {
-        let fake = twoClaude()
-        let model = fake.model()
-        startRestart(model, "a")
-        fake.stops[0].done(.didNotExit)
-        #expect(model.rows().contains { $0.id == "a" && $0.progress == .failed(.didNotExit) })
-        fake.remove("a")
-        #expect(!model.rows().contains { $0.id == "a" })
+        for (outcome, failure) in [(StopOutcome.refused(.changed), RestartFailure.changed), (.refused(.unverified), .unverified),
+                                   (.denied, .denied)] {
+            let fake = twoClaude()
+            let model = fake.model()
+            startRestart(model, "a")
+            fake.stops[0].done(outcome)
+            #expect(model.rows().contains { $0.id == "a" && $0.progress == .failed(failure) })
+            fake.remove("a")
+            #expect(!model.rows().contains { $0.id == "a" }, "\(failure)")
+        }
     }
 
     // MARK: settings reopening
@@ -774,5 +780,187 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
             model.settingsDidOpen()
             #expect(model.rows().count >= 1, "\(demo)")
         }
+    }
+}
+
+@Suite("SessionRestartModel late exit and resume timeout") struct SessionRestartModelLateTests {
+    /// A stop that asked and was not obeyed in time.
+    private func notObeyed() -> (RestartFake, SessionRestartModel) {
+        let fake = twoClaude()
+        let model = fake.model()
+        startRestart(model, "a")
+        fake.stops[0].done(.didNotExit)
+        return (fake, model)
+    }
+
+    @Test("a stop that was not obeyed in time keeps its row when the session exits later, and offers the resume")
+    func lateExitKeepsTheRow() {
+        let (fake, model) = notObeyed()
+        #expect(model.rows().first { $0.id == "a" }?.isOpen == true)
+        fake.remove("a")
+        let row = model.rows().first { $0.id == "a" }
+        #expect(row?.isOpen == false)
+        #expect(row?.progress == .failed(.didNotExit))
+        #expect(row?.title == "Fix login redirect")
+        #expect(fake.resumes.isEmpty, "nothing resumed by itself")
+        model.resumeAgain("a")
+        #expect(model.progress(for: "a") == .resuming)
+        #expect(fake.resumes.count == 1)
+        #expect(fake.stops.count == 1, "no second stop")
+        fake.resumes[0].done(nil)
+        #expect(model.progress(for: "a") == .done)
+    }
+
+    @Test("while the session is still listed the late-exit resume is not offered, and Dismiss removes the row")
+    func notWhileRunning() {
+        let (fake, model) = notObeyed()
+        model.resumeAgain("a")
+        #expect(model.progress(for: "a") == .failed(.didNotExit))
+        #expect(fake.resumes.isEmpty, "the process may still be running: a resume would be a second client")
+        fake.remove("a")
+        model.dismiss("a")
+        #expect(model.rows().first { $0.id == "a" } == nil)
+    }
+
+    @Test("a failure that did not ask the process to stop is not held after the session leaves")
+    func otherFailuresStillLeave() {
+        let fake = twoClaude()
+        let model = fake.model()
+        startRestart(model, "a")
+        fake.stops[0].done(.refused(.unverified))
+        fake.remove("a")
+        model.resumeAgain("a")
+        #expect(fake.resumes.isEmpty)
+        #expect(!model.rows().contains { $0.id == "a" })
+    }
+
+    @Test("a resume that never answers gives up after 30 s with Resume Again, and the row can be dismissed")
+    func resumeTimesOut() throws {
+        let fake = twoClaude()
+        let model = fake.model()
+        startRestart(model, "a")
+        fake.stops[0].done(.exited)
+        #expect(model.progress(for: "a") == .resuming)
+        let timer = try #require(fake.timers.last)
+        #expect(timer.delay == 30 && SessionRestartModel.resumeTimeout == 30)
+        #expect(model.runningID == "a")
+        timer.fire()
+        #expect(model.progress(for: "a") == .failed(.resume(.terminalLaunchFailed)))
+        #expect(model.runningID == nil, "the other row can be restarted again")
+        // The answer of the call it gave up on changes nothing.
+        fake.resumes[0].done(nil)
+        #expect(model.progress(for: "a") == .failed(.resume(.terminalLaunchFailed)))
+        model.dismiss("a")
+        #expect(model.progress(for: "a") == nil)
+    }
+
+    @Test("a resume that answers in time is not failed by its own timer")
+    func answeredResumeIgnoresTheTimer() throws {
+        let fake = twoClaude()
+        let model = fake.model()
+        startRestart(model, "a")
+        fake.stops[0].done(.exited)
+        fake.resumes[0].done(nil)
+        try #require(fake.timers.last).fire()
+        #expect(model.progress(for: "a") == .done)
+    }
+
+    @Test("Resume Again after a timeout has its own timer, and the first call's late answer cannot finish it")
+    func resumeAgainHasItsOwnToken() throws {
+        let fake = twoClaude()
+        let model = fake.model()
+        startRestart(model, "a")
+        fake.stops[0].done(.exited)
+        try #require(fake.timers.last).fire()
+        model.resumeAgain("a")
+        #expect(model.progress(for: "a") == .resuming)
+        #expect(fake.resumes.count == 2)
+        fake.resumes[0].done(nil)
+        #expect(model.progress(for: "a") == .resuming, "the first call is stale")
+        fake.timers[0].fire()
+        #expect(model.progress(for: "a") == .resuming, "the first timer is stale")
+        fake.timers[1].fire()
+        #expect(model.progress(for: "a") == .failed(.resume(.terminalLaunchFailed)))
+    }
+}
+
+@Suite("SessionRestartModel owns the process") struct SessionRestartOwnershipTests {
+    private let row = restartClaude("a")
+    private var target: StopTarget { restartTarget(row) }
+
+    private func owns(_ target: StopTarget, _ s: AgentSession, _ context: RestartContext?) -> Bool {
+        RestartRules.ownsProcess(target, of: s, context: context)
+    }
+
+    @Test("the process the store recorded for a Claude row is owned, and any other is not")
+    func claude() {
+        let context = restartContext(row)
+        #expect(owns(target, row, context))
+        var other = target
+        other.pid += 1
+        #expect(!owns(other, row, context), "another pid")
+        other = target
+        other.started = target.started.addingTimeInterval(5)
+        #expect(!owns(other, row, context), "another start")
+        other = target
+        other.tty = "ttys009"
+        #expect(!owns(other, row, context), "another terminal")
+        other.tty = ""
+        #expect(!owns(other, row, context), "no terminal")
+        #expect(!owns(target, row, nil), "no record")
+        var unrecorded = context
+        unrecorded.recordedStart = nil
+        #expect(!owns(target, row, unrecorded))
+    }
+
+    @Test("a Codex row's process is its pin, and never one that moved on or belongs to another row")
+    func codex() {
+        var s = restartCodex("x1")
+        s.tuiBound = true
+        s.pid = 4_200
+        s.tty = "ttys002"
+        let context = restartContext(s)
+        let t = restartTarget(s)
+        #expect(owns(t, s, context))
+        var moved = context
+        moved.jumpHints.movedOn = [CodexTerminals.Identity(pid: 4_200, started: t.started)]
+        #expect(!owns(t, s, moved), "the sweep learned it moved on while the table was read")
+        var taken = context
+        taken.jumpHints.occupied = [CodexTerminals.Identity(pid: 4_200, started: t.started)]
+        #expect(!owns(t, s, taken))
+        var repinned = context
+        repinned.pin = CodexTerminals.Identity(pid: 4_201, started: t.started)
+        #expect(!owns(t, s, repinned), "the row now has another TUI")
+        var unpinned = context
+        unpinned.pin = nil
+        #expect(!owns(t, s, unpinned), "a bound row needs its pin")
+        var elsewhere = t
+        elsewhere.tty = "ttys009"
+        #expect(!owns(elsewhere, s, context))
+        var unbound = s
+        unbound.tuiBound = false
+        unbound.pid = 0
+        #expect(owns(t, unbound, context), "an unbound row is the exact claimant the engine proved")
+    }
+
+    @Test("an agent with no arm owns nothing")
+    func other() {
+        var s = restartClaude("a")
+        s.agent = "agy"
+        #expect(!owns(target, s, restartContext(s)))
+    }
+
+    @Test("the model's recheck refuses a target the store no longer ties to the session")
+    func recheckUsesIt() throws {
+        let fake = RestartFake([restartClaude("a")])
+        let model = fake.model()
+        startRestart(model, "a")
+        let stop = try #require(fake.stops.first)
+        #expect(stop.recheck(restartTarget(restartClaude("a"))))
+        var wrong = restartTarget(restartClaude("a"))
+        wrong.pid = 4_101
+        #expect(!stop.recheck(wrong))
+        fake.contexts["a"]?.recordedStart = nil
+        #expect(!stop.recheck(restartTarget(restartClaude("a"))), "the store lost the record")
     }
 }

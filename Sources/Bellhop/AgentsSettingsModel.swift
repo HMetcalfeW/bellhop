@@ -979,7 +979,7 @@ enum AgentsRestartText {
     /// A failed restart's words. A failure that left the session running says nothing was done.
     static func failure(_ failure: RestartFailure) -> (text: String, dot: AgentsDot) {
         switch failure {
-        case .didNotExit: ("Didn't stop. It is still running; nothing else was done.", .amber)
+        case .didNotExit: ("Asked it to stop, but it is still running. Nothing more was sent.", .amber)
         case .changed: ("It started working again, so Bellhop left it alone.", .amber)
         case .unverified: ("Bellhop couldn't confirm the process, so it left it alone.", .amber)
         case .denied: ("macOS wouldn't let Bellhop stop it.", .amber)
@@ -987,6 +987,9 @@ enum AgentsRestartText {
         case .resume(let issue): ("Stopped, but Terminal didn't open it. " + issue.message, .red)
         }
     }
+
+    /// A stop that was not obeyed in time, whose session has left the store since: it did stop.
+    static let stoppedLate = "Asked it to stop, and it has since exited. Open it again from here."
 
     /// The footer under the list: which settings the sessions predate and what Restart does.
     static func footer(labels: [String], sessions: Int) -> String {
@@ -1259,6 +1262,11 @@ final class AgentsSettingsModel {
         case .done?:
             let text = "Restarted. It is open in a new Terminal window."
             return line(text, spoken: "restarted, open in a new Terminal window", quiet: true)
+        case .failed(.didNotExit)? where !row.isOpen:
+            return line(AgentsRestartText.stoppedLate, spoken: "stopped late, " + AgentsRestartText.stoppedLate,
+                        dot: .amber, buttons: [
+                            AgentsRestartButton(label: "Resume Again", action: .resumeAgain(row.id), hint: nil, primary: true),
+                            AgentsRestartButton(label: "Dismiss", action: .dismissRestart(row.id), hint: nil, primary: false)])
         case .failed(let failure)?:
             let words = AgentsRestartText.failure(failure)
             return line(words.text, spoken: "failed, " + words.text, dot: words.dot,

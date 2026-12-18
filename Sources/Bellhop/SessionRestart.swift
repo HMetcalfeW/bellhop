@@ -86,6 +86,34 @@ enum RestartRules {
         return !(originator.hasPrefix("codex_exec") || originator.hasPrefix("codex-exec"))
     }
 
+    /// Whether the store still ties the process the stop resolved to this session, right now: it is not
+    /// one a sweep says moved on to another thread or belongs to another row, it is the row's pin when
+    /// there is one, and it is the row's recorded pid, start and terminal when the row has them (every
+    /// Claude row, and a Codex row bound to its TUI). The stop read the process table off the main
+    /// thread, so the store may have learned something since.
+    static func ownsProcess(_ target: StopTarget, of s: AgentSession, context: RestartContext?) -> Bool {
+        guard let context else { return false }
+        func isTarget(_ id: CodexTerminals.Identity) -> Bool {
+            id.pid == target.pid && abs(id.started.timeIntervalSince(target.started)) <= Liveness.startTolerance
+        }
+        if context.jumpHints.movedOn.contains(where: isTarget) || context.jumpHints.occupied.contains(where: isTarget) {
+            return false
+        }
+        if let pin = context.pin, !isTarget(pin) { return false }
+        let rowTTY = SessionStop.ttyName(context.tty ?? s.tty ?? "")
+        let sameTTY = rowTTY != nil && rowTTY == SessionStop.ttyName(target.tty)
+        switch AgentID(rawValue: s.agent) {
+        case .claude:
+            guard let start = context.recordedStart else { return false }
+            return (context.pid > 0 ? context.pid : s.pid) == target.pid && sameTTY
+                && abs(start.timeIntervalSince(target.started)) <= Liveness.startTolerance
+        case .codex:
+            return s.tuiBound ? context.pin != nil && s.pid == target.pid && sameTTY : true
+        default:
+            return false
+        }
+    }
+
     /// The idle rows of the table. Each one names why, and the order puts the most specific first.
     private static func idleVerdict(_ s: AgentSession, now: Date) -> Verdict {
         if s.attention != nil || s.phase == .attention { return .busy(.needsYou) }
@@ -187,14 +215,21 @@ struct SessionRestartNotice: Equatable {
 
 @Observable
 final class SessionRestartModel {
-    /// Asks, in the same turn as the signal, whether the session is still idle and unchanged.
-    typealias Recheck = () -> Bool
+    /// Asks, in the same turn as the signal and with the process the stop resolved, whether the session
+    /// is still idle, unchanged and still that process's.
+    typealias Recheck = (StopTarget) -> Bool
 
     /// What the owner has done to one session, with the facts the row needs after the store drops it.
     private struct Attempt {
         var held: Held
         var progress: RestartProgress
+        /// Which resume is under way, so the answer of one that was given up on is ignored.
+        var resumeToken = 0
     }
+
+    /// How long a resume may take before the row stops waiting for it. `JumpIO.run` has no timeout of
+    /// its own, and a hung `osascript` would otherwise leave the row undismissable and block every other.
+    static let resumeTimeout: TimeInterval = 30
 
     /// The session as it was at the click. The store removes a row when its process exits, so the
     /// outcome row and a retry of the resume stand on this.
@@ -231,6 +266,8 @@ final class SessionRestartModel {
     private let now: () -> Date
     private let contextFor: (String) -> RestartContext?
     private let canResume: (AgentID) -> Bool
+    private let after: (TimeInterval, @escaping () -> Void) -> Void
+    private var resumeCount = 0
 
     /// Inert by default: no sessions, nothing stops, nothing resumes. The app installs the live seams.
     init(stop: @escaping (StopRequest, @escaping Recheck, @escaping (StopOutcome) -> Void) -> Void = { _, _, done in
@@ -244,7 +281,9 @@ final class SessionRestartModel {
          now: @escaping () -> Date = { Date() },
          contextFor: @escaping (String) -> RestartContext? = { _ in nil },
          canResume: @escaping (AgentID) -> Bool = { $0.support(.resume).isAvailable },
+         after: @escaping (TimeInterval, @escaping () -> Void) -> Void = { _, _ in },
          tracker: StaleTracker = StaleTracker()) {
+        self.after = after
         self.stop = stop
         self.resume = resume
         self.preflight = preflight
@@ -298,7 +337,7 @@ final class SessionRestartModel {
                 verdict: verdict(of: s), progress: attempt?.progress))
         }
         let openIDs = Set(open.map(\.id))
-        for (id, attempt) in attempts where !openIDs.contains(id) && attempt.progress.keepsRowAfterEnd {
+        for (id, attempt) in attempts where !openIDs.contains(id) && attempt.progress.keepsRowWhenSessionLeaves {
             guard harness == nil || attempt.held.harness == harness else { continue }
             rows.append(SessionRestartRow(
                 id: id, harness: attempt.held.harness, harnessLabel: attempt.held.harnessLabel,
@@ -391,14 +430,18 @@ final class SessionRestartModel {
         attempt.progress = .stopping
         attempts[id] = attempt
         let stamp = s.updatedAt
-        stop(Self.request(for: s, context: context), { [weak self] in self?.stillIdle(id, stamp: stamp) ?? false }) {
+        stop(Self.request(for: s, context: context), { [weak self] in self?.stillIdle(id, stamp: stamp, target: $0) ?? false }) {
             [weak self] outcome in self?.stopFinished(id, outcome)
         }
     }
 
-    /// Resume once more after a stop that worked and a resume that did not. Nothing is stopped.
+    /// Resume once more after a stop that worked and a resume that did not, or after a stop that was
+    /// obeyed late, once the session has left. Nothing is stopped.
     func resumeAgain(_ id: String) {
-        guard runningID == nil, var attempt = attempts[id], attempt.progress.isResumeFailure else { return }
+        guard runningID == nil, var attempt = attempts[id],
+              attempt.progress.isResumeFailure
+                  || (attempt.progress == .failed(.didNotExit) && !sessions().contains { $0.id == id })
+        else { return }
         attempt.progress = .resuming
         attempts[id] = attempt
         startResume(id, attempt.held.entry)
@@ -412,11 +455,13 @@ final class SessionRestartModel {
 
     // MARK: Steps
 
-    /// The last check before the signal: the same session, the same last event, still idle. The
-    /// restart itself is not "another restart".
-    private func stillIdle(_ id: String, stamp: Date) -> Bool {
+    /// The last check before the signal: the same session, the same last event, still idle, and the
+    /// store still ties the resolved process to it. The restart itself is not "another restart".
+    private func stillIdle(_ id: String, stamp: Date, target: StopTarget) -> Bool {
         guard let s = sessions().first(where: { $0.id == id }), s.updatedAt == stamp else { return false }
-        return RestartRules.verdict(s, now: now(), context: contextFor(id), canResume: canResume) == .ready
+        let context = contextFor(id)
+        return RestartRules.ownsProcess(target, of: s, context: context)
+            && RestartRules.verdict(s, now: now(), context: context, canResume: canResume) == .ready
     }
 
     private func stopFinished(_ id: String, _ outcome: StopOutcome) {
@@ -434,10 +479,22 @@ final class SessionRestartModel {
         }
     }
 
+    /// Resumes the captured entry, and gives up waiting after `resumeTimeout`: the row then offers
+    /// Resume Again and Dismiss, and the late answer of the call it gave up on changes nothing.
     private func startResume(_ id: String, _ entry: HistoryEntry) {
+        resumeCount += 1
+        let token = resumeCount
+        attempts[id]?.resumeToken = token
         resume(entry) { [weak self] issue in
-            guard let self, var attempt = attempts[id], attempt.progress == .resuming else { return }
+            guard let self, var attempt = attempts[id], attempt.progress == .resuming, attempt.resumeToken == token
+            else { return }
             attempt.progress = issue.map { .failed(.resume($0)) } ?? .done
+            attempts[id] = attempt
+        }
+        after(Self.resumeTimeout) { [weak self] in
+            guard let self, var attempt = attempts[id], attempt.progress == .resuming, attempt.resumeToken == token
+            else { return }
+            attempt.progress = .failed(.resume(.terminalLaunchFailed))
             attempts[id] = attempt
         }
     }
@@ -463,6 +520,13 @@ private extension RestartProgress {
         case .stopping, .resuming, .done, .failed(.resume): true
         case .confirming, .failed: false
         }
+    }
+
+    /// The row of a stop that asked and was not obeyed in time stays when the session leaves: the process
+    /// did get the request, and exiting late is the end state the owner asked for, so the way on is to
+    /// resume it. (While the session is still listed, Restart tries again.)
+    var keepsRowWhenSessionLeaves: Bool {
+        keepsRowAfterEnd || self == .failed(.didNotExit)
     }
 
     var isResumeFailure: Bool {

@@ -76,7 +76,7 @@ private final class LiveProbe {
 }
 
 /// The page laid out live (a ScrollView, a lazy list), where targets and the list region register.
-@MainActor private func live(_ model: AgentsSettingsModel) -> LiveProbe {
+@MainActor private func live(_ model: AgentsSettingsModel) async throws -> LiveProbe {
     let probe = LiveProbe()
     let ui = notchUI()
     let size = CGSize(width: bodyWidth, height: notch.height + pageHeight)
@@ -95,11 +95,8 @@ private final class LiveProbe {
     window.contentView = host
     host.layoutSubtreeIfNeeded()
     probe.window = window
-    let deadline = Date().addingTimeInterval(3)
-    while probe.region == nil || probe.targets.isEmpty, Date() < deadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-    }
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    // The list region registers in the same layout pass as the targets, and every page state has one.
+    try await mainActorWait { probe.region != nil }
     return probe
 }
 
@@ -177,9 +174,9 @@ private final class LiveProbe {
     }
 
     @Test("a long title and a long folder stay in their row and never run into the button")
-    func longTextStopsShortOfTheButton() throws {
+    func longTextStopsShortOfTheButton() async throws {
         let px = try shot(.restartLong)
-        let probe = live(.demo(.restartLong))
+        let probe = try await live(.demo(.restartLong))
         let button = try #require(probe.frame(.restart("demo-long")), "the idle row has a Restart button")
         #expect(button.maxX + ear <= ear + 540 + 1)
         // The two rows' buttons line up: 48 pt apart. 8 pt of gap before each, across both text lines.
@@ -197,19 +194,19 @@ private final class LiveProbe {
     init() { _ = TestEnv.support }
 
     @Test("an idle row's Restart is a target; a busy row's and an editor's are not")
-    func overview() throws {
-        let probe = live(.demo(.restart))
+    func overview() async throws {
+        let probe = try await live(.demo(.restart))
         #expect(probe.frame(.restart("demo-idle")) != nil)
         #expect(probe.frame(.restart("demo-busy")) == nil, "busy: drawn dim, no target")
         #expect(probe.frame(.confirmRestart) == nil && probe.frame(.cancelRestart) == nil)
-        let codex = live(.demo(.restartCodex))
+        let codex = try await live(.demo(.restartCodex))
         #expect(codex.frame(.restart("demo-codex")) != nil)
         #expect(codex.frame(.restart("demo-editor")) == nil, "the editor's session has no button at all")
     }
 
     @Test("asking replaces the row's button with Cancel and Restart, and nothing else is a Restart target")
-    func asking() throws {
-        let probe = live(.demo(.restartConfirm))
+    func asking() async throws {
+        let probe = try await live(.demo(.restartConfirm))
         #expect(probe.frame(.cancelRestart) != nil && probe.frame(.confirmRestart) != nil)
         #expect(probe.frame(.restart("demo-idle")) == nil, "the row is the question now")
         let cancel = try #require(probe.frame(.cancelRestart)), confirm = try #require(probe.frame(.confirmRestart))
@@ -218,9 +215,9 @@ private final class LiveProbe {
     }
 
     @Test("a row that is stopping or restarted offers no button")
-    func running() {
+    func running() async throws {
         for state in [AgentsDemoState.restartStopping, .restartDone] {
-            let probe = live(.demo(state))
+            let probe = try await live(.demo(state))
             for id in ["demo-idle", "demo-done"] {
                 for action in [AgentsAction.restart(id), .resumeAgain(id), .dismissRestart(id)] {
                     #expect(probe.frame(action) == nil, "\(state): \(action)")
@@ -230,18 +227,18 @@ private final class LiveProbe {
     }
 
     @Test("a stop that did not finish offers Restart again; a failed resume offers Resume Again and Dismiss")
-    func failures() {
-        let stop = live(.demo(.restartFailedStop))
+    func failures() async throws {
+        let stop = try await live(.demo(.restartFailedStop))
         #expect(stop.frame(.restart("demo-idle")) != nil)
-        let resume = live(.demo(.restartFailedResume))
+        let resume = try await live(.demo(.restartFailedResume))
         #expect(resume.frame(.resumeAgain("demo-gone")) != nil)
         #expect(resume.frame(.dismissRestart("demo-gone")) != nil)
         #expect(resume.frame(.restart("demo-gone")) == nil, "nothing is left to stop")
     }
 
     @Test("the buttons are list rows: they scroll with the list and are clipped to its region")
-    func inTheList() throws {
-        let probe = live(.demo(.restart))
+    func inTheList() async throws {
+        let probe = try await live(.demo(.restart))
         let region = try #require(probe.region)
         let button = try #require(probe.frame(.restart("demo-idle")))
         #expect(region.contains(CGPoint(x: button.midX, y: button.midY)))

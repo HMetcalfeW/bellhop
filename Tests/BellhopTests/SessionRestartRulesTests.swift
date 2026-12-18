@@ -47,6 +47,15 @@ func restartContext(_ s: AgentSession, start: Date? = nil) -> RestartContext {
     return RestartContext(pid: s.pid, recordedStart: start ?? s.startedAt, pin: nil, tty: s.tty, jumpHints: .init())
 }
 
+/// The process the stop engine would have resolved for `s`, as `restartContext` describes it.
+func restartTarget(_ s: AgentSession) -> StopTarget {
+    let context = restartContext(s)
+    if s.agent == "codex", let pin = context.pin {
+        return StopTarget(pid: pin.pid, started: pin.started, comm: "codex", tty: "ttys002")
+    }
+    return StopTarget(pid: context.pid, started: context.recordedStart ?? s.startedAt, comm: "claude", tty: s.tty ?? "")
+}
+
 func restartWrite(_ id: String = "claude.model", harness: AgentHarness = .claude, version: String = "v1",
                   cwd: String? = nil) -> HarnessWriteRequest {
     HarnessWriteRequest(harness: harness, id: id, op: "set", value: .string("x"), version: version, cwd: cwd)

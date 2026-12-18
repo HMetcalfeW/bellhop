@@ -313,8 +313,25 @@ private let everyRestartAction: [AgentsAction] = [
         fakes.stops[0].done(.didNotExit)
         page.perform(.tab(.claude))
         let line = try #require(page.restartLines.first { $0.id == "a" })
-        #expect(line.state == "Didn't stop. It is still running; nothing else was done.")
+        #expect(line.state == "Asked it to stop, but it is still running. Nothing more was sent.")
         #expect(line.dot == .amber)
+    }
+
+    @Test("a stop that was obeyed late keeps its row with the resume, and Resume Again reopens it once")
+    func lateExitOffersTheResume() throws {
+        let (page, fakes) = stopping()
+        fakes.stops[0].done(.didNotExit)
+        #expect(page.restartLines.first { $0.id == "a" }?.buttons.map(\.label) == ["Restart"], "still running: ask again")
+        fakes.sessions.removeAll { $0.id == "a" }
+        let line = try #require(page.restartLines.first { $0.id == "a" })
+        #expect(line.state == "Asked it to stop, and it has since exited. Open it again from here.")
+        #expect(line.dot == .amber)
+        #expect(line.buttons.map(\.label) == ["Resume Again", "Dismiss"])
+        #expect(fakes.resumes.isEmpty)
+        page.perform(.resumeAgain("a"))
+        #expect(fakes.resumes.count == 1)
+        #expect(fakes.stops.count == 1, "nothing more is stopped")
+        #expect(page.restartLines.first { $0.id == "a" }?.state == "Reopening in Terminal…")
     }
 
     @Test("a question that was only asked closes with the step that leaves its page")
@@ -562,7 +579,7 @@ private let everyRestartAction: [AgentsAction] = [
     }
 
     @Test("every failure has its words, its dot and its buttons", arguments: [
-        (RestartFailure.didNotExit, "Didn't stop. It is still running; nothing else was done.", AgentsDot.amber, ["Restart"]),
+        (RestartFailure.didNotExit, "Asked it to stop, but it is still running. Nothing more was sent.", AgentsDot.amber, ["Restart"]),
         (.changed, "It started working again, so Bellhop left it alone.", .amber, ["Restart"]),
         (.unverified, "Bellhop couldn't confirm the process, so it left it alone.", .amber, ["Dismiss"]),
         (.denied, "macOS wouldn't let Bellhop stop it.", .amber, ["Dismiss"]),

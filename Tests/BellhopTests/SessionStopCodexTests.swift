@@ -14,10 +14,12 @@ private func rollout(_ id: String) -> String {
     "/Users/me/.codex/sessions/2026/12/05/rollout-2026-12-05T13-51-06-\(id).jsonl"
 }
 
+/// A TUI that names the thread in argv and, unless `files` says otherwise, holds its rollout open.
 private func tui(_ pid: Int32, tty: String = "ttys005", start: Date = tuiStart, argv: [String]? = nil,
-                 files: [String] = [], cwd: String = "/work/app", comm: String = "codex") -> CodexTerminals.Proc {
+                 files: [String]? = nil, cwd: String = "/work/app", comm: String = "codex",
+                 readable: Bool = true) -> CodexTerminals.Proc {
     CodexTerminals.Proc(pid: pid, comm: comm, tty: tty, started: start, argv: argv ?? ["codex", "resume", thread],
-                        cwd: cwd, openFiles: files)
+                        cwd: cwd, openFiles: files ?? [rollout(thread)], openFilesReadable: readable)
 }
 
 private func request(pin: CodexTerminals.Identity? = nil, tuiBound: Bool = false, pid: Int32 = 0, tty: String? = nil,
@@ -26,52 +28,72 @@ private func request(pin: CodexTerminals.Identity? = nil, tuiBound: Bool = false
                 tuiBound: tuiBound, hints: hints)
 }
 
-private func sources(_ processes: [CodexTerminals.Proc]?) -> StopSources {
-    StopSources(process: { _ in nil }, codex: codexProcessFixture(processes))
+/// The kernel's view of the same processes, `skew` seconds apart in start time (a source with another
+/// precision), or nothing at all.
+private func sources(_ processes: [CodexTerminals.Proc]?, skew: TimeInterval = 0, kernel: Bool = true) -> StopSources {
+    StopSources(process: { pid in
+        guard kernel, let p = processes?.first(where: { $0.pid == pid }) else { return nil }
+        return ProcessFacts(pid: pid, comm: p.comm, started: p.started.addingTimeInterval(skew), tty: p.tty, argv: p.argv)
+    }, codex: codexProcessFixture(processes))
 }
 
 @Suite("SessionStop exactTUI")
 struct SessionStopExactTUITests {
     private func exact(_ processes: [CodexTerminals.Proc]?, hints: CodexTerminals.JumpHints = .init(),
-                       id: String = thread) -> CodexTerminals.ExactTUI {
-        CodexTerminals.exactTUI(threadID: id, hints: hints, sources: codexProcessFixture(processes))
+                       pin: CodexTerminals.Identity? = nil, id: String = thread) -> CodexTerminals.ExactTUI {
+        CodexTerminals.exactTUI(threadID: id, hints: hints, pin: pin, sources: codexProcessFixture(processes))
     }
 
-    @Test("a TUI whose argv names the thread is the one, in either letter case")
-    func argvNamesIt() {
+    @Test("a TUI that holds the thread's rollout open is the one, in either letter case")
+    func rolloutHeld() {
         let p = tui(10)
         #expect(exact([p]) == .one(p))
         #expect(exact([p], id: thread.uppercased()) == .one(p))
+        let plainArgv = tui(10, argv: ["codex"])
+        #expect(exact([plainArgv]) == .one(plainArgv))
     }
 
-    @Test("a TUI that holds the thread's rollout open is the one, whatever its argv")
-    func rolloutHeld() {
-        let p = tui(10, argv: ["codex"], files: [rollout(thread)])
-        #expect(exact([p]) == .one(p))
+    @Test("argv alone proves nothing: a TUI that only names the thread needs the store's pin on it")
+    func argvAloneIsNotProof() {
+        let p = tui(10, files: [])
+        #expect(exact([p]) == .none, "it may have moved on to another thread and kept the id in argv")
+        #expect(exact([p], pin: p.identity) == .one(p))
+        #expect(exact([p], pin: CodexTerminals.Identity(pid: 10, started: tuiStart.addingTimeInterval(-9))) == .none)
+        #expect(exact([p], pin: CodexTerminals.Identity(pid: 11, started: tuiStart)) == .none)
+        let other = tui(10, files: [rollout("01a24772-3cca-7430-b3cb-afd748a331de")])
+        #expect(exact([other], pin: other.identity) == .none, "a pin does not outweigh another thread's rollout")
     }
 
     @Test("a TUI beside unrelated ones is still the one")
     func amongOthers() {
         let mine = tui(10)
-        let bystander = tui(11, tty: "ttys006", argv: ["codex", "resume", other])
-        let plain = tui(12, tty: "ttys007", argv: ["codex"])
+        let bystander = tui(11, tty: "ttys006", argv: ["codex", "resume", other], files: [rollout(other)])
+        let plain = tui(12, tty: "ttys007", argv: ["codex"], files: [])
         #expect(exact([bystander, mine, plain]) == .one(mine))
     }
 
     @Test("a guess by directory or start time is not exact", arguments: [
-        ("the lone TUI in the thread's directory", [tui(10, argv: ["codex"])]),
-        ("a TUI that started when the thread was created", [tui(10, start: CodexTerminals.creationTime(ofThread: thread)!, argv: ["codex"])]),
-        ("only TUIs that name another thread", [tui(10, argv: ["codex", "resume", other])]),
+        ("the lone TUI in the thread's directory", [tui(10, argv: ["codex"], files: [])]),
+        ("a TUI that started when the thread was created",
+         [tui(10, start: CodexTerminals.creationTime(ofThread: thread)!, argv: ["codex"], files: [])]),
+        ("only TUIs that name another thread", [tui(10, argv: ["codex", "resume", other], files: [])]),
         ("no process at all", []),
     ] as [(String, [CodexTerminals.Proc])])
     func notExact(_ name: String, _ processes: [CodexTerminals.Proc]) {
         #expect(exact(processes) == .none, Comment(rawValue: name))
     }
 
+    @Test("a thread id that is not a UUID is never looked up")
+    func notAUUID() {
+        for id in ["", "x1", "019a-b", "../etc", thread + "0", "not-a-uuid-at-all-not-a-uuid-at-all!"] {
+            #expect(exact([tui(10, argv: ["codex", "resume", id])], id: id) == .none, Comment(rawValue: id))
+        }
+    }
+
     @Test("two TUIs that name the thread are many, and neither is chosen")
     func many() {
         #expect(exact([tui(10), tui(11, tty: "ttys006")]) == .many)
-        #expect(exact([tui(10), tui(11, tty: "ttys006", argv: ["codex"], files: [rollout(thread)])]) == .many)
+        #expect(exact([tui(10), tui(11, tty: "ttys006", argv: ["codex"])]) == .many)
     }
 
     @Test("one process listed twice is one TUI")
@@ -129,7 +151,7 @@ struct SessionStopExactTUITests {
         #expect(exact([tui(10, files: [rollout(other)])]) == .none)
         #expect(exact([tui(10, files: [rollout(thread), rollout(other)])]) == .none)
         #expect(exact([tui(10, argv: ["codex"], files: [rollout(thread), rollout(other)])]) == .none)
-        #expect(exact([tui(10, files: ["/Users/me/.codex/sessions/rollout-2026-unnamed.jsonl"])]) == .none)
+        #expect(exact([tui(10, files: [rollout(thread), "/Users/me/.codex/sessions/rollout-2026-unnamed.jsonl"])]) == .none)
     }
 
     @Test("its own rollout and unrelated files do not count against it")
@@ -137,6 +159,15 @@ struct SessionStopExactTUITests {
         let p = tui(10, files: [rollout(thread), "/Users/me/.codex/log/codex.log", "/work/app/notes.jsonl",
                                 "/Users/me/.codex/sessions/rollout-x.txt"])
         #expect(exact([p]) == .one(p))
+    }
+
+    @Test("open files that could not be read in full refuse, even with a pin or argv naming the thread")
+    func unreadableFiles() {
+        let p = tui(10, files: [], readable: false)
+        #expect(exact([p]) == .unreadable)
+        #expect(exact([p], pin: p.identity) == .unreadable)
+        let quiet = tui(10, argv: ["codex"], files: [rollout(thread)], readable: false)
+        #expect(exact([quiet]) == .unreadable)
     }
 
     @Test("an unreadable table is unreadable, not empty")
@@ -147,69 +178,130 @@ struct SessionStopExactTUITests {
 
 @Suite("SessionStop Codex identity")
 struct SessionStopCodexIdentityTests {
-    private func resolved(_ r: StopRequest, _ processes: [CodexTerminals.Proc]?) -> StopResolution {
-        SessionStop.resolve(r, sources: sources(processes))
+    private func resolved(_ r: StopRequest, _ processes: [CodexTerminals.Proc]?, skew: TimeInterval = 0,
+                          ownPID: Int32 = 1) -> StopResolution {
+        SessionStop.resolve(r, sources: sources(processes, skew: skew), ownPID: ownPID)
     }
 
-    @Test("the one exact claimant is the target, with its own start time")
+    private func target(_ pid: Int32 = 10, started: Date = tuiStart, tty: String = "ttys005") -> StopResolution {
+        .target(StopTarget(pid: pid, started: started, comm: "codex", tty: tty))
+    }
+
+    @Test("an unbound row's exact claimant is the target, with the kernel's start time")
     func exact() {
-        let p = tui(10)
-        #expect(resolved(request(), [p]) == .target(StopTarget(pid: 10, started: tuiStart)))
+        #expect(resolved(request(), [tui(10)]) == target())
     }
 
-    @Test("a bound row agrees with the TUI's pid and terminal")
+    @Test("a pinned, unbound row's claimant must be the pin")
+    func pinned() {
+        let p = tui(10, files: [])
+        #expect(resolved(request(pin: p.identity), [p]) == target())
+        #expect(resolved(request(pin: .init(pid: 77, started: tuiStart)), [p]) == .refused(.unverified))
+    }
+
+    @Test("a bound row agrees with the TUI's pin, pid and terminal")
     func bound() {
         let p = tui(10)
         let r = request(pin: p.identity, tuiBound: true, pid: 10, tty: "ttys005")
-        #expect(resolved(r, [p]) == .target(StopTarget(pid: 10, started: tuiStart)))
+        #expect(resolved(r, [p]) == target())
+        #expect(resolved(request(pin: p.identity, tuiBound: true, pid: 10, tty: "/dev/ttys005"), [p]) == target())
+    }
+
+    @Test("a mismatched start time between the process list and the kernel never becomes an alreadyGone")
+    func precision() {
+        let p = tui(10)
+        // The list's start is the kernel's, rounded: 0.4 s apart is the same process, and the target
+        // carries the kernel's reading, so the later check compares like with like.
+        let kernelStart = tuiStart.addingTimeInterval(0.4)
+        #expect(resolved(request(), [p], skew: 0.4) == target(started: kernelStart))
+        let machine = StopMachine(running: StopTarget(pid: 10, started: kernelStart, comm: "codex", tty: "ttys005"))
+        let src = sources([p], skew: 0.4)
+        let log = machine.stop(request(), resolve: { SessionStop.resolve($0, sources: src) })
+        #expect(machine.signals == [10], "it was signalled, not treated as gone")
+        #expect(log.outcomes.isEmpty)
+        // A kernel that says another start altogether is another process.
+        #expect(resolved(request(), [p], skew: 30) == .refused(.unverified))
+        #expect(resolved(request(), [p], skew: -5) == .refused(.unverified))
     }
 
     @Test("refused, each alone", arguments: [
-        ("no TUI at all", [] as [CodexTerminals.Proc], request()),
+        ("no TUI at all", [] as [CodexTerminals.Proc]?, request()),
         ("the table could not be read", nil, request()),
         ("two claimants", [tui(10), tui(11, tty: "ttys006")], request()),
         ("a TUI named by argv that holds another thread's rollout", [tui(10, files: [rollout(other)])], request()),
+        ("a TUI that only names the thread, with no pin", [tui(10, files: [])], request()),
+        ("a TUI whose files could not be read", [tui(10, files: [], readable: false)], request()),
         ("a TUI that moved on", [tui(10)], request(hints: .init(movedOn: [tui(10).identity]))),
         ("a TUI that is another row's pin", [tui(10)], request(hints: .init(occupied: [tui(10).identity]))),
         ("a pin that is another process", [tui(10)], request(pin: .init(pid: 77, started: tuiStart))),
         ("a pin with the same pid and another start", [tui(10)],
          request(pin: .init(pid: 10, started: tuiStart.addingTimeInterval(-60)))),
-        ("a bound row on another terminal", [tui(10)], request(tuiBound: true, pid: 10, tty: "ttys009")),
-        ("a bound row with no terminal", [tui(10)], request(tuiBound: true, pid: 10, tty: nil)),
-        ("a bound row with another pid", [tui(10)], request(tuiBound: true, pid: 11, tty: "ttys005")),
+        ("a bound row with no pin", [tui(10)], request(tuiBound: true, pid: 10, tty: "ttys005")),
+        ("a bound row on another terminal", [tui(10)],
+         request(pin: tui(10).identity, tuiBound: true, pid: 10, tty: "ttys009")),
+        ("a bound row with no terminal", [tui(10)], request(pin: tui(10).identity, tuiBound: true, pid: 10, tty: nil)),
+        ("a bound row with another pid", [tui(10)],
+         request(pin: tui(10).identity, tuiBound: true, pid: 11, tty: "ttys005")),
+        ("a bound row with no pid", [tui(10)], request(pin: tui(10).identity, tuiBound: true, pid: 0, tty: "ttys005")),
         ("a request with no thread", [tui(10)], request(thread: nil)),
         ("a request with an empty thread", [tui(10)], request(thread: "")),
+        ("a request whose thread is not a UUID", [tui(10, argv: ["codex", "resume", "x1"])], request(thread: "x1")),
         ("the app-server naming the thread", [tui(10, argv: ["codex", "app-server", thread])], request()),
         ("the daemon naming the thread", [tui(10, argv: ["codex", "daemon", thread])], request()),
         ("a --listen process naming the thread", [tui(10, argv: ["codex", "--listen", "x", thread])], request()),
-        ("a lone TUI in the directory", [tui(10, argv: ["codex"])], request()),
+        ("codex exec resuming the thread", [tui(10, argv: ["codex", "exec", "resume", thread])], request()),
+        ("a lone TUI in the directory", [tui(10, argv: ["codex"], files: [])], request()),
         ("a TUI that started when the thread was created",
-         [tui(10, start: CodexTerminals.creationTime(ofThread: thread)!, argv: ["codex"])], request()),
+         [tui(10, start: CodexTerminals.creationTime(ofThread: thread)!, argv: ["codex"], files: [])], request()),
+        ("a TUI with pid 1", [tui(1)], request()),
     ] as [(String, [CodexTerminals.Proc]?, StopRequest)])
     func refused(_ name: String, _ processes: [CodexTerminals.Proc]?, _ r: StopRequest) {
-        #expect(resolved(r, processes) == .refused(.unverified), Comment(rawValue: name))
+        #expect(resolved(r, processes, ownPID: 999) == .refused(.unverified), Comment(rawValue: name))
+    }
+
+    @Test("Bellhop's own process is never a target")
+    func ownProcess() {
+        #expect(resolved(request(), [tui(10)], ownPID: 10) == .refused(.unverified))
+        #expect(resolved(request(), [tui(10)], ownPID: 11) == target())
+    }
+
+    @Test("the kernel must agree with the process list: a pid it does not know, another program or another terminal")
+    func kernelAgrees() {
+        let p = tui(10)
+        #expect(resolved(request(), [p]) == target())
+        let gone = SessionStop.resolve(request(), sources: sources([p], kernel: false))
+        #expect(gone == .refused(.unverified))
+        let swapped = StopSources(process: { ProcessFacts(pid: $0, comm: "zsh", started: tuiStart, tty: "ttys005", argv: ["-zsh"]) },
+                                  codex: codexProcessFixture([p]))
+        #expect(SessionStop.resolve(request(), sources: swapped) == .refused(.unverified))
+        let elsewhere = StopSources(process: { ProcessFacts(pid: $0, comm: "codex", started: tuiStart, tty: "ttys009", argv: p.argv) },
+                                    codex: codexProcessFixture([p]))
+        #expect(SessionStop.resolve(request(), sources: elsewhere) == .refused(.unverified))
+        let hidden = StopSources(process: { ProcessFacts(pid: $0, comm: "codex", started: tuiStart, tty: "ttys005", argv: nil) },
+                                 codex: codexProcessFixture([p]))
+        #expect(SessionStop.resolve(request(), sources: hidden) == .refused(.unverified))
     }
 
     @Test("the terminal is compared only for a bound row")
     func terminalOnlyWhenBound() {
-        let p = tui(10)
-        #expect(resolved(request(tuiBound: false, pid: 0, tty: "ttys009"), [p]) == .target(StopTarget(pid: 10, started: tuiStart)))
+        #expect(resolved(request(tuiBound: false, pid: 0, tty: "ttys009"), [tui(10)]) == target())
     }
 
     @Test("the daemon beside the real TUI never becomes the target")
     func daemonBesideTheTUI() {
         let daemon = tui(5, tty: "", argv: ["codex", "app-server", "--listen", "stdio://", thread])
         let real = tui(10)
-        #expect(resolved(request(), [daemon, real]) == .target(StopTarget(pid: 10, started: tuiStart)))
+        #expect(resolved(request(), [daemon, real]) == target())
         #expect(resolved(request(), [daemon]) == .refused(.unverified))
     }
 
-    @Test("a Claude request never reads the Codex table, and a Codex request never reads one pid")
+    @Test("a Claude request never reads the Codex table, and a Codex request never reads one pid unasked")
     func agentsAreSeparate() {
         var asked: [Int32] = []
         let src = StopSources(process: { asked.append($0); return nil }, codex: codexProcessFixture([tui(10)]))
-        #expect(SessionStop.resolve(request(), sources: src) == .target(StopTarget(pid: 10, started: tuiStart)))
-        #expect(asked.isEmpty)
+        #expect(SessionStop.resolve(request(), sources: src) == .refused(.unverified), "the kernel knows no such pid")
+        #expect(asked == [10])
+        asked = []
         #expect(SessionStop.resolve(claudeRequest(), sources: src) == .refused(.unverified))
         #expect(asked == [4242])
     }
@@ -220,13 +312,14 @@ struct SessionStopCodexEndToEndTests {
     private func run(_ r: StopRequest, _ processes: [CodexTerminals.Proc]?, running: StopTarget?) -> (StopMachine, OutcomeLog) {
         let machine = StopMachine(running: running)
         let src = sources(processes)
-        return (machine, machine.stop(r, resolve: { SessionStop.resolve($0, sources: src) }))
+        return (machine, machine.stop(r, resolve: { SessionStop.resolve($0, sources: src, ownPID: 1) }))
     }
+
+    private let running = StopTarget(pid: 10, started: tuiStart, comm: "codex", tty: "ttys005")
 
     @Test("an exact claimant is signalled once and its exit is waited for")
     func signalled() {
-        let p = tui(10)
-        let (machine, log) = run(request(), [p], running: StopTarget(pid: 10, started: tuiStart))
+        let (machine, log) = run(request(), [tui(10)], running: running)
         #expect(machine.signals == [10])
         #expect(log.outcomes.isEmpty)
         machine.running = nil
@@ -240,11 +333,12 @@ struct SessionStopCodexEndToEndTests {
         ("an unreadable table", nil),
         ("two claimants", [tui(10), tui(11, tty: "ttys006")]),
         ("another thread's rollout", [tui(10, files: [rollout(other)])]),
+        ("argv alone", [tui(10, files: [])]),
         ("the daemon", [tui(10, tty: "", argv: ["codex", "daemon", thread])]),
         ("the app-server", [tui(10, argv: ["codex", "app-server", "--listen", "stdio://", thread])]),
     ] as [(String, [CodexTerminals.Proc]?)])
     func refusals(_ name: String, _ processes: [CodexTerminals.Proc]?) {
-        let (machine, log) = run(request(), processes, running: StopTarget(pid: 10, started: tuiStart))
+        let (machine, log) = run(request(), processes, running: running)
         #expect(log.only == .refused(.unverified), Comment(rawValue: name))
         #expect(machine.signals.isEmpty)
         #expect(machine.calls == ["resolve"])
@@ -254,7 +348,7 @@ struct SessionStopCodexEndToEndTests {
     func hinted() {
         let p = tui(10)
         for hints in [CodexTerminals.JumpHints(movedOn: [p.identity]), CodexTerminals.JumpHints(occupied: [p.identity])] {
-            let (machine, log) = run(request(hints: hints), [p], running: StopTarget(pid: 10, started: tuiStart))
+            let (machine, log) = run(request(hints: hints), [p], running: running)
             #expect(log.only == .refused(.unverified))
             #expect(machine.signals.isEmpty)
         }
@@ -262,9 +356,9 @@ struct SessionStopCodexEndToEndTests {
 
     @Test("the session turning busy after the table read stops it before the signal")
     func changedAfterResolve() {
-        let machine = StopMachine(running: StopTarget(pid: 10, started: tuiStart))
+        let machine = StopMachine(running: running)
         let src = sources([tui(10)])
-        let log = machine.stop(request(), recheck: { false }, resolve: { SessionStop.resolve($0, sources: src) })
+        let log = machine.stop(request(), recheck: { _ in false }, resolve: { SessionStop.resolve($0, sources: src, ownPID: 1) })
         #expect(log.only == .refused(.changed))
         #expect(machine.signals.isEmpty)
     }

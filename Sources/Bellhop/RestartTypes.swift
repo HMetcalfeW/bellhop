@@ -81,6 +81,10 @@ struct StopRequest: Equatable, Sendable {
 struct StopTarget: Equatable, Sendable {
     var pid: Int32
     var started: Date
+    /// The command name and terminal the identity check read from the kernel. When set, the process
+    /// must still show both just before the signal and while it is waited for.
+    var comm = ""
+    var tty = ""
 }
 
 /// What `SessionStopIO.resolve` found.
@@ -125,7 +129,7 @@ enum RestartFailure: Equatable, Sendable {
     case unverified
     case changed
     case denied
-    /// Still running at the deadline; nothing else was done.
+    /// Asked to stop and still running at the deadline; nothing more was sent. It may yet exit.
     case didNotExit
     /// The process was stopped but Terminal did not open the session again.
     case resume(JumpIssue)
@@ -164,9 +168,10 @@ struct SessionStopIO {
     /// Reads the process table once, off the main thread, and names the one process that is
     /// provably the request's, or refuses. It signals nothing and holds no state between calls.
     var resolve: @Sendable (StopRequest) -> StopResolution
-    /// Sends one termination request to one pid. It takes no signal number on purpose: no other
-    /// signal can be expressed through this seam. Returns at once; it does not wait for the exit.
-    var signalTerm: @Sendable (Int32) -> SignalResult
+    /// Sends one termination request to the verified target, after one last look at it. It takes no
+    /// signal number on purpose: no other signal can be expressed through this seam. Returns at once;
+    /// it does not wait for the exit.
+    var signalTerm: @Sendable (StopTarget) -> SignalResult
     /// Whether the target is still running: the same pid and the same start time. A reused pid, or
     /// no process, is false. Reads the kernel, so it is cheap and safe on the main thread.
     var isSame: @Sendable (StopTarget) -> Bool

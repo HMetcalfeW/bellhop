@@ -21,6 +21,9 @@ enum CodexTerminals {
         var cwd: String
         /// Paths of the files the process has open; only a rollout's name is ever looked at.
         var openFiles: [String] = []
+        /// False when the list of open files could not be read in full, so an empty `openFiles` says
+        /// nothing about which rollout the process holds.
+        var openFilesReadable = true
         /// False when the process is in the table but its argv could not be read, so it cannot
         /// be matched to a thread. It still exists, and a pinned TUI that is one never counts as gone.
         var describable = true
@@ -155,17 +158,25 @@ enum CodexTerminals {
     }
 
     /// The one TUI that provably holds a thread, for deciding which process to stop. Stricter than a
-    /// jump, which may guess by directory and start time: only argv naming the thread, or its
-    /// rollout file held open, counts. A claimant the store knows has moved on (`/new` or `/resume`
-    /// kept the old id in its argv) or belongs to another row, and one that holds another thread's
-    /// rollout, is not this thread's. The daemon and app-server are never TUIs (`isTUI`).
-    static func exactTUI(threadID: String, hints: JumpHints = JumpHints(), sources: Sources = .live) -> ExactTUI {
-        guard let processes = sources.processes() else { return .unreadable }
+    /// jump, which may guess by directory and start time. It needs all of: exactly one TUI whose argv
+    /// names the thread or that holds its rollout open; no word from the store that the TUI moved on
+    /// (`/new` or `/resume` keeps the old id in argv) or belongs to another row; open files that were
+    /// read in full and name no other thread's rollout; and positive proof that it holds THIS thread:
+    /// its rollout open, or the store's pin on exactly this process. An argv that merely names the
+    /// thread proves nothing, because a TUI keeps the id it started with after it moves on. The daemon
+    /// and app-server are never TUIs (`isTUI`).
+    static func exactTUI(threadID: String, hints: JumpHints = JumpHints(), pin: Identity? = nil,
+                         sources: Sources = .live) -> ExactTUI {
         let id = threadID.lowercased()
+        guard isUUID(id) else { return .none }
+        guard let processes = sources.processes() else { return .unreadable }
         let claimants = exactClaimants(id, in: distinctTUIs(in: processes))
         if claimants.count > 1 { return .many }
         guard let tui = claimants.first, !hints.movedOn.contains(tui.identity),
-              !hints.occupied.contains(tui.identity), !holdsOtherRollout(tui, thread: id) else { return .none }
+              !hints.occupied.contains(tui.identity) else { return .none }
+        guard tui.openFilesReadable else { return .unreadable }
+        guard !holdsOtherRollout(tui, thread: id), holdsRollout(tui, thread: id) || pin == tui.identity
+        else { return .none }
         return .one(tui)
     }
 
@@ -514,8 +525,9 @@ enum CodexTerminals {
             guard let tty = ttyName(info), let argv = ProcessTree.arguments(of: pid) else {
                 return Proc(pid: pid, tty: "", started: started, argv: [], cwd: "", describable: false)
             }
+            let files = ProcessTree.checkedOpenFilePaths(of: pid)
             return Proc(pid: pid, tty: tty, started: started, argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
-                        openFiles: ProcessTree.openFilePaths(of: pid))
+                        openFiles: files ?? ProcessTree.openFilePaths(of: pid), openFilesReadable: files != nil)
         }
     }
 

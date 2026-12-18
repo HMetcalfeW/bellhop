@@ -82,15 +82,23 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Bellhop stops a session's process only on an explicit click, and only an idle one.** After a
   settings write, the Agents page's Restart may send SIGTERM, once, to the one process of a Claude Code
   session or of a Codex TUI, wait for it to exit, then resume the session in a new Terminal window.
-  It never sends SIGKILL, SIGINT or SIGHUP, never signals a process group, never touches a Codex
-  app-server or daemon, and never signals a process it has not just verified: the same pid and start
-  time as the session's record, the agent's own program, the session's terminal, and for Codex a TUI
-  that provably holds that thread and no other. It refuses unless the session is idle (not working, not
-  waiting on an approval or a question, no subagents or background commands) when clicked and again
-  just before the signal. A click or an accessibility press confirms it, never a key, and nothing
-  restarts on its own. A process that does not exit is reported and left alone. The signal is sent in
-  `SessionStop.swift` only, and `scripts/check-banned.sh` fails on any other signal there. Tests use the
-  fake `SessionStopIO` and never signal a real process.
+  Stopping a session never sends SIGKILL, SIGINT or SIGHUP, never signals a process group, never
+  escalates and never touches a Codex app-server or daemon. (Bellhop's own child processes, such as the
+  Smart Titles command, are stopped by older, pinned code that does escalate; that is not this rule.)
+  A process is signalled only after it is verified, and the proof differs by agent. Claude: the pid and
+  start time the hook recorded, the agent's own interactive program (not a helper or print run), and the
+  session's terminal. Codex: a TUI that is the exact claimant of the thread (its rollout open, or the
+  store's pin on it), that is not another row's, has moved on, or holds another thread's rollout, and is
+  the row's pin when the row has one and its pid and terminal when the row is bound to its TUI. Pid 0, 1,
+  a negative pid and Bellhop itself are never signalled, the process is looked at again just before the
+  signal, and the store is asked once more, in the same turn, whether it is still the session's. It
+  refuses unless the session is idle (not working, not waiting on an approval or a question, no
+  subagents or background commands) when clicked and again just before the signal. A click or an
+  accessibility press confirms it, never a key, and nothing restarts on its own. A process that does not
+  exit is reported and left alone. The signal is sent in `SessionStop.swift` only. `scripts/check-banned.sh`
+  is a tripwire, not a proof: across `Sources/` it fails on any new signalling spelling it recognises
+  (the pinned existing uses aside), and in `SessionStop.swift` on anything but the one pinned call and
+  its guard. Tests use the fake `SessionStopIO` and never signal a real process.
 - **The Agents page writes harness settings only at the user's click.** It may change the settings
   that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
   `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of

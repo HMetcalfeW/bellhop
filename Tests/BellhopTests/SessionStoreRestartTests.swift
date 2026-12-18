@@ -73,6 +73,48 @@ struct SessionStoreRestartClaudeTests {
         #expect(context.recordedStart == Date(timeIntervalSince1970: 1_700_005_000))
     }
 
+    @Test("a start the hook sent that is not a real time is not a start", arguments: [0.0, -5, Double.nan, .infinity, -.infinity])
+    func invalidStart(_ start: Double) throws {
+        let st = store()
+        st.ingest(claudeEvent(started: start))
+        let context = try #require(st.restartContext(for: "c1"))
+        #expect(context.pid == 4242)
+        #expect(context.recordedStart == nil)
+    }
+
+    @Test("two Claude rows that record one process are neither verifiable")
+    func sharedProcess() throws {
+        let st = store()
+        st.ingest(claudeEvent("c1", ts: 1))
+        #expect(try #require(st.restartContext(for: "c1")).recordedStart != nil)
+        // A second session id in the same process whose older row was not dropped by a session start.
+        st.ingest(claudeEvent("c2", ts: 2))
+        #expect(try #require(st.restartContext(for: "c1")).recordedStart == nil)
+        #expect(try #require(st.restartContext(for: "c2")).recordedStart == nil)
+        st.remove("c2")
+        #expect(try #require(st.restartContext(for: "c1")).recordedStart != nil, "alone again")
+    }
+
+    @Test("a session start in the same process drops the older row, so the newer one stays verifiable")
+    func sessionStartDropsTheOlderRow() throws {
+        let st = store()
+        st.ingest(claudeEvent("c1", ts: 1))
+        var start = agentEnvelope("SessionStart", session: "c2", ts: 2, pid: 4242, tty: "ttys005", cwd: "/work/app")
+        start["pid_started"] = 1_700_000_000.25
+        st.ingest(start)
+        #expect(st.restartContext(for: "c1") == nil)
+        #expect(try #require(st.restartContext(for: "c2")).recordedStart != nil)
+    }
+
+    @Test("rows in different processes do not affect each other")
+    func separateProcesses() throws {
+        let st = store()
+        st.ingest(claudeEvent("c1", ts: 1, pid: 4242))
+        st.ingest(claudeEvent("c2", ts: 2, pid: 5151))
+        #expect(try #require(st.restartContext(for: "c1")).recordedStart != nil)
+        #expect(try #require(st.restartContext(for: "c2")).recordedStart != nil)
+    }
+
     @Test("an id the store does not know has no context, and a removed row loses it")
     func unknown() {
         let st = store()

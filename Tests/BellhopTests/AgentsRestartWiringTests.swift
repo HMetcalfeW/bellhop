@@ -14,7 +14,7 @@ import Testing
 
     /// What the controller was asked to do, and the answers the test gives.
     private final class Fakes {
-        var stops: [(request: StopRequest, recheck: () -> Bool, done: (StopOutcome) -> Void)] = []
+        var stops: [(request: StopRequest, recheck: (StopTarget) -> Bool, done: (StopOutcome) -> Void)] = []
         var resumes: [(entry: HistoryEntry, done: (JumpIssue?) -> Void)] = []
         var automation: OSStatus = noErr
         var probes = 0
@@ -32,8 +32,8 @@ import Testing
 
         /// What a click on the laid-out target does, through the click policy and the controller's guard.
         @discardableResult
-        func guardedClick(_ action: AgentsAction) throws -> ClickAction {
-            rig.settle { rig.rect(.agents(action)) != nil }
+        func guardedClick(_ action: AgentsAction) async throws -> ClickAction {
+            try await rig.settle { rig.rect(.agents(action)) != nil }
             let rect = try #require(rig.rect(.agents(action)), "\(action) is not laid out")
             let target = rig.c.hit(CGPoint(x: rect.midX, y: rect.midY))
             let decision = InteractionPolicy.click(ClickInput(
@@ -102,40 +102,40 @@ import Testing
                         String(decoding: (try? JSONEncoder().encode(result)) ?? Data(), as: UTF8.self))
     }
 
-    private func home(_ s: Setup) {
+    private func home(_ s: Setup) async throws {
         s.rig.c.perform(.settings(.back))
-        s.rig.settle { s.rig.c.settingsModel?.route == .agents(.home) }
+        try await s.rig.settle { s.rig.c.settingsModel?.route == .agents(.home) }
     }
 
-    private func savedAndAtHome(sessions: [(String, String)] = [("c1", "Fix login redirect")]) throws -> Setup {
+    private func savedAndAtHome(sessions: [(String, String)] = [("c1", "Fix login redirect")]) async throws -> Setup {
         let s = setup(sessions: sessions)
         try write(s)
-        home(s)
+        try await home(s)
         return s
     }
 
     // MARK: a write reaches the tracker
 
     @Test("a saved write lists the open session, once, and the choice page says so before Back")
-    func aSavedWriteReachesTheTracker() throws {
+    func aSavedWriteReachesTheTracker() async throws {
         let s = setup()
         #expect(s.agents.restartLines.isEmpty, "nothing was written yet")
         try write(s)
         #expect(s.restart.tracker.changes.count == 1, "didWrite ran once for the one result")
         #expect(s.agents.restartNotice == "1 open session may still use the old Model. Restart it from the Agents page.")
-        home(s)
+        try await home(s)
         #expect(s.agents.restartLines.map(\.id) == ["c1"])
         #expect(s.agents.restartLines.first?.state == "Idle")
         #expect(s.untouched, "listing a session stopped and resumed nothing")
     }
 
     @Test("a write that fails records nothing and the page shows no list or line", arguments: ["conflict", "refused"])
-    func aFailedWriteRecordsNothing(status: String) throws {
+    func aFailedWriteRecordsNothing(status: String) async throws {
         let s = setup()
         try write(s, status: status)
         #expect(s.restart.tracker.changes.isEmpty)
         #expect(s.agents.restartNotice == nil)
-        home(s)
+        try await home(s)
         #expect(s.agents.restartLines.isEmpty)
     }
 
@@ -148,20 +148,20 @@ import Testing
     }
 
     @Test("a session that started after the write is not stale, and a restart clears it")
-    func aSessionStartedAfterTheWriteIsNotListed() throws {
+    func aSessionStartedAfterTheWriteIsNotListed() async throws {
         let s = setup()
         try write(s)
         // A process that began a moment ago read the new file.
         ingest(s.rig, "fresh", title: "Fresh one", started: Date().timeIntervalSince1970 + 30, slot: 1)
-        home(s)
+        try await home(s)
         #expect(s.agents.restartLines.map(\.id) == ["c1"])
     }
 
     // MARK: click only
 
     @Test("no key reaches Restart: the arrows pass over it, and Return and Space on it do nothing")
-    func keysDoNotRestart() throws {
-        let s = try savedAndAtHome()
+    func keysDoNotRestart() async throws {
+        let s = try await savedAndAtHome()
         let target = IslandTarget.settings(.agents(.restart("c1")))
         #expect(!s.rig.c.keyRows().contains(target))
         for _ in 0..<40 {
@@ -176,16 +176,17 @@ import Testing
     }
 
     @Test("a click on Restart asks, an early click on the question's Restart is dropped, a later one stops it once")
-    func theGuardDropsAnEarlyConfirm() throws {
-        let s = try savedAndAtHome()
+    func theGuardDropsAnEarlyConfirm() async throws {
+        let s = try await savedAndAtHome()
         s.pastTheGuard()
-        try s.guardedClick(.restart("c1"))
+        try await s.guardedClick(.restart("c1"))
         #expect(s.restart.confirmingID == "c1")
         #expect(s.untouched, "the first click only asked")
-        #expect(try s.guardedClick(.confirmRestart) == .none, "a click aimed at what was there before is dropped")
+        let early = try await s.guardedClick(.confirmRestart)
+        #expect(early == .none, "a click aimed at what was there before is dropped")
         #expect(s.untouched)
         s.pastTheGuard()
-        try s.guardedClick(.confirmRestart)
+        try await s.guardedClick(.confirmRestart)
         #expect(s.fakes.probes == 1, "the preflight ran first")
         let stop = try #require(s.fakes.stops.first)
         #expect(s.fakes.stops.count == 1)
@@ -195,8 +196,8 @@ import Testing
     }
 
     @Test("an accessibility press on the question's Restart stops the session even inside the guard window")
-    func anAccessibilityPressConfirms() throws {
-        let s = try savedAndAtHome()
+    func anAccessibilityPressConfirms() async throws {
+        let s = try await savedAndAtHome()
         s.perform(.restart("c1"))
         s.perform(.confirmRestart)
         #expect(s.fakes.stops.count == 1)
@@ -204,8 +205,8 @@ import Testing
     }
 
     @Test("the question's age counts from the click that opened it")
-    func theQuestionsAge() throws {
-        let s = try savedAndAtHome()
+    func theQuestionsAge() async throws {
+        let s = try await savedAndAtHome()
         let confirm = IslandTarget.settings(.agents(.confirmRestart))
         s.clock.value = 5000
         s.perform(.restart("c1"))
@@ -220,8 +221,8 @@ import Testing
     // MARK: the live seams
 
     @Test("the preflight goes through the controller's probe: a denied Automation stops nothing")
-    func preflightRefusesBeforeAnyStop() throws {
-        let s = try savedAndAtHome()
+    func preflightRefusesBeforeAnyStop() async throws {
+        let s = try await savedAndAtHome()
         s.fakes.automation = OSStatus(SessionStop.automationDeniedStatus)
         s.perform(.restart("c1"))
         s.perform(.confirmRestart)
@@ -233,20 +234,21 @@ import Testing
     }
 
     @Test("the stop's recheck reads the store: idle at the click, not once the session starts working")
-    func recheckReadsTheStore() throws {
-        let s = try savedAndAtHome()
+    func recheckReadsTheStore() async throws {
+        let s = try await savedAndAtHome()
         s.perform(.restart("c1"))
         s.perform(.confirmRestart)
         let stop = try #require(s.fakes.stops.first)
-        #expect(stop.recheck())
+        let target = StopTarget(pid: 4242, started: Date(timeIntervalSince1970: 1_700_000_000.5), comm: "claude", tty: "ttys005")
+        #expect(stop.recheck(target))
         s.rig.c.store.ingest(agentEnvelope("UserPromptSubmit", session: "c1", ts: 500, pid: 4242, tty: "ttys005",
                                            cwd: "/work/app"))
-        #expect(!stop.recheck(), "it started working again")
+        #expect(!stop.recheck(target), "it started working again")
     }
 
     @Test("after the stop the resume is the controller's, the island stays open and the row stays")
-    func resumeKeepsTheIslandAndTheRow() throws {
-        let s = try savedAndAtHome()
+    func resumeKeepsTheIslandAndTheRow() async throws {
+        let s = try await savedAndAtHome()
         s.perform(.restart("c1"))
         s.perform(.confirmRestart)
         s.fakes.stops[0].done(.exited)
@@ -269,8 +271,8 @@ import Testing
     }
 
     @Test("only one restart runs at a time through the controller")
-    func oneAtATime() throws {
-        let s = try savedAndAtHome(sessions: [("c1", "Fix login redirect"), ("c2", "Refactor the parser")])
+    func oneAtATime() async throws {
+        let s = try await savedAndAtHome(sessions: [("c1", "Fix login redirect"), ("c2", "Refactor the parser")])
         #expect(s.agents.restartLines.count == 2)
         s.perform(.restart("c1"))
         s.perform(.confirmRestart)
@@ -283,8 +285,8 @@ import Testing
     // MARK: leaving the page or the island
 
     @Test("Back, another tab and a collapse keep a restart that is running and its outcome")
-    func navigationKeepsTheRestart() throws {
-        let s = try savedAndAtHome()
+    func navigationKeepsTheRestart() async throws {
+        let s = try await savedAndAtHome()
         s.perform(.restart("c1"))
         s.perform(.confirmRestart)
         s.perform(.tab(.codex))
@@ -296,12 +298,12 @@ import Testing
         #expect(s.restart.progress(for: "c1") == .stopping, "the island closing is not the restart ending")
         s.fakes.stops[0].done(.didNotExit)
         s.rig.c.perform(.settings(.openPage(.agents)))
-        #expect(s.agents.restartLines.first?.state == "Didn't stop. It is still running; nothing else was done.")
+        #expect(s.agents.restartLines.first?.state == "Asked it to stop, but it is still running. Nothing more was sent.")
     }
 
     @Test("a question that was only asked closes when the island closes")
-    func anAskedQuestionDoesNotSurviveACollapse() throws {
-        let s = try savedAndAtHome()
+    func anAskedQuestionDoesNotSurviveACollapse() async throws {
+        let s = try await savedAndAtHome()
         s.perform(.restart("c1"))
         #expect(s.restart.confirmingID == "c1")
         s.rig.c.set(.collapsed)
