@@ -260,6 +260,10 @@ SIGNAL_PINS=(
   $'Sources/BellhopHook/CodexRPC.swift\tprocess.terminate()'
   $'Sources/BellhopHook/CodexModels.swift\tkill(process.processIdentifier, SIGKILL)'
   $'Sources/BellhopHook/CodexModels.swift\tprocess.terminate()'
+  # A DispatchSource suspend (it holds a socket reader still), not a process: one pin per call.
+  $'Sources/Bellhop/EventServer.swift\tsrc.suspend()'
+  $'Sources/Bellhop/EventServer.swift\tsrc.suspend()'
+  $'Sources/Bellhop/EventServer.swift\tsrc.suspend()'
 )
 # Blocks of consecutive lines (trimmed) that SessionStop.swift must hold, each exactly once. A blank
 # line separates blocks.

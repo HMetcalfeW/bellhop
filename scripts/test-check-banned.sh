@@ -149,6 +149,9 @@ HOOK_RPC_PINS="if process.isRunning { ${K}(process.processIdentifier, SIGKILL) }
         process.terminate()"
 HOOK_MODELS_PINS="${K}(process.processIdentifier, SIGKILL)
         process.terminate()"
+EVENT_PINS="src.suspend()
+        src.suspend()
+        src.suspend()"
 seed_signals() {
   local dir="$1"
   mkdir -p "$dir/Sources/Bellhop" "$dir/Sources/BellhopHook"
@@ -162,6 +165,7 @@ seed_signals() {
   printf '%s\n' "$PIN_SIGNALTERM" > "$dir/Sources/Bellhop/RestartTypes.swift"
   printf '%s\n' "$HOOK_RPC_PINS" > "$dir/Sources/BellhopHook/CodexRPC.swift"
   printf '%s\n' "$HOOK_MODELS_PINS" > "$dir/Sources/BellhopHook/CodexModels.swift"
+  printf '%s\n' "$EVENT_PINS" > "$dir/Sources/Bellhop/EventServer.swift"
 }
 
 # fresh_repo <name>: an empty git work tree with a clean baseline file set.
@@ -709,6 +713,16 @@ expect fail "a stale pin fails: the file is there and its pinned line is gone" "
 expect fail "a stale pin fails: the pinned file is gone" "$(no_file "$(fresh_repo p24)" Sources/Bellhop/SessionStore.swift)"
 expect fail "a stale pin fails: one of a file's two pinned lines is gone" "$(fresh_repo p24b)" Sources/Bellhop/Run.swift "process.terminate()"
 expect fail "a stale pin fails: the RestartTypes pin is gone" "$(fresh_repo p24c)" Sources/Bellhop/RestartTypes.swift "struct X {}"
+expect pass "a DispatchSource suspend on each pinned line of EventServer passes" "$(fresh_repo p29)" Sources/Bellhop/EventServer.swift "$EVENT_PINS
+let ok = 1"
+expect fail "a fourth suspend in EventServer fails (the pins are one per call)" "$(fresh_repo p30)" Sources/Bellhop/EventServer.swift "$EVENT_PINS
+src.suspend()"
+expect fail "a suspend on a process in EventServer fails" "$(fresh_repo p31)" Sources/Bellhop/EventServer.swift "$EVENT_PINS
+child.suspend()"
+expect fail "the pinned suspend text in another file fails" "$(fresh_repo p32)" Sources/Bellhop/Other.swift "src.suspend()"
+expect fail "a stale pin fails: one of EventServer's three pinned lines is gone" "$(fresh_repo p33)" Sources/Bellhop/EventServer.swift "src.suspend()
+src.suspend()"
+expect fail "a stale pin fails: EventServer's pinned file is gone" "$(no_file "$(fresh_repo p34)" Sources/Bellhop/EventServer.swift)"
 # Built by hand, like the lower-case sources/ case above: fresh_repo's Sources/ would fold the case.
 repo_d10="$TMP/p25"
 mkdir -p "$repo_d10/sources/Bellhop"
