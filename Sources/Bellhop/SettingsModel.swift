@@ -893,11 +893,13 @@ extension SettingsModel {
     }
 
     /// The switch is saved at once, so the island stops or starts offering with the click; the
-    /// controller then runs the hook entry's change and reports back through `updateSystem`.
+    /// controller then runs the hook entry's change and reports back through `updateSystem`. Off
+    /// while a hooks command runs is only saved: the row shows no change of its own, because the
+    /// entry is brought in line when that command ends.
     private func startApproval(_ agent: HookAgent, on: Bool) {
         guard !system.localApproval.busy(agent) else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
-        system.localApproval.running.insert(agent)
+        if on || system.command(for: agent) == nil { system.localApproval.running.insert(agent) }
         system.localApproval.failed.remove(agent)
         system.localApproval.untrusted.remove(agent)
         effect(.setLocalApproval(agent, on))

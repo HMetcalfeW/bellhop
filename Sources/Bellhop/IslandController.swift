@@ -1900,8 +1900,11 @@ final class IslandController: NSObject {
     }
 
     /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
+    /// While a hooks command rewrites the same file only the save happens: the entry is synced when
+    /// that command ends, and by then it reads the saved switch.
     private func setLocalApproval(_ agent: HookAgent, _ on: Bool) {
         localApproval.set(on, agent)
+        guard sharedHooks.running[agent] == nil else { return }
         syncApproval(agent, shows: true)
     }
 

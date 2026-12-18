@@ -1131,6 +1131,46 @@ import Testing
         #expect(r.row(.claude).status == "Waiting for Claude Code hooks…" && !r.row(.claude).switchEnabled)
     }
 
+    @Test func offWhileAHooksCommandRunsIsSavedAtOnceAndTheEntryFollowsWhenTheCommandEnds() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.turnOn(.claude)
+        r.fake.finish(.installed)
+        r.c.perform(.settings(.toggleHook(.claude)))
+        r.c.perform(.settings(.confirmHookOff(.claude)))
+        #expect(r.rig.runs.value.last == "uninstall")
+        let before = r.fake.calls.count
+
+        r.c.perform(.settings(.toggleApproval(.claude)))
+        #expect(!r.saved(.claude), "saved off while the hooks command is still running")
+        #expect(!r.model.systemState.localApproval.on.contains(.claude))
+        #expect(r.fake.calls.count == before, "the entry is not changed beside the hooks command")
+        #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing.isEmpty)
+
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+        #expect(r.fake.calls.count == before + 1, "one change of the entry once the command is done")
+        #expect(r.fake.savedWhenCalled.last == false, "and it reads the switch as saved off")
+        r.fake.finish(.removed)
+        #expect(!r.saved(.claude) && r.model.systemState.localApproval.failed.isEmpty)
+    }
+
+    @Test(arguments: [ApprovalSyncResult.installed, .untrusted, .removed, .skipped])
+    func aCompletionThatArrivesAfterOffNeverWritesTheSwitchBackOn(result: ApprovalSyncResult) {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.turnOn(.claude)
+        r.fake.finish(.installed)
+        r.c.perform(.settings(.toggleHook(.claude)))
+        r.c.perform(.settings(.confirmHookOff(.claude)))
+        r.c.perform(.settings(.toggleApproval(.claude)))
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+        r.fake.finish(result)
+        #expect(!r.saved(.claude) && !r.model.systemState.localApproval.on.contains(.claude))
+        #expect(r.model.systemState.localApproval.untrusted.isEmpty, "an off switch has nothing to repair")
+    }
+
     @Test func aKeyAimedAtADimmedRowDoesNothing() {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }

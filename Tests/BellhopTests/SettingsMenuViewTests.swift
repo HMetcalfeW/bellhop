@@ -385,6 +385,30 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.systemState.localApproval.on.contains(.codex))
     }
 
+    @Test func offWhileAHooksCommandRunsIsSavedAtOnceAndTheRowShowsNoChangeOfItsOwn() {
+        var state = SystemSettingsState.approval(on: [.claude, .codex])
+        state.running[.claude] = .removing
+        let (model, log) = hooksPage(state)
+        #expect(model.keyRows.contains(.toggleApproval(.claude)), "an on switch is still a key row")
+        model.perform(.toggleApproval(.claude))
+        #expect(log.approvalChanges == [.setLocalApproval(.claude, false)])
+        #expect(!model.systemState.localApproval.on.contains(.claude), "the island stops offering with the click")
+        #expect(model.systemState.localApproval.running.isEmpty, "no change of the entry is running")
+        let row = SystemRows.approvalRow(agent: .claude, model.systemState)
+        #expect(row.status == "Waiting for Claude Code hooks…" && !row.switchOn && !row.switchEnabled)
+    }
+
+    @Test func onWhileAHooksCommandRunsStillSavesNothing() {
+        var state = SystemSettingsState.approval()
+        state.running[.claude] = .removing
+        let (model, log) = hooksPage(state)
+        model.perform(.toggleApproval(.claude))
+        model.perform(.confirmApprovalOn(.claude))
+        model.perform(.repairApproval(.claude))
+        #expect(model.confirmingApprovalOn == nil && log.approvalChanges.isEmpty)
+        #expect(!model.keyRows.contains(.toggleApproval(.claude)))
+    }
+
     @Test func oneQuestionIsOpenAtATimeAcrossBothGroups() {
         let (model, _) = hooksPage()
         model.perform(.toggleHook(.claude))
@@ -459,14 +483,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test(arguments: [HookCommand.installing, .removing])
-    func whileAHooksCommandRunsTheApprovalSwitchIsNotATargetNorAKeyRowAndNothingStarts(command: HookCommand) {
-        var state = SystemSettingsState.approval(on: [.claude])
+    func whileAHooksCommandRunsAnOffApprovalSwitchIsNotATargetNorAKeyRowAndNothingStarts(command: HookCommand) {
+        var state = SystemSettingsState.approval()
         state.running[.claude] = command
         let (model, log) = hooksPage(state)
         model.perform(.toggleApproval(.claude))
         model.perform(.repairApproval(.claude))
         #expect(log.approvalChanges.isEmpty && model.confirmingApprovalOn == nil)
-        #expect(model.systemState.localApproval.on == [.claude], "the saved switch did not move")
+        #expect(model.systemState.localApproval.on.isEmpty, "the saved switch did not move")
         #expect(!model.keyRows.contains(.toggleApproval(.claude)) && model.keyRows.contains(.toggleApproval(.codex)))
     }
 
