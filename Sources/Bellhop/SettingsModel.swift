@@ -546,6 +546,7 @@ final class SettingsModel {
         player.stopPreview()
         smart.commitDrafts()
         smart.discardDrafts()
+        if smart.commandChooserToken != nil { opToken &+= 1 }
         textFocused = false
         dragging = false
         volumeDraft = nil
@@ -560,10 +561,12 @@ final class SettingsModel {
         isShown = false
     }
 
-    /// The command chooser came back, with its choice already handed to the service, or a cancel.
-    func commandChosen() {
-        guard choosingFile else { return }
+    private func commandChosen(_ url: URL?, token: Int) {
+        guard smart.commandChooserToken == token else { return }
+        smart.commandChooserToken = nil
         changeHolds { choosingFile = false }
+        guard opToken == token, isShown, route == .smart, let url else { return }
+        smart.controls.setCommand(url)
     }
 
     /// The file chooser came back. Nil is a cancel: nothing else changes.
@@ -954,18 +957,17 @@ extension SettingsModel {
         return (updatePrimaryIsTarget ? [.updatePrimary] : []) + [.toggleUpdateChecks, .openReleases]
     }
 
-    /// The provider rows that can be picked, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
     private var smartKeyRows: [SettingsAction] {
         let state = smart.state
-        var rows = SmartProvider.allCases.filter(state.canSelect).map { SettingsAction.smart(.select($0)) }
-        if state.provider == .claudeAPI { rows.append(.smart(.openModel)) }
+        var rows: [SettingsAction] = SmartCopy.providerRows(state).flatMap {
+            [$0.setup, $0.activation].compactMap { $0.map { .smart($0.action) } }
+        }
+        if state.provider == .claudeAPI, state.isReady { rows.append(.smart(.openModel)) }
         if SmartCopy.sendTestRow(state).enabled { rows.append(.smart(.sendTest)) }
         rows.append(.smart(.openSent))
         return rows
     }
 
-    /// What a key does on the Smart Titles pages. The trailing buttons are reached by pointer and by
-    /// accessibility actions, as on the Phone page.
     private func performSmart(_ action: SmartAction) {
         guard isShown else { return }
         let state = smart.state
@@ -974,20 +976,23 @@ extension SettingsModel {
             guard route == .smart, state.canSelect(provider) else { return }
             smart.controls.select(provider)
         case .pasteKey:
-            guard route == .smart else { return }
+            guard route == .smart, !state.hasKey else { return }
             smart.controls.pasteKey()
         case .removeKey:
             guard route == .smart, state.hasKey else { return }
             smart.controls.removeKey()
         case .chooseCommand:
             guard route == .smart, !choosingFile else { return }
+            opToken &+= 1
+            let token = opToken
+            smart.commandChooserToken = token
             changeHolds { choosingFile = true }
-            smart.controls.chooseCommand()
+            smart.controls.chooseCommand { [weak self] url in self?.commandChosen(url, token: token) }
         case .sendTest:
             guard route == .smart, SmartCopy.sendTestRow(state).enabled else { return }
             smart.controls.sendTest()
         case .openModel:
-            guard route == .smart, state.provider == .claudeAPI else { return }
+            guard route == .smart, state.provider == .claudeAPI, state.isReady else { return }
             go(.smartModel)
         case .openSent:
             guard route == .smart else { return }
@@ -1469,6 +1474,7 @@ final class SmartSettingsModel {
     @ObservationIgnored var controls = SmartControls()
     /// The Smart Titles page opened: the service looks at the command file again.
     @ObservationIgnored var onPageOpened: () -> Void = {}
+    @ObservationIgnored var commandChooserToken: Int?
 
     private(set) var modelIDDraft: String?
     private(set) var commandModelDraft: String?

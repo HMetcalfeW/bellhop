@@ -1,7 +1,7 @@
 import SwiftUI
 
 // The three Smart Titles pages, built from the settings kit: the page that picks where the
-// inference runs, the Model page and What Gets Sent.
+// inference runs, the Model page and Data & Privacy.
 // What every row says comes from `SmartCopy`; what a click does is a `SmartAction` the model
 // answers. Colour is never decoration: a dot carries a state's hue, everything else is a Theme grey.
 // This file holds layout and drawing only.
@@ -63,7 +63,7 @@ private struct SmartField: View {
 
 // MARK: - The page
 
-/// Where the inference runs, then the model, a test, today's count and what is sent.
+/// Source setup and activation, followed by controls for the active source.
 struct SmartSettingsPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -72,43 +72,47 @@ struct SmartSettingsPage: View {
         let state = model.smart.state
         let providers = SmartCopy.providerRows(state)
         MenuPage {
+            SettingsGroupHeader(title: SmartCopy.activeSource(state)).accessibilityAddTraits(.isHeader)
+            if state.provider == .off {
+                SettingsGroupFooter(text: SmartCopy.privacyDetail(.off)).padding(.bottom, 8)
+            }
             VStack(spacing: 0) {
                 ForEach(Array(providers.enumerated()), id: \.element.provider) { index, row in
                     SmartProviderRowView(row: row, place: RowPlace(index, of: providers.count), ui: ui)
                 }
             }
-            SettingsGroupFooter(text: SmartCopy.providerFooter(state))
             VStack(spacing: 0) {
-                modelRow(SmartCopy.modelRow(state), state: state)
-                actionRow(SmartCopy.sendTestRow(state), action: .smart(.sendTest), place: .middle)
-                valueRow(SmartCopy.todayRow(state))
-                chevronRow(SmartCopy.whatGetsSentLabel, action: .smart(.openSent), place: .last)
+                if let row = SmartCopy.modelRow(state) {
+                    modelRow(row)
+                    actionRow(SmartCopy.sendTestRow(state), action: .smart(.sendTest), place: .middle)
+                    valueRow(SmartCopy.todayRow(state))
+                }
+                chevronRow(SmartCopy.whatGetsSentLabel, action: .smart(.openSent), place: state.isReady ? .last : .only)
             }
-            .padding(.top, 16)
+            .padding(.top, 12)
         }
     }
 
     // MARK: Group 2
 
     @ViewBuilder
-    private func modelRow(_ row: SmartModelFieldRow, state: SmartSettingsState) -> some View {
+    private func modelRow(_ row: SmartModelFieldRow) -> some View {
         switch row.kind {
         case .picker(let value):
             let action = SettingsAction.smart(.openModel)
-            let hot = !row.dimmed && ui.isHot(action)
-            let drawn = SettingsRow(height: SettingsMetrics.playRowHeight, place: .first, hot: hot) {
-                Text(row.label).font(.system(size: 13)).foregroundStyle(row.dimmed ? Theme.text3 : Theme.text1)
+            SettingsRow(place: .first, hot: ui.isHot(action)) {
+                Text(row.label).font(.system(size: 13)).foregroundStyle(Theme.text1)
                 Spacer(minLength: 12)
                 if let problem = row.problem { SmartDetail(line: problem, size: 13).padding(.trailing, 8) }
-                Text(value).font(.system(size: 13)).foregroundStyle(row.dimmed ? Theme.text3 : Theme.text2).lineLimit(1)
-                SettingsChevron().padding(.leading, 8).opacity(row.dimmed ? 0.4 : 1)
+                Text(value).font(.system(size: 13)).foregroundStyle(Theme.text2).lineLimit(1)
+                SettingsChevron().padding(.leading, 8).accessibilityHidden(true)
             }
             .contentShape(Rectangle())
             .accessibilityLabel(row.label)
             .accessibilityValue(value)
-            if row.dimmed { drawn } else { drawn.settingsTarget(action) }
+            .settingsTarget(action)
         case .field(let placeholder, _):
-            SettingsRow(height: SettingsMetrics.playRowHeight, place: .first) {
+            SettingsRow(place: .first) {
                 Text(row.label).font(.system(size: 13)).foregroundStyle(Theme.text1)
                 Spacer(minLength: 12)
                 SmartField(model: model, label: "Model passed to the command", placeholder: placeholder,
@@ -116,7 +120,7 @@ struct SmartSettingsPage: View {
                                          set: { model.smart.setCommandModelText($0) }))
             }
         case .fixed(let value):
-            SettingsRow(height: SettingsMetrics.playRowHeight, place: .first) {
+            SettingsRow(place: .first) {
                 Text(row.label).font(.system(size: 13)).foregroundStyle(Theme.text1)
                 Spacer(minLength: 12)
                 Text(value).font(.system(size: 13)).foregroundStyle(Theme.text2).lineLimit(1)
@@ -128,7 +132,7 @@ struct SmartSettingsPage: View {
     @ViewBuilder
     private func actionRow(_ row: SmartActionRow, action: SettingsAction, place: RowPlace) -> some View {
         let hot = row.enabled && ui.isHot(action)
-        let drawn = SettingsRow(height: SettingsMetrics.playRowHeight, place: place, hot: hot) {
+        let drawn = SettingsRow(place: place, hot: hot) {
             Text(row.label).font(.system(size: 13)).foregroundStyle(row.enabled ? Theme.text1 : Theme.text3)
             Spacer(minLength: 12)
             if let value = row.value { SmartDetail(line: value, size: 13) }
@@ -140,7 +144,7 @@ struct SmartSettingsPage: View {
     }
 
     private func valueRow(_ row: SmartActionRow) -> some View {
-        SettingsRow(height: SettingsMetrics.playRowHeight, place: .middle) {
+        SettingsRow(place: .middle) {
             Text(row.label).font(.system(size: 13)).foregroundStyle(Theme.text1)
             Spacer(minLength: 12)
             if let value = row.value { SmartDetail(line: value, size: 13).monospacedDigit() }
@@ -149,7 +153,7 @@ struct SmartSettingsPage: View {
     }
 
     private func chevronRow(_ title: String, action: SettingsAction, place: RowPlace) -> some View {
-        SettingsRow(height: SettingsMetrics.playRowHeight, place: place, hot: ui.isHot(action)) {
+        SettingsRow(place: place, hot: ui.isHot(action)) {
             Text(title).font(.system(size: 13)).foregroundStyle(Theme.text1)
             Spacer(minLength: 12)
             SettingsChevron().accessibilityHidden(true)
@@ -160,48 +164,36 @@ struct SmartSettingsPage: View {
     }
 }
 
-/// Off, Claude API, On-Device or Custom Command: a 48 pt row that selects, and a trailing button that is its own target.
 private struct SmartProviderRowView: View {
     let row: SmartProviderRow
     let place: RowPlace
     let ui: IslandUI
 
-    /// What the trailing button does, and what VoiceOver calls it.
-    private var button: (action: SettingsAction, name: String)? {
-        guard let label = row.button else { return nil }
-        switch row.provider {
-        case .off, .onDevice: return nil
-        case .claudeAPI:
-            return label == "Remove" ? (.smart(.removeKey), "Remove API key") : (.smart(.pasteKey), "Paste API key")
-        case .command:
-            return (.smart(.chooseCommand), label == "Change…" ? "Change command" : "Choose command")
+    var body: some View {
+        SettingsRow(height: row.detail == nil ? 44 : 58, place: place, ruleFrom: SettingsGrid.markEdge) {
+            CheckMark(shown: row.selected).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                SmartDetail(line: SmartLine(row.disclosure))
+                if let detail = row.detail { SmartDetail(line: detail) }
+            }
+            .padding(.leading, SettingsGrid.gap)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(row.selected ? .isSelected : [])
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                if let setup = row.setup { button(setup) }
+                if let activation = row.activation { button(activation) }
+            }
         }
     }
 
-    var body: some View {
-        let action = SettingsAction.smart(.select(row.provider))
-        let hot = !row.dimmed && (ui.isHot(action) || (button.map { ui.isHot($0.action) } ?? false))
-        ZStack(alignment: .trailing) {
-            let drawn = SettingsRow(height: 48, place: place, hot: hot, ruleFrom: SettingsGrid.markEdge) {
-                CheckMark(shown: row.selected)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.title).font(.system(size: 13)).foregroundStyle(row.dimmed ? Theme.text3 : Theme.text1).lineLimit(1)
-                    SmartDetail(line: row.detail, hot: hot)
-                }
-                .padding(.leading, SettingsGrid.gap)
-                Spacer(minLength: 8)
-            }
-            .contentShape(Rectangle())
-            .accessibilityLabel("\(row.title), \(row.detail.text)")
-            .accessibilityAddTraits(row.selected ? .isSelected : [])
-            if row.dimmed { drawn } else { drawn.settingsTarget(action) }
-            if let button {
-                SettingsGroupButton(label: row.button ?? "", hot: ui.isHot(button.action))
-                    .accessibilityLabel(button.name)
-                    .settingsTarget(button.action)
-                    .padding(.trailing, SettingsGrid.pad)
-            }
-        }
+    private func button(_ button: SmartProviderButton) -> some View {
+        let action = SettingsAction.smart(button.action)
+        return SettingsGroupButton(label: button.label, hot: ui.isHot(action))
+            .accessibilityLabel(button.accessibilityLabel)
+            .accessibilityHint(row.activation == button ? row.disclosure : "")
+            .settingsTarget(action)
     }
 }
 
@@ -271,26 +263,39 @@ private struct SmartModelOptionView: View {
     }
 }
 
-// MARK: - What Gets Sent
+// MARK: - Data & Privacy
 
-/// Two groups of plain rows: what is sent and what never is.
 struct SmartSentPage: View {
     var body: some View {
         MenuPage {
-            group(SmartCopy.sentHeader, SmartCopy.sent)
-            group(SmartCopy.neverSentHeader, SmartCopy.neverSent, last: true)
-            SettingsGroupFooter(text: SmartCopy.sentFooter)
+            SettingsList {
+                VStack(spacing: 0) {
+                    ForEach(Array(SmartProvider.allCases.enumerated()), id: \.element) { index, provider in
+                        SettingsRow(height: 36, place: RowPlace(index, of: SmartProvider.allCases.count)) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(SmartCopy.sourceName(provider)).font(.system(size: 13)).foregroundStyle(Theme.text1)
+                                Text(SmartCopy.privacyDetail(provider)).font(.system(size: 11)).foregroundStyle(Theme.text3)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    group(SmartCopy.sentHeader, SmartCopy.sent)
+                    group(SmartCopy.neverSentHeader, SmartCopy.neverSent)
+                    SettingsGroupFooter(text: SmartCopy.sentFooter)
+                }
+            }
         }
     }
 
-    private func group(_ header: String, _ rows: [SmartSentRow], last: Bool = false) -> some View {
+    private func group(_ header: String, _ rows: [SmartSentRow]) -> some View {
         VStack(spacing: 0) {
             SettingsGroupHeader(title: header).accessibilityAddTraits(.isHeader)
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                SettingsRow(place: RowPlace(index, of: rows.count)) {
-                    Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                SettingsRow(height: 26, place: RowPlace(index, of: rows.count)) {
+                    Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1)
                     Spacer(minLength: 12)
-                    Text(row.detail).font(.system(size: 11)).foregroundStyle(Theme.text3).lineLimit(1)
+                    Text(row.detail).font(.system(size: 11)).foregroundStyle(Theme.text3)
                 }
                 .accessibilityElement(children: .combine)
             }

@@ -598,12 +598,10 @@ final class IslandController: NSObject {
             select: { provider in onMain { service.select(provider) } },
             pasteKey: { onMain { _ = service.pasteKey() } },
             removeKey: { onMain { service.removeKey() } },
-            chooseCommand: { [weak self, weak model] in
-                SettingsServices.chooseCommand(above: self?.panel) { url in
-                    if let url { onMain { service.setCommand(url) } }
-                    model?.commandChosen()
-                }
+            chooseCommand: { [weak self] finish in
+                SettingsServices.chooseCommand(above: self?.panel, completion: finish)
             },
+            setCommand: { url in onMain { _ = service.setCommand(url) } },
             setModel: { id in onMain { service.setModel(id) } },
             setCommandModel: { text in onMain { service.setCommandModel(text) } },
             sendTest: { onMain { service.startTest() } },
