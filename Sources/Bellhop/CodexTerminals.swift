@@ -21,6 +21,9 @@ enum CodexTerminals {
         var cwd: String
         /// Paths of the files the process has open; only a rollout's name is ever looked at.
         var openFiles: [String] = []
+        /// False when the list of open files could not be read in full, so an empty `openFiles` says
+        /// nothing about which rollout the process holds.
+        var openFilesReadable = true
         /// False when the process is in the table but its argv could not be read, so it cannot
         /// be matched to a thread. It still exists, and a pinned TUI that is one never counts as gone.
         var describable = true
@@ -140,6 +143,55 @@ enum CodexTerminals {
         guard let processes = sources.processes() else { return .unjudged }
         return exactJumpMatch(threadID.lowercased(), in: distinctTUIs(in: processes), movedOn: hints.movedOn,
                               sources: sources) ?? .missing
+    }
+
+    /// What `exactTUI` found.
+    enum ExactTUI: Equatable {
+        /// The one TUI that provably holds the thread.
+        case one(Proc)
+        /// No TUI holds it, or the only one that names it is known to hold another thread.
+        case none
+        /// More than one names it, so none can be told apart.
+        case many
+        /// The process table could not be read.
+        case unreadable
+    }
+
+    /// The one TUI that provably holds a thread RIGHT NOW, for deciding which process to stop. Stricter
+    /// than a jump, which may guess by directory and start time. It needs all of: exactly one TUI whose
+    /// argv names the thread or that holds its rollout open; no word from the store that the TUI moved
+    /// on (`/new` or `/resume` keeps the old id in argv) or belongs to another row; and that TUI holds
+    /// this thread's rollout open and no other's. Neither argv nor the store's pin proves it: both stay
+    /// as they were when a TUI moves to another thread. A process that cannot be read makes the answer
+    /// unreadable, whichever it is: a TUI whose open files or argv could not be read might be the real
+    /// holder. The daemon and app-server are never TUIs (`isTUI`).
+    static func exactTUI(threadID: String, hints: JumpHints = JumpHints(), sources: Sources = .live) -> ExactTUI {
+        let id = threadID.lowercased()
+        guard isUUID(id) else { return .none }
+        guard let processes = sources.processes() else { return .unreadable }
+        let tuis = distinctTUIs(in: processes)
+        if tuis.contains(where: { !$0.openFilesReadable }) { return .unreadable }
+        if processes.contains(where: { $0.comm == "codex" && !$0.describable && !$0.tty.isEmpty }) { return .unreadable }
+        let claimants = exactClaimants(id, in: tuis)
+        if claimants.count > 1 { return .many }
+        guard let tui = claimants.first, !hints.movedOn.contains(tui.identity),
+              !hints.occupied.contains(tui.identity), holdsOnlyRollout(of: id, in: tui.openFiles) else { return .none }
+        return .one(tui)
+    }
+
+    /// Whether the open files include this thread's rollout and no other thread's. A rollout whose name
+    /// carries no readable thread id counts as another's.
+    static func holdsOnlyRollout(of id: String, in files: [String]) -> Bool {
+        let id = id.lowercased()
+        var holdsOwn = false
+        for path in files {
+            let name = (path as NSString).lastPathComponent.lowercased()
+            guard name.hasPrefix("rollout-"), name.hasSuffix(".jsonl") else { continue }
+            let owner = String(name.dropLast(".jsonl".count).suffix(36))
+            guard isUUID(owner), owner == id else { return false }
+            holdsOwn = true
+        }
+        return holdsOwn
     }
 
     private static func exactJumpMatch(_ id: String, in tuis: [Proc], movedOn: Set<Identity>,
@@ -473,18 +525,21 @@ enum CodexTerminals {
             let pid = info.kp_proc.p_pid
             let start = info.kp_proc.p_starttime
             let started = Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000)
-            guard let tty = ttyName(info), let argv = ProcessTree.arguments(of: pid) else {
-                return Proc(pid: pid, tty: "", started: started, argv: [], cwd: "", describable: false)
+            // A process with a terminal whose argv cannot be read keeps its terminal, so a stop can tell it
+            // from the shared host that has none: it might be the real holder of a thread.
+            let tty = ttyName(info)
+            guard let tty, let argv = ProcessTree.arguments(of: pid) else {
+                return Proc(pid: pid, tty: tty ?? "", started: started, argv: [], cwd: "", describable: false)
             }
+            let files = ProcessTree.checkedOpenFilePaths(of: pid)
             return Proc(pid: pid, tty: tty, started: started, argv: argv, cwd: ProcessTree.currentDirectory(of: pid) ?? "",
-                        openFiles: ProcessTree.openFilePaths(of: pid))
+                        openFiles: files ?? ProcessTree.openFilePaths(of: pid), openFilesReadable: files != nil)
         }
     }
 
     /// "ttys005" for the controlling terminal; nil when the process has none.
     private static func ttyName(_ info: kinfo_proc) -> String? {
-        let dev = info.kp_eproc.e_tdev
-        guard dev != -1, let name = devname(dev, mode_t(S_IFCHR)) else { return nil }
-        return String(cString: name)
+        let name = SessionStop.deviceName(info.kp_eproc.e_tdev)
+        return name.isEmpty ? nil : name
     }
 }
