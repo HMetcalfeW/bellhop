@@ -25,6 +25,8 @@ import Testing
             c.runJump = { session, _ in jumps.ids.append(session.id) }
             c.scheduleClose = { _, _ in }
             c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             let sound = SoundSettingsStore(file: dir.appendingPathComponent("sounds.json"), legacySound: { nil })
             let library = SoundLibrary(roots: [])
@@ -115,6 +117,8 @@ import Testing
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         #expect(c.pointerLocation() == NSPoint(x: -5000, y: -5000))
     }

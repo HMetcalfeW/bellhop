@@ -306,6 +306,8 @@ private final class CardRig {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                  taskUsage: tempTaskUsage())
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         controller = c
         let (pointer, clock, events, requests, accepts, timers) = (pointer, clock, events, requests, accepts, timers)
