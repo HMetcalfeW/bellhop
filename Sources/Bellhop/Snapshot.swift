@@ -931,6 +931,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
 
 enum PhoneSettingsDemoState: String, CaseIterable {
     case setup, manual, configured, subscription, mixed, paused, disconnect, scan, compare, expired
+    case equalCounts = "equal-counts"
     case testError = "test-error"
     case rootPaused = "root-phone-paused"
 
@@ -983,6 +984,7 @@ enum PhoneSettingsDemoState: String, CaseIterable {
             config.server = "https://relay.example"
             if self == .paused || self == .rootPaused { config.paused = true }
             if self == .mixed { config.alerts = ["claude": ["finished": false]] }
+            if self == .equalCounts { config.alerts = ["claude": ["finished": false], "codex": ["error": false]] }
             return try? StrictJSON.encode(config)
         }
     }
