@@ -14,6 +14,9 @@ private func rollout(_ id: String) -> String {
     "/Users/me/.codex/sessions/2026/12/05/rollout-2026-12-05T13-51-06-\(id).jsonl"
 }
 
+/// A Homebrew Cask install's resolved path; the kernel name is `codex`.
+private let codexPath = "/opt/homebrew/Caskroom/codex/0.178.0/bin/codex"
+
 /// A TUI that names the thread in argv and, unless `files` says otherwise, holds its rollout open.
 private func tui(_ pid: Int32, tty: String = "ttys005", start: Date = tuiStart, argv: [String]? = nil,
                  files: [String]? = nil, cwd: String = "/work/app", comm: String = "codex",
@@ -33,15 +36,16 @@ private func request(pin: CodexTerminals.Identity? = nil, tuiBound: Bool = false
 private func sources(_ processes: [CodexTerminals.Proc]?, skew: TimeInterval = 0, kernel: Bool = true) -> StopSources {
     StopSources(process: { pid in
         guard kernel, let p = processes?.first(where: { $0.pid == pid }) else { return nil }
-        return ProcessFacts(pid: pid, comm: p.comm, started: p.started.addingTimeInterval(skew), tty: p.tty, argv: p.argv)
+        return ProcessFacts(pid: pid, comm: p.comm, path: codexPath, started: p.started.addingTimeInterval(skew), tty: p.tty,
+                            argv: p.argv)
     }, codex: codexProcessFixture(processes))
 }
 
 @Suite("SessionStop exactTUI")
 struct SessionStopExactTUITests {
     private func exact(_ processes: [CodexTerminals.Proc]?, hints: CodexTerminals.JumpHints = .init(),
-                       pin: CodexTerminals.Identity? = nil, id: String = thread) -> CodexTerminals.ExactTUI {
-        CodexTerminals.exactTUI(threadID: id, hints: hints, pin: pin, sources: codexProcessFixture(processes))
+                       id: String = thread) -> CodexTerminals.ExactTUI {
+        CodexTerminals.exactTUI(threadID: id, hints: hints, sources: codexProcessFixture(processes))
     }
 
     @Test("a TUI that holds the thread's rollout open is the one, in either letter case")
@@ -53,15 +57,15 @@ struct SessionStopExactTUITests {
         #expect(exact([plainArgv]) == .one(plainArgv))
     }
 
-    @Test("argv alone proves nothing: a TUI that only names the thread needs the store's pin on it")
+    @Test("argv alone proves nothing, and neither does the store's pin: only the open rollout does")
     func argvAloneIsNotProof() {
         let p = tui(10, files: [])
         #expect(exact([p]) == .none, "it may have moved on to another thread and kept the id in argv")
-        #expect(exact([p], pin: p.identity) == .one(p))
-        #expect(exact([p], pin: CodexTerminals.Identity(pid: 10, started: tuiStart.addingTimeInterval(-9))) == .none)
-        #expect(exact([p], pin: CodexTerminals.Identity(pid: 11, started: tuiStart)) == .none)
-        let other = tui(10, files: [rollout("01a24772-3cca-7430-b3cb-afd748a331de")])
-        #expect(exact([other], pin: other.identity) == .none, "a pin does not outweigh another thread's rollout")
+        #expect(exact([p], hints: .init(movedOn: [CodexTerminals.Identity(pid: 99, started: tuiStart)])) == .none)
+        let elsewhere = tui(10, files: [rollout("01a24772-3cca-7430-b3cb-afd748a331de")])
+        #expect(exact([elsewhere]) == .none)
+        let quiet = tui(10, files: ["/Users/me/.codex/log/codex.log"])
+        #expect(exact([quiet]) == .none, "open files that name no rollout prove nothing")
     }
 
     @Test("a TUI beside unrelated ones is still the one")
@@ -165,9 +169,39 @@ struct SessionStopExactTUITests {
     func unreadableFiles() {
         let p = tui(10, files: [], readable: false)
         #expect(exact([p]) == .unreadable)
-        #expect(exact([p], pin: p.identity) == .unreadable)
         let quiet = tui(10, argv: ["codex"], files: [rollout(thread)], readable: false)
         #expect(exact([quiet]) == .unreadable)
+    }
+
+    @Test("a peer TUI that could not be read might be the real holder, so the answer is unreadable")
+    func unreadablePeer() {
+        let mine = tui(10)
+        let blind = tui(11, tty: "ttys006", argv: ["codex", "resume", other], files: [], readable: false)
+        #expect(exact([mine, blind]) == .unreadable, "the one that names it is not enough")
+        #expect(exact([blind]) == .unreadable)
+        // A terminal process whose argv could not be read is listed with its terminal and not describable.
+        let hidden = CodexTerminals.Proc(pid: 12, tty: "ttys007", started: tuiStart, argv: [], cwd: "", describable: false)
+        #expect(exact([mine, hidden]) == .unreadable)
+        // The shared host has no terminal: it is not a TUI and not a peer that could hold a thread.
+        let host = CodexTerminals.Proc(pid: 13, tty: "", started: tuiStart, argv: [], cwd: "", describable: false)
+        #expect(exact([mine, host]) == .one(mine))
+        let listening = tui(14, tty: "", argv: ["codex", "app-server", "--listen", "stdio://"], files: [])
+        #expect(exact([mine, listening]) == .one(mine))
+    }
+
+    @Test("a peer that is readable and holds another thread does not matter")
+    func readablePeer() {
+        let mine = tui(10)
+        let peer = tui(11, tty: "ttys006", argv: ["codex", "resume", other], files: [rollout(other)])
+        #expect(exact([mine, peer]) == .one(mine))
+    }
+
+    @Test("holding only this thread's rollout, any other rollout or none", arguments: [
+        ([rollout(thread)], true), ([rollout(thread), rollout(other)], false), ([rollout(other)], false), ([], false),
+        (["/x/notes.jsonl"], false), ([rollout(thread.uppercased())], true), (["/x/rollout-bad.jsonl", rollout(thread)], false),
+    ] as [([String], Bool)])
+    func holdsOnlyRollout(_ files: [String], _ expected: Bool) {
+        #expect(CodexTerminals.holdsOnlyRollout(of: thread, in: files) == expected)
     }
 
     @Test("an unreadable table is unreadable, not empty")
@@ -184,7 +218,7 @@ struct SessionStopCodexIdentityTests {
     }
 
     private func target(_ pid: Int32 = 10, started: Date = tuiStart, tty: String = "ttys005") -> StopResolution {
-        .target(StopTarget(pid: pid, started: started, comm: "codex", tty: tty))
+        .target(StopTarget(pid: pid, started: started, comm: "codex", tty: tty, thread: thread))
     }
 
     @Test("an unbound row's exact claimant is the target, with the kernel's start time")
@@ -194,7 +228,7 @@ struct SessionStopCodexIdentityTests {
 
     @Test("a pinned, unbound row's claimant must be the pin")
     func pinned() {
-        let p = tui(10, files: [])
+        let p = tui(10)
         #expect(resolved(request(pin: p.identity), [p]) == target())
         #expect(resolved(request(pin: .init(pid: 77, started: tuiStart)), [p]) == .refused(.unverified))
     }
@@ -214,7 +248,7 @@ struct SessionStopCodexIdentityTests {
         // carries the kernel's reading, so the later check compares like with like.
         let kernelStart = tuiStart.addingTimeInterval(0.4)
         #expect(resolved(request(), [p], skew: 0.4) == target(started: kernelStart))
-        let machine = StopMachine(running: StopTarget(pid: 10, started: kernelStart, comm: "codex", tty: "ttys005"))
+        let machine = StopMachine(running: StopTarget(pid: 10, started: kernelStart, comm: "codex", tty: "ttys005", thread: thread))
         let src = sources([p], skew: 0.4)
         let log = machine.stop(request(), resolve: { SessionStop.resolve($0, sources: src) })
         #expect(machine.signals == [10], "it was signalled, not treated as gone")
@@ -229,7 +263,9 @@ struct SessionStopCodexIdentityTests {
         ("the table could not be read", nil, request()),
         ("two claimants", [tui(10), tui(11, tty: "ttys006")], request()),
         ("a TUI named by argv that holds another thread's rollout", [tui(10, files: [rollout(other)])], request()),
-        ("a TUI that only names the thread, with no pin", [tui(10, files: [])], request()),
+        ("a TUI that only names the thread", [tui(10, files: [])], request()),
+        ("a TUI that only names the thread, with the store's pin on it", [tui(10, files: [])], request(pin: tui(10).identity)),
+        ("a peer TUI whose files could not be read", [tui(10), tui(11, tty: "ttys006", argv: ["codex"], files: [], readable: false)], request()),
         ("a TUI whose files could not be read", [tui(10, files: [], readable: false)], request()),
         ("a TUI that moved on", [tui(10)], request(hints: .init(movedOn: [tui(10).identity]))),
         ("a TUI that is another row's pin", [tui(10)], request(hints: .init(occupied: [tui(10).identity]))),
@@ -271,13 +307,16 @@ struct SessionStopCodexIdentityTests {
         #expect(resolved(request(), [p]) == target())
         let gone = SessionStop.resolve(request(), sources: sources([p], kernel: false))
         #expect(gone == .refused(.unverified))
-        let swapped = StopSources(process: { ProcessFacts(pid: $0, comm: "zsh", started: tuiStart, tty: "ttys005", argv: ["-zsh"]) },
+        let swapped = StopSources(process: { ProcessFacts(pid: $0, comm: "zsh", path: "/bin/zsh", started: tuiStart, tty: "ttys005", argv: ["-zsh"]) },
                                   codex: codexProcessFixture([p]))
         #expect(SessionStop.resolve(request(), sources: swapped) == .refused(.unverified))
-        let elsewhere = StopSources(process: { ProcessFacts(pid: $0, comm: "codex", started: tuiStart, tty: "ttys009", argv: p.argv) },
+        let elsewhere = StopSources(process: { ProcessFacts(pid: $0, comm: "codex", path: codexPath, started: tuiStart, tty: "ttys009", argv: p.argv) },
                                     codex: codexProcessFixture([p]))
         #expect(SessionStop.resolve(request(), sources: elsewhere) == .refused(.unverified))
-        let hidden = StopSources(process: { ProcessFacts(pid: $0, comm: "codex", started: tuiStart, tty: "ttys005", argv: nil) },
+        let noPath = StopSources(process: { ProcessFacts(pid: $0, comm: "codex", path: "", started: tuiStart, tty: "ttys005", argv: p.argv) },
+                                 codex: codexProcessFixture([p]))
+        #expect(SessionStop.resolve(request(), sources: noPath) == .refused(.unverified))
+        let hidden = StopSources(process: { ProcessFacts(pid: $0, comm: "codex", path: codexPath, started: tuiStart, tty: "ttys005", argv: nil) },
                                  codex: codexProcessFixture([p]))
         #expect(SessionStop.resolve(request(), sources: hidden) == .refused(.unverified))
     }
@@ -315,7 +354,7 @@ struct SessionStopCodexEndToEndTests {
         return (machine, machine.stop(r, resolve: { SessionStop.resolve($0, sources: src, ownPID: 1) }))
     }
 
-    private let running = StopTarget(pid: 10, started: tuiStart, comm: "codex", tty: "ttys005")
+    private let running = StopTarget(pid: 10, started: tuiStart, comm: "codex", tty: "ttys005", thread: thread)
 
     @Test("an exact claimant is signalled once and its exit is waited for")
     func signalled() {

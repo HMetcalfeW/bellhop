@@ -86,10 +86,13 @@ swift build -c release                # must finish with zero warnings (CI fails
   escalates and never touches a Codex app-server or daemon. (Bellhop's own child processes, such as the
   Smart Titles command, are stopped by older, pinned code that does escalate; that is not this rule.)
   A process is signalled only after it is verified, and the proof differs by agent. Claude: the pid and
-  start time the hook recorded, the agent's own interactive program (not a helper or print run), and the
-  session's terminal. Codex: a TUI that is the exact claimant of the thread (its rollout open, or the
-  store's pin on it), that is not another row's, has moved on, or holds another thread's rollout, and is
-  the row's pin when the row has one and its pid and terminal when the row is bound to its TUI. Pid 0, 1,
+  start time the hook recorded, the agent's own interactive program (by its resolved executable path, not
+  a helper or print run), and the session's terminal. Codex: a TUI that holds that thread's rollout open right now (argv and the store's
+  pin prove nothing, because they stay when a TUI moves to another thread) and no other thread's, that is
+  not another row's or moved on, with every Codex TUI readable, and that is the row's pin when it has one
+  and its pid and terminal when the row is bound to its TUI. The rollout is checked again at the signal.
+  Codex Restart is therefore available only while Bellhop can prove the thread, which may be rare; wrong
+  process kills are worse than a disabled button. Pid 0, 1,
   a negative pid and Bellhop itself are never signalled, the process is looked at again just before the
   signal, and the store is asked once more, in the same turn, whether it is still the session's. It
   refuses unless the session is idle (not working, not waiting on an approval or a question, no

@@ -10,7 +10,7 @@
 #     the rule (AGENTS.md) and this check and its test.
 # (c) Vendor icons.
 # (d) Signals, a tripwire (see its comment below). The one place Bellhop may signal another process is
-#     Sources/Bellhop/SessionStop.swift: exactly one pinned `kill(pid, SIGTERM)` behind a pinned guard,
+#     Sources/Bellhop/SessionStop.swift: exactly one pinned `kill(pid, Darwin.SIGTERM)` behind pinned guards,
 #     and no other signal, process group or process-ending API in that file. Every other signalling
 #     spelling the check knows, anywhere in Sources/, is a pinned existing use (SIGNAL_PINS), so a new
 #     one fails until the owner edits this file.
@@ -228,19 +228,22 @@ fi
 
 # (d) Signals. A tripwire for review, not a proof: it reads the text of the tracked files under
 # Sources/ and recognises the ways to signal or end a process that it knows (a `kill(` call even split
-# over lines or with a comment inside, `Darwin.kill`, `= kill`, `syscall`, `SYS_kill`, `dlsym`,
-# `@_silgen_name`, `pthread_kill`, `pkill`, `killall`, `killpg`, `/bin/kill`, a quoted "kill", a
-# shell `kill -N`, `forceTerminate`, a bare `.terminate()`, `.interrupt()`, `.suspend()`). Code can
-# still be written that none of these see, so a review reads every change to Sources/ for signalling
-# too. Tests/ and scripts/ are not read: they signal their own fake children and would need an
-# exception for each. Every hit must be an existing, pinned line (SIGNAL_PINS: path and exact text,
-# once each, and a pin whose file no longer holds its line is stale and fails). Adding a pin is a
-# change to this control file and needs the owner.
+# over lines or with a comment inside, a bare `kill` that could be a function value, `Darwin.kill`,
+# `syscall`, `SYS_kill`, `dlsym`, `@_silgen_name`, `pthread_kill`, `pkill`, `killall`, `killpg`,
+# `/bin/kill`, a quoted "kill", a shell `kill -N`, `forceTerminate`, and `.terminate`, `.interrupt` or
+# `.suspend` on anything but `NSApp.terminate(nil)`; and any declaration, alias or shadowing of a
+# `SIG...` name). Code can still be written that none of these see, so a review reads every change to
+# Sources/ for signalling too. Tests/ and scripts/ are not read: they signal their own fake children
+# and would need an exception for each. Every hit must be an existing, pinned line (SIGNAL_PINS: path
+# and exact text, once each), and a pin whose line is gone, or whose file is gone, is stale and fails.
+# Adding a pin is a change to this control file and needs the owner.
 #
-# The one place that may signal is Sources/Bellhop/SessionStop.swift, and only as the pinned lines
-# say: a guard that refuses pid 0, 1, a negative pid and Bellhop itself, and exactly one
-# `kill(pid, SIGTERM)`. Nothing else names a signal there, `SIGTERM` is not redefined or aliased, and
-# nothing else in Sources/ names `signalTerm`. A read or a perl failure fails the check closed.
+# The one place that may signal is Sources/Bellhop/SessionStop.swift, and only as the pinned blocks
+# say: the guard that refuses pid 0, 1, a negative pid and Bellhop itself, the last look (`decide`)
+# that runs before the signal, and the signal itself, exactly one `kill(pid, Darwin.SIGTERM)` after a
+# call to `decide`. That file has no block comment (which could wrap a pinned line), names no other
+# signal, and uses SIGTERM once. Nothing else in Sources/ names `signalTerm` except one pinned line.
+# A read, git or perl failure, or a missing SessionStop.swift, fails the check closed.
 STOP_FILE='Sources/Bellhop/SessionStop.swift'
 SIGNAL_PINS=(
   $'Sources/Bellhop/SessionStore.swift\t!(kill(pid, 0) != 0 && errno == ESRCH)'
@@ -251,22 +254,44 @@ SIGNAL_PINS=(
   $'Sources/Bellhop/SmartClassifiers.swift\tkill(-pid, signal)'
   $'Sources/Bellhop/PullRequests.swift\tcancel: { current.handle?.terminate() })'
   $'Sources/Bellhop/LocalApproval.swift\tstatic func symbol(_ name: String) -> UnsafeMutableRawPointer? { dlsym(handle, name) }'
+  $'Sources/Bellhop/RestartTypes.swift\tvar signalTerm: @Sendable (StopTarget) -> SignalResult'
   $'Sources/BellhopHook/CodexRPC.swift\tif process.isRunning { kill(process.processIdentifier, SIGKILL) }'
   $'Sources/BellhopHook/CodexRPC.swift\tprocess.terminate()'
   $'Sources/BellhopHook/CodexModels.swift\tkill(process.processIdentifier, SIGKILL)'
   $'Sources/BellhopHook/CodexModels.swift\tprocess.terminate()'
 )
-# The lines SessionStop.swift must hold, once each: the guard, and the signal after it.
-STOP_REQUIRED=(
-  'static func mayTerm(_ pid: Int32, own: Int32 = getpid()) -> Bool { pid > 1 && pid != own }'
-  'guard mayTerm(target.pid, own: own) else { return .refuse }'
-  'case .send: break'
-)
-STOP_KILL_LINE='if kill(pid, SIGTERM) == 0 { return .sent }'
-STOP_KILL_BEFORE='let pid = target.pid'
+# Blocks of consecutive lines (trimmed) that SessionStop.swift must hold, each exactly once. A blank
+# line separates blocks.
+STOP_BLOCKS='static func mayTerm(_ pid: Int32, own: Int32 = getpid()) -> Bool { pid > 1 && pid != own }
+
+guard mayTerm(target.pid, own: own) else { return .refuse }
+switch gate(target, read(target.pid), ttyOf: ttyOf) {
+case .gone: return .gone
+case .unsure: return .refuse
+case .same: break
+}
+if let thread = target.thread {
+guard let files = openFiles(target.pid), CodexTerminals.holdsOnlyRollout(of: thread, in: files) else { return .refuse }
+}
+return .send
+
+switch decide(target) {
+case .gone: return .gone
+case .refuse: return .refused
+case .send: break
+}
+let pid = target.pid
+if kill(pid, Darwin.SIGTERM) == 0 { return .sent }'
+STOP_KILL_LINE='if kill(pid, Darwin.SIGTERM) == 0 { return .sent }'
 
 if ! command -v perl >/dev/null 2>&1; then
   echo "check-banned: perl is required for the signal check" >&2
+  exit 2
+fi
+rc=0
+git -C "$ROOT" ls-files -s -z -- ':(icase)Sources' >"$work/signal-ls" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "check-banned: git ls-files failed (exit $rc) while listing Sources/; a check that cannot run does not pass" >&2
   exit 2
 fi
 signal_files=()
@@ -274,21 +299,26 @@ while IFS= read -r -d '' entry; do
   # A symlink or a submodule is refused by the flag check above; there is nothing here to read.
   case "$entry" in 120000\ * | 160000\ *) continue ;; esac
   signal_files+=("${entry#*$'\t'}")
-done < <(git -C "$ROOT" ls-files -s -z -- ':(icase)Sources')
+done <"$work/signal-ls"
 printf '%s\n' "${SIGNAL_PINS[@]}" >"$work/signal-pins"
-printf '%s\n' "${STOP_REQUIRED[@]}" >"$work/signal-required"
+printf '%s\n' "$STOP_BLOCKS" >"$work/signal-blocks"
 cat >"$work/signals.pl" <<'PERL'
 use strict;
 use warnings;
-my ($pinfile, $requiredfile, $stop, $killline, $killbefore, @files) = @ARGV;
+my ($pinfile, $blockfile, $stop, $killline, @files) = @ARGV;
 my @pins;
 open(my $pf, '<', $pinfile) or die "check-banned: cannot open $pinfile\n";
 while (my $l = <$pf>) { chomp $l; my ($p, $t) = split /\t/, $l, 2; push @pins, [$p, $t, 0]; }
 close $pf;
-my @required;
-open(my $rf, '<', $requiredfile) or die "check-banned: cannot open $requiredfile\n";
-while (my $l = <$rf>) { chomp $l; push @required, $l; }
-close $rf;
+my @blocks = ([]);
+open(my $bf, '<', $blockfile) or die "check-banned: cannot open $blockfile\n";
+while (my $l = <$bf>) {
+  chomp $l;
+  if ($l eq '') { push @blocks, [] if @{$blocks[-1]}; next; }
+  push @{$blocks[-1]}, $l;
+}
+close $bf;
+pop @blocks unless @{$blocks[-1]};
 sub trim { my $s = shift; $s =~ s/^[ \t\r]+//; $s =~ s/[ \t\r]+$//; return $s; }
 sub report { my ($kind, $f, $line, $t) = @_; print "$kind\0$f\0$line\0$t\0"; }
 sub take_pin {
@@ -297,30 +327,36 @@ sub take_pin {
   return 0;
 }
 # Matched over the whole file, so a call split over lines or with a comment inside is seen.
-my $call = qr/(?<![A-Za-z0-9_])`?kill`?(?:\s|\/\*.*?\*\/|\/\/[^\n]*\n)*\(/s;
+my $gap = qr/(?:\s|\/\*.*?\*\/|\/\/[^\n]*\n)*/s;
+my $call = qr/(?<![A-Za-z0-9_])`?kill`?${gap}\(/s;
+my $bare = qr/(?<![A-Za-z0-9_])`?kill`?(?![A-Za-z0-9_])(?!${gap}\()/s;
 my @spellings = (
-  qr/\b(?:Darwin|Glibc)\s*\.\s*kill\b/, qr/=\s*`?kill`?\s*(?:[;,)}]|\n)/, qr/\bsyscall\b/, qr/SYS_kill/, qr/\bdlsym\b/,
+  qr/\b(?:Darwin|Glibc)\s*\.\s*kill\b/, qr/\bsyscall\b/, qr/SYS_kill/, qr/\bdlsym\b/,
   qr/_silgen_name/, qr/pthread_kill/, qr/\bpkill\b/, qr/\bkillall\b/, qr/\bkillpg\b/, qr{/(?:usr/)?bin/kill\b},
-  qr/["']kill["']/, qr/\bkill\s+-[A-Za-z0-9]/, qr/\bforceTerminate\b/, qr/\.interrupt\s*\(\s*\)/,
-  qr/\.suspend\s*\(\s*\)/, qr/\.terminate\s*\(\s*\)/,
+  qr/["']kill["']/, qr/\bforceTerminate\b/, qr/\.interrupt\b/, qr/\.suspend\b/, qr/\.terminate\b(?!\s*\(\s*nil\s*\))/,
+  # Any declaration, alias or shadowing of a signal name.
+  qr/(?<![A-Za-z0-9_.])`?SIG[A-Z0-9]+`?\s*(?::|=(?!=))/,
+  qr/\b(?:let|var|func|typealias|case|static|class|struct|enum)\s+`?SIG[A-Z0-9]+`?\b/,
 );
 # Only the stop file may hold any of these, and not even that file does.
 my @stop_only = (
   qr/(?<![A-Za-z0-9_.])raise\s*\(/, qr/NSRunningApplication/, qr/\bProcess\s*\(/, qr/NSTask/, qr/posix_spawn/,
-  qr/\bpopen\b/, qr/(?<![A-Za-z0-9_.])system\s*\(/, qr/\bexec[lv]p?e?\s*\(/,
+  qr/\bpopen\b/, qr/(?<![A-Za-z0-9_.])system\s*\(/, qr/\bexec[lv]p?e?\s*\(/, qr/\/\*/,
 );
-my %used_files;
+my %seen_files;
+my $saw_stop = 0;
 for my $f (@files) {
   open(my $fh, '<:raw', $f) or die "check-banned: cannot open $f\n";
   local $/;
   my $text = <$fh>;
   close $fh;
   next unless defined $text;
-  $used_files{$f} = 1;
+  $seen_files{$f} = 1;
   my @lines = split /\n/, $text, -1;
   my $is_stop = $f eq $stop;
-  if (!$is_stop && lc($f) eq lc($stop)) { report('CASE', $f, 1, 'a case variant of the one file that may signal'); }
   my $lower_stop = lc($f) eq lc($stop);
+  $saw_stop = 1 if $lower_stop;
+  if (!$is_stop && $lower_stop) { report('CASE', $f, 1, 'a case variant of the one file that may signal'); }
   my $info = sub {
     my $pos = shift;
     my $n = 1 + (substr($text, 0, $pos) =~ tr/\n//);
@@ -338,17 +374,22 @@ for my $f (@files) {
   my @calls;
   while ($text =~ /$call/g) { push @calls, $-[0]; }
   if ($lower_stop) {
-    # Exactly one call, on the pinned line, straight after the pinned `let pid`.
+    # Exactly one call, on the pinned line.
     if (@calls != 1) { report('STOPCOUNT', $f, 1, scalar(@calls) . ' kill( calls; exactly one is allowed'); }
     for my $pos (@calls) {
       my ($n, $line) = $info->($pos);
-      if (trim($line) ne $killline) { report('STOPCALL', $f, $n, $line); next; }
-      my $prev = $n >= 2 ? trim($lines[$n - 2]) : '';
-      report('STOPCALL', $f, $n, "the line before the signal must be: $killbefore") if $prev ne $killbefore;
+      report('STOPCALL', $f, $n, $line) if trim($line) ne $killline;
     }
-    for my $req (@required) {
-      my $count = grep { trim($_) eq $req } @lines;
-      report('STOPREQUIRED', $f, 1, "must hold exactly once: $req (holds $count)") if $count != 1;
+    # Each pinned block, once, as consecutive lines.
+    my @trimmed = map { trim($_) } @lines;
+    for my $block (@blocks) {
+      my $count = 0;
+      for my $i (0 .. $#trimmed - $#{$block}) {
+        my $ok = 1;
+        for my $j (0 .. $#{$block}) { if ($trimmed[$i + $j] ne $block->[$j]) { $ok = 0; last; } }
+        $count++ if $ok;
+      }
+      report('STOPBLOCK', $f, 1, "must hold exactly once, as consecutive lines (holds $count): $block->[0] ...") if $count != 1;
     }
     # SIGTERM in code appears once (the signal); any other signal name is refused, comments included.
     my $code_term = 0;
@@ -364,27 +405,26 @@ for my $f (@files) {
     for my $re (@stop_only) {
       while ($text =~ /$re/g) { my ($n, $l) = $info->($-[0]); report('STOPBANNED', $f, $n, $l); }
     }
-    for my $re (@spellings) {
+    for my $re (@spellings, $bare) {
       while ($text =~ /$re/g) { my ($n, $l) = $info->($-[0]); report('SPELLING', $f, $n, $l); }
     }
     next;
   }
   $judge->('CALL', $_) for @calls;
-  for my $re (@spellings) {
+  for my $re (@spellings, $bare) {
     while ($text =~ /$re/g) { $judge->('SPELLING', $-[0]); }
   }
-  if ($f ne 'Sources/Bellhop/RestartTypes.swift') {
-    while ($text =~ /\b(?:signalTerm|liveSignal)\b/g) { $judge->('SIGNALTERM', $-[0]); }
-  }
+  while ($text =~ /\b(?:signalTerm|liveSignal)\b/g) { $judge->('SIGNALTERM', $-[0]); }
 }
-# A pin whose file is still there but no longer holds its line would stay allowed for the next person.
+report('NOSTOPFILE', $stop, 1, 'the one file that may signal is missing, so nothing can be checked') unless $saw_stop;
+# A pin whose line is gone, or whose file is gone, would stay allowed for the next person.
 for my $p (@pins) {
-  report('STALEPIN', $p->[0], 1, $p->[1]) if !$p->[2] && $used_files{$p->[0]};
+  report('STALEPIN', $p->[0], 1, $p->[1]) unless $p->[2];
 }
 PERL
 rc=0
-(cd "$ROOT" && perl "$work/signals.pl" "$work/signal-pins" "$work/signal-required" "$STOP_FILE" "$STOP_KILL_LINE" \
-  "$STOP_KILL_BEFORE" ${signal_files[@]+"${signal_files[@]}"}) >"$work/signals.out" || rc=$?
+(cd "$ROOT" && perl "$work/signals.pl" "$work/signal-pins" "$work/signal-blocks" "$STOP_FILE" "$STOP_KILL_LINE" \
+  ${signal_files[@]+"${signal_files[@]}"}) >"$work/signals.out" || rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "check-banned: the signal check failed (exit $rc); a check that cannot run does not pass" >&2
   exit 2
@@ -395,7 +435,7 @@ while IFS= read -r -d '' kind; do
   IFS= read -r -d '' hit_line
   IFS= read -r -d '' hit_text
   case "$kind" in
-    STALEPIN) signal_hits="$signal_hits$hit_path: stale pin (the line is gone; remove the pin): $hit_text"$'\n' ;;
+    STALEPIN) signal_hits="$signal_hits$hit_path: stale pin (the line or the file is gone; remove the pin): $hit_text"$'\n' ;;
     *) signal_hits="$signal_hits$hit_path:$hit_line: [$kind] $hit_text"$'\n' ;;
   esac
 done <"$work/signals.out"

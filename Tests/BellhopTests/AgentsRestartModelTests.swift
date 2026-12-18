@@ -194,6 +194,34 @@ private let everyRestartAction: [AgentsAction] = [
         #expect(fakes.untouched)
     }
 
+    @Test("a Codex session whose thread cannot be proved says so plainly and can be tried again; Claude keeps its own words")
+    func codexUnproven() throws {
+        let fakes = AgentsRestartFakes([restartClaude("a"), restartCodex("x")])
+        let page = agentsRestartPage(fakes)
+        page.perform(.tab(.codex))
+        page.perform(.restart("x"))
+        page.perform(.confirmRestart)
+        fakes.stops[0].done(.refused(.unverified))
+        let line = try #require(page.restartLines.first { $0.id == "x" })
+        #expect(line.state == "Bellhop can't tell which thread this Codex session is on, so it can't restart it safely.")
+        #expect(line.dot == .amber)
+        #expect(line.buttons.map(\.label) == ["Restart"], "no dead end: the proof can arrive")
+        #expect(fakes.resumes.isEmpty)
+        // Another try is a new, confirmed attempt.
+        page.perform(.restart("x"))
+        page.perform(.confirmRestart)
+        #expect(fakes.stops.count == 2)
+        fakes.stops[1].done(.refused(.unverified))
+        // Claude's unverified outcome is unchanged.
+        page.perform(.tab(.claude))
+        page.perform(.restart("a"))
+        page.perform(.confirmRestart)
+        fakes.stops[2].done(.refused(.unverified))
+        let claude = try #require(page.restartLines.first { $0.id == "a" })
+        #expect(claude.state == "Bellhop couldn't confirm the process, so it left it alone.")
+        #expect(claude.buttons.map(\.label) == ["Dismiss"])
+    }
+
     @Test("a session the shown agent does not list is no target: another tab's, an unknown id")
     func foreignIDsAreIgnored() {
         let fakes = AgentsRestartFakes([restartClaude("a"), restartCodex("x")])

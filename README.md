@@ -240,7 +240,10 @@ accessibility press does this, never a key, one session at a time, and only for 
 idle. A session that is working, waiting for you or running subagents or background commands shows
 why and waits; one that runs in an editor (the VS Code extension) is not restarted, so restart it
 there. Anything you typed but did not send is lost. A process that does not exit is left alone
-and the row says so. Bellhop can't see a `--model` flag, your shell's environment or managed
+and the row says so. Codex Restart is available only while Bellhop can prove which thread the
+terminal is on, which it reads from the thread's open session file; when it cannot, the row says
+so and nothing is stopped (that may be often). Claude Code Restart needs its recorded process and
+terminal. Bellhop can't see a `--model` flag, your shell's environment or managed
 settings, so the list says a session *may* still use the old setting. After a change, the choice
 page also says how many open sessions may still use the old one.
 

@@ -988,6 +988,11 @@ enum AgentsRestartText {
         }
     }
 
+    /// A Codex session whose thread Bellhop could not prove it holds right now. Codex keeps no marker of
+    /// its thread that Bellhop can read except the rollout it has open, so this is the plain outcome, not
+    /// a fault: nothing was stopped, and Restart can be tried again once the session has run a turn.
+    static let codexUnproven = "Bellhop can't tell which thread this Codex session is on, so it can't restart it safely."
+
     /// A stop that was not obeyed in time, whose session has left the store since: it did stop.
     static let stoppedLate = "Asked it to stop, and it has since exited. Open it again from here."
 
@@ -1262,6 +1267,9 @@ final class AgentsSettingsModel {
         case .done?:
             let text = "Restarted. It is open in a new Terminal window."
             return line(text, spoken: "restarted, open in a new Terminal window", quiet: true)
+        case .failed(.unverified)? where row.harness == .codex:
+            return line(AgentsRestartText.codexUnproven, spoken: "not restarted, " + AgentsRestartText.codexUnproven,
+                        dot: .amber, buttons: failureButtons(row, .unverified))
         case .failed(.didNotExit)? where !row.isOpen:
             return line(AgentsRestartText.stoppedLate, spoken: "stopped late, " + AgentsRestartText.stoppedLate,
                         dot: .amber, buttons: [
@@ -1302,6 +1310,10 @@ final class AgentsSettingsModel {
             return [AgentsRestartButton(label: "Resume Again", action: .resumeAgain(row.id), hint: nil, primary: true),
                     dismiss]
         case .didNotExit, .changed, .preflight:
+            if case .unavailable = row.verdict { return [dismiss] }
+            return [restartButton(row)]
+        case .unverified where row.harness == .codex:
+            // The proof can arrive (the session runs a turn and holds its rollout open), so Restart stays.
             if case .unavailable = row.verdict { return [dismiss] }
             return [restartButton(row)]
         case .unverified, .denied:

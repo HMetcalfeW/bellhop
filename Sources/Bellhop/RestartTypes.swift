@@ -81,10 +81,13 @@ struct StopRequest: Equatable, Sendable {
 struct StopTarget: Equatable, Sendable {
     var pid: Int32
     var started: Date
-    /// The command name and terminal the identity check read from the kernel. When set, the process
-    /// must still show both just before the signal and while it is waited for.
-    var comm = ""
-    var tty = ""
+    /// The command name and terminal the identity check read from the kernel. Both are required: the
+    /// process must still show both just before the signal and while it is waited for, and a target
+    /// with no name or no real terminal is never signalled.
+    var comm: String
+    var tty: String
+    /// For a Codex TUI, the thread whose rollout the process must hold open when the signal is sent.
+    var thread: String? = nil
 }
 
 /// What `SessionStopIO.resolve` found.
@@ -94,13 +97,15 @@ enum StopResolution: Equatable, Sendable {
     case refused(RefusalReason)
 }
 
-/// What one `kill` call said. The only signal Bellhop sends is a termination request.
+/// What the one termination request said. The only signal Bellhop sends is a termination request.
 enum SignalResult: Equatable, Sendable {
     case sent
     /// No such process: it already exited.
     case gone
-    /// Not permitted.
+    /// The system said not permitted.
     case denied
+    /// Bellhop's own last look said no, so nothing was sent.
+    case refused
 }
 
 enum RefusalReason: Equatable, Sendable {

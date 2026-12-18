@@ -97,7 +97,7 @@ final class CodexRPC {
         do { try process.run() } catch { throw CodexRPCError.spawn("\(error)") }
     }
 
-    /// Stops the child, with a hard kill if it ignores SIGTERM.
+    /// Stops the child, with a forced stop if it ignores SIGTERM.
     func close() {
         try? toChild.fileHandleForWriting.close()
         guard process.isRunning else { return }

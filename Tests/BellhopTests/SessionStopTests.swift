@@ -78,16 +78,20 @@ final class OutcomeLog {
 }
 
 let recordedStart = Date(timeIntervalSince1970: 1_700_000_000.25)
-let target4242 = StopTarget(pid: 4242, started: recordedStart, comm: "claude", tty: "ttys005")
+// Names only, read from a real machine: a native Claude Code session's kernel process name is its version
+// string, its resolved path is `.../claude/versions/<version>`, argv[0] is `claude` and its terminal is a
+// real `ttysNNN`. The helpers it starts keep the version name with another argv[0] and no terminal.
+let nativePath = "/Users/me/.local/share/claude/versions/2.1.339"
+let target4242 = StopTarget(pid: 4242, started: recordedStart, comm: "2.1.339", tty: "ttys005")
 
 func claudeRequest(pid: Int32 = 4242, start: Date? = recordedStart, tty: String? = "ttys005") -> StopRequest {
     StopRequest(sessionID: "019a-b", agent: .claude, pid: pid, pidStart: start, tty: tty, thread: nil, pin: nil,
                 tuiBound: false, hints: CodexTerminals.JumpHints())
 }
 
-func claudeFacts(pid: Int32 = 4242, comm: String = "claude", started: Date = recordedStart, tty: String = "ttys005",
-                 argv: [String]? = ["claude"]) -> ProcessFacts {
-    ProcessFacts(pid: pid, comm: comm, started: started, tty: tty, argv: argv)
+func claudeFacts(pid: Int32 = 4242, comm: String = "2.1.339", path: String = nativePath, started: Date = recordedStart,
+                 tty: String = "ttys005", argv: [String]? = ["claude"]) -> ProcessFacts {
+    ProcessFacts(pid: pid, comm: comm, path: path, started: started, tty: tty, argv: argv)
 }
 
 func stopSources(_ facts: ProcessFacts?) -> StopSources {
@@ -112,7 +116,7 @@ struct SessionStopIdentityTests {
     func targetStartIsTheKernels() {
         let kernel = recordedStart.addingTimeInterval(0.4)
         let resolved = SessionStop.resolve(claudeRequest(), sources: stopSources(claudeFacts(started: kernel)))
-        #expect(resolved == .target(StopTarget(pid: 4242, started: kernel, comm: "claude", tty: "ttys005")))
+        #expect(resolved == .target(StopTarget(pid: 4242, started: kernel, comm: "2.1.339", tty: "ttys005")))
     }
 
     @Test("a terminal given with its /dev/ prefix is the same terminal")
@@ -125,8 +129,13 @@ struct SessionStopIdentityTests {
         ("a pid that now belongs to another process (gone)", claudeRequest(), nil as ProcessFacts?),
         ("a start time an hour off", claudeRequest(), claudeFacts(started: recordedStart.addingTimeInterval(3600))),
         ("a start time 2 s earlier", claudeRequest(), claudeFacts(started: recordedStart.addingTimeInterval(-2))),
-        ("the same pid running zsh", claudeRequest(), claudeFacts(comm: "zsh", argv: ["-zsh"])),
-        ("a shell whose argv mentions claude", claudeRequest(), claudeFacts(comm: "zsh", argv: ["claude"])),
+        ("the same pid running zsh", claudeRequest(), claudeFacts(comm: "zsh", path: "/bin/zsh", argv: ["-zsh"])),
+        ("a shell whose argv mentions claude", claudeRequest(), claudeFacts(comm: "zsh", path: "/bin/zsh", argv: ["claude"])),
+        ("a helper that carries the version name with another argv[0]", claudeRequest(),
+         claudeFacts(argv: ["ugrep", "-r", "needle"])),
+        ("a process whose only evidence is the version name", claudeRequest(), claudeFacts(path: "/usr/bin/ugrep")),
+        ("a kernel that would not name the executable", claudeRequest(), claudeFacts(path: "")),
+        ("the native binary with no terminal", claudeRequest(), claudeFacts(tty: "")),
         ("the right program on another terminal", claudeRequest(), claudeFacts(tty: "ttys009")),
         ("the right program with no terminal", claudeRequest(), claudeFacts(tty: "")),
         ("argv the kernel would not give", claudeRequest(), claudeFacts(argv: nil)),
@@ -162,7 +171,7 @@ struct SessionStopIdentityTests {
     @Test("the target carries the command name and terminal the kernel showed")
     func targetCarriesTheKernelsReading() {
         let resolved = SessionStop.resolve(claudeRequest(), sources: stopSources(claudeFacts()))
-        #expect(resolved == .target(StopTarget(pid: 4242, started: recordedStart, comm: "claude", tty: "ttys005")))
+        #expect(resolved == .target(StopTarget(pid: 4242, started: recordedStart, comm: "2.1.339", tty: "ttys005")))
     }
 
     @Test("a terminal name is a real device name, or nothing", arguments: [
@@ -184,112 +193,161 @@ struct SessionStopIdentityTests {
     }
 }
 
+/// One running process as the matcher sees it.
+struct ProcShape: Sendable, CustomTestStringConvertible {
+    var comm: String
+    var path: String
+    var argv: [String]
+    var tty: String
+    var testDescription: String { "\(comm) \(path) \(argv) \(tty)" }
+}
+
+private func proc(_ comm: String, _ path: String, _ args: String, tty: String = "ttys004") -> ProcShape {
+    ProcShape(comm: comm, path: path, argv: args.split(separator: " ").map(String.init), tty: tty)
+}
+
+private let nativeSession = "/Users/me/.local/share/claude/versions/"
+private let cask = "/opt/homebrew/Caskroom/codex/0.178.0/bin/codex"
+
 @Suite("SessionStop program names")
 struct SessionStopProgramTests {
-    // The shapes `ps -o pid,comm,args -p <pid>` prints, written from what the hook and
-    // CodexTerminals already parse; real output from the owner's machine is an owner check.
-    @Test("Claude Code, native or under a runtime, is recognised", arguments: [
-        psShape("claude", "claude"),
-        psShape("claude", "claude --resume 019a-b"),
-        psShape("claude", "claude --model opus --resume 019a-b"),
-        psShape("2.1.5", "/Users/me/.local/share/claude/versions/2.1.5 --resume 019a-b"),
-        psShape("claude", "/Users/me/.local/bin/claude"),
-        psShape("node", "node /Users/me/.nvm/versions/node/v22.1.0/bin/claude"),
-        psShape("node", "/opt/homebrew/bin/node /opt/homebrew/bin/claude --resume 019a-b"),
-        psShape("node", "node --no-warnings /Users/me/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
-        psShape("bun", "bun /Users/me/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"),
+    // Names only. The native Claude shapes and the Codex shared host were read from a real machine; a Node
+    // or Bun install of Claude Code and a live Codex TUI were not available, so those rows are the
+    // documented shapes and unverified.
+    @Test("Claude Code is recognised by its resolved path, whatever name the kernel shows", arguments: [
+        proc("2.1.339", nativeSession + "2.1.339", "claude"),
+        proc("2.1.345", nativeSession + "2.1.345", "claude --resume 019a-b"),
+        proc("2.1.337", nativeSession + "2.1.337", "claude --model opus --resume 019a-b"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --model doctor"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -r mcp"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --effort high --verbose"),
+        proc("node", "/opt/homebrew/bin/node", "node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+        proc("node", "/opt/homebrew/Cellar/node/22.1.0/bin/node", "node /Users/me/.nvm/versions/node/v22/bin/claude --resume x"),
+        proc("bun", "/Users/me/.bun/bin/bun", "bun /Users/me/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"),
+        proc("node", "/opt/homebrew/bin/node", "claude"),
     ])
-    func claude(_ shape: (comm: String, argv: [String])) {
-        #expect(AgentProcess.isClaude(comm: shape.comm, argv: shape.argv))
-        #expect(AgentProcess.matches(agent: .claude, comm: shape.comm, argv: shape.argv))
+    func claude(_ p: ProcShape) {
+        #expect(AgentProcess.isClaude(comm: p.comm, path: p.path, argv: p.argv, tty: p.tty))
+        #expect(AgentProcess.matches(agent: .claude, comm: p.comm, path: p.path, argv: p.argv, tty: p.tty))
     }
 
     @Test("anything else is not an interactive Claude Code session", arguments: [
-        psShape("zsh", "-zsh"),
-        psShape("zsh", "claude"),
-        psShape("bash", "bash -c claude"),
-        psShape("csh", "csh -c claude"),
-        psShape("nu", "claude"),
-        psShape("vim", "vim claude-notes.md"),
-        psShape("grep", "grep claude-code notes.txt"),
-        psShape("tail", "tail -f /logs/claude-code/x.log"),
-        psShape("less", "less /Users/me/.local/share/claude/versions/2.1.5"),
-        psShape("node", "node /Users/me/app/server.js"),
-        psShape("node", "node server.js --name claude"),
-        psShape("node", "node a.js b.js /Users/me/bin/claude"),
-        psShape("node", "node server.js /Users/me/claude"),
-        psShape("node", "node server.js /Users/me/bin/claude"),
-        psShape("bun", "bun run claude"),
-        psShape("node", "node /x/@anthropic-ai/claude-code/other.js"),
-        psShape("node", "node /x/@anthropic-ai/claude-code/sub/cli.js"),
-        psShape("node", "node /x/claude-code/cli.js"),
-        psShape("node", "node /x/@other/claude-code/cli.js"),
-        psShape("node", "bun /x/bin/claude"),
-        psShape("node", "node"),
-        psShape("2.1.5", "claude --resume 019a-b"),
-        psShape("2.1.5", "/Users/me/versions/2.1.5 --resume 019a-b"),
-        psShape("2.1.5", "/Users/claude/versions/tool"),
-        psShape("2.1.5", "/Users/me/.local/share/claude/versions/2.1.5/helper"),
-        psShape("versions", "/Users/me/.local/share/claude/versions"),
-        psShape("helper", "/Users/me/.local/share/claude/versions/2.1.5/helper"),
-        psShape("Claude", "/Applications/Claude.app/Contents/MacOS/Claude"),
-        psShape("claude", "claude mcp serve"),
-        psShape("claude", "claude doctor"),
-        psShape("claude", "claude update"),
-        psShape("claude", "claude install"),
-        psShape("claude", "claude config list"),
-        psShape("claude", "claude setup-token"),
-        psShape("claude", "claude -p hello"),
-        psShape("claude", "claude --print hello"),
-        psShape("claude", "claude --print=hello"),
-        psShape("2.1.5", "/Users/me/.local/share/claude/versions/2.1.5 mcp serve"),
-        psShape("node", "node /x/bin/claude mcp serve"),
-        psShape("node", "/opt/homebrew/bin/node /opt/homebrew/bin/claude doctor"),
-        psShape("node", "node /x/node_modules/@anthropic-ai/claude-code/cli.js -p hi"),
-        psShape("codex", "codex resume 019a-b"),
-        psShape("", ""),
+        // A helper the native binary starts: the same version name and path, another argv[0], no terminal.
+        proc("2.1.339", nativeSession + "2.1.339", "ugrep -r needle", tty: "??"),
+        proc("2.1.339", nativeSession + "2.1.339", "ugrep -r needle"),
+        proc("2.1.339", "/opt/homebrew/bin/ugrep", "ugrep -r needle", tty: "??"),
+        proc("2.1.339", "/usr/bin/ugrep", "claude"),
+        proc("2.1.339", "", "claude"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude", tty: "??"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude", tty: ""),
+        proc("2.1.339", nativeSession + "2.1.339", "claude", tty: "-"),
+        proc("2.1.339", nativeSession + "2.1.339/helper", "claude"),
+        proc("2.1.339", "/Users/me/.local/share/claude/versions", "claude"),
+        proc("2.1.339", "/Users/me/versions/2.1.339", "claude"),
+        proc("2.1.339", "/Users/me/.local/bin/claude", "claude"),
+        proc("zsh", "/bin/zsh", "claude"),
+        proc("zsh", "/bin/zsh", "-zsh"),
+        proc("2.1.339", "/bin/zsh", "claude"),
+        proc("zsh", nativeSession + "2.1.339", "claude"),
+        proc("csh", "/bin/csh", "csh -c claude"),
+        proc("nu", "/opt/homebrew/bin/nu", "claude"),
+        proc("vim", "/usr/bin/vim", "vim claude-notes.md"),
+        proc("node", "/opt/homebrew/bin/node", "node /Users/me/app/server.js"),
+        proc("node", "/opt/homebrew/bin/node", "node server.js --name claude"),
+        proc("node", "/opt/homebrew/bin/node", "node server.js /Users/me/claude"),
+        proc("node", "/opt/homebrew/bin/node", "node server.js /Users/me/bin/claude"),
+        proc("bun", "/Users/me/.bun/bin/bun", "bun run claude"),
+        proc("node", "/opt/homebrew/bin/node", "node /x/@anthropic-ai/claude-code/other.js"),
+        proc("node", "/opt/homebrew/bin/node", "node /x/@anthropic-ai/claude-code/sub/cli.js"),
+        proc("node", "/opt/homebrew/bin/node", "node /x/claude-code/cli.js"),
+        proc("node", "/opt/homebrew/bin/node", "node /x/@other/claude-code/cli.js"),
+        proc("node", "/opt/homebrew/bin/node", "bun /x/bin/claude"),
+        proc("node", "/opt/homebrew/bin/node", "node"),
+        proc("node", "/opt/homebrew/bin/node", "claude", tty: "??"),
+        proc("node", "/bin/zsh", "claude"),
+        proc("Claude", "/Applications/Claude.app/Contents/MacOS/Claude", "Claude"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude mcp serve"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude doctor"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude update"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude install"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude config list"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude setup-token"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --verbose mcp serve"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --model opus doctor"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --unknown-flag value update"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -p hello"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --resume x --print hello"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --print=hello"),
+        proc("node", "/opt/homebrew/bin/node", "node /x/bin/claude mcp serve"),
+        proc("node", "/opt/homebrew/bin/node", "node /x/node_modules/@anthropic-ai/claude-code/cli.js -p hi"),
+        proc("codex", cask, "codex resume 019a-b"),
+        proc("", "", ""),
     ])
-    func notClaude(_ shape: (comm: String, argv: [String])) {
-        #expect(!AgentProcess.isClaude(comm: shape.comm, argv: shape.argv))
-        #expect(!AgentProcess.matches(agent: .claude, comm: shape.comm, argv: shape.argv))
+    func notClaude(_ p: ProcShape) {
+        #expect(!AgentProcess.isClaude(comm: p.comm, path: p.path, argv: p.argv, tty: p.tty))
+        #expect(!AgentProcess.matches(agent: .claude, comm: p.comm, path: p.path, argv: p.argv, tty: p.tty))
     }
 
-    @Test("a Codex TUI is recognised and everything else the codex command does is not", arguments: [
-        (psShape("codex", "codex"), true),
-        (psShape("codex", "codex resume 019a-b"), true),
-        (psShape("codex", "/opt/homebrew/bin/codex fork 019a-b"), true),
-        (psShape("codex", "codex -C /work/app resume 019a-b"), true),
-        (psShape("codex", "codex app-server"), false),
-        (psShape("codex", "codex app-server --listen unix://"), false),
-        (psShape("codex", "codex daemon start"), false),
-        (psShape("codex", "codex --listen stdio://"), false),
-        (psShape("codex", "codex exec resume 019a-b"), false),
-        (psShape("codex", "codex exec hello"), false),
-        (psShape("codex", "codex e hello"), false),
-        (psShape("codex", "codex review"), false),
-        (psShape("codex", "codex mcp list"), false),
-        (psShape("codex", "codex mcp-server"), false),
-        (psShape("codex", "codex proto"), false),
-        (psShape("codex", "codex sandbox macos ls"), false),
-        (psShape("codex", "codex apply"), false),
-        (psShape("codex", "codex login"), false),
-        (psShape("codex", "codex logout"), false),
-        (psShape("codex", "codex cloud"), false),
-        (psShape("codex", "codex completion zsh"), false),
-        (psShape("node", "node codex.js"), false),
-        (psShape("codex", "node codex"), false),
-        (psShape("codex", "bash"), false),
-        (psShape("claude", "claude"), false),
-        (psShape("codex", ""), false),
-    ] as [((comm: String, argv: [String]), Bool)])
-    func codex(_ shape: (comm: String, argv: [String]), _ expected: Bool) {
-        #expect(AgentProcess.matches(agent: .codex, comm: shape.comm, argv: shape.argv) == expected)
+    @Test("a Codex TUI is recognised by its resolved path and a real terminal, and nothing else codex does is", arguments: [
+        (proc("codex", cask, "codex"), true),
+        (proc("codex", "/opt/homebrew/bin/codex", "codex resume 019a-b"), true),
+        (proc("codex", cask, "/opt/homebrew/bin/codex fork 019a-b"), true),
+        (proc("codex", cask, "codex -C /work/app resume 019a-b"), true),
+        (proc("codex-aarch64-ap", "/opt/homebrew/Caskroom/codex/0.178.0/codex-aarch64-apple-darwin", "codex"), true),
+        (proc("codex-x86_64-app", "/usr/local/Caskroom/codex/0.178.0/codex-x86_64-apple-darwin", "codex resume x"), true),
+        // An option's value is not a subcommand.
+        (proc("codex", cask, "codex --profile debug"), true),
+        (proc("codex", cask, "codex -m review"), true),
+        (proc("codex", cask, "codex -c model=review resume 019a-b"), true),
+        (proc("codex", cask, "codex -c k=v"), true),
+        (proc("codex", cask, "codex --cd exec"), true),
+        (proc("codex", cask, "codex -s read-only -a never-ish"), true),
+        (proc("codex", cask, "codex --yolo"), true),
+        (proc("codex", cask, "codex --search resume 019a-b"), true),
+        // The shared host here: the Codex binary, no terminal, no TUI.
+        (proc("codex", cask, "codex", tty: "??"), false),
+        (proc("codex", cask, "codex app-server --listen stdio://", tty: "??"), false),
+        (proc("codex", cask, "codex", tty: ""), false),
+        (proc("codex", cask, "codex app-server"), false),
+        (proc("codex", cask, "codex app-server --listen unix://"), false),
+        (proc("codex", cask, "codex --profile x app-server"), false),
+        (proc("codex", cask, "codex daemon start"), false),
+        (proc("codex", cask, "codex mcp-server"), false),
+        (proc("codex", cask, "codex -m x mcp-server"), false),
+        (proc("codex", cask, "codex --listen stdio://"), false),
+        (proc("codex", cask, "codex exec resume 019a-b"), false),
+        (proc("codex", cask, "codex exec hello"), false),
+        (proc("codex", cask, "codex e hello"), false),
+        (proc("codex", cask, "codex review"), false),
+        (proc("codex", cask, "codex -m gpt-x exec hello"), false),
+        (proc("codex", cask, "codex --unknown-flag value exec"), false),
+        (proc("codex", cask, "codex mcp list"), false),
+        (proc("codex", cask, "codex proto"), false),
+        (proc("codex", cask, "codex sandbox macos ls"), false),
+        (proc("codex", cask, "codex apply"), false),
+        (proc("codex", cask, "codex login"), false),
+        (proc("codex", cask, "codex logout"), false),
+        (proc("codex", cask, "codex cloud"), false),
+        (proc("codex", cask, "codex completion zsh"), false),
+        (proc("codex", cask, "codex debug"), false),
+        (proc("codex", cask, "codex help"), false),
+        (proc("codex", "/opt/homebrew/bin/node", "node codex.js"), false),
+        (proc("codex", cask, "node codex"), false),
+        (proc("codex", cask, "bash"), false),
+        (proc("codex", "", "codex"), false),
+        (proc("codex", "/bin/zsh", "codex"), false),
+        (proc("codex", "/usr/local/bin/codex-extra", "codex"), false),
+        (proc("claude", nativeSession + "2.1.339", "claude"), false),
+        (proc("codex", cask, ""), false),
+    ] as [(ProcShape, Bool)])
+    func codex(_ p: ProcShape, _ expected: Bool) {
+        #expect(AgentProcess.matches(agent: .codex, comm: p.comm, path: p.path, argv: p.argv, tty: p.tty) == expected)
     }
 
     @Test("an agent with no arm never matches")
     func noArm() {
-        #expect(!AgentProcess.matches(agent: .agy, comm: "claude", argv: ["claude"]))
-        #expect(!AgentProcess.matches(agent: AgentID(rawValue: "x"), comm: "codex", argv: ["codex"]))
+        #expect(!AgentProcess.matches(agent: .agy, comm: "2.1.339", path: nativePath, argv: ["claude"], tty: "ttys004"))
+        #expect(!AgentProcess.matches(agent: AgentID(rawValue: "x"), comm: "codex", path: cask, argv: ["codex"], tty: "ttys004"))
     }
 }
 
@@ -337,7 +395,7 @@ struct SessionStopSequenceTests {
     func reusedPid() {
         let machine = StopMachine(running: target4242)
         let log = machine.stop(claudeRequest())
-        machine.running = StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(500))
+        machine.running = StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(500), comm: "2.1.339", tty: "ttys005")
         machine.runNextStep()
         #expect(log.only == .exited)
         #expect(machine.signals == [4242])
@@ -397,7 +455,7 @@ struct SessionStopSequenceTests {
 
     @Test("a pid reused between the read and the signal is not signalled")
     func reusedBeforeTheSignal() {
-        let machine = StopMachine(running: StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(90)),
+        let machine = StopMachine(running: StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(90), comm: "2.1.339", tty: "ttys005"),
                                   resolution: .target(target4242))
         let log = machine.stop(claudeRequest())
         #expect(log.only == .alreadyGone)
@@ -412,6 +470,16 @@ struct SessionStopSequenceTests {
         #expect(log.only == .denied)
         #expect(machine.signals == [4242])
         #expect(!machine.hasPendingStep)
+    }
+
+    @Test("Bellhop's own last look saying no is a refusal, not the system's denial, and nothing is waited for")
+    func refusedAtTheSignal() {
+        let machine = StopMachine(running: target4242)
+        machine.termResult = .refused
+        let log = machine.stop(claudeRequest())
+        #expect(log.only == .refused(.unverified))
+        #expect(!machine.hasPendingStep)
+        #expect(machine.holds == 1 && machine.releases == 1)
     }
 
     @Test("an unverified process is refused before anything is looked at again or signalled")
@@ -444,7 +512,7 @@ struct SessionStopSequenceTests {
     @Test("end to end with the real identity check: a reused pid running another program is never signalled")
     func endToEndRefusal() {
         let machine = StopMachine(running: target4242)
-        let sources = stopSources(claudeFacts(comm: "zsh", argv: ["-zsh"]))
+        let sources = stopSources(claudeFacts(comm: "zsh", path: "/bin/zsh", argv: ["-zsh"]))
         let log = machine.stop(claudeRequest(), resolve: { SessionStop.resolve($0, sources: sources) })
         #expect(log.only == .refused(.unverified))
         #expect(machine.signals.isEmpty)
@@ -471,7 +539,7 @@ struct SessionStopSequenceTests {
         #expect(machine.releases == 1)
     }
 
-    @Test("the hold is released on every other way out, once", arguments: [0, 1, 2, 3, 4])
+    @Test("the hold is released on every other way out, once", arguments: [0, 1, 2, 3, 4, 5])
     func holdReleased(_ way: Int) {
         let machine = StopMachine(running: target4242)
         var recheck = true
@@ -480,6 +548,7 @@ struct SessionStopSequenceTests {
         case 1: recheck = false
         case 2: machine.running = nil
         case 3: machine.termResult = .denied
+        case 4: machine.termResult = .refused
         default: machine.termResult = .gone
         }
         let log = machine.stop(claudeRequest(), recheck: { _ in recheck })
@@ -618,12 +687,18 @@ private func isFound(_ lookup: SessionStop.KernelLookup) -> Bool {
     return false
 }
 
+private let uuidA = "01a2478b-af54-78d1-930f-225066fef282"
+private let uuidB = "01a24772-3cca-7430-b3cb-afd748a331de"
+private func rolloutPath(_ id: String) -> String { "/Users/me/.codex/sessions/2026/12/05/rollout-2026-12-05T13-51-06-\(id).jsonl" }
+
 @Suite("SessionStop machine")
 struct SessionStopMachineTests {
-    private let named = StopTarget(pid: 4242, started: recordedStart, comm: "claude", tty: "")
+    private let named = StopTarget(pid: 4242, started: recordedStart, comm: "claude", tty: "ttys005")
+    private let tty: (dev_t) -> String = { _ in "ttys005" }
 
-    private func decide(_ target: StopTarget, _ lookup: SessionStop.KernelLookup, own: Int32 = 1) -> SessionStop.SignalDecision {
-        SessionStop.decide(target, read: { _ in lookup }, own: own)
+    private func decide(_ target: StopTarget, _ lookup: SessionStop.KernelLookup, own: Int32 = 1,
+                        files: [String]? = nil) -> SessionStop.SignalDecision {
+        SessionStop.decide(target, read: { _ in lookup }, ttyOf: tty, openFiles: { _ in files }, own: own)
     }
 
     @Test("only an ordinary other process may be signalled", arguments: [
@@ -640,25 +715,32 @@ struct SessionStopMachineTests {
           arguments: [Int32(0), 1, -1, -7, 99])
     func refusedPids(_ pid: Int32) {
         var reads = 0
-        let decision = SessionStop.decide(StopTarget(pid: pid, started: recordedStart), read: { _ in
+        let decision = SessionStop.decide(StopTarget(pid: pid, started: recordedStart, comm: "claude", tty: "ttys005"), read: { _ in
             reads += 1
             return .found(fakeInfo(pid: pid))
-        }, own: 99)
+        }, ttyOf: tty, own: 99)
         #expect(decision == .refuse)
         #expect(reads == 0)
-        #expect(SessionStop.decide(StopTarget(pid: getpid(), started: recordedStart), read: { _ in
+        #expect(SessionStop.decide(StopTarget(pid: getpid(), started: recordedStart, comm: "claude", tty: "ttys005"), read: { _ in
             reads += 1
             return .found(fakeInfo(pid: getpid()))
-        }) == .refuse, "this very process")
+        }, ttyOf: tty) == .refuse, "this very process")
         #expect(reads == 0)
     }
 
-    @Test("the last look says send only for the same process")
+    @Test("the last look says send only for the same process, on its recorded name and terminal")
     func decideSame() {
         #expect(decide(named, .found(fakeInfo())) == .send)
-        #expect(decide(StopTarget(pid: 4242, started: recordedStart), .found(fakeInfo(comm: "anything"))) == .send,
-                "a target with no command name or terminal on record is matched on pid and start")
         #expect(decide(named, .found(fakeInfo(start: recordedStart.addingTimeInterval(0.0005)))) == .send)
+    }
+
+    @Test("a target with no command name or no real terminal on record is never signalled", arguments: [
+        ("", "ttys005"), ("claude", ""), ("claude", "??"), ("claude", "?"), ("claude", "-"), ("claude", "console"),
+    ])
+    func targetNeedsNameAndTerminal(_ comm: String, _ tty: String) {
+        let target = StopTarget(pid: 4242, started: recordedStart, comm: comm, tty: tty)
+        #expect(SessionStop.gate(target, .found(fakeInfo()), ttyOf: { _ in tty }) == .unsure)
+        #expect(SessionStop.decide(target, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in tty }) == .refuse)
     }
 
     @Test("a reused pid, an exited process and a zombie are gone, and nothing is sent")
@@ -673,9 +755,31 @@ struct SessionStopMachineTests {
     func decideRefused() {
         #expect(decide(named, .failed) == .refuse)
         #expect(decide(named, .found(fakeInfo(comm: "zsh"))) == .refuse)
-        #expect(decide(StopTarget(pid: 4242, started: recordedStart, comm: "claude", tty: "ttys005"),
-                       .found(fakeInfo(dev: -1))) == .refuse)
+        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in "ttys009" }) == .refuse)
+        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in "" }) == .refuse)
         #expect(decide(named, .found(fakeInfo(uid: getuid() &+ 1))) == .refuse)
+    }
+
+    @Test("a Codex target is signalled only while its process holds that thread's rollout and no other")
+    func codexThreadProvedAtTheSignal() {
+        let target = StopTarget(pid: 4242, started: recordedStart, comm: "codex", tty: "ttys005", thread: uuidA)
+        let found = SessionStop.KernelLookup.found(fakeInfo(comm: "codex"))
+        #expect(decide(target, found, files: [rolloutPath(uuidA)]) == .send)
+        #expect(decide(target, found, files: [rolloutPath(uuidA), "/Users/me/notes.txt"]) == .send)
+        #expect(decide(target, found, files: [rolloutPath(uuidA.uppercased())]) == .send, "the id's letter case does not matter")
+        #expect(decide(target, found, files: [rolloutPath(uuidB)]) == .refuse, "moved to another thread")
+        #expect(decide(target, found, files: [rolloutPath(uuidA), rolloutPath(uuidB)]) == .refuse)
+        #expect(decide(target, found, files: []) == .refuse, "no rollout open: nothing proves the thread")
+        #expect(decide(target, found, files: nil) == .refuse, "the open files could not be read")
+        #expect(decide(target, .gone, files: nil) == .gone, "gone stays gone, whatever the files say")
+        // A target with no thread (Claude) does not look at files at all.
+        var reads = 0
+        let claude = SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: tty, openFiles: { _ in
+            reads += 1
+            return nil
+        }, own: 1)
+        #expect(claude == .send)
+        #expect(reads == 0)
     }
 
     @Test("the poll reads a process as gone only when it certainly is")
@@ -689,17 +793,19 @@ struct SessionStopMachineTests {
         #expect(same(.found(fakeInfo(comm: "zsh"))), "another command is not an exit either")
     }
 
-    @Test("the process facts need one process, owned by the user, unchanged while argv was read")
+    @Test("the process facts need one process, owned by the user, unchanged while argv and path were read")
     func facts() throws {
         let argv = ["claude", "--resume", "x"]
-        func read(_ lookups: [SessionStop.KernelLookup]) -> ProcessFacts? {
+        func read(_ lookups: [SessionStop.KernelLookup], path: String? = nativePath) -> ProcessFacts? {
             var queue = lookups
             return SessionStop.liveFacts(of: 4242, read: { _ in queue.isEmpty ? .gone : queue.removeFirst() },
-                                         arguments: { _ in argv })
+                                         arguments: { _ in argv }, path: { _ in path })
         }
         let ok = try #require(read([.found(fakeInfo()), .found(fakeInfo())]))
         #expect(ok.pid == 4242 && ok.comm == "claude" && ok.started == recordedStart && ok.argv == argv)
+        #expect(ok.path == nativePath, "the kernel's resolved path is part of the facts")
         #expect(ok.tty == "", "no terminal device")
+        #expect(read([.found(fakeInfo()), .found(fakeInfo())], path: nil)?.path == "", "a path the kernel would not give stays empty")
         #expect(read([.gone]) == nil)
         #expect(read([.failed]) == nil)
         #expect(read([.found(fakeInfo(state: SZOMB)), .found(fakeInfo())]) == nil, "a zombie")
@@ -709,7 +815,8 @@ struct SessionStopMachineTests {
         #expect(read([.found(fakeInfo()), .found(fakeInfo(start: recordedStart.addingTimeInterval(1)))]) == nil,
                 "another process under the same pid")
         #expect(read([.found(fakeInfo()), .found(fakeInfo(comm: "zsh"))]) == nil, "replaced while argv was read")
-        let hidden = SessionStop.liveFacts(of: 4242, read: { _ in .found(fakeInfo()) }, arguments: { _ in nil })
+        let hidden = SessionStop.liveFacts(of: 4242, read: { _ in .found(fakeInfo()) }, arguments: { _ in nil },
+                                           path: { _ in nil })
         #expect(hidden?.argv == nil, "argv the kernel would not give stays unknown")
     }
 
@@ -721,16 +828,20 @@ struct SessionStopMachineTests {
         #expect(isFound(SessionStop.readKernel(getpid())))
     }
 
-    @Test("this process's own facts read back: its pid, a name, and a start in the past")
+    @Test("this process's own facts read back: its pid, a name, a path, and a start in the past")
     func ownFacts() throws {
         let facts = try #require(SessionStop.liveFacts(of: getpid()))
         #expect(facts.pid == getpid())
         #expect(!facts.comm.isEmpty)
+        #expect(facts.path.hasPrefix("/"), "proc_pidpath names the executable")
+        #expect(SessionStop.processPath(getpid()) == facts.path)
+        #expect(SessionStop.processPath(Int32.max) == nil)
         #expect(facts.started < Date() && facts.started > Date(timeIntervalSinceNow: -86_400 * 365))
         let own = StopTarget(pid: getpid(), started: facts.started, comm: facts.comm, tty: facts.tty)
         #expect(SessionStop.liveIsSame(own))
-        #expect(!SessionStop.liveIsSame(StopTarget(pid: getpid(), started: facts.started.addingTimeInterval(60))))
-        #expect(!SessionStop.liveIsSame(StopTarget(pid: Int32.max, started: facts.started)))
+        #expect(!SessionStop.liveIsSame(StopTarget(pid: getpid(), started: facts.started.addingTimeInterval(60),
+                                                   comm: facts.comm, tty: facts.tty)))
+        #expect(!SessionStop.liveIsSame(StopTarget(pid: Int32.max, started: facts.started, comm: "x", tty: "ttys001")))
         #expect(SessionStop.liveFacts(of: Int32.max) == nil)
         #expect(SessionStop.liveFacts(of: 0) == nil)
     }

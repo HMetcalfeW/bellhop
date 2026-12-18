@@ -4,16 +4,19 @@ import Darwin
 import Foundation
 
 // Stops one session's process: a termination request to one pid, and nothing else. The signal is
-// sent in `SessionStopIO.live` and nowhere else in the app, and `scripts/check-banned.sh` fails on
+// sent in `SessionStop.liveSignal` and nowhere else in the app, and `scripts/check-banned.sh` fails on
 // any other signal call in this file. Tests go through a fake `SessionStopIO` and signal nothing.
 
-/// Whether a running process is an agent's own interactive program, from its command name and argv.
-/// Pure, so the shapes are tested on fixture strings, hostile ones included.
+/// Whether a running process is an agent's own interactive program, from the kernel's resolved
+/// executable path, its command name, its argv and its terminal. Pure, so the shapes are tested on
+/// fixture strings, hostile ones included.
 ///
-/// The fixtures are the shapes `ps -o pid,comm,args -p <pid>` prints for a native install, a Node
-/// install and a Codex TUI, written from what `CodexTerminals` and the hook already parse. Real
-/// output from the owner's machine is an owner check (it has not been captured yet), so every rule
-/// here errs toward refusing: a shape that is not listed is not stopped.
+/// The command name alone proves nothing: a native Claude Code install shows its version string
+/// (`2.1.339`) as the name, and the helpers it starts carry that same name with another argv[0]. So the
+/// resolved path decides which program it is, and argv says whether it is a session. The native shapes
+/// below were read from a real machine (names only): path `.../claude/versions/<version>`, name the
+/// version, argv[0] `claude`, a real tty. A Node or Bun install of Claude Code and a live Codex TUI
+/// could not be captured, so their shapes are the documented ones and every rule errs toward refusing.
 enum AgentProcess {
     /// Interpreters a Claude Code install can run under: `node <script>` for an npm install.
     private static let runtimes: Set<String> = ["node", "nodejs", "bun", "deno"]
@@ -21,51 +24,100 @@ enum AgentProcess {
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "nu", "pwsh", "elvish"]
     /// The CLI scripts inside the npm package.
     private static let claudeScripts: Set<String> = ["cli.js", "cli.mjs", "cli.cjs"]
-    /// Claude invocations that are not a session: helpers and print mode.
-    private static let claudeHelpers: Set<String> = [
+    /// The names of the Codex binary: the shim, and the release binaries a Homebrew Cask installs.
+    private static let codexBinaries: Set<String> = ["codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin"]
+    /// Claude subcommands that are not a session.
+    private static let claudeSubcommands: Set<String> = [
         "mcp", "doctor", "update", "upgrade", "install", "config", "migrate-installer", "setup-token", "plugin",
-        "plugins", "api-key", "-p", "--print",
+        "plugins", "api-key",
     ]
-    /// Codex invocations that are not the interactive TUI.
-    private static let codexNonTUI: Set<String> = [
-        "exec", "e", "review", "mcp", "mcp-server", "proto", "p", "sandbox", "debug", "apply", "a", "login",
-        "logout", "cloud", "cloud-tasks", "app-server", "daemon", "completion", "features", "help",
-        "generate-ts", "generate-json-schema", "responses-api-proxy", "stdio-to-uds",
+    /// Claude options that take the next argument as their value.
+    private static let claudeValueFlags: Set<String> = [
+        "--model", "--resume", "-r", "--session-id", "--add-dir", "--allowedTools", "--allowed-tools",
+        "--disallowedTools", "--disallowed-tools", "--append-system-prompt", "--system-prompt", "--settings",
+        "--mcp-config", "--effort", "--fallback-model", "--output-format", "--input-format", "--agent", "--agents",
+        "--name", "-n", "--max-turns", "--plugin-dir", "--setting-sources", "--betas", "--permission-prompt-tool",
+    ]
+    /// Codex subcommands that are not the interactive TUI. `resume` and `fork` are the TUI's own.
+    private static let codexSubcommands: Set<String> = [
+        "exec", "e", "review", "mcp", "proto", "p", "sandbox", "debug", "apply", "a", "login", "logout", "cloud",
+        "cloud-tasks", "completion", "features", "help", "generate-ts", "generate-json-schema",
+        "responses-api-proxy", "stdio-to-uds",
+    ]
+    /// Codex options that take the next argument as their value.
+    private static let codexValueFlags: Set<String> = [
+        "-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "--sandbox", "-a",
+        "--ask-for-approval", "-i", "--image", "--local-provider", "--add-dir", "--color",
     ]
 
     /// Whether the process is the given agent's own program (never a daemon or a helper).
     /// An agent Bellhop does not stop has no arm, so it never matches.
-    static func matches(agent: AgentID, comm: String, argv: [String]) -> Bool {
+    static func matches(agent: AgentID, comm: String, path: String, argv: [String], tty: String) -> Bool {
         switch agent {
-        case .claude: isClaude(comm: comm, argv: argv)
-        case .codex: isCodexTUI(comm: comm, argv: argv)
+        case .claude: isClaude(comm: comm, path: path, argv: argv, tty: tty)
+        case .codex: isCodexTUI(path: path, argv: argv, tty: tty)
         default: false
         }
     }
 
-    /// An interactive Claude Code session, and only that. The command name and argv's first element
-    /// must agree. Native: `claude`, or the versioned binary `.../claude/versions/<version>` and
-    /// nothing under it. Under a runtime: the runtime's first non-option argument must be the package's
-    /// CLI script (`.../@anthropic-ai/claude-code/cli.js`) or the npm shim `.../bin/claude`, and no
-    /// helper subcommand or print flag may follow.
-    static func isClaude(comm: String, argv: [String]) -> Bool {
-        let name = baseName(comm)
-        guard let first = argv.first, !name.isEmpty, !shells.contains(name), baseName(first) == name else { return false }
+    /// An interactive Claude Code session, and only that: on a real terminal, never a shell, and never a
+    /// helper or print run. Native: the resolved path is `.../claude/versions/<version>` and argv[0] is
+    /// `claude`. Under a runtime: the resolved path is the runtime and argv shows the package's CLI
+    /// script (`.../@anthropic-ai/claude-code/cli.js`) or the npm shim `.../bin/claude`, or the process
+    /// title is `claude`.
+    static func isClaude(comm: String, path: String, argv: [String], tty: String) -> Bool {
+        guard SessionStop.ttyName(tty) != nil, let first = argv.first, !path.isEmpty else { return false }
+        let exe = baseName(path)
+        guard !shells.contains(exe), !shells.contains(baseName(comm)) else { return false }
         var rest = Array(argv.dropFirst())
-        if runtimes.contains(name) {
-            guard let entry = rest.firstIndex(where: { !$0.hasPrefix("-") }), isClaudeEntry(rest[entry]) else { return false }
-            rest = Array(rest.dropFirst(entry + 1))
+        if isVersionedBinary(path) {
+            guard baseName(first) == "claude" else { return false }
         } else {
-            guard name == "claude" || isVersionedBinary(first) else { return false }
+            guard runtimes.contains(exe) else { return false }
+            if baseName(first) != "claude" {
+                guard baseName(first) == exe,
+                      let entry = rest.firstIndex(where: { !$0.hasPrefix("-") }), isClaudeEntry(rest[entry])
+                else { return false }
+                rest = Array(rest.dropFirst(entry + 1))
+            }
         }
-        return !rest.contains { claudeHelpers.contains($0) || $0.hasPrefix("--print=") }
+        if rest.contains(where: { $0 == "-p" || $0 == "--print" || $0.hasPrefix("--print=") }) { return false }
+        return !hasSubcommand(rest, valueFlags: claudeValueFlags, subcommands: claudeSubcommands)
     }
 
-    /// A Codex TUI: the `codex` program with the same name in argv's first element, never a
-    /// non-interactive subcommand, its app-server or its daemon (the terminal is the caller's check).
-    static func isCodexTUI(comm: String, argv: [String]) -> Bool {
-        guard baseName(comm) == "codex", let first = argv.first, baseName(first) == "codex" else { return false }
-        return !argv.dropFirst().contains { codexNonTUI.contains($0) || $0.hasPrefix("--listen") }
+    /// A Codex TUI: on a real terminal, the Codex binary by its resolved path and in argv[0], never a
+    /// non-interactive subcommand, its app-server, its MCP server or its daemon.
+    static func isCodexTUI(path: String, argv: [String], tty: String) -> Bool {
+        guard SessionStop.ttyName(tty) != nil, codexBinaries.contains(baseName(path)), let first = argv.first,
+              codexBinaries.contains(baseName(first)) else { return false }
+        let rest = Array(argv.dropFirst())
+        if rest.contains(where: { $0 == "app-server" || $0 == "daemon" || $0 == "mcp-server" || $0.hasPrefix("--listen") }) {
+            return false
+        }
+        return !hasSubcommand(rest, valueFlags: codexValueFlags, subcommands: codexSubcommands)
+    }
+
+    /// Whether the arguments run one of `subcommands`. A word is a subcommand only as the first argument
+    /// that is neither an option nor an option's value, so `--profile debug` and `-m review` do not make
+    /// a TUI look like `debug` or `review`. After an option this does not know, its value cannot be
+    /// told from a subcommand, so a later subcommand word is refused too.
+    private static func hasSubcommand(_ args: [String], valueFlags: Set<String>, subcommands: Set<String>) -> Bool {
+        var skipNext = false
+        var unknownOption = false
+        var sawPositional = false
+        for arg in args {
+            if skipNext {
+                skipNext = false
+                continue
+            }
+            if arg.hasPrefix("-"), arg.count > 1 {
+                if valueFlags.contains(arg) { skipNext = true } else if !arg.contains("=") { unknownOption = true }
+                continue
+            }
+            if (!sawPositional || unknownOption) && subcommands.contains(arg) { return true }
+            sawPositional = true
+        }
+        return false
     }
 
     private static func baseName(_ path: String) -> String {
@@ -97,6 +149,8 @@ enum AgentProcess {
 struct ProcessFacts: Equatable {
     var pid: Int32
     var comm: String
+    /// The executable the kernel resolved the process to (`proc_pidpath`); empty when it would not say.
+    var path: String
     var started: Date
     /// "ttys005" for the controlling terminal; empty when it has none.
     var tty: String
@@ -200,6 +254,7 @@ enum SessionStop {
         switch io.signalTerm(target) {
         case .gone: completion(.alreadyGone)
         case .denied: completion(.denied)
+        case .refused: completion(.refused(.unverified))
         case .sent: awaitExit(of: target, io: io, ticks: 0, completion: completion)
         }
     }
@@ -234,22 +289,21 @@ enum SessionStop {
         guard mayTerm(request.pid, own: ownPID), let recorded = request.pidStart, let tty = request.tty,
               let facts = sources.process(request.pid), facts.pid == request.pid, let argv = facts.argv,
               abs(facts.started.timeIntervalSince(recorded)) <= Liveness.startTolerance,
-              AgentProcess.matches(agent: .claude, comm: facts.comm, argv: argv),
+              AgentProcess.matches(agent: .claude, comm: facts.comm, path: facts.path, argv: argv, tty: facts.tty),
               sameTTY(facts.tty, tty)
         else { return .refused(.unverified) }
         return .target(StopTarget(pid: facts.pid, started: facts.started, comm: facts.comm, tty: facts.tty))
     }
 
-    /// The one TUI that provably holds the thread (`CodexTerminals.exactTUI`: its rollout open, or the
-    /// store's pin on it), is the pin when the row has one, and is the bound pid and terminal when the
-    /// row is bound. Then the kernel is asked about that pid, and the target takes its start time from
-    /// that answer, so the later checks compare like with like.
+    /// The one TUI that provably holds the thread right now (`CodexTerminals.exactTUI`: its rollout is
+    /// open, no other process could be the holder, and it is not another row's or moved on), is the pin
+    /// when the row has one, and is the bound pid and terminal when the row is bound. Then the kernel is
+    /// asked about that pid, and the target takes its start time from that answer, so the later checks
+    /// compare like with like. The target carries the thread, which is proved again at the signal.
     private static func resolveCodex(_ request: StopRequest, sources: StopSources, ownPID: Int32) -> StopResolution {
         guard let thread = request.thread, CodexTerminals.isUUID(thread),
-              case .one(let tui) = CodexTerminals.exactTUI(threadID: thread, hints: request.hints, pin: request.pin,
-                                                          sources: sources.codex),
-              mayTerm(tui.pid, own: ownPID), request.pin == nil || request.pin == tui.identity,
-              AgentProcess.matches(agent: .codex, comm: tui.comm, argv: tui.argv)
+              case .one(let tui) = CodexTerminals.exactTUI(threadID: thread, hints: request.hints, sources: sources.codex),
+              mayTerm(tui.pid, own: ownPID), request.pin == nil || request.pin == tui.identity
         else { return .refused(.unverified) }
         if request.tuiBound {
             guard request.pin == tui.identity, request.pid == tui.pid, let tty = request.tty, sameTTY(tui.tty, tty)
@@ -257,9 +311,11 @@ enum SessionStop {
         }
         guard let facts = sources.process(tui.pid), facts.pid == tui.pid, let argv = facts.argv,
               abs(facts.started.timeIntervalSince(tui.started)) <= Liveness.startTolerance,
-              AgentProcess.matches(agent: .codex, comm: facts.comm, argv: argv), sameTTY(facts.tty, tui.tty)
+              AgentProcess.matches(agent: .codex, comm: facts.comm, path: facts.path, argv: argv, tty: facts.tty),
+              sameTTY(facts.tty, tui.tty)
         else { return .refused(.unverified) }
-        return .target(StopTarget(pid: facts.pid, started: facts.started, comm: facts.comm, tty: facts.tty))
+        return .target(StopTarget(pid: facts.pid, started: facts.started, comm: facts.comm, tty: facts.tty,
+                                  thread: thread.lowercased()))
     }
 
     /// A pid that may be the target of a stop: an ordinary other process, never 0 or a negative number
@@ -309,25 +365,34 @@ enum SessionStop {
 
     /// The name of a terminal device, from a buffer of its own: `devname` keeps one for the whole
     /// process, and this runs off the main thread. Empty for no terminal.
-    private static func deviceName(_ dev: dev_t) -> String {
+    static func deviceName(_ dev: dev_t) -> String {
         guard dev != -1 else { return "" }
         var buffer = [CChar](repeating: 0, count: 64)
         guard devname_r(dev, mode_t(S_IFCHR), &buffer, Int32(buffer.count)) != nil else { return "" }
         return String(cString: buffer)
     }
 
-    /// The process as the kernel shows it now, with its argv read between two readings of the process
-    /// itself: a process that was replaced while argv was read is not returned. Another user's
-    /// process and a zombie are not either.
+    /// The executable the kernel resolved a pid to (`proc_pidpath`), nil when it will not say.
+    static func processPath(_ pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        return length > 0 ? String(cString: buffer) : nil
+    }
+
+    /// The process as the kernel shows it now, with its argv and executable path read between two
+    /// readings of the process itself: a process that was replaced while they were read is not
+    /// returned. Another user's process and a zombie are not either.
     static func liveFacts(of pid: Int32, read: (Int32) -> KernelLookup = SessionStop.readKernel,
                           arguments: (Int32) -> [String]? = { ProcessTree.arguments(of: $0) },
+                          path: (Int32) -> String? = SessionStop.processPath,
                           uid: uid_t = getuid()) -> ProcessFacts? {
         guard case .found(let info) = read(pid), info.kp_proc.p_stat != SZOMB, info.kp_eproc.e_ucred.cr_uid == uid
         else { return nil }
         let argv = arguments(pid)
+        let executable = path(pid) ?? ""
         guard case .found(let again) = read(pid), startTime(again) == startTime(info),
               ProcessTree.name(of: again) == ProcessTree.name(of: info) else { return nil }
-        return ProcessFacts(pid: pid, comm: ProcessTree.name(of: info), started: startTime(info),
+        return ProcessFacts(pid: pid, comm: ProcessTree.name(of: info), path: executable, started: startTime(info),
                             tty: deviceName(info.kp_eproc.e_tdev), argv: argv)
     }
 
@@ -339,20 +404,22 @@ enum SessionStop {
         /// has not yet reaped.
         case gone
         /// Something is there that cannot be told to be the target: the read failed, or the pid now
-        /// shows another command or terminal, or belongs to another user.
+        /// shows another command or terminal, or belongs to another user, or the target itself has no
+        /// command name or real terminal on record.
         case unsure
     }
 
-    static func gate(_ target: StopTarget, _ lookup: KernelLookup, uid: uid_t = getuid()) -> Gate {
+    static func gate(_ target: StopTarget, _ lookup: KernelLookup, uid: uid_t = getuid(),
+                     ttyOf: (dev_t) -> String = SessionStop.deviceName) -> Gate {
         switch lookup {
         case .gone: return .gone
         case .failed: return .unsure
         case .found(let info):
             if info.kp_proc.p_stat == SZOMB { return .gone }
             if abs(startTime(info).timeIntervalSince(target.started)) > sameStartTolerance { return .gone }
-            guard info.kp_eproc.e_ucred.cr_uid == uid else { return .unsure }
-            if !target.comm.isEmpty, ProcessTree.name(of: info) != target.comm { return .unsure }
-            if !target.tty.isEmpty, deviceName(info.kp_eproc.e_tdev) != target.tty { return .unsure }
+            guard info.kp_eproc.e_ucred.cr_uid == uid, !target.comm.isEmpty, ttyName(target.tty) != nil,
+                  ProcessTree.name(of: info) == target.comm, ttyOf(info.kp_eproc.e_tdev) == target.tty
+            else { return .unsure }
             return .same
         }
     }
@@ -371,27 +438,34 @@ enum SessionStop {
     }
 
     /// The last look before the signal, and the only thing that can say yes: an ordinary other process
-    /// that is still the target. Pure over its lookup, so a test can ask it about any pid without sending
-    /// anything.
+    /// that is still the target and, for a Codex TUI, still holds that thread's rollout and no other.
+    /// Pure over its lookups, so a test can ask it about any pid without sending anything.
     static func decide(_ target: StopTarget, read: (Int32) -> KernelLookup = SessionStop.readKernel,
+                       ttyOf: (dev_t) -> String = SessionStop.deviceName,
+                       openFiles: (Int32) -> [String]? = { ProcessTree.checkedOpenFilePaths(of: $0) },
                        own: Int32 = getpid()) -> SignalDecision {
         guard mayTerm(target.pid, own: own) else { return .refuse }
-        switch gate(target, read(target.pid)) {
-        case .same: return .send
+        switch gate(target, read(target.pid), ttyOf: ttyOf) {
         case .gone: return .gone
         case .unsure: return .refuse
+        case .same: break
         }
+        if let thread = target.thread {
+            guard let files = openFiles(target.pid), CodexTerminals.holdsOnlyRollout(of: thread, in: files) else { return .refuse }
+        }
+        return .send
     }
 
-    /// The one request: decide, then a single termination request to the one pid.
+    /// The one request: decide, then a single termination request to the one pid. A refusal here is
+    /// Bellhop's own, not the system's.
     static func liveSignal(_ target: StopTarget) -> SignalResult {
         switch decide(target) {
         case .gone: return .gone
-        case .refuse: return .denied
+        case .refuse: return .refused
         case .send: break
         }
         let pid = target.pid
-        if kill(pid, SIGTERM) == 0 { return .sent }
+        if kill(pid, Darwin.SIGTERM) == 0 { return .sent }
         return errno == ESRCH ? .gone : .denied
     }
 
