@@ -111,7 +111,7 @@ private let planted = "sk-planted-not-a-real-key"
     }
 
     @Test func theBundledCodexIsFoundByNumericVersion() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-shared-ext-\(UUID().uuidString)")
+        let root = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-shared-ext-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         func install(_ dir: String, executable: Bool) throws {
             let bin = root.appendingPathComponent(dir).appendingPathComponent("bin/darwin-arm64", isDirectory: true)

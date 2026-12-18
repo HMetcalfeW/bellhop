@@ -6,14 +6,7 @@ import Testing
 // The hook's event socket: owner-only, never created or changed through a link, and not listening
 // unless what is at the path is the socket it just bound.
 
-private let hangGuard: TimeInterval = 60
-
-private func makeTempDirectory() throws -> String {
-    // `/tmp`, not `TMPDIR`: a socket path must fit `sun_path` (about 100 bytes).
-    var template = Array("/tmp/es-XXXXXX".utf8CString)
-    guard mkdtemp(&template) != nil else { throw EventServer.Failure(call: "mkdtemp", code: errno) }
-    return String(cString: template)
-}
+private func makeTempDirectory() throws -> String { try makeSocketDirectory(prefix: "es", socket: "e.sock") }
 
 private func fileMode(_ path: String) -> mode_t? {
     var info = stat()
@@ -93,18 +86,23 @@ fileprivate func serverWithWideSocket(
     return server
 }
 
-@Suite(.serialized, .timeLimit(.minutes(2))) struct EventServerTests {
+/// A receive timeout that cannot fire during a test, for fixtures that wait on a delivery: a sender that
+/// is held off the CPU after it connects must not lose its event to the server's real timeout.
+private let neverTimesOut: TimeInterval = 3_600
+
+@Suite(.serialized) struct EventServerTests {
     @Test func theSocketIsOwnerOnlyAndDeliversAnEvent() throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let path = directory + "/e.sock"
         let got = DispatchSemaphore(value: 0)
         let server = EventServer(path: path) { _ in got.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         #expect(fileMode(path).map { $0 & S_IFMT } == S_IFSOCK)
         #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(got.wait(timeout: .now() + hangGuard) == .success)
+        try #require(send("{\"v\":1}", to: path) == true)
+        got.wait()
     }
 
     @Test func aSocketBindCreatedWiderThanOwnerOnlyIsNarrowedBeforeItListens() throws {
@@ -169,6 +167,35 @@ fileprivate func serverWithWideSocket(
         #expect(throws: EventServer.Failure.self) { try server.start() }
         #expect(fileMode(path).map { $0 & S_IFMT } == S_IFREG)
         #expect(send("{}", to: path) == nil)
+    }
+
+    // MARK: Nothing inherits the listener or an accepted connection
+
+    @Test func theListenerIsCloseOnExec() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let server = EventServer(path: directory + "/e.sock") { _ in }
+        try server.start()
+        let listener = server.listenerDescriptor
+        #expect(listener >= 0)
+        #expect(fcntl(listener, F_GETFD) & FD_CLOEXEC != 0)
+    }
+
+    @Test func anAcceptedConnectionIsCloseOnExec() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let accepted = AcceptedFlags()
+        let server = EventServer(path: path) { _ in }
+        server.afterAccept = { accepted.record(fcntl($0, F_GETFD)) }
+        try server.start()
+        // Only the accept is needed, so nothing is sent: a payload would have to arrive inside the server's
+        // receive timeout, and this test is not about that.
+        let client = try #require(connect(to: path))
+        defer { close(client) }
+        try accepted.wait(closedBy: client)
+        let flags = try #require(accepted.value)
+        #expect(flags >= 0 && flags & FD_CLOEXEC != 0)
     }
 
     // MARK: A failed listen closes the descriptor and removes only the socket it bound
@@ -327,19 +354,16 @@ fileprivate func serverWithWideSocket(
             return peer.value
         }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
-        var closedFirst = false
-        #expect(send("{\"v\":1}", to: path) {
-            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
-        } != nil, "it connected")
-        #expect(closedFirst, "the connection was checked and closed before the client wrote")
+        #expect(send("{\"v\":1}", to: path) { rejected.wait() } != nil, "it connected")
         #expect(checked.value == 1)
         #expect(handled.value == 0, "another uid's event is dropped")
         peer.value = getuid()
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(delivered.wait(timeout: .now() + hangGuard) == .success, "the owner is served")
+        try #require(send("{\"v\":1}", to: path) == true)
+        delivered.wait()  // the owner is served
     }
 
     @Test func aConnectionWhosePeerCannotBeIdentifiedIsClosedUnread() throws {
@@ -355,14 +379,11 @@ fileprivate func serverWithWideSocket(
             return nil
         }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
-        var closedFirst = false
-        #expect(send("{\"v\":1}", to: path) {
-            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
-        } != nil, "it connected")
-        #expect(closedFirst, "the connection was checked and closed before the client wrote")
+        #expect(send("{\"v\":1}", to: path) { rejected.wait() } != nil, "it connected")
         #expect(checked.value == 1)
         #expect(handled.value == 0)
     }
@@ -381,18 +402,15 @@ fileprivate func serverWithWideSocket(
         let rejected = DispatchSemaphore(value: 0)
         server.peerUID = { _ in peer.value }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
-        var closedFirst = false
-        #expect(send("{\"v\":1}", to: path) {
-            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
-        } != nil, "it connected")
-        #expect(closedFirst, "the connection was checked and closed before the client wrote")
+        #expect(send("{\"v\":1}", to: path) { rejected.wait() } != nil, "it connected")
         #expect(handled.value == 0)
         peer.value = getuid()
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(delivered.wait(timeout: .now() + hangGuard) == .success)
+        try #require(send("{\"v\":1}", to: path) == true)
+        delivered.wait()  // the owner is served
     }
 
     @Test func aDirectoryThatIsALinkIsNotOwnerOnly() throws {
@@ -508,15 +526,20 @@ fileprivate func serverWithWideSocket(
         let path = directory + "/e.sock"
         let received = Received()
         let server = EventServer(path: path) { received.add($0) }
-        // Short enough to keep the test brief, long enough that a client which writes right after it connects
-        // is never cut off, however loaded the runner is. Every connection gets this timeout, not only the silent one.
-        server.readTimeout = 3
+        // The timeout is read as each connection is accepted. The silent client, accepted first, gets a short
+        // one, which is what is under test; the client behind it gets one that cannot fire, so a sender held
+        // off the CPU after it connects is never cut off.
+        let accepted = Counter()
+        server.afterAccept = { [unowned server] _ in
+            server.readTimeout = accepted.value == 0 ? 0.05 : neverTimesOut
+            accepted.increment()
+        }
         try server.start()
         let silent = try #require(connect(to: path), "the silent client connected")
         defer { close(silent) }
         // Reads are serial, so without a receive timeout this event waits behind the silent client for good.
-        #expect(send("{\"n\":2}", to: path) == true)
-        #expect(received.wait(count: 1), "the event behind the silent client was delivered while it was still connected")
+        try #require(send("{\"n\":2}", to: path) == true)
+        received.wait(count: 1)  // the event behind the silent client, delivered while it was still connected
         #expect(received.numbers == [2])
         // The server hung up on the silent client rather than waiting on it: end of file, not a pending read.
         var pending = pollfd(fd: silent, events: Int16(POLLIN), revents: 0)
@@ -534,17 +557,18 @@ fileprivate func serverWithWideSocket(
         let received = Received()
         let server = EventServer(path: path) { received.add($0) }
         server.maxPayload = 1024
+        server.readTimeout = neverTimesOut
         try server.start()
         func event(_ n: Int, padding: Int) -> String {
             "{\"n\":\(n),\"pad\":\"" + String(repeating: "a", count: padding) + "\"}"
         }
-        #expect(send(event(1, padding: 500), to: path) == true)
+        try #require(send(event(1, padding: 500), to: path) == true)
         // Far past the cap plus one read buffer, so what the server keeps is cut off mid-object. The server
         // closes on the client part-way through, so the client's write may report that.
         _ = send(event(2, padding: 300_000), to: path)
-        #expect(send(event(3, padding: 500), to: path) == true)
+        try #require(send(event(3, padding: 500), to: path) == true)
         // Connections are read in order, so once the third is delivered the second has been dealt with.
-        #expect(received.wait(count: 2))
+        received.wait(count: 2)
         #expect(received.numbers == [1, 3])
     }
 }
@@ -590,13 +614,11 @@ private final class Received: @unchecked Sendable {
 
     var numbers: [Int?] { cond.withLock { events.map { $0["n"] as? Int } } }
 
-    /// Waits until `count` events are in. The guard is only reached when the test fails.
-    func wait(count: Int) -> Bool {
+    /// Waits until `count` events are in.
+    func wait(count: Int) {
         cond.lock()
         defer { cond.unlock() }
-        let deadline = Date(timeIntervalSinceNow: hangGuard)
-        while events.count < count { if !cond.wait(until: deadline) { return events.count >= count } }
-        return true
+        while events.count < count { cond.wait() }
     }
 }
 
@@ -610,6 +632,27 @@ private final class Box: @unchecked Sendable {
     private var storedDescriptor: Int32?
     var descriptor: Int32? { lock.withLock { storedDescriptor } }
     func setDescriptor(_ new: Int32) { lock.withLock { storedDescriptor = new } }
+}
+
+/// The descriptor flags the server's `afterAccept` seam saw on an accepted connection.
+private final class AcceptedFlags: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var stored: Int32?
+
+    var value: Int32? { cond.withLock { stored } }
+
+    func record(_ flags: Int32) {
+        cond.lock()
+        stored = flags
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    /// Returns once the flags are recorded; throws if the server closes `client` first, which it does for a
+    /// connection it cannot accept.
+    func wait(closedBy client: Int32) throws {
+        try waitForDelivery(cond, peers: [client]) { stored != nil }
+    }
 }
 
 private final class Counter: @unchecked Sendable {

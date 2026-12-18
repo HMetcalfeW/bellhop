@@ -133,7 +133,7 @@ import Testing
     typealias F = PreviewFixtures
 
     private func tempDir() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-sp3-\(UUID().uuidString)", isDirectory: true)
+        TestEnv.temporaryDirectory.appendingPathComponent("bellhop-sp3-\(UUID().uuidString)", isDirectory: true)
     }
 
     @Test func bytesLandUnderAnM4AName() async throws {

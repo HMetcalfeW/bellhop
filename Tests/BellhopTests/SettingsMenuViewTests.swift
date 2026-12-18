@@ -11,7 +11,7 @@ import Testing
 /// A Codex checker that reads no real file and runs no real command, for rigs that open settings.
 func fakeCodexHooks() -> CodexHooks {
     CodexHooks(binary: "/x/bellhop-hook",
-               hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+               hooksURL: { TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
                runner: { _, _, completion in completion(1, "") })
 }
 
@@ -764,7 +764,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
         init(codexMentionsHooks: Bool = false, codexExit: Int32 = 0, codexOutput: String = "") {
             _ = TestEnv.support
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
+            let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
             if codexMentionsHooks { try? "{\"hooks\":\"'/x/bellhop-hook' codex\"}".write(to: file, atomically: true, encoding: .utf8) }
             let codexRuns = codexRuns
             let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, args, completion in
@@ -1580,6 +1580,27 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(stray.isEmpty, "only the provider icon carries hue \(stray.prefix(3))")
     }
 
+    @Test func aRenderNeverDrawsAnIconTheSharedStoreHoldsWhileIconsAreOff() throws {
+        let priorEnabled = AgentIcons.shared.enabled
+        let priorIcon = AgentIcons.shared.cached(agent: "claude")
+        defer {
+            AgentIcons.shared.inject(priorIcon, agent: "claude")
+            AgentIcons.shared.enabled = priorEnabled
+        }
+        // `enabled` is left as the test environment set it: a real install's icon arriving late looks the same.
+        let orange = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor(red: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        AgentIcons.shared.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
+        let px = try render(SettingsModel.demo(.hooks))
+        let ear = ear
+        #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "the glyph tile, not the logo")
+        let hue = px.chroma(in: CGRect(x: ear + 20, y: notch.height + 20, width: 24, height: 24), over: 24)
+        #expect(hue.isEmpty, "no hue at the tile: \(hue.prefix(3))")
+    }
+
     @Test func thePointerNeverLightsAHooksRowButTheKeyboardDoes() async throws {
         let healthy = SettingsModel.demo(.hooks)
         let pointer = try render(healthy, hover: .toggleHook(.claude))
@@ -1622,7 +1643,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @MainActor @Suite struct SettingsMenuMountTests {
     init() { _ = TestEnv.support }
 
-    private func hosted(_ c: IslandController) -> NSHostingView<some View> {
+    private func hosted(_ c: IslandController) -> (host: NSHostingView<some View>, window: NSWindow) {
         let ui = c.ui
         ui.notch = notch
         let size = Metrics.panelSize(notch: ui.notch)
@@ -1632,18 +1653,13 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        return host
-    }
-
-    private func settle(_ until: () -> Bool) {
-        let deadline = Date().addingTimeInterval(3)
-        while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        return (host, window)
     }
 
     // A headless hosting view runs layout but no scroll animation or display pass, so the scroll
     // itself is checked by eye on the running app. What this pins is the mount: rows below the fold
     // are not laid out (the list is lazy), yet a key reaches them and asks the list to reveal them.
-    @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() throws {
+    @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() async throws {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
@@ -1659,9 +1675,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.perform(.settings(.open))
         c.perform(.settings(.openPage(.sounds)))
         c.perform(.settings(.editSlot(SoundSlot(bucket: "codex", moment: .finished))))
-        let host = hosted(c)
-        settle { c.ui.listRegion != nil && !c.ui.targets.isEmpty }
-        _ = host
+        let (host, window) = hosted(c)
+        // The lazy list has laid out a screenful: a row reaches the foot of the list's region. Row 30 being
+        // absent is read from that update.
+        try await mainActorWait {
+            guard let region = c.ui.listRegion else { return false }
+            return c.ui.targets.contains { $0.rect.maxY >= region.maxY - 0.5 }
+        }
+        withExtendedLifetime((host, window)) {}
         let rows = c.settingsModel!.keyRows
         let target = rows[29]
         #expect(rows.count == 42)
@@ -1671,7 +1692,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(c.settingsModel?.reveal == target)
     }
 
-    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() {
+    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() async throws {
         // The island's shadow is drawn on the flattened island; the picker's AppKit field must survive it.
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
@@ -1680,8 +1701,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.set(.expanded, opener: .click)
         c.ui.settingsOpen = true
         c.ui.settingsModel = SettingsModel.demo(route: .picker(slot), tab: .builtin)
-        let host = hosted(c)
-        settle { !c.ui.nativeRegions.isEmpty }
+        let (host, window) = hosted(c)
+        try await mainActorWait { c.ui.nativeRegions.contains { $0.kind == .text } }
+        withExtendedLifetime(window) {}
         #expect(c.ui.nativeRegions.map(\.kind) == [.text])
         func fields(_ v: NSView) -> Int { (v is NSTextField ? 1 : 0) + v.subviews.map(fields).reduce(0, +) }
         #expect(fields(host) >= 1, "the text field is in the hierarchy")

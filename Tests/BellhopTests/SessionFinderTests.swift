@@ -118,7 +118,7 @@ import Testing
     }
 
     @Test func gitMetadataFollowsAnOutOfTreeWorktreeAndItsOwnHead() throws {
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-git-\(UUID().uuidString)")
+        let base = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-git-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: base) }
         let project = base.appendingPathComponent("named-repository")
         let git = project.appendingPathComponent(".git")

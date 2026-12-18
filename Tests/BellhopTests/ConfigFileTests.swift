@@ -5,7 +5,7 @@ import Testing
 
 /// A fresh directory in the temporary folder, removed by the caller. Nothing here touches a real home.
 private func tempDirectory() throws -> URL {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+    let url = TestEnv.temporaryDirectory
         .appendingPathComponent("config-file-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url
