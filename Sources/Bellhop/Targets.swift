@@ -22,9 +22,22 @@ enum IslandTarget: Hashable {
     case automationSettings
     case dismissJumpRecovery
     case notice(NoticeAction)  // the button on a status notice
+    case approval(ApprovalAction)  // a control of the approval card or of a stub under it
+    /// The card's own stop in the keyboard order, and the pointer's target over its body. Performing
+    /// it does nothing: Return, Space and Delete on a highlighted card decide nothing.
+    case approvalCard
 
     var isJumpRecoveryAction: Bool {
         self == .retryJump || self == .resumeClosedSession || self == .automationSettings || self == .dismissJumpRecovery
+    }
+
+    /// Part of the approval card or its stubs: none of these is a row of the list, none is a key row
+    /// except the card itself, and none names a session for Delete or the right-click menu.
+    var isApprovalSurface: Bool {
+        switch self {
+        case .approval, .approvalCard: true
+        default: false
+        }
     }
 
     /// The live session a row, or its ×, stands for.
@@ -56,10 +69,24 @@ enum IslandTarget: Hashable {
     var inList: Bool {
         switch self {
         case .jump, .resume, .setup, .showMore, .historyToggle, .dismiss: true
-        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice: false
+        case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
+             .approval, .approvalCard: false
         case .settings(let action): action.inList
         }
     }
+}
+
+/// What a control of the approval card does. Allow and Deny carry the request id the card showed,
+/// so a press can only ever answer that request.
+enum ApprovalAction: Hashable {
+    case allow(String)
+    case deny(String)
+    /// "Click to answer": makes a hover-opened island the user's. Decides nothing.
+    case claim
+    /// "Answer in Terminal": hands this session's requests back, then jumps.
+    case terminal(String)
+    /// A stub: opens this session's card. Decides nothing.
+    case show(String)
 }
 
 struct TargetFrame: Equatable {
@@ -99,7 +126,9 @@ extension EnvironmentValues {
 }
 
 /// Registers the frame for click routing and exposes the view as a button to accessibility.
-/// An accessibility press is deliberate, so it skips the click-count and guard rules.
+/// An accessibility press is deliberate, so it skips the click-count and guard rules. The approval
+/// buttons are the exception: the controller treats their press as its own input kind and asks
+/// the arming rules before it decides anything.
 struct IslandTargetModifier: ViewModifier {
     let target: IslandTarget
     var isToggle = false

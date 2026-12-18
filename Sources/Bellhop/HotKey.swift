@@ -16,6 +16,10 @@ enum KeyAction: Equatable {
     case remove
     /// Settings only: Back, Right (open the highlighted row if it has a chevron) and Space.
     case left, right, space
+    /// Command-Return and Command-D: the chords that answer the open approval card. Plain Return never does.
+    case allow, deny
+    /// Tab and Shift-Tab: the same as Down and Up in the list view, nothing anywhere else.
+    case tab(Int)
 }
 
 /// Pure keyboard decisions. The controller reads keys and rows; this decides.
@@ -30,11 +34,16 @@ enum KeyPolicy {
     static let enterKey = 76  // the keypad's
     static let delete = 51  // the key labelled delete or backspace
     static let forwardDelete = 117
+    static let tab = 48
 
     static func action(keyCode: Int, characters: String?, modifiers: NSEvent.ModifierFlags = []) -> KeyAction {
         let held = modifiers.intersection([.command, .shift, .option, .control])
         if held == .command, characters?.lowercased() == "f" { return .find }
+        // The main Return key only: the keypad's Enter and Command-Delete (beside Return) never answer.
+        if held == .command, keyCode == returnKey { return .allow }
+        if held == .command, characters?.lowercased() == "d" { return .deny }
         if keyCode == escape { return .close }
+        if keyCode == tab, held.isEmpty || held == .shift { return .tab(held.isEmpty ? 1 : -1) }
         guard held.isEmpty else { return .none }
         switch keyCode {
         case up: return .move(-1)
