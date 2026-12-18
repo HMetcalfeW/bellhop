@@ -150,6 +150,133 @@ import Testing
         #expect(text(kept) == message)
     }
 
+    // MARK: Secret in the final message
+
+    /// Built at run time so no scanner mistakes this file for one that holds a credential.
+    private let secret = "sk-ant-" + String(repeating: "Qw7_", count: 8)
+    private let hadSecret = HookDialect.hadSecretKey
+
+    /// A message of `length` characters whose 1,500 kept head, dropped middle and 2,500 kept tail are plain
+    /// words, with `head`, `middle` and `tail` set a space in from the start of each part.
+    private func message(length: Int = 5000, head: String = "", middle: String = "", tail: String = "") -> String {
+        func part(_ text: String, _ count: Int) -> String {
+            String((" " + text + String(repeating: " word", count: count)).prefix(count))
+        }
+        return part(head, 1500) + part(middle, length - 4000) + part(tail, 2500)
+    }
+
+    private func flag(_ text: String) -> Bool? { claude(["last_assistant_message": text])[hadSecret] as? Bool }
+
+    @Test func aSecretOnlyInTheDroppedMiddleSetsTheFlag() {
+        let long = message(middle: "the key is \(secret) for now")
+        let event = claude(["last_assistant_message": long])
+        #expect(!text(event["last_assistant_message"]).contains(secret))
+        #expect(event[hadSecret] as? Bool == true)
+    }
+
+    @Test(arguments: [true, false])
+    func aSecretInTheKeptHeadOrTailSetsTheFlag(inHead: Bool) {
+        let long = inHead ? message(head: "the key is \(secret) for now") : message(tail: "the key is \(secret) for now")
+        let event = claude(["last_assistant_message": long])
+        #expect(text(event["last_assistant_message"]).contains(secret))
+        #expect(event[hadSecret] as? Bool == true)
+    }
+
+    @Test func aVendorKeyAndAKeywordDigestInTheMiddleSetTheFlag() {
+        #expect(flag(message(middle: "npm_" + String(repeating: "a", count: 36))) == true)
+        #expect(flag(message(middle: "cache key: " + "9fceb02d0ae598e95dc970b74767f19372d61af8")) == true)
+    }
+
+    @Test func aLongMessageWithoutASecretHasNoFlag() {
+        let event = claude(["last_assistant_message": message(middle: "Shall I merge it? See 9fceb02d0ae598e95dc970b74767f19372d61af8.")])
+        #expect(event[hadSecret] == nil)
+        #expect(text(event["last_assistant_message"]).count == 4003)
+    }
+
+    @Test func aMessageOfExactlyFourThousandIsNotJudgedByTheHook() {
+        // The app receives it whole and judges it itself.
+        #expect(flag(message(length: 4000, head: "the key is \(secret) for now")) == nil)
+        #expect(flag(message(length: 4001, head: "the key is \(secret) for now")) == true)
+    }
+
+    @Test func aSecretSplitByAnInvisibleCharacterOrALineBreakIsStillFound() {
+        let split = "pass" + "\u{200B}" + "word: hunter2abc"
+        #expect(SmartText.hasSecret(split))
+        #expect(flag(message(middle: split)) == true)
+        let broken = "pass" + "word:\n\n  hunter2abc"
+        #expect(SmartText.hasSecret(broken))
+        #expect(flag(message(middle: broken)) == true)
+    }
+
+    @Test func aMessageTooLongToScanInTimeCountsAsHoldingASecret() {
+        let huge = String(repeating: "word ", count: HookDialect.judgeLimit / 5 + 1)
+        #expect(huge.count > HookDialect.judgeLimit)
+        let event = claude(["last_assistant_message": huge])
+        #expect(event[hadSecret] as? Bool == true)
+        #expect(text(event["last_assistant_message"]).count == 4003)
+    }
+
+    @Test func theLimitCountsUTF16UnitsNotCharacters() {
+        let limit = HookDialect.judgeLimit
+        // Scanned at the limit: a clean message of exactly `limit` units has no flag.
+        let atLimit = String(repeating: "\u{1F600}", count: limit / 2)
+        #expect(atLimit.utf16.count == limit)
+        #expect(claude(["last_assistant_message": atLimit])[hadSecret] == nil)
+        // One unit more is not scanned and counts as holding a secret.
+        #expect(claude(["last_assistant_message": "x" + atLimit])[hadSecret] as? Bool == true)
+        // A secret inside a message at the limit is found by the scan itself.
+        let withSecret = " the key is \(secret) " + String(repeating: "w", count: limit - 100)
+        #expect(withSecret.utf16.count <= limit)
+        #expect(claude(["last_assistant_message": withSecret])[hadSecret] as? Bool == true)
+        // Combining marks make a Character of two units: the Character count is half the unit count.
+        let marks = String(repeating: "e\u{301}", count: limit / 2 + 1)
+        #expect(marks.count < limit && marks.utf16.count > limit)
+        #expect(claude(["last_assistant_message": marks])[hadSecret] as? Bool == true)
+    }
+
+    @Test func aLongRunOfNameCharactersJustUnderTheLimitStillFindsAKeyAndValue() {
+        // The key rule looks ahead over the whole run; the limit keeps the run short enough for that.
+        let run = String(repeating: "w", count: HookDialect.judgeLimit - 20)
+        #expect(claude(["last_assistant_message": run + "password=x"])[hadSecret] as? Bool == true)
+        #expect(claude(["last_assistant_message": run + " password"])[hadSecret] == nil)
+    }
+
+    @Test(arguments: ["string", "number one", "number one point zero", "number zero", "object", "list"])
+    func aFlagOfAnyOtherTypeInThePayloadIsDropped(kind: String) {
+        let value: Any = switch kind {
+        case "string": "true"
+        case "number one": 1
+        case "number one point zero": 1.0
+        case "number zero": 0
+        case "object": ["a": 1]
+        default: [true]
+        }
+        #expect(claude(["last_assistant_message": message(), hadSecret: value])[hadSecret] == nil)
+        #expect(claude(["last_assistant_message": message(middle: secret), hadSecret: value])[hadSecret] as? Bool == true)
+    }
+
+    @Test(arguments: ["key\u{001B}: ", "key\u{200B}: ", "ke\u{200D}y: ", "pass\u{200B}word: "])
+    func aHiddenCharacterInsideTheKeywordDoesNotHideTheSecret(lead: String) {
+        let value = lead.hasPrefix("pass") ? "hunter2abc" : "9fceb02d0ae598e95dc970b74767f19372d61af8"
+        #expect(flag(message(middle: lead + value)) == true)
+        #expect(flag(message(middle: "plain " + value)) == nil)
+    }
+
+    @Test func theFlagIsOnlyEverTrueAndNeverComesFromThePayload() {
+        // Another process cannot make the hook say a message was clean or secret.
+        let clean = claude(["last_assistant_message": message(), hadSecret: true])
+        #expect(clean[hadSecret] == nil)
+        let short = claude(["last_assistant_message": "Done.", hadSecret: true])
+        #expect(short[hadSecret] == nil)
+        let secretive = claude(["last_assistant_message": message(middle: secret), hadSecret: false])
+        #expect(secretive[hadSecret] as? Bool == true)
+    }
+
+    @Test(arguments: ["prompt", "message", "error"])
+    func otherLongFieldsAreNotJudged(key: String) {
+        #expect(claude([key: message(middle: secret)])[hadSecret] == nil)
+    }
+
     @Test func valuesTrimmingDoesNotOwnAreUntouched() {
         let error: [String: Any] = ["code": 7, "text": String(repeating: "e", count: 5000)]
         let input: [String: Any] = ["count": 3, "flag": true, "ratio": 1.5]
