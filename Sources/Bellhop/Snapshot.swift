@@ -791,10 +791,17 @@ enum SmartSettingsDemoState: String, CaseIterable {
     case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
     case modelNotFound = "model-not-found"
     case rootReady = "root-ready", rootRejected = "root-rejected"
+    case onDevice = "on-device", onDeviceAIOff = "on-device-ai-off", onDeviceNotReady = "on-device-not-ready"
+    case onDeviceIneligible = "on-device-ineligible", onDeviceIneligibleSelected = "on-device-ineligible-selected"
+    case onDeviceOldMacOS = "on-device-old-macos", onDeviceNotInBuild = "on-device-not-in-build"
+    case onDeviceTested = "on-device-tested", onDeviceTooLong = "on-device-too-long"
+    case onDeviceNotResponding = "on-device-not-responding", commandTitlesOnly = "command-titles-only"
+    case rootOnDeviceNotReady = "root-on-device-not-ready", rootOnDeviceNotResponding = "root-on-device-not-responding"
 
     var fileName: String {
         switch self {
-        case .rootReady, .rootRejected: "settings-\(rawValue.replacingOccurrences(of: "root-", with: "root-smart-"))"
+        case .rootReady, .rootRejected, .rootOnDeviceNotReady, .rootOnDeviceNotResponding:
+            "settings-\(rawValue.replacingOccurrences(of: "root-", with: "root-smart-"))"
         default: "settings-smart-\(rawValue)"
         }
     }
@@ -803,7 +810,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
         switch self {
         case .model, .modelList, .modelListFailed, .modelBadID, .modelNotFound: .smartModel
         case .sent: .smartSent
-        case .rootReady, .rootRejected: .root
+        case .rootReady, .rootRejected, .rootOnDeviceNotReady, .rootOnDeviceNotResponding: .root
         default: .smart
         }
     }
@@ -842,6 +849,31 @@ enum SmartSettingsDemoState: String, CaseIterable {
             s.provider = .claudeAPI; s.keyStatus = key; s.model = "claude-opus-9-9"; s.problem = .modelNotFound
             s.requestsToday = 4
         case .sent: break
+        case .onDevice:
+            s.provider = .onDevice; s.requestsToday = 14
+        case .onDeviceAIOff:
+            s.provider = .onDevice; s.onDeviceStatus = .appleIntelligenceOff
+        case .onDeviceNotReady, .rootOnDeviceNotReady:
+            s.provider = .onDevice; s.onDeviceStatus = .notReady
+        case .onDeviceIneligible:
+            s.onDeviceStatus = .notEligible
+        case .onDeviceIneligibleSelected:
+            s.provider = .onDevice; s.onDeviceStatus = .notEligible
+        case .onDeviceOldMacOS:
+            s.onDeviceStatus = .needsMacOS26
+        case .onDeviceNotInBuild:
+            s.onDeviceStatus = .notInBuild
+        case .onDeviceTested:
+            s.provider = .onDevice; s.requestsToday = 15
+            s.test = .passed(title: "Speed up hover", seconds: 0.7)
+        case .onDeviceTooLong:
+            s.provider = .onDevice; s.requestsToday = 15
+            s.test = .failed(reason: SmartCopy.reason(for: .overLimit))
+        case .onDeviceNotResponding, .rootOnDeviceNotResponding:
+            s.provider = .onDevice; s.problem = .notResponding; s.requestsToday = 20
+        case .commandTitlesOnly:
+            s.provider = .command; s.commandStatus = .chosen(fileName: "ollama-classifier"); s.commandModel = "llama3.2"
+            s.refusedTask = .turnSummary; s.requestsToday = 31
         }
         switch self {
         case .modelList:
