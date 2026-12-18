@@ -127,6 +127,22 @@ struct ApprovalGateTests {
         #expect(evaluate(request("apply_patch", ["command": 5], agent: "codex")) == .no(.malformed))
     }
 
+    @Test("apply_patch with more than one payload key is malformed")
+    func applyPatchDuplicateKeysRejected() {
+        let benign = "*** Begin Patch\n*** Update File: src/a.swift\n*** End Patch"
+        let protected = "*** Begin Patch\n*** Update File: .git/config\n*** End Patch"
+        #expect(isEligible(evaluate(request("apply_patch", ["command": benign], agent: "codex"))))
+        #expect(isEligible(evaluate(request("apply_patch", ["input": benign], agent: "codex"))))
+        #expect(isEligible(evaluate(request("apply_patch", ["patch": benign], agent: "codex"))))
+        #expect(evaluate(request("apply_patch", ["command": benign, "patch": protected], agent: "codex")) == .no(.malformed))
+        #expect(evaluate(request("apply_patch", ["command": benign, "patch": benign], agent: "codex")) == .no(.malformed))
+        #expect(evaluate(request("apply_patch", ["input": benign, "patch": protected], agent: "codex")) == .no(.malformed))
+        #expect(evaluate(request("apply_patch", ["command": benign, "input": benign], agent: "codex")) == .no(.malformed))
+        #expect(evaluate(request("apply_patch", ["command": benign, "input": benign, "patch": benign], agent: "codex"))
+                == .no(.malformed))
+        #expect(evaluate(request("apply_patch", ["command": benign, "patch": NSNull()], agent: "codex")) == .no(.malformed))
+    }
+
     @Test("apply_patch headers cannot hide behind CRLF, indentation or odd spacing", arguments: [
         // CRLF line endings: Swift reads "\r\n" as one Character, so a split on "\n" misses them
         "*** Begin Patch\r\n*** Update File: ok.swift\r\n*** Update File: ../outside.swift\r\n*** End Patch",
@@ -199,6 +215,21 @@ struct ApprovalGateTests {
                                            "replace_all": "yes"])) == .no(.malformed))
         #expect(evaluate(request("MultiEdit", ["file_path": "a.swift", "edits": [
             ["old_string": "x", "new_string": "y", "replace_all": 5]]])) == .no(.malformed))
+        // JSON numbers 0 and 1 bridge to Bool via NSNumber; only true JSON booleans are accepted.
+        for bad: Any in [0, 1] {
+            #expect(evaluate(request("Edit", ["file_path": "a.swift", "old_string": "a", "new_string": "b",
+                                               "replace_all": bad])) == .no(.malformed))
+            #expect(evaluate(request("MultiEdit", ["file_path": "a.swift", "edits": [
+                ["old_string": "x", "new_string": "y", "replace_all": bad]]])) == .no(.malformed))
+        }
+        let jsonZero = ToolCase("Edit", #"{"file_path":"a.swift","old_string":"a","new_string":"b","replace_all":0}"#)
+        let jsonOne = ToolCase("Edit", #"{"file_path":"a.swift","old_string":"a","new_string":"b","replace_all":1}"#)
+        let jsonTrue = ToolCase("Edit", #"{"file_path":"a.swift","old_string":"a","new_string":"b","replace_all":true}"#)
+        let jsonFalse = ToolCase("Edit", #"{"file_path":"a.swift","old_string":"a","new_string":"b","replace_all":false}"#)
+        #expect(evaluate(request(jsonZero.tool, jsonZero.input)) == .no(.malformed))
+        #expect(evaluate(request(jsonOne.tool, jsonOne.input)) == .no(.malformed))
+        #expect(show(jsonTrue.input)?.contains("--- replace (every occurrence)") == true)
+        #expect(show(jsonFalse.input)?.contains("every occurrence") == false)
     }
 
     @Test("a Grep whose glob names a protected file or folder is refused", arguments: [
@@ -233,6 +264,30 @@ struct ApprovalGateTests {
         #expect(isEligible(verdict("{a,{b,c}}.swift")))           // nested braces
         #expect(verdict("{src,{.git,lib}}/**") == .no(.protectedPath))
         #expect(verdict("src/{a,b}/{c,.env}") == .no(.protectedPath))
+    }
+
+    @Test("brace expansion enforces nesting depth and comma-branch bounds")
+    func braceExpansionBounds() {
+        #expect(ProtectedPaths.expandBraces("{{{{{{{{{a,b}}}}}}}}}") == nil)
+        #expect(ProtectedPaths.expandBraces("{a,b}}") == nil)
+        #expect(ProtectedPaths.expandBraces("a}") == nil)
+        #expect(ProtectedPaths.expandBraces("{a,{b,{c,{d,{e,{f,{g,{h,i}}}}}}}}")?.count == 9)
+        #expect(ProtectedPaths.expandBraces("{a,{b,{c,{d,{e,{f,{g,{h,{i,j}}}}}}}}}") == nil)
+        let veryDeep = String(repeating: "{", count: 1000) + "a,b" + String(repeating: "}", count: 1000)
+        #expect(ProtectedPaths.expandBraces(veryDeep) == nil)
+
+        let maxBranches = "{" + (1...64).map(String.init).joined(separator: ",") + "}"
+        let overBranches = "{" + (1...65).map(String.init).joined(separator: ",") + "}"
+        let hugeBranches = "{" + (1...5000).map(String.init).joined(separator: ",") + "}"
+        #expect(ProtectedPaths.expandBraces(maxBranches)?.count == 64)
+        #expect(ProtectedPaths.expandBraces(overBranches) == nil)
+        #expect(ProtectedPaths.expandBraces(hugeBranches) == nil)
+
+        for pattern in ["{{{{{{{{{a,b}}}}}}}}}", "{a,b}}", "a}", "{a,{b,{c,{d,{e,{f,{g,{h,{i,j}}}}}}}}}", overBranches, hugeBranches] {
+            #expect(evaluate(request("Grep", ["pattern": "x", "glob": pattern, "path": "a.swift"])) == .no(.protectedPath),
+                    "\(pattern.prefix(40))")
+            #expect(evaluate(request("Glob", ["pattern": pattern])) == .no(.protectedPath), "\(pattern.prefix(40))")
+        }
     }
 
     @Test("an apply_patch target with a control character is malformed")
@@ -1649,6 +1704,57 @@ struct ApprovalPathTests {
         #expect(edit("plain") == .no(.outsideProject))
         #expect(ApprovalPolicy.resolvePath(proj.appendingPathComponent("direct").path) == proj.path + "/sub/new")
         #expect(isEligible(edit("direct")))
+    }
+
+    @Test("on disk: a dangling relative symlink inside a symlinked directory resolves from the real directory and rejects traversal")
+    func danglingRelativeSymlinkInsideSymlinkedDirectoryOnDisk() throws {
+        let fm = FileManager.default
+        let base = try realTempDirectory()
+        defer { try? fm.removeItem(at: base) }
+        let proj = base.appendingPathComponent("proj")
+        let realSub = proj.appendingPathComponent("real_dir")
+        let gitDir = proj.appendingPathComponent(".git")
+        let outside = base.appendingPathComponent("outside")
+        try fm.createDirectory(at: realSub, withIntermediateDirectories: true)
+        try fm.createDirectory(at: gitDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        try fm.createSymbolicLink(at: proj.appendingPathComponent("dir_link"), withDestinationURL: outside)
+        try fm.createSymbolicLink(atPath: outside.appendingPathComponent("dangling").path, withDestinationPath: "secret.txt")
+        try fm.createSymbolicLink(atPath: outside.appendingPathComponent("escape").path, withDestinationPath: "../other.txt")
+
+        try fm.createSymbolicLink(at: proj.appendingPathComponent("in_link"), withDestinationURL: realSub)
+        try fm.createSymbolicLink(atPath: realSub.appendingPathComponent("dangling").path, withDestinationPath: "new.txt")
+        try fm.createSymbolicLink(atPath: realSub.appendingPathComponent("escape").path, withDestinationPath: "../escape.txt")
+
+        try fm.createSymbolicLink(at: proj.appendingPathComponent("git_link"), withDestinationURL: gitDir)
+        try fm.createSymbolicLink(atPath: gitDir.appendingPathComponent("dangling").path, withDestinationPath: "hooks/pre-commit")
+
+        let fakeHome = base.appendingPathComponent("home").path
+        func write(_ path: String) -> Eligibility {
+            let req = request("Write", ["file_path": path, "content": "x"], cwd: proj.path)
+            return ApprovalPolicy.evaluate(request: req, config: config(), away: true, home: fakeHome)
+        }
+
+        #expect(ApprovalPolicy.realPath(proj.appendingPathComponent("dir_link/dangling").path)
+                == outside.path + "/secret.txt")
+        #expect(write("dir_link/dangling") == .no(.outsideProject))
+        #expect(ApprovalPolicy.realPath(proj.appendingPathComponent("dir_link/escape").path) == nil)
+        #expect(write("dir_link/escape") == .no(.outsideProject))
+
+        #expect(ApprovalPolicy.realPath(proj.appendingPathComponent("in_link/dangling").path)
+                == realSub.path + "/new.txt")
+        guard case .eligible(.edit, let show) = write("in_link/dangling") else {
+            Issue.record("expected in_link/dangling inside real_dir to stay eligible")
+            return
+        }
+        #expect(show.contains("Write \(realSub.path)/new.txt"))
+        #expect(ApprovalPolicy.realPath(proj.appendingPathComponent("in_link/escape").path) == nil)
+        #expect(write("in_link/escape") == .no(.outsideProject))
+
+        #expect(ApprovalPolicy.realPath(proj.appendingPathComponent("git_link/dangling").path)
+                == gitDir.path + "/hooks/pre-commit")
+        #expect(write("git_link/dangling") == .no(.protectedPath))
     }
 
     @Test("on disk: a path below a regular file is refused, the cwd must be an existing folder, a new file is fine")

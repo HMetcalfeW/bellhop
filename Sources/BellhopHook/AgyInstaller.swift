@@ -27,9 +27,7 @@ enum AgyInstaller {
 
     static var hooksURL: URL { Installer.home.appendingPathComponent(".gemini/config/hooks.json") }
 
-    /// nil when the file exists but is not a JSON object; an absent or empty file is `[:]`. A file
-    /// that exists but cannot be read also comes back as `[:]` here; the commands check for that
-    /// first (`loadDocument`), because acting on it would treat a hook that is there as absent.
+    /// nil when the file cannot be read or is not a JSON object; an absent or empty file is `[:]`.
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: hooksURL) }
 
     /// Why a command stopped before reading a document, and the exit status it ends with.
