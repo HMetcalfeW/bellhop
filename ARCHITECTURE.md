@@ -33,6 +33,9 @@ jumps to the session's terminal.
         |       |
         |       +--> ntfy server (HTTPS) <--> phone page (docs/remote), end-to-end encrypted
         |
+        +-- external.sock <-- local external signals (opt-in, off by default)
+        |       ExternalEventServer -> ExternalNoticeStore
+        |
    bellhop-hook agy-install / agy-status  (edits ~/.gemini/config/hooks.json only)
    bellhop-hook codex-install / codex-status
         +--> `codex app-server` over stdio, newline-delimited JSON-RPC
@@ -177,7 +180,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `settings.json.bellhop-backup-<time>`, and the same suffix beside `hooks.json` and `config.toml` | Write | A timestamped backup copy made before Bellhop or Codex changes the file (`Installer.backUp`) |
 | `~/.codex/state_5.sqlite` | Read only | Codex thread history (opened `SQLITE_OPEN_READONLY`) |
 | `~/.codex/sessions/` | Read only | Codex rollout files, for titles and usage |
-| `~/Library/Application Support/Bellhop/` | Read and write | `bellhop.sock`, `decide.sock`, `sessions/` (the spool), `usage/`, `launch/`, `sound-settings.json`, `Sounds/`, `relay-audit.jsonl` |
+| `~/Library/Application Support/Bellhop/` | Read and write | `bellhop.sock`, `decide.sock`, `external.sock` (opt-in, off by default), `sessions/` (the spool), `usage/`, `launch/`, `sound-settings.json`, `Sounds/`, `relay-audit.jsonl` |
 | App preferences (`UserDefaults`) | Read and write | Settings such as hover-open and the setup flag |
 | Login Keychain, service `dev.bellhop.app.relay` | Read and write | The phone pairing record |
 | Login Keychain, service `dev.bellhop.app.smart`, account `anthropic-api-key` | Read and write | The Anthropic API key the user pasted from the clipboard. Not synchronised, `AfterFirstUnlockThisDeviceOnly`. Written by Paste Key and deleted by Remove; choosing Off leaves it. Only its last four characters are kept in `UserDefaults` (`smart.keyHint`), beside `smart.provider`, `smart.model`, `smart.commandPath` and `smart.commandModel` |
@@ -187,7 +190,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 
 | Path | What it is |
 |---|---|
-| `Sources/Bellhop/` | The app. `App.swift` (entry point), `IslandController.swift` (panel, state, click routing), `IslandView.swift` (the island), `SessionStore.swift` and `Session.swift` (session model and event folding), `EventServer.swift` and `DecisionServer.swift` (the two sockets), `Jumper.swift` (jump to terminal), `Setup*.swift` (first-run guide), `Settings*.swift` (settings inside the island), `Relay*.swift`, `Phone*.swift` and `NtfyTransport.swift` (phone relay), `Codex*.swift` (Codex discovery, history, usage, terminals), `Theme.swift` (every colour), `Snapshot.swift` (every rendered state) |
+| `Sources/Bellhop/` | The app. `App.swift` (entry point), `IslandController.swift` (panel, state, click routing), `IslandView.swift` (the island), `SessionStore.swift` and `Session.swift` (session model and event folding), `EventServer.swift`, `DecisionServer.swift` and `ExternalEventServer.swift` (the Unix sockets), `ExternalNoticeStore.swift` (external signals store), `Jumper.swift` (jump to terminal), `Setup*.swift` (first-run guide), `Settings*.swift` (settings inside the island), `Relay*.swift`, `Phone*.swift` and `NtfyTransport.swift` (phone relay), `Codex*.swift` (Codex discovery, history, usage, terminals), `Theme.swift` (every colour), `Snapshot.swift` (every rendered state) |
 | `Sources/BellhopHook/` | `bellhop-hook`: the hook program (`main.swift`), `Installer.swift`, `CodexInstaller.swift` and `AgyInstaller.swift` (hook install and removal), `CodexRPC.swift` (the app-server client), `Await.swift` (phone approval), `StatusLineTap.swift` (the shared status-line tap) with `ClaudeStatusLine.swift` and `AgyStatusLine.swift` (usage capture), `TaskCommand.swift` (New Task launches) |
 | `Sources/BellhopSupport/` | Code shared by the app and the hook: `AgentID.swift` (agent identity and per-agent descriptors), `ChildEnvironment.swift` (the allowlisted environment for child processes), `ProcessTree.swift` (the `sysctl` process table and named-key environment reads), `CodexLocator.swift` (finding the `codex` binary), `BackupNames.swift` (hook installer backup names), `TaskLaunch.swift`, `UsageReading.swift` |
 | `Tests/BellhopTests/` | Swift Testing suites and shared fixtures (`Support.swift`, `ApprovalFixtures.swift`, and others) |

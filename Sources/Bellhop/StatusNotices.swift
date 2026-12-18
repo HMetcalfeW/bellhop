@@ -12,6 +12,8 @@ struct StatusNotice: Equatable {
         case restartAfterUpdate
         /// The event socket could not be bound, so no session can reach the island.
         case eventSocketFailed
+        /// The external signals socket could not be bound while external signals are enabled.
+        case externalSocketFailed
     }
 
     let kind: Kind
@@ -27,12 +29,17 @@ struct StatusNotice: Equatable {
         StatusNotice(kind: .eventSocketFailed, detail: reason)
     }
 
+    static func externalSocketFailed(reason: String) -> StatusNotice {
+        StatusNotice(kind: .externalSocketFailed, detail: reason)
+    }
+
     var title: String {
         switch kind {
         case .restartAfterUpdate:
             isDifferentVersion ? "A different version of Bellhop was installed · Restart to finish"
                                : "Bellhop was updated · Restart to finish"
         case .eventSocketFailed: "Bellhop can't receive session events"
+        case .externalSocketFailed: "Bellhop can't receive external signals"
         }
     }
 
@@ -40,6 +47,7 @@ struct StatusNotice: Equatable {
         switch kind {
         case .restartAfterUpdate: ("Restart", .restart)
         case .eventSocketFailed: ("Try Again", .retrySocket)
+        case .externalSocketFailed: ("Try Again", .retryExternalSocket)
         }
     }
 
@@ -48,18 +56,27 @@ struct StatusNotice: Equatable {
         switch kind {
         case .restartAfterUpdate: "Restart Bellhop to finish updating"
         case .eventSocketFailed: "Try again to receive session events"
+        case .externalSocketFailed: "Try again to receive external signals"
         }
     }
 
-    /// What to say when `EventServer.start()` threw. Never includes a path or the raw error text.
-    /// `start()` unlinks the old socket first, so a second running copy is not what fails here.
+    /// What to say when `EventServer.start()` or `ExternalEventServer.start()` threw. Never includes a
+    /// path or the raw error text. `start()` unlinks the old socket first, so a second running copy is
+    /// not what fails here.
     static func socketReason(_ error: Error) -> String {
-        guard let failure = error as? EventServer.Failure else { return "Bellhop couldn't create its socket." }
-        switch failure.code {
+        let code: Int32
+        if let failure = error as? EventServer.Failure {
+            code = failure.code
+        } else if let failure = error as? ExternalEventServer.Failure {
+            code = failure.code
+        } else {
+            return "Bellhop couldn't create its socket."
+        }
+        switch code {
         case EACCES, EPERM: return "No permission to create Bellhop's socket."
         case ENOENT, ENOTDIR, EROFS, ENAMETOOLONG, ENOSPC, EDQUOT:
             return "Bellhop's support folder isn't writable."
-        default: return "Bellhop couldn't create its socket (error \(failure.code))."
+        default: return "Bellhop couldn't create its socket (error \(code))."
         }
     }
 }
@@ -68,6 +85,7 @@ struct StatusNotice: Equatable {
 enum NoticeAction: Hashable {
     case restart
     case retrySocket
+    case retryExternalSocket
 }
 
 /// The notices showing now: one per kind, in the order they arrived.

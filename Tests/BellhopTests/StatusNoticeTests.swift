@@ -838,3 +838,96 @@ private final class Rig {
         #expect(rc == 0)
     }
 }
+
+// MARK: - External signals socket notice & default-off preference
+
+@MainActor
+@Suite struct ExternalSocketNoticeTests {
+    init() { _ = TestEnv.support }
+
+    @Test func externalSocketNoticeWordsButtonsAndNoticesTableBehavior() {
+        let notice = StatusNotice.externalSocketFailed(reason: "No permission to create Bellhop's socket.")
+        #expect(notice.kind == .externalSocketFailed)
+        #expect(notice.title == "Bellhop can't receive external signals")
+        #expect(notice.detail == "No permission to create Bellhop's socket.")
+        #expect(notice.button == ("Try Again", .retryExternalSocket))
+        #expect(notice.buttonAccessibilityLabel == "Try again to receive external signals")
+        #expect(!IslandTarget.notice(.retryExternalSocket).inList)
+        #expect(IslandTarget.notice(.retryExternalSocket).sessionID == nil)
+
+        var notices = StatusNotices()
+        let first = notices.raise(.externalSocketFailed(reason: "first"))
+        let second = notices.raise(.externalSocketFailed(reason: "second"))
+        #expect(first && !second)
+        #expect(notices.count == 1)
+        #expect(notices.items[0].detail == "second")
+        #expect(notices.targets == [.notice(.retryExternalSocket)])
+        notices.clear(.externalSocketFailed)
+        #expect(notices.isEmpty)
+    }
+
+    @Test(arguments: [
+        (EACCES, "No permission to create Bellhop's socket."),
+        (EPERM, "No permission to create Bellhop's socket."),
+        (ENOENT, "Bellhop's support folder isn't writable."),
+        (ENOTDIR, "Bellhop's support folder isn't writable."),
+        (EROFS, "Bellhop's support folder isn't writable."),
+        (ENAMETOOLONG, "Bellhop's support folder isn't writable."),
+        (EEXIST, "Bellhop couldn't create its socket (error \(EEXIST))."),
+        (EIO, "Bellhop couldn't create its socket (error \(EIO))."),
+    ])
+    func externalSocketFailureGetsRedactedReason(code: Int32, reason: String) {
+        let mapped = StatusNotice.socketReason(ExternalEventServer.Failure(call: "directory", code: code))
+        #expect(mapped == reason)
+        #expect(!mapped.contains("/"))
+    }
+
+    @Test func unknownErrorForExternalSocketNeverExposesPathText() {
+        let err = NSError(domain: "test", code: 9, userInfo: [NSLocalizedDescriptionKey: "/private/secret/external.sock"])
+        let reason = StatusNotice.socketReason(err)
+        #expect(reason == "Bellhop couldn't create its socket.")
+        #expect(!reason.contains("/private"))
+        #expect(!reason.contains("external.sock"))
+    }
+
+    @Test func controllerRaisesRetriesAndClearsExternalSocketNotice() {
+        let rig = Rig()
+        var externalRetries = 0
+        rig.controller.retryExternalSocket = { externalRetries += 1 }
+
+        // Clicking retry with no active notice does nothing.
+        rig.controller.perform(.notice(.retryExternalSocket))
+        #expect(externalRetries == 0)
+
+        rig.controller.externalSocketResult(ExternalEventServer.Failure(call: "chmod", code: EACCES))
+        #expect(rig.kinds == [.externalSocketFailed])
+        #expect(rig.controller.ui.notices.items[0].detail == "No permission to create Bellhop's socket.")
+
+        // Under settings, notice actions are suppressed.
+        rig.controller.set(.expanded, opener: .click)
+        rig.controller.ui.settingsOpen = true
+        rig.controller.perform(.notice(.retryExternalSocket))
+        #expect(externalRetries == 0)
+
+        // Outside settings, retry invokes the wired closure.
+        rig.controller.ui.settingsOpen = false
+        rig.controller.perform(.notice(.retryExternalSocket))
+        #expect(externalRetries == 1)
+
+        // Nil result clears the notice cleanly.
+        rig.controller.externalSocketResult(nil)
+        #expect(rig.kinds.isEmpty)
+    }
+
+    @Test func showExternalSignalsDefaultsToFalseInFreshDefaultsSuite() throws {
+        let suiteName = "dev.bellhop.tests.external-signals-pref.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(!Prefs.showExternalSignals(in: defaults))
+        Prefs.setShowExternalSignals(true, in: defaults)
+        #expect(Prefs.showExternalSignals(in: defaults))
+        Prefs.setShowExternalSignals(false, in: defaults)
+        #expect(!Prefs.showExternalSignals(in: defaults))
+    }
+}

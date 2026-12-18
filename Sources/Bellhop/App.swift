@@ -94,8 +94,10 @@ extension NewTaskSources {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
     let history = HistoryStore()
+    private let externalStore = ExternalNoticeStore()
     private let usage = TaskUsage(showCodex: Prefs.showCodexUsage)
     private var server: EventServer?
+    private var externalServer: ExternalEventServer?
     private var approval: ApprovalPath?
     private var island: IslandController?
     private var hotKey: HotKey?
@@ -183,6 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The island exists now, so a failure here can be said in it.
         island.retryEventSocket = { [weak self] in self?.retryEventServer() }
         island.eventSocketResult(socketFailure)
+        island.retryExternalSocket = { [weak self] in self?.retryExternalServer() }
+        applyExternalSignalsPreference()
         island.restartApp = { AppRelauncher.live().restart() }
         island.updateWatch = UpdateWatch.live()
         updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateWatch.pollInterval, repeats: true) { [weak island] _ in
@@ -228,8 +232,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island?.attemptEventSocket(server.start)
     }
 
+    /// Starts or stops the dedicated external signals listener according to `Prefs.showExternalSignals`.
+    private func applyExternalSignalsPreference() {
+        guard Prefs.showExternalSignals else {
+            externalStore.stopHousekeeping()
+            externalServer?.stop()
+            externalServer = nil
+            island?.externalSocketResult(nil)
+            return
+        }
+        let path = SocketPaths.externalSocket(in: Paths.support).path
+        let server = externalServer ?? ExternalEventServer(path: path, store: externalStore)
+        externalServer = server
+        do {
+            try server.start()
+            externalStore.startHousekeeping()
+            island?.externalSocketResult(nil)
+        } catch {
+            externalStore.stopHousekeeping()
+            island?.externalSocketResult(error)
+        }
+    }
+
+    /// The external socket notice's Try Again.
+    private func retryExternalServer() {
+        applyExternalSignalsPreference()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         server?.stop()
+        externalStore.stopHousekeeping()
+        externalServer?.stop()
         approval?.server.stop()
     }
 }
