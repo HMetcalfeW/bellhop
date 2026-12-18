@@ -277,9 +277,11 @@ struct UpdateRow: Equatable {
 
 enum SystemRows {
     static let usageFootnote = "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on."
-    /// Whether a running Antigravity session picks the change up is unverified, so the line promises only the next one.
+    /// Antigravity's status line is known to run in a session that starts after the switch; whether a running
+    /// session picks it up is untested, and a payload without quota never produces a reading. So the line says when
+    /// usage is read, never that numbers will appear.
     static let usageFootnoteWithAgy = "Claude usage needs Claude Code’s status line, and Antigravity usage needs Antigravity CLI’s. "
-        + "Bellhop adds them when switched on, and Antigravity reports usage from its next session."
+        + "Bellhop adds them when switched on. Antigravity usage is read when a new session starts."
 
     /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
     static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {

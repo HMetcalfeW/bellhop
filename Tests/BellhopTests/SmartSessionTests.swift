@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 /// Built at run time so no scanner mistakes this file for one that holds a credential.
 private func fakeKey() -> String { "sk-ant-" + String(repeating: "Qw7_", count: 8) }
@@ -337,6 +338,74 @@ private func hookJoined(_ head: String, _ tail: String) -> String { head + " …
         #expect(flagged.fullMessageHadSecret)
         let clean = try #require(stopped(String(repeating: "c ", count: 700)).lastMessageTail)
         #expect(!clean.fullMessageHadSecret)
+    }
+
+    @Test func theHooksVerdictOnTheWholeMessageSkipsTheRequest() throws {
+        let message = "All three tests pass. Shall I merge the branch now, or wait for CI?"
+        func request(_ flag: Bool?) throws -> SmartRequest? {
+            var s = session()
+            s.apply("UserPromptSubmit", [:], at: at(1))
+            var event: [String: Any] = ["last_assistant_message": message]
+            if let flag { event[HookDialect.hadSecretKey] = flag }
+            s.apply("Stop", event, at: at(2))
+            let tail = try #require(s.lastMessageTail)
+            return SmartText.turnSummaryRequest(agent: "claude", lastMessageTail: tail.text,
+                                                tailStartsMidMessage: tail.startsMidMessage,
+                                                fullMessageHadSecret: tail.fullMessageHadSecret)
+        }
+        #expect(try request(true) == nil)
+        #expect(try request(nil)?.task == .turnSummary)
+        #expect(try request(false)?.task == .turnSummary)
+    }
+
+    @Test(arguments: ["a JSON true", "the number 1", "the number 1.0", "the string true", "a JSON false"])
+    func onlyAJSONTrueIsTheHooksVerdict(_ kind: String) throws {
+        let value: Any = switch kind {
+        case "a JSON true": true
+        case "the number 1": 1
+        case "the number 1.0": 1.0
+        case "the string true": "true"
+        default: false
+        }
+        let expected = kind == "a JSON true"
+        var s = session()
+        s.apply("UserPromptSubmit", [:], at: at(1))
+        s.apply("Stop", ["last_assistant_message": "Shall I merge the branch now?", HookDialect.hadSecretKey: value], at: at(2))
+        #expect(try #require(s.lastMessageTail).fullMessageHadSecret == expected, "\(kind)")
+        // The same value after the wire decoder.
+        let wire = try JSONSerialization.data(withJSONObject: [HookDialect.hadSecretKey: value])
+        let decoded = try #require(try JSONSerialization.jsonObject(with: wire) as? [String: Any])
+        #expect(AgentSession.isJSONTrue(decoded[HookDialect.hadSecretKey]) == expected, "\(kind)")
+    }
+
+    @Test func aSecretOnlyInTheMiddleTheHookDroppedSkipsTheRequest() throws {
+        func wire(middle: String) -> [String: Any] {
+            let words = "plain words go here. "
+            let head = String((String(repeating: words, count: 100)).prefix(1_500))
+            let tail = String((String(repeating: words, count: 200) + "Shall I merge?").suffix(2_500))
+            let long = head + middle + String(repeating: "x", count: 200) + tail
+            return HookDialect.claudeV1.event(from: ["session_id": "s1", "hook_event_name": "Stop",
+                                                     "last_assistant_message": long]) ?? [:]
+        }
+        func tail(of event: [String: Any]) throws -> LastMessageTail {
+            var s = session()
+            s.apply("UserPromptSubmit", [:], at: at(1))
+            s.apply("Stop", event, at: at(2))
+            return try #require(s.lastMessageTail)
+        }
+        let leaky = wire(middle: " The key is \(fakeKey()) for now. ")
+        let kept = try tail(of: leaky)
+        // What the app received has no secret in it, so only the hook's verdict can say there was one.
+        #expect(!SmartText.hasSecret(leaky["last_assistant_message"] as? String ?? ""))
+        #expect(kept.fullMessageHadSecret)
+        #expect(SmartText.turnSummaryRequest(agent: "claude", lastMessageTail: kept.text,
+                                             tailStartsMidMessage: kept.startsMidMessage,
+                                             fullMessageHadSecret: kept.fullMessageHadSecret) == nil)
+        let clean = try tail(of: wire(middle: " Plain middle words. "))
+        #expect(!clean.fullMessageHadSecret)
+        #expect(SmartText.turnSummaryRequest(agent: "claude", lastMessageTail: clean.text,
+                                             tailStartsMidMessage: clean.startsMidMessage,
+                                             fullMessageHadSecret: clean.fullMessageHadSecret) != nil)
     }
 
     @Test func aSecretInAShortMessageIsFlaggedAndASecretFreeOneIsNot() throws {
