@@ -17,7 +17,7 @@ import Testing
     }
 
     private struct Harness {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store: SessionStore
         let time = Date().timeIntervalSince(t0)
         /// The default store's retries and rollout deadlines: held here, so nothing reaches the store
@@ -2315,7 +2315,7 @@ import Testing
         let h = try Harness()
         defer { h.clean() }
         try h.rollout("worker", parent: "root")
-        let link = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let link = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: h.home)
         defer { try? FileManager.default.removeItem(at: link) }
         let viaLink = link.appendingPathComponent("sessions/rollout-worker.jsonl").path

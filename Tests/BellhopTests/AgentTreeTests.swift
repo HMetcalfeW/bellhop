@@ -461,7 +461,7 @@ import Testing
 
     @Test func snapshotsPropagateAgentFixtureFailuresBeforeWritingShots() {
         enum FixtureError: Error { case unavailable }
-        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let output = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         #expect(throws: FixtureError.unavailable) {
             try Snapshot.run(dir: output.path, localIcons: false) { _ in throw FixtureError.unavailable }
         }

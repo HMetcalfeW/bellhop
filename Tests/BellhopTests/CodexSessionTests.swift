@@ -197,7 +197,7 @@ private let livenessTable: [LivenessCase] = [
         let tag = UUID().uuidString.prefix(8)
         let (a, b, c) = ("cxa-\(tag)", "cxb-\(tag)", "cl-\(tag)")
         // The Codex files sit in a spool of their own: the shared one's lock is taken by other tests.
-        let codexSpool = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let codexSpool = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: codexSpool, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: codexSpool) }
         let files = try [a, b].map { id in

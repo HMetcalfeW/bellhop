@@ -50,7 +50,7 @@ import Testing
     }
 
     private struct Harness {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let home = TestEnv.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let time = Date().timeIntervalSince(t0)
         var spool: URL { home.appendingPathComponent("spool") }
 
