@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 /// Secret-shaped values are assembled at run time, so no scanner mistakes this file for one that
 /// holds a credential.
@@ -98,6 +99,26 @@ struct SmartPrivacyTests {
         let first = try #require(text(request, "first_prompt"))
         #expect(first == "look at [path] and [path] and ~/Projects/app and \"[path]\"")
     }
+
+    @Test func anyDotFolderOfHomeIsMasked() throws {
+        let request = try #require(title(first: "edit ~/.config/fish/config.fish and $HOME/.oh-my-zsh/custom/x.zsh and ~/Projects/app please"))
+        #expect(text(request, "first_prompt") == "edit [path] and [path] and ~/Projects/app please")
+    }
+
+    @Test func aShellStartupFileInHomeIsMasked() throws {
+        let request = try #require(title(first: "why is ~/.zshrc slow, and does ~/Projects/app read ~/.zprofile too?"))
+        #expect(text(request, "first_prompt") == "why is [path] slow, and does ~/Projects/app read [path] too?")
+    }
+
+    @Test(arguments: [
+        "/System/Volumes/Data/Users/someone/Library/LaunchAgents/x.plist", "/System/Volumes/Data/Users/someone/.config/fish/config.fish",
+        "/system/volumes/data/Users/someone/.codex/auth", "/System/Volumes/Data/Users/someone/.zshrc",
+    ])
+    func aFirmlinkSpellingOfAHomePathIsMasked(_ path: String) throws {
+        let request = try #require(title(first: "please open \(path) and tell me what it does"))
+        #expect(text(request, "first_prompt") == "please open [path] and tell me what it does", "\(path)")
+    }
+
 
     @Test(arguments: [
         "~/.gemini/config/hooks.json", "${HOME}/.gemini/x", "/Users/someone/.gemini/x", "~/.agents/hooks.json",

@@ -415,6 +415,59 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.mode == .collapsed)
     }
 
+    @Test func jumpHintsFollowKeyFocusAndNeverAppearForPassiveOpens() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+
+        #expect(!controller.ui.showsJumpHints, "requesting key is not taking key")
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+        controller.panelResignedKey()
+        #expect(controller.ui.mode == .expanded)
+        #expect(!controller.ui.showsJumpHints)
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+        controller.set(.collapsed)
+        #expect(!controller.ui.showsJumpHints)
+        controller.panelResignedKey()
+
+        controller.set(.expanded, opener: .hover)
+        #expect(!controller.ui.showsJumpHints)
+        controller.set(.peek, opener: .peek)
+        #expect(!controller.ui.showsJumpHints)
+        controller.hotKeyPressed()
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+    }
+
+    @Test func jumpHintsLeaveWhileFinderSettingsOrTheTaskComposerIsOpen() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+
+        controller.perform(.find)
+        #expect(controller.ui.finderOpen && !controller.ui.showsJumpHints)
+        controller.panelResignedKey()
+        #expect(!controller.ui.finderOpen && !controller.ui.showsJumpHints)
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+
+        controller.runSettingsEffect(.setOpen(true))
+        #expect(controller.ui.settingsOpen && !controller.ui.showsJumpHints)
+        controller.runSettingsEffect(.setOpen(false))
+        #expect(controller.ui.showsJumpHints)
+
+        controller.ui.taskUsage = controller.taskUsage
+        controller.perform(.newTask(.open))
+        controller.newTaskModel.focus(true)
+        #expect(controller.ui.newTaskOpen && !controller.ui.showsJumpHints)
+        controller.perform(.newTask(.back))
+        #expect(controller.ui.showsJumpHints)
+    }
+
     @Test func closingClearsTheHighlight() {
         let rig = Rig()
         rig.store.ingest(envelope("SessionStart", session: "a"))
@@ -1277,6 +1330,26 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
 @MainActor
 @Suite struct SessionFinderKeyboardTests {
+    @Test func theNeedsYouHeaderOpensFinderWithAQuestionQuery() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.layout([.findQuestions])
+        #expect(controller.hit(CGPoint(x: 20, y: 50)) == .findQuestions)
+        #expect(!controller.keyRows().contains(.findQuestions))
+        controller.ui.listRegion = CGRect(x: 0, y: 80, width: 340, height: 400)
+        #expect(controller.hit(CGPoint(x: 20, y: 50)) == nil)
+
+        controller.perform(.findQuestions)
+        #expect(controller.ui.finderOpen && controller.ui.finderQuery == "is:question ")
+        controller.ui.finderQuery += "database"
+        controller.perform(.findQuestions)
+        #expect(controller.ui.finderQuery == "is:question database")
+        controller.key(keyCode: KeyPolicy.escape, characters: nil)
+        #expect(!controller.ui.finderOpen && controller.ui.finderQuery.isEmpty)
+        controller.key(keyCode: 3, characters: "f", modifiers: [.command])
+        #expect(controller.ui.finderOpen && controller.ui.finderQuery.isEmpty)
+    }
+
     @Test func commandFOpensFinderFromTheHotKeyAndReturnResumesTheExactDeepMatch() async {
         let entries = (1...35).map {
             HistoryEntry(id: "h\($0)", agent: $0 == 25 ? "codex" : "claude", cwd: "/old/project\($0)",
@@ -1311,6 +1384,46 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         rig.controller.key(keyCode: 36, characters: "\r")
         await rig.turn()
         #expect(rig.jumps.value == ["second"])
+    }
+
+    @Test func returnDoesNotJumpToAnotherQuestionWhenTheSelectedOneResolves() async throws {
+        let rig = Rig()
+        let controller = rig.controller
+        for (index, id) in ["a", "b"].enumerated() {
+            let start = Double(index * 2 + 1)
+            rig.store.ingest(envelope("SessionStart", session: id, ts: start))
+            rig.store.ingest(envelope("PreToolUse", session: id, ts: start + 1, extra: askQuestion))
+        }
+        controller.perform(.findQuestions)
+        try #require(controller.keyRows() == [.jump("a"), .jump("b")])
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        try #require(controller.ui.hovered == .jump("b"))
+
+        controller.connectStore()
+        rig.store.ingest(envelope("PostToolUse", session: "b", ts: 5, extra: askQuestion))
+        try #require(controller.keyRows() == [.jump("a")])
+        controller.perform(.jump("b"))
+        try #require(controller.ui.finderOpen)
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        try #require(rig.jumps.value.isEmpty)
+        #expect(controller.ui.finderOpen)
+
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        #expect(controller.ui.hovered == .jump("a"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
+    }
+
+    @Test func returnJumpsToTheFirstQuestionBeforeAnyExplicitSelection() async {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        rig.store.ingest(envelope("PreToolUse", session: "a", ts: 2, extra: askQuestion))
+        rig.controller.perform(.findQuestions)
+        rig.controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
     }
 
     @Test func noMatchDoesNothingAndEscapeReturnsToThePreviousDisclosure() async {

@@ -13,6 +13,7 @@ enum IslandTarget: Hashable {
     case showMore          // expands the history list
     case historyToggle     // shows or hides the history list
     case find
+    case findQuestions
     case dismiss(String)   // removes a live session; the × on its row
     case settings(SettingsAction)  // the gear, and every control of the settings view; never closes the island
     case newTask(NewTaskAction)
@@ -68,7 +69,7 @@ enum IslandTarget: Hashable {
     /// be hit. The notch, the gear, tabs and buttons are always hittable.
     var inList: Bool {
         switch self {
-        case .jump, .resume, .setup, .showMore, .historyToggle, .dismiss: true
+        case .jump, .resume, .setup, .showMore, .historyToggle, .findQuestions, .dismiss: true
         case .open, .find, .retryJump, .resumeClosedSession, .automationSettings, .dismissJumpRecovery, .newTask, .notice,
              .approval, .approvalCard: false
         case .settings(let action): action.inList

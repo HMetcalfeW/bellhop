@@ -230,6 +230,24 @@ Codex's own configuration service for `config.toml`, and as a one-key edit of `s
 leaves the rest of the file exactly as it was. If the file changed while the page was open,
 nothing is written. Changes apply to new sessions unless the row says otherwise.
 
+![restart to apply](docs/screens/settings-agents-restart.png)
+
+Open sessions keep the settings they started with. After a change, the page lists that agent's
+open sessions that started before it, under **Restart to apply**. Each idle one has a **Restart**
+button: click it, confirm, and Bellhop stops that session's process with one ordinary termination
+request, waits for it to exit, and resumes the session in a new Terminal window. Only a click or an
+accessibility press does this, never a key, one session at a time, and only for a session that is
+idle. A session that is working, waiting for you or running subagents or background commands shows
+why and waits; one that runs in an editor (the VS Code extension) is not restarted, so restart it
+there. Anything you typed but did not send is lost. A process that does not exit is left alone
+and the row says so. Codex Restart is available only while Bellhop can prove which thread the
+terminal is on, which it reads from the thread's open session file; when it cannot, the row says
+so and nothing is stopped (that may be often). Claude Code Restart needs its recorded process and
+terminal. If Terminal does not answer within 30 seconds the row stops waiting and offers
+**Resume Again**; a Terminal that opens the session late and a click on Resume Again can leave two windows. Bellhop can't see a `--model` flag, your shell's environment or managed
+settings, so the list says a session *may* still use the old setting. After a change, the choice
+page also says how many open sessions may still use the old one.
+
 ### Phone alerts
 
 Install ntfy on your iPhone or Android phone and allow notifications for it. On the Mac, open
@@ -319,8 +337,9 @@ the settings: you return to the same page and clip.
 Control-Option-B opens and closes the island from anywhere (no Accessibility permission
 needed). Use **↑** and **↓** to move through the list. The island scrolls to keep the highlighted
 row in view. **Return** jumps to a live session, resumes a recent one, or activates **Show more**.
-**1** to **9** jump straight to the nth live session. **Esc** closes the list.
-An island opened by hover never takes the keyboard.
+**1** to **9** jump straight to the corresponding live session. Numbers appear beside the
+first nine sessions when the list has keyboard focus. An island opened by hover never takes
+the keyboard. **Esc** closes the list.
 
 **Control-Option-J** jumps directly to the first live session waiting for your input.
 Press it again to cycle through waiting sessions in list order, including when the island is
@@ -335,8 +354,9 @@ does, except that on a sound slot it plays the sound. Digits and Delete do nothi
 ### Pull requests
 
 A live row shows the open pull request for the branch it is on, such as `#27` or `#27 draft`.
-Right-click the row for **Open Pull Request #27** (opens its page in your browser) and **Copy
-Branch Name**; a row with no pull request has no Open item, and a detached row has no branch to copy.
+Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
+appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
+including when the session is running in a subfolder of a linked worktree.
 
 The numbers come from the [GitHub CLI](https://cli.github.com), if it is installed and signed in.
 Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`,
@@ -357,24 +377,34 @@ harness. For example, type
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
 one. **Esc** returns to the session list.
 
+Click **Questions** under **Needs you**, or type `is:question` in search, to find live Claude
+sessions with unanswered questions. Add a project name to narrow the results. Each row shows
+the first question, how long it has been waiting and how many more are pending. Jump to the
+session to answer there. Bellhop counts structured questions only and keeps them in memory.
+
 ### Start a task
 
 Click **+** in the expanded island to open **New task**. Pick Claude or Codex, select a recent
 folder or choose another checkout, then enter a prompt and click **Launch in Claude** or
 **Launch in Codex**. Bellhop opens an interactive session in Terminal using the chosen folder.
+To start in a live Claude or Codex session's folder, right-click its row and choose
+**New Task Here**. This selects the agent and working folder, keeps any draft prompt and
+waits for you to click Launch.
 An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
 and must start with something other than a dash. The usual harness permissions apply.
 
 The **Model** and **Effort** buttons sit under the Claude and Codex tiles. A click opens a ticked
-list in place of the folder rows; **↑**, **↓**, **Return** or **Space** choose from it while it is
-open, and **Esc** closes it. **Default** passes no flag, so the CLI uses what you have set. For
-Claude it reads "Default · Fable" when your settings (the folder's `.claude/settings.local.json`
-and `settings.json`, then your own) name a model, and Bellhop hides models that `availableModels`
-or `deniedModels` rule out. For Codex the list comes from your signed-in account when Codex
-answers, with its default marked; otherwise it is the built-in catalog of your installed Codex,
-and the list says so. **Custom…** takes any model ID you type. The last choice for each of Claude
-and Codex is remembered when a launch is confirmed, and a launch that exits right away keeps your
-draft, model and effort.
+list in place of the folder rows. Use **↑**, **↓**, **Return** or **Space** to choose and **Esc**
+to close it. A fresh task inherits the agent's model and effort for that folder. **Default · High**
+shows a known setting. **Agent default** leaves the choice to the agent when Bellhop can't
+read a value. Both pass no override for that field.
+
+Claude uses the folder's `.claude/settings.local.json` and `.claude/settings.json`, then your
+own settings. Bellhop hides models excluded by `availableModels` or `deniedModels`. Codex
+reports the effective configuration for the folder, including applicable `config.toml` settings.
+Its model list comes from your account when available, with a labeled built-in list as a fallback.
+Choose **Custom…** to enter a model ID or **Last used** to reuse a previous override for that
+agent. A launch that exits right away keeps your draft, model and effort.
 
 The usage readings show remaining capacity, reset time when reported, and the age of the
 reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
@@ -382,7 +412,8 @@ reading. Bellhop reads the rate limits Codex writes to its local sessions. For C
 leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
 hides or shows Codex's line. **Show Antigravity usage** appears in the same group when
 Antigravity's hooks or Bellhop's status line for it are on, and works the same way. The usage strip appears only for the agents switched on that have a
-reading. A stale or missing reading leaves either harness available to launch.
+reading, except Antigravity: its line shows "No reading yet" until a new Antigravity session
+reports usage. A stale or missing reading leaves either harness available to launch.
 
 Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
 the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm
