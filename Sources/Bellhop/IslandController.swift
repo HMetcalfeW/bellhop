@@ -76,6 +76,10 @@ final class IslandPanel: NSPanel {
         keyRequests += 1
         super.makeKey()
     }
+    override func becomeKey() {
+        super.becomeKey()
+        controller?.panelBecameKey()
+    }
     /// Cmd-Tab, a click in another app or the file chooser took key: typing focus is gone with it.
     override func resignKey() {
         super.resignKey()
@@ -317,6 +321,7 @@ final class IslandController: NSObject {
     /// same condition under which the panel may take the keyboard, and the only one in which the
     /// approval card draws buttons.
     private(set) var userOpened = false
+    private var panelHasKey = false
     private var arming = ApprovalArming()
 
     /// Test seam: take the island back from the user while the card still shows, the one state that
@@ -886,6 +891,8 @@ final class IslandController: NSObject {
             }
         case .find:
             setFinderOpen(!ui.finderOpen)
+        case .findQuestions:
+            setFinderOpen(true, query: "is:question ")
         case .dismiss(let id):
             dismissSession(id)
         case .settings(let action):
@@ -1140,7 +1147,10 @@ final class IslandController: NSObject {
             arming.opened(at: now, pointerOnScreen: pointerLocation())
             voiceOverOnCard = false
         }
-        withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
+        withAnimation(mode == .collapsed ? Motion.close : Motion.open) {
+            ui.mode = mode
+            syncJumpHints()
+        }
         approvalsChanged()
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
@@ -1558,7 +1568,10 @@ final class IslandController: NSObject {
             promoteToClickOpened()
             readGeneral()
         }
-        withAnimation(Motion.open) { ui.settingsOpen = on }
+        withAnimation(Motion.open) {
+            ui.settingsOpen = on
+            syncJumpHints()
+        }
         panel?.makeFirstResponder(nil)
         frameChanged(from: height)
         syncArming()
@@ -1915,7 +1928,10 @@ final class IslandController: NSObject {
             newTaskModel.opened(sessions: store.ordered, history: history.entries)
         }
         panel?.makeFirstResponder(nil)
-        withAnimation(Motion.open) { ui.newTaskOpen = open }
+        withAnimation(Motion.open) {
+            ui.newTaskOpen = open
+            syncJumpHints()
+        }
         if !open {
             newTaskModel.closeTransients()
             newTaskModel.focus(false)
@@ -1971,6 +1987,7 @@ final class IslandController: NSObject {
         panel.keyAllowed = true
         userOpened = true
         panel.makeKey()
+        syncJumpHints()
     }
 
     /// A click on the search field must make the panel key before the field gets it, so a caret
@@ -1992,9 +2009,16 @@ final class IslandController: NSObject {
         if panel.keyAllowed, !panel.isKeyWindow { panel.makeKey() }
     }
 
+    func panelBecameKey() {
+        panelHasKey = true
+        syncJumpHints()
+    }
+
     /// The panel lost key (Cmd-Tab, another app, the file chooser). The field cannot keep typing
     /// focus, so the hold ends and a pointer that is outside starts the leave timer.
     func panelResignedKey() {
+        panelHasKey = false
+        syncJumpHints()
         if ui.finderOpen, !preserveFinderOnResign { setFinderOpen(false) }
         preserveFinderOnResign = false
         if ui.newTaskOpen && newTaskModel.textFocused {
@@ -2079,7 +2103,7 @@ final class IslandController: NSObject {
         startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
     }
 
-    private func setFinderOpen(_ open: Bool) {
+    private func setFinderOpen(_ open: Bool, query: String = "") {
         guard ui.finderOpen != open, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen else { return }
         recoveryLayoutChangedAt = now
         preserveFinderOnResign = false
@@ -2091,9 +2115,12 @@ final class IslandController: NSObject {
         }
         keyHighlighted = false
         ui.hovered = nil
-        ui.finderQuery = ""
+        ui.finderQuery = query
         ui.scrollRequest = nil
-        withAnimation(Motion.open) { ui.finderOpen = open }
+        withAnimation(Motion.open) {
+            ui.finderOpen = open
+            syncJumpHints()
+        }
         syncFrame(for: ui.mode)
         syncArming()
         if !open { holdsChanged() }
@@ -2152,7 +2179,7 @@ final class IslandController: NSObject {
         }
         let rows = keyRows()
         let hovered = ui.hovered.flatMap { rows.contains($0) ? $0 : nil }
-        let current = hovered ?? (ui.finderOpen ? rows.first(where: \.inList) : nil)
+        let current = hovered ?? defaultFinderTarget(in: rows)
         switch action {
         case .none, .left, .right, .space:
             break
@@ -2180,6 +2207,13 @@ final class IslandController: NSObject {
         case .remove:
             if !ui.finderOpen { removeHighlighted(among: rows) }
         }
+    }
+
+    private func defaultFinderTarget(in rows: [IslandTarget]) -> IslandTarget? {
+        guard ui.finderOpen else { return nil }
+        // An answered question can disappear while its row is still selected.
+        if case .jump? = ui.hovered, SessionMatch.questionsOnly(ui.finderQuery) { return nil }
+        return rows.first(where: \.inList)
     }
 
     private func selectWithKeyboard(_ target: IslandTarget) {
@@ -2310,6 +2344,11 @@ final class IslandController: NSObject {
 
     private var listViewShowing: Bool {
         ui.mode == .expanded && !ui.settingsOpen && !ui.newTaskOpen && !ui.finderOpen
+    }
+
+    private func syncJumpHints() {
+        let show = panelHasKey && userOpened && listViewShowing
+        if ui.showsJumpHints != show { ui.showsJumpHints = show }
     }
 
     private func hasWaitingRequest(_ sessionID: String) -> Bool {
@@ -2520,7 +2559,6 @@ final class IslandController: NSObject {
         return menu
     }
 
-    /// "Open Pull Request #27" and "Copy Branch Name" for a live row. A detached row has no branch to copy.
     private func addSessionActions(for id: String, to menu: NSMenu) {
         guard let session = store.sessions[id] else { return }
         func add(_ title: String, _ action: Selector) {
@@ -2531,8 +2569,15 @@ final class IslandController: NSObject {
         }
         if let pullRequest = session.pullRequest {
             add("Open Pull Request #\(pullRequest.number)", #selector(menuOpenPullRequest(_:)))
+            add("Copy PR Link", #selector(menuCopyPullRequestLink(_:)))
         }
         if let branch = session.branch, !branch.isEmpty { add("Copy Branch Name", #selector(menuCopyBranch(_:))) }
+        if availableWorktreePath(for: session) != nil {
+            add("Copy Worktree Path", #selector(menuCopyWorktreePath(_:)))
+        }
+        if newTaskSeed(for: session) != nil {
+            add("New Task Here…", #selector(menuNewTaskHere(_:)))
+        }
     }
 
     /// Reads the session again: a pull request that went away while the menu was open opens nothing.
@@ -2545,6 +2590,38 @@ final class IslandController: NSObject {
         guard let id = item.representedObject as? String,
               let branch = store.sessions[id]?.branch, !branch.isEmpty else { return }
         copyText(branch)
+    }
+
+    @objc private func menuCopyPullRequestLink(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let url = store.sessions[id]?.pullRequest?.url else { return }
+        copyText(url.absoluteString)
+    }
+
+    @objc private func menuCopyWorktreePath(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let session = store.sessions[id],
+              let path = availableWorktreePath(for: session) else { return }
+        copyText(path)
+    }
+
+    private func availableWorktreePath(for session: AgentSession) -> String? {
+        guard let path = session.checkout?.path, TaskLaunch.existingDirectory(path) else { return nil }
+        return path
+    }
+
+    private func newTaskSeed(for session: AgentSession) -> (folder: String, harness: TaskHarness)? {
+        guard ui.mode != .collapsed, !ui.newTaskOpen, ui.newTaskModel != nil, ui.taskUsage != nil,
+              !newTaskModel.launching, !newTaskModel.choosing, let harness = TaskHarness(rawValue: session.agent),
+              TaskLaunch.existingDirectory(session.cwd) else { return nil }
+        return (session.cwd, harness)
+    }
+
+    @objc private func menuNewTaskHere(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let session = store.sessions[id],
+              let seed = newTaskSeed(for: session) else { return }
+        newTaskModel.seedTask(folder: seed.folder, harness: seed.harness)
+        guard newTaskModel.folder == seed.folder, newTaskModel.harness == seed.harness else { return }
+        if ui.mode == .peek { set(.expanded, opener: .click) }
+        setNewTaskOpen(true)
     }
 
     @objc private func menuRemoveSession(_ item: NSMenuItem) {

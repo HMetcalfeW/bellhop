@@ -9,6 +9,7 @@ struct SessionMatch: Identifiable {
     let branch: String?
     /// The open pull request of a live session's branch. History results carry none.
     let pullRequest: PullRequest?
+    let openQuestions: OpenQuestions?
     private let sessionID: String
     private let searchable: [String]
 
@@ -17,7 +18,8 @@ struct SessionMatch: Identifiable {
     private var sessionHint: String?
 
     private init(target: IslandTarget, sessionID: String, title: String, fullTitle: String?, harness: String, cwd: String,
-                 checkout: Git.Checkout?, branch: String?, pullRequest: PullRequest? = nil) {
+                 checkout: Git.Checkout?, branch: String?, pullRequest: PullRequest? = nil,
+                 openQuestions: OpenQuestions? = nil) {
         self.target = target
         self.sessionID = sessionID
         self.title = title
@@ -26,8 +28,9 @@ struct SessionMatch: Identifiable {
         self.checkout = checkout
         self.branch = branch ?? checkout?.branch
         self.pullRequest = pullRequest
+        self.openQuestions = openQuestions
         searchable = [title, fullTitle, harness, cwd, self.cwd, checkout?.path, checkout?.repository, self.branch,
-                      pullRequest.map { "#\($0.number)" }, Self.shortCommit(checkout)]
+                      pullRequest.map { "#\($0.number)" }, Self.shortCommit(checkout), openQuestions?.preview]
             .compactMap { $0.map(Self.fold) }
     }
 
@@ -51,17 +54,31 @@ struct SessionMatch: Identifiable {
         return [place, repo, branchPiece, harness, sessionHint].compactMap { $0 }.joined(separator: " · ")
     }
 
+    private static let questionFilter: Substring = "is:question"
+
+    static func questionsOnly(_ query: String) -> Bool {
+        queryTerms(query).contains(questionFilter)
+    }
+
     static func find(_ query: String, live: [AgentSession], history: [HistoryEntry]) -> [SessionMatch] {
-        let words = fold(query).split(whereSeparator: \.isWhitespace)
-        var seen = Set(live.map(\.id))
-        let candidates = live.map {
-            SessionMatch(target: .jump($0.id), sessionID: $0.id, title: $0.displayTitle ?? "New session",
-                         fullTitle: $0.title ?? $0.foundTitle,
-                         harness: $0.harnessLabel, cwd: $0.cwd, checkout: $0.checkout, branch: $0.branch, pullRequest: $0.pullRequest)
-        } + history.compactMap { entry in
-            guard seen.insert(entry.id).inserted else { return nil }
-            return SessionMatch(target: .resume(entry.id), sessionID: entry.id, title: entry.title, fullTitle: nil,
-                                harness: entry.harnessLabel, cwd: entry.cwd, checkout: entry.checkout, branch: entry.branch)
+        let terms = queryTerms(query)
+        let questionsOnly = terms.contains(questionFilter)
+        let words = terms.filter { $0 != questionFilter }
+        var candidates: [SessionMatch] = live.compactMap { session in
+            let questions = questionsOnly ? session.openQuestions : nil
+            guard !questionsOnly || questions != nil else { return nil }
+            return SessionMatch(target: .jump(session.id), sessionID: session.id, title: session.displayTitle ?? "New session",
+                                fullTitle: session.title ?? session.foundTitle, harness: session.harnessLabel, cwd: session.cwd,
+                                checkout: session.checkout, branch: session.branch, pullRequest: session.pullRequest,
+                                openQuestions: questions)
+        }
+        if !questionsOnly {
+            var seen = Set(live.map(\.id))
+            candidates += history.compactMap { entry in
+                guard seen.insert(entry.id).inserted else { return nil }
+                return SessionMatch(target: .resume(entry.id), sessionID: entry.id, title: entry.title, fullTitle: nil,
+                                    harness: entry.harnessLabel, cwd: entry.cwd, checkout: entry.checkout, branch: entry.branch)
+            }
         }
         let matches = candidates.filter { match in words.allSatisfy { word in match.searchable.contains { $0.contains(word) } } }
         let peers = Dictionary(grouping: matches) { fold($0.title) }
@@ -113,5 +130,9 @@ struct SessionMatch: Identifiable {
 
     private static func fold(_ text: String) -> String {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+
+    private static func queryTerms(_ query: String) -> [Substring] {
+        fold(query).split(whereSeparator: \.isWhitespace)
     }
 }

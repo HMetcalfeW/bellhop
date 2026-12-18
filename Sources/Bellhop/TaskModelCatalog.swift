@@ -6,13 +6,23 @@ struct TaskModelOption: Equatable {
     let id: String?        // nil is Default: no flag is passed
     let name: String       // "Default · Fable", "Opus", "GPT-6.2-Sol", or the ID itself
     let efforts: [String]  // valid values for this model, in order; empty disables Effort
+
+    static func defaultName(_ value: String?) -> String { value.map { "Default · " + $0 } ?? "Agent default" }
 }
 
-/// The three keys Bellhop reads from Claude's settings files, and nothing else.
+/// The model, model policy and effort that the New Task form reads from Claude's settings.
 struct ClaudeModelSettings: Equatable {
     var model: String?
     var available: [String]?   // nil: no allow-list
     var denied: [String] = []
+    var effortLayers: [EffortLayer] = []
+
+    struct EffortLayer: Equatable {
+        var general: String?
+        var byModel: [String: String] = [:]
+        var environment: String?
+        var cap: String?
+    }
 
     /// Files larger than this count as absent.
     static let fileLimit = 1_000_000
@@ -22,22 +32,39 @@ struct ClaudeModelSettings: Equatable {
     /// 1 MB, or a key of the wrong type counts as absent.
     static func read(_ files: [URL], open: FileOpener = systemOpen) -> ClaudeModelSettings {
         var result = ClaudeModelSettings()
+        var environmentModel: String?
         for file in files {
             guard let parsed = parse(file, open: open) else { continue }
             if result.model == nil { result.model = parsed.model }
+            if environmentModel == nil { environmentModel = parsed.environmentModel }
             if result.available == nil { result.available = parsed.available }
             for entry in parsed.denied ?? [] where !result.denied.contains(entry) { result.denied.append(entry) }
+            if parsed.effort != EffortLayer() { result.effortLayers.append(parsed.effort) }
         }
+        result.model = environmentModel ?? result.model
         return result
     }
 
-    /// Only these keys are decoded, so an `env` block (which can hold secrets) is never held.
+    /// Only the catalog's model and effort environment overrides are decoded.
     private struct File: Decodable {
         let model: String?
+        let environmentModel: String?
         let available: [String]?
         let denied: [String]?
+        let effort: EffortLayer
 
-        enum Keys: String, CodingKey { case model, availableModels, deniedModels }
+        private struct Model: Decodable {
+            var effortLevel: String?
+        }
+
+        private enum EnvironmentKey: String, CodingKey {
+            case model = "ANTHROPIC_MODEL"
+            case effort = "CLAUDE_CODE_EFFORT_LEVEL"
+        }
+
+        enum Keys: String, CodingKey {
+            case model, availableModels, deniedModels, effortLevel, modelSettings, env, maxEffortLevel
+        }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: Keys.self)
@@ -45,6 +72,37 @@ struct ClaudeModelSettings: Equatable {
             model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? nil
             available = (try? c.decodeIfPresent([String].self, forKey: .availableModels)) ?? nil
             denied = (try? c.decodeIfPresent([String].self, forKey: .deniedModels)) ?? nil
+            let models = (try? c.nestedContainer(keyedBy: ModelKey.self, forKey: .modelSettings))
+            var byModel: [String: String] = [:]
+            for key in models?.allKeys ?? [] where TaskLaunch.isModelID(key.stringValue) {
+                if let entry = try? models?.decode(Model.self, forKey: key),
+                   let value = Self.savedEffort(entry.effortLevel) {
+                    byModel[key.stringValue] = value
+                }
+            }
+            let env = try? c.nestedContainer(keyedBy: EnvironmentKey.self, forKey: .env)
+            environmentModel = try? env?.decode(String.self, forKey: .model)
+            let environmentEffort = try? env?.decode(String.self, forKey: .effort)
+            effort = EffortLayer(general: Self.savedEffort(try? c.decode(String.self, forKey: .effortLevel)),
+                                 byModel: byModel, environment: Self.safeEffort(environmentEffort, allowUnset: true),
+                                 cap: Self.safeEffort(try? c.decode(String.self, forKey: .maxEffortLevel)))
+        }
+
+        private struct ModelKey: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init?(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { return nil }
+        }
+
+        private static func savedEffort(_ value: String?) -> String? {
+            guard let value = safeEffort(value), value != "max" else { return nil }
+            return value
+        }
+
+        private static func safeEffort(_ value: String?, allowUnset: Bool = false) -> String? {
+            guard let value else { return nil }
+            return TaskLaunch.isEffort(value, for: .claude) || (allowUnset && ["auto", "unset"].contains(value)) ? value : nil
         }
     }
 
@@ -64,14 +122,17 @@ struct ClaudeModelSettings: Equatable {
         return data
     }
 
-    private static func parse(_ url: URL, open: FileOpener) -> (model: String?, available: [String]?, denied: [String]?)? {
+    private static func parse(_ url: URL, open: FileOpener)
+        -> (model: String?, environmentModel: String?, available: [String]?, denied: [String]?, effort: EffortLayer)? {
         guard let data = readRegularFile(url, open: open),
               let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
         let model = file.model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let environmentValue = file.environmentModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let environmentModel = environmentValue.flatMap { TaskLaunch.isModelID($0) ? $0 : nil }
         let trim = { (list: [String]?) in
             list?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
-        return (model?.isEmpty == false ? model : nil, trim(file.available), trim(file.denied))
+        return (model?.isEmpty == false ? model : nil, environmentModel, trim(file.available), trim(file.denied), file.effort)
     }
 }
 
@@ -109,19 +170,45 @@ enum ClaudeModelCatalog {
         return Options(models: models, offersCustom: settings.available == nil)
     }
 
-    /// The one effort table. Aliases and unknown IDs get the full list; Opus and Sonnet 4.6 have no
-    /// `xhigh`. Default follows the settings model, else the full list.
     static func efforts(for id: String?, settings: ClaudeModelSettings) -> [String] {
-        guard let id else {
-            guard let model = settings.model else { return allEfforts }
-            return efforts(for: model, settings: ClaudeModelSettings())
-        }
+        let supported = supportedEfforts(for: id ?? settings.model)
+        let cap = settings.effortLayers.compactMap { layer in
+            layer.cap.flatMap { allEfforts.firstIndex(of: $0) }
+        }.min()
+        guard let cap else { return supported }
+        return allEfforts.prefix(through: cap).filter { supported.contains($0) }
+    }
+
+    /// Aliases and unknown IDs get the full list; Opus and Sonnet 4.6 have no `xhigh`.
+    private static func supportedEfforts(for id: String?) -> [String] {
+        guard let id else { return allEfforts }
         let parts = normalize(id).split(separator: "-", omittingEmptySubsequences: false).map(String.init)
         if parts.count >= 4, parts[0] == "claude", ["opus", "sonnet"].contains(parts[1]),
            parts[2] == "4", parts[3] == "6" {
             return allEfforts.filter { $0 != "xhigh" }
         }
         return allEfforts
+    }
+
+    /// Within a file, the model's level beats the general level. Across files, folder precedence wins.
+    static func inheritedEffort(for id: String?, settings: ClaudeModelSettings) -> String? {
+        let model = id ?? settings.model
+        let configured = settings.effortLayers.lazy.compactMap(\.environment).first
+            ?? settings.effortLayers.lazy.compactMap { layer in
+                model.flatMap { modelEffort($0, in: layer) } ?? layer.general
+            }.first
+        guard let configured, supportedEfforts(for: model).contains(configured) else { return nil }
+        let allowed = efforts(for: id, settings: settings)
+        return allowed.contains(configured) ? configured : allowed.last
+    }
+
+    private static func modelEffort(_ id: String, in layer: ClaudeModelSettings.EffortLayer) -> String? {
+        let model = normalize(id)
+        if let exact = layer.byModel[id] ?? layer.byModel[model] { return exact }
+        // A dated Claude snapshot shares the setting for that model version. Aliases can change versions.
+        guard ClaudeModelAliases.family(of: model) != nil, let suffix = model.split(separator: "-").last,
+              suffix.count == 8, suffix.allSatisfy(\.isNumber) else { return nil }
+        return layer.byModel[String(model.dropLast(suffix.count + 1))]
     }
 
     /// Whether a typed or remembered ID may be used: not denied, and under an allow-list only if it
@@ -149,8 +236,8 @@ enum ClaudeModelCatalog {
     // MARK: - Matching
 
     private static func defaultName(_ settings: ClaudeModelSettings) -> String {
-        guard let name = ModelNames.display(settings.model) else { return "Default" }
-        return "Default · " + name
+        let id = settings.model.flatMap { $0 != "default" && TaskLaunch.isModelID($0) ? $0 : nil }
+        return TaskModelOption.defaultName(ModelNames.display(id))
     }
 
     /// Lower case, `[1m]` dropped.
@@ -193,6 +280,10 @@ struct CodexModel: Equatable {
     let efforts: [String]
     /// The account's own default; only ever set on an `account` answer.
     var isDefault = false
+
+    var launchable: Bool {
+        TaskLaunch.isModelID(id) && efforts.allSatisfy { TaskLaunch.isEffort($0, for: .codex) }
+    }
 }
 
 /// The models of the signed-in account (from `model/list`) or, when that did not answer, the
@@ -271,12 +362,6 @@ final class CodexModelCatalog {
     var defaultModel: CodexModel? {
         source == .account ? models.first(where: \.isDefault) : nil
     }
-
-    /// "Default · GPT-6.2-Sol" when the account names a default, else "Default".
-    var defaultName: String { defaultModel.map { "Default · " + $0.name } ?? "Default" }
-
-    /// The efforts Default can take: the default model's, or none (Effort is disabled, no `-c`).
-    var defaultEfforts: [String] { defaultModel?.efforts ?? [] }
 
     /// The status line for a list that is showing the fallback; nil otherwise.
     var statusNote: String? { state != .loading && source == .bundled ? Self.bundledNote : nil }
