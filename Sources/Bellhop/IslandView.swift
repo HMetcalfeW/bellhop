@@ -732,6 +732,7 @@ struct PeekView: View {
                     Text("Click to answer")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.text2)
+                        .accessibilityHidden(true)
                 case .possiblyStale:
                     PossiblyStaleLabel().accessibilityHidden(true)
                 case .elapsed:

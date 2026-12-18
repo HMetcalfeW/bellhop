@@ -699,7 +699,7 @@ import Testing
         hosted.layoutSubtreeIfNeeded()
         let spoken = accessibilityElements(in: hosted).flatMap { [$0.label, $0.value].compactMap { $0 } }
         #expect(spoken.contains { $0.contains("Possibly stale") } == !waiting)
-        #expect(spoken.contains { $0.contains("Click to answer") } == waiting)
+        #expect(spoken.filter { $0.contains("Click to answer") }.count == (waiting ? 1 : 0))
     }
 
     private func retainedApprovalFixture(restored: Bool) throws -> SessionStore {
