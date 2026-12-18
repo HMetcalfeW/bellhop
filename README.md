@@ -1,10 +1,22 @@
-# Bellhop
+<p align="center">
+  <img src="docs/bellhop.png" width="128" alt="Gopher bellhop ringing a service bell">
+</p>
+<h1 align="center">Bellhop</h1>
 
-A Dynamic-Island-style home for your coding agents, living in the MacBook notch.
-Agents ring; Bellhop shows you who's working, whose turn it is, and what they're
-asking. Click a session to jump straight to its terminal tab. It follows Claude Code and Codex.
+<p align="center">
+  <strong>See agent requests in your MacBook&nbsp;notch.</strong><br>
+  Click a Claude Code or Codex session to return to its terminal or editor.
+</p>
 
-![expanded](docs/screens/3-expanded.png)
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#how-it-works">How it works</a>
+</p>
+
+<p align="center">
+  <a href="docs/screens/3-expanded.png"><img src="docs/screens/3-expanded.png" width="620" alt="Bellhop’s expanded notch showing an agent question above sessions grouped by status"></a>
+</p>
 
 ## Quick start
 
