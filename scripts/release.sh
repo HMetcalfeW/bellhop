@@ -71,12 +71,20 @@ arm_bin="$(swift build -c release --triple "$arm_target" --show-bin-path)"
 swift build -c release --triple "$intel_target"
 intel_bin="$(swift build -c release --triple "$intel_target" --show-bin-path)"
 
-mkdir "$stage/universal"
-for binary in Bellhop bellhop-hook; do
-  xcrun lipo -create "$arm_bin/$binary" "$intel_bin/$binary" -output "$stage/universal/$binary"
-  xcrun lipo "$stage/universal/$binary" -verify_arch arm64 x86_64
-  chmod +x "$stage/universal/$binary"
-done
+# Scrub and verify rpaths on each thin slice before lipo so slice-specific rpaths are handled per
+# architecture without mutating SwiftPM's build products.
+mkdir -p "$stage/thin/arm64" "$stage/thin/x86_64" "$stage/universal"
+cp "$arm_bin/Bellhop" "$stage/thin/arm64/Bellhop"
+cp "$intel_bin/Bellhop" "$stage/thin/x86_64/Bellhop"
+scripts/assemble-app.sh --scrub-rpaths "$stage/thin/arm64/Bellhop"
+scripts/assemble-app.sh --scrub-rpaths "$stage/thin/x86_64/Bellhop"
+xcrun lipo -create "$stage/thin/arm64/Bellhop" "$stage/thin/x86_64/Bellhop" -output "$stage/universal/Bellhop"
+xcrun lipo "$stage/universal/Bellhop" -verify_arch arm64 x86_64
+chmod +x "$stage/universal/Bellhop"
+
+xcrun lipo -create "$arm_bin/bellhop-hook" "$intel_bin/bellhop-hook" -output "$stage/universal/bellhop-hook"
+xcrun lipo "$stage/universal/bellhop-hook" -verify_arch arm64 x86_64
+chmod +x "$stage/universal/bellhop-hook"
 
 # One universal copy of Sparkle serves both architectures, so the arm64 build products supply it.
 [ -d "$arm_bin/Sparkle.framework" ] || fail "Sparkle.framework is missing from the build products: $arm_bin"
