@@ -33,6 +33,10 @@ enum UsageLabel {
         }
     }
 
+    static let waiting = "No reading yet"
+    static let waitingDetail = "Starts with your next Antigravity session"
+    static let waitingAccessibility = "No reading yet. Antigravity usage starts with your next Antigravity session."
+
     private static func durationLabel(_ minutes: Int?) -> String {
         guard let minutes else { return "Limit" }
         return minutes == 10_080 ? "Week" : duration(Double(minutes) * 60)
@@ -74,12 +78,15 @@ struct UsageStrip: View {
 
     private func line(_ source: UsageSource) -> some View {
         let summary = usage.summary(for: source, now: now)
+        let waiting = usage.isWaiting(source, now: now)
         return HStack(spacing: 8) {
             Text(source.name)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.text1)
                 .frame(width: Self.nameWidth, alignment: .leading)
-            if summary.reportedLimit {
+            if waiting {
+                Text(UsageLabel.waiting).foregroundStyle(Theme.text2)
+            } else if summary.reportedLimit {
                 Text("Rate limit reported").foregroundStyle(Phase.error.tint)
             } else {
                 ForEach(Array(summary.windows.prefix(2).enumerated()), id: \.offset) { _, limit in
@@ -95,11 +102,25 @@ struct UsageStrip: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
+            Text(waiting ? UsageLabel.waitingDetail : UsageLabel.detail(summary, now: now)).foregroundStyle(Theme.text3)
         }
         .font(Theme.mono(10))
         .lineLimit(1)
         .frame(height: Self.lineHeight)
+        .modifier(WaitingLabel(waiting: waiting))
+    }
+}
+
+/// Reads the waiting line as one sentence instead of its two fragments.
+private struct WaitingLabel: ViewModifier {
+    let waiting: Bool
+
+    func body(content: Content) -> some View {
+        if waiting {
+            content.accessibilityElement(children: .ignore).accessibilityLabel(UsageLabel.waitingAccessibility)
+        } else {
+            content
+        }
     }
 }
 

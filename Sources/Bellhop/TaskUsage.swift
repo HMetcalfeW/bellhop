@@ -263,7 +263,14 @@ final class TaskUsage {
 
     /// The sources whose lines the island's strip draws: switched on, and with something to say.
     func stripLines(now: Date) -> [UsageSource] {
-        UsageSource.allCases.filter { shows($0) && summary(for: $0, now: now).status != .missing }
+        UsageSource.allCases.filter { shows($0) && (summary(for: $0, now: now).status != .missing || isWaiting($0, now: now)) }
+    }
+
+    /// Antigravity's line is switched on but no number exists yet: its status line runs only in a new
+    /// session, so the switch would otherwise look broken. Claude's and Codex's lines stay hidden until
+    /// they have something to say.
+    func isWaiting(_ source: UsageSource, now: Date) -> Bool {
+        source == .agy && shows(.agy) && summary(for: .agy, now: now).status == .missing
     }
 
     func summary(for source: UsageSource, now: Date) -> UsageSummary {

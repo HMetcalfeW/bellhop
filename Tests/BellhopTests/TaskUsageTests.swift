@@ -135,11 +135,52 @@ import Testing
         #expect(shown.shows(.agy) && shown.stripLines(now: Date()) == [.claude, .codex, .agy])
     }
 
-    @Test func anInstalledAntigravityLineNeedsAReadingWithWindows() {
-        #expect(usage(agy: .installed, sources: [.claude, .codex]).stripLines(now: Date()) == [.claude, .codex])
+    @Test func anInstalledAntigravityLineWithoutAReadingWaitsInsteadOfDrawingWindows() {
+        let now = Date()
+        let waiting = usage(agy: .installed, sources: [.claude, .codex])
+        #expect(waiting.stripLines(now: now) == [.claude, .codex, .agy])
+        #expect(waiting.isWaiting(.agy, now: now) && waiting.summary(for: .agy, now: now).status == .missing)
         let empty = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
         empty.record(UsageReading(windows: [], seenAt: Date()), for: .agy)
-        #expect(empty.readings[.agy] == nil && empty.stripLines(now: Date()).isEmpty)
+        #expect(empty.readings[.agy] == nil && empty.stripLines(now: now) == [.agy], "a reading with no windows is no reading")
+        #expect(UsageStrip.height(lines: waiting.stripLines(now: now).count) == UsageStrip.height, "the waiting line is a line")
+        #expect(UsageStrip.height(lines: empty.stripLines(now: now).count) == 1 + UsageStrip.lineHeight)
+    }
+
+    @Test func theWaitingLineGoesAwayTheMomentAReadingIsRecorded() {
+        let now = Date()
+        let usage = usage(agy: .installed, sources: [])
+        #expect(usage.isWaiting(.agy, now: now))
+        let window = LimitWindow(minutes: 300, used: 20, reset: nil)!
+        usage.record(UsageReading(windows: [window], seenAt: now), for: .agy)
+        #expect(!usage.isWaiting(.agy, now: now) && usage.stripLines(now: now).contains(.agy))
+        #expect(usage.summary(for: .agy, now: now).status == .fresh)
+    }
+
+    @Test func theWaitingLineNeedsAnInstalledStatusLine() {
+        for status in [nil, .absent, .custom, .unavailable] as [TaskUsage.ClaudeStatus?] {
+            let usage = usage(agy: status, sources: [])
+            #expect(!usage.isWaiting(.agy, now: Date()) && !usage.stripLines(now: Date()).contains(.agy),
+                    "\(String(describing: status))")
+        }
+    }
+
+    @Test func onlyAntigravityWaitsClaudeAndCodexStayHiddenWithoutAReading() {
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed,
+                              agyStatus: .installed, showCodex: true)
+        let now = Date()
+        #expect(!usage.isWaiting(.claude, now: now) && !usage.isWaiting(.codex, now: now))
+        #expect(usage.stripLines(now: now) == [.agy], "Claude installed with no reading stays hidden, and so does Codex")
+    }
+
+    @Test func theWaitingLineHasItsOwnWordsAndAccessibilityLabel() {
+        #expect(UsageLabel.waiting == "No reading yet")
+        #expect(UsageLabel.waitingDetail == "Starts with your next Antigravity session")
+        #expect(UsageLabel.waitingAccessibility.contains("No reading yet") && UsageLabel.waitingAccessibility.contains("Antigravity"))
+        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        let words = [UsageLabel.waiting, UsageLabel.waitingDetail].map { ($0 as NSString).size(withAttributes: [.font: font]).width }
+        let room = Metrics.expandedWidth - 2 * 20 - UsageStrip.nameWidth - 2 * 8
+        #expect(words.reduce(0, +) < room, "both fit on one line: \(words) of \(room) pt")
     }
 
     @Test func antigravityGoesStaleAndResetLikeTheOthers() throws {
@@ -160,7 +201,7 @@ import Testing
         let usage = usage(agy: .installed, sources: [])
         usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: Date())
         #expect(usage.summary(for: .agy, now: Date()).status == .missing && !usage.summary(for: .agy, now: Date()).reportedLimit)
-        #expect(usage.stripLines(now: Date()) == [.claude])
+        #expect(usage.stripLines(now: Date()) == [.claude, .agy], "Claude shows its reported limit, Antigravity waits")
     }
 
     @Test func theStripHasThreeLinesWhenAllThreeShowAndTwoWhenOnlyClaudeAndCodexDo() {

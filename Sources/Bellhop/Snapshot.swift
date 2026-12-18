@@ -249,9 +249,10 @@ enum Snapshot {
     /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
     /// switches are off, so there is no strip. `threeLines`: Antigravity's status line is installed
     /// too. `agyOnly`: it is the only line. `staleAgy`: all three, Antigravity last read an hour ago.
+    /// `waitingAgy`: Antigravity's status line is installed but has not run yet, so its line waits.
     private enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
-        case threeLines = "three-lines", agyOnly = "agy-only", staleAgy = "stale-agy"
+        case threeLines = "three-lines", agyOnly = "agy-only", staleAgy = "stale-agy", waitingAgy = "waiting-agy"
 
         var sources: [UsageSource] {
             switch self {
@@ -260,8 +261,12 @@ enum Snapshot {
             case .none: []
             case .threeLines, .staleAgy: [.claude, .codex, .agy]
             case .agyOnly: [.agy]
+            case .waitingAgy: [.claude, .codex, .agy]
             }
         }
+
+        /// The sources that have a reading; Antigravity's status line is on without one in `waitingAgy`.
+        var readings: [UsageSource] { self == .waitingAgy ? [.claude, .codex] : sources }
     }
 
     private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
@@ -270,7 +275,7 @@ enum Snapshot {
                               claudeStatus: on.contains(.claude) ? .installed : .absent,
                               agyStatus: on.contains(.agy) ? .installed : .absent, showCodex: on.contains(.codex))
         let used: [UsageSource: Double] = [.claude: 78, .codex: 36, .agy: 52]
-        for source in on {
+        for source in demo.readings {
             let stale = demo == .stale || (demo == .staleAgy && source == .agy)
             let seenAt = now.addingTimeInterval(stale ? -3600 : -120)
             let limits = [

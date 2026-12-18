@@ -259,9 +259,9 @@ enum AboutInfo {
 
 enum SystemRows {
     static let usageFootnote = "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on."
-    /// Whether a running Antigravity session picks the change up is unverified, so the line promises only the next one.
+    /// Whether a running Antigravity session picks the change up is unverified, so the line promises only a new one.
     static let usageFootnoteWithAgy = "Claude usage needs Claude Code’s status line, and Antigravity usage needs Antigravity CLI’s. "
-        + "Bellhop adds them when switched on, and Antigravity reports usage from its next session."
+        + "Bellhop adds them when switched on. Antigravity shows usage once a new session starts."
 
     /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
     static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
