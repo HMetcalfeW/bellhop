@@ -34,6 +34,12 @@ private func unreadable(in dir: URL) -> [URL] {
 }
 
 @Suite struct SoundSettingsModelTests {
+    @Test(arguments: [("a.m4a", true), ("", false), (".", false), ("..", false),
+                      ("../a.m4a", false), ("x/a.m4a", false), ("a\0.m4a", false)])
+    func plainFileNames(name: String, ok: Bool) {
+        #expect(ClipMeta.isPlainFileName(name) == ok)
+    }
+
     @Test(arguments: [SoundChoice.none, .builtin("system/Glass"), .clip("6F1E")])
     func choiceRoundTrips(choice: SoundChoice) throws {
         #expect(try roundTrip(choice) == choice)
@@ -141,6 +147,25 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(s.clips.count == 1)
     }
 
+    @Test func clipDeletionListsEveryPersistedAssignmentInOrder() throws {
+        var s = SoundSettings()
+        s.clips = [sampleClip("A"), sampleClip("B")]
+        for (bucket, moment) in [("zed", SoundMoment.error), ("claude", .error), ("codex", .finished),
+                                 ("claude", .attention), ("alpha", .finished)] {
+            s.set(.clip("A"), bucket: bucket, moment: moment)
+        }
+        s.set(.clip("B"), bucket: "other", moment: .attention)
+        let deletion = try #require(s.clipDeletion("A"))
+        #expect(deletion.assignments == [
+            SoundSlot(bucket: "claude", moment: .attention), SoundSlot(bucket: "claude", moment: .error),
+            SoundSlot(bucket: "codex", moment: .finished), SoundSlot(bucket: "alpha", moment: .finished),
+            SoundSlot(bucket: "zed", moment: .error),
+        ])
+        #expect(s.clipDeletion("unknown") == nil)
+        s.clips.append(sampleClip("A"))
+        #expect(s.clipDeletion("A") == nil)
+    }
+
     @Test func nineDefaultsAreDistinctWithinAMoment() {
         for moment in SoundMoment.allCases {
             let picks = SoundAgent.buckets.map { SoundDefaults.choice(bucket: $0, moment: moment) }
@@ -245,6 +270,103 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(store.clipsDir.lastPathComponent == "Sounds")
         #expect(FileManager.default.fileExists(atPath: store.clipsDir.path, isDirectory: &isDir) && isDir.boolValue)
         #expect(store.clipsDir.deletingLastPathComponent().standardizedFileURL == dir.standardizedFileURL)
+    }
+
+    @Test func deletingRejectsAStaleRequestBeforeRemovingAnyFiles() throws {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        var attempts = 0
+        let store = SoundSettingsStore(file: file, legacySound: { nil }, removeSavedCopy: { _ in attempts += 1 })
+        store.update { $0.clips = [sampleClip("A")] }
+        let deletion = try #require(store.settings.clipDeletion("A"))
+        store.update { $0.set(.clip("A"), bucket: "codex", moment: .finished) }
+        #expect(throws: SavedClipDeletionError.changed) { try store.deleteClip(deletion) }
+        #expect(attempts == 0)
+        #expect(store.settings.choices["codex"]?["finished"] == .clip("A"))
+    }
+
+    @Test func failedRemovalReportsIfItsSettingsRollbackAlsoFails() throws {
+        let file = soundTempDir().appendingPathComponent("sound-settings.json")
+        let clip = sampleClip("A")
+        let diskError = CocoaError(.fileWriteNoPermission)
+        var refuseRemoval = true
+        var refuseWrite = false
+        let store = SoundSettingsStore(file: file, legacySound: { nil }, removeSavedCopy: { url in
+            if refuseRemoval {
+                refuseWrite = true
+                throw diskError
+            }
+            try FileManager.default.removeItem(at: url)
+        }, writeSettings: { data, file in
+            if refuseWrite { throw diskError }
+            try data.write(to: file, options: .atomic)
+        })
+        let copiedAudio = store.clipsDir.appendingPathComponent(clip.file)
+        try Data("copy".utf8).write(to: copiedAudio)
+        store.update {
+            $0.clips = [clip]
+            $0.set(.clip(clip.id), bucket: "codex", moment: .finished)
+        }
+        let previous = store.settings
+        let deletion = try #require(previous.clipDeletion(clip.id))
+
+        #expect(throws: SavedClipDeletionError.restoreFailed) { try store.deleteClip(deletion) }
+        #expect(store.settings == previous)
+        #expect(try Data(contentsOf: copiedAudio) == Data("copy".utf8))
+
+        refuseRemoval = false
+        refuseWrite = false
+        try store.deleteClip(deletion)
+        let reloaded = SoundSettingsStore(file: file, legacySound: { nil }).settings
+        #expect(reloaded == store.settings)
+        #expect(reloaded.clips.isEmpty)
+        #expect(reloaded.choices.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: copiedAudio.path))
+    }
+
+    @Test(arguments: ["../outside.m4a", "subfolder", "duplicate.m4a"])
+    func deletingRefusesUnsafeOrSharedFileNames(name: String) throws {
+        let dir = soundTempDir()
+        let fm = FileManager.default
+        let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil })
+        let outside = dir.appendingPathComponent("outside.m4a")
+        let subfolder = store.clipsDir.appendingPathComponent("subfolder", isDirectory: true)
+        let shared = store.clipsDir.appendingPathComponent("duplicate.m4a")
+        try Data("original".utf8).write(to: outside)
+        try fm.createDirectory(at: subfolder, withIntermediateDirectories: false)
+        try Data("other clip".utf8).write(to: shared)
+        store.update {
+            var target = sampleClip("A")
+            target.file = name
+            var other = sampleClip("B")
+            other.file = shared.lastPathComponent
+            $0.clips = [target, other]
+            $0.set(.clip("A"), bucket: "codex", moment: .finished)
+            $0.set(.clip("B"), bucket: "claude", moment: .attention)
+        }
+        let before = store.settings
+        let deletion = try #require(before.clipDeletion("A"))
+        #expect(throws: SavedClipDeletionError.removeFailed) { try store.deleteClip(deletion) }
+        #expect(store.settings == before)
+        #expect(try Data(contentsOf: outside) == Data("original".utf8))
+        #expect(fm.fileExists(atPath: subfolder.path))
+        #expect(try Data(contentsOf: shared) == Data("other clip".utf8))
+    }
+
+    @Test func deletingCannotFollowASymlinkedSoundsFolder() throws {
+        let dir = soundTempDir()
+        let sourceDir = soundTempDir()
+        let fm = FileManager.default
+        let clip = sampleClip("A")
+        let source = sourceDir.appendingPathComponent(clip.file)
+        try Data("original".utf8).write(to: source)
+        let link = dir.appendingPathComponent("Sounds")
+        try fm.createSymbolicLink(at: link, withDestinationURL: sourceDir)
+        let store = SoundSettingsStore(file: dir.appendingPathComponent("sound-settings.json"), legacySound: { nil })
+        store.update { $0.clips = [clip] }
+        let deletion = try #require(store.settings.clipDeletion("A"))
+        #expect(throws: SavedClipDeletionError.removeFailed) { try store.deleteClip(deletion) }
+        #expect(store.settings.clips == [clip])
+        #expect(try Data(contentsOf: source) == Data("original".utf8))
     }
 
     @Test func defaultFileLivesUnderSupport() {

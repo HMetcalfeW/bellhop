@@ -1,4 +1,5 @@
 import BellhopSupport
+import Darwin
 import Foundation
 import Observation
 
@@ -120,6 +121,22 @@ struct ClipMeta: Codable, Identifiable, Equatable {
     var duration: TimeInterval
     var created: Date
     var origin: ClipOrigin
+
+    static func isPlainFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+    }
+}
+
+struct SavedClipDeletion: Equatable {
+    let clip: ClipMeta
+    let assignments: [SoundSlot]
+}
+
+enum SavedClipDeletionError: Error, Equatable {
+    case changed
+    case saveFailed
+    case removeFailed
+    case restoreFailed
 }
 
 // MARK: - Settings
@@ -157,15 +174,28 @@ struct SoundSettings: Codable, Equatable {
         if choices[bucket]?.isEmpty == true { choices[bucket] = nil }
     }
 
-    /// Drops the clip's metadata and puts every slot that used it back on its default. The
-    /// file on disk is the caller's business.
+    func clipDeletion(_ id: String) -> SavedClipDeletion? {
+        let matches = clips.filter { $0.id == id }
+        guard matches.count == 1, let clip = matches.first else { return nil }
+        return SavedClipDeletion(clip: clip, assignments: assignments(forClip: id))
+    }
+
+    /// Keep hidden buckets in the same list that drives both the warning and the reset.
+    private func assignments(forClip id: String) -> [SoundSlot] {
+        let hidden = choices.keys.filter { !SoundAgent.buckets.contains($0) }.sorted()
+        return (SoundAgent.buckets + hidden).flatMap { bucket in
+            SoundMoment.allCases.compactMap { moment in
+                guard choices[bucket]?[moment.rawValue] == .clip(id) else { return nil }
+                return SoundSlot(bucket: bucket, moment: moment)
+            }
+        }
+    }
+
+    /// Drops the clip's metadata and puts every slot that used it back on its default.
     mutating func removeClip(_ id: String) {
         clips.removeAll { $0.id == id }
-        for (bucket, slots) in choices {
-            for (moment, choice) in slots where choice == .clip(id) {
-                choices[bucket]?[moment] = nil
-            }
-            if choices[bucket]?.isEmpty == true { choices[bucket] = nil }
+        for slot in assignments(forClip: id) {
+            set(nil, bucket: slot.bucket, moment: slot.moment)
         }
     }
 
@@ -227,11 +257,17 @@ final class SoundSettingsStore {
     private(set) var settings: SoundSettings
 
     @ObservationIgnored private let file: URL
+    @ObservationIgnored private let removeSavedCopy: (URL) throws -> Void
+    @ObservationIgnored private let writeSettings: (Data, URL) throws -> Void
     @ObservationIgnored private var clipsDirMade = false
 
     init(file: URL = Paths.support.appendingPathComponent("sound-settings.json"),
-         legacySound: () -> Bool? = { UserDefaults.standard.object(forKey: "sound") as? Bool }) {
+         legacySound: () -> Bool? = { UserDefaults.standard.object(forKey: "sound") as? Bool },
+         removeSavedCopy: ((URL) throws -> Void)? = nil,
+         writeSettings: ((Data, URL) throws -> Void)? = nil) {
         self.file = file
+        self.removeSavedCopy = removeSavedCopy ?? Self.unlinkSavedCopy
+        self.writeSettings = writeSettings ?? { try $0.write(to: $1, options: .atomic) }
         let fm = FileManager.default
         guard fm.fileExists(atPath: file.path) else {
             settings = .initial(legacySound: legacySound())
@@ -267,6 +303,54 @@ final class SoundSettingsStore {
         write()
     }
 
+    func deleteClip(_ deletion: SavedClipDeletion) throws {
+        let clip = deletion.clip
+        guard settings.clipDeletion(clip.id) == deletion else { throw SavedClipDeletionError.changed }
+        let name = clip.file
+        // An edited settings file can point outside Sounds or make two clips share one saved copy.
+        guard ClipMeta.isPlainFileName(name),
+              !settings.clips.contains(where: {
+                  $0.id != clip.id && $0.file.compare(name, options: .caseInsensitive) == .orderedSame
+              }) else { throw SavedClipDeletionError.removeFailed }
+        let previous = settings
+        var next = previous
+        next.removeClip(clip.id)
+        next.version = SoundSettings.currentVersion
+        // Save the updated settings before unlinking so a failed write leaves the copy playable.
+        do {
+            try persist(next)
+        } catch {
+            NSLog("Bellhop: could not save sound settings: \(error)")
+            throw SavedClipDeletionError.saveFailed
+        }
+        do {
+            try removeSavedCopy(clipsDir.appendingPathComponent(name, isDirectory: false))
+        } catch {
+            do {
+                try persist(previous)
+            } catch {
+                NSLog("Bellhop: could not restore sound settings after a failed deletion: \(error)")
+                throw SavedClipDeletionError.restoreFailed
+            }
+            throw SavedClipDeletionError.removeFailed
+        }
+        settings = next
+    }
+
+    private static func unlinkSavedCopy(_ url: URL) throws {
+        // Pin the Sounds directory and unlink only its entry. A symlink or directory must never
+        // turn removal of one saved copy into deletion of a source file or a whole folder.
+        let dir = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dir < 0 {
+            if errno == ENOENT { return }
+            throw SavedClipDeletionError.removeFailed
+        }
+        defer { close(dir) }
+        if unlinkat(dir, url.lastPathComponent, 0) != 0, errno != ENOENT {
+            throw SavedClipDeletionError.removeFailed
+        }
+    }
+
     // MARK: Disk
 
     /// Nil when the file cannot be used: empty, garbage, or written by a newer Bellhop.
@@ -295,14 +379,18 @@ final class SoundSettingsStore {
     }
 
     private func write() {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
-            try FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try encoder.encode(settings).write(to: file, options: .atomic)
+            try persist(settings)
         } catch {
             NSLog("Bellhop: could not save sound settings: \(error)")
         }
+    }
+
+    private func persist(_ settings: SoundSettings) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writeSettings(encoder.encode(settings), file)
     }
 }
