@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 /// An open pull request for a branch of the repository itself.
@@ -40,13 +41,9 @@ struct PullRequest: Equatable {
         return PullRequest(number: number, isDraft: draft, url: url)
     }
 
-    /// `https://<host>/<owner>/<repo>/pull/<number>`: no user, no password, the same number.
+    /// `https://<host>[:<port>]/<owner>/<repo>/pull/<number>`: enterprise-compatible HTTPS PR URL.
     private static func validated(_ text: String, number: Int) -> URL? {
-        guard let parts = URLComponents(string: text), parts.scheme?.lowercased() == "https",
-              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
-              parts.path.hasSuffix("/pull/\(number)"), let url = parts.url
-        else { return nil }
-        return url
+        GitHubURL.enterprisePullRequest(text, number: number)
     }
 
     /// A JSON number that is a whole number; never a string and never a boolean.
@@ -184,6 +181,7 @@ final class PullRequestWatcher {
                 refresh()
             } else {
                 queue = []
+                running = nil
                 generation += 1
                 cli.cancel()
                 for repository in loaded { store.setPullRequests(nil, forRepository: repository) }
@@ -230,7 +228,7 @@ final class PullRequestWatcher {
     }
 
     private func startNext() {
-        guard !inFlight, !queue.isEmpty else { return }
+        guard !inFlight, enabled, !queue.isEmpty else { return }
         let repository = queue.removeFirst()
         attempts[repository] = now()
         inFlight = true

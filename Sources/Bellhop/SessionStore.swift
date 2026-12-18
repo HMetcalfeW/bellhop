@@ -24,7 +24,7 @@ enum Paths {
         return NSClassFromString("XCTestCase") != nil || name.hasPrefix("xctest") || name.contains("testing-helper")
             || Bundle.main.bundlePath.hasSuffix(".xctest")
     }()
-    static var socket: String { support.appendingPathComponent("bellhop.sock").path }
+    static var socket: String { SocketPaths.eventSocket(in: support).path }
     static var spool: URL { support.appendingPathComponent("sessions", isDirectory: true) }
     static var hookBinary: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bellhop-hook") }
 
