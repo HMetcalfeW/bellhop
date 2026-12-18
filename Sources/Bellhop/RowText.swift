@@ -181,6 +181,24 @@ enum RowText {
         }
     }
 
+    struct SectionCount: Equatable {
+        let title: String
+        let count: Int?
+    }
+
+    static func sectionCounts(_ group: SessionGroup) -> [SectionCount] {
+        guard group.title == sectionTitle(.yourTurn) else {
+            return [SectionCount(title: group.title, count: group.sessions.count)]
+        }
+        let finished = group.sessions.filter { $0.phase == .yourTurn }.count
+        let ready = group.sessions.filter { $0.phase == .idle }.count
+        var counts: [SectionCount] = []
+        if finished > 0 { counts.append(SectionCount(title: group.title, count: finished)) }
+        if ready > 0 { counts.append(SectionCount(title: "Ready", count: ready)) }
+        // A frozen section can outlast the states that put its rows there.
+        return counts.isEmpty ? [SectionCount(title: group.title, count: nil)] : counts
+    }
+
     // MARK: Meta
 
     /// What a live row shows after its title and harness: folder and branch, each only when it
