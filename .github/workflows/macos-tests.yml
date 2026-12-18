@@ -20,21 +20,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether the macOS suite is needed. The suite job below is skipped, not removed, for a
+  # docs-only PR: a job skipped by its `if:` reports success, so a required check with that name
+  # still passes, which a `paths-ignore` filter on the trigger would not do (the check would stay
+  # pending). Everything that is not a PR (a push to main, the nightly run) always runs the suite.
+  changes:
+    name: Which checks apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      - name: Check out the merge commit
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Two commits are enough to diff a PR's merge commit against its first parent, the base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide
+        id: decide
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Without a second parent HEAD is not the merge commit, and HEAD^1..HEAD would show only
+          # the last commit of the PR, so treat that as code.
+          if ! git rev-parse --verify -q 'HEAD^2' >/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A failure here fails the job with no output, and the suite job runs on a failed `changes`.
+          scripts/ci-changes.sh --diff 'HEAD^1' HEAD | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: Swift and hook tests
+    needs: changes
+    # !cancelled() instead of success(): the suite also runs when `changes` failed, so a broken
+    # decision can never skip it. Only a successful `changes` that said code=false skips it, on a
+    # pull request: an empty output, and every event other than a pull request, run the suite.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: macos-26
     # Generous, because time spent waiting for a macOS runner has cancelled jobs before a
     # single step ran. scripts/test.sh's run guard, and then the step limits below, catch a real hang.
     timeout-minutes: 45
     steps:
       - name: Toolchain versions
+        id: toolchain
         shell: bash
         run: |
           swift --version
           xcodebuild -version
+          echo "id=$({ swift --version; xcodebuild -version; } 2>&1 | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache SwiftPM downloads
+        # Only SwiftPM's shared download cache (the Sparkle source clone and its binary artifact),
+        # moved out of HOME with --cache-path because scripts/test.sh runs under a throwaway HOME.
+        # SwiftPM checks a cached binary artifact against the checksum in Sparkle's manifest, and
+        # this cache holds no build products: .build is never cached, so a stale binary cannot come
+        # from it. The key changes with the Swift and Xcode versions and with the pinned
+        # dependencies; there is no restore-keys fallback to an older entry.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/swiftpm-cache
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
       - name: Run tests
         # A hang fails this step and the log is kept. A full run takes up to about 20 minutes on a slow
         # hosted runner, and the run guard stops a stage after 300 s of silence and names what hung. The
@@ -43,12 +98,14 @@ jobs:
         # output goes through tee.
         timeout-minutes: 25
         shell: bash
+        env:
+          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache
         run: scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build has no warnings
         timeout-minutes: 10
         shell: bash
         run: |
-          swift build -c release 2>&1 | tee "$RUNNER_TEMP/release-build.log"
+          swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache" 2>&1 | tee "$RUNNER_TEMP/release-build.log"
           if grep -E 'warning: ' "$RUNNER_TEMP/release-build.log"; then
             echo "::error::swift build -c release printed warnings; fix them"
             exit 1

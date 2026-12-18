@@ -20,7 +20,8 @@ A green `local-gate` means only that the full gate passed on that exact head. Th
 separate rule, checked by the session that merges before `gh pr merge`: a head with an open high
 finding is not merged, whatever its status says. Nobody posts the status by hand (no `gh api` call,
 no web UI), or for a head that was not tested in your checkout. Hosted CI (the "Swift and hook
-tests" job) still runs on every PR, but it is advisory and never a gate: GitHub's macOS runners are
+tests" job) still runs on every PR that changes more than docs (a docs-only PR skips it, and a skipped job
+reports success), but it is advisory and never a gate: GitHub's macOS runners are
 often unavailable, and a job that never got a runner is not a failure.
 
 ## 1. Pin the head
@@ -45,8 +46,10 @@ is posted from this checkout, so keep it clean and at `$head`.
 
 ## 3. Behind main or conflicting
 
-If `merge-tree` reports conflicts, or main gained a change to a hot file since the branch point,
-merge `origin/main` into the PR branch (merge, never rebase) before grading:
+GitHub no longer requires the branch to be up to date, so being behind `main` alone is not a reason
+to merge it in. If `merge-tree` reports conflicts, or main gained a change to a hot file since the
+branch point, merge `origin/main` into the PR branch (merge, never rebase) before grading, so the
+grade is on the head that will merge:
 
 - Hot files: `IslandView.swift`, `IslandController.swift`, `Snapshot.swift`, `SettingsView.swift`,
   `Theme.swift`, `scripts/test.sh`. Check with
@@ -103,8 +106,27 @@ gates.
 
 ## 7. Ready, merge, verify
 
-Before you merge, check two things on `$head`: `local-gate` is green, and the review has no open
-high finding. A head with an open high finding is not merged, whatever its status says.
+Before you merge, check three things: on `$head`, `local-gate` is green and the review has no open
+high finding (a head with an open high finding is not merged, whatever its status says); and `main`
+is not red. If the newest completed push run of "macOS tests" on `main` failed on a real test or
+build error (not runner loss), no PR merges until it is fixed forward or reverted, and the first PR
+after a red `main` is that fix. A run still in progress is not a pass (push runs of consecutive
+merges do not cancel each other). List the runs:
+
+```sh
+gh run list --workflow "macOS tests" --branch main --event push --limit 5 --json status,conclusion,headSha,url \
+  --jq '[.[] | select(.status == "in_progress" or .status == "queued")] , ([.[] | select(.status == "completed")] | .[0])'
+```
+
+The first array (runs in progress) must be empty, so wait if it is not, and the second object (the
+newest completed run) must not have `conclusion` `failure`.
+
+To classify a failed run, open its URL. It is a real failure when a test assertion failed, the
+build failed, or the test stage hung: the hang guard printed `no output for 300 s`, or the 25-minute
+step limit cut off the test stage after it reported FAIL. That holds even when the merged change
+could not have caused it (a docs-only change, say): fix or revert, never wave it through. It is not
+a red `main` when the job never got a runner, was cancelled, or failed before any step ran for an
+infrastructure reason (runner lost or an outage).
 
 ```sh
 gh pr checks "$n" --required            # local-gate must be green for $head; hosted CI is advisory
@@ -114,8 +136,9 @@ git fetch origin main
 git diff --stat "$head" origin/main     # empty when the branch held main's tip; else compare the PR diff
 ```
 
-If `gh pr merge` says the branch is behind `main`, go back to step 3: merging `main` makes a new
-head, which needs a new gate run and a new status.
+If `gh pr merge` refuses because the head moved or the branch cannot merge cleanly, go back to
+step 3: merging `main` makes a new head, which needs a new gate run and a new status. Do not merge
+`main` into a graded PR just because `main` is ahead; the grade is on the exact head.
 
 Hosted CI is advisory: `gh pr checks "$n"` without `--required` shows it, but do not wait for it. A
 hosted run that fails on a real test is still investigated:

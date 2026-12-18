@@ -16,7 +16,7 @@ Each rule gives its reason, which usually comes from a real incident.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
-- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`. It is advisory: the merge gate is the `local-gate` status (see Git and PRs).
+- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every push to `main`, nightly, and every PR to `main` except a docs-only one (`scripts/ci-changes.sh` holds the docs allowlist; a path not on it, `README.md`, `AGENTS.md` and `docs/screens/` included, counts as code, and a failed decision runs the suite). It is advisory: the merge gate is the `local-gate` status (see Git and PRs).
 
 ## Commands
 
@@ -167,10 +167,11 @@ swift build -c release                # must finish with zero warnings (CI fails
 - Branch from a fresh `origin/main` (`git fetch origin` first). Sync with `main` by merge, never by rebase.
   Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
   Conventional commits: `fix(scope): …`, under 72 characters.
-- **`main` is branch-protected:** a PR is required, commits must be signed, the branch must be up to
-  date with `main`, every conversation must be resolved, the `local-gate` commit status must be green
+- **`main` is branch-protected:** a PR is required, commits must be signed, every conversation must
+  be resolved, the `local-gate` commit status must be green
   on the head, and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner
-  approval will be enforced). Admins have no bypass.
+  approval will be enforced). Admins have no bypass. GitHub does not require the branch to be up to
+  date with `main` (that setting is off; see "Up to date means a merge" below).
   Never use `gh pr merge --admin`. A red check is fixed, not bypassed.
 - **The merge gate is the `local-gate` status on the exact head.** `scripts/gate.sh --post-status`
   posts it from the grading session's own clean checkout, once, after the full gate passed on that
@@ -182,11 +183,26 @@ swift build -c release                # must finish with zero warnings (CI fails
   only, never used with a real post. The script refuses them by default when the gh seam is unset,
   but the real control is the rule that nobody posts the status by hand, or for a head that was not
   tested; a new head (a merge of `main` included) needs a new gate run and a new status. Hosted CI
-  (the "Swift and hook tests" job; never rename it) still runs on every PR for visibility but is
-  advisory: GitHub's macOS runners are often unavailable, and a job that never got a runner is not a
+  (the "Swift and hook tests" job; never rename it) still runs on every PR that changes more than
+  docs, for visibility, but is advisory: GitHub's macOS runners are often unavailable, and a job that never got a runner is not a
   failure. A hosted run that fails on a real test is still investigated.
-- **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
-  a rebase. Resolve review conversations before merge.
+- **Up to date means a merge, and the grade is on the exact head.** GitHub no longer forces a re-sync
+  before every merge, so the session that grades merges `main` into the branch (never a rebase)
+  whenever `main` has moved in a way that could matter: a textual conflict, or a change to a hot file
+  (the `bellhop-grade-pr` skill lists them). It grades that head, and the PR merges at that head,
+  pinned with `--match-head-commit`. A clean textual merge with a newer `main` is not proof it
+  builds, which is why the next rule exists. Resolve review conversations before merge.
+- **A red `main` stops every merge.** If the newest completed push run of "macOS tests" on `main`
+  failed on a real test or build error (not a runner that was never acquired), no PR merges until it
+  is fixed forward or reverted. The first PR after a red `main` is that fix, graded like any other
+  PR. A run still in progress is not a pass: wait for it before merging, since push runs of
+  consecutive merges do not cancel each other. The host checks this before each `gh pr merge`.
+  To classify a failed run, open its URL. It is a real failure when a test assertion failed, the
+  build failed, or the test stage hung: the hang guard printed `no output for 300 s`, or the 25-minute
+  step limit cut off the test stage after it reported FAIL. That holds even when the merged change
+  could not have caused it (a docs-only change, say): fix or revert, never wave it through. It is not
+  a red `main` when the job never got a runner, was cancelled, or failed before any step ran for an
+  infrastructure reason (runner lost or an outage).
 - **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
   after @HMetcalfeW approves; until then the grade-and-merge flow below applies. Agents never approve
   or dismiss reviews.

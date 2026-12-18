@@ -14,4 +14,4 @@
 - [ ] For UI changes: snapshots rendered and looked at, and `docs/screens/` updated
 - [ ] Commits are signed and signed off (`git commit -S --signoff`)
 - [ ] No secrets, personal paths or third-party logos
-- [ ] The branch is up to date with `main` (merged, not rebased) and every conversation is resolved
+- [ ] If `main` conflicts with the branch, it is merged in (not rebased), and every conversation is resolved

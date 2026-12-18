@@ -1,8 +1,8 @@
 name: Lint
 
 # Cheap static checks on a Linux runner: shellcheck, actionlint, the banned-content scan, and the
-# tests of those checks. This job and the macOS job "Swift and hook tests" run on every PR but are
-# advisory: the merge gate is the `local-gate` status that scripts/gate.sh --post-status posts.
+# tests of those checks. This job runs on every PR, and the macOS job "Swift and hook tests" on every
+# PR that changes more than docs. Both are advisory: the merge gate is the `local-gate` status that scripts/gate.sh --post-status posts.
 on:
   pull_request:
     branches: [main]
