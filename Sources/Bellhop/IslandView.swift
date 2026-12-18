@@ -93,6 +93,8 @@ final class IslandUI {
     var occluded = false
     /// Row order frozen while the pointer is inside an open island (nil: sorted live).
     var frozen: FrozenOrder?
+    /// The approval card and its stubs. The controller is the only writer.
+    var approval = ApprovalDisplay()
 
     /// Hit-testing inputs. Not observed: they change on every layout pass.
     @ObservationIgnored var targets: [TargetFrame] = [] {
@@ -104,6 +106,9 @@ final class IslandUI {
     /// Frames of the text field and drag strips, whose mouse-downs go to AppKit.
     @ObservationIgnored var nativeRegions: [NativeRegion] = []
     @ObservationIgnored var onFrame: ((CGSize, IslandMode) -> Void)?
+    /// Where VoiceOver's cursor went on the card: whether it is on the card now, and whether the
+    /// user moved it there (not Bellhop's own move).
+    @ObservationIgnored var onApprovalVoiceOver: ((_ onCard: Bool, _ byUser: Bool) -> Void)?
 }
 
 private struct SnapshotKey: EnvironmentKey { static let defaultValue = false }
@@ -114,6 +119,20 @@ extension EnvironmentValues {
         get { self[SnapshotKey.self] }
         set { self[SnapshotKey.self] = newValue }
     }
+}
+
+private struct SnapshotContrastKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// Set by Snapshot to draw Increase Contrast: the system's own value is read-only, so a render
+    /// cannot ask for it.
+    var bellhopSnapshotContrast: Bool {
+        get { self[SnapshotContrastKey.self] }
+        set { self[SnapshotContrastKey.self] = newValue }
+    }
+
+    /// Increase Contrast is on, in the system or in a snapshot.
+    var contrastIncreased: Bool { colorSchemeContrast == .increased || bellhopSnapshotContrast }
 }
 
 extension Attention {
@@ -330,7 +349,7 @@ enum Metrics {
             let list = listHeight(ss, hist, historyOpen: ui.historyOpen,
                                   historyExpanded: ui.historyExpanded, frozen: ui.frozen, setup: ui.setup)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
-            return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui), maxList) + usage + footer)
+            return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui) + approvalHeight(ui), maxList) + usage + footer)
         }
     }
 
@@ -670,7 +689,13 @@ struct PeekView: View {
             HStack(spacing: 0) {
                 StateWord(text: band.text, phase: band.phase, dot: false)
                 Spacer(minLength: ui.notch.width + 16)
-                if count <= 1 { Elapsed(since: s.phaseSince) }
+                if ui.approval.waiting.contains(s.id) {
+                    Text("Click to answer")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.text2)
+                } else if count <= 1 {
+                    Elapsed(since: s.phaseSince)
+                }
             }
             .padding(.horizontal, 20)
             .frame(height: ui.notch.height)
@@ -841,13 +866,15 @@ struct ExpandedView: View {
         let content = Metrics.contentHeight(sessions, history, historyOpen: ui.historyOpen,
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen, setup: ui.setup)
         let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
-        let height = min(content, maxHeight)
+            - Metrics.approvalHeight(ui)
+        let height = min(content, max(maxHeight, 0))
         VStack(spacing: 0) {
             HeaderBar(ui: ui, sessions: sessions, agents: agents)
             if ui.finderOpen {
                 SessionFinderView(ui: ui, results: matches)
             } else {
                 ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
+                ApprovalBlock(ui: ui, sessions: sessions)
                 IslandList(ui: ui, height: height) { list }
             }
             if let recovery = ui.jumpRecovery {

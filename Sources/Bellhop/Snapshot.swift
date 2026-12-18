@@ -49,6 +49,7 @@ enum Snapshot {
                 var newTaskUsage: UsageDemo = .fresh
                 var newTaskState: NewTaskDemo = .codexDefault
                 var notices: [StatusNotice] = []
+                var approval: ApprovalDemo? = nil
             }
             let shots = [
                 Shot(name: "0-idle-notch", store: empty, history: noHistory, mode: .collapsed),
@@ -122,12 +123,16 @@ enum Snapshot {
                 Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
             ] + UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
+            } + ApprovalDemo.allCases.map {
+                Shot(name: $0.fileName, store: $0.store, history: noHistory, mode: $0.mode, peek: $0.peek,
+                     hover: $0.hover, notices: $0.notices, approval: $0)
             }
             for shot in shots {
                 let ui = IslandUI()
-                ui.notch = CGSize(width: 200, height: 37)
+                ui.notch = shot.approval?.notch ?? CGSize(width: 200, height: 37)
                 ui.mode = shot.mode
                 ui.peekID = shot.peek
+                if let approval = shot.approval { ui.approval = approval.display(sessions: shot.store.ordered, at: Date()) }
                 ui.peekGeneration = 1
                 ui.hovered = shot.hover
                 for notice in shot.notices { ui.notices.raise(notice) }
@@ -177,12 +182,14 @@ enum Snapshot {
                 .frame(width: w, height: h)
                 .environment(\.colorScheme, .dark)
                 .environment(\.bellhopSnapshot, true)
-                write(view, out.appendingPathComponent("\(shot.name).png"))
+                write(view.environment(\.bellhopSnapshotContrast, shot.approval == .contrast),
+                      out.appendingPathComponent("\(shot.name).png"))
             }
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
             writeSettingsShots(out)
             writeStatusItemShots(out, full: full, recent: recent)
+            writeApprovalStatusItemShot(out)
             print("Wrote snapshots to \(out.path)")
         }
     }
@@ -988,5 +995,210 @@ struct StateLegend: View {
         .padding(EdgeInsets(top: 14, leading: 20, bottom: 36, trailing: 20))
         .background(Theme.surface)
         .environment(\.colorScheme, .dark)
+    }
+}
+
+// MARK: - The approval card
+
+/// The approval card in each state a user can meet it in. The requests are fixtures: nothing here
+/// is read from this Mac, and no shot shows a real request.
+enum ApprovalDemo: String, CaseIterable {
+    case armed, unarmed, hoverOpened = "hover-opened", longCommand = "long-command", tooLong = "too-long"
+    case editEscape = "edit-escape", queue, codex, peek, highlighted
+    case longTitle = "long-title", realNotch = "real-notch", contrast = "increase-contrast"
+
+    var fileName: String { "17-approval-\(rawValue)" }
+
+    var mode: IslandMode { self == .peek ? .peek : .expanded }
+    var peek: String? { self == .peek ? "p1" : nil }
+    var hover: IslandTarget? { self == .highlighted ? .approvalCard : nil }
+    var notices: [StatusNotice] { self == .realNotch ? [.restartAfterUpdate] : [] }
+    private var userOpened: Bool { self != .hoverOpened && self != .peek }
+    private var armed: Bool { userOpened && self != .unarmed }
+
+    /// The notch of a Mac with a camera housing, from the display geometry the app lays out against
+    /// (the same fixture as the tests': a 1512 x 982 panel with a 37 pt safe area and 656 pt of
+    /// menu bar either side of the housing).
+    var notch: CGSize? {
+        guard self == .realNotch else { return nil }
+        let display = DisplayInfo(frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                                  visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
+                                  safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)
+        return DisplayGeometry.placement(on: display).notch
+    }
+
+    var store: SessionStore { Self.store(sessions, requests: requests) }
+
+    func display(sessions live: [AgentSession], at now: Date) -> ApprovalDisplay {
+        let requests = self.requests.enumerated().map { i, spec in
+            LocalRequest(id: "r\(i)", agent: spec.session.agent, sessionID: spec.session.id, agentID: nil, tool: spec.tool,
+                         cwd: spec.session.cwd,
+                         detail: ApprovalDetail.render(tool: spec.tool, input: spec.input, cwd: spec.session.cwd,
+                                                       oversize: false, home: Snapshot.demoRoot.path),
+                         offeredAt: -spec.age)
+        }
+        let queues = ApprovalQueues(requests: requests)
+        var display = ApprovalDisplay()
+        display.open = queues.open
+        display.position = queues.position
+        display.stubs = queues.stubs
+        display.userOpened = userOpened
+        display.armed = armed
+        display.waiting = Set(requests.map(\.sessionID))
+        for (i, spec) in self.requests.enumerated() { display.since["r\(i)"] = now.addingTimeInterval(-spec.age) }
+        return display
+    }
+
+    // MARK: Fixtures
+
+    private struct SessionSpec {
+        var id: String
+        var title: String
+        var agent = "claude"
+        var model = "claude-sonnet-5-5"
+        var folder: String
+        enum Phase { case waiting, working, yourTurn }
+        var phase: Phase
+
+        var cwd: String { Snapshot.demoRoot.appendingPathComponent("Projects/\(folder)").path }
+        var waiting: Self { var s = self; s.phase = .waiting; return s }
+        var working: Self { var s = self; s.phase = .working; return s }
+    }
+
+    private struct RequestSpec {
+        var session: SessionSpec
+        var tool: String
+        var input: [String: Any]?
+        var age: TimeInterval
+    }
+
+    private static let retry = SessionSpec(id: "p1", title: "Fix flaky retry test", model: "claude-opus-5-5", folder: "bellhop", phase: .waiting)
+    private static let notchSession = SessionSpec(id: "p2", title: "Notch hover feels slow", agent: "codex", model: "gpt-6.2-sol",
+                                                  folder: "bellhop", phase: .working)
+    private static let hero = SessionSpec(id: "p3", title: "Landing page hero animation", folder: "site", phase: .yourTurn)
+    private static let seed = SessionSpec(id: "p4", title: "Seed the demo data", folder: "site", phase: .waiting)
+    private static let fixtures = SessionSpec(id: "p5", title: "Regenerate fixtures", folder: "bellhop", phase: .waiting)
+    private static let motion = SessionSpec(id: "p6", title: "Tune the open spring", folder: "bellhop", phase: .waiting)
+    private static let refactor = SessionSpec(id: "p7", title: Snapshot.longTitle, folder: "site", phase: .waiting)
+
+    private static let npmTest: [String: Any] = ["command": "npm test -- --filter RetryPolicy"]
+    private static let swiftBuild: [String: Any] = ["command": "swift build -c release"]
+
+    private var sessions: [SessionSpec] {
+        switch self {
+        case .armed, .unarmed, .hoverOpened, .highlighted, .peek, .realNotch, .contrast: [Self.retry, Self.notchSession, Self.hero]
+        case .longCommand: [Self.seed, Self.notchSession]
+        case .tooLong: [Self.fixtures, Self.notchSession]
+        case .editEscape: [Self.motion, Self.notchSession]
+        case .queue: [Self.retry, Self.hero.waiting, Self.notchSession.waiting]
+        case .codex: [Self.notchSession.waiting, Self.retry.working]
+        case .longTitle: [Self.refactor, Self.notchSession]
+        }
+    }
+
+    private var requests: [RequestSpec] {
+        switch self {
+        case .armed, .unarmed, .hoverOpened, .highlighted, .peek, .contrast:
+            [RequestSpec(session: Self.retry, tool: "Bash", input: Self.npmTest, age: 12)]
+        case .realNotch:
+            [RequestSpec(session: Self.retry, tool: "Bash", input: ["command": Self.heredoc, "run_in_background": false], age: 12)]
+        case .longCommand:
+            [RequestSpec(session: Self.seed, tool: "Bash", input: ["command": Self.heredoc, "run_in_background": false], age: 4)]
+        case .tooLong:
+            [RequestSpec(session: Self.fixtures, tool: "Write",
+                         input: ["file_path": "Tests/Fixtures/sessions.json",
+                                 "content": (1...30).map { "{ \"session\": \($0) }" }.joined(separator: "\n")], age: 9)]
+        case .editEscape:
+            [RequestSpec(session: Self.motion, tool: "Edit",
+                         input: ["file_path": "Sources/Bellhop/Motion.swift",
+                                 "old_string": "static let dwell: TimeInterval = 0.12",
+                                 "new_string": "static let dwell: TimeInterval = 0.08\u{200B}"], age: 7)]
+        case .queue:
+            [RequestSpec(session: Self.retry, tool: "Bash", input: Self.npmTest, age: 40),
+             RequestSpec(session: Self.retry, tool: "Read", input: ["file_path": "Package.swift"], age: 12),
+             RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31),
+             RequestSpec(session: Self.hero, tool: "Edit",
+                         input: ["file_path": "src/Hero.tsx", "old_string": "ease: 0.4", "new_string": "ease: 0.6"], age: 4)]
+        case .codex:
+            [RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31)]
+        case .longTitle:
+            [RequestSpec(session: Self.refactor, tool: "Bash", input: ["command": Self.longLine], age: 6)]
+        }
+    }
+
+    private static let heredoc = """
+        python3 - <<'EOF'
+        import json, pathlib
+        rows = json.loads(pathlib.Path("seed.json").read_text())
+        for r in rows:
+            pathlib.Path("out", r["name"]).write_text(r["body"])
+        EOF
+        """
+    /// One line that does not fit the box: it wraps with a mark at the start of each row it spills onto.
+    private static let longLine = "swift test --filter 'ClickPolicyTests|KeyPolicyTests|ControllerKeyboardTests|ApprovalCardTests' --parallel --enable-code-coverage --verbose"
+
+    private static func store(_ specs: [SessionSpec], requests: [RequestSpec]) -> SessionStore {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
+        defer { store.detailsLookup = nil }
+        let now = Date().timeIntervalSince1970
+        for (i, spec) in specs.enumerated() {
+            func send(_ event: [String: Any], ago: Double) {
+                var ev = event
+                ev["session_id"] = spec.id
+                ev["cwd"] = spec.cwd
+                store.ingest(["ts": now - ago, "event": ev, "env": Snapshot.demoEnv, "agent": spec.agent], replay: true)
+            }
+            send(["hook_event_name": "SessionStart", "source": "startup", "session_title": spec.title, "model": spec.model],
+                 ago: Double(900 - i * 60))
+            switch spec.phase {
+            case .waiting:
+                let asked = requests.first { $0.session.id == spec.id }
+                send(["hook_event_name": "PermissionRequest", "tool_name": asked?.tool ?? "Bash",
+                      "tool_input": asked?.input ?? Self.npmTest], ago: 12)
+            case .working:
+                send(["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                      "tool_input": ["file_path": "\(spec.cwd)/Sources/Bellhop/IslandController.swift"]], ago: 20)
+            case .yourTurn:
+                send(["hook_event_name": "Stop", "last_assistant_message": "The hero now eases in over 600 ms."], ago: 60)
+            }
+        }
+        return store
+    }
+}
+
+extension Snapshot {
+    /// The card on a display with no camera housing: a plain menu bar with Bellhop's item, and the
+    /// panel hung under it.
+    @MainActor static func writeApprovalStatusItemShot(_ out: URL) {
+        let demo = ApprovalDemo.armed
+        let store = demo.store
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight)
+        ui.hasNotch = false
+        ui.mode = .expanded
+        ui.approval = demo.display(sessions: store.ordered, at: Date())
+        let sessions = store.ordered
+        let body = Metrics.frameSize(.expanded, ui, sessions, [])
+        let w: CGFloat = 760, bar = plainMenuBar, extras: CGFloat = 150
+        let h = bar + body.height + 60
+        let image = StatusItemImage.make(StatusItemContent.make(sessions, now: Date()))
+        let itemWidth = max(image.size.width, 18) + 12
+        let anchor = CGRect(x: w - extras - itemWidth, y: h - bar, width: itemWidth, height: bar)
+        let display = DisplayInfo(frame: CGRect(x: 0, y: 0, width: w, height: h),
+                                  visibleFrame: CGRect(x: 0, y: 0, width: w, height: h - bar))
+        let panel = Metrics.panelSize(notch: ui.notch)
+        let placed = DisplayGeometry.anchoredFrame(anchor: anchor, panel: panel, bodyWidth: body.width, displays: [display])
+        let view = ZStack(alignment: .topLeading) {
+            StatusBackdrop(image: image, itemWidth: itemWidth, extrasWidth: extras, pressed: true)
+                .frame(width: w, height: h)
+            IslandView(store: store, history: HistoryStore(preview: []), ui: ui)
+                .frame(width: panel.width, height: h - bar, alignment: .top)
+                .offset(x: placed?.minX ?? 0, y: bar)
+        }
+        .frame(width: w, height: h, alignment: .topLeading)
+        .environment(\.colorScheme, .dark)
+        .environment(\.bellhopSnapshot, true)
+        write(view, out.appendingPathComponent("17-approval-status-item.png"))
     }
 }

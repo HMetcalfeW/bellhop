@@ -37,7 +37,7 @@ struct TextLevel: ShapeStyle {
     let increased: Double
 
     func resolve(in environment: EnvironmentValues) -> Color {
-        color(increased: environment.colorSchemeContrast == .increased)
+        color(increased: environment.contrastIncreased)
     }
 
     func alpha(increased: Bool) -> Double { increased ? self.increased : normal }
@@ -58,7 +58,7 @@ struct ContrastFill: ShapeStyle {
     let increased: Color
 
     func resolve(in environment: EnvironmentValues) -> Color {
-        color(increased: environment.colorSchemeContrast == .increased)
+        color(increased: environment.contrastIncreased)
     }
 
     func color(increased isIncreased: Bool) -> Color { isIncreased ? increased : normal }
