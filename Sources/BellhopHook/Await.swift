@@ -18,7 +18,9 @@ enum Await {
     /// The longest `session_id`, `cwd` and the like that is sent; a longer one is never eligible.
     static let fieldLimit = 4096
 
-    static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
+    /// `transcript_path` is how the app tells one Codex worker's request from another's: a worker
+    /// sends the parent's `session_id` and no `agent_id`.
+    static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id", "transcript_path"]
 
     private static var isDebugBuild: Bool {
         #if DEBUG

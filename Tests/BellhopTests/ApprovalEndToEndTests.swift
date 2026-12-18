@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 import Testing
@@ -44,6 +45,27 @@ private func ownExecutablePath() -> String {
     return proc_pidpath(getpid(), &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
 }
 
+/// The two agents whose hooks wait, with what each one's request and session look like.
+enum LocalAgent: CaseIterable, CustomTestStringConvertible {
+    case claude, codex
+
+    static let subagent = "w1"
+
+    var arguments: [String] { self == .claude ? ["await"] : ["codex-await"] }
+    var bucket: String { self == .claude ? "claude" : "codex" }
+    var hookAgent: HookAgent { self == .claude ? .claude : .codex }
+    var sessionID: String { self == .claude ? "session-1" : codexSessionID }
+    /// Seconds the request waits for an answer.
+    var expiry: TimeInterval { TimeInterval((self == .claude ? DecisionWire.claude : DecisionWire.codex).expiry) }
+    var testDescription: String { bucket }
+
+    /// Codex's rollout for the main thread or a worker; Claude sends none that matters here.
+    func thread(worker: Bool) -> String? {
+        guard self == .codex else { return nil }
+        return worker ? codexWorkerThread : codexMainThread
+    }
+}
+
 /// One run of the hook. The result is read off the main actor so the server, which answers on the
 /// main queue, is never starved by the wait.
 private final class HookRun: @unchecked Sendable {
@@ -53,6 +75,7 @@ private final class HookRun: @unchecked Sendable {
     }
 
     private var task: Task<Result, Never>!
+    private let process: Process
     private let lock = NSLock()
     private var finished: Result?
     private var finishedAt: ContinuousClock.Instant?
@@ -76,6 +99,7 @@ private final class HookRun: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        self.process = process
         try process.run()
         try input.fileHandleForWriting.write(contentsOf: stdin)
         try input.fileHandleForWriting.close()
@@ -92,6 +116,9 @@ private final class HookRun: @unchecked Sendable {
     }
 
     func result() async -> Result { await task.value }
+
+    /// The hook is killed, which is how a user closing the terminal or an agent giving up looks to the app.
+    func terminate() { process.terminate() }
 }
 
 /// The connections the server admitted. `beforeStart` runs on the server's queue, so the state is
@@ -112,6 +139,12 @@ private final class Admissions: @unchecked Sendable {
     }
 }
 
+/// What the app's callbacks were told: every list of local requests, and each decision.
+private final class LocalAnswers {
+    var lists: [[LocalRequest]] = []
+    var decisions: [(request: LocalRequest, decision: ReplyDecision)] = []
+}
+
 @MainActor
 private final class Harness {
     let rig: ApprovalRig
@@ -119,6 +152,12 @@ private final class Harness {
     let socket: String
     let path: ApprovalPath
     let admissions = Admissions()
+    /// What the app's own wiring is given: the store the session rows live in, and the saved switch.
+    let store: SessionStore
+    let answers = LocalAnswers()
+    private let suite = PrivateDefaults()
+    private(set) var controls: LocalApprovalControls
+    private var eventTime = 1.0
 
     private static let socketTail = "/Library/Application Support/Bellhop/decide.sock"
 
@@ -131,7 +170,9 @@ private final class Harness {
         return (base + name + socketTail).utf8.count < 104 ? base + name : "/tmp" + name
     }
 
-    init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true]) throws {
+    init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true],
+         local: Set<HookAgent> = []) throws {
+        _ = TestEnv.support
         var template = Array(Self.homeTemplate().utf8CString)
         guard mkdtemp(&template) != nil else { throw FixtureFailure.refused }
         home = URL(fileURLWithPath: String(cString: template)).path
@@ -144,10 +185,24 @@ private final class Harness {
         // line. A hook that dies still closes its end, and a hook that hangs is caught by the run guard.
         var limits = DecisionServer.Limits()
         limits.deadline = { _, _, _ in {} }
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.clock = { at(1000) }
+        self.store = store
+        let saved = LocalApprovalControls(defaults: suite.defaults)
+        for agent in local { saved.set(true, agent) }
+        let answers = self.answers
         path = makeApprovalPath(
             notifications: rig.notifications, presence: rig.presence, clock: scheduler, socketPath: socket,
             sleep: { try await scheduler.sleep($0) }, limits: limits, title: { log.titles[$0] ?? "" },
-            audit: { log.audit.append($0) })
+            audit: { log.audit.append($0) },
+            local: { saved.bucketIsOn($0) },
+            sessionKnown: { agent, id in MainActor.assumeIsolated { store.shows(agent: agent, sessionID: id) } },
+            onLocalChange: { answers.lists.append($0) },
+            onLocalDecision: { request, decision in
+                answers.decisions.append((request, decision))
+                MainActor.assumeIsolated { store.answeredLocally(request) }
+            })
+        controls = saved.notifying(path.coordinator)
         let admissions = self.admissions
         path.server.beforeStart = { _ in admissions.note() }
     }
@@ -188,6 +243,7 @@ private final class Harness {
         helper?.terminate()
         helper?.waitUntilExit()
         path.server.stop()
+        suite.remove()
         try? FileManager.default.removeItem(atPath: home)
     }
 
@@ -288,6 +344,72 @@ private final class Harness {
                 handle.terminate()
             }
         }
+    }
+
+
+    // MARK: Local approval
+
+    /// The request the hook sends for `agent`, as that agent's hook would: Codex adds its rollout path,
+    /// and a worker's is not the main thread's. A Claude subagent names itself with `agent_id`.
+    func payload(_ agent: LocalAgent, tool: String = "Bash", input: [String: Any]? = nil,
+                 worker: Bool = false, long: Bool = false) throws -> Data {
+        var object: [String: Any] = [
+            "hook_event_name": "PermissionRequest", "session_id": agent.sessionID, "cwd": rig.project,
+            "permission_mode": "default", "tool_name": tool,
+            "tool_input": input ?? ["command": long ? String(repeating: "a", count: 70_000) : "swift build"]]
+        if let thread = agent.thread(worker: worker) { object["transcript_path"] = thread }
+        if worker, agent == .claude { object["agent_id"] = LocalAgent.subagent }
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    /// The session's own events as the event socket would hand them to the store: a prompt, then the
+    /// tool call and its permission request, which put the row in "needs you".
+    func ask(_ agent: LocalAgent, tool: String = "Bash", input: [String: Any] = ["command": "swift build"],
+             worker: Bool = false, callID: String = "c1") {
+        if store.sessions[agent.sessionID] == nil { send(agent, "UserPromptSubmit", ["prompt": "go"]) }
+        var shared: [String: Any] = ["tool_name": tool, "tool_input": input]
+        if let thread = agent.thread(worker: worker) { shared["transcript_path"] = thread }
+        if worker, agent == .claude {
+            shared["agent_id"] = LocalAgent.subagent
+            shared["agent_type"] = "general-purpose"
+        }
+        send(agent, "PreToolUse", shared.merging(["tool_use_id": callID]) { $1 })
+        send(agent, "PermissionRequest", shared)
+    }
+
+    func send(_ agent: LocalAgent, _ name: String, _ extra: [String: Any]) {
+        var line = envelope(name, session: agent.sessionID, ts: eventTime, extra: extra)
+        line["agent"] = agent.bucket
+        eventTime += 1
+        store.ingest(line)
+    }
+
+    func phase(_ agent: LocalAgent) -> Phase? { store.sessions[agent.sessionID]?.phase }
+
+    /// The hook has asked and the request is on the local list, or the hook has already left.
+    func card(from run: HookRun) async throws -> LocalRequest {
+        _ = await approvalEventually { !path.coordinator.localRequests.isEmpty || run.exited != nil }
+        return try #require(path.coordinator.localRequests.first, "no card: \(fallbackReport(run))")
+    }
+
+    /// The same event the event socket forwards to the coordinator for a hook event of the session.
+    func event(_ agent: LocalAgent, _ name: String, tool: String? = "Bash", session: String? = nil,
+               input: [String: Any]? = ["command": "swift build"], agentID: String? = nil) {
+        var event: [String: Any] = ["session_id": session ?? agent.sessionID, "hook_event_name": name]
+        if let tool { event["tool_name"] = tool }
+        if let input { event["tool_input"] = input }
+        if let agentID { event["agent_id"] = agentID }
+        path.coordinator.sessionMoved(envelope: ["agent": agent.bucket, "event": event])
+    }
+
+    /// The hook ended with nothing printed, and the app did not tell the store anything was answered.
+    func expectNoDecision(_ run: HookRun, _ agent: LocalAgent, sourceLocation: SourceLocation = #_sourceLocation) async {
+        let result = await run.result()
+        #expect(result.stdout.isEmpty, "\(fallbackReport(run))", sourceLocation: sourceLocation)
+        #expect(result.status == 0, "\(fallbackReport(run))", sourceLocation: sourceLocation)
+        #expect(await approvalEventually { path.coordinator.localRequests.isEmpty }, sourceLocation: sourceLocation)
+        #expect(answers.decisions.isEmpty, "the store is told of decisions only", sourceLocation: sourceLocation)
+        #expect(phase(agent) == .attention, "the row still asks", sourceLocation: sourceLocation)
     }
 
     func ack(_ rid: String) -> String? { rig.acks().first { $0.rid == rid }?.result }
@@ -518,5 +640,365 @@ struct ApprovalEndToEndTests {
         let result = await run.result()
         #expect(result.stdout == allowOutput, "\(h.fallbackReport(run))")
         #expect(result.status == 0, "\(h.fallbackReport(run))")
+    }
+}
+
+
+// MARK: - Allow and Deny in the notch
+
+/// The same hook and the same `makeApprovalPath`, with the island's switch on. The island's own input
+/// rules (what counts as a click, which keys decide) are tested with the card; here the answer comes
+/// through the seam the island holds, `ApprovalPath.localApprovals`, and the checks are what the
+/// waiting hook prints and what the store is told.
+@Suite(.serialized) @MainActor
+struct LocalApprovalEndToEndTests {
+    // MARK: An answer
+
+    @Test(arguments: LocalAgent.allCases)
+    func allowPrintsTheExactAllowAndTheStoreIsTold(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        #expect(h.phase(agent) == .attention)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        #expect(card.agent == agent.bucket && card.sessionID == agent.sessionID && card.tool == "Bash")
+        #expect(h.path.localApprovals.requests().map(\.id) == [card.id])
+        #expect(h.path.localApprovals.decide(card.id, .allow))
+        let result = await run.result()
+        #expect(result.stdout == allowOutput, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.answers.decisions.map(\.decision) == [.allow] && h.answers.decisions.first?.request.id == card.id)
+        #expect(h.phase(agent) == .working, "the row stops asking at once")
+        #expect(h.path.localApprovals.requests().isEmpty)
+        #expect(h.rig.log.reasons(.localDecision).count == 1 && h.rig.log.events(.localDecision).first?.decision == "allow")
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func denyPrintsTheExactDenyAndTheStoreIsTold(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        let result = await run.result()
+        #expect(result.stdout == denyOutput, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.answers.decisions.map(\.decision) == [.deny])
+        #expect(h.phase(agent) == .working)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func aDecisionForAnIdThatIsNotWaitingChangesNothing(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        #expect(!h.path.localApprovals.decide(card.id + "x", .allow))
+        #expect(!h.path.localApprovals.decide("", .deny))
+        await approvalSettle()
+        #expect(run.exited == nil && h.answers.decisions.isEmpty && h.path.coordinator.localRequests.count == 1)
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        #expect(await run.result().stdout == denyOutput)
+        #expect(!h.path.localApprovals.decide(card.id, .allow), "an answered request cannot be answered again")
+        #expect(h.answers.decisions.count == 1)
+    }
+
+    // MARK: A request that cannot be allowed
+
+    @Test(arguments: LocalAgent.allCases)
+    func aRequestThatWasNotShownWholeCannotBeAllowedAndPrintsNothingUntilItEnds(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent, long: true))
+        let card = try await h.card(from: run)
+        #expect(!card.canAllow)
+        #expect(!h.path.localApprovals.decide(card.id, .allow), "allow is refused")
+        await approvalSettle()
+        #expect(run.exited == nil, "the hook is still waiting and printed nothing")
+        #expect(h.answers.decisions.isEmpty && h.path.coordinator.localRequests.count == 1)
+        h.path.localApprovals.handBack(agent.sessionID)
+        await h.expectNoDecision(run, agent)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func aRequestThatWasNotShownWholeCanStillBeDenied(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent, long: true))
+        let card = try await h.card(from: run)
+        #expect(!h.path.localApprovals.decide(card.id, .allow))
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        let result = await run.result()
+        #expect(result.stdout == denyOutput, "\(h.fallbackReport(run))")
+        #expect(result.status == 0)
+        #expect(h.answers.decisions.map(\.decision) == [.deny])
+    }
+
+    // MARK: Ends with no decision
+
+    @Test(arguments: LocalAgent.allCases)
+    func handingBackPrintsNothingAndLeavesAnotherSessionAlone(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        h.path.localApprovals.handBack("another-session")
+        await approvalSettle()
+        #expect(run.exited == nil && h.path.coordinator.localRequests.map(\.id) == [card.id], "another session's hand-back")
+        h.path.localApprovals.handBack(agent.sessionID)
+        await h.expectNoDecision(run, agent)
+        #expect(h.rig.log.reasons(.localAnswer) == ["handed_back"])
+    }
+
+    @Test(arguments: LocalAgent.allCases, ["PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "Interrupt",
+                                           "UserPromptSubmit", "SessionEnd"])
+    func eachEndConditionPrintsNothingAndTheStoreIsNotTold(_ agent: LocalAgent, _ name: String) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        _ = try await h.card(from: run)
+        h.event(agent, name)
+        await h.expectNoDecision(run, agent)
+        #expect(h.rig.log.reasons(.localAnswer) == ["session_moved"])
+    }
+
+    @Test func aSubagentStoppingEndsOnlyItsOwnRequest() async throws {
+        let h = try Harness(approval: [:], local: [.claude])
+        defer { h.close() }
+        h.ask(.claude, worker: true)
+        let run = try h.runHook(arguments: ["await"], stdin: h.payload(.claude, worker: true))
+        let card = try await h.card(from: run)
+        #expect(card.agentID == LocalAgent.subagent)
+        h.event(.claude, "SubagentStop", tool: nil, input: nil, agentID: "someone-else")
+        await approvalSettle()
+        #expect(run.exited == nil && h.path.coordinator.localRequests.count == 1)
+        h.event(.claude, "SubagentStop", tool: nil, input: nil, agentID: LocalAgent.subagent)
+        await h.expectNoDecision(run, .claude)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func anEventForAnotherSessionOrToolOrKindEndsNothing(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        h.event(agent, "Stop", session: "another-session")
+        h.event(agent, "PostToolUse", tool: "Edit", input: ["file_path": "/x"])
+        h.event(agent, "PostToolUse", tool: nil, input: nil)
+        h.event(agent, "PreToolUse")
+        h.event(agent, "PermissionRequest")
+        h.event(agent, "Notification", tool: nil, input: nil)
+        h.event(agent, "SubagentStop", tool: nil, input: nil)
+        h.path.coordinator.sessionMoved(envelope: ["event": "not an object"])
+        h.path.coordinator.sessionMoved(envelope: [:])
+        await approvalSettle()
+        #expect(run.exited == nil && h.path.coordinator.localRequests.map(\.id) == [card.id])
+        #expect(h.path.localApprovals.decide(card.id, .allow))
+        #expect(await run.result().stdout == allowOutput)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func expiryPrintsNothingAndTheStoreIsNotTold(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        _ = try await h.card(from: run)
+        // The clock moves only once the expiry timer is registered, or the timer would start from the later time.
+        try #require(await approvalEventually { h.rig.scheduler.sleepRequests.contains(agent.expiry) })
+        h.rig.scheduler.advance(by: agent.expiry + 1)
+        await h.expectNoDecision(run, agent)
+        #expect(!h.rig.log.events(.expired).isEmpty)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func theSwitchGoingOffPrintsNothingAndStopsListening(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        #expect(h.path.server.isListening)
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let card = try await h.card(from: run)
+        h.controls.set(false, agent.hookAgent)
+        await h.expectNoDecision(run, agent)
+        #expect(await approvalEventually { !h.path.server.isListening })
+        #expect(!h.socketExists)
+        #expect(!h.path.localApprovals.decide(card.id, .allow), "the card is gone for good")
+        #expect(h.rig.log.reasons(.localAnswer) == ["switched_off"])
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func theAppSideStoppingPrintsNothing(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        _ = try await h.card(from: run)
+        h.path.server.stop()
+        let result = await run.result()
+        #expect(result.stdout.isEmpty, "\(h.fallbackReport(run))")
+        #expect(result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.answers.decisions.isEmpty)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func theHookLeavingTakesTheCardAway(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        _ = try await h.card(from: run)
+        run.terminate()
+        _ = await run.result()
+        #expect(await approvalEventually { h.path.coordinator.localRequests.isEmpty })
+        #expect(h.rig.log.reasons(.localAnswer) == ["waiter_gone"])
+        #expect(h.answers.decisions.isEmpty && h.phase(agent) == .attention)
+    }
+
+    // MARK: Not offered
+
+    @Test(arguments: LocalAgent.allCases)
+    func withTheSwitchOffAndNoPairingTheHookCannotConnect(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:])
+        defer { h.close() }
+        h.ask(agent)
+        #expect(!h.path.server.isListening && !h.socketExists)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let result = await run.result()
+        #expect(result.stdout.isEmpty && result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.admissions.count == 0 && h.rig.log.audit.isEmpty)
+        #expect(h.answers.lists.isEmpty && h.phase(agent) == .attention)
+    }
+
+    @Test func theSwitchOfTheOtherAgentOffersNothing() async throws {
+        let h = try Harness(approval: [:], local: [.claude])
+        defer { h.close() }
+        h.ask(.codex)
+        let run = try h.runHook(arguments: ["codex-await"], stdin: h.payload(.codex))
+        let result = await run.result()
+        #expect(result.stdout.isEmpty && result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.answers.lists.isEmpty && h.answers.decisions.isEmpty)
+    }
+
+    @Test(arguments: LocalAgent.allCases, ["AskUserQuestion", "ExitPlanMode"])
+    func anExcludedToolPrintsNothingAndIsNeverListed(_ agent: LocalAgent, _ tool: String) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent)
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent, tool: tool, input: ["plan": "x"]))
+        let result = await run.result()
+        #expect(result.stdout.isEmpty && result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.rig.log.reasons(.approvalSkipped).contains("local_interaction_tool"))
+        #expect(h.answers.lists.isEmpty && h.answers.decisions.isEmpty)
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func anUnknownSessionPrintsNothingAndIsNeverListed(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [:], local: [agent.hookAgent])
+        defer { h.close() }
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent))
+        let result = await run.result()
+        #expect(result.stdout.isEmpty && result.status == 0, "\(h.fallbackReport(run))")
+        #expect(h.rig.log.reasons(.approvalSkipped).contains("local_unknown_session"))
+        #expect(h.answers.lists.isEmpty)
+    }
+
+    @Test func aSessionOfAnotherAgentIsNotKnown() async throws {
+        let h = try Harness(approval: [:], local: [.claude, .codex])
+        defer { h.close() }
+        h.ask(.claude)
+        #expect(h.store.shows(agent: "claude", sessionID: LocalAgent.claude.sessionID))
+        #expect(!h.store.shows(agent: "codex", sessionID: LocalAgent.claude.sessionID))
+        #expect(!h.store.shows(agent: "claude", sessionID: "nobody"))
+    }
+
+    // MARK: Whose request it was
+
+    @Test func aCodexWorkersRequestReachesTheStoreByItsTranscriptPathAndTheMainThreadsStays() async throws {
+        let h = try Harness(approval: [:], local: [.codex])
+        defer { h.close() }
+        h.ask(.codex, input: ["command": "make main"], callID: "m1")
+        h.ask(.codex, input: ["command": "make worker"], worker: true, callID: "w1")
+        #expect(h.store.sessions[LocalAgent.codex.sessionID]?.attentionFrom == codexWorkerThread)
+        let run = try h.runHook(arguments: ["codex-await"], stdin: h.payload(.codex, input: ["command": "make worker"], worker: true))
+        let card = try await h.card(from: run)
+        #expect(card.transcriptPath == codexWorkerThread, "the hook sent the worker's rollout")
+        #expect(card.agentID == nil)
+        #expect(h.path.localApprovals.decide(card.id, .allow))
+        #expect(await run.result().stdout == allowOutput)
+        let row = h.store.sessions[LocalAgent.codex.sessionID]
+        #expect(row?.phase == .attention && row?.attention?.detail == "make main" && row?.attentionFrom == nil)
+    }
+
+    @Test func aClaudeSubagentsRequestReachesTheStoreByItsAgentIDAndTheMainAgentsStays() async throws {
+        let h = try Harness(approval: [:], local: [.claude])
+        defer { h.close() }
+        h.ask(.claude, input: ["command": "make main"], callID: "m1")
+        h.ask(.claude, input: ["command": "make sub"], worker: true, callID: "w1")
+        let run = try h.runHook(arguments: ["await"], stdin: h.payload(.claude, input: ["command": "make sub"], worker: true))
+        let card = try await h.card(from: run)
+        #expect(card.agentID == LocalAgent.subagent && card.transcriptPath == nil)
+        #expect(h.path.localApprovals.decide(card.id, .deny))
+        #expect(await run.result().stdout == denyOutput)
+        let row = h.store.sessions[LocalAgent.claude.sessionID]
+        #expect(row?.phase == .attention && row?.attention?.detail == "make main")
+    }
+
+    // MARK: Both channels
+
+    @Test(arguments: LocalAgent.allCases)
+    func theIslandFirstWinsAndAPhoneReplyAfterItIsLateAndThePhoneIsAnsweredOnce(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [agent.bucket: true], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent, tool: "Edit", input: editInput(h))
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent, tool: "Edit", input: editInput(h)))
+        let opened = try await h.phoneHasRequest(from: run)
+        let card = try await h.card(from: run)
+        #expect(h.path.localApprovals.decide(card.id, .allow))
+        let result = await run.result()
+        #expect(result.stdout == allowOutput, "the hook prints once: \(h.fallbackReport(run))")
+        h.rig.transport.emit(h.rig.phone.reply(opened, decision: "deny"))
+        #expect(await approvalEventually { h.ack(opened.detail.rid) == "late" })
+        #expect(h.rig.log.events(.decisionDelivered).isEmpty)
+        #expect(h.answers.decisions.map(\.decision) == [.allow])
+    }
+
+    @Test(arguments: LocalAgent.allCases)
+    func thePhoneFirstWinsAndTheCardLeavesWithNoAnswerFromTheStore(_ agent: LocalAgent) async throws {
+        let h = try Harness(approval: [agent.bucket: true], local: [agent.hookAgent])
+        defer { h.close() }
+        h.ask(agent, tool: "Edit", input: editInput(h))
+        let run = try h.runHook(arguments: agent.arguments, stdin: h.payload(agent, tool: "Edit", input: editInput(h)))
+        let opened = try await h.phoneHasRequest(from: run)
+        let card = try await h.card(from: run)
+        h.rig.transport.emit(h.rig.phone.reply(opened, decision: "allow"))
+        let result = await run.result()
+        #expect(result.stdout == allowOutput, "\(h.fallbackReport(run))")
+        #expect(await approvalEventually { h.path.coordinator.localRequests.isEmpty })
+        #expect(!h.path.localApprovals.decide(card.id, .deny), "the card's answer comes too late")
+        #expect(h.answers.decisions.isEmpty, "the island decided nothing")
+    }
+
+    @Test func aShellCommandIsOfferedInTheIslandAndNeverToThePhone() async throws {
+        let h = try Harness(approval: ["claude": true], local: [.claude])
+        defer { h.close() }
+        h.ask(.claude)
+        let run = try h.runHook(arguments: ["await"], stdin: h.payload(.claude))
+        let card = try await h.card(from: run)
+        #expect(h.rig.transport.published.isEmpty, "nothing reaches the phone")
+        #expect(h.path.localApprovals.decide(card.id, .allow))
+        #expect(await run.result().stdout == allowOutput)
+    }
+
+    private func editInput(_ h: Harness) -> [String: Any] {
+        ["file_path": h.rig.project + "/a.txt", "old_string": "hello", "new_string": "bye"]
     }
 }

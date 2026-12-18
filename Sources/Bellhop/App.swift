@@ -28,16 +28,22 @@ struct ApprovalPath {
 
 /// Builds the server and the coordinator from their edges and starts the coordinator. The socket
 /// listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
-/// agent), so a default install never listens. A failed `start()` is logged and leaves approval
-/// unavailable; the hook then falls back to the normal prompt. `limits` is for tests of the flow,
-/// which give the hook more than the product's 2 s to write its request on a loaded machine.
+/// agent, or Allow and Deny on for an agent), so a default install never listens. A failed `start()`
+/// is logged and leaves approval unavailable; the hook then falls back to the normal prompt.
+/// `limits` is for tests of the flow, which give the hook more than the product's 2 s to write its
+/// request on a loaded machine. The four local seams default to "off, nothing known", which is
+/// the phone-only behaviour.
 @MainActor
 func makeApprovalPath(
     notifications: PhoneNotifications, presence: PresenceSource, clock: RelayClock, socketPath: String,
     sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
     randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
     limits: DecisionServer.Limits = DecisionServer.Limits(),
-    title: @escaping (String) -> String, audit: @escaping (RelayAuditEntry) -> Void
+    title: @escaping (String) -> String, audit: @escaping (RelayAuditEntry) -> Void,
+    local: @escaping (String) -> Bool = { _ in false },
+    sessionKnown: @escaping (String, String) -> Bool = { _, _ in false },
+    onLocalChange: @escaping ([LocalRequest]) -> Void = { _ in },
+    onLocalDecision: @escaping (LocalRequest, ReplyDecision) -> Void = { _, _ in }
 ) -> ApprovalPath {
     // The handler needs the coordinator and the coordinator needs the server. Both references
     // are weak so that `ApprovalPath` is the only owner.
@@ -60,10 +66,65 @@ func makeApprovalPath(
             } catch {
                 NSLog("Bellhop: could not listen on \(socketPath): \(error)")
             }
-        })
+        },
+        local: local, sessionKnown: sessionKnown, onLocalChange: onLocalChange, onLocalDecision: onLocalDecision)
     link.coordinator = coordinator
     coordinator.start()
     return ApprovalPath(server: server, coordinator: coordinator)
+}
+
+extension ApprovalPath {
+    /// What the island holds to show, answer and hand back the requests the coordinator lists.
+    var localApprovals: LocalApprovals {
+        LocalApprovals(
+            requests: { [coordinator] in MainActor.assumeIsolated { coordinator.localRequests } },
+            decide: { [coordinator] id, decision in
+                MainActor.assumeIsolated { coordinator.decideLocally(id, decision) }
+            },
+            handBack: { [coordinator] sessionID in
+                MainActor.assumeIsolated { coordinator.handBack(sessionID: sessionID) }
+            })
+    }
+}
+
+extension LocalApprovalControls {
+    /// The same setting, with the coordinator told after every write (the user's, and the one that
+    /// puts a switch back off after a failed change), so a switch turned off closes its cards at once.
+    func notifying(_ coordinator: ApprovalCoordinator) -> LocalApprovalControls {
+        LocalApprovalControls(isOn: isOn, set: { [set, weak coordinator] on, agent in
+            set(on, agent)
+            MainActor.assumeIsolated { coordinator?.localSettingChanged() }
+        })
+    }
+
+    /// The coordinator's question is about a bucket name ("claude", "codex"), not a `HookAgent`.
+    func bucketIsOn(_ bucket: String) -> Bool { HookAgent(rawValue: bucket).map(isOn) ?? false }
+}
+
+extension SessionStore {
+    /// A request is offered only for a session of that agent that the store already shows.
+    func shows(agent: String, sessionID: String) -> Bool {
+        sessions[sessionID].map { SoundAgent.bucket($0.agent) == agent } ?? false
+    }
+
+    /// The request was answered in Bellhop: its row stops asking.
+    func answeredLocally(_ request: LocalRequest) {
+        permissionAnswered(sessionID: request.sessionID, agentID: request.agentID,
+                           transcriptPath: request.transcriptPath, tool: request.tool)
+    }
+}
+
+extension ApprovalCoordinator {
+    /// A hook event the event socket received: what the coordinator needs to end a request that the
+    /// event shows was answered in the terminal or abandoned.
+    func sessionMoved(envelope: [String: Any]) {
+        guard let event = envelope["event"] as? [String: Any],
+              let sessionID = event["session_id"] as? String, let name = event["hook_event_name"] as? String
+        else { return }
+        sessionMoved(agent: envelope["agent"] as? String ?? AgentID.claude.rawValue, sessionID: sessionID,
+                     agentID: AgentSession.agentID(event), event: name, tool: event["tool_name"] as? String,
+                     input: event["tool_input"] as? [String: Any])
+    }
 }
 
 extension NewTaskSources {
@@ -128,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard EventServer.acceptsHookEnvelope(envelope) else { return }
             self?.usage.receive(envelope)
             self?.store.ingest(envelope)
+            self?.approval?.coordinator.sessionMoved(envelope: envelope)
         }
         self.server = server
         // Bound before anything else, as it always was; a failure is said in the island once it exists.
@@ -148,17 +210,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let phoneNotifications = PhoneNotifications(secrets: KeychainSecretStore(), presence: SystemPresence(),
                                                     clock: clock, makeTransport: { try NtfyTransport(server: $0, token: $1) },
                                                     audit: { audit.log($0) })
-        approval = makeApprovalPath(
+        let localApproval = LocalApprovalControls.live
+        let approval = makeApprovalPath(
             notifications: phoneNotifications, presence: SystemPresence(), clock: clock,
             socketPath: DecisionServer.socketPath,
             title: { [weak store] id in
                 MainActor.assumeIsolated { store?.sessions[id].flatMap(PhoneNotifications.alertTitle) ?? "" }
             },
-            audit: { audit.log($0) })
+            audit: { audit.log($0) },
+            local: { localApproval.bucketIsOn($0) },
+            sessionKnown: { [weak store] agent, id in
+                MainActor.assumeIsolated { store?.shows(agent: agent, sessionID: id) ?? false }
+            },
+            onLocalChange: { [weak self] _ in MainActor.assumeIsolated { self?.island?.approvalsChanged() } },
+            onLocalDecision: { [weak store] request, _ in
+                MainActor.assumeIsolated { store?.answeredLocally(request) }
+            })
+        self.approval = approval
 
         let island = IslandController(store: store, history: history, taskUsage: usage,
                                       phoneNotifications: phoneNotifications)
         island.harnessStore = .live()
+        island.approvals = approval.localApprovals
+        island.localApproval = localApproval.notifying(approval.coordinator)
         island.smartText = smartText
         let pullRequests = PullRequestWatcher(store: store)
         pullRequests.enabled = Prefs.showPullRequests
