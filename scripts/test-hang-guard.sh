@@ -207,8 +207,8 @@ check "steady output is relayed to the end" out_has "progress 20"
 
 # 6. No Swift Testing lines: the last 20 lines are the report. The fake is a new file, and the first run of
 # a new file can take over a second to start on a busy Mac. The limit counts from the launch, so a 1 s limit
-# can end the run before the fake has printed a line and leave the report empty. Five seconds still ends
-# the hang, and starting is never the slow part of it.
+# can end the run before the fake has printed a line and leave the report empty. Five seconds leaves room
+# for that start and still cuts off the fake's 300 s sleep.
 run 5 -- "$fakes/plain-hang"
 check "a hang without Swift Testing lines exits 124" code_is 124
 check "the last line is in the report" err_has "fakeline-25"
