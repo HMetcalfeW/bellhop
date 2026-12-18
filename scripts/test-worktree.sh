@@ -13,6 +13,9 @@ cleanup() {
   rm -rf "$dir"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 dir="$(cd "$dir" && pwd -P)"  # lsof reports resolved paths
 
 # A bare origin, a main checkout named proj, and one commit on main.
@@ -224,6 +227,87 @@ check "apply under CODEX_SANDBOX removes nothing" exists "$wts/locked"
 git -C "$dir/proj" worktree lock "$wts/locked"
 CODEX_SANDBOX=seatbelt wt clean locked
 check "a dry run is not blocked by CODEX_SANDBOX" has "Locked"
+
+# clean: fails closed when lsof exits non-zero, prints nothing, or awk exits with an error (>1).
+wt new lsoferr feat/lsoferr
+mkdir -p "$dir/fake-lsof-fail" "$dir/fake-lsof-empty" "$dir/fake-awk-fail"
+printf '#!/bin/bash\nexit 1\n' > "$dir/fake-lsof-fail/lsof"
+printf '#!/bin/bash\nexit 0\n' > "$dir/fake-lsof-empty/lsof"
+cat > "$dir/fake-awk-fail/awk" <<'STUB'
+#!/bin/bash
+[ -z "${TARGET_PATH:-}" ] || exit 2
+exec /usr/bin/awk "$@"
+STUB
+chmod +x "$dir/fake-lsof-fail/lsof" "$dir/fake-lsof-empty/lsof" "$dir/fake-awk-fail/awk"
+PATH="$dir/fake-lsof-fail:$PATH" wt clean lsoferr --apply
+check "clean fails closed when lsof exits non-zero" test "$code" -ne 0
+check "lsof failure diagnostic explains why" has "lsof failed"
+check "lsof failure keeps the clean landed worktree" exists "$wts/lsoferr"
+PATH="$dir/fake-lsof-empty:$PATH" wt clean lsoferr --apply
+check "clean fails closed when lsof prints no cwds" test "$code" -ne 0
+check "empty lsof output keeps the worktree" exists "$wts/lsoferr"
+PATH="$dir/fake-awk-fail:$PATH" wt clean lsoferr --apply
+check "clean fails closed when awk exits with an error status" test "$code" -ne 0
+check "awk failure keeps the clean landed worktree" exists "$wts/lsoferr"
+PATH="$dir/fake-lsof-fail:$PATH" wt list
+check "list still succeeds when lsof fails" test "$code" -eq 0
+check "list marks lsof failure instead of claiming idle" bash -c 'grep -E "lsoferr .*lsof-err" <<<"$1" >/dev/null' _ "$out"
+PATH="$dir/fake-awk-fail:$PATH" wt list
+check "list marks awk failure instead of claiming idle" bash -c 'grep -E "lsoferr .*lsof-err" <<<"$1" >/dev/null' _ "$out"
+mkdir -p "$dir/fake-git-fail"
+real_git="$(command -v git)"
+cat > "$dir/fake-git-fail/git" <<STUB
+#!/bin/bash
+for arg in "\$@"; do
+  [ "\$arg" = for-each-ref ] && exit 1
+done
+exec "$real_git" "\$@"
+STUB
+chmod +x "$dir/fake-git-fail/git"
+PATH="$dir/fake-git-fail:$PATH" wt clean lsoferr --apply
+check "clean fails closed when git for-each-ref fails" test "$code" -ne 0
+check "git for-each-ref failure keeps the worktree" exists "$wts/lsoferr"
+git -C "$dir/proj" worktree lock --reason "keep me" "$wts/lsoferr"
+wt clean lsoferr --apply
+check "a locked worktree with a reason is refused" test "$code" -ne 0 -a -d "$wts/lsoferr"
+check "a locked worktree with a reason says Locked" has "Locked:"
+git -C "$dir/proj" worktree unlock "$wts/lsoferr"
+wt clean lsoferr --apply
+check "worktree is cleaned once lsof works again" test "$code" -eq 0 -a ! -e "$wts/lsoferr"
+
+# clean & list: resolves symlinked paths with pwd -P so active processes and registered worktrees
+# are detected even when the main checkout, BELLHOP_WORKTREES, or the argument traverses a symlink.
+ln -s "$wts" "$dir/sym-wts"
+ln -s "$dir/proj" "$dir/sym-proj"
+wt_sym() {
+  code=0
+  out="$(cd "$dir/sym-proj" && BELLHOP_WORKTREES="$dir/sym-wts" "$SCRIPT" "$@" 2>&1)" || code=$?
+}
+wt_sym new symbusy feat/symbusy
+check "new works through symlinked checkout and worktrees dir" test "$code" -eq 0 -a -d "$wts/symbusy"
+(cd "$dir/sym-wts/symbusy" && exec sleep 120) &
+sym_pid=$!
+bg_pids+=("$sym_pid")
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  grep -qx "n$wts/symbusy" <<<"$(lsof -nP -d cwd -Fn 2>/dev/null)" && break
+  sleep 0.2
+done
+wt_sym clean symbusy --apply
+check "active process in symlinked worktree makes clean fail" test "$code" -ne 0
+check "symlinked active refusal says a process is running" has "A process is running in"
+check "symlinked active worktree is kept" exists "$wts/symbusy"
+wt clean "$dir/sym-wts/symbusy" --apply
+check "explicit symlink path to active worktree is also refused" test "$code" -ne 0
+check "explicit symlink active worktree is kept" exists "$wts/symbusy"
+wt_sym list
+check "list from symlinked checkout marks symlinked busy tree ACTIVE" bash -c 'grep -E "symbusy .*ACTIVE" <<<"$1" >/dev/null' _ "$out"
+check "list from symlinked checkout still excludes the main checkout" bash -c '! grep -E "^$1 " <<<"$2" >/dev/null' _ "$dir/proj" "$out"
+wt_sym clean "$dir/sym-proj" --apply
+check "main checkout passed via a symlink is never cleaned" test "$code" -ne 0 -a -d "$dir/proj/.git"
+kill "$sym_pid" 2>/dev/null || true
+wait "$sym_pid" 2>/dev/null || true
+wt_sym clean symbusy --apply
+check "symlinked worktree is cleaned once the process exits" test "$code" -eq 0 -a ! -e "$wts/symbusy"
 
 wt bogus
 check "an unknown subcommand is a usage error" test "$code" -eq 2
