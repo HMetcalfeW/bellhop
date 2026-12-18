@@ -1,0 +1,180 @@
+import Foundation
+
+/// A local presentation of what Bellhop has heard from a session.
+struct SessionReadout: Identifiable, Equatable {
+    enum State: Equatable {
+        case request(Request)
+        case needsYou
+        case failed
+        case working
+        case ready
+        case yourTurn
+        case unknown
+    }
+
+    struct Request: Equatable {
+        enum Source: Equatable {
+            case main
+            case subagent(name: String?)
+        }
+
+        let kind: AttentionKind
+        let source: Source
+        /// Only questions and input requests get a preview. Permission and plan review use the
+        /// existing approval or terminal paths, which hold the original request when available.
+        let preview: String?
+    }
+
+    struct Action: Equatable {
+        let verb: String
+        let object: String?
+    }
+
+    enum Freshness: Equatable {
+        case fresh(age: TimeInterval)
+        case stale(age: TimeInterval)
+        case unknown
+
+        var isFresh: Bool {
+            if case .fresh = self { return true }
+            return false
+        }
+    }
+
+    struct Event: Equatable {
+        enum Kind: Equatable {
+            case promptSubmitted
+            case subagentObserved(name: String?)
+        }
+
+        let kind: Kind
+        let at: Date
+    }
+
+    let id: String
+    let task: String?
+    let project: String?
+    let agent: String?
+    let model: String?
+    let branch: String?
+    let state: State
+    /// The last known main-thread tool call. A matching completion need not clear `AgentSession.tool`.
+    let lastAction: Action?
+    /// Age of the latest session observation, which can be newer than `lastAction`.
+    let freshness: Freshness
+    let recentEvents: [Event]
+
+    static let staleAfter: TimeInterval = 5 * 60
+    private static let lineLimit = 120
+
+    /// Use the same title and folder disambiguation as the live list, with a required clock and home
+    /// path so callers can project a frozen list or build fixtures without consulting the system.
+    static func make(_ sessions: [AgentSession], now: Date, home: String) -> [SessionReadout] {
+        let titles = taskTitles(sessions)
+        let meta = SessionLabels.meta(sessions, home: home)
+        return sessions.map { session in
+            let freshness = freshness(at: session.updatedAt, now: now)
+            let state = state(for: session, freshness: freshness)
+            let folder = meta[session.id]?.folder ?? (session.cwd.isEmpty ? nil : session.location(home: home))
+            return SessionReadout(
+                id: session.id, task: titles[session.id], project: safeLine(folder),
+                agent: session.agent.isEmpty ? nil : safeLine(session.harnessLabel), model: safeLine(session.modelLabel),
+                branch: safeLine(session.checkout?.head.label ?? session.branch), state: state,
+                lastAction: state == .working ? session.tool.flatMap(action(for:)) : nil,
+                freshness: freshness, recentEvents: recentEvents(for: session, now: now)
+            )
+        }
+    }
+
+    private static func freshness(at event: Date, now: Date) -> Freshness {
+        let age = now.timeIntervalSince(event)
+        guard event > .distantPast, age.isFinite, age >= 0 else { return .unknown }
+        return age < staleAfter ? .fresh(age: age) : .stale(age: age)
+    }
+
+    private static func state(for session: AgentSession, freshness: Freshness) -> State {
+        switch session.phase {
+        case .attention:
+            guard let attention = session.attention else { return .needsYou }
+            let source: Request.Source = session.attentionFrom.map { id in
+                .subagent(name: safeLine(session.subagents.first { $0.id == id }?.type))
+            } ?? .main
+            let preview: String?
+            switch attention.kind {
+            case .question, .input:
+                preview = safeLine(attention.detail ?? attention.title)
+            case .permission, .plan:
+                preview = nil
+            }
+            return .request(Request(kind: attention.kind, source: source, preview: preview))
+        case .error: return .failed
+        case .working: return freshness.isFresh ? .working : .unknown
+        case .idle: return session.lastSessionStartAt > .distantPast ? .ready : .unknown
+        case .yourTurn: return .yourTurn
+        }
+    }
+
+    private static func action(for tool: ToolActivity) -> Action? {
+        // Only file tools are known to have a basename as their summary. Other summaries can be
+        // shortened commands, search text or tool input, and do not describe the tool's outcome.
+        switch tool.name {
+        case "Read": return Action(verb: "Requested read", object: safeLine(tool.summary))
+        case "Edit", "MultiEdit", "NotebookEdit":
+            return Action(verb: "Requested edit", object: safeLine(tool.summary))
+        case "Write": return Action(verb: "Requested write", object: safeLine(tool.summary))
+        case "Bash": return Action(verb: "Called shell", object: nil)
+        default:
+            guard let name = safeLine(AgentSession.toolLabel(tool.name)) else { return nil }
+            return Action(verb: "Called tool", object: name)
+        }
+    }
+
+    private static func recentEvents(for session: AgentSession, now: Date) -> [Event] {
+        let since = max(session.lastSessionStartAt, session.lastPromptAt ?? session.startedAt)
+        func includes(_ date: Date) -> Bool {
+            date >= since && date <= session.updatedAt && freshness(at: date, now: now).isFresh
+        }
+        // A retained child without `startSeen` may be a task snapshot or be inferred from a tool.
+        // With a start hook, `startedAt` is the first observation, even if a tool arrived earlier.
+        var events = session.subagents.filter { $0.startSeen && includes($0.startedAt) }.map {
+            Event(kind: .subagentObserved(name: safeLine($0.type)), at: $0.startedAt)
+        }
+        if let prompt = session.lastPromptAt, includes(prompt) {
+            events.append(Event(kind: .promptSubmitted, at: prompt))
+        }
+        return Array(events.sorted { $0.at > $1.at }.prefix(2))
+    }
+
+    private static func taskTitles(_ sessions: [AgentSession]) -> [String: String] {
+        // The title projection can silently cut text in the middle of a secret. Clean its inputs
+        // first, preserving the existing precedence and disambiguation of the resulting labels.
+        let candidates = sessions.map { session in
+            var copy = session
+            copy.title = safeLine(session.title)
+            copy.foundTitle = safeLine(session.foundTitle)
+            copy.smartTitle = safeLine(session.smartTitle)
+            copy.generatedTitle = safeLine(session.generatedTitle)
+            copy.firstPrompt = session.userPromptSerial == 1 && session.lastPromptHadSecret
+                ? nil : safeLine(session.firstPrompt)
+            copy.tty = safeLine(session.tty)
+            return copy
+        }.filter { $0.displayTitle != nil }
+        let labels = SessionLabels.titles(candidates)
+        return candidates.reduce(into: [:]) { result, candidate in
+            guard let title = candidate.displayTitle else { return }
+            result[candidate.id] = title
+            let prefix = title + RowText.metaSeparator
+            guard let label = labels[candidate.id], label.hasPrefix(prefix) else { return }
+            // The headline may end in a display ellipsis. The remaining untrusted source is the
+            // ID fallback, which must be checked whole before revealing even a short prefix.
+            let suffix = String(label.dropFirst(prefix.count))
+            guard suffix == candidate.tty || safeLine(candidate.id) == candidate.id else { return }
+            result[candidate.id] = String(label.prefix(lineLimit))
+        }
+    }
+
+    private static func safeLine(_ raw: String?) -> String? {
+        guard let text = SmartText.sanitize(raw, limit: lineLimit), !text.isEmpty else { return nil }
+        return text
+    }
+}
