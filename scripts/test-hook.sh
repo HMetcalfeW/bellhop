@@ -3375,6 +3375,33 @@ fi
 rm -rf "${CLAUDE:?}" "${CX:?}"
 "$AH" uninstall-all >"$T/o" 2>&1; rc=$?
 check "uninstall-all on a clean home: exit 0, creates no ~/.claude or ~/.codex" test $rc -eq 0 -a ! -e "$CLAUDE" -a ! -e "$CX"
+
+# Antigravity's usage status line: removed only when it is Bellhop's, in a home of its own for each case.
+uah() { BELLHOP_HOME="$1" "$AH" "${@:2}"; }
+UAC=".gemini/antigravity-cli/settings.json"
+UA="$T/ua-ours"; mkdir -p "$UA/.gemini/antigravity-cli"
+echo '{"permissions":{"allow":["Read"]},"trustedWorkspaces":["/work/a"]}' > "$UA/$UAC"
+uah "$UA" agy-statusline-install >/dev/null 2>&1
+uah "$UA" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all: Antigravity's status line goes when it is Bellhop's (exit 0, says so)" bash -c "[ $rc -eq 0 ] && grep -q \"Removed Bellhop's status line from .*antigravity-cli/settings.json\" '$T/o'"
+check "uninstall-all: Antigravity's other settings keys are exactly as they were" python3 -I -c "
+import json
+d=json.load(open('$UA/$UAC'))
+assert d=={'permissions':{'allow':['Read']},'trustedWorkspaces':['/work/a']},d"
+UA="$T/ua-custom"; mkdir -p "$UA/.gemini/antigravity-cli"
+echo '{"statusLine":{"type":"command","command":"~/bin/mine.sh"},"model":"keep"}' > "$UA/$UAC"; cp "$UA/$UAC" "$T/ua-custom.json"
+uah "$UA" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all: a status line of the user's own in Antigravity stays (exit 0, says so, file byte for byte)" bash -c "[ $rc -eq 0 ] && grep -q \"not Bellhop's\" '$T/o' && cmp -s '$UA/$UAC' '$T/ua-custom.json'"
+UA="$T/ua-missing"; mkdir -p "$UA"
+uah "$UA" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all: no Antigravity settings file is fine, and none is made" test $rc -eq 0 -a ! -e "$UA/.gemini"
+UA="$T/ua-broken"; mkdir -p "$UA/.gemini/antigravity-cli"
+echo '{ this is not json' > "$UA/$UAC"; cp "$UA/$UAC" "$T/ua-broken.json"
+uah "$UA" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all: an unparsable Antigravity settings file that never mentions bellhop-hook is left alone (exit 0)" bash -c "[ $rc -eq 0 ] && cmp -s '$UA/$UAC' '$T/ua-broken.json' && grep -q 'Left .*antigravity-cli/settings.json alone' '$T/o'"
+echo '{ "statusLine": // ours: /app/bellhop-hook agy-statusline' > "$UA/$UAC"; cp "$UA/$UAC" "$T/ua-broken.json"
+uah "$UA" uninstall-all >"$T/o" 2>&1; rc=$?
+check "uninstall-all: an unparsable Antigravity settings file that mentions bellhop-hook is left alone and fails (exit 1)" bash -c "[ $rc -eq 1 ] && cmp -s '$UA/$UAC' '$T/ua-broken.json' && grep -q 'Could not parse .*antigravity-cli/settings.json' '$T/o'"
 unset BELLHOP_CODEX
 rm -rf "$T/app"
 
@@ -3956,6 +3983,247 @@ import json;assert json.load(open('$HJ'))['hooks']['Stop'][-1]['hooks'][0]['time
   check "trust: status after uninstall exits 1" test $rc -eq 1
   check "trust: uninstall left the user's hooks" cmpj same "$HJ" "$T/cx-seed.json"
 fi
+
+echo "== Antigravity usage status line"
+
+AGYHOME="$T/agy-home"
+AGYSUP="$AGYHOME/Library/Application Support/Bellhop"
+AGYUSAGE="$AGYSUP/usage"
+# Payloads go in through a here-string, never a pipe: a hook that stops reading early (a disabled
+# marker) would kill the producer with SIGPIPE, and under pipefail that fails the check, not the hook.
+agyh() { BELLHOP_HOME="$AGYHOME" "$HOOK" "$@"; }
+sum() { cksum < "$1"; }
+# A payload shaped like the one Antigravity pipes in. Every value that names a person, plan, model,
+# folder or session is made up; the test checks none of them is stored.
+agy_payload() {
+  python3 -I -c '
+import json, sys
+five, week = float(sys.argv[1]), float(sys.argv[2])
+print(json.dumps({"cwd": "/work/example", "session_id": "s-fake-1", "conversation_id": "c-fake-1",
+  "transcript_path": "/fake/transcript.jsonl", "model": {"id": "Example Model (High)", "display_name": "Example"},
+  "workspace": {"current_dir": "/work/example"}, "version": "0.0.0", "context_window": {"used": 1},
+  "quota": {
+    "3p-5h": {"remaining_fraction": 0.01, "reset_time": "2026-12-18T05:32:36Z", "reset_in_seconds": 16116},
+    "3p-weekly": {"remaining_fraction": 0.02, "reset_time": "2026-12-24T04:33:57Z", "reset_in_seconds": 530997},
+    "gemini-5h": {"remaining_fraction": five, "reset_time": "2026-12-18T05:33:57Z", "reset_in_seconds": 16197},
+    "gemini-weekly": {"remaining_fraction": week, "reset_time": "2026-12-24T04:33:57Z", "reset_in_seconds": 530997}},
+  "agent_state": "idle", "plan_tier": "example-plan-tier", "email": "someone@example.test", "terminal_width": 140}))
+' "$1" "$2"
+}
+AGYFILE="$AGYUSAGE/agy.json"
+
+SOCK="$AGYSUP/bellhop.sock"
+start_listener
+out="$(agyh agy-statusline <<<"$(agy_payload 0.75 0.5)" 2>"$T/stderr")"; rc=$?
+wait_lines 1 || bad "agy usage ping received"
+check "agy capture exits 0" test $rc -eq 0
+check "agy capture prints nothing (the agent's own status line stays)" test -z "$out"
+check "agy capture writes nothing to stderr" test ! -s "$T/stderr"
+check "agy capture writes usage/agy.json" test -f "$AGYFILE"
+check "agy.json is mode 0600" test "$(stat -f %Lp "$AGYFILE")" = 600
+check "the usage folder is mode 0700" test "$(stat -f %Lp "$AGYUSAGE")" = 700
+check "agy.json holds the Gemini 5h and weekly windows (the 3p buckets are ignored)" python3 -I -c "
+import json
+d=json.load(open('$AGYFILE'))
+w=sorted(d['windows'],key=lambda x:x['minutes'])
+assert [x['minutes'] for x in w]==[300,10080],w
+assert [round(x['used'],6) for x in w]==[25.0,50.0],w
+assert all('resetsAt' in x for x in w),w
+assert set(d)=={'windows','seenAt'},d"
+check "agy.json holds nothing from the payload but the windows (no email, plan, model, folder or session)" bash -c "
+! grep -q -e someone -e example -e fake -e transcript -e '/work' -e 'Model' '$AGYFILE'"
+check "agy capture sends one usage ping for the agy agent" test "$(cat "$OUT")" = '{"kind":"usage","agent":"agy"}'
+check "agy capture leaves no temporary file in the usage folder" test "$(ls -A "$AGYUSAGE")" = agy.json
+
+# The same windows within a minute are not written again, and send no second ping.
+before="$(sum "$AGYFILE")"
+out="$(agyh agy-statusline <<<"$(agy_payload 0.75 0.5)" 2>&1)"; rc=$?
+check "agy repeat: exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
+check "agy repeat within a minute does not rewrite agy.json" test "$(sum "$AGYFILE")" = "$before"
+
+# Input that is not a usable payload changes nothing and still exits 0 with no output.
+agy_unchanged() {
+  local name="$1" payload="$2"
+  out="$(agyh agy-statusline <<<"$payload" 2>&1)"; rc=$?
+  check "agy capture: $name exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
+  check "agy capture: $name leaves agy.json alone" test "$(sum "$AGYFILE")" = "$before"
+}
+agy_unchanged "empty input" ""
+agy_unchanged "text that is not JSON" "not json at all"
+agy_unchanged "a JSON array" "[1,2,3]"
+agy_unchanged "a payload without quota" '{"cwd":"/work/example","email":"someone@example.test"}'
+agy_unchanged "a payload with only the 3p buckets" '{"quota":{"3p-5h":{"remaining_fraction":0.9},"3p-weekly":{"remaining_fraction":0.9}}}'
+agy_unchanged "a bucket with no remaining fraction" '{"quota":{"gemini-5h":{"reset_in_seconds":60}}}'
+agy_unchanged "a boolean remaining fraction" '{"quota":{"gemini-5h":{"remaining_fraction":true}}}'
+agy_unchanged "a string remaining fraction" '{"quota":{"gemini-5h":{"remaining_fraction":"0.1"}}}'
+big="$(python3 -I -c '
+import json
+print(json.dumps({"pad": "x" * 70000, "quota": {"gemini-5h": {"remaining_fraction": 0.1}}}))')"
+agy_unchanged "input over 64 KB" "$big"
+
+# The marker Bellhop leaves when usage is turned off stops every write.
+: > "$AGYUSAGE/agy-disabled"
+out="$(agyh agy-statusline <<<"$(agy_payload 0.1 0.1)" 2>&1)"; rc=$?
+check "agy capture with the disabled marker exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
+check "agy capture with the disabled marker does not write" test "$(sum "$AGYFILE")" = "$before"
+rm -f "$AGYUSAGE/agy-disabled"
+
+# Changed windows are written again, with a second ping. The envelope that follows is a marker: the
+# listener reads connections in order, so once it arrives no earlier ping can still be missing.
+agyh agy-statusline <<<"$(agy_payload 0.5 0.25)" >/dev/null 2>&1
+check "agy capture with new windows rewrites agy.json" test "$(sum "$AGYFILE")" != "$before"
+check "agy.json shows the new windows" python3 -I -c "
+import json
+w=sorted(json.load(open('$AGYFILE'))['windows'],key=lambda x:x['minutes'])
+assert [round(x['used'],6) for x in w]==[50.0,75.0],w"
+agyh <<<'{"session_id":"agy-usage-sentinel","hook_event_name":"Stop"}' >/dev/null 2>&1
+wait_lines 3 || bad "agy usage sentinel received"
+check "agy usage sent exactly two pings (first capture and the changed windows)" test "$(grep -c '"kind":"usage","agent":"agy"' "$OUT")" -eq 2
+check "agy usage sent nothing else before the sentinel" test "$(line_count "$OUT")" -eq 3
+stop_listener
+SOCK="$SUPPORT/bellhop.sock"
+check "agy capture without Bellhop running still exits 0 and prints nothing" test -z "$(agyh agy-statusline <<<"$(agy_payload 0.1 0.1)" 2>&1)"
+
+# Installer
+AGYCFG="$AGYHOME/.gemini/antigravity-cli/settings.json"
+agy_backups() { ls "$(dirname "$AGYCFG")"/settings.json.bellhop-backup-* 2>/dev/null | wc -l | tr -d ' '; }
+agyh agy-statusline-status >/dev/null 2>&1; rc=$?
+check "agy status line: no settings file reads as not installed (exit 1)" test $rc -eq 1
+agyh agy-statusline-uninstall >/dev/null 2>&1; rc=$?
+check "agy status line: uninstall with nothing installed exits 0" test $rc -eq 0
+check "agy status line: uninstall with nothing installed creates no file" test ! -e "$AGYCFG"
+agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+check "agy status line: install into an absent settings file exits 0" test $rc -eq 0
+check "agy status line: install creates settings.json holding only the status line" python3 -I -c "
+import json
+d=json.load(open('$AGYCFG'))
+assert list(d)==['statusLine'],d
+s=d['statusLine']
+assert sorted(s)==['command','stack_with_default','type'],s
+assert s['type']=='command' and s['stack_with_default'] is True,s
+assert s['command'].startswith(\"[ ! -x '\") and s['command'].endswith(' agy-statusline'),s"
+agyh agy-statusline-status >/dev/null 2>&1; rc=$?
+check "agy status line: status after install exits 0" test $rc -eq 0
+check "agy status line: install into an absent file makes no backup" test "$(agy_backups)" -eq 0
+before="$(sum "$AGYCFG")"
+agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+check "agy status line: installing again exits 0" test $rc -eq 0
+check "agy status line: installing again leaves the file alone" test "$(sum "$AGYCFG")" = "$before"
+check "agy status line: install does not touch Claude's settings" test ! -e "$AGYHOME/.claude"
+agyh statusline-status >/dev/null 2>&1; rc=$?
+check "agy status line: Claude's status line still reads as absent (exit 1)" test $rc -eq 1
+
+# The command that install wrote runs the capture: it reads the payload and prints nothing.
+agycmd="$(python3 -I -c "import json;print(json.load(open('$AGYCFG'))['statusLine']['command'])")"
+rm -f "$AGYFILE"
+out="$(BELLHOP_HOME="$AGYHOME" sh -c "$agycmd" 2>&1 <<<"$(agy_payload 0.6 0.4)")"; rc=$?
+check "agy status line: the installed command exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
+check "agy status line: the installed command wrote agy.json" test -f "$AGYFILE"
+
+agyh agy-statusline-uninstall >/dev/null 2>&1; rc=$?
+check "agy status line: uninstall exits 0" test $rc -eq 0
+check "agy status line: uninstall removes the status line" python3 -I -c "
+import json
+assert 'statusLine' not in json.load(open('$AGYCFG'))"
+check "agy status line: uninstall removes agy.json" test ! -e "$AGYFILE"
+check "agy status line: uninstall leaves the disabled marker" test -f "$AGYUSAGE/agy-disabled"
+agyh agy-statusline-status >/dev/null 2>&1; rc=$?
+check "agy status line: status after uninstall exits 1" test $rc -eq 1
+out="$(agyh agy-statusline <<<"$(agy_payload 0.2 0.2)" 2>&1)"
+check "agy status line: capture after uninstall writes nothing" test ! -e "$AGYFILE"
+agyh agy-statusline-uninstall >/dev/null 2>&1; rc=$?
+check "agy status line: uninstalling twice exits 0" test $rc -eq 0
+agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+check "agy status line: reinstall exits 0 and clears the disabled marker" test $rc -eq 0 -a ! -e "$AGYUSAGE/agy-disabled"
+: > "$AGYUSAGE/agy-disabled"
+agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+check "agy status line: installing when already installed also clears a stale marker" test $rc -eq 0 -a ! -e "$AGYUSAGE/agy-disabled"
+
+# The user's other settings stay as they were, byte for meaning, and a backup comes first.
+cat > "$T/agy-seed.json" <<'JSON'
+{
+  "permissions": {"allow": ["Bash(ls)"], "deny": []},
+  "trustedWorkspaces": ["/work/example", "/work/other"],
+  "futureKey": {"nested": [1, 2, {"a": null, "b": 1.5}], "flag": false}
+}
+JSON
+cp "$T/agy-seed.json" "$AGYCFG"; rm -f "$AGYCFG".bellhop-backup-*
+agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+check "agy status line: install into settings with other keys exits 0" test $rc -eq 0
+check "agy status line: install keeps every other key, known or not" python3 -I -c "
+import json
+seed=json.load(open('$T/agy-seed.json'))
+d=json.load(open('$AGYCFG'))
+line=d.pop('statusLine')
+assert d==seed,(d,seed)
+assert line['type']=='command' and line['stack_with_default'] is True,line"
+check "agy status line: install made one backup of the original" test "$(agy_backups)" -eq 1
+check "agy status line: the backup is the original file" python3 -I -c "
+import json,glob
+b=glob.glob('$AGYCFG.bellhop-backup-*')
+assert len(b)==1,b
+assert json.load(open(b[0]))==json.load(open('$T/agy-seed.json'))"
+agyh agy-statusline-uninstall >/dev/null 2>&1; rc=$?
+check "agy status line: uninstall exits 0" test $rc -eq 0
+check "agy status line: uninstall leaves exactly the user's other keys" python3 -I -c "
+import json
+assert json.load(open('$AGYCFG'))==json.load(open('$T/agy-seed.json'))"
+
+# Somebody else's status line is never replaced or removed.
+agy_custom() {
+  local name="$1" body="$2"
+  printf '%s' "$body" > "$AGYCFG"
+  local kept; kept="$(sum "$AGYCFG")"; local backups; backups="$(agy_backups)"
+  agyh agy-statusline-status >/dev/null 2>&1; rc=$?
+  check "agy custom ($name): status exits 2" test $rc -eq 2
+  agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+  check "agy custom ($name): install refuses with exit 2" test $rc -eq 2
+  check "agy custom ($name): install leaves the file and makes no backup" test "$(sum "$AGYCFG")" = "$kept" -a "$(agy_backups)" = "$backups"
+  agyh agy-statusline-uninstall >/dev/null 2>&1; rc=$?
+  check "agy custom ($name): uninstall refuses with exit 2" test $rc -eq 2
+  check "agy custom ($name): uninstall leaves the file alone" test "$(sum "$AGYCFG")" = "$kept"
+}
+agy_custom "another command" '{"permissions":{},"statusLine":{"type":"command","command":"~/bin/my-status.sh","stack_with_default":true}}'
+agy_custom "a lookalike command" "{\"statusLine\":{\"type\":\"command\",\"command\":\"echo $agycmd\",\"stack_with_default\":true}}"
+agy_custom "ours but not stacked" "{\"statusLine\":{\"type\":\"command\",\"command\":$(python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$agycmd"),\"stack_with_default\":false}}"
+agy_custom "ours with an extra member" "{\"statusLine\":{\"type\":\"command\",\"command\":$(python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$agycmd"),\"stack_with_default\":true,\"padding\":2}}"
+agy_custom "ours without the stack flag" "{\"statusLine\":{\"type\":\"command\",\"command\":$(python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$agycmd")}}"
+agy_custom "Claude's command" "{\"statusLine\":{\"type\":\"command\",\"command\":$(python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "${agycmd%agy-statusline}statusline"),\"stack_with_default\":true}}"
+agy_custom "not an object" '{"statusLine":"~/bin/my-status.sh"}'
+
+# A settings file that cannot be read as a JSON object is left exactly as it is.
+agy_unreadable() {
+  local name="$1" body="$2"
+  printf '%s' "$body" > "$AGYCFG"
+  local kept; kept="$(sum "$AGYCFG")"; local backups; backups="$(agy_backups)"
+  agyh agy-statusline-status >/dev/null 2>&1; rc=$?
+  check "agy unreadable ($name): status exits 3" test $rc -eq 3
+  agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+  check "agy unreadable ($name): install exits 3" test $rc -eq 3
+  agyh agy-statusline-uninstall >/dev/null 2>&1; rc=$?
+  check "agy unreadable ($name): uninstall exits 3" test $rc -eq 3
+  check "agy unreadable ($name): the file is untouched and nothing is backed up" test "$(sum "$AGYCFG")" = "$kept" -a "$(agy_backups)" = "$backups"
+}
+agy_unreadable "broken JSON" '{"permissions": {'
+agy_unreadable "a JSON array" '[1,2]'
+agy_unreadable "plain text" 'not json'
+
+# A symlinked settings.json keeps its link; the file it points at is written.
+rm -f "$AGYCFG"; mkdir -p "$T/agy-dotfiles"
+cp "$T/agy-seed.json" "$T/agy-dotfiles/settings.json"
+ln -s "$T/agy-dotfiles/settings.json" "$AGYCFG"
+agyh agy-statusline-install >/dev/null 2>&1; rc=$?
+check "agy status line: install through a symlinked settings.json exits 0" test $rc -eq 0
+check "agy status line: the symlink is still a symlink" test -L "$AGYCFG"
+check "agy status line: the file the link points at got the status line and kept the rest" python3 -I -c "
+import json
+d=json.load(open('$T/agy-dotfiles/settings.json'))
+assert d.pop('statusLine')['type']=='command'
+assert d==json.load(open('$T/agy-seed.json')),d"
+agyh agy-statusline-uninstall >/dev/null 2>&1
+rm -f "$AGYCFG"
+
+check "help lists the agy status line commands" bash -c "'$HOOK' help | grep -q 'agy-statusline-install' && '$HOOK' help | grep -q 'agy-statusline-uninstall' && '$HOOK' help | grep -q 'agy-statusline-status'"
 
 echo
 echo "$pass passed, $fail failed, $skip skipped"

@@ -247,23 +247,37 @@ enum Snapshot {
     // MARK: Demo data
 
     /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
-    /// switches are off, so there is no strip.
+    /// switches are off, so there is no strip. `threeLines`: Antigravity's status line is installed
+    /// too. `agyOnly`: it is the only line. `staleAgy`: all three, Antigravity last read an hour ago.
     private enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
+        case threeLines = "three-lines", agyOnly = "agy-only", staleAgy = "stale-agy"
+
+        var sources: [UsageSource] {
+            switch self {
+            case .fresh, .stale: [.claude, .codex]
+            case .codexOnly: [.codex]
+            case .none: []
+            case .threeLines, .staleAgy: [.claude, .codex, .agy]
+            case .agyOnly: [.agy]
+            }
+        }
     }
 
     private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
-        let claudeOn = demo == .fresh || demo == .stale
+        let on = demo.sources
         let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
-                              claudeStatus: claudeOn ? .installed : .absent, showCodex: demo != .none)
-        guard demo != .none else { return usage }
-        let seenAt = now.addingTimeInterval(demo == .stale ? -3600 : -120)
-        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] where claudeOn || harness == .codex {
+                              claudeStatus: on.contains(.claude) ? .installed : .absent,
+                              agyStatus: on.contains(.agy) ? .installed : .absent, showCodex: on.contains(.codex))
+        let used: [UsageSource: Double] = [.claude: 78, .codex: 36, .agy: 52]
+        for source in on {
+            let stale = demo == .stale || (demo == .staleAgy && source == .agy)
+            let seenAt = now.addingTimeInterval(stale ? -3600 : -120)
             let limits = [
-                LimitWindow(minutes: 300, used: used, reset: now.timeIntervalSince1970 + 8700),
-                LimitWindow(minutes: 10_080, used: used / 2, reset: now.timeIntervalSince1970 + 201_600)
+                LimitWindow(minutes: 300, used: used[source] ?? 0, reset: now.timeIntervalSince1970 + 8700),
+                LimitWindow(minutes: 10_080, used: (used[source] ?? 0) / 2, reset: now.timeIntervalSince1970 + 201_600)
             ].compactMap { $0 }
-            usage.record(UsageReading(windows: limits, seenAt: seenAt), for: harness)
+            usage.record(UsageReading(windows: limits, seenAt: seenAt), for: source)
         }
         return usage
     }

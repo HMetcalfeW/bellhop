@@ -397,17 +397,25 @@ struct SettingsGeneralPage: View {
         }
     }
 
-    /// Which agents' limits the island shows. Claude's switch is the installed status line, so it
-    /// waits while the file is being read or written. A refusal replaces the footnote, in the same line.
+    /// Which agents' limits the island shows, in the strip's order. Claude's and Antigravity's switches are
+    /// their installed status lines, so each waits while its file is being read or written. A refusal
+    /// replaces the footnote, in the same line.
     private func usageGroup(_ state: SystemSettingsState) -> some View {
-        VStack(spacing: 0) {
+        let agyRow = state.showsAgyUsage
+        return VStack(spacing: 0) {
             switchRow("Show Claude usage", on: state.claudeUsageOn, action: .toggleClaudeUsage, place: .first,
                       enabled: state.claudeUsage != nil && !state.claudeUsageBusy)
-            switchRow("Show Codex usage", on: state.showCodexUsage, action: .toggleCodexUsage, place: .last)
-            if let error = state.claudeUsageError {
-                errorLine(error)
+            switchRow("Show Codex usage", on: state.showCodexUsage, action: .toggleCodexUsage,
+                      place: agyRow ? .middle : .last)
+            if agyRow {
+                switchRow("Show Antigravity usage", on: state.agyUsageOn, action: .toggleAgyUsage, place: .last,
+                          enabled: !state.agyUsageBusy)
+            }
+            if state.claudeUsageError != nil || state.shownAgyUsageError != nil {
+                if let error = state.claudeUsageError { errorLine(error) }
+                if let error = state.shownAgyUsageError { errorLine(error) }
             } else {
-                SettingsGroupFooter(text: SystemRows.usageFootnote)
+                SettingsGroupFooter(text: agyRow ? SystemRows.usageFootnoteWithAgy : SystemRows.usageFootnote)
             }
         }
     }

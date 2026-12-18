@@ -1,4 +1,5 @@
 import BellhopSupport
+import AppKit
 import Foundation
 import Testing
 @testable import Bellhop
@@ -99,5 +100,165 @@ import Testing
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
         #expect(CodexUsage.read(path: outside.path, in: root) == nil)
         #expect(CodexUsage.read(path: link.path, in: root) == nil)
+    }
+
+    // MARK: Usage sources
+
+    @Test func usageSourcesTakeTheirNamesFromTheAgentDescriptors() {
+        #expect(UsageSource.allCases == [.claude, .codex, .agy])
+        #expect(UsageSource.allCases.map(\.name) == ["Claude", "Codex", "Antigravity"])
+        for source in UsageSource.allCases { #expect(source.name == source.descriptor.shortName) }
+    }
+
+    @Test func onlyClaudeAndCodexMapToTheNewTaskLauncher() {
+        #expect(TaskHarness.allCases.map(\.usageSource) == [.claude, .codex])
+        #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
+    }
+
+    // MARK: Antigravity's line
+
+    private func usage(agy: TaskUsage.ClaudeStatus?, claude: TaskUsage.ClaudeStatus? = .installed,
+                       sources: [UsageSource] = UsageSource.allCases, seen: Date = Date()) -> TaskUsage {
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: claude, agyStatus: agy)
+        let window = LimitWindow(minutes: 300, used: 20, reset: nil)!
+        for source in sources { usage.record(UsageReading(windows: [window], seenAt: seen), for: source) }
+        return usage
+    }
+
+    @Test func antigravityShowsOnlyWhileItsStatusLineIsInstalled() {
+        for status in [nil, .absent, .custom, .unavailable] as [TaskUsage.ClaudeStatus?] {
+            let hidden = usage(agy: status)
+            #expect(!hidden.shows(.agy) && !hidden.stripLines(now: Date()).contains(.agy), "\(String(describing: status))")
+            #expect(hidden.readings[.agy] != nil, "the cached reading is kept, only not drawn")
+        }
+        let shown = usage(agy: .installed)
+        #expect(shown.shows(.agy) && shown.stripLines(now: Date()) == [.claude, .codex, .agy])
+    }
+
+    @Test func anInstalledAntigravityLineNeedsAReadingWithWindows() {
+        #expect(usage(agy: .installed, sources: [.claude, .codex]).stripLines(now: Date()) == [.claude, .codex])
+        let empty = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
+        empty.record(UsageReading(windows: [], seenAt: Date()), for: .agy)
+        #expect(empty.readings[.agy] == nil && empty.stripLines(now: Date()).isEmpty)
+    }
+
+    @Test func antigravityGoesStaleAndResetLikeTheOthers() throws {
+        let now = Date()
+        let old = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-3600))
+        let stale = old.summary(for: .agy, now: now)
+        #expect(stale.status == .stale && stale.headroom == nil)
+        #expect(old.stripLines(now: now) == [.agy], "a stale reading is still drawn, as Stale")
+        let window = try #require(LimitWindow(minutes: 300, used: 90, reset: now.addingTimeInterval(60).timeIntervalSince1970))
+        let spent = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
+        spent.record(UsageReading(windows: [window], seenAt: now), for: .agy)
+        #expect(spent.summary(for: .agy, now: now).headroom == 10)
+        let after = now.addingTimeInterval(120)
+        #expect(spent.summary(for: .agy, now: after).status == .reset && spent.summary(for: .agy, now: after).windows.isEmpty)
+    }
+
+    @Test func antigravityHasNoRateLimitFailureLine() {
+        let usage = usage(agy: .installed, sources: [])
+        usage.receiveClaude(name: "StopFailure", error: "rate_limit", at: Date())
+        #expect(usage.summary(for: .agy, now: Date()).status == .missing && !usage.summary(for: .agy, now: Date()).reportedLimit)
+        #expect(usage.stripLines(now: Date()) == [.claude])
+    }
+
+    @Test func theStripHasThreeLinesWhenAllThreeShowAndTwoWhenOnlyClaudeAndCodexDo() {
+        let all = usage(agy: .installed)
+        #expect(UsageStrip.height(lines: all.stripLines(now: Date()).count) == UsageStrip.height)
+        #expect(UsageStrip.height == 1 + 3 * UsageStrip.lineHeight)
+        let two = usage(agy: .absent)
+        #expect(two.stripLines(now: Date()) == [.claude, .codex])
+        #expect(UsageStrip.height(lines: 2) == 1 + 2 * UsageStrip.lineHeight)
+    }
+
+    @Test func theIslandMakesRoomForTheThirdLine() {
+        let sessions = (0..<3).map { session("\($0)") }
+        let ui = IslandUI()
+        let base = Metrics.bodySize(.expanded, ui, sessions, []).height
+        for (agy, lines) in [(TaskUsage.ClaudeStatus.absent, 2), (.installed, 3)] {
+            ui.taskUsage = usage(agy: agy)
+            #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == base + UsageStrip.height(lines: lines))
+        }
+    }
+
+    @Test func everySourceNameFitsTheStripsNameColumn() {
+        let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        for source in UsageSource.allCases {
+            let width = (source.name as NSString).size(withAttributes: [.font: font]).width
+            #expect(width <= UsageStrip.nameWidth, "\(source.name) is \(width) pt")
+        }
+    }
+
+    @Test func newTaskKeepsItsTwoTilesAndItsHeadroomComparison() {
+        let usage = usage(agy: .installed, sources: [.claude, .codex])
+        usage.record(UsageReading(windows: [LimitWindow(minutes: 300, used: 0, reset: nil)!], seenAt: Date()), for: .agy)
+        usage.record(UsageReading(windows: [LimitWindow(minutes: 300, used: 10, reset: nil)!], seenAt: Date()), for: .claude)
+        usage.record(UsageReading(windows: [LimitWindow(minutes: 300, used: 70, reset: nil)!], seenAt: Date()), for: .codex)
+        let now = Date()
+        #expect(TaskHarness.allCases.count == 2)
+        func more(_ own: TaskHarness, _ other: TaskHarness) -> Bool {
+            UsageLabel.hasMoreHeadroom(own: usage.summary(for: own, now: now).headroom, other: usage.summary(for: other, now: now).headroom,
+                                       ownShown: usage.shows(own), otherShown: usage.shows(other))
+        }
+        #expect(more(.claude, .codex) && !more(.codex, .claude), "Antigravity's 100% left takes no part")
+        usage.showCodex = false
+        #expect(!more(.claude, .codex))
+    }
+
+    // MARK: Antigravity's reading file
+
+    private func supportWithAgyReading(_ reading: UsageReading?) throws -> URL {
+        let support = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dir = support.appendingPathComponent("usage", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let reading {
+            let data = try JSONEncoder().encode(reading)
+            #expect(FileManager.default.createFile(atPath: dir.appendingPathComponent("agy.json").path, contents: data,
+                                                   attributes: [.posixPermissions: 0o600]))
+        }
+        return support
+    }
+
+    @MainActor private func eventually(_ done: () -> Bool) async -> Bool {
+        while !done() {
+            if Task.isCancelled { return false }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return true
+    }
+
+    @MainActor @Test func theAntigravityPingRereadsItsFile() async throws {
+        let window = try #require(LimitWindow(minutes: 300, used: 30, reset: nil))
+        let reading = UsageReading(windows: [window], seenAt: Date())
+        let support = try supportWithAgyReading(reading)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let usage = TaskUsage(codexRoot: support, support: support, agyStatus: .installed)
+        #expect(usage.readings[.agy] == nil)
+        usage.receive(["kind": "usage", "agent": "agy"])
+        #expect(await eventually { usage.readings[.agy] != nil })
+        #expect(usage.readings[.agy] == reading && usage.readings[.claude] == nil)
+        #expect(usage.stripLines(now: Date()) == [.agy])
+    }
+
+    @MainActor @Test func theDisabledMarkerDropsAntigravitysReadingOnTheNextPing() async throws {
+        let window = try #require(LimitWindow(minutes: 300, used: 30, reset: nil))
+        let support = try supportWithAgyReading(UsageReading(windows: [window], seenAt: Date()))
+        defer { try? FileManager.default.removeItem(at: support) }
+        let usage = TaskUsage(codexRoot: support, support: support, agyStatus: .installed)
+        usage.receive(["kind": "usage", "agent": "agy"])
+        #expect(await eventually { usage.readings[.agy] != nil })
+        try Data().write(to: UsageReading.agyDisabled(in: support.appendingPathComponent("usage")))
+        usage.receive(["kind": "usage", "agent": "agy"])
+        #expect(await eventually { usage.readings[.agy] == nil })
+    }
+
+    @MainActor @Test func aFullRefreshReadsAntigravitysFileToo() async throws {
+        let window = try #require(LimitWindow(minutes: 10_080, used: 12, reset: nil))
+        let support = try supportWithAgyReading(UsageReading(windows: [window], seenAt: Date()))
+        defer { try? FileManager.default.removeItem(at: support) }
+        let usage = TaskUsage(codexRoot: support, support: support, hook: support.appendingPathComponent("no-hook"))
+        usage.refresh()
+        #expect(await eventually { usage.readings[.agy] != nil })
     }
 }

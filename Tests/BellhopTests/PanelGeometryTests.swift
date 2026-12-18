@@ -124,10 +124,10 @@ import Testing
         let ui = IslandUI()
         ui.notch = notch
         ui.peekID = sessions.first?.id
-        // Both agents on with a reading each: the tallest the usage strip ever is.
-        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed)
+        // Every source on with a reading each: the tallest the usage strip ever is.
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: .installed)
         let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
-        for harness in TaskHarness.allCases { usage.record(UsageReading(windows: [window], seenAt: Date()), for: harness) }
+        for source in UsageSource.allCases { usage.record(UsageReading(windows: [window], seenAt: Date()), for: source) }
         ui.taskUsage = usage
         let panel = Metrics.panelSize(notch: notch)
         let expanded = Metrics.windowSize(for: Metrics.frameSize(.expanded, ui, sessions, hist), .expanded)
