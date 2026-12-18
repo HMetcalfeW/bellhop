@@ -82,6 +82,8 @@ private final class Rig {
             if on, loginApproval.value { return }
             loginOnBox.value = on
         }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = general
         c.openExternal = { opened.value.append($0) }
         c.scheduleClose = { _, _ in }

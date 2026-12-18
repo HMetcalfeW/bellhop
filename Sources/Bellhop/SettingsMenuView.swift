@@ -103,9 +103,9 @@ extension EnvironmentValues {
     }
 }
 
-/// One switch per agent. Only the switch and "Repair" are targets: the row itself is not, so a
-/// stray click cannot edit `~/.claude/settings.json`. Turning a switch off asks first, in a line
-/// under its row.
+/// One switch per agent, then the Allow and Deny group under them. Only the switch and "Repair" are
+/// targets: the row itself is not, so a stray click cannot edit `~/.claude/settings.json`. Turning a
+/// hook off asks first, in a line under its row, and so does turning Allow and Deny on.
 struct SettingsHooksPage: View {
     let model: SettingsModel
     let ui: IslandUI
@@ -132,8 +132,10 @@ struct SettingsHooksPage: View {
                     line(item, place: RowPlace(index, of: lines.count))
                 }
             }
+            ApprovalGroup(model: model, ui: ui)
         }
         .animation(reduceMotion ? nil : Motion.rowHover, value: model.confirmingHookOff)
+        .animation(reduceMotion ? nil : Motion.rowHover, value: model.confirmingApprovalOn)
     }
 
     @ViewBuilder
@@ -143,7 +145,9 @@ struct SettingsHooksPage: View {
             HookRowView(agent: agent, model: model, ui: ui, icons: icons, place: place,
                         asking: model.confirmingHookOff == agent)
         case .question(let agent):
-            HookQuestionView(agent: agent, ui: ui, place: place)
+            HookQuestionView(prompt: SystemRows.turnOffPrompt(agent: agent), ui: ui, place: place,
+                             indent: SettingsGrid.tileEdge - SettingsGrid.marginEdge,
+                             cancel: .cancelHookOff, confirm: .confirmHookOff(agent))
         case .pad:
             SettingsRow(height: 8, place: place, ruleFrom: SettingsGrid.tileEdge) { EmptyView() }
         }
@@ -240,30 +244,137 @@ struct MovesVoiceOverHere: ViewModifier {
     }
 }
 
-/// "Turn off Claude Code hooks?", what it costs, and the two buttons.
+/// A question under a row ("Turn off Claude Code hooks?"), what it costs, and the two buttons.
+/// `indent` is how far in the row above puts its text.
 private struct HookQuestionView: View {
-    let agent: HookAgent
+    let prompt: TurnOffPrompt
     let ui: IslandUI
     let place: RowPlace
+    let indent: CGFloat
+    var height: CGFloat = SettingsLayout.hookRowHeight
+    /// How many lines the consequence may take.
+    var lines = 1
+    let cancel: SettingsAction
+    let confirm: SettingsAction
 
     var body: some View {
-        let prompt = SystemRows.turnOffPrompt(agent: agent)
-        SettingsRow(height: 48, place: place, ruleFrom: nil) {
+        SettingsRow(height: height, place: place, ruleFrom: nil) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(prompt.question).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
-                Text(prompt.consequence).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(1)
+                Text(prompt.consequence).font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(lines)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.leading, SettingsGrid.tileEdge - SettingsGrid.marginEdge)
+            .padding(.leading, indent)
             .accessibilityElement(children: .combine)
             .modifier(MovesVoiceOverHere())
             Spacer(minLength: 8)
             HStack(spacing: 8) {
-                SettingsGroupButton(label: prompt.cancel, hot: ui.isHot(.cancelHookOff))
-                    .settingsTarget(.cancelHookOff)
-                SettingsSmallPrimaryButton(label: prompt.confirm, hot: ui.isHot(.confirmHookOff(agent)))
-                    .settingsTarget(.confirmHookOff(agent))
+                SettingsGroupButton(label: prompt.cancel, hot: ui.isHot(cancel))
+                    .settingsTarget(cancel)
+                SettingsSmallPrimaryButton(label: prompt.confirm, hot: ui.isHot(confirm))
+                    .settingsTarget(confirm)
             }
         }
+    }
+}
+
+// MARK: - Allow and Deny in Bellhop
+
+/// The second group on the Hooks page: one switch for each agent that can answer in the island. It
+/// reuses the hook rows' states, its confirm line and its click guard; a switch whose agent has
+/// no hooks is dimmed and is not a target.
+private struct ApprovalGroup: View {
+    let model: SettingsModel
+    let ui: IslandUI
+
+    private enum Item: Hashable {
+        case row(HookAgent), question(HookAgent), pad(HookAgent)
+    }
+
+    private var items: [Item] {
+        LocalApprovalSetting.agents.flatMap { agent -> [Item] in
+            model.confirmingApprovalOn == agent ? [.row(agent), .question(agent), .pad(agent)] : [.row(agent)]
+        }
+    }
+
+    var body: some View {
+        let lines = items
+        VStack(spacing: 0) {
+            SettingsGroupHeader(title: SystemRows.approvalHeader)
+            VStack(spacing: 0) {
+                ForEach(Array(lines.enumerated()), id: \.element) { index, item in
+                    line(item, place: RowPlace(index, of: lines.count))
+                }
+            }
+            ForEach(Array(SystemRows.approvalFooters(model.systemState).enumerated()), id: \.offset) { _, footer in
+                SettingsGroupFooter(text: footer.text)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func line(_ item: Item, place: RowPlace) -> some View {
+        switch item {
+        case .row(let agent):
+            ApprovalSwitchRow(agent: agent, model: model, ui: ui, place: place,
+                            asking: model.confirmingApprovalOn == agent)
+        case .question(let agent):
+            HookQuestionView(prompt: SystemRows.turnOnPrompt(agent: agent), ui: ui, place: place, indent: 0,
+                             height: SettingsLayout.approvalQuestionRow, lines: 2,
+                             cancel: .cancelApprovalOn, confirm: .confirmApprovalOn(agent))
+        case .pad:
+            SettingsRow(height: 8, place: place, ruleFrom: SettingsGrid.marginEdge) { EmptyView() }
+        }
+    }
+}
+
+private struct ApprovalSwitchRow: View {
+    let agent: HookAgent
+    let model: SettingsModel
+    let ui: IslandUI
+    let place: RowPlace
+    /// The question is open under this row: the hairline waits for the end of it.
+    let asking: Bool
+
+    var body: some View {
+        let state = SystemRows.approvalRow(agent: agent, model.systemState)
+        let hot = model.keyFocus == .toggleApproval(agent)
+        SettingsRow(height: SettingsLayout.hookRowHeight, place: place, hot: hot,
+                    ruleFrom: asking ? nil : SettingsGrid.marginEdge) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(agent.name).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                HStack(spacing: 6) {
+                    if let dot = state.dot { SettingsDot(color: SettingsTint.dot(dot)) }
+                    Text(state.status)
+                        .font(.system(size: 11))
+                        .foregroundStyle(state.level == .secondary ? Theme.text2 : SettingsText.tertiary(hot: hot))
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 12)
+            if state.offersRepair {
+                SettingsGroupButton(label: "Repair", hot: ui.isHot(.repairApproval(agent)))
+                    .accessibilityLabel("Repair \(agent.name) approval hook")
+                    .settingsTarget(.repairApproval(agent))
+                    .padding(.trailing, 6)
+            }
+            approvalSwitch(state)
+        }
+    }
+
+    /// The switch in a 44 x 32 target, as on the hook rows. A dimmed switch is not a target.
+    @ViewBuilder
+    private func approvalSwitch(_ state: HookRowModel) -> some View {
+        let drawn = SettingsSwitch(on: state.switchOn, dim: !state.switchEnabled)
+            .frame(width: 44, height: 32)
+            .contentShape(Rectangle())
+            .accessibilityLabel("Allow and Deny in Bellhop for \(agent.name)")
+            .accessibilityValue("\(state.switchOn ? "on" : "off"), \(state.status)")
+            .accessibilityAddTraits(.isToggle)
+        Group {
+            if state.switchEnabled { drawn.settingsTarget(.toggleApproval(agent)) } else { drawn }
+        }
+        .padding(.trailing, -6)
     }
 }
 

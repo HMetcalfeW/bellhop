@@ -22,7 +22,12 @@ import Testing
             _ = TestEnv.support
             store = try fixture ?? Snapshot.demoAgentTreeStore(now: referenceDate, additionalLevels: depth)
             let history = HistoryStore(preview: [])
-            let c = IslandController(store: store, history: history)
+            let c = IslandController(store: store, history: history, codexHooks: fakeCodexHooks(),
+                                     taskUsage: tempTaskUsage())
+            c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
+            c.general = fakeGeneralControls()
             controller = c
             c.ui.peekID = peekID
             c.set(peekID == nil ? .expanded : .peek, opener: peekID == nil ? .click : .peek)

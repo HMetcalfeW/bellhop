@@ -52,6 +52,7 @@ enum SettingsEffect: Equatable {
     case holdChanged         // text focus, a drag or the file chooser started or ended
     case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
+    case setLocalApproval(HookAgent, Bool)   // Allow and Deny in Bellhop: save the switch, then bring the hook entry in line
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
@@ -197,6 +198,7 @@ final class SettingsModel {
     // The menu
     private(set) var system = SystemSettingsState()  // hooks, login, hover and history, as the controller last read them
     private(set) var confirmingHookOff: HookAgent?   // the Hooks page's open "Turn off ...?" line
+    private(set) var confirmingApprovalOn: HookAgent? // the Hooks page's open "Answer ...'s permission requests in Bellhop?" line
     private(set) var reveal: SettingsAction?         // the row a key moved to; the list scrolls it into view
     private(set) var keyFocus: SettingsAction?       // the keyboard highlight, for rows the pointer cannot light
     private(set) var shrinking = false               // the last page change made the island shorter
@@ -271,7 +273,12 @@ final class SettingsModel {
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
     var settings: SoundSettings { store.settings }
     var pageHeight: CGFloat {
-        SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
+        if route == .hooks {
+            let question = confirmingApprovalOn != nil ? SettingsLayout.approvalQuestion
+                : confirmingHookOff != nil ? SettingsLayout.hookQuestion : 0
+            return SettingsLayout.hooks(question: question, footerLines: SystemRows.approvalFooters(systemState).map(\.lines))
+        }
+        return SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
             + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
             + (route == .general ? usageGroupExtraHeight : 0)
@@ -382,11 +389,15 @@ final class SettingsModel {
         case .agents(let action): performAgents(action)
         case .smart(let action): performSmart(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
              .openRepository, .quit,
              .updatePrimary, .toggleUpdateChecks, .openReleases:
+            // The Hooks page changes height as its questions and footers come and go.
+            let before = pageHeight
             menu(a)
+            if route == .hooks, pageHeight != before { shrinking = pageHeight < before }
         }
     }
 
@@ -539,6 +550,7 @@ final class SettingsModel {
         dragging = false
         volumeDraft = nil
         confirmingHookOff = nil
+        confirmingApprovalOn = nil
         // A question left open would still be there, ready to write, when the island opens again.
         _ = agents.closeQuestion()
         reveal = nil
@@ -642,6 +654,7 @@ final class SettingsModel {
         query = ""
         notice = nil
         confirmingHookOff = nil
+        confirmingApprovalOn = nil
         reveal = nil
         keyFocus = nil
         player.stopPreview()
@@ -720,11 +733,22 @@ extension SettingsModel {
             confirmingHookOff = nil
             startHook(agent, .removing)
         case .cancelHookOff: confirmingHookOff = nil
+        case .toggleApproval(let agent): toggleApproval(agent)
+        case .confirmApprovalOn(let agent):
+            guard route == .hooks, confirmingApprovalOn == agent, approvalRow(agent).switchEnabled else { return }
+            confirmingApprovalOn = nil
+            startApproval(agent, on: true)
+        case .cancelApprovalOn: confirmingApprovalOn = nil
+        case .repairApproval(let agent):
+            guard route == .hooks, approvalRow(agent).offersRepair else { return }
+            confirmingApprovalOn = nil
+            startApproval(agent, on: true)
         case .repairHook(let agent):
             // The same install runs for Repair and for Update; both are this action.
             let row = SystemRows.hookRow(agent: agent, systemState)
             guard route == .hooks, row.offersRepair || row.offersUpdate else { return }
             confirmingHookOff = nil
+            confirmingApprovalOn = nil
             startHook(agent, .installing)
         case .toggleLogin:
             guard route == .general else { return }
@@ -843,6 +867,7 @@ extension SettingsModel {
     private func toggleHook(_ agent: HookAgent) {
         let row = SystemRows.hookRow(agent: agent, systemState)
         guard route == .hooks, row.switchEnabled else { return }
+        confirmingApprovalOn = nil
         if row.switchOn {
             confirmingHookOff = confirmingHookOff == agent ? nil : agent
         } else {
@@ -850,8 +875,36 @@ extension SettingsModel {
         }
     }
 
+    private func approvalRow(_ agent: HookAgent) -> HookRowModel { SystemRows.approvalRow(agent: agent, systemState) }
+
+    /// A click on an Allow and Deny switch. Off asks first, because on changes the user's config and
+    /// lets a click run a command; on needs no question, since turning it off only removes that. A
+    /// switch that is dimmed (hooks off, or a change running) is not a target.
+    private func toggleApproval(_ agent: HookAgent) {
+        let row = approvalRow(agent)
+        guard route == .hooks, LocalApprovalSetting.agents.contains(agent), row.switchEnabled else { return }
+        confirmingHookOff = nil
+        if row.switchOn {
+            confirmingApprovalOn = nil
+            startApproval(agent, on: false)
+        } else {
+            confirmingApprovalOn = confirmingApprovalOn == agent ? nil : agent
+        }
+    }
+
+    /// The switch is saved at once, so the island stops or starts offering with the click; the
+    /// controller then runs the hook entry's change and reports back through `updateSystem`.
+    private func startApproval(_ agent: HookAgent, on: Bool) {
+        guard !system.localApproval.busy(agent) else { return }
+        if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
+        system.localApproval.running.insert(agent)
+        system.localApproval.failed.remove(agent)
+        system.localApproval.untrusted.remove(agent)
+        effect(.setLocalApproval(agent, on))
+    }
+
     private func startHook(_ agent: HookAgent, _ command: HookCommand) {
-        guard system.running[agent] == nil else { return }
+        guard system.running[agent] == nil, !system.localApproval.busy(agent) else { return }
         system.running[agent] = command
         effect(.runHook(agent, command))
     }
@@ -868,7 +921,9 @@ extension SettingsModel {
             [.toggleEnabled] + SoundAgent.buckets.flatMap { bucket in
                 SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
             }
-        case .hooks: HookAgent.allCases.map { .toggleHook($0) }
+        case .hooks:
+            HookAgent.allCases.filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
+                + LocalApprovalSetting.agents.filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
@@ -968,6 +1023,7 @@ extension SettingsModel {
         keyFocus = row
         reveal = row
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
+        if let asking = confirmingApprovalOn, row != .toggleApproval(asking) { confirmingApprovalOn = nil }
         if case .agents(let action) = row { agents.highlightMoved(to: action) }
     }
 
@@ -978,6 +1034,7 @@ extension SettingsModel {
     /// asking, where it is "Turn Off".
     func activation(of row: SettingsAction) -> SettingsAction {
         if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
+        if case .toggleApproval(let agent) = row, confirmingApprovalOn == agent { return .confirmApprovalOn(agent) }
         // A key confirms an Agents question only when the change does not loosen what the agent asks.
         if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
         return row
@@ -995,6 +1052,10 @@ extension SettingsModel {
         if phone.confirmingDisconnect { return .phone(.cancelDisconnect) }
         if confirmingHookOff != nil {
             confirmingHookOff = nil
+            return nil
+        }
+        if confirmingApprovalOn != nil {
+            confirmingApprovalOn = nil
             return nil
         }
         if agents.closeQuestion() { return nil }
@@ -1680,6 +1741,7 @@ extension SettingsModel {
         let model = demo(route: state.route, liveHookAgents: { state == .hooksReceiving ? [.codex] : [] })
         model.system = state.system
         model.confirmingHookOff = state.confirming
+        model.confirmingApprovalOn = state.confirmingApproval
         return model
     }
 
@@ -1836,6 +1898,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
+    case hooksApprovalAsking = "hooks-approval-asking", hooksApprovalOn = "hooks-approval-on",
+         hooksApprovalClaude = "hooks-approval-claude", hooksApprovalRunning = "hooks-approval-running",
+         hooksApprovalFailed = "hooks-approval-failed", hooksApprovalUntrusted = "hooks-approval-untrusted"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
          generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
@@ -1853,7 +1918,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
-             .hooksReceiving, .hooksAntigravity: .hooks
+             .hooksReceiving, .hooksAntigravity, .hooksApprovalAsking, .hooksApprovalOn, .hooksApprovalClaude,
+             .hooksApprovalRunning, .hooksApprovalFailed, .hooksApprovalUntrusted: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
@@ -1870,6 +1936,12 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksNone: .nothingInstalled
         case .hooksUpdate: .outdated
         case .hooksAntigravity: .allInstalled
+        case .hooksApprovalOn: .approval(on: [.claude, .codex])
+        case .hooksApprovalClaude: .approval(on: [.claude])
+        case .hooksApprovalAsking: .healthy
+        case .hooksApprovalRunning: .approval(on: [.claude], running: [.claude])
+        case .hooksApprovalFailed: .approval(failed: [.claude])
+        case .hooksApprovalUntrusted: .approval(base: .codexUntrusted, on: [.codex], untrusted: [.codex])
         case .general:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed; return s }()
         case .generalUsageOff:
@@ -1911,6 +1983,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
 
     /// The Hooks question open in the shot.
     var confirming: HookAgent? { self == .hooksConfirm ? .claude : nil }
+
+    /// The Allow and Deny question open in the shot.
+    var confirmingApproval: HookAgent? { self == .hooksApprovalAsking ? .claude : nil }
 
     /// The control the pointer is over in the shot, if any.
     var hover: SettingsAction? {

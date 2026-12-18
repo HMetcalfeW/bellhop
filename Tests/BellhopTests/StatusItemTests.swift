@@ -42,6 +42,8 @@ private final class FakeStatusItem: StatusItemPresenting {
             c.scheduleClose = { _, _ in }
             c.scheduleHide = { [unowned self] _, work in self.hides.append(work) }
             c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             c.ui.taskUsage = usage
             c.ui.newTaskModel = c.newTaskModel
@@ -133,6 +135,8 @@ private final class FakeStatusItem: StatusItemPresenting {
         let c = IslandController(store: SessionStore(), history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                  taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         var made = 0
         c.layoutScreens = { [self.plain] }

@@ -112,7 +112,7 @@ private let sampleActions: [SettingsAction] = [
 
     @Test func settingsBodyIsTheExpandedWidthByNotchPlusThePagesHeight() {
         let routes: [(SettingsRoute?, CGFloat)] = [
-            (.root, SettingsLayout.root), (.hooks, SettingsLayout.compact), (.general, SettingsLayout.general),
+            (.root, SettingsLayout.root), (.hooks, SettingsLayout.height(for: .hooks)), (.general, SettingsLayout.general),
             (.waitingShortcut, SettingsLayout.compact), (.about, SettingsLayout.compact), (.main, SettingsLayout.full),
             (.phone, SettingsLayout.compact), (.phoneAlerts(.claude), SettingsLayout.compact),
             (.phonePairing, SettingsLayout.phonePairing), (.phoneSubscription, SettingsLayout.phonePairing),
@@ -208,6 +208,8 @@ private let sampleActions: [SettingsAction] = [
                                               history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                               taskUsage: tempTaskUsage())
             controller.runHooks = { _, _ in }
+            controller.approvalHooks = fakeApprovalHooks()
+            controller.localApproval = fakeLocalApproval()
             controller.general = fakeGeneralControls()
             self.controller = controller
             // No wall-clock timer closes the island here (a peek fuse is 3-6 s): a slow machine would fire it mid-test.

@@ -374,7 +374,12 @@ import Testing
         try h.save(h.event("PreToolUse", 2, tool: ["tool_name": "Read", "tool_use_id": "other"]))
         let store = h.restart()
         let history = HistoryStore(preview: [])
-        let controller = IslandController(store: store, history: history, codexHooks: fakeCodexHooks())
+        let controller = IslandController(store: store, history: history, codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
+        controller.general = fakeGeneralControls()
         let mode: IslandMode = inPeek ? .peek : .expanded
         controller.ui.peekID = inPeek ? "root" : nil
         controller.set(mode, opener: inPeek ? .peek : .click)
