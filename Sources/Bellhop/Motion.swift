@@ -56,6 +56,12 @@ enum Motion {
     /// Wait after a scroll wheel event before re-reading the pointer.
     static let scrollSettle: TimeInterval = 0.1
 
+    // Approval card
+    /// How long a request is on screen, unmoved, before its buttons are targets.
+    static let approvalArm: TimeInterval = ApprovalArming.delay
+    /// The buttons' opacity while the card is not armed.
+    static let approvalUnarmedOpacity: Double = 0.4
+
     /// How long the panel stays up after closing under a menu bar item, so the close animation can finish.
     static let statusItemHideDelay: TimeInterval = 0.4
 
