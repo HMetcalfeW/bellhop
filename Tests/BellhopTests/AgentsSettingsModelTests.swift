@@ -1150,7 +1150,11 @@ private func liveModel(_ fake: FakeHarnessRunner, clock: StoreClock = StoreClock
                      "settings-agents-choice-conflict", "settings-agents-choice-refused",
                      "settings-agents-choice-readonly", "settings-agents-choice-models",
                      "settings-agents-choice-compact", "settings-agents-choice-unknown-model",
-                     "settings-agents-toggle-confirm", "settings-agents-choice-loosen"]
+                     "settings-agents-toggle-confirm", "settings-agents-choice-loosen",
+                     "settings-agents-restart", "settings-agents-restart-codex", "settings-agents-restart-confirm",
+                     "settings-agents-restart-stopping", "settings-agents-restart-done",
+                     "settings-agents-restart-failed-stop", "settings-agents-restart-failed-resume",
+                     "settings-agents-restart-long", "settings-agents-choice-saved-stale"]
         #expect(AgentsDemoState.allCases.map(\.fileName) == shots)
         #expect(Set(shots).count == shots.count)
     }
