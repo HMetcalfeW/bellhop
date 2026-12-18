@@ -227,6 +227,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
             _ = TestEnv.support
             let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                      taskUsage: tempTaskUsage())
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             controller = c
             let jumps = jumps
@@ -780,6 +782,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
             c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             controller = c
             let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Glass.aiff"]))])

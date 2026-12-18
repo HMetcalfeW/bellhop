@@ -47,6 +47,8 @@ import Testing
             var general = fakeGeneralControls()
             general.showPullRequests = { prefs.value }
             general.setShowPullRequests = { prefs.value = $0 }
+            controller.approvalHooks = fakeApprovalHooks()
+            controller.localApproval = fakeLocalApproval()
             controller.general = general
             watcher = PullRequestWatcher(store: store, cli: gh.cli)
             controller.pullRequests = watcher

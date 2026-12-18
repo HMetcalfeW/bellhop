@@ -166,6 +166,8 @@ private final class ForwardRig {
                                  taskUsage: usage)
         controller = c
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         let sound = SoundSettingsStore(file: dir.appendingPathComponent("sounds.json"), legacySound: { nil })
         let library = SoundLibrary(roots: [])
