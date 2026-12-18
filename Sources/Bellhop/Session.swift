@@ -34,6 +34,17 @@ struct Attention: Equatable {
     var questionCount = 1
 }
 
+struct OpenQuestions: Equatable {
+    let count: Int
+    let since: Date
+    fileprivate let firstDetail: String?
+
+    var preview: String {
+        guard let text = SmartText.sanitize(firstDetail, limit: 160), !text.isEmpty else { return "Question for you" }
+        return text
+    }
+}
+
 struct ToolActivity: Equatable {
     var name: String
     var summary: String
@@ -242,6 +253,15 @@ struct AgentSession: Identifiable, Equatable {
     }
     /// The subagent that raised `attention`, nil when the main thread did.
     var attentionFrom: String? { pendingAttention.last?.agentID }
+
+    /// A newer permission may be on top of a question that still needs an answer.
+    var openQuestions: OpenQuestions? {
+        let questions = pendingAttention.filter { $0.attention.kind == .question && $0.at != .distantPast }
+        guard let first = questions.first else { return nil }
+        let count = questions.reduce(0) { $0 + $1.attention.questionCount }
+        return OpenQuestions(count: count, since: first.at, firstDetail: first.attention.detail)
+    }
+
     var tool: ToolActivity?
     var subagents: [Subagent] = []
     var shells: [BackgroundShell] = []

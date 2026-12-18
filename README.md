@@ -319,8 +319,9 @@ the settings: you return to the same page and clip.
 Control-Option-B opens and closes the island from anywhere (no Accessibility permission
 needed). Use **↑** and **↓** to move through the list. The island scrolls to keep the highlighted
 row in view. **Return** jumps to a live session, resumes a recent one, or activates **Show more**.
-**1** to **9** jump straight to the nth live session. **Esc** closes the list.
-An island opened by hover never takes the keyboard.
+**1** to **9** jump straight to the corresponding live session. Numbers appear beside the
+first nine sessions when the list has keyboard focus. An island opened by hover never takes
+the keyboard. **Esc** closes the list.
 
 **Control-Option-J** jumps directly to the first live session waiting for your input.
 Press it again to cycle through waiting sessions in list order, including when the island is
@@ -335,8 +336,9 @@ does, except that on a sound slot it plays the sound. Digits and Delete do nothi
 ### Pull requests
 
 A live row shows the open pull request for the branch it is on, such as `#27` or `#27 draft`.
-Right-click the row for **Open Pull Request #27** (opens its page in your browser) and **Copy
-Branch Name**; a row with no pull request has no Open item, and a detached row has no branch to copy.
+Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
+appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
+including when the session is running in a subfolder of a linked worktree.
 
 The numbers come from the [GitHub CLI](https://cli.github.com), if it is installed and signed in.
 Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`,
@@ -357,24 +359,34 @@ harness. For example, type
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
 one. **Esc** returns to the session list.
 
+Click **Questions** under **Needs you**, or type `is:question` in search, to find live Claude
+sessions with unanswered questions. Add a project name to narrow the results. Each row shows
+the first question, how long it has been waiting and how many more are pending. Jump to the
+session to answer there. Bellhop counts structured questions only and keeps them in memory.
+
 ### Start a task
 
 Click **+** in the expanded island to open **New task**. Pick Claude or Codex, select a recent
 folder or choose another checkout, then enter a prompt and click **Launch in Claude** or
 **Launch in Codex**. Bellhop opens an interactive session in Terminal using the chosen folder.
+To start in a live Claude or Codex session's folder, right-click its row and choose
+**New Task Here**. This selects the agent and working folder, keeps any draft prompt and
+waits for you to click Launch.
 An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
 and must start with something other than a dash. The usual harness permissions apply.
 
 The **Model** and **Effort** buttons sit under the Claude and Codex tiles. A click opens a ticked
-list in place of the folder rows; **↑**, **↓**, **Return** or **Space** choose from it while it is
-open, and **Esc** closes it. **Default** passes no flag, so the CLI uses what you have set. For
-Claude it reads "Default · Fable" when your settings (the folder's `.claude/settings.local.json`
-and `settings.json`, then your own) name a model, and Bellhop hides models that `availableModels`
-or `deniedModels` rule out. For Codex the list comes from your signed-in account when Codex
-answers, with its default marked; otherwise it is the built-in catalog of your installed Codex,
-and the list says so. **Custom…** takes any model ID you type. The last choice for each of Claude
-and Codex is remembered when a launch is confirmed, and a launch that exits right away keeps your
-draft, model and effort.
+list in place of the folder rows. Use **↑**, **↓**, **Return** or **Space** to choose and **Esc**
+to close it. A fresh task inherits the agent's model and effort for that folder. **Default · High**
+shows a known setting. **Agent default** leaves the choice to the agent when Bellhop can't
+read a value. Both pass no override for that field.
+
+Claude uses the folder's `.claude/settings.local.json` and `.claude/settings.json`, then your
+own settings. Bellhop hides models excluded by `availableModels` or `deniedModels`. Codex
+reports the effective configuration for the folder, including applicable `config.toml` settings.
+Its model list comes from your account when available, with a labeled built-in list as a fallback.
+Choose **Custom…** to enter a model ID or **Last used** to reuse a previous override for that
+agent. A launch that exits right away keeps your draft, model and effort.
 
 The usage readings show remaining capacity, reset time when reported, and the age of the
 reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
