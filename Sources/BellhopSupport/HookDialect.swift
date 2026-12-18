@@ -159,11 +159,43 @@ public enum HookDialect: Equatable, Sendable {
         // Tool output can be megabytes; Bellhop doesn't need it.
         event.removeValue(forKey: "tool_response")
         if let input = event["tool_input"] { event["tool_input"] = trim(input) }
+        // Only this hook speaks for the whole message: a flag that arrived in the payload is not trusted.
+        event.removeValue(forKey: hadSecretKey)
         for key in messageKeys {
             guard let text = event[key] as? String else { continue }
-            event[key] = key == "last_assistant_message" ? headAndTail(text) : clip(text, messageLimit)
+            if key == "last_assistant_message" {
+                // The cut below drops the middle, so the whole message is judged first. A message that
+                // is not cut reaches the app whole, and the app judges it itself.
+                if text.count > messageLimit, containsSecret(text) { event[hadSecretKey] = true }
+                event[key] = headAndTail(text)
+            } else {
+                event[key] = clip(text, messageLimit)
+            }
         }
         return event
+    }
+
+    /// Set to true on the event when the full final message held a secret and the hook cut it; absent
+    /// otherwise. It carries a verdict only, never any text.
+    public static let hadSecretKey = "last_assistant_message_had_secret"
+
+    /// The most UTF-16 units of a final message the hook scans, the unit the pattern engine works in. The hook
+    /// has three seconds before its alarm ends it without sending anything. Scanning stops at the first
+    /// match, so the cost is that of a message with no secret. Measured on the release build at 200,000 units,
+    /// the slowest messages found take 0.35 s (a run of `A=`) and ordinary, accented, CJK, emoji and
+    /// combining-mark text 0.03 to 0.13 s, linear in length. Adding the slowest message for each rule
+    /// together, which no single message can reach, gives about 1 s at this limit. A message past it is not
+    /// scanned and counts as holding a secret, which only costs the model summary for a message of that size.
+    ///
+    /// The limit must also stay under about 350,000 units: past roughly 380,000 name characters in a row the
+    /// key-and-value rule's lookahead runs out of engine stack and quietly finds nothing.
+    static let judgeLimit = 200_000
+
+    /// Judged as the app judges text (`Redactor.prepared`), so a secret split by a zero-width character or a
+    /// line break is found here as it is there.
+    private static func containsSecret(_ text: String) -> Bool {
+        guard text.utf16.count <= judgeLimit else { return true }
+        return Redactor.containsSecret(Redactor.prepared(text))
     }
 
     /// A final message keeps its beginning and its end, because an agent asks its question at the end. The app

@@ -27,12 +27,17 @@ enum AgentsAction: Hashable {
     /// The choice at this position among the open choice page's choices, a switch, and the two buttons
     /// of the open question.
     case pick(Int), toggle(HarnessRowID), confirm, cancel
+    /// The restart list: one session's Restart, the open question's Restart and Cancel, and an outcome
+    /// row's "Resume Again" and "Dismiss". They stop and reopen a session, so a click or an accessibility
+    /// press performs them and a key never does: none is a key row, and `keyActivation` makes each a no-op.
+    case restart(String), confirmRestart, cancelRestart, resumeAgain(String), dismissRestart(String)
 
     /// A row of a scrolling list, so a row scrolled out of view cannot be clicked. The question's buttons
     /// scroll with the list. The segments and "Try Again" are not.
     var inList: Bool {
         switch self {
-        case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle, .confirm, .cancel: true
+        case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle, .confirm, .cancel,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: true
         case .tab, .retry: false
         }
     }
@@ -43,7 +48,8 @@ enum AgentsAction: Hashable {
     var isRow: Bool {
         switch self {
         case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle: true
-        case .tab, .retry, .confirm, .cancel: false
+        case .tab, .retry, .confirm, .cancel,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
         }
     }
 
@@ -51,7 +57,8 @@ enum AgentsAction: Hashable {
     var hasChevron: Bool {
         switch self {
         case .openFolder, .open: true
-        case .tab, .pickFolder, .retry, .reveal, .pick, .toggle, .confirm, .cancel: false
+        case .tab, .pickFolder, .retry, .reveal, .pick, .toggle, .confirm, .cancel,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
         }
     }
 }
@@ -197,6 +204,41 @@ struct AgentsSaving: Equatable {
 struct AgentsResultStatus: Equatable {
     let text: String
     let dot: AgentsDot?
+}
+
+/// One button of a restart row. A button with no `action` is drawn and is not a target.
+struct AgentsRestartButton: Equatable, Identifiable {
+    let label: String
+    let action: AgentsAction?
+    /// What VoiceOver adds to a button that is not a target yet.
+    let hint: String?
+    let primary: Bool
+    var id: String { label }
+}
+
+/// The question a Restart click opens, in the row it was clicked on.
+struct AgentsRestartQuestion: Equatable {
+    let text: String
+    let detail: String
+}
+
+/// One session of "RESTART TO APPLY": what the row says, and the buttons it offers.
+struct AgentsRestartLine: Equatable, Identifiable {
+    let id: String
+    let title: String
+    /// "Claude Code · ~/Projects/web-app": the first words of the second line.
+    let place: String
+    /// Where the restart stands: "Idle", "Working. Restart when it is idle.", "Stopping…".
+    let state: String
+    /// A failure puts its words on a line of their own, after this dot.
+    let dot: AgentsDot?
+    /// A finished restart reads in tertiary.
+    let quiet: Bool
+    let buttons: [AgentsRestartButton]
+    /// Set while the owner is being asked: the row shows the question instead.
+    let question: AgentsRestartQuestion?
+    /// What VoiceOver reads for the row's text.
+    let spoken: String
 }
 
 // MARK: - Row text
@@ -884,6 +926,94 @@ enum AgentRows {
     }
 }
 
+
+// MARK: - Restart text
+
+/// The words of the restart list. Pure: the model turns a row of `SessionRestartModel` into these.
+enum AgentsRestartText {
+    static let header = "RESTART TO APPLY"
+    static let busyHint = "Available when it is idle"
+    static let confirmDetail = "Stops it, then resumes it in a new Terminal window. Anything typed but not sent is lost."
+    static let untitled = "New session"
+    /// Characters of the folder in a row's second line: the rest is cut in the middle.
+    static let folderLimit = 26
+
+    /// "Model", "Model and Effort", "Model, Effort and Context".
+    static func listed(_ labels: [String]) -> String {
+        switch labels.count {
+        case 0: return ""
+        case 1: return labels[0]
+        default: return labels.dropLast().joined(separator: ", ") + " and " + (labels.last ?? "")
+        }
+    }
+
+    static func verdict(_ verdict: Verdict, phase: Phase) -> String {
+        switch verdict {
+        case .ready: return phase == .yourTurn ? "Your turn" : "Idle"
+        case .busy(let reason): return busy(reason)
+        case .unavailable(let reason): return unavailable(reason)
+        }
+    }
+
+    static func busy(_ reason: BusyReason) -> String {
+        switch reason {
+        case .otherRestart: "Another restart is running."
+        case .needsYou: "Waiting for you."
+        case .working: "Working. Restart when it is idle."
+        case .subagents(let count): count == 1 ? "Running 1 subagent." : "Running \(count) subagents."
+        case .background: "Running a background command."
+        case .failedTurn: "Last turn failed."
+        case .justChanged: "Just changed."
+        }
+    }
+
+    static func unavailable(_ reason: UnavailableReason) -> String {
+        switch reason {
+        case .unsupportedAgent: "Restart isn't available for this agent."
+        case .editor: "Runs in VS Code. Restart it there."
+        case .noTerminal: "No terminal. Restart it where it runs."
+        case .unverifiable: "Bellhop can't confirm which process this is."
+        }
+    }
+
+    /// A failed restart's words. A failure that left the session running says nothing was done.
+    static func failure(_ failure: RestartFailure) -> (text: String, dot: AgentsDot) {
+        switch failure {
+        case .didNotExit: ("Asked it to stop, but it is still running. Nothing more was sent.", .amber)
+        case .changed: ("It started working again, so Bellhop left it alone.", .amber)
+        case .unverified: ("Bellhop couldn't confirm the process, so it left it alone.", .amber)
+        case .denied: ("macOS wouldn't let Bellhop stop it.", .amber)
+        case .preflight(let issue): (issue.message + " Nothing was stopped.", .amber)
+        case .resume(let issue): ("Stopped, but Terminal didn't open it. " + issue.message, .red)
+        }
+    }
+
+    /// A Codex session whose thread Bellhop could not prove it holds right now. Codex keeps no marker of
+    /// its thread that Bellhop can read except the rollout it has open, so this is the plain outcome, not
+    /// a fault: nothing was stopped, and Restart can be tried again once the session has run a turn.
+    static let codexUnproven = "Bellhop can't tell which thread this Codex session is on, so it can't restart it safely."
+
+    /// A stop that was not obeyed in time, whose session has left the store since: it did stop.
+    static let stoppedLate = "Asked it to stop, and it has since exited. Open it again from here."
+
+    /// The footer under the list: which settings the sessions predate and what Restart does.
+    static func footer(labels: [String], sessions: Int) -> String {
+        let named = listed(labels)
+        let lead = sessions == 1
+            ? "This session started before \(named) changed, so it may still use the old setting."
+            : "These sessions started before \(named) changed, so they may still use the old setting."
+        return lead + " Restart stops an idle session, then resumes it in a new Terminal window. "
+            + "Anything typed but not sent is lost."
+    }
+
+    /// The quiet line of the choice page.
+    static func notice(_ notice: SessionRestartNotice) -> String {
+        let sessions = notice.count == 1 ? "1 open session may" : "\(notice.count) open sessions may"
+        let them = notice.count == 1 ? "it" : "them"
+        return "\(sessions) still use the old \(listed(notice.labels)). Restart \(them) from the Agents page."
+    }
+}
+
 // MARK: - The sub-model
 
 /// The Agents page's temporary UI state and its reads. The harness files stay the only copy: nothing
@@ -905,6 +1035,9 @@ final class AgentsSettingsModel {
     static let folderLimit = 34
 
     let store: HarnessSettingsStore
+    /// Which open sessions still run on the settings a write changed, and the restart of each. A write's
+    /// result reaches it through `didWrite`; the page only reads it and sends it the owner's clicks.
+    let restart: SessionRestartModel
     private(set) var tab: AgentHarness = .claude
     /// The folder whose project layers are read; nil is "Your defaults". It returns there each time settings open.
     private(set) var folder: String?
@@ -928,8 +1061,10 @@ final class AgentsSettingsModel {
          home: String = NSHomeDirectory(),
          fileExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
          reveal: @escaping (URL) -> Void = { _ in },
-         catalog: @escaping (String) -> HarnessSetting? = { HarnessCatalog.setting($0) }) {
+         catalog: @escaping (String) -> HarnessSetting? = { HarnessCatalog.setting($0) },
+         restart: SessionRestartModel = SessionRestartModel()) {
         self.store = store
+        self.restart = restart
         liveFolders = folders
         self.home = home
         self.fileExists = fileExists
@@ -946,9 +1081,12 @@ final class AgentsSettingsModel {
     /// again, forced. That harness's quiet read is skipped, so the page starts one read and not two.
     func settingsDidOpen(pageIsOpen: Bool = false) {
         folder = nil
-        // The island closed on a question or a result: neither is there when it comes back.
+        // The island closed on a question or a result: neither is there when it comes back. A restart that
+        // is running, or failed, is not a question: it stays, and a finished one is dropped.
         question = nil
         writeStatus = nil
+        restart.cancel()
+        restart.settingsDidOpen()
         for harness in AgentHarness.allCases where !(pageIsOpen && harness == tab) {
             store.refresh(harness, cwd: nil, force: false, models: false)
         }
@@ -958,6 +1096,7 @@ final class AgentsSettingsModel {
     func pageDidOpen() {
         question = nil
         writeStatus = nil
+        restart.cancel()
         refreshPage()
     }
 
@@ -1088,6 +1227,100 @@ final class AgentsSettingsModel {
         return url
     }
 
+    // MARK: Restart
+
+    /// The sessions of the shown agent that still run on the old settings, or have a restart in view.
+    /// Read from the store on every call: a busy session turns restartable when it goes idle.
+    var restartLines: [AgentsRestartLine] { restart.rows(for: tab).map(restartLine) }
+
+    /// Whether the shown agent lists this session.
+    private func shows(_ id: String) -> Bool { restart.rows(for: tab).contains { $0.id == id } }
+
+    /// Under the list: which settings the sessions predate, and what Restart does.
+    func restartFooter(for lines: [AgentsRestartLine]) -> String {
+        var labels: [String] = []
+        for label in restart.rows(for: tab).flatMap(\.labels) where !labels.contains(label) { labels.append(label) }
+        return AgentsRestartText.footer(labels: labels, sessions: lines.count)
+    }
+
+    /// The choice page's quiet line: how many open sessions may still use the old setting.
+    var restartNotice: String? { restart.notice(for: tab).map(AgentsRestartText.notice) }
+
+    private func restartLine(_ row: SessionRestartRow) -> AgentsRestartLine {
+        let title = AgentRows.clean(row.title ?? AgentsRestartText.untitled)
+        let folder = AgentRows.cut(shortPath(row.cwd), limit: AgentsRestartText.folderLimit)
+        let place = "\(row.harnessLabel) · \(folder)"
+        let spokenPlace = "\(row.harnessLabel) session \(title)"
+        func line(_ state: String, spoken: String, dot: AgentsDot? = nil, quiet: Bool = false,
+                  buttons: [AgentsRestartButton] = [], question: AgentsRestartQuestion? = nil) -> AgentsRestartLine {
+            AgentsRestartLine(id: row.id, title: title, place: place, state: state, dot: dot, quiet: quiet,
+                              buttons: buttons, question: question, spoken: "\(spokenPlace), \(spoken)")
+        }
+        switch row.progress {
+        case .confirming?:
+            let ask = AgentsRestartQuestion(text: "Restart \"\(title)\"?", detail: AgentsRestartText.confirmDetail)
+            return line("", spoken: "asking whether to restart it", question: ask)
+        case .stopping?:
+            return line("Stopping…", spoken: "stopping")
+        case .resuming?:
+            return line("Reopening in Terminal…", spoken: "reopening in Terminal")
+        case .done?:
+            let text = "Restarted. It is open in a new Terminal window."
+            return line(text, spoken: "restarted, open in a new Terminal window", quiet: true)
+        case .failed(.unverified)? where row.harness == .codex:
+            return line(AgentsRestartText.codexUnproven, spoken: "not restarted, " + AgentsRestartText.codexUnproven,
+                        dot: .amber, buttons: failureButtons(row, .unverified))
+        case .failed(.didNotExit)? where !row.isOpen:
+            return line(AgentsRestartText.stoppedLate, spoken: "stopped late, " + AgentsRestartText.stoppedLate,
+                        dot: .amber, buttons: [
+                            AgentsRestartButton(label: "Resume Again", action: .resumeAgain(row.id), hint: nil, primary: true),
+                            AgentsRestartButton(label: "Dismiss", action: .dismissRestart(row.id), hint: nil, primary: false)])
+        case .failed(let failure)?:
+            let words = AgentsRestartText.failure(failure)
+            return line(words.text, spoken: "failed, " + words.text, dot: words.dot,
+                        buttons: failureButtons(row, failure))
+        case nil:
+            let state = AgentsRestartText.verdict(row.verdict, phase: row.phase)
+            return line(state, spoken: row.verdict == .ready ? state.lowercased() : state,
+                        buttons: idleButtons(row))
+        }
+    }
+
+    private func restartButton(_ row: SessionRestartRow) -> AgentsRestartButton {
+        let label = "Restart"
+        if row.verdict == .ready {
+            return AgentsRestartButton(label: label, action: .restart(row.id), hint: nil, primary: false)
+        }
+        return AgentsRestartButton(label: label, action: nil, hint: AgentsRestartText.busyHint, primary: false)
+    }
+
+    /// A session that has not been restarted: Restart when it is idle, the same button drawn dim when it
+    /// is busy, and nothing when Bellhop cannot restart it.
+    private func idleButtons(_ row: SessionRestartRow) -> [AgentsRestartButton] {
+        if case .unavailable = row.verdict { return [] }
+        return [restartButton(row)]
+    }
+
+    /// A failure can be tried again when the session is still there to be stopped, and dismissed when
+    /// there is nothing to try. A failed resume has no session to stop: it resumes again or goes away.
+    private func failureButtons(_ row: SessionRestartRow, _ failure: RestartFailure) -> [AgentsRestartButton] {
+        let dismiss = AgentsRestartButton(label: "Dismiss", action: .dismissRestart(row.id), hint: nil, primary: false)
+        switch failure {
+        case .resume:
+            return [AgentsRestartButton(label: "Resume Again", action: .resumeAgain(row.id), hint: nil, primary: true),
+                    dismiss]
+        case .didNotExit, .changed, .preflight:
+            if case .unavailable = row.verdict { return [dismiss] }
+            return [restartButton(row)]
+        case .unverified where row.harness == .codex:
+            // The proof can arrive (the session runs a turn and holds its rollout open), so Restart stays.
+            if case .unavailable = row.verdict { return [dismiss] }
+            return [restartButton(row)]
+        case .unverified, .denied:
+            return [dismiss]
+        }
+    }
+
     // MARK: Keys
 
     /// Every row of the page in order, on screen or not, for Down and Up: on `home`, the Folder row,
@@ -1121,16 +1354,40 @@ final class AgentsSettingsModel {
             ask(optionAt: index)
             return nil
         case .toggle(let id):
+            restart.cancel()
             askToggle(id)
+            return nil
+        case .restart(let id):
+            // The write's result stays: it says which setting the list is about.
+            guard shows(id) else { return nil }
+            question = nil
+            restart.restart(id)
+            return nil
+        case .confirmRestart:
+            guard restart.confirmingID.map(shows) == true else { return nil }
+            restart.confirm()
+            return nil
+        case .cancelRestart:
+            restart.cancel()
+            return nil
+        case .resumeAgain(let id):
+            guard shows(id) else { return nil }
+            restart.resumeAgain(id)
+            return nil
+        case .dismissRestart(let id):
+            guard shows(id) else { return nil }
+            restart.dismiss(id)
             return nil
         case .tab(let harness) where harness == tab:
             return nil
         default:
             break
         }
-        // Every other step closes the question and clears the last result. A running write finishes.
+        // Every other step closes the question and clears the last result. A running write finishes, and
+        // so does a restart: only its open question closes, and its outcome is still there on return.
         question = nil
         writeStatus = nil
+        restart.cancel()
         switch action {
         case .tab(let harness):
             tab = harness
@@ -1155,16 +1412,18 @@ final class AgentsSettingsModel {
         case .reveal(let harness):
             if let url = revealTarget(harness) { revealFile(url) }
             return nil
-        case .confirm, .cancel, .pick, .toggle:
+        case .confirm, .cancel, .pick, .toggle,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart:
             return nil
         }
     }
 
     /// Back goes to the page that opened this one; nil from `home` leaves for the settings root. It
-    /// closes the question and clears the result, and a write that is running still finishes.
+    /// closes the question and clears the result, and a write or a restart that is running still finishes.
     func back(from route: AgentsRoute) -> AgentsRoute? {
         question = nil
         writeStatus = nil
+        restart.cancel()
         switch route {
         case .home:
             return nil
@@ -1183,7 +1442,9 @@ final class AgentsSettingsModel {
     func accepts(_ action: AgentsAction, on page: AgentsRoute) -> Bool {
         switch (page, action) {
         case (.home, .tab), (.home, .openFolder), (.home, .open), (.home, .retry), (.home, .reveal),
-             (.home, .toggle), (.home, .confirm), (.home, .cancel):
+             (.home, .toggle), (.home, .confirm), (.home, .cancel),
+             (.home, .restart), (.home, .confirmRestart), (.home, .cancelRestart), (.home, .resumeAgain),
+             (.home, .dismissRestart):
             return true
         case (.folder, .pickFolder):
             return true
@@ -1267,6 +1528,7 @@ final class AgentsSettingsModel {
     /// The page reads again after every result: it never edits its own snapshot.
     private func finish(_ request: HarnessWriteRequest, _ result: HarnessWriteResult) {
         saving = nil
+        restart.didWrite(request, result)
         writeStatus = AgentRows.resultStatus(
             result, request: request, snapshot: store.snapshot(request.harness, cwd: request.cwd),
             folder: request.cwd.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
@@ -1280,6 +1542,14 @@ final class AgentsSettingsModel {
     /// asks, unless the change loosens what the agent asks (then only a click on the button writes it),
     /// else the row's own action.
     func keyActivation(of action: AgentsAction) -> AgentsAction {
+        switch action {
+        case .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart:
+            // Stopping a process is a click's or an accessibility press's alone: a key is the shown tab
+            // again, a step that changes nothing.
+            return .tab(tab)
+        default:
+            break
+        }
         guard let question else { return action }
         if question.pointerOnly {
             // A key does nothing on a loosening question. The row's own action would close a switch's
@@ -1297,6 +1567,7 @@ final class AgentsSettingsModel {
 
     /// The keyboard highlight moved to `action`: a question under another row closes.
     func highlightMoved(to action: AgentsAction) {
+        restart.cancel()
         guard let question else { return }
         let asked = question.option.map(AgentsAction.pick) ?? .toggle(question.row)
         if action != asked { self.question = nil }
@@ -1304,8 +1575,10 @@ final class AgentsSettingsModel {
 
     /// Esc and Left close an open question before they go back. True when one was closed.
     func closeQuestion() -> Bool {
-        guard question != nil else { return false }
+        let restarting = restart.confirmingID != nil
+        guard question != nil || restarting else { return false }
         question = nil
+        restart.cancel()
         return true
     }
 }
@@ -1331,6 +1604,12 @@ enum AgentsDemoState: String, CaseIterable {
     case toggleConfirm = "agents-toggle-confirm"
     /// A question only a click can confirm: Web search to Live.
     case choiceLoosen = "agents-choice-loosen"
+    // The restart list after a write, in each state, and the choice page that points to it.
+    case restart = "agents-restart", restartCodex = "agents-restart-codex"
+    case restartConfirm = "agents-restart-confirm", restartStopping = "agents-restart-stopping"
+    case restartDone = "agents-restart-done", restartFailedStop = "agents-restart-failed-stop"
+    case restartFailedResume = "agents-restart-failed-resume", restartLong = "agents-restart-long"
+    case choiceSavedStale = "agents-choice-saved-stale"
 
     var fileName: String { "settings-\(rawValue)" }
 
@@ -1340,7 +1619,8 @@ enum AgentsDemoState: String, CaseIterable {
         case .rootWarning: nil
         case .folder: .folder
         case .list: .list(HarnessRowID("claude.plugins"))
-        case .choice, .choiceConfirm, .choiceSaving, .choiceSaved, .choiceOverridden, .choiceConflict:
+        case .choice, .choiceConfirm, .choiceSaving, .choiceSaved, .choiceOverridden, .choiceConflict,
+             .choiceSavedStale:
             .list(HarnessRowID("claude.model"))
         case .choiceRefused, .choiceModels: .list(HarnessRowID("codex.model"))
         case .choiceReadonly, .choiceLoosen: .list(HarnessRowID("codex.web"))
@@ -1352,6 +1632,21 @@ enum AgentsDemoState: String, CaseIterable {
 
     /// The list is scrolled to its end.
     var scrollsToEnd: Bool { self == .end || self == .choiceModels }
+
+    /// The restart list's demo sessions this shot shows, nil for a shot with none.
+    var restartDemo: SessionRestartModel.Demo? {
+        switch self {
+        case .restart, .choiceSavedStale: .overview
+        case .restartCodex: .codex
+        case .restartConfirm: .confirming
+        case .restartStopping: .stopping
+        case .restartDone: .done
+        case .restartFailedStop: .failedStop
+        case .restartFailedResume: .failedResume
+        case .restartLong: .long
+        default: nil
+        }
+    }
 }
 
 extension AgentsSettingsModel {
@@ -1386,9 +1681,15 @@ extension AgentsSettingsModel {
             tab = .claude
         case .noCodex: loads[.codex] = .failed(.noProgram)
         case .choice, .choiceConfirm, .choiceSaving, .choiceConflict: tab = .claude
-        case .choiceSaved:
+        case .choiceSaved, .choiceSavedStale:
             loads[.claude] = .loaded(AgentsDemoData.claude(model: "opus"))
             tab = .claude
+        case .restart, .restartConfirm, .restartStopping, .restartDone, .restartFailedStop, .restartFailedResume,
+             .restartLong:
+            loads[.claude] = .loaded(AgentsDemoData.claude(model: "opus"))
+            tab = .claude
+        case .restartCodex:
+            loads[.codex] = .loaded(AgentsDemoData.codex(model: "gpt-6.2-astra"))
         case .choiceOverridden:
             loads[.claude] = .loaded(AgentsDemoData.claudeProject())
             folder = AgentsDemoData.folders[1]
@@ -1409,7 +1710,8 @@ extension AgentsSettingsModel {
         // `.loading` and `.failed` hold nothing cached: only a loaded harness, or `kept`, has a last snapshot.
         let store = HarnessSettingsStore(demo: loads, kept: kept)
         let model = AgentsSettingsModel(store: store, folders: { AgentsDemoData.folders },
-                                        home: AgentsDemoData.home)
+                                        home: AgentsDemoData.home,
+                                        restart: state.restartDemo.map(SessionRestartModel.demo) ?? SessionRestartModel())
         model.tab = tab
         model.folder = folder
         model.applyDemoWrite(state)
@@ -1430,6 +1732,11 @@ extension AgentsSettingsModel {
             return AgentRows.resultStatus(result, request: request, snapshot: snapshot,
                                           folder: folder.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
         }
+        // The restart shots follow a saved Model: the result line is what the list is about.
+        if state.restartDemo != nil, state.route == .home {
+            let id = "\(tab.rawValue).model"
+            writeStatus = result(HarnessWriteResult(status: "ok", version: "sha256:next"), id, value: .string("opus"))
+        }
         guard case .list(let id)? = state.route else {
             if state == .toggleConfirm { perform(.toggle(HarnessRowID("codex.mcp", "linear"))) }
             return
@@ -1443,7 +1750,7 @@ extension AgentsSettingsModel {
             perform(.pick(pick(id, .string("live")) ?? 0))
         case .choiceSaving:
             saving = AgentsSaving(row: id, option: pick(id, opus))
-        case .choiceSaved:
+        case .choiceSaved, .choiceSavedStale:
             writeStatus = result(HarnessWriteResult(status: "ok", version: "sha256:next"), "claude.model", value: opus)
         case .choiceOverridden:
             writeStatus = result(HarnessWriteResult(status: "overridden", overriddenBy: .project,

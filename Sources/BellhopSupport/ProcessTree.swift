@@ -220,4 +220,27 @@ public enum ProcessTree {
             return path.isEmpty ? nil : path
         }
     }
+
+    /// The same list, but nil when it could not be read in full: the process is gone or not ours, or a
+    /// file it holds could not be named. A caller that must know a file is NOT open cannot take the
+    /// empty answer of `openFilePaths` for "none".
+    public static func checkedOpenFilePaths(of pid: Int32) -> [String]? {
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard needed > 0 else { return nil }
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(needed) / stride + 16)
+        let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * stride))
+        guard got > 0 else { return nil }
+        var paths: [String] = []
+        for fd in fds.prefix(Int(got) / stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else { return nil }
+            let path = withUnsafePointer(to: &info.pvip.vip_path) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            if !path.isEmpty { paths.append(path) }
+        }
+        return paths
+    }
 }

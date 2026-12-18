@@ -12,7 +12,7 @@ protocol MusicLibraryReading {
 }
 
 enum MusicLibraryError: Error, Equatable {
-    /// The running bundle has no `NSAppleMusicUsageDescription`: reading would be a privacy kill.
+    /// The running bundle has no `NSAppleMusicUsageDescription`: reading would be a privacy leak.
     case needsBundle
 }
 

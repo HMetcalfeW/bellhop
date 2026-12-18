@@ -1,3 +1,4 @@
+import BellhopSupport
 import Foundation
 
 /// Where a session is, from the human's point of view.
@@ -739,7 +740,7 @@ extension AgentSession {
             awaitedAgentCalls = []
             if let m = ev["last_assistant_message"] as? String, !m.isEmpty {
                 lastMessage = Self.clean(m)
-                lastMessageTail = LastMessageTail(message: m)
+                lastMessageTail = LastMessageTail(message: m, hookFoundSecret: Self.isJSONTrue(ev[HookDialect.hadSecretKey]))
             }
             if let tasks = ev["background_tasks"] as? [[String: Any]] {
                 applySnapshot(tasks, at: ts)
@@ -1439,6 +1440,12 @@ extension AgentSession {
         return parts.joined(separator: " · ")
     }
 
+    /// True only for a JSON `true`: a number or a string in the field is not the hook's verdict.
+    static func isJSONTrue(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
+    }
+
     static func clean(_ s: String) -> String {
         let flat = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         return flat.count > 600 ? String(flat.prefix(600)) + "…" : flat
@@ -1452,21 +1459,22 @@ extension AgentSession {
 /// code blocks, and whether the message looked like it held a secret, worked out while it was in hand
 /// (a cut can remove the word a secret pattern needs, and code can hold one, so the tail alone cannot be judged).
 /// The message is the one the app received: when the hook cut it, that is its beginning and its end, and
-/// the middle the hook dropped is never seen here and never sent.
+/// the middle the hook dropped is never seen here and never sent. The hook judges a message it cuts before
+/// it cuts it, and says so in the event, so a secret in the dropped middle still counts.
 struct LastMessageTail: Equatable {
     static let limit = 1_200
     let text: String
     /// The message was longer than the tail: the first word of `text` may be a piece of a token.
     let startsMidMessage: Bool
-    /// `SmartText.hasSecret` of the message as received, code blocks included. A message the hook cut is judged
-    /// on the head and tail it kept, so a secret that sits only in the part it dropped is not seen.
+    /// `SmartText.hasSecret` of the message as received, code blocks included, or the hook's own verdict on
+    /// the whole message when it cut one.
     let fullMessageHadSecret: Bool
 
-    init(message: String) {
+    init(message: String, hookFoundSecret: Bool = false) {
         let flat = Self.prose(of: message).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         startsMidMessage = flat.count > Self.limit
         text = startsMidMessage ? String(flat.suffix(Self.limit)) : flat
-        fullMessageHadSecret = SmartText.hasSecret(message)
+        fullMessageHadSecret = hookFoundSecret || SmartText.hasSecret(message)
     }
 }
 

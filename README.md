@@ -230,6 +230,24 @@ Codex's own configuration service for `config.toml`, and as a one-key edit of `s
 leaves the rest of the file exactly as it was. If the file changed while the page was open,
 nothing is written. Changes apply to new sessions unless the row says otherwise.
 
+![restart to apply](docs/screens/settings-agents-restart.png)
+
+Open sessions keep the settings they started with. After a change, the page lists that agent's
+open sessions that started before it, under **Restart to apply**. Each idle one has a **Restart**
+button: click it, confirm, and Bellhop stops that session's process with one ordinary termination
+request, waits for it to exit, and resumes the session in a new Terminal window. Only a click or an
+accessibility press does this, never a key, one session at a time, and only for a session that is
+idle. A session that is working, waiting for you or running subagents or background commands shows
+why and waits; one that runs in an editor (the VS Code extension) is not restarted, so restart it
+there. Anything you typed but did not send is lost. A process that does not exit is left alone
+and the row says so. Codex Restart is available only while Bellhop can prove which thread the
+terminal is on, which it reads from the thread's open session file; when it cannot, the row says
+so and nothing is stopped (that may be often). Claude Code Restart needs its recorded process and
+terminal. If Terminal does not answer within 30 seconds the row stops waiting and offers
+**Resume Again**; a Terminal that opens the session late and a click on Resume Again can leave two windows. Bellhop can't see a `--model` flag, your shell's environment or managed
+settings, so the list says a session *may* still use the old setting. After a change, the choice
+page also says how many open sessions may still use the old one.
+
 ### Phone alerts
 
 Install ntfy on your iPhone or Android phone and allow notifications for it. On the Mac, open
@@ -394,7 +412,8 @@ reading. Bellhop reads the rate limits Codex writes to its local sessions. For C
 leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
 hides or shows Codex's line. **Show Antigravity usage** appears in the same group when
 Antigravity's hooks or Bellhop's status line for it are on, and works the same way. The usage strip appears only for the agents switched on that have a
-reading. A stale or missing reading leaves either harness available to launch.
+reading, except Antigravity: its line shows "No reading yet" until a new Antigravity session
+reports usage. A stale or missing reading leaves either harness available to launch.
 
 Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
 the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm
