@@ -1536,6 +1536,7 @@ final class IslandController: NSObject {
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
         case .setClaudeUsage(let on): setClaudeUsage(on)
+        case .setAgyUsage(let on): setAgyUsage(on)
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
             taskUsage.showCodex = on
@@ -1573,6 +1574,7 @@ final class IslandController: NSObject {
         let codexUsage = general.showCodexUsage()
         taskUsage.showCodex = codexUsage
         readClaudeUsage()
+        readAgyUsage()
         settingsModel?.updateSystem {
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
@@ -1592,10 +1594,19 @@ final class IslandController: NSObject {
         taskUsage.refreshClaudeStatus(force: true)
     }
 
-    /// Every read of the status line, from the island's own refreshes too, keeps the Usage switch in step.
+    /// The same for Antigravity CLI's settings.
+    private func readAgyUsage() {
+        if let cached = taskUsage.agyStatus { settingsModel?.updateSystem { $0.agyStatusRead(cached) } }
+        taskUsage.refreshAgyStatus(force: true)
+    }
+
+    /// Every read of a status line, from the island's own refreshes too, keeps the Usage switches in step.
     private func followClaudeStatus() {
         taskUsage.onClaudeStatus = { [weak self] status in
             self?.settingsModel?.updateSystem { $0.claudeStatusRead(status) }
+        }
+        taskUsage.onAgyStatus = { [weak self] status in
+            self?.settingsModel?.updateSystem { $0.agyStatusRead(status) }
         }
     }
 
@@ -1607,6 +1618,17 @@ final class IslandController: NSObject {
                 $0.claudeUsage = status
                 $0.claudeUsageBusy = false
                 $0.claudeUsageError = succeeded ? nil : SystemRows.claudeUsageError(status: status, installing: on)
+            }
+        }
+    }
+
+    /// The Antigravity switch was flipped: the one place Bellhop edits `~/.gemini/antigravity-cli/settings.json`.
+    private func setAgyUsage(_ on: Bool) {
+        taskUsage.setAgyStatusLine(install: on) { [weak self] status, succeeded in
+            self?.settingsModel?.updateSystem {
+                $0.agyUsage = status
+                $0.agyUsageBusy = false
+                $0.agyUsageError = succeeded ? nil : SystemRows.agyUsageError(status: status, installing: on)
             }
         }
     }

@@ -338,7 +338,7 @@ enum Installer {
     /// `bellhop-hook uninstall-all`: everything Bellhop wrote outside its own folder, for the Homebrew
     /// cask to run before the program goes. Claude's hooks (the phone-approval entry too), Bellhop's
     /// usage status line when it is Bellhop's, Codex's hooks with their trust, and Antigravity's
-    /// named hook. The user's own hooks, status line and settings stay. 0 when nothing went wrong,
+    /// named hook and usage status line. The user's own hooks, status lines and settings stay. 0 when nothing went wrong,
     /// 1 when a file could not be read or written (what was done is still done); every step prints one line.
     /// A config that is not valid JSON is left as it is and fails the command only when its text
     /// mentions `bellhop-hook` (see `unparseableInUninstallAll`).
@@ -346,7 +346,8 @@ enum Installer {
         let hooks = removeClaudeHooks()
         // The status line lives in the same file; a file that did not parse was already reported on.
         let statusLine = load() == nil ? 0 : removeStatusLine()
-        let steps = [hooks, statusLine, CodexInstaller.uninstallAll(), AgyInstaller.uninstall(lenient: true)]
+        let steps = [hooks, statusLine, CodexInstaller.uninstallAll(), AgyInstaller.uninstall(lenient: true),
+                     removeAgyStatusLine()]
         return steps.contains { $0 != 0 } ? 1 : 0
     }
 
@@ -365,21 +366,38 @@ enum Installer {
     }
 
     private static func removeStatusLine() -> Int32 {
-        switch ClaudeStatusLine.status() {
+        removeStatusLine(ClaudeStatusLine.status(), at: settingsURL, remove: { ClaudeStatusLine.configure(install: false) }) {
+            print("Could not read \(settingsURL.path) to check the status line")
+            return 1
+        }
+    }
+
+    /// Antigravity's settings file is its own and may not be JSON: one that does not parse is left as it
+    /// is, and fails the command only when it mentions `bellhop-hook`.
+    private static func removeAgyStatusLine() -> Int32 {
+        let url = AgyStatusLine.settingsURL
+        return removeStatusLine(AgyStatusLine.status(), at: url, remove: { AgyStatusLine.configure(install: false) }) {
+            unparseableInUninstallAll(url, failure: 1)
+        }
+    }
+
+    /// Takes out a usage status line only when it is Bellhop's; `unavailable` answers for a file that could not be read.
+    private static func removeStatusLine(_ status: StatusLineState, at url: URL, remove: () -> Int32,
+                                         unavailable: () -> Int32) -> Int32 {
+        switch status {
         case .absent:
             return 0
         case .custom:
-            print("Left the status line in \(settingsURL.path): it is not Bellhop's")
+            print("Left the status line in \(url.path): it is not Bellhop's")
             return 0
         case .unavailable:
-            print("Could not read \(settingsURL.path) to check the status line")
-            return 1
+            return unavailable()
         case .installed:
-            guard ClaudeStatusLine.configure(install: false) == 0 else {
-                print("Could not remove Bellhop's status line from \(settingsURL.path)")
+            guard remove() == 0 else {
+                print("Could not remove Bellhop's status line from \(url.path)")
                 return 1
             }
-            print("Removed Bellhop's status line from \(settingsURL.path)")
+            print("Removed Bellhop's status line from \(url.path)")
             return 0
         }
     }

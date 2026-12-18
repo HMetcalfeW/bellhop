@@ -45,7 +45,11 @@ prints nothing to stdout, except the `{}` Antigravity requires for every event b
 (`HookDialect.reply`), and has a 3 second alarm, so it cannot hold an agent up. Two modes differ:
 `bellhop-hook await` prints the phone verdict and waits longer (its own alarm: 310 seconds for Claude
 Code, 130 for Codex; `Await.swift`), and `bellhop-hook statusline` prints the usage line with a
-2 second limit (`ClaudeStatusLine.swift`).
+2 second limit. `bellhop-hook agy-statusline` is Antigravity CLI's counterpart. Both are thin wrappers
+(`ClaudeStatusLine.swift`, `AgyStatusLine.swift`) over `StatusLineTap.swift`, which holds the alarm, the
+64 KB stdin cap and the install code. The CLI pipes its status-line payload to `agy-statusline`, which
+keeps only the quota windows in `usage/agy.json` (no account, plan, model or path) and prints nothing. The
+installed entry carries `stack_with_default`, so with empty output the CLI's own line stays as it was.
 
 Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
 A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500.
@@ -111,7 +115,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | SQLite3 | Read-only access to Codex's `state_5.sqlite` (also linked through `linkedLibrary("sqlite3")`) |
 | UniformTypeIdentifiers | File types for the sound and command choosers |
 | os | `Logger` (the jump and motion logs) |
-| CoreFoundation | Low-level helpers in `ClaudeStatusLine.swift` |
+| CoreFoundation | Low-level helpers in `StatusLineTap.swift` and `ClaudeStatusLine.swift` |
 | FoundationModels | Apple's on-device language model, for the Smart Titles On-Device source: `SystemLanguageModel` for its status and `LanguageModelSession` for one title request, behind the `OnDeviceModel` seam in `SmartOnDevice.swift`. The import and every use sit under `#if canImport(FoundationModels)` and `#available(macOS 26, *)` (checked once, in `OnDeviceModels.live()`), and the framework is weak-linked (`LC_LOAD_WEAK_DYLIB`), so `Package.swift` is unchanged and older macOS versions launch. It sends nothing: the model runs on this Mac with no key and no network, and it writes titles only |
 
 ### 3.3 Programs invoked at runtime
@@ -123,7 +127,7 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | `codex` | `codex app-server` (hook trust and status) from `bellhop-hook`; New Task starts it. Found in `/opt/homebrew/bin`, `/usr/local/bin`, `PATH`, and the copies bundled inside the VS Code and Cursor `openai.chatgpt-*` extensions | `CodexRPC.swift`, `TaskCommand.swift`, `CodexLocator.swift` |
 | `claude` | Detected on `PATH` to know Claude Code is installed; New Task starts it | `Setup.swift`, `TaskCommand.swift` |
 | `gh` (GitHub CLI) | `gh pr list` in a session's folder to label rows with pull requests; skipped when `gh` is not installed, and the setting is on by default. Apart from the app, `scripts/gate.sh` runs `gh repo view` and `gh api` only with `--post-status`, to read the repository name and post one commit status for the commit it gated | `PullRequests.swift`, `scripts/gate.sh` |
-| `bellhop-hook` (inside the app bundle) | The app runs it for hook install, removal and status, and for the usage status line | `IslandController.swift`, `TaskUsage.swift`, `CodexHooks.swift` |
+| `bellhop-hook` (inside the app bundle) | The app runs it for hook install, removal and status, and for the Claude Code and Antigravity CLI usage status lines | `IslandController.swift`, `TaskUsage.swift`, `CodexHooks.swift` |
 | `wezterm`, `kitty`, `tmux` | Focus a pane or window (`wezterm cli activate-pane`, `kitty @ focus-window`, `tmux select-pane` and friends) | `Jumper.swift` |
 | A session's own process (Claude Code, or a Codex TUI) | Process inspection, then one SIGTERM, only for the idle session whose Restart the user confirmed. The pid, its start time, its program and its terminal are read with `sysctl` (for a Codex TUI also the thread it provably holds) and must match the session's record. Then one `kill(pid, SIGTERM)`, a wait of up to 8 s for the exit, and nothing more: no other signal, no process group, no retry. The call is made in `SessionStop.swift` only, and `scripts/check-banned.sh` fails on any other new `kill(` | `SessionStop.swift`, `CodexTerminals.swift`, `scripts/check-banned.sh` |
 | `/bin/sh` | The relaunch command | `StatusNotices.swift` |
@@ -165,6 +169,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | Path | Access | What |
 |---|---|---|
 | `~/.claude/settings.json` | Read and write | `bellhop-hook install` adds and removes Bellhop's hook entries and its usage status line; the app reads it to report status. Other entries stay |
+| `~/.gemini/antigravity-cli/settings.json` | Read and write | `bellhop-hook agy-statusline-install` and `-uninstall` patch only the `statusLine` key, and only when the user switches Show Antigravity usage on or off in Settings; a status line of the user's own is never replaced, and a backup is made first. The app reads it to report status |
 | `~/.codex/hooks.json` (`$CODEX_HOME`) | Read and write | `bellhop-hook codex-install` adds and removes Bellhop's hook entries |
 | `~/.gemini/config/hooks.json` | Read and write | `bellhop-hook agy-install` adds and removes Bellhop's one named hook, `"bellhop"`; every other hook and key stays. A project's `.agents/hooks.json` is never touched |
 | `~/.codex/config.toml` | Written only by Codex | Trust for the hooks is written through `codex app-server` (`config/batchWrite`), after a backup. Bellhop never edits the file itself |
@@ -184,7 +189,7 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | Path | What it is |
 |---|---|
 | `Sources/Bellhop/` | The app. `App.swift` (entry point), `IslandController.swift` (panel, state, click routing), `IslandView.swift` (the island), `SessionStore.swift` and `Session.swift` (session model and event folding), `EventServer.swift` and `DecisionServer.swift` (the two sockets), `Jumper.swift` (jump to terminal), `Setup*.swift` (first-run guide), `Settings*.swift` (settings inside the island), `Relay*.swift`, `Phone*.swift` and `NtfyTransport.swift` (phone relay), `Codex*.swift` (Codex discovery, history, usage, terminals), `Theme.swift` (every colour), `Snapshot.swift` (every rendered state) |
-| `Sources/BellhopHook/` | `bellhop-hook`: the hook program (`main.swift`), `Installer.swift`, `CodexInstaller.swift` and `AgyInstaller.swift` (hook install and removal), `CodexRPC.swift` (the app-server client), `Await.swift` (phone approval), `ClaudeStatusLine.swift` (usage capture), `TaskCommand.swift` (New Task launches) |
+| `Sources/BellhopHook/` | `bellhop-hook`: the hook program (`main.swift`), `Installer.swift`, `CodexInstaller.swift` and `AgyInstaller.swift` (hook install and removal), `CodexRPC.swift` (the app-server client), `Await.swift` (phone approval), `StatusLineTap.swift` (the shared status-line tap) with `ClaudeStatusLine.swift` and `AgyStatusLine.swift` (usage capture), `TaskCommand.swift` (New Task launches) |
 | `Sources/BellhopSupport/` | Code shared by the app and the hook: `AgentID.swift` (agent identity and per-agent descriptors), `ChildEnvironment.swift` (the allowlisted environment for child processes), `ProcessTree.swift` (the `sysctl` process table and named-key environment reads), `CodexLocator.swift` (finding the `codex` binary), `BackupNames.swift` (hook installer backup names), `TaskLaunch.swift`, `UsageReading.swift` |
 | `Tests/BellhopTests/` | Swift Testing suites and shared fixtures (`Support.swift`, `ApprovalFixtures.swift`, and others) |
 | `scripts/` | Build, test, gate, release, install, worktree and demo scripts, and their `test-*.sh` checks |
