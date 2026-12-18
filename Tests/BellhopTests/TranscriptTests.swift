@@ -22,8 +22,44 @@ enum TranscriptFixture {
         json(["type": "ai-title", "aiTitle": title, "sessionId": "s"])
     }
 
-    static func assistant(_ text: String) -> String {
-        json(["type": "assistant", "message": ["role": "assistant", "content": [["type": "text", "text": text]]]])
+    static func assistant(_ text: String, at stamp: String? = nil, sidechain: Bool = false) -> String {
+        var obj: [String: Any] = [
+            "type": "assistant",
+            "message": ["role": "assistant", "content": [["type": "text", "text": text]]],
+        ]
+        if let stamp { obj["timestamp"] = stamp }
+        if sidechain { obj["isSidechain"] = true }
+        return json(obj)
+    }
+
+    /// An assistant record that calls a tool and says nothing.
+    static func toolCall(at stamp: String) -> String {
+        json([
+            "type": "assistant", "timestamp": stamp,
+            "message": ["role": "assistant", "content": [
+                ["type": "tool_use", "id": "toolu_1", "name": "Bash", "input": ["command": "ls"]],
+            ]],
+        ])
+    }
+
+    /// The user record that carries a tool's output back to the model.
+    static func toolResult(_ output: String, at stamp: String? = nil) -> String {
+        var obj: [String: Any] = [
+            "type": "user",
+            "message": ["role": "user", "content": [
+                ["type": "tool_result", "tool_use_id": "toolu_1", "content": output],
+            ]],
+        ]
+        if let stamp { obj["timestamp"] = stamp }
+        return json(obj)
+    }
+
+    /// 2026-12-17 at the given UTC time of day.
+    static func instant(_ hour: Int, _ minute: Int, _ second: Int, millis: Int = 0) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let parts = DateComponents(year: 2026, month: 12, day: 17, hour: hour, minute: minute, second: second)
+        return calendar.date(from: parts)!.addingTimeInterval(Double(millis) / 1000)
     }
 
     static func json(_ obj: [String: Any]) -> String {
@@ -220,5 +256,92 @@ enum TranscriptFixture {
         #expect(Transcript.head(url).firstPrompt == nil)
         F.append(F.text([F.aiTitle("After")]), to: url)
         #expect(Transcript.lastAITitle(url) == "After")
+    }
+
+    // MARK: last assistant text
+
+    @Test func lastAssistantTextIsTheNewestMainThreadTextWithItsTime() {
+        let url = file([
+            F.assistant("Older", at: "2026-12-17T10:00:00.000Z"),
+            F.assistant("Reading the store now.", at: "2026-12-17T10:00:05.250Z"),
+        ])
+        let found = Transcript.lastAssistantText(url)
+        #expect(found?.text == "Reading the store now.")
+        #expect(found?.at == F.instant(10, 0, 5, millis: 250))
+    }
+
+    @Test func aTimestampWithoutFractionalSecondsIsRead() {
+        let url = file([F.assistant("Whole seconds", at: "2026-12-17T10:00:05Z")])
+        #expect(Transcript.lastAssistantText(url)?.at == F.instant(10, 0, 5))
+    }
+
+    @Test func aSidechainRecordIsSkipped() {
+        let url = file([
+            F.assistant("The main thread's words", at: "2026-12-17T10:00:00Z"),
+            F.assistant("A subagent's words", at: "2026-12-17T10:00:09Z", sidechain: true),
+        ])
+        #expect(Transcript.lastAssistantText(url)?.text == "The main thread's words")
+    }
+
+    @Test func aTailOfOnlySidechainRecordsHasNoText() {
+        let url = file([F.assistant("A subagent's words", at: "2026-12-17T10:00:09Z", sidechain: true)])
+        #expect(Transcript.lastAssistantText(url) == nil)
+    }
+
+    @Test func aToolCallAfterTheTextDoesNotHideIt() {
+        let url = file([
+            F.assistant("Checking the build.", at: "2026-12-17T10:00:00Z"),
+            F.toolCall(at: "2026-12-17T10:00:01Z"),
+            F.toolResult("ok", at: "2026-12-17T10:00:02Z"),
+        ])
+        #expect(Transcript.lastAssistantText(url)?.text == "Checking the build.")
+    }
+
+    @Test func theLastTextBlockOfARecordWins() {
+        let line = F.json([
+            "type": "assistant", "timestamp": "2026-12-17T10:00:00Z",
+            "message": ["content": [
+                ["type": "text", "text": "First block"],
+                ["type": "tool_use", "id": "t", "name": "Bash", "input": [:]],
+                ["type": "text", "text": "Second block"],
+            ]],
+        ])
+        #expect(Transcript.lastAssistantText(file([line]))?.text == "Second block")
+    }
+
+    @Test func aRecordWithoutATimestampIsSkipped() {
+        let url = file([
+            F.assistant("Stamped", at: "2026-12-17T10:00:00Z"),
+            F.assistant("Unstamped"),
+        ])
+        #expect(Transcript.lastAssistantText(url)?.text == "Stamped")
+    }
+
+    @Test func aTailOfToolOutputHasNoSentence() {
+        // The assistant's words sit before the tail; everything inside it is tool output.
+        let url = file([F.assistant("Far behind the tail", at: "2026-12-17T10:00:00Z")])
+        let output = F.toolResult(String(repeating: "assistant output line ", count: 64), at: "2026-12-17T10:00:01Z")
+        let record = output + "\n"
+        var padding = ""
+        while padding.utf8.count < Transcript.tailSize + 1024 { padding += record }
+        F.append(padding, to: url)
+        #expect(Transcript.lastAssistantText(url) == nil)
+    }
+
+    @Test func textBeyondTheTailIsNotRead() {
+        let url = file([F.assistant("Ancient", at: "2026-12-17T10:00:00Z")])
+        F.append(F.filler(Transcript.tailSize * 2), to: url)
+        #expect(Transcript.lastAssistantText(url) == nil)
+    }
+
+    @Test func assistantTextOnAMissingOrEmptyFileIsNil() {
+        #expect(Transcript.lastAssistantText(dir.appendingPathComponent("nope.jsonl")) == nil)
+        #expect(Transcript.lastAssistantText(F.write("", to: dir.appendingPathComponent("e2.jsonl"))) == nil)
+    }
+
+    @Test func aHalfWrittenAssistantLineIsIgnored() {
+        let url = file([F.assistant("Complete", at: "2026-12-17T10:00:00Z")])
+        F.append(String(F.assistant("Half", at: "2026-12-17T10:00:09Z").dropLast(10)), to: url)
+        #expect(Transcript.lastAssistantText(url)?.text == "Complete")
     }
 }

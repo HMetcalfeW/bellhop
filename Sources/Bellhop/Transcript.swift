@@ -67,6 +67,25 @@ enum Transcript {
         return nil
     }
 
+    /// The last text the main thread's assistant wrote, with the record's `timestamp`, from the
+    /// last `tailSize` bytes. A subagent's records (`isSidechain`) are skipped, as are records with
+    /// no text block (tool calls) and every non-assistant record, tool output included. Nil when
+    /// the tail holds none, as when one long tool output fills it.
+    static func lastAssistantText(_ url: URL) -> (text: String, at: Date)? {
+        guard let chunk = read(url, from: .end) else { return nil }
+        for line in completeLines(chunk.data, droppingLeading: chunk.cut).reversed() {
+            guard line.range(of: assistantMarker) != nil,
+                  let obj = object(line),
+                  obj["type"] as? String == "assistant",
+                  obj["isSidechain"] as? Bool != true,
+                  let stamp = obj["timestamp"] as? String, let at = date(from: stamp),
+                  let text = assistantText(obj)
+            else { continue }
+            return (text, at)
+        }
+        return nil
+    }
+
     // MARK: - Chunk reading
 
     private enum Edge { case start, end }
@@ -109,6 +128,27 @@ enum Transcript {
 
     private static func object(_ line: Data) -> [String: Any]? {
         (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+    }
+
+    /// The last non-empty `text` block of an assistant record.
+    private static func assistantText(_ obj: [String: Any]) -> String? {
+        guard let msg = obj["message"] as? [String: Any] else { return nil }
+        if let s = msg["content"] as? String {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        guard let parts = msg["content"] as? [[String: Any]] else { return nil }
+        for part in parts.reversed() where part["type"] as? String == "text" {
+            let t = (part["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { return t }
+        }
+        return nil
+    }
+
+    private static func date(from stamp: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp)
     }
 
     private static func promptText(_ obj: [String: Any]) -> String? {
