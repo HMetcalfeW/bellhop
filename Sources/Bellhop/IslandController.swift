@@ -527,6 +527,9 @@ final class IslandController: NSObject {
             $0.claudeOutdated = sharedHooks.claudeOutdated
             $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
+            // A change of the hook entry may already be running (a guide Connect or a menu install ended
+            // before the model existed): its hook row must wait, or a click would strand "Installing…".
+            $0.localApproval.syncing = approvalSyncing
             if let version { $0.version = version }
             if let build { $0.build = build }
         }

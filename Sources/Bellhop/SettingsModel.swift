@@ -879,7 +879,7 @@ extension SettingsModel {
     /// The switch is saved at once, so the island stops or starts offering with the click; the
     /// controller then runs the hook entry's change and reports back through `updateSystem`.
     private func startApproval(_ agent: HookAgent, on: Bool) {
-        guard !system.localApproval.busy(agent), system.running[agent] == nil else { return }
+        guard !system.localApproval.busy(agent) else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
         system.localApproval.running.insert(agent)
         system.localApproval.failed.remove(agent)

@@ -1147,6 +1147,72 @@ import Testing
         #expect(r.model.confirmingApprovalOn == nil && r.fake.calls == [.claude])
     }
 
+    @Test func aChangeStartedBeforeTheSettingsModelExistedStillDimsTheHookRowSoNothingStrands() {
+        let r = ApprovalSwitchRig(claudeEvents: 0)
+        defer { r.suite.remove() }
+        LocalApprovalSetting.set(true, agent: .claude, in: r.suite.defaults)
+        r.c.runHook(.claude, .installing)  // as a menu install or the guide's Connect does
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        #expect(r.fake.calls == [.claude], "the entry change is in flight")
+        r.c.wireSettings()  // a model built while it runs
+        #expect(r.model.systemState.localApproval.syncing == [.claude])
+        r.c.perform(.settings(.open))
+        r.c.perform(.settings(.openPage(.hooks)))
+        let before = r.rig.runs.value
+        r.c.perform(.settings(.toggleHook(.claude)))
+        #expect(r.rig.runs.value == before && r.model.systemState.running[.claude] == nil,
+                "the dimmed row starts nothing, so no row waits for a command that never ran")
+        r.fake.finish(.installed)
+        #expect(SystemRows.hookRow(agent: .claude, r.model.systemState).switchEnabled)
+    }
+
+    // MARK: The keyboard on the approval switch
+
+    /// Moves the keyboard highlight onto Claude's approval switch: after the three hook rows.
+    private func highlightApprovalSwitch(_ r: ApprovalSwitchRig) {
+        for _ in 0..<4 { r.c.handle(.move(1)) }
+        #expect(r.c.ui.hovered == .settings(.toggleApproval(.claude)))
+    }
+
+    @Test func returnOnAKeyHighlightedApprovalSwitchAsksThenConfirmsAndAHeldKeyDoesNot() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        highlightApprovalSwitch(r)
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r", isRepeat: true)
+        #expect(r.model.confirmingApprovalOn == nil, "auto-repeat is ignored")
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        #expect(r.model.confirmingApprovalOn == .claude && !r.saved(.claude), "a deliberate press asks")
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r", isRepeat: true)
+        #expect(r.fake.calls.isEmpty && !r.saved(.claude), "holding Return cannot open and then confirm")
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        #expect(r.saved(.claude) && r.fake.calls == [.claude], "a second deliberate press confirms")
+    }
+
+    @Test func spaceOnAKeyHighlightedApprovalSwitchAsksThenConfirmsAndAHeldKeyDoesNot() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        highlightApprovalSwitch(r)
+        r.c.key(keyCode: KeyPolicy.space, characters: " ", isRepeat: true)
+        #expect(r.model.confirmingApprovalOn == nil)
+        r.c.key(keyCode: KeyPolicy.space, characters: " ")
+        #expect(r.model.confirmingApprovalOn == .claude && !r.saved(.claude))
+        r.c.key(keyCode: KeyPolicy.space, characters: " ", isRepeat: true)
+        #expect(r.fake.calls.isEmpty && !r.saved(.claude))
+        r.c.key(keyCode: KeyPolicy.space, characters: " ")
+        #expect(r.saved(.claude) && r.fake.calls == [.claude])
+    }
+
+    @Test func aPointerRestingOnAnOffApprovalSwitchWithReturnOrSpaceChangesNothing() {
+        for action in [KeyAction.activate, .space] {
+            let r = ApprovalSwitchRig()
+            defer { r.suite.remove() }
+            r.c.ui.hovered = .settings(.toggleApproval(.claude))  // what a resting pointer sets
+            r.c.handle(action)
+            #expect(r.model.confirmingApprovalOn == nil && r.fake.calls.isEmpty && !r.saved(.claude), "\(action)")
+        }
+    }
+
     // MARK: A failed install that was not the switch's
 
     @Test func aFailedInstallWithTheSwitchOffIsNeitherReportedNorWritten() {
