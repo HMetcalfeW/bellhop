@@ -130,7 +130,10 @@ private final class FakeStatusItem: StatusItemPresenting {
 
     @Test func aTestControllerNeverAddsAnItemUnlessAskedTo() {
         _ = TestEnv.support
-        let c = IslandController(store: SessionStore(), history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+        let c = IslandController(store: SessionStore(), history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                 taskUsage: tempTaskUsage())
+        c.runHooks = { _, _ in }
+        c.general = fakeGeneralControls()
         var made = 0
         c.layoutScreens = { [self.plain] }
         c.makeStatusItem = { _ in made += 1; return FakeStatusItem() }

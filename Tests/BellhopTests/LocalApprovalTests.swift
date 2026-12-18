@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Local approval cards (docs/plans/bellhop-notch-approvals.md): what a request shows, which requests are offered,
+// Local approval cards: what a request shows, which requests are offered,
 // when a decision counts and how the queues sit. Pure: no files, no sockets, no clock, no real home.
 
 private typealias Run = ApprovalDetail.Run

@@ -24,8 +24,7 @@ enum BellhopMain {
     }
 }
 
-/// The phone-approval path: the socket the waiting hook connects to, and the coordinator behind it
-/// (docs/plans/bellhop-phone-relay.md 5.1, WP-R6c).
+/// The phone-approval path: the socket the waiting hook connects to, and the coordinator behind it.
 @MainActor
 struct ApprovalPath {
     let server: DecisionServer
@@ -35,19 +34,21 @@ struct ApprovalPath {
 /// Builds the server and the coordinator from their edges and starts the coordinator. The socket
 /// listens only while the coordinator says approval is armed (QR-paired, not paused, on for an
 /// agent), so a default install never listens. A failed `start()` is logged and leaves approval
-/// unavailable; the hook then falls back to the normal prompt.
+/// unavailable; the hook then falls back to the normal prompt. `limits` is for tests of the flow,
+/// which give the hook more than the product's 2 s to write its request on a loaded machine.
 @MainActor
 func makeApprovalPath(
     notifications: PhoneNotifications, presence: PresenceSource, clock: RelayClock, socketPath: String,
     sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
     randomBytes: @escaping (Int) -> Data = ApprovalCoordinator.systemRandom,
+    limits: DecisionServer.Limits = DecisionServer.Limits(),
     title: @escaping (String) -> String, audit: @escaping (RelayAuditEntry) -> Void
 ) -> ApprovalPath {
     // The handler needs the coordinator and the coordinator needs the server. Both references
     // are weak so that `ApprovalPath` is the only owner.
     final class Link { weak var coordinator: ApprovalCoordinator? }
     let link = Link()
-    let server = DecisionServer(path: socketPath) { line, connection in
+    let server = DecisionServer(path: socketPath, limits: limits) { line, connection in
         MainActor.assumeIsolated {
             guard let coordinator = link.coordinator else { return connection.finish(nil) }
             connection.onGone = coordinator.receive(line, finish: connection.finish)
@@ -77,9 +78,8 @@ extension NewTaskSources {
         Run.detached(executable, args, discardStderr: true, completion: completion)
     }
 
-    /// What the running app gives the New Task form: Claude's settings files, the hook binary's
-    /// `codex-models`, and the remembered choice in Bellhop's support folder. Only `BELLHOP_HOME` is
-    /// read from the environment.
+    /// Claude's settings files, Codex's model list and folder settings, and Bellhop's last choices.
+    /// Only `BELLHOP_HOME` is read from the environment here.
     static func live() -> NewTaskSources {
         let override = ProcessInfo.processInfo.environment["BELLHOP_HOME"] ?? ""
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -91,7 +91,8 @@ extension NewTaskSources {
             // The child inherits the environment: bellhop-hook builds its own allow-listed one for Codex
             // and needs PATH and CODEX_HOME to find it.
             codex: CodexModelCatalog(binary: Paths.hookBinary.path, runner: hookRunner),
-            memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")))
+            memory: TaskChoiceMemory(file: Paths.support.appendingPathComponent("new-task.json")),
+            codexSettings: HarnessSettingsStore.live())
     }
 }
 
@@ -123,11 +124,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let launchDirectory = TaskLauncher.directory
         DispatchQueue.global(qos: .utility).async { TaskLaunch.removeExpired(in: launchDirectory) }
         store.titleLookup = TitleLookup.resolve
+        store.generatedTitleLookup = TitleLookup.generated
         store.detailsLookup = TitleLookup.details
         store.codexThreads = .live
         store.loadSpool()
 
         let server = EventServer(path: Paths.socket) { [weak self] envelope in
+            guard EventServer.acceptsHookEnvelope(envelope) else { return }
             self?.usage.receive(envelope)
             self?.store.ingest(envelope)
         }
@@ -187,6 +190,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island.eventSocketResult(socketFailure)
         island.restartApp = { AppRelauncher.live().restart() }
         island.updateWatch = UpdateWatch.live()
+        // Nil in a source build: the island then has no updater at all, and `--snapshot` never gets here.
+        island.updates = MainActor.assumeIsolated { Updates.live() }
         updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateWatch.pollInterval, repeats: true) { [weak island] _ in
             island?.checkForUpdate()
         }
@@ -231,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        server?.stop()
         approval?.server.stop()
     }
 }
@@ -241,14 +247,20 @@ extension HarnessSettingsStore {
     /// than that ends as `Run.outputTooLarge` at the source and is never held in memory. The child inherits
     /// the app's environment on purpose, for the reason `Hooks.run` gives: the hook finds ~/.claude and Codex
     /// through HOME, PATH and CODEX_HOME, and reads nothing else from it.
-    static let liveRunner: Runner = { executable, args, completion in
-        Run.detached(executable, args, timeout: 25, discardStderr: true,
-                     outputLimit: HarnessContract.maxSnapshotBytes, completion: completion)
+    static let liveRunner: Runner = runner(schedule: nil)
+
+    /// The app's runner with the deadline armed by `schedule`; nil arms the real timer. A test passes its own
+    /// to decide when the 25 s deadline fires.
+    static func runner(schedule: Run.Schedule?) -> Runner {
+        { executable, args, completion in
+            Run.detached(executable, args, timeout: 25, discardStderr: true,
+                         outputLimit: HarnessContract.maxSnapshotBytes, schedule: schedule, completion: completion)
+        }
     }
 
     /// The app's store. A hook that is missing, too old to know the subcommand or slow ends as a failed
     /// read, which the Agents page shows with Try Again; nothing here can crash.
-    static func live(binary: String = Paths.hookBinary.path) -> HarnessSettingsStore {
-        HarnessSettingsStore(binary: binary, runner: liveRunner)
+    static func live(binary: String = Paths.hookBinary.path, schedule: Run.Schedule? = nil) -> HarnessSettingsStore {
+        HarnessSettingsStore(binary: binary, runner: runner(schedule: schedule))
     }
 }

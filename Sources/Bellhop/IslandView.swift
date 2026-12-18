@@ -21,14 +21,23 @@ struct JumpRecovery {
         store.sessions[sessionID] != nil || (isRecent && history.entries.contains { $0.id == sessionID })
     }
 
+    /// Retrying changes nothing for these: the id or the path stays bad.
+    private var retryCannotHelp: Bool {
+        issue == .invalidSessionID || issue == .unsafePath
+    }
+
     func buttons(canRetry: Bool) -> [(label: String, target: IslandTarget)] {
         var buttons: [(String, IslandTarget)] = []
         if canRetry {
             if isRecent {
-                if issue != .invalidSessionID { buttons.append(("Try Again", .retryJump)) }
+                if !retryCannotHelp { buttons.append(("Try Again", .retryJump)) }
             } else {
+                // Not for `codexNoTerminal`: that run has no terminal and an origin Bellhop cannot place, so it
+                // may still be going under another tool and a resume would start a second one on its thread.
+                // Retry helps only when the originator had not been read yet.
                 if issue == .codexTerminalClosed { buttons.append(("Resume in Terminal", .resumeClosedSession)) }
-                if issue != .codexCommandMissing { buttons.append(("Retry jump", .retryJump)) }
+                // A missing codex command needs an install, so it does not retry either.
+                if issue != .codexCommandMissing, !retryCannotHelp { buttons.append(("Retry jump", .retryJump)) }
             }
         }
         if issue == .automationDenied { buttons.append(("Open Automation Settings", .automationSettings)) }
@@ -48,6 +57,8 @@ final class IslandUI {
     var hovered: IslandTarget?
     /// A keyboard highlight stays in place until the pointer moves.
     @ObservationIgnored var keyHighlighted = false
+    /// The controller currently accepts plain digit jumps in the live list.
+    var showsJumpHints = false
     var peekID: String?
     /// Generation of the current peek, used to restart its countdown on replacement.
     var peekGeneration = 0
@@ -88,6 +99,8 @@ final class IslandUI {
     var occluded = false
     /// Row order frozen while the pointer is inside an open island (nil: sorted live).
     var frozen: FrozenOrder?
+    /// The approval card and its stubs. The controller is the only writer.
+    var approval = ApprovalDisplay()
 
     /// Hit-testing inputs. Not observed: they change on every layout pass.
     @ObservationIgnored var targets: [TargetFrame] = [] {
@@ -99,6 +112,9 @@ final class IslandUI {
     /// Frames of the text field and drag strips, whose mouse-downs go to AppKit.
     @ObservationIgnored var nativeRegions: [NativeRegion] = []
     @ObservationIgnored var onFrame: ((CGSize, IslandMode) -> Void)?
+    /// Where VoiceOver's cursor went on the card: whether it is on the card now, and whether the
+    /// user moved it there (not Bellhop's own move).
+    @ObservationIgnored var onApprovalVoiceOver: ((_ onCard: Bool, _ byUser: Bool) -> Void)?
 }
 
 private struct SnapshotKey: EnvironmentKey { static let defaultValue = false }
@@ -109,6 +125,20 @@ extension EnvironmentValues {
         get { self[SnapshotKey.self] }
         set { self[SnapshotKey.self] = newValue }
     }
+}
+
+private struct SnapshotContrastKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// Set by Snapshot to draw Increase Contrast: the system's own value is read-only, so a render
+    /// cannot ask for it.
+    var bellhopSnapshotContrast: Bool {
+        get { self[SnapshotContrastKey.self] }
+        set { self[SnapshotContrastKey.self] = newValue }
+    }
+
+    /// Increase Contrast is on, in the system or in a snapshot.
+    var contrastIncreased: Bool { colorSchemeContrast == .increased || bellhopSnapshotContrast }
 }
 
 extension Attention {
@@ -267,6 +297,13 @@ enum Metrics {
         return groups
     }
 
+    static func questionControl(in groups: [SessionGroup], live: [AgentSession]) -> (sectionID: String, count: Int)? {
+        // A freeze can keep a new question outside Needs you, or leave it without that heading entirely.
+        guard let section = groups.first(where: { $0.title == RowText.sectionTitle(.attention) }) ?? groups.first else { return nil }
+        let count = live.reduce(0) { $0 + ($1.openQuestions?.count ?? 0) }
+        return count > 0 ? (section.id, count) : nil
+    }
+
     /// Recent sessions not already live. Unexpanded it returns one past the limit, which is how the
     /// list knows to offer "Show more".
     static func historyShown(_ h: HistoryStore, _ ss: [AgentSession], expanded: Bool = false) -> [HistoryEntry] {
@@ -347,7 +384,7 @@ enum Metrics {
                                   historyExpanded: ui.historyExpanded, frozen: ui.frozen,
                                   setup: ui.setup, agentTree: ui.agentTree)
             let usage = ui.taskUsage.map { UsageStrip.height(lines: $0.stripLines(now: now).count) } ?? 0
-            return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui), maxList) + usage + footer)
+            return CGSize(width: expandedWidth, height: n.height + min(list + recovery + noticesHeight(ui) + approvalHeight(ui), maxList) + usage + footer)
         }
     }
 
@@ -692,6 +729,10 @@ struct PeekView: View {
                 Spacer(minLength: ui.notch.width + 16)
                 if s.possiblyStaleApproval {
                     PossiblyStaleLabel().accessibilityHidden(true)
+                } else if ui.approval.waiting.contains(s.id) {
+                    Text("Click to answer")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.text2)
                 } else if count <= 1 {
                     Elapsed(since: s.phaseSince)
                 }
@@ -867,13 +908,15 @@ struct ExpandedView: View {
                                             historyExpanded: ui.historyExpanded, frozen: ui.frozen,
                                             setup: ui.setup, agentTree: ui.agentTree)
         let maxHeight = Metrics.maxList - (ui.jumpRecovery == nil ? 0 : Metrics.jumpRecoveryHeight) - Metrics.noticesHeight(ui)
-        let height = min(content, maxHeight)
+            - Metrics.approvalHeight(ui)
+        let height = min(content, max(maxHeight, 0))
         VStack(spacing: 0) {
             HeaderBar(ui: ui, sessions: sessions, agents: agents)
             if ui.finderOpen {
-                SessionFinderView(ui: ui, results: matches)
+                SessionFinderView(ui: ui, results: matches, now: now)
             } else {
                 ForEach(ui.notices.items, id: \.kind) { StatusNoticeRow(notice: $0, ui: ui) }
+                ApprovalBlock(ui: ui, sessions: sessions)
                 IslandList(ui: ui, height: height) { list }
             }
             if let recovery = ui.jumpRecovery {
@@ -888,12 +931,15 @@ struct ExpandedView: View {
         let groups = Metrics.groups(sessions, frozen: ui.frozen)
         let labels = RowLabels(sessions)
         let recent = Metrics.historyRows(history, expanded: ui.historyExpanded)
+        let questionControl = Metrics.questionControl(in: groups, live: sessions)
         var next = 0
         let starts: [Int] = groups.map { g in defer { next += g.sessions.count }; return next }
         return VStack(spacing: Metrics.sectionGap) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { gi, g in
                 VStack(spacing: 0) {
-                    SectionHeader(title: g.title, count: g.sessions.count)
+                    SectionHeader(counts: RowText.sectionCounts(g),
+                                  questionCount: questionControl?.sectionID == g.id ? questionControl?.count ?? 0 : 0,
+                                  questionsHot: ui.hovered == .findQuestions)
                     ForEach(Array(g.sessions.enumerated()), id: \.element.id) { i, s in
                         SessionRow(session: s, ui: ui, labels: labels, order: starts[gi] + i, referenceDate: referenceDate)
                             .id(IslandTarget.jump(s.id))
@@ -907,7 +953,7 @@ struct ExpandedView: View {
             if !history.isEmpty, ui.historyOpen {
                 VStack(spacing: 0) {
                     if sessions.isEmpty {
-                        SectionHeader(title: "Recent", count: recent.rows.count)
+                        SectionHeader(counts: [.init(title: "Recent", count: recent.rows.count)])
                     } else {
                         HistoryToggleRow(ui: ui, count: historyTotal, order: next)
                             .id(IslandTarget.historyToggle)
@@ -1072,9 +1118,6 @@ private struct StatusNoticeRow: View {
     let ui: IslandUI
 
     var body: some View {
-        let button = notice.button
-        let target = IslandTarget.notice(button.action)
-        let hot = ui.hovered == target
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(notice.title)
@@ -1089,38 +1132,64 @@ private struct StatusNoticeRow: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(button.label)
-                .font(.system(size: 12))
-                .foregroundStyle(hot ? Theme.text1 : Theme.text2)
-                .padding(.horizontal, 9)
-                .frame(height: 25)
-                .background(HoverFill(hot: hot, radius: 8))
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
-                .islandTarget(target)
-                .accessibilityLabel(notice.buttonAccessibilityLabel)
+            if let button = notice.button { buttonView(button) }
         }
         .padding(.horizontal, 20)
         .frame(height: Metrics.statusNoticeHeight)
     }
+
+    private func buttonView(_ button: (label: String, action: NoticeAction)) -> some View {
+        let target = IslandTarget.notice(button.action)
+        let hot = ui.hovered == target
+        return Text(button.label)
+            .font(.system(size: 12))
+            .foregroundStyle(hot ? Theme.text1 : Theme.text2)
+            .padding(.horizontal, 9)
+            .frame(height: 25)
+            .background(HoverFill(hot: hot, radius: 8))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.fillRaised))
+            .islandTarget(target)
+            .accessibilityLabel(notice.buttonAccessibilityLabel)
+    }
 }
 
 struct SectionHeader: View {
-    let title: String
-    let count: Int
+    let counts: [RowText.SectionCount]
+    var questionCount = 0
+    var questionsHot = false
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.text3)
-            Text("\(count)")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(Theme.text3)
+            ForEach(Array(counts.enumerated()), id: \.element.title) { index, section in
+                if index > 0 {
+                    Text("·").font(.system(size: 11)).accessibilityHidden(true)
+                }
+                Text(section.title)
+                    .font(.system(size: 11, weight: .semibold))
+                if let count = section.count {
+                    Text("\(count)")
+                        .font(.system(size: 11).monospacedDigit())
+                }
+            }
+            if questionCount > 0 { questionsButton }
             Spacer()
         }
+        .foregroundStyle(Theme.text3)
         .padding(.horizontal, 10)
         .padding(.top, 8)
         .frame(height: Metrics.sectionHeader, alignment: .center)
+    }
+
+    private var questionsButton: some View {
+        Text("Questions \(questionCount)")
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(questionsHot ? Theme.text1 : Theme.text2)
+            .padding(.horizontal, 7)
+            .frame(height: 18)
+            .background(HoverFill(hot: questionsHot, radius: 6))
+            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.fillRaised))
+            .islandTarget(.findQuestions)
+            .accessibilityLabel("Show \(questionCount) open \(questionCount == 1 ? "question" : "questions")")
     }
 }
 
@@ -1233,8 +1302,15 @@ struct SessionRow: View {
     var inPeek = false
     var referenceDate: Date?
 
+    var jumpHint: Int? {
+        guard !inPeek, ui.mode == .expanded, !ui.editorOpen, ui.showsJumpHints,
+              (0..<9).contains(order) else { return nil }
+        return order + 1
+    }
+
     var body: some View {
         let s = session
+        let shortcut = jumpHint
         let onDismiss = ui.hovered == .dismiss(s.id)
         let hot = DismissButton.isArmed(hovered: ui.hovered, id: s.id)
         let a = s.phase == .attention ? s.attention : nil
@@ -1312,6 +1388,18 @@ struct SessionRow: View {
                     .frame(height: 16)
                 }
                 .frame(width: 64, alignment: .trailing)
+                .overlay(alignment: .topLeading) {
+                    if let shortcut {
+                        Text("\(shortcut)")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(Theme.text3)
+                            .fixedSize()
+                            .frame(height: 16)
+                            .offset(x: -10)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -1320,6 +1408,7 @@ struct SessionRow: View {
         .background(HoverFill(hot: hot).padding(.vertical, 1.5))
         .animation(Motion.rowHover, value: hot)
         .islandTarget(.jump(s.id))
+        .accessibilityHint(shortcut.map { "Press \($0) to jump to this session" } ?? "")
         .modifier(Stagger(index: animateIn ? order : -1000))
     }
 }
@@ -1429,7 +1518,7 @@ struct ActivityLine: View {
                 Text(verb).font(.system(size: 12)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize()
             }
             if activity.summarized {
-                // A paraphrase is tellable from the agent's words (plan D6): a small grey mark, no colour.
+                // A paraphrase is tellable from the agent's words: a small grey mark, no colour.
                 Image(systemName: "text.alignleft")
                     .font(.system(size: 9))
                     .foregroundStyle(Theme.text3)

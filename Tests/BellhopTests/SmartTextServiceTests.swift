@@ -36,7 +36,7 @@ private final class FakeClassifier: SmartClassifier, @unchecked Sendable {
     private let lock = NSLock()
     private var seen: [SmartRequest] = []
     private var held: [CheckedContinuation<Result<String, SmartFailure>, Never>] = []
-    private var startWaiters: [(id: UUID, count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var startWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private var script: (SmartRequest) -> Behaviour = { _ in .reply("") }
 
     var requests: [SmartRequest] { lock.withLock { seen } }
@@ -69,36 +69,56 @@ private final class FakeClassifier: SmartClassifier, @unchecked Sendable {
         for continuation in ready { continuation.resume() }
     }
 
-    /// Returns once `count` requests have reached the classifier. A regression that never sends one would
-    /// hang the run, so a guard that only such a failure reaches gives up (the test's own expectations then fail).
+    /// Returns once `count` requests have reached the classifier. A request that never arrives leaves
+    /// the caller waiting.
     func waitForRequests(_ count: Int) async {
-        let id = UUID()
-        let guardTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
-            self?.giveUp(id)
-        }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let ready = lock.withLock { () -> Bool in
                 if seen.count >= count { return true }
-                startWaiters.append((id, count, continuation))
+                startWaiters.append((count, continuation))
                 return false
             }
             if ready { continuation.resume() }
         }
-        guardTask.cancel()
-    }
-
-    private func giveUp(_ id: UUID) {
-        let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-            guard let index = startWaiters.firstIndex(where: { $0.id == id }) else { return nil }
-            return startWaiters.remove(at: index).continuation
-        }
-        waiter?.resume()
     }
 
     func releaseOldest(_ result: Result<String, SmartFailure>) {
         let continuation = lock.withLock { held.isEmpty ? nil : held.removeFirst() }
         continuation?.resume(returning: result)
+    }
+}
+
+/// The system model: its status is whatever the test sets, `respond` records and answers from `reply`,
+/// and `statusReads` shows how often the service asked.
+private final class FakeSystemModel: OnDeviceModel, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: OnDeviceStatus
+    private var response: OnDeviceReply
+    private var reads = 0
+    private var asked: [(instructions: String, prompt: String)] = []
+
+    init(status: OnDeviceStatus = .available, reply: OnDeviceReply = .text("Speed up island hover")) {
+        current = status
+        response = reply
+    }
+
+    var statusReads: Int { lock.withLock { reads } }
+    var calls: [(instructions: String, prompt: String)] { lock.withLock { asked } }
+    func set(_ status: OnDeviceStatus) { lock.withLock { current = status } }
+    func answer(_ reply: OnDeviceReply) { lock.withLock { response = reply } }
+
+    func status() -> OnDeviceStatus {
+        lock.withLock {
+            reads += 1
+            return current
+        }
+    }
+
+    func respond(instructions: String, prompt: String, maxTokens: Int) async -> OnDeviceReply {
+        lock.withLock {
+            asked.append((instructions, prompt))
+            return response
+        }
     }
 }
 
@@ -151,7 +171,6 @@ private func commandReply(_ text: String) -> SmartCommandOutcome {
 }
 
 private let longQuestion = "I found two causes: the hover dwell timer waits 120 ms before it starts, and the layout is cold. Which do you want?"
-private let shortAsk: [String: Any] = askQuestion
 
 private func longAsk(_ text: String = longQuestion) -> [String: Any] {
     ["tool_name": "AskUserQuestion", "tool_input": ["questions": [
@@ -184,12 +203,14 @@ private final class Harness {
         calendar.timeZone = TimeZone(identifier: "UTC")!
         return calendar
     }
+    let systemModel: FakeSystemModel
     private var tick = 0.0
 
     init(provider: SmartProvider = .claudeAPI, key: Bool = true, makeClassifier: ((SmartClassifierConfig) -> SmartClassifier?)? = nil,
-         seed: ((URL) -> Void)? = nil) {
+         systemModel: FakeSystemModel = FakeSystemModel(), seed: ((URL) -> Void)? = nil) {
+        self.systemModel = systemModel
         _ = TestEnv.support
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-smart-service-" + UUID().uuidString, isDirectory: true)
+        directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-smart-service-" + UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         prefs.provider = provider
         if key {
@@ -217,7 +238,7 @@ private final class Harness {
                                           if clipboardText == text { clipboardText = nil; clipboardCleared.append(text) }
                                       }),
             schedule: { [unowned self] seconds, work in scheduled.append((seconds, work)) },
-            makeClassifier: makeClassifier ?? { _ in fake })
+            makeClassifier: makeClassifier ?? { _ in fake }, onDeviceModel: systemModel)
         service.onChange = { [unowned self] in changes += 1 }
         store.onLiveEvent = { [weak service] session, event in
             MainActor.assumeIsolated { service?.sessionEvent(session, event) }
@@ -225,28 +246,28 @@ private final class Harness {
         return service
     }
 
-    func ingest(_ name: String, session id: String = "a", extra: [String: Any] = [:], replay: Bool = false) {
+    /// A session is a Codex one unless a test says otherwise: only Codex sessions are titled.
+    func ingest(_ name: String, session id: String = "a", agent: String = "codex", classifier: Bool = false,
+                extra: [String: Any] = [:], replay: Bool = false) {
         tick += 1
-        store.ingest(envelope(name, session: id, ts: tick, extra: extra), replay: replay)
+        var env = envelope(name, session: id, ts: tick, extra: extra)
+        env["agent"] = agent
+        if classifier { env["classifier"] = true }
+        store.ingest(env, replay: replay)
     }
 
-    func start(_ id: String = "a", title: String? = nil) {
-        ingest("SessionStart", session: id, extra: title.map { ["session_title": $0] } ?? [:])
+    func start(_ id: String = "a", title: String? = nil, agent: String = "codex") {
+        ingest("SessionStart", session: id, agent: agent, extra: title.map { ["session_title": $0] } ?? [:])
     }
 
     /// A prompt, then every request it started runs to its end.
-    func prompt(_ text: String, session id: String = "a") async {
-        ingest("UserPromptSubmit", session: id, extra: ["prompt": text])
+    func prompt(_ text: String, session id: String = "a", agent: String = "codex", classifier: Bool = false) async {
+        ingest("UserPromptSubmit", session: id, agent: agent, classifier: classifier, extra: ["prompt": text])
         await service.settled()
     }
 
-    func ask(_ event: [String: Any], session id: String = "a") async {
-        ingest("PreToolUse", session: id, extra: event)
-        await service.settled()
-    }
-
-    func stop(_ message: String, session id: String = "a") async {
-        ingest("Stop", session: id, extra: ["last_assistant_message": message])
+    func stop(_ message: String, session id: String = "a", agent: String = "codex") async {
+        ingest("Stop", session: id, agent: agent, extra: ["last_assistant_message": message])
         await service.settled()
     }
 
@@ -291,7 +312,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         let h = Harness(provider: .off)
         h.start()
         await h.prompt(firstPrompt)
-        await h.ask(longAsk())
         await h.stop(closingMessage)
         #expect(h.classifier.requests.isEmpty)
         #expect(h.transport.requests.isEmpty)
@@ -324,11 +344,23 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.classifier.requests.isEmpty)
     }
 
+    @Test func anAttentionQuestionSendsNothing() async {
+        let h = Harness()
+        h.start()
+        h.ingest("PreToolUse", extra: longAsk())
+        h.ingest("Notification", extra: ["notification_type": "elicitation_dialog",
+                                         "message": "Enter the deploy token for the staging environment so the release can continue"])
+        await h.service.settled()
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.transport.requests.isEmpty)
+        #expect(h.service.requestsToday == 0)
+    }
+
     @Test func replayedEventsAskNothing() async {
         let h = Harness()
         h.ingest("SessionStart", replay: true)
         h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt], replay: true)
-        h.ingest("PreToolUse", extra: longAsk(), replay: true)
+        h.ingest("Stop", extra: ["last_assistant_message": closingMessage], replay: true)
         await h.service.settled()
         #expect(h.classifier.requests.isEmpty)
     }
@@ -425,6 +457,131 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 }
 
+// MARK: - Whose prompt it is, and who names the session
+
+@Suite(.serialized) @MainActor struct SmartServiceOriginTests {
+    @Test func aClassifierRunSessionIsNeverTitledOrSummarisedAndOthersAre() async throws {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        // The flag rides on the first event; the session stays marked without it.
+        await h.prompt(firstPrompt, session: "judge", classifier: true)
+        await h.stop(closingMessage, session: "judge")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.title("judge") == nil && h.service.cachedTitle(for: "judge") == nil)
+        let judge = try #require(h.store.sessions["judge"])
+        #expect(judge.classifierRun && judge.phase == .yourTurn, "the session stays on the island")
+
+        await h.prompt(firstPrompt, session: "mine")
+        #expect(h.classifier.requests.count == 1 && h.title("mine") == "Speed up island hover")
+    }
+
+    @Test func aClaudePromptSendsNoTitleRequest() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start(agent: "claude")
+        await h.prompt(firstPrompt, agent: "claude")
+        await h.prompt("also make the close animation match", agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.title() == nil)
+        #expect(h.store.sessions["a"]?.displayTitle == Headline.make(firstPrompt))
+    }
+
+    @Test func aCodexWorkersPromptSendsNoTitleRequest() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("") }
+        h.start(codexSessionID)
+        h.ingest("UserPromptSubmit", session: codexSessionID, extra: ["prompt": firstPrompt, "transcript_path": codexMainThread])
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 1)
+        h.ingest("UserPromptSubmit", session: codexSessionID,
+                 extra: ["prompt": "a worker's task about the island hover", "transcript_path": codexWorkerThread])
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 1)
+        // The user's next prompt asks again: the empty answer left nothing stuck.
+        h.ingest("UserPromptSubmit", session: codexSessionID,
+                 extra: ["prompt": "and the close animation too", "transcript_path": codexMainThread])
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 2)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aRelayedPromptIsNeverTitled(form: RelayedForm) async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(form.message("please review the diff in PR 12 and tell me what you think"))
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.title() == nil && h.store.sessions["a"]?.displayTitle == nil)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aPromptThatHoldsAnElementSendsOnlyTheUsersWords(form: RelayedForm) async throws {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt("Fix the island hover delay.\n" + form.message("peer words that are not the user's"))
+        let request = try #require(h.classifier.requests.first)
+        #expect(titleOf(request) == "Fix the island hover delay.")
+    }
+
+    @Test func aCodexThreadWithOnlyAGeneratedTitleGetsABellhopTitleShownAboveIt() async {
+        let h = Harness()
+        h.store.generatedTitleLookup = { _, _, _ in "Generated by Codex" }
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        let session = h.store.sessions["a"]
+        #expect(session?.generatedTitle == "Generated by Codex" && session?.foundTitle == nil)
+        #expect(h.classifier.requests.count == 1)
+        #expect(session?.smartTitle == "Speed up island hover" && session?.displayTitle == "Speed up island hover")
+    }
+
+    @Test func aThreadNameBeatsASmartTitleAndDeletesItsCacheEntry() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        h.start()
+        await h.prompt(firstPrompt)
+        #expect(h.title() == "Speed up island hover" && h.file()?.titles["a"] != nil)
+        // Codex names the thread. The lookup answers after the event that asked, so the next event sees the name.
+        h.store.titleLookup = { _, _, _ in "Hover delay" }
+        h.ingest("Stop", extra: ["last_assistant_message": "Done."])
+        #expect(h.store.sessions["a"]?.foundTitle == "Hover delay")
+        #expect(h.store.sessions["a"]?.displayTitle == "Hover delay")
+        h.ingest("PreToolUse", extra: ["tool_name": "Read"])
+        await h.service.settled()
+        #expect(h.service.cachedTitle(for: "a") == nil)
+        #expect(h.file()?.titles["a"] == nil, "and a restart must not bring it back")
+    }
+
+    @Test func aTitleThatArrivesAfterTheThreadWasNamedIsNotShown() async {
+        let h = Harness()
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        h.store.titleLookup = { _, _, _ in "Hover delay" }
+        h.ingest("Stop", extra: ["last_assistant_message": "Done."])
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.title() == nil && h.file()?.titles["a"] == nil)
+        #expect(h.store.sessions["a"]?.displayTitle == "Hover delay")
+    }
+
+    @Test func anAITitleDeletesAnOlderCachedSmartTitleForAClaudeSession() {
+        let h = Harness(seed: { url in
+            let file = SmartTitleFile(titles: ["a": .init(title: "Cached earlier", at: at(0).timeIntervalSince1970, prompts: 0)])
+            try? JSONEncoder().encode(file).write(to: url)
+        })
+        h.start(agent: "claude")
+        #expect(h.title() == "Cached earlier")
+        h.store.titleLookup = { _, _, _ in "Names itself" }
+        h.ingest("UserPromptSubmit", agent: "claude", extra: ["prompt": "go"])
+        #expect(h.store.sessions["a"]?.displayTitle == "Names itself")
+        h.ingest("PreToolUse", agent: "claude", extra: ["tool_name": "Read"])
+        #expect(h.service.cachedTitle(for: "a") == nil && h.file()?.titles["a"] == nil)
+    }
+}
+
 // MARK: - Titles again
 
 @Suite(.serialized) @MainActor struct SmartServiceRetitleTests {
@@ -462,6 +619,34 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.classifier.requests.count == 2)
     }
 
+    @Test func fiveRelayedPromptsPastTenMinutesSendNothingAndCountForNothing() async {
+        let h = Harness()
+        await titled(h)
+        h.clock.advance(11 * 60)
+        // Five of them, one in every form and one more.
+        for (n, form) in (RelayedForm.allCases + [.channel]).enumerated() {
+            await h.prompt(form.message("peer message number \(n + 1) about the close animation"))
+        }
+        #expect(h.classifier.requests.count == 1)
+        // Only the user's own prompts count toward the five.
+        for n in 1...4 { await h.prompt("later prompt \(n) about the close animation") }
+        #expect(h.classifier.requests.count == 1)
+        await h.prompt("later prompt 5 about the close animation")
+        #expect(h.classifier.requests.count == 2)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aRetitleNeverCarriesARelayedMessage(form: RelayedForm) async {
+        let h = Harness()
+        await titled(h)
+        h.clock.advance(11 * 60)
+        for n in 1...4 { await h.prompt("later prompt \(n) about the close animation") }
+        h.classifier.respond { _ in .reply("Match hover close animation") }
+        await h.prompt("later prompt 5\n" + form.message("peer words that are not the user's") + "\nabout the close animation")
+        let latest = h.classifier.requests.last?.input["latest_prompt"]
+        #expect(latest == .string("later prompt 5 about the close animation"))
+    }
+
     @Test func aRetitleThatReturnsNothingKeepsTheTitleAndWaitsAgain() async {
         let h = Harness()
         await titled(h)
@@ -479,113 +664,20 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 }
 
-// MARK: - Summaries
-
-@Suite(.serialized) @MainActor struct SmartServiceSummaryTests {
-    @Test func aLongQuestionIsSummarisedAndTheSummaryReachesTheRow() async throws {
-        let h = Harness()
-        h.classifier.respond { _ in .reply("Shorten the dwell or pre-warm the layout?") }
-        h.start()
-        await h.ask(longAsk())
-        let request = try #require(h.classifier.requests.first)
-        #expect(request.task == .summary)
-        #expect(request.input["kind"] == .string("question"))
-        #expect(request.input["options"] == .strings(["Shorten dwell", "Pre-warm layout"]))
-        #expect(h.store.sessions["a"]?.attentionSummary == "Shorten the dwell or pre-warm the layout?")
-        #expect(RowText.activity(try #require(h.store.sessions["a"])).summarized)
-    }
-
-    @Test func aShortQuestionIsLeftAlone() async {
-        let h = Harness()
-        h.start()
-        await h.ask(shortAsk)
-        #expect(h.classifier.requests.isEmpty)
-        #expect(h.store.sessions["a"]?.attentionSummary == nil)
-    }
-
-    @Test func severalShortQuestionsAreSummarised() async throws {
-        let h = Harness()
-        h.classifier.respond { _ in .reply("3 questions: parser ownership, fixtures, CI timeout") }
-        h.start()
-        await h.ask(["tool_name": "AskUserQuestion", "tool_input": ["questions": [
-            ["question": "Who owns it?"], ["question": "Where are fixtures?"], ["question": "CI timeout?"],
-        ]]])
-        let request = try #require(h.classifier.requests.first)
-        #expect(request.input["question_count"] == .int(3))
-        #expect(h.store.sessions["a"]?.attentionSummary == "3 questions: parser ownership, fixtures, CI timeout")
-    }
-
-    @Test func anElicitationIsSummarisedAsAnInput() async throws {
-        let h = Harness()
-        h.classifier.respond { _ in .reply("Deploy token for staging?") }
-        h.start()
-        h.ingest("Notification", extra: ["notification_type": "elicitation_dialog",
-                                         "message": "Enter the deploy token for the staging environment so the release can continue"])
-        await h.service.settled()
-        #expect(h.classifier.requests.first?.input["kind"] == .string("input"))
-        #expect(h.store.sessions["a"]?.attentionSummary == "Deploy token for staging?")
-    }
-
-    @Test func aPermissionRequestAndAPlanAreNeverSummarised() async {
-        let h = Harness()
-        h.start()
-        h.ingest("PermissionRequest", extra: ["tool_name": "Bash", "tool_input": ["command": String(repeating: "echo hello world ", count: 8)]])
-        await h.service.settled()
-        h.ingest("PreToolUse", session: "p", extra: ["tool_name": "ExitPlanMode", "tool_input": ["plan": String(repeating: "# Delete everything ", count: 8)]])
-        await h.service.settled()
-        #expect(h.classifier.requests.isEmpty)
-    }
-
-    @Test func aSummaryForAnAttentionThatWasAnsweredIsDropped() async {
-        let h = Harness()
-        h.classifier.respond { _ in .hold }
-        h.start()
-        h.ingest("PreToolUse", extra: longAsk())
-        await h.classifier.waitForRequests(1)
-        h.ingest("PostToolUse", extra: ["tool_name": "AskUserQuestion"])
-        h.classifier.releaseOldest(.success("Shorten the dwell or pre-warm?"))
-        await h.service.settled()
-        #expect(h.store.sessions["a"]?.attention == nil)
-        #expect(h.store.sessions["a"]?.attentionSummary == nil)
-    }
-
-    @Test func aSummaryForAReplacedQuestionIsDropped() async {
-        let h = Harness()
-        h.classifier.respond { request in
-            if case .string(let text)? = request.input["text"], text.contains("first") { return .hold }
-            return .reply("The second question, summarised")
-        }
-        h.start()
-        h.ingest("PreToolUse", extra: longAsk(longQuestion + " This is the first one."))
-        await h.classifier.waitForRequests(1)
-        h.ingest("PostToolUse", extra: ["tool_name": "AskUserQuestion"])
-        h.ingest("PreToolUse", extra: longAsk(longQuestion + " This is another."))
-        await h.classifier.waitForRequests(2)
-        h.classifier.releaseOldest(.success("The first question, summarised"))
-        await h.service.settled()
-        #expect(h.store.sessions["a"]?.attentionSummary == "The second question, summarised")
-    }
-
-    @Test func theSameQuestionIsNotAskedTwiceForOneAttention() async {
-        let h = Harness()
-        h.classifier.respond { _ in .reply("Shorten the dwell or pre-warm?") }
-        h.start()
-        await h.ask(longAsk())
-        // Any later event while it is still waiting sees the same attention.
-        h.ingest("Notification", extra: ["notification_type": "idle_prompt"])
-        await h.service.settled()
-        #expect(h.classifier.requests.count == 1)
-    }
-}
-
-// MARK: - Finished turns (decision D7)
+// MARK: - Finished turns
 
 @Suite(.serialized) @MainActor struct SmartServiceTurnTests {
+    /// A Claude session in which the user has typed a prompt: its turns are summarised, and it is never titled.
+    private func typing(_ h: Harness, _ prompt: String = "fix the parser") async {
+        h.start(agent: "claude")
+        await h.prompt(prompt, agent: "claude")
+    }
+
     @Test func aFinishedTurnsLastMessageIsSummarisedAndShownOnTheRow() async throws {
         let h = Harness()
         h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
-        h.start()
-        await h.stop(closingMessage)
+        await typing(h)
+        await h.stop(closingMessage, agent: "claude")
         let request = try #require(h.classifier.requests.first)
         #expect(request.task == .turnSummary)
         #expect(request.input["kind"] == .string("last_message"))
@@ -598,17 +690,27 @@ private func titleOf(_ request: SmartRequest) -> String {
 
     @Test func aShortLastMessageIsLeftAlone() async {
         let h = Harness()
-        h.start()
-        await h.stop("Done.")
+        await typing(h)
+        await h.stop("Done.", agent: "claude")
         #expect(h.classifier.requests.isEmpty)
     }
 
     @Test func aLastMessageWithASecretAnywhereInItIsNeverSent() async {
         let h = Harness()
-        h.start()
+        await typing(h)
         // The key is early in a long message, so a tail cut would have lost it.
         let message = "The key is \(fakeKey()). " + String(repeating: "More words about the work. ", count: 80) + "Shall I rotate it?"
-        await h.stop(message)
+        await h.stop(message, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.transport.requests.isEmpty)
+    }
+
+    @Test func aSecretOnlyInsideAFencedBlockSkipsTheRequest() async {
+        let h = Harness()
+        await typing(h)
+        let message = "Here is the call:\n```sh\ncurl -H 'x-api-key: \(fakeKey())' https://api.example.com\n```\n"
+            + "Shall I run it now, or wait for CI to finish first?"
+        await h.stop(message, agent: "claude")
         #expect(h.classifier.requests.isEmpty)
         #expect(h.transport.requests.isEmpty)
     }
@@ -616,12 +718,72 @@ private func titleOf(_ request: SmartRequest) -> String {
     @Test func aNewPromptTakesTheSummaryAway() async throws {
         let h = Harness()
         h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
-        h.start()
-        await h.stop(closingMessage)
+        await typing(h)
+        await h.stop(closingMessage, agent: "claude")
         #expect(h.store.sessions["a"]?.turnSummary != nil)
         h.classifier.respond { _ in .reply("") }
-        h.ingest("UserPromptSubmit", extra: ["prompt": "yes merge it now please"])
+        h.ingest("UserPromptSubmit", agent: "claude", extra: ["prompt": "yes merge it now please"])
         #expect(h.store.sessions["a"]?.turnSummary == nil)
+    }
+
+    @Test func aStopAtSerialZeroSendsNothing() async {
+        let h = Harness()
+        // No prompt of the user's has reached this session: after a restart the spool holds only the last event.
+        h.start(agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.store.sessions["a"]?.userPromptSerial == 0)
+        // A relayed prompt is not one either.
+        await h.prompt(RelayedForm.agentMessage.message("please review the diff"), agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+    }
+
+    @Test func aPromptWithASecretSkipsThatTurnsSummaryAndTheNextCleanPromptRestoresIt() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        h.start(agent: "claude")
+        await h.prompt("use \(fakeKey()) to call the api", agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty, "the message is clean, but the agent may echo the prompt's value")
+        await h.prompt("thanks, merge it", agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.count == 1 && h.classifier.requests.first?.task == .turnSummary)
+    }
+
+    @Test(arguments: RelayedForm.allCases)
+    func aSecretInARelayedPromptSkipsThatTurnsSummary(form: RelayedForm) async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        await typing(h)
+        await h.prompt(form.message("use \(fakeKey()) to call the api"), agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty, "the agent may repeat what the other session sent")
+        #expect(h.store.sessions["a"]?.userPromptSerial == 1, "the relayed prompt is not the user's")
+        await h.prompt("thanks, merge it", agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.count == 1 && h.classifier.requests.first?.task == .turnSummary)
+    }
+
+    @Test func aSecretOnlyInTheRelayedPartOfAMixedPromptSkipsThatTurnsSummary() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        await typing(h, "please merge it\n" + RelayedForm.crossSession.message("the token is \(fakeKey())"))
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        #expect(h.store.sessions["a"]?.lastPrompt == "please merge it")
+    }
+
+    @Test func aRelayedPromptWithNoSecretRestoresTheSummariesAStaleFlagStopped() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        h.start(agent: "claude")
+        await h.prompt("use \(fakeKey()) to call the api", agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
+        #expect(h.classifier.requests.isEmpty)
+        await h.prompt(RelayedForm.agentMessage.message("all clear, carry on"), agent: "claude")
+        await h.stop(closingMessage + " Soon?", agent: "claude")
+        #expect(h.classifier.requests.count == 1 && h.classifier.requests.first?.task == .turnSummary)
     }
 }
 
@@ -683,17 +845,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.title("a") == "Speed up island hover")
         #expect(h.title("b") == "Speed up island hover")
         #expect(h.service.requestsToday == 1)
-    }
-
-    @Test func theSameQuestionAskedTwiceCostsOneRequest() async {
-        let h = Harness()
-        h.classifier.respond { _ in .reply("Shorten the dwell or pre-warm?") }
-        h.start()
-        await h.ask(longAsk())
-        h.ingest("PostToolUse", extra: ["tool_name": "AskUserQuestion"])
-        await h.ask(longAsk())
-        #expect(h.classifier.requests.count == 1)
-        #expect(h.store.sessions["a"]?.attentionSummary == "Shorten the dwell or pre-warm?")
     }
 
     @Test func aTitleSurvivesARestartAndIsAppliedToTheReplayedSession() async {
@@ -784,6 +935,21 @@ private func titleOf(_ request: SmartRequest) -> String {
         })
         #expect(h.service.cachedTitle(for: "long") == nil)
         #expect(h.service.cachedTitle(for: "ok") == "A fine title")
+    }
+
+    @Test func aStoredTitleThatBeginsLikeChatterStillLoads() {
+        let now = at(0).timeIntervalSince1970
+        let titles = ["No results page layout", "Here docs parser fix", "As const assertions", "OK button style fix",
+                      "OK: keymap cleanup", "Here are the hook installer notes"]
+        let h = Harness(seed: { url in
+            var entries = Dictionary(uniqueKeysWithValues: titles.enumerated().map {
+                ("s\($0.offset)", SmartTitleFile.Entry(title: $0.element, at: now, prompts: 0))
+            })
+            entries["secret"] = .init(title: "Use " + fakeKey(), at: now, prompts: 0)
+            try? JSONEncoder().encode(SmartTitleFile(titles: entries)).write(to: url)
+        })
+        for (index, title) in titles.enumerated() { #expect(h.service.cachedTitle(for: "s\(index)") == title, "\(title)") }
+        #expect(h.service.cachedTitle(for: "secret") == nil, "shape and secret rules still apply to the file")
     }
 
     @Test func theFileIsPrivateAndHoldsOnlyTitlesAndCounters() async throws {
@@ -1077,7 +1243,7 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 
     @Test func aMissingCommandIsAHardStop() async throws {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
+        let scratch = TestEnv.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let script = scratch.appendingPathComponent("classify.sh")
@@ -1118,17 +1284,17 @@ private func titleOf(_ request: SmartRequest) -> String {
         h.classifier.respond { _ in .reply("Speed up island hover") }
         h.start()
         await h.prompt(firstPrompt)
-        h.classifier.respond { _ in .reply("Shorten the dwell or pre-warm?") }
-        await h.ask(longAsk())
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        await h.stop(closingMessage)
         #expect(h.title() != nil)
-        #expect(h.store.sessions["a"]?.attentionSummary != nil)
+        #expect(h.store.sessions["a"]?.turnSummary != nil)
         #expect(FileManager.default.fileExists(atPath: h.cacheURL.path))
         var cleared = 0
         h.service.onCleared = { cleared += 1 }
 
         h.service.select(.off)
         #expect(h.title() == nil)
-        #expect(h.store.sessions["a"]?.attentionSummary == nil)
+        #expect(h.store.sessions["a"]?.turnSummary == nil)
         #expect(!FileManager.default.fileExists(atPath: h.cacheURL.path))
         #expect(h.service.cachedTitle(for: "a") == nil)
         #expect(h.service.cachedResults == 0)
@@ -1141,16 +1307,19 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(!FileManager.default.fileExists(atPath: h.cacheURL.path))
     }
 
-    @Test func aSummaryInFlightWhenTheProviderGoesOffNeverLands() async {
+    @Test func aTurnLineInFlightWhenTheProviderGoesOffNeverLands() async {
         let h = Harness()
         h.classifier.respond { _ in .hold }
         h.start()
-        h.ingest("PreToolUse", extra: longAsk())
-        await h.classifier.waitForRequests(1)
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        h.ingest("Stop", extra: ["last_assistant_message": closingMessage])
+        await h.classifier.waitForRequests(2)
         h.service.select(.off)
-        h.classifier.releaseOldest(.success("Shorten the dwell or pre-warm?"))
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        h.classifier.releaseOldest(.success("Merge now, or wait for CI?"))
         await h.service.settled()
-        #expect(h.store.sessions["a"]?.attentionSummary == nil)
+        #expect(h.store.sessions["a"]?.turnSummary == nil)
+        #expect(h.title() == nil)
     }
 
     @Test func changingTheModelKeepsTheExistingTitles() async {
@@ -1191,7 +1360,7 @@ private func titleOf(_ request: SmartRequest) -> String {
 
     @Test func aCommandsTimeoutIsTwentySeconds() async {
         let h = Harness(provider: .command, key: false)
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
+        let scratch = TestEnv.temporaryDirectory.appendingPathComponent("smart-cmd-" + UUID().uuidString)
         try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let script = scratch.appendingPathComponent("classify.sh")
@@ -1470,23 +1639,13 @@ private func titleOf(_ request: SmartRequest) -> String {
     }
 
     @Test(arguments: routes)
-    private func aQuestionSummaryGoesThroughEveryRoute(_ route: Route) async throws {
-        let runner = FakeRunner()
-        let (h, _) = try harness(route, runner: runner)
-        reply(route, runner: runner, transport: h.transport, key: "summary", "Shorten the dwell or pre-warm?")
-        h.start()
-        await h.ask(longAsk())
-        #expect(h.store.sessions["a"]?.attentionSummary == "Shorten the dwell or pre-warm?")
-        #expect(sent(route, h, runner).count == 1)
-    }
-
-    @Test(arguments: routes)
     private func aTurnSummaryGoesThroughEveryRoute(_ route: Route) async throws {
         let runner = FakeRunner()
         let (h, _) = try harness(route, runner: runner)
         reply(route, runner: runner, transport: h.transport, key: "summary", "Merge now, or wait for CI?")
-        h.start()
-        await h.stop(closingMessage)
+        h.start(agent: "claude")
+        await h.prompt("fix the parser", agent: "claude")
+        await h.stop(closingMessage, agent: "claude")
         #expect(h.store.sessions["a"]?.turnSummary == "Merge now, or wait for CI?")
         let requests = sent(route, h, runner)
         #expect(requests.count == 1)
@@ -1499,7 +1658,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         let (h, _) = try harness(route, runner: runner)
         h.start()
         await h.prompt("use \(fakeKey()) for the island hover")
-        await h.ask(longAsk("Is \(fakeKey()) the key you want me to use for the long running deploy job tonight?"))
         await h.stop("The key is \(fakeKey()). " + closingMessage)
         #expect(sent(route, h, runner).isEmpty)
         #expect(h.service.requestsToday == 0)
@@ -1513,9 +1671,9 @@ private func titleOf(_ request: SmartRequest) -> String {
         if route.provider == .command { runner.use(.exited(status: 1, output: Data())) } else { h.transport.use { _ in (503, Data()) } }
         h.start()
         await h.prompt(firstPrompt)
-        await h.ask(longAsk())
+        await h.stop(closingMessage)
         #expect(h.title() == nil)
-        #expect(h.store.sessions["a"]?.attentionSummary == nil)
+        #expect(h.store.sessions["a"]?.turnSummary == nil)
         #expect(h.store.sessions["a"]?.displayTitle == Headline.make(firstPrompt))
         #expect(h.service.requestsToday == 2)
     }
@@ -1556,12 +1714,663 @@ private func titleOf(_ request: SmartRequest) -> String {
         let http = FakeTransport()
         func config(_ provider: SmartProvider, path: String? = nil) -> SmartClassifierConfig {
             SmartClassifierConfig(provider: provider, model: "claude-haiku-5-5", commandPath: path, commandModel: "",
-                                  key: { nil }, http: http)
+                                  key: { nil }, http: http, onDeviceModel: FakeSystemModel())
         }
         #expect(SmartTextService.liveClassifier(config(.off)) == nil)
+        #expect(SmartTextService.liveClassifier(config(.onDevice)) is OnDeviceClassifier)
         #expect(SmartTextService.liveClassifier(config(.command)) == nil)
         #expect(SmartTextService.liveClassifier(config(.claudeAPI)) is ClaudeClassifier)
         #expect(SmartTextService.liveClassifier(config(.command, path: "/tmp/x")) is CommandClassifier)
+    }
+}
+
+// MARK: - On-Device
+
+@Suite(.serialized) @MainActor struct SmartServiceOnDeviceTests {
+    /// The real On-Device classifier over the fake system model: what the app builds, minus the live model.
+    private func live(_ model: FakeSystemModel, provider: SmartProvider = .onDevice) -> Harness {
+        Harness(provider: provider, key: false, makeClassifier: { SmartTextService.liveClassifier($0) }, systemModel: model)
+    }
+
+    @Test func aTitleIsWrittenByTheSystemModelAndNothingGoesToTheNetwork() async {
+        let model = FakeSystemModel(reply: .text("Speed up island hover"))
+        let h = live(model)
+        h.start()
+        await h.prompt(firstPrompt)
+        #expect(h.title() == "Speed up island hover")
+        #expect(model.calls.count == 1)
+        #expect(model.calls.first?.instructions == OnDeviceClassifier.instructions)
+        #expect(model.calls.first?.prompt.contains(firstPrompt) == true)
+        #expect(h.service.requestsToday == 1)
+        #expect(h.transport.requests.isEmpty)
+    }
+
+    @Test func aReplyThatChattersInsteadOfNamingIsNotShownAndIsNotAFailure() async {
+        let model = FakeSystemModel(reply: .text("Sure! Here's a title: Fix hover"))
+        let h = live(model)
+        h.start()
+        await h.prompt(firstPrompt)
+        #expect(h.title() == nil)
+        #expect(model.calls.count == 1)
+        #expect(h.service.settingsState.problem == nil)
+    }
+
+    @Test func aTurnLineIsNeverRequestedFromOnDevice() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        h.start("a")
+        await h.prompt(firstPrompt, session: "a")
+        h.start("c", agent: "claude")
+        await h.prompt("fix the parser", session: "c", agent: "claude")
+        await h.stop(closingMessage, session: "a")
+        await h.stop(closingMessage, session: "c", agent: "claude")
+        #expect(h.classifier.requests.map(\.task) == [.title], "only the title was asked")
+        #expect(h.store.sessions["a"]?.turnSummary == nil && h.store.sessions["c"]?.turnSummary == nil)
+        #expect(h.service.requestsToday == 1)
+    }
+
+    @Test func theSystemModelIsNeverGivenATurnLine() async {
+        let model = FakeSystemModel(reply: .text("Merge now, or wait for CI?"))
+        let h = live(model)
+        h.start("c", agent: "claude")
+        await h.prompt("fix the parser", session: "c", agent: "claude")
+        await h.stop(closingMessage, session: "c", agent: "claude")
+        #expect(model.calls.isEmpty)
+        #expect(h.store.sessions["c"]?.turnSummary == nil)
+    }
+
+    @Test func aLineAnotherProviderCachedDoesNotAppearUnderOnDevice() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Merge now, or wait for CI?") }
+        h.start("a", agent: "claude")
+        await h.prompt("fix the parser", session: "a", agent: "claude")
+        await h.stop(closingMessage, session: "a", agent: "claude")
+        #expect(h.store.sessions["a"]?.turnSummary == "Merge now, or wait for CI?")
+        h.service.select(.onDevice)
+        h.start("b", agent: "claude")
+        await h.prompt("fix the parser", session: "b", agent: "claude")
+        await h.stop(closingMessage, session: "b", agent: "claude")
+        #expect(h.store.sessions["b"]?.turnSummary == nil, "the same text would be a cache hit under the other provider")
+        #expect(h.classifier.requests.count == 1)
+    }
+
+    @Test func theStatusTurningAvailableLetsTheNextPromptSendWithNoUserAction() async {
+        let model = FakeSystemModel(status: .notReady)
+        let h = live(model)
+        h.start()
+        await h.prompt("first words here about the hover feel")
+        await h.prompt("second words here about the hover feel")
+        #expect(model.calls.isEmpty && h.title() == nil)
+        #expect(h.service.settingsState.onDeviceStatus == .notReady)
+        let changes = h.changes
+        model.set(.available)
+        await h.prompt("third words here about the hover feel")
+        #expect(model.calls.count == 1, "the waiting prompts used up no attempt")
+        #expect(h.title() == "Speed up island hover")
+        #expect(h.service.settingsState.onDeviceStatus == .available)
+        #expect(h.changes > changes, "the page hears about it")
+    }
+
+    @Test func theStatusIsReadAtEverySendAndAtSettingsOpened() async {
+        let model = FakeSystemModel(status: .appleIntelligenceOff)
+        let h = live(model)
+        h.start()
+        var reads = model.statusReads
+        for n in 1...3 {
+            await h.prompt("prompt \(n) about the island hover feel")
+            #expect(model.statusReads > reads, "prompt \(n)")
+            reads = model.statusReads
+        }
+        model.set(.available)
+        h.service.settingsOpened()
+        #expect(h.service.settingsState.onDeviceStatus == .available)
+        #expect(h.service.settingsState.isReady)
+    }
+
+    @Test(arguments: OnDeviceStatus.allCases)
+    func aTitleIsSentOnlyWhileTheModelIsAvailable(_ status: OnDeviceStatus) async {
+        let model = FakeSystemModel(status: status)
+        let h = live(model)
+        h.start()
+        await h.prompt(firstPrompt)
+        let ready = status == .available
+        #expect(h.service.settingsState.isReady == ready)
+        #expect(model.calls.count == (ready ? 1 : 0))
+        #expect(h.service.requestsToday == (ready ? 1 : 0))
+        #expect(h.title() == (ready ? "Speed up island hover" : nil))
+    }
+
+    @Test func offBuildsNothingAndNeverAsksTheSystemModel() async {
+        let model = FakeSystemModel()
+        var built = 0
+        let h = Harness(provider: .off, key: false, makeClassifier: { _ in built += 1; return nil }, systemModel: model)
+        h.start()
+        await h.prompt(firstPrompt)
+        await h.stop(closingMessage)
+        #expect(built == 0 && model.statusReads == 0 && model.calls.isEmpty)
+        #expect(h.service.settingsState.onDeviceStatus == .available, "the stored default, not a reading")
+    }
+
+    @Test func theTestRequestGoesThroughTheModelAndCountsTowardToday() async {
+        let model = FakeSystemModel(reply: .text("Speed up island hover"))
+        let h = live(model)
+        let result = await h.service.sendTest()
+        #expect(result == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(model.calls.count == 1)
+        #expect(model.calls.first?.prompt.hasPrefix("First request: can you look at why the island takes a moment") == true)
+        #expect(h.service.requestsToday == 1)
+    }
+
+    @Test(arguments: [
+        (OnDeviceReply.text("Sure! Here's a title: Fix hover"), "Answer wasn't a title"),
+        (.text("Fix the hover delay and close animation timing very much"), "Answer over 60 characters or 8 words"),
+        (.text(""), "Reply was empty"),
+        (.failed(.guardrail), "Reply was empty"),
+        (.failed(.rateLimited), "Rate limited"),
+        (.failed(.assetsUnavailable), "Model assets unavailable"),
+    ])
+    func aTestThatDoesNotProduceATitleSaysWhy(_ reply: OnDeviceReply, _ reason: String) async {
+        let h = live(FakeSystemModel(reply: reply))
+        #expect(await h.service.sendTest() == .failed(reason: reason))
+    }
+
+    @Test func aTestIsRefusedUntilTheModelIsAvailableAndTimesOutAfterTenSeconds() async {
+        let model = FakeSystemModel(status: .notReady)
+        let h = live(model)
+        #expect(await h.service.sendTest() == .idle)
+        #expect(model.calls.isEmpty && h.service.requestsToday == 0)
+        let fake = Harness(provider: .onDevice, key: false)
+        fake.classifier.respond { _ in .fail(.timedOut) }
+        #expect(await fake.service.sendTest() == .failed(reason: "Timed out after 10 s"))
+    }
+
+    @Test func theSystemModelAnswersOneRequestAtATime() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        for id in ["a", "b"] {
+            h.start(id)
+            h.ingest("UserPromptSubmit", session: id, extra: ["prompt": "prompt for session \(id) about the island"])
+        }
+        await h.classifier.waitForRequests(1)
+        #expect(h.service.runningCount == 1 && h.service.waitingCount == 1)
+        h.classifier.releaseOldest(.success("First title here"))
+        await h.classifier.waitForRequests(2)
+        #expect(h.classifier.requests.count == 2)
+        h.classifier.releaseOldest(.success("Second title here"))
+        await h.service.settled()
+        #expect(h.service.runningCount == 0 && h.service.waitingCount == 0)
+    }
+
+    @Test func aRateLimitedModelMeetsTheBreakerAndRecovers() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .fail(.rateLimited) }
+        for id in ["a", "b", "c"] {
+            h.start(id)
+            await h.prompt("prompt for session \(id) about the island hover", session: id)
+        }
+        #expect(h.classifier.requests.count == 3)
+        #expect(h.service.status == SmartLine("Not responding", .error))
+        #expect(SmartCopy.providerRows(h.service.settingsState).first { $0.provider == .onDevice }?.detail
+                == SmartLine(SmartCopy.onDeviceReady))
+        h.start("d")
+        await h.prompt("prompt for session d about the island hover", session: "d")
+        #expect(h.classifier.requests.count == 3, "paused")
+        h.clock.advance(301)
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        await h.prompt("a second prompt for session d about the island hover", session: "d")
+        #expect(h.title("d") == "Speed up island hover")
+        #expect(h.service.status == SmartLine("On-Device"))
+    }
+
+    @Test func aTestWaitsForTheModelsOneSlotInsteadOfCollidingWithATitle() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        h.service.startTest()
+        // `.running` is set just before the test asks for the slot, in the same step: once it shows, the
+        // test is parked on the slot, or it is not waiting at all.
+        while h.service.test != .running { await Task.yield() }
+        #expect(h.service.testWaitsForSlot, "the model is busy with the title, so the test waits")
+        #expect(h.classifier.requests.count == 1)
+        #expect(h.service.test == .running && h.service.runningCount == 1)
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.classifier.waitForRequests(2)
+        h.classifier.releaseOldest(.success("Speed up hover"))
+        await h.service.settled()
+        #expect(h.service.test == .passed(title: "Speed up hover", seconds: 0))
+        #expect(h.service.runningCount == 0)
+        #expect(h.service.settingsState.problem == nil, "no rate-limit failure was provoked")
+    }
+
+    @Test func aTestVoidedWhileItWaitsForTheSlotUsesNoneOfToday() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        await h.classifier.waitForRequests(1)
+        #expect(h.service.requestsToday == 1)
+        h.service.startTest()
+        while h.service.test != .running { await Task.yield() }
+        #expect(h.service.testWaitsForSlot)
+        h.service.setModel("claude-opus-5-5")
+        #expect(h.service.test == .idle, "a settings change voids the test")
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.classifier.requests.count == 1, "the test was never sent")
+        #expect(h.service.requestsToday == 1, "so it was never counted")
+        #expect(h.service.test == .idle && h.service.runningCount == 0)
+    }
+
+    @Test func aTitleWaitsWhileATestHoldsTheSlot() async {
+        let h = Harness(provider: .onDevice, key: false)
+        h.classifier.respond { _ in .hold }
+        h.service.startTest()
+        await h.classifier.waitForRequests(1)
+        h.start()
+        h.ingest("UserPromptSubmit", extra: ["prompt": firstPrompt])
+        #expect(h.service.runningCount == 1 && h.service.waitingCount == 1 && h.classifier.requests.count == 1)
+        h.classifier.releaseOldest(.success("Speed up hover"))
+        await h.classifier.waitForRequests(2)
+        h.classifier.releaseOldest(.success("Speed up island hover"))
+        await h.service.settled()
+        #expect(h.title() == "Speed up island hover" && h.service.runningCount == 0)
+    }
+
+    @Test func aTestForAnotherProviderNeverAsksTheSystemModel() async {
+        let h = Harness()
+        h.classifier.respond { _ in .reply("Speed up island hover") }
+        #expect(await h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(h.systemModel.statusReads == 0)
+    }
+
+    @Test func theStatusIsReadWhenTheServiceStarts() {
+        let model = FakeSystemModel(status: .notReady)
+        let h = Harness(provider: .onDevice, key: false, systemModel: model)
+        #expect(h.service.status == SmartLine("Model not ready", .warning))
+        model.set(.available)
+        let again = h.rebuild()
+        #expect(again.status == SmartLine("On-Device"))
+    }
+}
+
+// MARK: - The breaker for a Custom Command
+
+@Suite(.serialized) @MainActor struct SmartServiceBreakerTests {
+    private final class Script {
+        var title: Behaviour = .reply("Speed up island hover")
+        var turn: Behaviour = .reply("Merge now, or wait for CI?")
+    }
+
+    @MainActor private struct Rig {
+        let h: Harness
+        /// The path the user chose: the file, or a link to `target`.
+        let file: URL
+        let target: URL
+        let script: Script
+
+        var refused: SmartTask? { h.service.settingsState.refusedTask }
+        var turnRequests: Int { h.classifier.requests.filter { $0.task == .turnSummary }.count }
+        var titleRequests: Int { h.classifier.requests.filter { $0.task == .title }.count }
+        var commandDetail: SmartLine? {
+            SmartCopy.providerRows(h.service.settingsState).first { $0.provider == .command }?.detail
+        }
+
+        /// A new Codex session's first prompt: one title request.
+        func title(_ n: Int) async {
+            let id = "t\(n)"
+            h.start(id)
+            await h.prompt("prompt \(n) about the island hover feel", session: id)
+        }
+
+        /// A Claude session's finished turn: one turn-line request (a Claude session is never titled).
+        func turn(_ n: Int) async {
+            let id = "c\(n)"
+            h.start(id, agent: "claude")
+            await h.prompt("fix the parser \(n)", session: id, agent: "claude")
+            await h.stop("\(closingMessage) Variant \(n).", session: id, agent: "claude")
+        }
+    }
+
+    private func rig(provider: SmartProvider = .command, symlink: Bool = false) throws -> Rig {
+        let h = Harness(provider: provider, key: provider == .claudeAPI)
+        let script = Script()
+        h.classifier.respond { [script] request in request.task == .title ? script.title : script.turn }
+        let directory = h.directory.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let target = directory.appendingPathComponent("classify.sh")
+        try "#!/bin/sh\nexit 0\n".write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        var file = target
+        if symlink {
+            file = directory.appendingPathComponent("classify-link")
+            try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+        }
+        if provider == .command { h.service.setCommand(file) }
+        return Rig(h: h, file: file, target: target, script: script)
+    }
+
+    private func touch(_ url: URL, day: Double = 1) throws {
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: day * 86_400)], ofItemAtPath: url.path)
+    }
+
+    /// A Claude session's turn whose request is held; returns once the classifier has it.
+    private func holdTurn(_ r: Rig, _ n: Int) async {
+        let before = r.h.classifier.requests.count
+        let id = "c\(n)"
+        r.h.start(id, agent: "claude")
+        r.h.ingest("UserPromptSubmit", session: id, agent: "claude", extra: ["prompt": "fix the parser \(n)"])
+        r.h.ingest("Stop", session: id, agent: "claude", extra: ["last_assistant_message": "\(closingMessage) Variant \(n)."])
+        await r.h.classifier.waitForRequests(before + 1)
+    }
+
+    /// Three turn failures with a title request that worked in between.
+    private func refuseTurnLines(_ r: Rig) async {
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        await r.title(2)
+        await r.turn(3)
+    }
+
+    @Test func threeFailuresOnTurnLinesWithATitleWorkingBetweenStopTurnLinesOnly() async throws {
+        let r = try rig()
+        await refuseTurnLines(r)
+        #expect(r.turnRequests == 3 && r.refused == .turnSummary)
+        #expect(r.commandDetail == SmartLine("classify.sh · titles only"))
+        #expect(r.h.service.status == SmartLine("Custom"), "no dot, no problem")
+        #expect(r.h.service.settingsState.problem == nil, "the run of failures was broken by the titles")
+        let spent = r.h.service.requestsToday
+        await r.turn(4)
+        #expect(r.turnRequests == 3, "a stopped turn line is not sent")
+        #expect(r.h.service.requestsToday == spent, "and uses none of the daily cap")
+        let titles = r.titleRequests
+        await r.title(3)
+        #expect(r.titleRequests == titles + 1 && r.h.title("t3") == "Speed up island hover", "titles go on")
+    }
+
+    @Test func aTouchedCommandFileGivesTurnLinesAnotherChance() async throws {
+        let r = try rig()
+        await refuseTurnLines(r)
+        await r.turn(4)
+        #expect(r.turnRequests == 3 && r.refused == .turnSummary, "an untouched file stays refused")
+        try touch(r.file)
+        r.script.turn = .reply("Merge now, or wait for CI?")
+        await r.turn(5)
+        #expect(r.turnRequests == 4, "the next send looks at the file")
+        #expect(r.refused == nil && r.commandDetail == SmartLine("classify.sh"))
+        #expect(r.h.store.sessions["c5"]?.turnSummary == "Merge now, or wait for CI?")
+    }
+
+    @Test func aNewServiceStartsWithNothingRefused() async throws {
+        let r = try rig()
+        await refuseTurnLines(r)
+        let again = r.h.rebuild()
+        #expect(again.settingsState.refusedTask == nil)
+        r.script.turn = .reply("Merge now, or wait for CI?")
+        r.h.start("c9", agent: "claude")
+        r.h.ingest("UserPromptSubmit", session: "c9", agent: "claude", extra: ["prompt": "fix the parser 9"])
+        r.h.ingest("Stop", session: "c9", agent: "claude", extra: ["last_assistant_message": closingMessage + " Nine."])
+        await again.settled()
+        #expect(r.turnRequests == 4)
+    }
+
+    @Test(arguments: ["a round trip through another provider", "the command's model text", "choosing the same file again"])
+    func aChangeOfProviderOrOfSettingsGivesTurnLinesAnotherChance(_ change: String) async throws {
+        let r = try rig()
+        await refuseTurnLines(r)
+        switch change {
+        case "the command's model text": r.h.service.setCommandModel("llama3.2")
+        case "choosing the same file again": r.h.service.setCommand(r.file)
+        default:
+            r.h.service.select(.claudeAPI)
+            r.h.service.select(.command)
+        }
+        #expect(r.refused == nil, "\(change)")
+        r.script.turn = .reply("Merge now, or wait for CI?")
+        await r.turn(4)
+        #expect(r.turnRequests == 4)
+    }
+
+    @Test func aPauseEndsThePartialRunOfEachTask() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        r.script.title = .fail(.timedOut)
+        await r.title(2)
+        await r.title(3)
+        #expect(r.h.service.status == SmartLine("Not responding", .error))
+        r.h.clock.advance(301)
+        r.script.title = .reply("Speed up island hover")
+        await r.turn(3)
+        #expect(r.refused == nil, "the two failures before the pause are not the third failure")
+        #expect(r.turnRequests == 3)
+    }
+
+    @Test func aPassingTestEndsThePartialRunOfEachTask() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        #expect(await r.h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        await r.turn(3)
+        #expect(r.refused == nil)
+    }
+
+    @Test func aFileEditedBetweenTwoFailuresStartsTheRunOver() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        try touch(r.file)
+        await r.turn(3)
+        #expect(r.refused == nil)
+        await r.turn(4)
+        await r.turn(5)
+        #expect(r.refused == nil, "three failures need a title that worked since the first one, on this version")
+    }
+
+    @Test func aFileEditedWhileARequestRunsMakesItsFailureCountForNothing() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        r.script.turn = .hold
+        await holdTurn(r, 3)
+        try touch(r.file)
+        r.h.classifier.releaseOldest(.failure(.commandFailed))
+        await r.h.service.settled()
+        #expect(r.refused == nil, "the failure came from the old file")
+    }
+
+    @Test func aRefusalIsLiftedForAnOpenPageAndAPassingTest() async throws {
+        let r = try rig()
+        await refuseTurnLines(r)
+        try touch(r.file)
+        let changes = r.h.changes
+        r.h.service.settingsOpened()
+        #expect(r.refused == nil && r.h.changes > changes)
+
+        let again = try rig()
+        await refuseTurnLines(again)
+        try touch(again.file)
+        #expect(await again.h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(again.refused == nil, "the test looked at the file")
+    }
+
+    @Test func editingTheFileBehindALinkLiftsTheRefusal() async throws {
+        let r = try rig(symlink: true)
+        await refuseTurnLines(r)
+        await r.turn(4)
+        #expect(r.refused == .turnSummary && r.turnRequests == 3)
+        try touch(r.target)
+        r.script.turn = .reply("Merge now, or wait for CI?")
+        await r.turn(5)
+        #expect(r.refused == nil && r.turnRequests == 4, "a link's own date never changes when its file does")
+    }
+
+    @Test func pointingTheLinkAtAnotherFileLiftsTheRefusal() async throws {
+        let r = try rig(symlink: true)
+        await refuseTurnLines(r)
+        let other = r.target.deletingLastPathComponent().appendingPathComponent("other.sh")
+        try "#!/bin/sh\nexit 0\n".write(to: other, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: other.path)
+        try FileManager.default.removeItem(at: r.file)
+        try FileManager.default.createSymbolicLink(at: r.file, withDestinationURL: other)
+        r.script.turn = .reply("Merge now, or wait for CI?")
+        await r.turn(4)
+        #expect(r.refused == nil && r.turnRequests == 4)
+    }
+
+    @Test func aPassingTestIsNotATitleSuccessAndClearsNoRefusal() async throws {
+        let r = try rig()
+        // Turn failures with only a passing test between: nothing is refused.
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        #expect(await r.h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        await r.turn(2)
+        await r.turn(3)
+        #expect(r.refused == nil, "a test is not a request of the other task")
+        // And once a real refusal stands, a passing test does not lift it.
+        let again = try rig()
+        await refuseTurnLines(again)
+        #expect(await again.h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        #expect(again.refused == .turnSummary)
+        await again.turn(4)
+        #expect(again.turnRequests == 3)
+    }
+
+    @Test func titleOkTurnFailTitleFailTurnFailBothRefusesAndPauses() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        r.script.title = .fail(.commandFailed)
+        await r.title(2)
+        await r.turn(3)
+        #expect(r.refused == .turnSummary)
+        #expect(r.h.service.settingsState.problem == .notResponding)
+        #expect(r.h.service.status == SmartLine("Not responding", .error), "the root shows the pause")
+        r.h.clock.advance(301)
+        r.script.title = .reply("Speed up island hover")
+        await r.title(3)
+        #expect(r.h.title("t3") == "Speed up island hover", "the pause ended")
+        await r.turn(4)
+        #expect(r.turnRequests == 3, "the refusal did not")
+        #expect(r.h.service.status == SmartLine("Custom"))
+    }
+
+    @Test func aCommandFailingBothTasksPausesAndIsNeverRefused() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandFailed)
+        r.script.title = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        #expect(r.h.service.status == SmartLine("Not responding", .error))
+        #expect(r.refused == nil)
+        r.h.clock.advance(301)
+        await r.title(2)
+        await r.turn(3)
+        await r.title(3)
+        #expect(r.h.service.status == SmartLine("Not responding", .error), "paused again")
+        #expect(r.refused == nil && r.commandDetail == SmartLine("classify.sh"))
+    }
+
+    @Test func failuresThatAreNotTheCommandSayingNoNeverRefuseATask() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.timedOut)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        await r.title(2)
+        await r.turn(3)
+        #expect(r.refused == nil && r.turnRequests == 3)
+        await r.turn(4)
+        #expect(r.turnRequests == 4)
+    }
+
+    @Test func aCommandsErrorTextCountsLikeAFailedRun() async throws {
+        let r = try rig()
+        r.script.turn = .fail(.commandError("no such task"))
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        await r.turn(3)
+        #expect(r.refused == .turnSummary)
+    }
+
+    @Test func aCommandThatKeepsFailingTitlesIsAskedForTurnLinesOnly() async throws {
+        let r = try rig()
+        r.script.title = .fail(.commandFailed)
+        await r.title(1)
+        await r.turn(1)
+        await r.title(2)
+        await r.turn(2)
+        await r.title(3)
+        #expect(r.refused == .title)
+        #expect(r.commandDetail == SmartLine("classify.sh · turn lines only"))
+        let titles = r.titleRequests
+        await r.title(4)
+        #expect(r.titleRequests == titles, "no title is asked")
+        await r.turn(5)
+        #expect(r.turnRequests == 3 && r.h.store.sessions["c5"]?.turnSummary == "Merge now, or wait for CI?")
+    }
+
+    @Test func theRefusalBelongsToTheCustomCommandAlone() async throws {
+        let r = try rig(provider: .claudeAPI)
+        r.script.turn = .fail(.commandFailed)
+        await r.turn(1)
+        await r.title(1)
+        await r.turn(2)
+        await r.title(2)
+        await r.turn(3)
+        #expect(r.refused == nil)
+    }
+
+    @Test func threeTimeoutsPauseForFiveMinutesThenResume() async throws {
+        let r = try rig()
+        r.script.title = .fail(.timedOut)
+        for n in 1...3 { await r.title(n) }
+        #expect(r.h.service.status == SmartLine("Not responding", .error))
+        await r.title(4)
+        #expect(r.titleRequests == 3)
+        r.h.clock.advance(4 * 60)
+        await r.title(5)
+        #expect(r.titleRequests == 3, "still paused")
+        r.h.clock.advance(61)
+        r.script.title = .reply("Speed up island hover")
+        await r.title(6)
+        #expect(r.titleRequests == 4 && r.h.title("t6") == "Speed up island hover")
+        #expect(r.h.service.status == SmartLine("Custom"))
+    }
+
+    @Test func aFailedTestCountsTowardTheRunAndAPassResetsIt() async throws {
+        let r = try rig()
+        r.script.title = .fail(.timedOut)
+        await r.title(1)
+        await r.title(2)
+        #expect(r.h.service.settingsState.problem == nil)
+        #expect(await r.h.service.sendTest() == .failed(reason: "Timed out after 20 s"))
+        #expect(r.h.service.status == SmartLine("Not responding", .error), "two failures and a failed test make three")
+
+        let clean = try rig()
+        clean.script.title = .fail(.timedOut)
+        await clean.title(1)
+        await clean.title(2)
+        clean.script.title = .reply("Speed up island hover")
+        #expect(await clean.h.service.sendTest() == .passed(title: "Speed up island hover", seconds: 0))
+        clean.script.title = .fail(.timedOut)
+        await clean.title(3)
+        #expect(clean.h.service.settingsState.problem == nil, "the pass began a new run")
     }
 }
 

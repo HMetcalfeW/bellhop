@@ -11,7 +11,7 @@ import Testing
 /// A Codex checker that reads no real file and runs no real command, for rigs that open settings.
 func fakeCodexHooks() -> CodexHooks {
     CodexHooks(binary: "/x/bellhop-hook",
-               hooksURL: { FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
+               hooksURL: { TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json") },
                runner: { _, _, completion in completion(1, "") })
 }
 
@@ -381,6 +381,100 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(log.list.suffix(2) == [.openRepository, .quit])
     }
 
+    // MARK: About's Updates group
+
+    private func aboutWithUpdater(_ phase: UpdatePhase = .idle, checks: Bool = true) -> (SettingsModel, EffectLog) {
+        let log = EffectLog()
+        let model = opened(log, .release(phase, automaticChecks: checks))
+        model.perform(.openPage(.about))
+        return (model, log)
+    }
+
+    @Test func theUpdatesRowsJoinAboutOnlyWhenThereIsAnUpdater() {
+        let (withUpdater, _) = aboutWithUpdater()
+        #expect(withUpdater.keyRows == [.updatePrimary, .toggleUpdateChecks, .openReleases, .openRepository, .quit])
+        let source = opened(EffectLog())
+        source.perform(.openPage(.about))
+        #expect(source.keyRows == [.openRepository, .quit], "without an updater About lists only GitHub and Quit")
+        #expect(source.pageHeight == SettingsLayout.compact, "and keeps the short page height")
+        #expect(withUpdater.pageHeight == SettingsLayout.compact + SettingsLayout.aboutUpdates)
+        #expect(SettingsLayout.compact + SettingsLayout.aboutUpdates <= SettingsLayout.full)
+    }
+
+    @Test func aDimmedFirstRowIsNotAKeyStopAndTheOtherTwoStillAre() {
+        for phase in [UpdatePhase.checking, .downloading("0.3.1", fraction: 0.3), .downloading("0.3.1", fraction: nil),
+                      .preparing("0.3.1"), .installing("0.3.1")] {
+            let (model, _) = aboutWithUpdater(phase)
+            #expect(model.keyRows == [.toggleUpdateChecks, .openReleases, .openRepository, .quit], "\(phase)")
+        }
+        for phase in [UpdatePhase.idle, .upToDate, .available("0.3.1"), .ready("0.3.1"), .failed(.unreachable)] {
+            let (model, _) = aboutWithUpdater(phase)
+            #expect(model.keyRows.first == .updatePrimary, "\(phase)")
+        }
+    }
+
+    @Test func theFirstRowAsksTheUpdaterOnlyWhereThePhaseOffersAnAction() {
+        for phase in [UpdatePhase.idle, .upToDate, .available("0.3.1"), .ready("0.3.1"), .failed(.unreachable)] {
+            let (model, log) = aboutWithUpdater(phase)
+            model.perform(.updatePrimary)
+            #expect(log.list.last == .updatePrimary, "\(phase)")
+        }
+        for phase in [UpdatePhase.checking, .downloading("0.3.1", fraction: 0.3), .preparing("0.3.1"), .installing("0.3.1")] {
+            let (model, log) = aboutWithUpdater(phase)
+            let before = log.list
+            model.perform(.updatePrimary)
+            #expect(log.list == before, "\(phase): a dimmed row is not a target, and neither is its key")
+        }
+    }
+
+    @Test func theSwitchFlipsAndAsksForTheNewValueEachTime() {
+        let (model, log) = aboutWithUpdater(checks: true)
+        model.perform(.toggleUpdateChecks)
+        #expect(!model.systemState.updateChecksAutomatically)
+        #expect(log.list.last == .setUpdateChecks(false))
+        model.perform(.toggleUpdateChecks)
+        #expect(model.systemState.updateChecksAutomatically)
+        #expect(log.list.last == .setUpdateChecks(true))
+    }
+
+    @Test func theReleaseNotesRowAsksToOpenTheReleasesPage() {
+        let (model, log) = aboutWithUpdater()
+        model.perform(.openReleases)
+        #expect(log.list.last == .openReleases)
+    }
+
+    @Test func withNoUpdaterTheFirstTwoDoNothing() {
+        let log = EffectLog()
+        let model = opened(log)
+        model.perform(.openPage(.about))
+        let before = log.list
+        model.perform(.updatePrimary)
+        model.perform(.toggleUpdateChecks)
+        #expect(log.list == before)
+        #expect(model.systemState.updateChecksAutomatically, "the switch did not move either")
+    }
+
+    @Test func noneOfTheThreeActsOffTheAboutPage() {
+        let log = EffectLog()
+        let model = opened(log, .release(.available("0.3.1")))
+        let before = log.list
+        let three: [SettingsAction] = [.updatePrimary, .toggleUpdateChecks, .openReleases]
+        for action in three { model.perform(action) }  // the root
+        for kind in [RootRowKind.hooks, .general, .sounds] {
+            model.perform(.openPage(kind))
+            for action in three { model.perform(action) }
+            model.perform(.back)
+        }
+        #expect(log.list == before, "nothing was asked for: \(log.list)")
+        #expect(model.systemState.updateChecksAutomatically)
+    }
+
+    @Test func theUpdatesRowsAreKeyRowsAndNotListRows() {
+        for action in [SettingsAction.updatePrimary, .toggleUpdateChecks, .openReleases] {
+            #expect(action.isRow && !action.inList && !action.hasChevron, "\(action)")
+        }
+    }
+
     @Test func theRepositoryIsHttpsOnGitHubAndTheAllowListStillRefusesIt() {
         let url = AboutInfo.repositoryURL
         #expect(url.scheme == "https" && url.host == "github.com")
@@ -391,7 +485,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func theRootListsPhoneUnderSoundsAndTheHooksValueIsAStatus() {
-        let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
+        let state = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active, agy: .notInstalled)
         let model = opened(EffectLog(), state)
         let rows = SystemRows.rootRows(model.systemState)
         #expect(rows.map(\.title) == ["Sounds", "Phone", "Agents", "Hooks", "Smart Titles", "General", "About"])
@@ -409,7 +503,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.keyRows == [.openPage(.sounds), .openPage(.phone), .openPage(.agents), .openPage(.hooks),
                                   .openPage(.smart), .openPage(.general), .openPage(.about)])
         model.perform(.openPage(.hooks))
-        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex)], "no Repair, no Back")
+        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy)], "no Repair, no Back")
         model.perform(.back)
         model.perform(.openPage(.general))
         #expect(model.keyRows == [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
@@ -752,6 +846,9 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let runs = Box<[String]>([])
         let completions = Box<[(Int32, String) -> Void]>([])
         let codexRuns = Box<[[String]]>([])
+        /// Antigravity's commands, answered at once as "not installed" so Claude's own `runs` and
+        /// `completions` stay in the order these tests were written against.
+        let agyRuns = Box<[String]>([])
         let prefs = Prefs_()
         let opened = Box<[URL]>([])
         let quits = Box<Int>(0)
@@ -761,7 +858,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 
         init(codexMentionsHooks: Bool = false, codexExit: Int32 = 0, codexOutput: String = "") {
             _ = TestEnv.support
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
+            let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-menu-\(UUID().uuidString).json")
             if codexMentionsHooks { try? "{\"hooks\":\"'/x/bellhop-hook' codex\"}".write(to: file, atomically: true, encoding: .utf8) }
             let codexRuns = codexRuns
             let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { file }, runner: { _, args, completion in
@@ -769,10 +866,15 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
                 completion(codexExit, codexOutput)
             })
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []), codexHooks: codex)
+                                     history: HistoryStore(preview: []), codexHooks: codex, taskUsage: tempTaskUsage())
             controller = c
-            let (runs, completions, prefs, opened, quits) = (runs, completions, prefs, opened, quits)
+            let (runs, completions, prefs, opened, quits, agyRuns) = (runs, completions, prefs, opened, quits, agyRuns)
             c.runHooks = { command, completion in
+                if command.hasPrefix("agy-") {
+                    agyRuns.value.append(command)
+                    completion(1, "")
+                    return
+                }
                 runs.value.append(command)
                 completions.value.append(completion)
             }
@@ -824,6 +926,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.runs.value == ["status", "status"], "every time settings open")
         rig.go(.hooks)
         #expect(rig.runs.value.count == 2, "entering Hooks asks for nothing")
+        #expect(rig.agyRuns.value == ["agy-status", "agy-status"], "Antigravity is read with Claude, each time")
     }
 
     @Test func aPartialStatusReachesTheRootWithoutTheHooksPageEverOpening() {
@@ -920,7 +1023,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(rig.model.system.claude == .installed(count: 13, total: 13))
         #expect(rig.model.system.codex == .active)
         #expect(rig.model.system.claudeOutdated && rig.model.system.codexOutdated)
-        for agent in HookAgent.allCases {
+        for agent in [HookAgent.claude, .codex] {
             let row = SystemRows.hookRow(agent: agent, rig.model.systemState)
             #expect(row.status == "Update available: protects against a deleted Bellhop")
             #expect(row.level == .secondary && row.dot == nil, "quiet: no hue")
@@ -1207,7 +1310,8 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         init() {
             _ = TestEnv.support
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                     taskUsage: tempTaskUsage())
             controller = c
             let pointer = pointer, closes = closes
             c.pointerLocation = { pointer.location }
@@ -1543,7 +1647,12 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             return true
         }
         icons.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
-        icons.resolveNow(agent: "codex", lookup: .init(app: { _ in nil }, extensionIcon: { _ in nil }))
+        // A cache miss would look the app up on this Mac, so every other row is resolved against a
+        // lookup that finds nothing: it shows the glyph tile, which adds no hue of its own.
+        let nothing = AgentIcon.Lookup(app: { _ in nil }, extensionIcon: { _ in nil })
+        for agent in HookAgent.allCases where agent != .claude {
+            icons.resolveNow(agent: agent.rawValue, lookup: nothing)
+        }
         let model = SettingsModel.demo(.hooks)
         let px = try render(model, icons: icons)
         let icon = CGRect(x: ear + 20, y: notch.height + 20, width: 24, height: 24)
@@ -1562,6 +1671,27 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(fallback.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3),
                 "disabling installed icons restores the glyph even when an icon is cached")
         #expect(fallback.chroma(in: icon, over: 24).isEmpty)
+    }
+
+    @Test func aRenderNeverDrawsAnIconTheSharedStoreHoldsWhileIconsAreOff() throws {
+        let priorEnabled = AgentIcons.shared.enabled
+        let priorIcon = AgentIcons.shared.cached(agent: "claude")
+        defer {
+            AgentIcons.shared.inject(priorIcon, agent: "claude")
+            AgentIcons.shared.enabled = priorEnabled
+        }
+        // `enabled` is left as the test environment set it: a real install's icon arriving late looks the same.
+        let orange = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor(red: 0.85, green: 0.45, blue: 0.3, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        AgentIcons.shared.inject(AgentIcon.Found(image: orange, fullBleed: true), agent: "claude")
+        let px = try render(SettingsModel.demo(.hooks))
+        let ear = ear
+        #expect(px.isColour(ear + 22, notch.height + 32, "636366", tolerance: 3), "the glyph tile, not the logo")
+        let hue = px.chroma(in: CGRect(x: ear + 20, y: notch.height + 20, width: 24, height: 24), over: 24)
+        #expect(hue.isEmpty, "no hue at the tile: \(hue.prefix(3))")
     }
 
     @Test func thePointerNeverLightsAHooksRowButTheKeyboardDoes() async throws {
@@ -1606,7 +1736,7 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 @MainActor @Suite struct SettingsMenuMountTests {
     init() { _ = TestEnv.support }
 
-    private func hosted(_ c: IslandController) -> NSHostingView<some View> {
+    private func hosted(_ c: IslandController) -> (host: NSHostingView<some View>, window: NSWindow) {
         let ui = c.ui
         ui.notch = notch
         let size = Metrics.panelSize(notch: ui.notch)
@@ -1616,20 +1746,15 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        return host
-    }
-
-    private func settle(_ until: () -> Bool) {
-        let deadline = Date().addingTimeInterval(3)
-        while !until(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        return (host, window)
     }
 
     // A headless hosting view runs layout but no scroll animation or display pass, so the scroll
     // itself is checked by eye on the running app. What this pins is the mount: rows below the fold
     // are not laid out (the list is lazy), yet a key reaches them and asks the list to reveal them.
-    @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() throws {
+    @Test func aKeyReachesARowThatIsNotLaidOutAndAsksTheListToRevealIt() async throws {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
         let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic",
                                                     url: soundToneRoot((0..<40).map { String(format: "T%02d.aiff", $0) }))])
@@ -1643,9 +1768,14 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         c.perform(.settings(.open))
         c.perform(.settings(.openPage(.sounds)))
         c.perform(.settings(.editSlot(SoundSlot(bucket: "codex", moment: .finished))))
-        let host = hosted(c)
-        settle { c.ui.listRegion != nil && !c.ui.targets.isEmpty }
-        _ = host
+        let (host, window) = hosted(c)
+        // The lazy list has laid out a screenful: a row reaches the foot of the list's region. Row 30 being
+        // absent is read from that update.
+        try await mainActorWait {
+            guard let region = c.ui.listRegion else { return false }
+            return c.ui.targets.contains { $0.rect.maxY >= region.maxY - 0.5 }
+        }
+        withExtendedLifetime((host, window)) {}
         let rows = c.settingsModel!.keyRows
         let target = rows[29]
         #expect(rows.count == 42)
@@ -1655,15 +1785,18 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(c.settingsModel?.reveal == target)
     }
 
-    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() {
+    @Test func theFlattenedShadowKeepsTheNativeFieldAlive() async throws {
         // The island's shadow is drawn on the flattened island; the picker's AppKit field must survive it.
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                 history: HistoryStore(preview: []))
+                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
+        c.runHooks = { _, _ in }
+        c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         c.ui.settingsOpen = true
         c.ui.settingsModel = SettingsModel.demo(route: .picker(slot), tab: .builtin)
-        let host = hosted(c)
-        settle { !c.ui.nativeRegions.isEmpty }
+        let (host, window) = hosted(c)
+        try await mainActorWait { c.ui.nativeRegions.contains { $0.kind == .text } }
+        withExtendedLifetime(window) {}
         #expect(c.ui.nativeRegions.map(\.kind) == [.text])
         func fields(_ v: NSView) -> Int { (v is NSTextField ? 1 : 0) + v.subviews.map(fields).reduce(0, +) }
         #expect(fields(host) >= 1, "the text field is in the hierarchy")

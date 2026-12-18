@@ -1,9 +1,10 @@
 import AppKit
+import BellhopSupport
 import Foundation
 import Testing
 @testable import Bellhop
 
-/// The right-click menu's pull request and branch items, the General switch's effect on the
+/// The right-click menu's Git actions, the General switch's effect on the
 /// watcher, and the island telling the watcher when it is expanded. No real gh runs: the CLI is a
 /// fake that records its calls.
 @MainActor
@@ -34,7 +35,8 @@ import Testing
 
         init() {
             _ = TestEnv.support
-            let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                              taskUsage: tempTaskUsage())
             self.controller = controller
             let (opened, external, copied, prefs) = (opened, external, copied, prefs)
             controller.openPullRequest = { opened.value.append($0) }
@@ -72,17 +74,25 @@ import Testing
             let item = try #require(controller.makeMenu(removing: id).item(withTitle: title))
             _ = (item.target as AnyObject).perform(item.action!, with: item)
         }
+
+        func enableComposer(mode: IslandMode = .expanded) {
+            controller.pullRequests = nil
+            controller.ui.taskUsage = controller.taskUsage
+            controller.ui.newTaskModel = controller.newTaskModel
+            controller.set(mode, opener: mode == .peek ? .peek : .click)
+        }
     }
 
     // MARK: Menu
 
-    @Test func aRowWithAPullRequestAndABranchListsOpenCopyRemoveInOrder() {
+    @Test func aRowWithAPullRequestAndABranchListsItsGitActionsBeforeRemove() {
         let rig = Rig()
         let repo = rig.session("a")
         rig.pull(repository: repo)
-        #expect(rig.titles("a").prefix(3) == ["Open Pull Request #27", "Copy Branch Name", "Remove session"])
+        #expect(rig.titles("a").prefix(5) == ["Open Pull Request #27", "Copy PR Link", "Copy Branch Name",
+                                             "Copy Worktree Path", "Remove session"])
         let menu = rig.controller.makeMenu(removing: "a")
-        #expect(menu.items[3].isSeparatorItem, "the separator still follows Remove session")
+        #expect(menu.items[5].isSeparatorItem, "the separator still follows Remove session")
     }
 
     @Test func aDraftsTitleHasNoDraftInIt() {
@@ -111,41 +121,58 @@ import Testing
         #expect(rig.opened.value.isEmpty)
     }
 
+    @Test func copyActionsUseTheLinkedCheckoutRootAndItsCachedPullRequestURL() throws {
+        let rig = Rig()
+        let main = rig.fixture.repo("repo")
+        let worktree = rig.fixture.worktree("linked checkout", of: main, name: "linked",
+                                          head: "ref: refs/heads/feat/x\n")
+        let cwd = rig.fixture.dir("linked checkout/Sources/App")
+        rig.store.ingest(envelope("SessionStart", session: "a", cwd: cwd.path))
+        rig.pull(repository: main)
+        try rig.choose("Copy Worktree Path", removing: "a")
+        try rig.choose("Copy PR Link", removing: "a")
+        #expect(rig.copied.value == [worktree.path, "https://github.com/o/r/pull/27"])
+        #expect(rig.opened.value.isEmpty && rig.external.value.isEmpty && rig.gh.calls.isEmpty)
+    }
+
     @Test func aRowOnMainOffersTheCopyAndNoOpenItemWithoutAPullRequest() throws {
         let rig = Rig()
         rig.session("a", head: "ref: refs/heads/main\n")
-        #expect(rig.titles("a").prefix(2) == ["Copy Branch Name", "Remove session"])
+        #expect(rig.titles("a").prefix(3) == ["Copy Branch Name", "Copy Worktree Path", "Remove session"])
         try rig.choose("Copy Branch Name", removing: "a")
         #expect(rig.copied.value == ["main"])
     }
 
-    @Test func aRowWithNoPullRequestHasNoOpenItem() {
+    @Test func aRowWithNoPullRequestHasNeitherPullRequestAction() {
         let rig = Rig()
         rig.session("a")
         #expect(rig.titles("a").first == "Copy Branch Name")
-        #expect(!rig.titles("a").contains { $0.hasPrefix("Open Pull Request") })
+        #expect(!rig.titles("a").contains { $0.hasPrefix("Open Pull Request") || $0 == "Copy PR Link" })
     }
 
-    @Test func aDetachedRowHasNoCopyItem() {
+    @Test func aDetachedRowOffersThePathWithoutABranch() throws {
         let rig = Rig()
-        rig.session("a", head: String(repeating: "1a2b3c4d", count: 5) + "\n")
+        let repo = rig.session("a", head: String(repeating: "1a2b3c4d", count: 5) + "\n")
         #expect(rig.store.sessions["a"]?.checkout?.head == .detached("1a2b3c4"))
-        #expect(rig.titles("a").first == "Remove session")
+        #expect(rig.titles("a").prefix(2) == ["Copy Worktree Path", "Remove session"])
         #expect(!rig.titles("a").contains("Copy Branch Name"))
+        try rig.choose("Copy Worktree Path", removing: "a")
+        #expect(rig.copied.value == [repo.path])
     }
 
-    @Test func aRowWithNoCheckoutHasNeitherItem() {
+    @Test func aRowWithNoCheckoutOmitsTheCopyActions() {
         let rig = Rig()
         rig.store.ingest(envelope("SessionStart", session: "a"))
         #expect(rig.titles("a").first == "Remove session")
+        #expect(!rig.titles("a").contains { $0.hasPrefix("Copy ") })
     }
 
-    @Test func aHistoryRowAndTheEmptyAreaGetNeitherItem() {
+    @Test func aHistoryRowAndTheEmptyAreaGetNoGitActions() {
         let rig = Rig()
         let repo = rig.session("a")
         rig.pull(repository: repo)
         for titles in [rig.titles(nil), rig.titles("history-only")] {
-            #expect(!titles.contains("Copy Branch Name") && !titles.contains { $0.hasPrefix("Open Pull Request") })
+            #expect(!titles.contains { $0.hasPrefix("Copy ") || $0.hasPrefix("Open Pull Request") })
         }
     }
 
@@ -159,13 +186,124 @@ import Testing
         #expect(rig.opened.value.isEmpty && rig.external.value.isEmpty)
     }
 
-    @Test func aRowRemovedWhileTheMenuWasOpenCopiesNothing() throws {
+    @Test func copyingAPullRequestReadsTheCurrentLink() throws {
         let rig = Rig()
-        rig.session("a")
-        let item = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Copy Branch Name"))
-        rig.store.dismiss("a")
+        let repo = rig.session("a")
+        rig.pull(repository: repo)
+        let item = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Copy PR Link"))
+        rig.pull(31, repository: repo)
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.copied.value == ["https://github.com/o/r/pull/31"])
+
+        rig.store.setPullRequests(nil, forRepository: repo.path)
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(rig.copied.value == ["https://github.com/o/r/pull/31"])
+    }
+
+    @Test func aDeletedWorktreeIsUnavailableEvenWithCachedCheckoutMetadata() throws {
+        let rig = Rig()
+        let repo = rig.session("a")
+        let item = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "Copy Worktree Path"))
+        try FileManager.default.removeItem(at: repo)
+        #expect(rig.store.sessions["a"]?.checkout?.path == repo.path)
+        #expect(!rig.titles("a").contains("Copy Worktree Path"))
         _ = (item.target as AnyObject).perform(item.action!, with: item)
         #expect(rig.copied.value.isEmpty)
+    }
+
+    @Test func aRowRemovedWhileTheMenuWasOpenCopiesNothing() throws {
+        let rig = Rig()
+        let repo = rig.session("a")
+        rig.pull(repository: repo)
+        let menu = rig.controller.makeMenu(removing: "a")
+        let items = try ["Copy Branch Name", "Copy Worktree Path", "Copy PR Link"].map { title in
+            try #require(menu.item(withTitle: title))
+        }
+        rig.store.dismiss("a")
+        for item in items { _ = (item.target as AnyObject).perform(item.action!, with: item) }
+        #expect(rig.copied.value.isEmpty)
+    }
+
+    @Test func newTaskHereUsesTheSessionsWorkingDirectoryAndPreservesTheDraft() throws {
+        let rig = Rig()
+        let main = rig.fixture.repo("repo")
+        rig.fixture.worktree("linked checkout", of: main, name: "linked", head: "ref: refs/heads/feat/x\n")
+        let cwd = rig.fixture.dir("linked checkout/Sources/App")
+        var event = envelope("SessionStart", session: "a", cwd: cwd.path)
+        event["agent"] = "codex"
+        rig.store.ingest(event)
+        rig.controller.ui.peekID = "a"
+        rig.enableComposer(mode: .peek)
+
+        let model = rig.controller.newTaskModel
+        model.prompt = "Keep this draft"
+        var launches: [TaskLaunch] = []
+        rig.controller.startTask = { task, _ in launches.append(task) }
+        try rig.choose("New Task Here…", removing: "a")
+        #expect(rig.controller.ui.mode == .expanded && rig.controller.ui.newTaskOpen)
+        #expect(model.folder == cwd.path && model.harness == .codex)
+        #expect(model.prompt == "Keep this draft")
+        #expect(launches.isEmpty)
+
+        rig.controller.perform(.newTask(.launch))
+        #expect(launches.count == 1)
+        #expect(launches.first?.cwd == cwd.path && launches.first?.harness == .codex)
+        #expect(launches.first?.prompt == "Keep this draft")
+    }
+
+    @Test func newTaskHereIsOnlyOfferedForASupportedAgentWithAnAvailableFolder() {
+        let rig = Rig()
+        let folder = rig.fixture.dir("folder")
+        rig.store.ingest(envelope("SessionStart", session: "claude", cwd: folder.path))
+        var unsupported = envelope("SessionStart", session: "agy", cwd: folder.path)
+        unsupported["agent"] = "agy"
+        rig.store.ingest(unsupported)
+        rig.store.ingest(envelope("SessionStart", session: "missing"))
+        rig.enableComposer()
+
+        #expect(rig.store.sessions["agy"]?.agent == "agy")
+        #expect(rig.store.sessions["claude"]?.checkout == nil)
+        #expect(rig.titles("claude").contains("New Task Here…"))
+        for id in ["agy", "missing", "history-only"] {
+            #expect(!rig.titles(id).contains("New Task Here…"))
+        }
+    }
+
+    @Test func anOpenMenuCannotSeedFromAnUnavailableFolderOrARemovedSession() throws {
+        let rig = Rig()
+        let repo = rig.session("deleted-folder")
+        rig.session("removed-session", in: "other")
+        rig.enableComposer()
+        let item = try #require(rig.controller.makeMenu(removing: "deleted-folder").item(withTitle: "New Task Here…"))
+        let other = try #require(rig.controller.makeMenu(removing: "removed-session").item(withTitle: "New Task Here…"))
+        try FileManager.default.removeItem(at: repo)
+        rig.store.dismiss("removed-session")
+
+        for action in [item, other] { _ = (action.target as AnyObject).perform(action.action!, with: action) }
+        #expect(!rig.controller.ui.newTaskOpen)
+        #expect(rig.controller.newTaskModel.folder == nil)
+    }
+
+    @Test func anOpenMenuCannotSeedWhileTheDraftIsChoosingAFolderOrLaunching() throws {
+        let rig = Rig()
+        rig.session("a")
+        rig.enableComposer()
+        let item = try #require(rig.controller.makeMenu(removing: "a").item(withTitle: "New Task Here…"))
+        let current = rig.fixture.dir("draft")
+        let model = rig.controller.newTaskModel
+        model.seedTask(folder: current.path, harness: .claude)
+        model.prompt = "Existing draft"
+        try #require(model.beginChoosing())
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(!rig.controller.ui.newTaskOpen)
+        #expect(model.folder == current.path)
+
+        model.finishChoosing(nil)
+        model.launch(using: { _, _ in }, didLaunch: {})
+        try #require(model.launching)
+        _ = (item.target as AnyObject).perform(item.action!, with: item)
+        #expect(!rig.controller.ui.newTaskOpen)
+        #expect(model.folder == current.path && model.prompt == "Existing draft")
     }
 
     // MARK: The watcher

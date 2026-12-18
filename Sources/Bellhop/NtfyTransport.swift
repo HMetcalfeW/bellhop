@@ -1,7 +1,7 @@
 import BellhopSupport
 import Foundation
 
-// The real AlertTransport: ntfy over HTTPS (docs/plans/bellhop-phone-relay.md).
+// The real AlertTransport: ntfy over HTTPS. The requests it makes are described in docs/remote/PROTOCOL.md.
 // Errors carry no URL, topic or token, so a caller that logs one cannot leak them.
 
 enum NtfyError: Error, Equatable {
@@ -28,14 +28,22 @@ final class NtfyTransport: AlertTransport {
     private let token: String?
     private let configuration: URLSessionConfiguration
     private let publishTimeout: TimeInterval
+    private let publishDeadline: TimeInterval
+    private let streamEnded: (@Sendable () -> Void)?
 
+    /// `publishTimeout` is a publish's idle limit and, unless `publishDeadline` says otherwise, its overall one.
+    /// `streamEnded` runs when a stream's body has been read to its end or has failed, just before the stream
+    /// finishes; a test uses it to know every line is already in the buffer.
     init(server: URL, token: String? = nil, configuration: URLSessionConfiguration = .ephemeral,
-         publishTimeout: TimeInterval = NtfyTransport.publishTimeout) throws {
+         publishTimeout: TimeInterval = NtfyTransport.publishTimeout, publishDeadline: TimeInterval? = nil,
+         streamEnded: (@Sendable () -> Void)? = nil) throws {
         guard NtfyServer.isSecure(scheme: server.scheme, host: server.host) else { throw NtfyError.insecureURL }
         self.server = server
         self.token = (token?.isEmpty ?? true) ? nil : token
         self.configuration = configuration
         self.publishTimeout = publishTimeout
+        self.publishDeadline = publishDeadline ?? publishTimeout
+        self.streamEnded = streamEnded
     }
 
     func publish(topic: String, json: [String: Any]) async throws {
@@ -52,7 +60,7 @@ final class NtfyTransport: AlertTransport {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         let guardrail = RedirectGuard()
-        let session = makeSession(timeout: publishTimeout, total: publishTimeout, guardrail: guardrail)
+        let session = URLSession(configuration: publishConfiguration, delegate: guardrail, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         do {
             let (bytes, response) = try await session.bytes(for: request)
@@ -83,6 +91,7 @@ final class NtfyTransport: AlertTransport {
         let request = makeRequest(url: url, timeout: Self.streamIdleTimeout)
         let guardrail = RedirectGuard()
         let session = makeSession(timeout: Self.streamIdleTimeout, guardrail: guardrail)
+        let ended = streamEnded
         return AsyncThrowingStream(Data.self, bufferingPolicy: .bufferingNewest(Self.streamBuffer)) { continuation in
             let task = Task {
                 defer { session.finishTasksAndInvalidate() }
@@ -94,8 +103,10 @@ final class NtfyTransport: AlertTransport {
                         guard let line = splitter.feed(byte), !Self.isHousekeeping(line) else { continue }
                         continuation.yield(line)
                     }
+                    ended?()
                     continuation.finish()
                 } catch {
+                    ended?()
                     continuation.finish(throwing: Self.map(error, guardrail: guardrail))
                 }
             }
@@ -112,8 +123,14 @@ final class NtfyTransport: AlertTransport {
         return request
     }
 
-    private func makeSession(timeout: TimeInterval, total: TimeInterval? = nil, guardrail: RedirectGuard) -> URLSession {
-        let config = Self.makeConfiguration(base: configuration, timeout: timeout, total: total)
+    /// The session configuration a publish runs under: `publishTimeout` as its request (idle) timeout and
+    /// `publishDeadline` as its resource (overall) timeout. Internal so a test can read both.
+    var publishConfiguration: URLSessionConfiguration {
+        Self.makeConfiguration(base: configuration, timeout: publishTimeout, total: publishDeadline)
+    }
+
+    private func makeSession(timeout: TimeInterval, guardrail: RedirectGuard) -> URLSession {
+        let config = Self.makeConfiguration(base: configuration, timeout: timeout)
         return URLSession(configuration: config, delegate: guardrail, delegateQueue: nil)
     }
 

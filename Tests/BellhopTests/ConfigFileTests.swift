@@ -1,10 +1,11 @@
 import BellhopSupport
+import Darwin
 import Foundation
 import Testing
 
 /// A fresh directory in the temporary folder, removed by the caller. Nothing here touches a real home.
 private func tempDirectory() throws -> URL {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+    let url = TestEnv.temporaryDirectory
         .appendingPathComponent("config-file-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url
@@ -48,6 +49,71 @@ private let pretty: JSONSerialization.WritingOptions = [.prettyPrinted, .without
         let file = dir.appendingPathComponent("settings.json")
         try Data(text.utf8).write(to: file)
         #expect(ConfigFile.loadObject(at: file) == nil)
+    }
+
+    @Test func aDanglingSymlinkIsAnEmptyObject() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let link = dir.appendingPathComponent("settings.json")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "missing/settings.json")
+        #expect(ConfigFile.loadObject(at: link)?.isEmpty == true)
+    }
+
+    @Test func anUnreadableFileIsNil() throws {
+        guard getuid() != 0 else { return }
+        let dir = try tempDirectory()
+        let file = dir.appendingPathComponent("settings.json")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        try Data(#"{"keep":true}"#.utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        #expect(ConfigFile.loadObject(at: file) == nil)
+    }
+
+    @Test func aDirectoryIsNil() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let folder = dir.appendingPathComponent("settings.json", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        #expect(ConfigFile.loadObject(at: folder) == nil)
+    }
+
+    @Test func aFifoIsNilWithoutBlocking() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fifo = dir.appendingPathComponent("settings.json")
+        try #require(mkfifo(fifo.path, 0o600) == 0)
+        #expect(ConfigFile.loadObject(at: fifo) == nil)
+    }
+
+    @Test func aSymlinkLoopIsNil() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = dir.appendingPathComponent("a.json")
+        let b = dir.appendingPathComponent("b.json")
+        try FileManager.default.createSymbolicLink(atPath: a.path, withDestinationPath: "b.json")
+        try FileManager.default.createSymbolicLink(atPath: b.path, withDestinationPath: "a.json")
+        #expect(ConfigFile.loadObject(at: a) == nil)
+    }
+
+    @Test func aNonDirectoryParentComponentIsNil() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let blocker = dir.appendingPathComponent("regularFile")
+        try Data("{}".utf8).write(to: blocker)
+        #expect(ConfigFile.loadObject(at: blocker.appendingPathComponent("settings.json")) == nil)
+    }
+
+    @Test func aTrailingSlashSymlinkToARegularFileIsNil() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let real = dir.appendingPathComponent("real.json")
+        try Data(#"{"keep":true}"#.utf8).write(to: real)
+        let link = dir.appendingPathComponent("settings.json")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "real.json/")
+        #expect(ConfigFile.loadObject(at: link) == nil)
     }
 }
 

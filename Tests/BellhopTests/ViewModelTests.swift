@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-/// The words and numbers the island shows (plan 3.8), as pure functions of the sessions.
+/// The words and numbers the island shows, as pure functions of the sessions.
 @Suite struct ViewModelTests {
     init() { _ = TestEnv.support }
 
@@ -109,7 +109,7 @@ import Testing
     }
 
     @Test func subagentsAloneKeepASessionWorkingAndSayHowMany() {
-        // WP10: the main thread stopped, two background subagents still run.
+        // The main thread stopped, two background subagents still run.
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionStart", ts: 1, cwd: "/tmp/p"))
         store.ingest(envelope("Stop", ts: 2, extra: ["last_assistant_message": "Launched."]))
@@ -299,14 +299,57 @@ import Testing
         #expect(RowText.peekBand(yourTurn("Done."), count: 1).text == "Your turn")
     }
 
-    @Test func sectionNamesAndCountsHaveNoLeadingZeros() {
-        let sessions = [question(), yourTurn("Done."), working(tool: "Edit"), session()]
+    @Test func sectionNamesAndCountsDistinguishReadyAndFinishedRows() {
+        let sessions = [question(), yourTurn("Done.", id: "done"), yourTurn("Fixed.", id: "fixed"),
+                        working(tool: "Edit"), session("ready")]
         let groups = Metrics.groups(sessions)
         #expect(groups.map(\.title) == ["Needs you", "Your turn", "Working"])
-        #expect(groups.map(\.sessions.count) == [1, 2, 1])
+        #expect(groups.map(\.sessions.count) == [1, 3, 1])
         #expect(RowText.sectionTitle(.error) == "Needs you")
         #expect(RowText.sectionTitle(.idle) == "Your turn")
-        #expect(!"\(groups[0].sessions.count)".hasPrefix("0"))
+        #expect(groups.map(RowText.sectionCounts) == [
+            [.init(title: "Needs you", count: 1)],
+            [.init(title: "Your turn", count: 2), .init(title: "Ready", count: 1)],
+            [.init(title: "Working", count: 1)],
+        ])
+    }
+
+    @Test func readyAndFinishedOnlyHeadingsOmitTheOtherLabel() throws {
+        let ready = try #require(Metrics.groups([session()]).first)
+        let finished = try #require(Metrics.groups([yourTurn("Done.")]).first)
+        #expect(RowText.sectionCounts(ready) == [.init(title: "Ready", count: 1)])
+        #expect(RowText.sectionCounts(finished) == [.init(title: "Your turn", count: 1)])
+    }
+
+    @MainActor @Test func jumpHintsRequireAnActiveLiveList() {
+        let ui = IslandUI()
+        ui.mode = .expanded
+        let waiting = question()
+        let labels = RowLabels([waiting])
+        let row = SessionRow(session: waiting, ui: ui, labels: labels)
+        #expect(row.jumpHint == nil, "hover-only opens and snapshots leave the signal off")
+
+        ui.showsJumpHints = true
+        #expect(row.jumpHint == 1)
+        #expect(waiting.pillLabel == "question")
+        #expect(RowText.optionHintsText(waiting.attention?.options ?? []) == "Global · This project · Ask each time")
+        ui.historyOpen = true
+        #expect(row.jumpHint == 1, "the history disclosure does not take a digit")
+        ui.finderOpen = true
+        #expect(row.jumpHint == nil)
+        ui.finderOpen = false
+        ui.newTaskOpen = true
+        #expect(row.jumpHint == nil)
+        ui.newTaskOpen = false
+        ui.settingsOpen = true
+        #expect(row.jumpHint == nil)
+        ui.settingsOpen = false
+        #expect(SessionRow(session: waiting, ui: ui, labels: labels, inPeek: true).jumpHint == nil)
+        ui.mode = .collapsed
+        #expect(row.jumpHint == nil)
+        ui.mode = .expanded
+        ui.showsJumpHints = false
+        #expect(row.jumpHint == nil, "resigning focus removes the hint from the existing row")
     }
 
     // MARK: Row freeze

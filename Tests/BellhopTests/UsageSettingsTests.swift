@@ -8,8 +8,9 @@ import Testing
 // agents that are switched on and have a reading. Nothing here touches ~/.claude or ~/.codex: the
 // hook is a fake script that keeps its state in a temp directory and returns the real exit codes
 // (`statusline-status`: 0 installed, 1 absent, 2 a status line of the user's own, 3 unavailable).
+// Antigravity's `agy-statusline-*` answer the same way from a state of their own.
 
-/// A stand-in for `bellhop-hook`'s three status-line commands. `state` is one of `installed`, `absent`,
+/// A stand-in for `bellhop-hook`'s status-line commands. `state` (Claude's) and `agyState` are each one of `installed`, `absent`,
 /// `custom` (the user's own status line), `broken` (every command fails), `locked-off` and `locked-on`
 /// (reads answer, writes fail; the file stays as it was).
 ///
@@ -20,7 +21,7 @@ import Testing
 /// writes to that test's folder, never to this one's.
 private final class FakeStatusLineHook {
     private static let script: URL = {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-usage-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("bellhop-hook")
         let body = """
@@ -28,7 +29,14 @@ private final class FakeStatusLineHook {
         dir="$(cd "$(dirname "$0")" && pwd)"
         echo "$1" >> "$dir/calls"
         state="$(cat "$dir/state")"
+        agy="$(cat "$dir/agy-state" 2>/dev/null || echo absent)"
         case "$1" in
+          agy-statusline-status)
+            case "$agy" in installed|locked-on) exit 0;; absent|locked-off) exit 1;; custom) exit 2;; *) exit 3;; esac ;;
+          agy-statusline-install)
+            case "$agy" in absent|installed) echo installed > "$dir/agy-state"; exit 0;; custom) exit 2;; *) exit 3;; esac ;;
+          agy-statusline-uninstall)
+            case "$agy" in absent|installed) echo absent > "$dir/agy-state"; exit 0;; custom) exit 2;; *) exit 3;; esac ;;
           statusline-status)
             case "$state" in installed|locked-on) exit 0;; absent|locked-off) exit 1;; custom) exit 2;; *) exit 3;; esac ;;
           statusline-install)
@@ -52,6 +60,12 @@ private final class FakeStatusLineHook {
         set { try? newValue.write(to: dir.appendingPathComponent("state"), atomically: true, encoding: .utf8) }
     }
 
+    var agyState: String {
+        get { (try? String(contentsOf: dir.appendingPathComponent("agy-state"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        set { try? newValue.write(to: dir.appendingPathComponent("agy-state"), atomically: true, encoding: .utf8) }
+    }
+
     /// The commands run so far, in order.
     var calls: [String] {
         ((try? String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8)) ?? "")
@@ -59,9 +73,10 @@ private final class FakeStatusLineHook {
     }
 
     /// A fake of its own, with its state set and its call log empty.
-    static func using(state: String) -> FakeStatusLineHook {
+    static func using(state: String, agy: String = "absent") -> FakeStatusLineHook {
         let fake = FakeStatusLineHook()
         fake.state = state
+        fake.agyState = agy
         try? "".write(to: fake.dir.appendingPathComponent("calls"), atomically: true, encoding: .utf8)
         return fake
     }
@@ -74,64 +89,84 @@ private final class FakeStatusLineHook {
     }
 }
 
+/// The usage throttle's clock: it moves only when a test moves it, so a test, not the machine's load, decides
+/// whether the 60-second window has passed.
+private final class UsageClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = Date(timeIntervalSince1970: 1_800_000_000)
+    func now() -> Date { lock.withLock { current } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
 private func reading(_ used: Double = 40, at seen: Date = Date()) -> UsageReading {
     UsageReading(windows: [LimitWindow(minutes: 300, used: used, reset: nil)!], seenAt: seen)
 }
 
-/// How long a callback may take before the test gives up on it. It only has to catch a callback that
-/// is never made, so it is longer than any stall of a busy runner (a hosted one has held the main queue
-/// for 30 s at a time) and still shorter than the suite's time limit.
-private let hangGuard: TimeInterval = 90
-
-/// Resumes a continuation once, from whichever of the callback and the ceiling comes first.
-private final class Once<T>: @unchecked Sendable {
+/// Resumes a callback's continuation once. A second call is a product bug, and it is reported as an issue
+/// instead of resuming twice, which would crash the whole test process and lose every other result.
+private final class SingleDelivery<Value>: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<T, Never>?
-    init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
+    private var continuation: CheckedContinuation<Value, Never>?
+    private var repeats = 0
+    private var returned = false
 
-    /// Whether this call was the one that resumed it.
-    @discardableResult
-    func finish(_ value: T) -> Bool {
-        lock.lock()
-        let waiting = continuation
-        continuation = nil
-        lock.unlock()
-        waiting?.resume(returning: value)
-        return waiting != nil
+    private enum Outcome { case first(CheckedContinuation<Value, Never>), early, late }
+
+    init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
+
+    func deliver(_ value: Value) {
+        let outcome = lock.withLock { () -> Outcome in
+            if let continuation { self.continuation = nil; return .first(continuation) }
+            repeats += 1
+            return returned ? .late : .early
+        }
+        switch outcome {
+        case .first(let continuation): continuation.resume(returning: value)
+        case .early: break  // reported by `finish()`, in the test's own task
+        case .late: Issue.record("the completion was called more than once")
+        }
+    }
+
+    /// Called by the waiting test after it resumed: reports a repeat that came before that.
+    func finish() {
+        let early = lock.withLock { () -> Int in returned = true; return repeats }
+        if early > 0 { Issue.record("the completion was called more than once") }
     }
 }
 
-/// The answer a callback-style call gives. If none comes within `hangGuard` the test records a failure
-/// and goes on with `fallback`, so a callback that is never made fails one test and cannot hang the run.
-private func answer<T>(_ what: String, fallback: T, _ start: (@escaping @Sendable (T) -> Void) -> Void) async -> T {
-    await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
-        let once = Once(continuation)
-        start { once.finish($0) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + hangGuard) {
-            if once.finish(fallback) { Issue.record("no answer from \(what) within \(Int(hangGuard)) s") }
-        }
+/// The answer a callback-style call gives. It waits on the callback alone: a time bound would count
+/// the time the test spent queued behind other suites.
+private func answer<T>(_ start: (@escaping @Sendable (T) -> Void) -> Void) async -> T {
+    var delivery: SingleDelivery<T>?
+    let value: T = await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+        let once = SingleDelivery(continuation)
+        delivery = once
+        start { once.deliver($0) }
     }
+    delivery?.finish()
+    return value
 }
 
 private func change(_ usage: TaskUsage, install: Bool) async -> (status: TaskUsage.ClaudeStatus, succeeded: Bool) {
-    await answer("the status line change", fallback: (status: .unavailable, succeeded: false)) { done in
+    await answer { done in
         usage.setClaudeStatusLine(install: install) { done(($0, $1)) }
     }
 }
 
 private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.ClaudeStatus {
-    await answer("the status line read", fallback: .unavailable) { done in
+    await answer { done in
         usage.refreshClaudeStatus(force: force) { done($0) }
     }
 }
 
 // MARK: - The switch's work: install, remove, fail
 
-@MainActor @Suite(.serialized, .timeLimit(.minutes(2))) struct UsageHookProcessTests {
+@MainActor @Suite(.serialized) struct UsageHookProcessTests {
     init() { _ = TestEnv.support }
 
-    private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil) -> TaskUsage {
-        TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: status)
+    private func usage(_ fake: FakeStatusLineHook, status: TaskUsage.ClaudeStatus? = nil,
+                       clock: UsageClock = UsageClock()) -> TaskUsage {
+        TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: status, clock: clock.now)
     }
 
     @Test func switchingOnInstallsTheStatusLineAndShowsClaude() async {
@@ -189,7 +224,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let fake = FakeStatusLineHook.using(state: "absent")
         let usage = usage(fake, status: .absent)
         var ignored = false
-        let succeeded = await answer("the status line change", fallback: false) { done in
+        let succeeded = await answer { done in
             usage.setClaudeStatusLine(install: true) { done($1) }
             #expect(usage.changingClaude)
             usage.setClaudeStatusLine(install: false) { _, _ in ignored = true }
@@ -200,7 +235,8 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 
     @Test func aForcedReadReportsTheStatusAndAnUnforcedOneWithinAMinuteIsThrottled() async {
         let fake = FakeStatusLineHook.using(state: "installed")
-        let usage = usage(fake)
+        let clock = UsageClock()
+        let usage = usage(fake, clock: clock)
         let first = await read(usage)
         #expect(first == .installed && usage.claudeStatus == .installed)
         var asked = false
@@ -209,6 +245,36 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let forced = await read(usage)
         #expect(forced == .absent && !asked, "the throttled call never started")
         #expect(fake.calls == ["statusline-status", "statusline-status"])
+    }
+
+    @Test func anUnforcedReadIsRefusedInsideTheWindowAndAdmittedOnceItHasPassed() async {
+        let fake = FakeStatusLineHook.using(state: "installed")
+        let clock = UsageClock()
+        let usage = usage(fake, clock: clock)
+        _ = await read(usage)
+        clock.advance(59)
+        var refused = true
+        usage.refreshClaudeStatus { _ in refused = false }
+        clock.advance(1)
+        fake.state = "absent"
+        let admitted = await read(usage, force: false)
+        #expect(admitted == .absent, "the read after the window ran")
+        #expect(refused, "the read inside the window never started")
+        #expect(fake.calls == ["statusline-status", "statusline-status"])
+    }
+
+    @Test func aFinishedChangeOpensTheWindowAtTheClockNotBefore() async {
+        let fake = FakeStatusLineHook.using(state: "absent")
+        let clock = UsageClock()
+        let usage = usage(fake, status: .absent, clock: clock)
+        _ = await change(usage, install: true)
+        clock.advance(59)
+        var refused = true
+        usage.refreshClaudeStatus { _ in refused = false }
+        clock.advance(1)
+        let admitted = await read(usage, force: false)
+        #expect(admitted == .installed && refused)
+        #expect(fake.calls == ["statusline-install", "statusline-status", "statusline-status"])
     }
 
     @Test func claudeIsOnForAnInstallThatAlreadyHasTheStatusLine() async {
@@ -288,7 +354,7 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
     @Test func theStripIsAsTallAsItsLinesAndTheIslandFollows() {
         #expect(UsageStrip.height(lines: 0) == 0)
         #expect(UsageStrip.height(lines: 1) == 1 + UsageStrip.lineHeight)
-        #expect(UsageStrip.height(lines: 2) == UsageStrip.height, "the tallest strip is the panel's allowance")
+        #expect(UsageStrip.height(lines: UsageSource.allCases.count) == UsageStrip.height, "the tallest strip is the panel's allowance")
         let sessions = (0..<3).map { session("\($0)") }
         let ui = IslandUI()
         let base = Metrics.bodySize(.expanded, ui, sessions, []).height
@@ -363,7 +429,8 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 @Suite struct UsageSettingsModelTests {
     private final class Log { var list: [SettingsEffect] = [] }
 
-    private func general(_ log: Log, claude: TaskUsage.ClaudeStatus? = .absent, codex: Bool = true) -> SettingsModel {
+    private func general(_ log: Log, claude: TaskUsage.ClaudeStatus? = .absent, codex: Bool = true,
+                         agy: TaskUsage.ClaudeStatus? = nil, agyHooks: AgyHookState = .notInstalled) -> SettingsModel {
         _ = TestEnv.support
         let dir = soundTempDir("usage-settings")
         let library = SoundLibrary(roots: [ToneRoot(key: "system", title: "Classic", url: soundToneRoot(["Tone00.aiff"]))])
@@ -376,6 +443,8 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
             $0 = .healthy
             $0.claudeUsage = claude
             $0.showCodexUsage = codex
+            $0.agyUsage = agy
+            $0.agy = agyHooks
         }
         model.perform(.openPage(.general))
         log.list = []
@@ -479,6 +548,171 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
             #expect(action.isRow && !action.inList && !action.hasChevron)
         }
     }
+
+    // MARK: Antigravity
+
+    @Test func agyOffAsksToInstallAndWaitsForTheAnswer() {
+        let log = Log()
+        let model = general(log, agy: .absent, agyHooks: .installed)
+        model.perform(.toggleAgyUsage)
+        #expect(log.list == [.setAgyUsage(true)])
+        #expect(!model.systemState.agyUsageOn, "the switch moves when the file says so, not on the click")
+        #expect(model.systemState.agyUsageBusy)
+        #expect(!model.systemState.claudeUsageBusy, "Claude's switch is its own")
+    }
+
+    @Test func agyOnAsksToRemove() {
+        let log = Log()
+        let model = general(log, agy: .installed, agyHooks: .installed)
+        #expect(model.systemState.agyUsageOn)
+        model.perform(.toggleAgyUsage)
+        #expect(log.list == [.setAgyUsage(false)])
+    }
+
+    @Test func aCustomOrUnavailableAgyStatusLineStillTriesSoTheRefusalCanBeShown() {
+        for status in [TaskUsage.ClaudeStatus.custom, .unavailable] {
+            let log = Log()
+            let model = general(log, agy: status, agyHooks: .installed)
+            model.perform(.toggleAgyUsage)
+            #expect(log.list == [.setAgyUsage(true)], "\(status)")
+        }
+    }
+
+    @Test func aSecondAgyClickWhileItRunsAsksForNothing() {
+        let log = Log()
+        let model = general(log, agy: .absent, agyHooks: .installed)
+        model.perform(.toggleAgyUsage)
+        model.perform(.toggleAgyUsage)
+        #expect(log.list == [.setAgyUsage(true)])
+    }
+
+    @Test func aNewAgyAttemptClearsTheLastError() {
+        let model = general(Log(), agy: .custom, agyHooks: .installed)
+        model.updateSystem { $0.agyUsageError = "Couldn’t." }
+        model.perform(.toggleAgyUsage)
+        #expect(model.systemState.agyUsageError == nil)
+    }
+
+    @Test func beforeAgysStatusIsReadTheSwitchDoesNothingAndHasNoRow() {
+        let log = Log()
+        let model = general(log, agy: nil, agyHooks: .installed)
+        model.perform(.toggleAgyUsage)
+        #expect(log.list.isEmpty && !model.systemState.agyUsageBusy)
+        #expect(!model.systemState.showsAgyUsage && !model.keyRows.contains(.toggleAgyUsage))
+    }
+
+    @Test func theAgySwitchDoesNothingOffTheGeneralPage() {
+        let log = Log()
+        let model = general(log, agy: .absent, agyHooks: .installed)
+        model.perform(.back)
+        model.perform(.openPage(.about))
+        model.perform(.toggleAgyUsage)
+        #expect(log.list.isEmpty && !model.systemState.agyUsageBusy)
+    }
+
+    @Test func anAgyReadClearsTheErrorOnlyWhenTheStatusChanged() {
+        var state = SystemSettingsState()
+        state.agyUsage = .custom
+        state.agyUsageError = "refused"
+        state.agyStatusRead(.custom)
+        #expect(state.agyUsageError == "refused" && state.agyUsage == .custom)
+        state.agyStatusRead(.absent)
+        #expect(state.agyUsageError == nil && state.agyUsage == .absent)
+        state.agyUsageError = "again"
+        state.agyStatusRead(.absent)
+        #expect(state.agyUsageError == "again")
+        #expect(state.claudeUsage == nil && state.claudeUsageError == nil, "Claude's half is untouched")
+    }
+
+    @Test func theAgyRowShowsOnlyForHooksOrAnInstalledStatusLineOnceTheStatusIsKnown() {
+        let cases: [(AgyHookState, TaskUsage.ClaudeStatus?, Bool)] = [
+            (.installed, .absent, true), (.installed, .installed, true), (.installed, .custom, true),
+            (.notInstalled, .installed, true), (.unknown, .installed, true), (.partial, .installed, true),
+            (.notInstalled, .absent, false), (.notInstalled, .custom, false), (.notInstalled, .unavailable, false),
+            (.partial, .absent, false), (.error, .absent, false), (.unknown, .absent, false),
+            (.installed, nil, false), (.notInstalled, nil, false),
+        ]
+        for (hooks, status, shown) in cases {
+            let model = general(Log(), agy: status, agyHooks: hooks)
+            #expect(model.systemState.showsAgyUsage == shown, "\(hooks) \(String(describing: status))")
+            #expect(model.keyRows.contains(.toggleAgyUsage) == shown, "\(hooks) \(String(describing: status))")
+        }
+    }
+
+    @Test func theAgyRowComesAfterCodexAndBeforeTheShortcuts() {
+        let model = general(Log(), claude: .absent, agy: .absent, agyHooks: .installed)
+        #expect(model.keyRows.suffix(4) == [.toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut])
+        #expect(SettingsAction.toggleAgyUsage.isRow && !SettingsAction.toggleAgyUsage.inList
+                && !SettingsAction.toggleAgyUsage.hasChevron)
+    }
+
+    @Test func withoutTheAgyRowClaudeAndCodexAreAsTheyWere() {
+        let model = general(Log(), claude: .absent, agy: .absent, agyHooks: .notInstalled)
+        #expect(model.keyRows.suffix(3) == [.toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut])
+        model.perform(.toggleClaudeUsage)
+        model.perform(.toggleCodexUsage)
+        #expect(model.systemState.claudeUsageBusy && !model.systemState.showCodexUsage)
+    }
+
+    @Test func theAgyRowMakesGeneralTallerByOneRowAndNeverPastThePanel() {
+        let without = general(Log(), agy: .absent, agyHooks: .notInstalled)
+        let with = general(Log(), agy: .absent, agyHooks: .installed)
+        #expect(without.pageHeight == SettingsLayout.general)
+        let footnote = SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine
+        #expect(with.pageHeight == SettingsLayout.general + footnote, "the row and the footnote's second line")
+        #expect(with.pageHeight + SettingsLayout.loginError <= SettingsLayout.height, "room for the login error too")
+        with.updateSystem { $0.agyUsageError = "refused" }
+        #expect(with.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow, "an error line takes the footnote's place")
+        with.updateSystem { $0.claudeUsageError = "refused too" }
+        #expect(with.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.loginError)
+        with.updateSystem { $0.agyUsageError = nil; $0.claudeUsageError = nil }
+        with.perform(.back)
+        #expect(with.pageHeight == SettingsLayout.root, "the row adds height only on General")
+    }
+
+    @Test func anAgyErrorHidesWithItsRowAndAddsNoHeight() {
+        let model = general(Log(), agy: .custom, agyHooks: .installed)
+        model.updateSystem { $0.agyUsageError = "refused" }
+        #expect(model.systemState.shownAgyUsageError == "refused")
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow, "visible: unchanged")
+        model.updateSystem { $0.agy = .notInstalled }
+        #expect(!model.systemState.showsAgyUsage && model.systemState.agyUsageError == "refused")
+        #expect(model.systemState.shownAgyUsageError == nil, "the row is gone, so is its error")
+        #expect(model.pageHeight == SettingsLayout.general, "and so is its height")
+        model.updateSystem { $0.claudeUsageError = "Claude refused" }
+        #expect(model.pageHeight == SettingsLayout.general, "only Claude's line is drawn, in the page's own height")
+        model.updateSystem { $0.agy = .installed }
+        #expect(model.systemState.shownAgyUsageError == "refused", "the row returns with its error")
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.loginError,
+                "both lines count again")
+    }
+
+    @Test func theRowAppearingOrGoingChangesThePageHeightLive() {
+        let model = general(Log(), agy: .absent, agyHooks: .notInstalled)
+        model.updateSystem { $0.agy = .installed }
+        #expect(model.pageHeight == SettingsLayout.general + SettingsLayout.agyUsageRow + SettingsLayout.usageFootnoteLine)
+        model.updateSystem { $0.agy = .notInstalled }
+        #expect(model.pageHeight == SettingsLayout.general)
+    }
+
+    @Test func theFootnoteKeepsItsWordsWhileTheRowIsHiddenAndNamesAntigravityWhenItShows() {
+        #expect(SystemRows.usageFootnote == "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on.")
+        let note = SystemRows.usageFootnoteWithAgy
+        #expect(note.contains("Antigravity usage needs Antigravity CLI’s"))
+        #expect(note.hasSuffix("Bellhop adds them when switched on. Antigravity usage is read when a new session starts."))
+        #expect(note.contains("Claude usage needs Claude Code’s status line"))
+    }
+
+    @Test func theAgyErrorWordsNameWhatWentWrong() {
+        #expect(SystemRows.agyUsageError(status: .custom, installing: true)
+                == "Antigravity CLI already has a status line of its own, so Bellhop left it alone.")
+        #expect(SystemRows.agyUsageError(status: .unavailable, installing: true)
+                == "Couldn’t add Bellhop’s status line to Antigravity CLI’s settings.")
+        #expect(SystemRows.agyUsageError(status: .installed, installing: false)
+                == "Couldn’t remove Bellhop’s status line from Antigravity CLI’s settings.")
+        #expect(SystemRows.claudeUsageError(status: .custom, installing: true).contains("Claude Code"),
+                "Claude's words are its own")
+    }
 }
 
 // MARK: - General's controller: the real round trip on the fake hook
@@ -486,17 +720,23 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
 extension UsageHookProcessTests {
     private final class Prefs_ { var codex = true }
 
+    /// The two status reads: all the app asks for until a switch is flipped.
+    private static let reads: Set<String> = ["statusline-status", "agy-statusline-status"]
+
     private struct Rig {
         let controller: IslandController
         let fake: FakeStatusLineHook
         let usage: TaskUsage
+        let clock = UsageClock()
         let prefs = Prefs_()
         var model: SettingsModel { controller.settingsModel! }
 
-        init(state: String, codexStored: Bool = true, cached: TaskUsage.ClaudeStatus? = nil, openSettings: Bool = true) {
+        init(state: String, agy: String = "absent", codexStored: Bool = true, cached: TaskUsage.ClaudeStatus? = nil,
+             cachedAgy: TaskUsage.ClaudeStatus? = nil, openSettings: Bool = true) {
             _ = TestEnv.support
-            fake = FakeStatusLineHook.using(state: state)
-            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached)
+            fake = FakeStatusLineHook.using(state: state, agy: agy)
+            usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, claudeStatus: cached,
+                              agyStatus: cachedAgy, clock: clock.now)
             prefs.codex = codexStored
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                      history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: usage)
@@ -522,14 +762,13 @@ extension UsageHookProcessTests {
         }
     }
 
-    /// Hook processes answer on the main queue; waits on the state, with a ceiling only so a hang fails.
+    /// Hook processes answer on the main queue. True once the state holds, false only when cancelled.
     private func eventually(_ done: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(hangGuard)
-        while Date() < end {
-            if done() { return true }
+        while !done() {
+            if Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        return done()
+        return true
     }
 
     @Test func openingSettingsReadsTheRealStatusAndTheStoredCodexChoice() async {
@@ -538,7 +777,7 @@ extension UsageHookProcessTests {
         #expect(rig.model.systemState.claudeUsageOn)
         #expect(!rig.model.systemState.showCodexUsage && !rig.usage.showCodex, "the stored choice, not the default")
         #expect(rig.usage.shows(.claude) && !rig.usage.shows(.codex))
-        #expect(rig.fake.calls.allSatisfy { $0 == "statusline-status" }, "opening settings only reads")
+        #expect(rig.fake.calls.allSatisfy { Self.reads.contains($0) }, "opening settings only reads")
         #expect(rig.fake.state == "installed")
     }
 
@@ -608,7 +847,7 @@ extension UsageHookProcessTests {
         let rig = Rig(state: "absent")
         #expect(await eventually { rig.model.system.claudeUsage == .absent }, "the read opening settings has ended")
         rig.controller.perform(.settings(.toggleCodexUsage))
-        #expect(rig.fake.calls.filter { $0 != "statusline-status" }.isEmpty)
+        #expect(rig.fake.calls.filter { !Self.reads.contains($0) }.isEmpty)
         #expect(rig.fake.state == "absent")
     }
 
@@ -619,20 +858,22 @@ extension UsageHookProcessTests {
         #expect(rig.usage.claudeStatus == nil && rig.fake.calls.isEmpty, "nothing has asked yet")
         rig.controller.set(.collapsed)
         #expect(await eventually { rig.usage.claudeStatus == .installed }, "read as the island collapsed")
-        #expect(rig.fake.calls.contains("statusline-status"))
+        #expect(await eventually { rig.usage.agyStatus == .absent }, "and Antigravity's with it")
+        #expect(rig.fake.calls.contains("statusline-status") && rig.fake.calls.contains("agy-statusline-status"))
     }
 
     @Test func theLaunchWarmUpReadsTheStatusAndLeavesTheRestAlone() async {
-        let rig = Rig(state: "installed", openSettings: false)
+        let rig = Rig(state: "installed", agy: "installed", openSettings: false)
         rig.controller.warmUsage()
-        #expect(await eventually { rig.usage.claudeStatus == .installed })
-        #expect(rig.fake.calls.allSatisfy { $0 == "statusline-status" } && rig.fake.state == "installed")
+        #expect(await eventually { rig.usage.claudeStatus == .installed && rig.usage.agyStatus == .installed })
+        #expect(rig.fake.calls.allSatisfy { Self.reads.contains($0) } && rig.fake.state == "installed")
+        #expect(rig.fake.calls.sorted() == ["agy-statusline-status", "statusline-status"], "one read of each")
     }
 
     @Test func aSecondWarmUpInsideTheThrottleReadsNothingMore() async {
         let rig = Rig(state: "installed", openSettings: false)
         rig.controller.warmUsage()
-        #expect(await eventually { rig.usage.claudeStatus == .installed })
+        #expect(await eventually { rig.usage.claudeStatus == .installed && rig.usage.agyStatus == .absent })
         let reads = rig.fake.calls.count
         rig.controller.warmUsage()
         rig.controller.warmUsage()
@@ -675,5 +916,104 @@ extension UsageHookProcessTests {
         let rig = Rig(state: "absent", cached: .installed)
         #expect(rig.model.system.claudeUsage == .installed, "the cached status, before the read returns")
         #expect(await eventually { rig.model.system.claudeUsage == .absent }, "then the read corrects it")
+    }
+
+    // MARK: Antigravity
+
+    private func agyRig(state: String = "absent", agy: String) -> Rig {
+        let rig = Rig(state: state, agy: agy)
+        rig.model.updateSystem { $0.agy = .installed }
+        return rig
+    }
+
+    @Test func openingSettingsReadsAgysStatusToo() async {
+        let rig = Rig(state: "absent", agy: "installed")
+        #expect(await eventually { rig.model.system.agyUsage == .installed })
+        #expect(rig.model.systemState.agyUsageOn && rig.usage.shows(.agy))
+        #expect(rig.fake.agyState == "installed", "reading changes nothing")
+    }
+
+    @Test func flippingAgyOnInstallsAndTheSwitchFollowsTheFile() async {
+        let rig = agyRig(agy: "absent")
+        #expect(await eventually { rig.model.system.agyUsage == .absent })
+        rig.controller.perform(.settings(.toggleAgyUsage))
+        #expect(rig.model.systemState.agyUsageBusy)
+        #expect(await eventually { !rig.model.system.agyUsageBusy })
+        #expect(rig.fake.agyState == "installed" && rig.fake.state == "absent", "only Antigravity's file changed")
+        #expect(rig.model.systemState.agyUsageOn && rig.model.systemState.agyUsageError == nil)
+        #expect(rig.usage.agyStatus == .installed && rig.usage.shows(.agy))
+        #expect(rig.fake.calls.contains("agy-statusline-install") && !rig.fake.calls.contains("statusline-install"))
+    }
+
+    @Test func flippingAgyOffRemovesItAndHidesTheLine() async {
+        let rig = agyRig(agy: "installed")
+        #expect(await eventually { rig.model.system.agyUsage == .installed })
+        rig.usage.record(reading(), for: .agy)
+        rig.controller.perform(.settings(.toggleAgyUsage))
+        #expect(await eventually { !rig.model.system.agyUsageBusy })
+        #expect(rig.fake.agyState == "absent")
+        #expect(!rig.model.systemState.agyUsageOn && rig.model.systemState.agyUsageError == nil)
+        #expect(!rig.usage.shows(.agy) && !rig.usage.stripLines(now: Date()).contains(.agy))
+    }
+
+    @Test func anAgyRefusalShowsItsErrorAndTheSwitchStaysOff() async {
+        let rig = agyRig(agy: "custom")
+        #expect(await eventually { rig.model.system.agyUsage == .custom })
+        rig.controller.perform(.settings(.toggleAgyUsage))
+        #expect(await eventually { !rig.model.system.agyUsageBusy })
+        #expect(rig.fake.agyState == "custom", "the user's own status line is untouched")
+        #expect(!rig.model.systemState.agyUsageOn)
+        #expect(rig.model.systemState.agyUsageError == SystemRows.agyUsageError(status: .custom, installing: true))
+        #expect(rig.model.systemState.claudeUsageError == nil)
+    }
+
+    @Test func aFailedAgyRemovalKeepsTheSwitchOnWithItsError() async {
+        let rig = agyRig(agy: "locked-on")
+        #expect(await eventually { rig.model.system.agyUsage == .installed })
+        rig.controller.perform(.settings(.toggleAgyUsage))
+        #expect(await eventually { !rig.model.system.agyUsageBusy })
+        #expect(rig.model.systemState.agyUsageOn)
+        #expect(rig.model.systemState.agyUsageError == SystemRows.agyUsageError(status: .installed, installing: false))
+    }
+
+    @Test func anAgyErrorClearsOnceTheFileReadsDifferentlyAndStaysOnTheSameRead() async {
+        let rig = agyRig(agy: "custom")
+        #expect(await eventually { rig.model.system.agyUsage == .custom })
+        rig.controller.perform(.settings(.toggleAgyUsage))
+        #expect(await eventually { !rig.model.system.agyUsageBusy })
+        _ = await answer { done in rig.usage.refreshAgyStatus(force: true) { done($0) } }
+        #expect(rig.model.systemState.agyUsageError != nil, "the same answer keeps the refusal")
+        rig.fake.agyState = "absent"
+        let status = await answer { done in rig.usage.refreshAgyStatus(force: true) { done($0) } }
+        #expect(status == .absent && rig.model.systemState.agyUsageError == nil)
+    }
+
+    @Test func turningAgyHooksOffNeverStrandsAnInstalledStatusLine() async {
+        let rig = Rig(state: "absent", agy: "installed")
+        #expect(await eventually { rig.model.system.agyUsage == .installed })
+        rig.model.updateSystem { $0.agy = .notInstalled }
+        #expect(rig.model.systemState.showsAgyUsage, "hooks off, status line still there: the switch to remove it stays")
+        rig.model.updateSystem { $0.agyUsage = .absent }
+        #expect(!rig.model.systemState.showsAgyUsage)
+    }
+
+    // MARK: Which status reads happen when
+
+    @Test func theRefreshAsksForBothStatusesOncePerWindow() async {
+        let fake = FakeStatusLineHook.using(state: "installed", agy: "installed")
+        let clock = UsageClock()
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, hook: fake.hook, clock: clock.now)
+        usage.refresh()
+        #expect(await eventually { usage.claudeStatus == .installed && usage.agyStatus == .installed })
+        #expect(fake.calls.sorted() == ["agy-statusline-status", "statusline-status"])
+        clock.advance(59)
+        usage.refresh()
+        #expect(fake.calls.count == 2, "inside the window nothing more is asked")
+        clock.advance(1)
+        fake.agyState = "absent"
+        usage.refresh()
+        #expect(await eventually { usage.agyStatus == .absent })
+        #expect(fake.calls.sorted() == ["agy-statusline-status", "agy-statusline-status",
+                                        "statusline-status", "statusline-status"])
     }
 }

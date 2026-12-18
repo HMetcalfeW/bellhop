@@ -11,42 +11,52 @@ enum Await {
     static let allowOutput =
         #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
     static let denyOutput =
-        #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied from your phone (Bellhop)"}}}"#
+        #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied in Bellhop"}}}"#
 
     /// `tool_input` goes whole up to this many bytes of JSON; past it `"oversize":true` replaces it.
     static let inputLimit = 64 * 1024
     /// The longest `session_id`, `cwd` and the like that is sent; a longer one is never eligible.
     static let fieldLimit = 4096
-    static let replyLimit = 1024
-    /// How long after the reply line the app has to close the connection. It closes at once; this
-    /// only bounds a stalled or misbehaving peer.
-    static let replyEOFWindowMs: Int32 = 2000
 
     static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
 
-    static func run(agent: String) -> Never {
+    private static var isDebugBuild: Bool {
+        #if DEBUG
+        true
+        #else
+        false
+        #endif
+    }
+
+    static func run(agent: AgentID) -> Never {
+        // An agent with no approval timing is never waited on: the agent shows its own prompt.
+        guard let timing = DecisionWire.timing(for: agent) else { exit(0) }
         let env = ProcessInfo.processInfo.environment
+        let paths = AwaitPaths.resolve(
+            isDebug: isDebugBuild,
+            env: env,
+            defaultHome: FileManager.default.homeDirectoryForCurrentUser,
+            timing: timing
+        )
         signal(SIGALRM) { _ in _exit(0) }
         signal(SIGPIPE, SIG_IGN)
-        alarm(UInt32(alarmSeconds(agent: agent, environment: env)))
+        alarm(paths.alarmSeconds)
 
         let input = FileHandle.standardInput.readDataToEndOfFile()
         guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
               payload["hook_event_name"] as? String == "PermissionRequest"
         else { exit(0) }
 
-        let supportDir = Installer.home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
-        let socketPath = supportDir.appendingPathComponent(DecisionWire.socketName).path
-        guard let fd = connect(to: socketPath) else { exit(0) }
-        let expected = expectedAppPath(environment: env)
-        guard let peer = verifiedPeer(fd, expected: expected, socketPath: socketPath) else { exit(0) }
+        guard let fd = connect(to: paths.decisionSocketPath) else { exit(0) }
+        guard let peer = verifiedPeer(fd, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath)
+        else { exit(0) }
 
         let (pid, tty) = agentProcess(environment: env)
         guard let line = request(agent: agent, pid: pid, tty: tty, payload: payload),
               writeAll(fd, line),
               let reply = readReply(fd),
               // The owner may have changed while we waited (an exec, a swapped listener): check again.
-              peerStillExpected(peer, expected: expected, socketPath: socketPath),
+              peerStillExpected(peer, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath),
               let output = output(forReply: reply)
         else { exit(0) }
         print(output)
@@ -56,30 +66,8 @@ enum Await {
 
     // MARK: Pure parts
 
-    /// The self-alarm in seconds. `BELLHOP_AWAIT_ALARM` can only shorten it, and is honoured only
-    /// when `BELLHOP_HOME` is set (a sandboxed test run).
-    static func alarmSeconds(agent: String, environment: [String: String]) -> Int {
-        let limit = DecisionWire.timing(agent: agent).selfAlarm
-        guard let home = environment["BELLHOP_HOME"], !home.isEmpty,
-              let text = environment["BELLHOP_AWAIT_ALARM"], let seconds = Int(text), seconds > 0
-        else { return limit }
-        return min(seconds, limit)
-    }
-
-    /// The app that must be on the other end: `Bellhop` beside this binary. `BELLHOP_APP_PATH`
-    /// overrides it only when `BELLHOP_HOME` is set, so a stray variable in a real session cannot
-    /// redirect the check.
-    static func expectedAppPath(environment: [String: String], executable: URL? = Bundle.main.executableURL) -> String {
-        if let home = environment["BELLHOP_HOME"], !home.isEmpty,
-           let override = environment["BELLHOP_APP_PATH"], !override.isEmpty {
-            return override
-        }
-        let exe = executable ?? URL(fileURLWithPath: CommandLine.arguments[0])
-        return exe.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("Bellhop").path
-    }
-
     /// One request line, newline-terminated, or nil when it cannot be built.
-    static func request(agent: String, pid: Int, tty: String, payload: [String: Any]) -> Data? {
+    static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any]) -> Data? {
         var event: [String: Any] = [:]
         var oversize = false
         for key in eventFields {
@@ -91,7 +79,7 @@ enum Await {
             if let size, size <= inputLimit { event["tool_input"] = toolInput } else { oversize = true }
         }
         func line(_ event: [String: Any]) -> Data? {
-            let envelope: [String: Any] = ["v": 1, "agent": agent, "pid": pid, "tty": tty, "event": event]
+            let envelope: [String: Any] = ["v": 1, "agent": agent.rawValue, "pid": pid, "tty": tty, "event": event]
             guard var data = try? JSONSerialization.data(
                 withJSONObject: envelope, options: [.withoutEscapingSlashes, .sortedKeys]) else { return nil }
             data.append(0x0A)
@@ -246,41 +234,7 @@ enum Await {
         }
     }
 
-    /// The one reply line (newline dropped). The app writes one reply line and closes the
-    /// connection, so a reply counts only if EOF follows the newline within `eofWindow`. Nil on EOF
-    /// before a line, an error or reset, too much, any byte after the line (already read or
-    /// arriving later: `allow` then `deny` is no answer), or no EOF in time. The window is a total
-    /// deadline, so EINTR and partial waits cannot stretch it.
-    static func readReply(_ fd: Int32, limit: Int = replyLimit, eofWindow: Int32 = replyEOFWindowMs) -> Data? {
-        var data = Data()
-        var chunk = [UInt8](repeating: 0, count: 256)
-        while data.count <= limit {
-            let n = read(fd, &chunk, chunk.count)
-            if n < 0 && errno == EINTR { continue }
-            if n <= 0 { return nil }
-            data.append(contentsOf: chunk[0..<n])
-            guard let newline = data.firstIndex(of: 0x0A) else { continue }
-            guard data.index(after: newline) == data.endIndex, awaitEOF(fd, window: eofWindow) else { return nil }
-            return Data(data[data.startIndex..<newline])
-        }
-        return nil
-    }
-
-    /// True only if `read` returns 0 within `window` milliseconds. Any byte, error or timeout is false.
-    private static func awaitEOF(_ fd: Int32, window: Int32) -> Bool {
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(window, 0)) * 1_000_000
-        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        var chunk = [UInt8](repeating: 0, count: 16)
-        while true {
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard now < deadline else { return false }
-            let remaining = Int32(min((deadline - now + 999_999) / 1_000_000, UInt64(Int32.max)))
-            let ready = poll(&pfd, 1, remaining)
-            if ready < 0 { if errno == EINTR { continue } else { return false } }
-            if ready == 0 { return false }
-            let n = read(fd, &chunk, chunk.count)
-            if n < 0 && errno == EINTR { continue }
-            return n == 0
-        }
-    }
+    /// The one reply line the app sends, or nil when there is no verified answer; see
+    /// `ReplyReader.read` for the rule.
+    static func readReply(_ fd: Int32) -> Data? { ReplyReader.read(fd) }
 }

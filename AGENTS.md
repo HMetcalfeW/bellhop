@@ -12,25 +12,27 @@ Each rule gives its reason, which usually comes from a real incident.
 - `Sources/BellhopHook/`: `bellhop-hook`, the hook binary and its installers. `Sources/BellhopSupport/`: shared code.
 - `Tests/BellhopTests/`: Swift Testing (`import Testing`, `@Test`, `@Suite`). `scripts/test-*.sh|py`:
   end-to-end checks for the hook, release, relaunch, cask and the helper scripts below.
-- `docs/plans/`: approved designs; read the plan before building its package. `docs/screens/`: committed renders.
+- Design plans are never committed: keep a plan outside the repo and name it in its queue item. A plan file left untracked in the tree also stops `worktree.sh clean`, so it is not lost silently. `docs/screens/`: committed renders.
 - `.agents/skills/`: the repo skills (see Skills). `.claude/skills/` holds symlinks to them.
 - `ARCHITECTURE.md`: the tech stack, every dependency and service, and how the pieces fit. A new
   dependency, framework, system tool or external service updates it in the same PR.
-- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`.
+- CI: `.github/workflows/macos-tests.yml` runs `scripts/test.sh` and a zero-warning release build on every PR to `main` and every push to `main`. It is advisory: the merge gate is the `local-gate` status (see Git and PRs).
 
 ## Commands
 
 ```sh
-scripts/test.sh                       # the test gate: Swift tests, hook, task-hook, release, cask, relaunch, helper scripts
+scripts/test.sh                       # the test gate: Swift tests (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
 scripts/test.sh unit --filter <Name>  # a focused Swift run (still adds the CLT flags)
 scripts/gate.sh [--runs 2]            # the merge gate: fresh zero-warning release build, full tests under temp homes, a snapshot render
+scripts/gate.sh --post-status         # the same run on a clean tree, then posts the `local-gate` commit status for the exact HEAD it tested (see Git and PRs)
 swift build -c release                # must finish with zero warnings (CI fails on any `warning:`)
 ```
 
 ## Toolchain traps
 
 - **Plain `swift test` runs 0 tests here.** With only the Command Line Tools it builds and passes
-  while running nothing. Use `scripts/test.sh`, and check that the output reports a non-zero test count.
+  while running nothing. Use `scripts/test.sh`, which fails when the Swift run reports no "Test run with
+  N tests" line or fewer tests than its floor.
 - **zsh: never name a variable `path`** (or `fpath`, `cdpath`, `manpath`). zsh ties `path` to `PATH`,
   so `path=...` wipes `PATH` and every later command fails with "command not found". Write scripts in
   bash (`#!/usr/bin/env bash`, `set -euo pipefail`), as `scripts/` already does.
@@ -52,28 +54,73 @@ swift build -c release                # must finish with zero warnings (CI fails
   owner's, `--help` included. `scripts/install-main.sh` (it relaunches the app) runs only on the
   owner's Mac after a merge. `scripts/demo.sh` drives the real app, so leave it to the owner.
   Script tests use fakes and never run the real install, relaunch or app.
-- **Tests never touch the real `~/.claude`, `~/.codex` or `~/Library/Application Support/Bellhop`.**
+- **Tests never touch the real `~/.claude`, `~/.codex`, `~/.gemini` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
-  `homeDirectoryForCurrentUser` ignores it.
+  `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
   Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
   With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
-  source is on. Never use Claude Code's login, an `ant` profile or any other credential, and never
-  call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+  source is on. The On-Device source uses Apple's on-device model through the FoundationModels
+  framework: no key, no network, and titles only. Never use Claude Code's login, an `ant` profile
+  or any other credential, and never call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally and from the status-line payloads
+  Claude Code and Antigravity CLI pipe to Bellhop's own `statusline` and `agy-statusline` commands (the hook
+  keeps only the quota windows: no account, plan, model or path).
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
   Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
   and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook
   keeps only the keys named in `HarnessCatalog` and the four requirement allow-lists; the rest of a
   reply (MCP `env`, headers, instructions, provider definitions) is never printed, logged or passed
   to the app.
+  Through `bellhop-hook harness-config write` it may also call `config/batchWrite` for ordinary
+  keys the catalog names, always with `expectedVersion` and never a `filePath`.
 - **No permission-skipping flags**, ever, in code or in commands Bellhop builds:
   `--dangerously-skip-permissions`, `--permission-mode`, `--dangerously-bypass-approvals-and-sandbox`, `-a never`.
 - **Environment through an allowlist.** Read named keys only (for example `PATH`, `BELLHOP_HOME`,
   `CODEX_HOME`). Never log or persist the environment. A child that inherits it needs a comment saying why.
 - **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
-- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json` or
-  `~/.claude/settings.json`, and don't run `bellhop-hook install`/`codex-install` against real homes, without asking.
+- **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json`,
+  `~/.claude/settings.json`, `~/.gemini/config/hooks.json` or `~/.gemini/antigravity-cli/settings.json`, and
+  don't run `bellhop-hook install`/`codex-install`/`agy-install`/`agy-statusline-install` against real
+  homes, without asking.
+- **Bellhop stops a session's process only on an explicit click, and only an idle one.** After a
+  settings write, the Agents page's Restart may send SIGTERM, once, to the one process of a Claude Code
+  session or of a Codex TUI, wait for it to exit, then resume the session in a new Terminal window.
+  Stopping a session never sends SIGKILL, SIGINT or SIGHUP, never signals a process group, never
+  escalates and never touches a Codex app-server or daemon. (Bellhop's own child processes, such as the
+  Smart Titles command, are stopped by older, pinned code that does escalate; that is not this rule.)
+  A process is signalled only after it is verified, and the proof differs by agent. Claude: the pid and
+  start time the hook recorded, the agent's own interactive program (by its resolved executable path, not
+  a helper or print run), and the session's terminal. Codex: a TUI that holds that thread's rollout open right now (argv and the store's
+  pin prove nothing, because they stay when a TUI moves to another thread) and no other thread's, that is
+  not another row's or moved on, with every Codex TUI readable, and that is the row's pin when it has one
+  and its pid and terminal when the row is bound to its TUI. The rollout is checked again at the signal.
+  Codex Restart is therefore available only while Bellhop can prove the thread, which may be rare; wrong
+  process kills are worse than a disabled button. Pid 0, 1,
+  a negative pid and Bellhop itself are never signalled, the process is looked at again just before the
+  signal, and the store is asked once more, in the same turn, whether it is still the session's. It
+  refuses unless the session is idle (not working, not waiting on an approval or a question, no
+  subagents or background commands) when clicked and again just before the signal. A click or an
+  accessibility press confirms it, never a key, and nothing restarts on its own. A process that does not
+  exit is reported and left alone. The signal is sent in `SessionStop.swift` only. `scripts/check-banned.sh`
+  is a tripwire, not a proof: across `Sources/` it fails on any new signalling spelling it recognises
+  (the pinned existing uses aside), and in `SessionStop.swift` on anything but the one pinned call and
+  its guard. Tests use the fake `SessionStopIO` and never signal a real process.
+- **The Agents page writes harness settings only at the user's click.** It may change the settings
+  that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
+  `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of
+  `~/.claude/settings.json` (named keys only, the original and a backup kept, refused when the
+  file is unparsable or has changed), Codex through its own `config/batchWrite` with
+  `expectedVersion` and never a `filePath`. Every write is a click or key in the open island,
+  confirmed in the row. A change the catalog marks as loosening is confirmed only by a pointer click
+  or an accessibility press (VoiceOver, Full Keyboard Access), never Return, Space or another key.
+  Bellhop keeps no copy of a harness setting. It never writes a no-prompt
+  mode (Claude `bypassPermissions` or `dontAsk`; Codex `approval_policy` `never`, or
+  `default_permissions` at full access), never `approval_policy` `untrusted`, never Codex
+  `sandbox_mode` with any value, and never a hook, a provider, a credential, an MCP launch field,
+  `~/.claude.json`, or an `env` member other than the one the catalog names. Every write goes
+  through `HarnessWriteGuard`, whose second check is an allowlist. A new writable setting is a
+  catalog entry, an allowlist entry and tests; a permission setting also needs a security review.
 - **No certificates in the System keychain.** Local signing uses its own keychain
   (`scripts/make-signing-identity.sh`). Installing or trusting any certificate needs the owner's approval.
 - **Releases are the owner's.** Never run `scripts/release.sh` for real, publish a GitHub release or
@@ -87,6 +134,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 
 - Every behaviour change ships with tests for the positive and the negative case. A fix gets a
   test that fails without it, so prove it by reverting the fix.
+- Never call the live on-device model in a test: inject the `OnDeviceModel` fake.
 - No wall-clock deadlines in tests. Wait on the state change, or inject a clock or a seam. Fixed
   3–4 s waits passed alone and failed under the full parallel run.
 - Test fixtures use the real command syntax. A fixture that accepted the wrong `lipo` argument
@@ -99,7 +147,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 ## Design
 
 - Apple-native: flat black island, System Settings-style menus, and settings live inside the island
-  (no separate windows or NSMenu pages). Read `docs/plans/bellhop-apple-settings.md`.
+  (no separate windows or NSMenu pages).
 - **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
   root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
 - **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it
@@ -120,10 +168,23 @@ swift build -c release                # must finish with zero warnings (CI fails
   Never add `Co-Authored-By`, "Generated with" or any AI attribution to commits, PRs or files.
   Conventional commits: `fix(scope): …`, under 72 characters.
 - **`main` is branch-protected:** a PR is required, commits must be signed, the branch must be up to
-  date with `main`, every conversation must be resolved, the "Swift and hook tests" check must pass,
-  and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner approval
-  will be enforced). Admins have no bypass.
-  Never rename that CI job, and never use `gh pr merge --admin`. A red check is fixed, not bypassed.
+  date with `main`, every conversation must be resolved, the `local-gate` commit status must be green
+  on the head, and a maintainer reviews every PR (`.github/CODEOWNERS` names @HMetcalfeW; code-owner
+  approval will be enforced). Admins have no bypass.
+  Never use `gh pr merge --admin`. A red check is fixed, not bypassed.
+- **The merge gate is the `local-gate` status on the exact head.** `scripts/gate.sh --post-status`
+  posts it from the grading session's own clean checkout, once, after the full gate passed on that
+  head; the independent review runs in parallel. A green status means only that the full gate passed
+  on that exact head. The review with no high findings is a separate rule that the merging session
+  checks before `gh pr merge`: a head with an open high finding is not merged. The script refuses a
+  dirty tree, posts `failure` naming the step that failed, and posts no `success` if HEAD moved or
+  the tree got dirty during the run. `BELLHOP_GATE_SWIFT` and `BELLHOP_GATE_TEST` are test seams
+  only, never used with a real post. The script refuses them by default when the gh seam is unset,
+  but the real control is the rule that nobody posts the status by hand, or for a head that was not
+  tested; a new head (a merge of `main` included) needs a new gate run and a new status. Hosted CI
+  (the "Swift and hook tests" job; never rename it) still runs on every PR for visibility but is
+  advisory: GitHub's macOS runners are often unavailable, and a job that never got a runner is not a
+  failure. A hosted run that fails on a real test is still investigated.
 - **Up to date means a merge.** The host's merge watcher runs `gh pr update-branch` (a merge), never
   a rebase. Resolve review conversations before merge.
 - **Once the bot account opens agent PRs, code-owner approval is enforced** and the host merges only
@@ -134,12 +195,12 @@ swift build -c release                # must finish with zero warnings (CI fails
   could not release.
 - **The grade** (the `bellhop-grade-pr` skill): `swift build -c release` with zero warnings, the FULL
   `scripts/test.sh` green on a Mac (twice if you touched timing), an independent review with no high
-  findings, snapshots rendered and inspected for UI changes, and hosted CI green on the exact head. A
-  reviewer is never the agent that wrote the code.
-- A graded, ready PR is squash-merged on green CI by a host Claude session, pinned to the graded
-  head (`--match-head-commit`). Codex sessions hand merges to a host session. Post reviews as PR
-  comments that start with the reviewer's tool and role, because `gh` comments show the owner's
-  account, and link the review from the queue item.
+  findings, snapshots rendered and inspected for UI changes, and the `local-gate` status posted for
+  the exact head. A reviewer is never the agent that wrote the code.
+- A graded, ready PR is squash-merged by a host Claude session once `local-gate` is green on the
+  graded head, pinned to that head (`--match-head-commit`). Codex sessions hand merges to a host
+  session. Post reviews as PR comments that start with the reviewer's tool and role, because `gh`
+  comments show the owner's account, and link the review from the queue item.
 - **Releases:** the steps are in `CONTRIBUTING.md` ("Releasing (maintainers)"); the owner runs them.
 - **The everyday app is the source build in `~/Applications`**, installed after each merge that
   changes `Sources/`, `Resources/` or `Package.swift` by running `scripts/install-main.sh` on the

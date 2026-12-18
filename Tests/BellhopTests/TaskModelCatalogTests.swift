@@ -3,7 +3,7 @@ import Testing
 @testable import Bellhop
 
 private func tempDir() -> URL {
-    let dir = FileManager.default.temporaryDirectory
+    let dir = TestEnv.temporaryDirectory
         .appendingPathComponent("bellhop-modelcatalog-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
@@ -92,6 +92,53 @@ private func settings(model: String? = nil, available: [String]? = nil, denied: 
         #expect(ClaudeModelSettings.read([local, project, user]).model == "opus")
     }
 
+    @Test func theHighestValidEnvironmentModelOverridesTheModelKeyAcrossFiles() {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = settingsFile(dir, "local.json", #"{"model":"fable","env":{"ANTHROPIC_MODEL":true}}"#)
+        let project = settingsFile(dir, "project.json", #"{"env":{"ANTHROPIC_MODEL":" opus ","CLAUDE_CODE_EFFORT_LEVEL":[]}}"#)
+        let user = settingsFile(dir, "user.json", #"{"env":{"ANTHROPIC_MODEL":"haiku","CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#)
+        let read = ClaudeModelSettings.read([local, project, user])
+        #expect(read.model == "opus")
+        #expect(ClaudeModelCatalog.inheritedEffort(for: nil, settings: read) == "high")
+        #expect(ClaudeModelSettings.read([local]).model == "fable")
+    }
+
+    @Test func effortFollowsTheSelectedModelAndTheHighestScopeThatSetsIt() {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = settingsFile(dir, "local.json", #"{"model":"claude-opus-5-5-20260812[1m]","effortLevel":"medium","modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"}}}"#)
+        let project = settingsFile(dir, "project.json", #"{"modelSettings":{"sonnet":{"effortLevel":"low"}},"maxEffortLevel":"high"}"#)
+        let user = settingsFile(dir, "user.json", #"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"low"},"sonnet":{"effortLevel":"high"}}}"#)
+        let read = ClaudeModelSettings.read([local, project, user])
+        #expect(ClaudeModelCatalog.inheritedEffort(for: nil, settings: read) == "high")
+        #expect(ClaudeModelCatalog.inheritedEffort(for: "sonnet", settings: read) == "medium")
+        #expect(ClaudeModelCatalog.inheritedEffort(for: "sonnet", settings: ClaudeModelSettings.read([project, user])) == "low")
+    }
+
+    @Test func malformedEffortMembersDoNotHideOtherSettingsOrLeakUnknownValues() {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let project = settingsFile(dir, "project.json", #"{"effortLevel":"invalid","modelSettings":{"opus":null,"sonnet":{"effortLevel":true},"haiku":{"effortLevel":"high"}},"env":{"OTHER_VALUE":"unrelated"}}"#)
+        let user = settingsFile(dir, "user.json", #"{"effortLevel":"low"}"#)
+        let read = ClaudeModelSettings.read([project, user])
+        #expect(ClaudeModelCatalog.inheritedEffort(for: "opus", settings: read) == "low")
+        #expect(ClaudeModelCatalog.inheritedEffort(for: "sonnet", settings: read) == "low")
+        #expect(ClaudeModelCatalog.inheritedEffort(for: "haiku", settings: read) == "high")
+        #expect(!String(reflecting: read).contains("unrelated"))
+    }
+
+    @Test func anUnsetEnvironmentOverrideAndUnsupportedEffortRemainUnknown() {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let project = settingsFile(dir, "project.json", #"{"model":"claude-opus-4-6","effortLevel":"xhigh"}"#)
+        #expect(ClaudeModelCatalog.inheritedEffort(for: nil, settings: ClaudeModelSettings.read([project])) == nil)
+        let user = settingsFile(dir, "user.json", #"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#)
+        #expect(ClaudeModelCatalog.inheritedEffort(for: nil, settings: ClaudeModelSettings.read([project, user])) == "low")
+        let local = settingsFile(dir, "local.json", #"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"unset"}}"#)
+        #expect(ClaudeModelCatalog.inheritedEffort(for: nil, settings: ClaudeModelSettings.read([local, project, user])) == nil)
+    }
+
     @Test func settingsFilesOrderAndTheBellhopHomeRule() {
         let home = URL(fileURLWithPath: "/real/home", isDirectory: true)
         let userUnderHome = home.appendingPathComponent(".claude/settings.json")
@@ -117,13 +164,13 @@ private func settings(model: String? = nil, available: [String]? = nil, denied: 
         let options = ClaudeModelCatalog.options(settings(), custom: nil)
         #expect(ids(options) == [nil, "opus", "sonnet", "haiku", "fable"])
         #expect(options.offersCustom)
-        #expect(options.models.map(\.name) == ["Default", "Opus", "Sonnet", "Haiku", "Fable"])
+        #expect(options.models.map(\.name) == ["Agent default", "Opus", "Sonnet", "Haiku", "Fable"])
     }
 
     @Test func defaultNameFollowsTheSettingsModel() {
         #expect(ClaudeModelCatalog.options(settings(model: "fable"), custom: nil).models[0].name == "Default · Fable")
         #expect(ClaudeModelCatalog.options(settings(model: "claude-opus-5-5"), custom: nil).models[0].name == "Default · Opus 5.5")
-        #expect(ClaudeModelCatalog.options(settings(model: nil), custom: nil).models[0].name == "Default")
+        #expect(ClaudeModelCatalog.options(settings(model: nil), custom: nil).models[0].name == "Agent default")
         #expect(ClaudeModelCatalog.options(settings(model: "fable"), custom: nil).models[0].id == nil)
     }
 
@@ -314,9 +361,8 @@ private let accountJSON = #"""
         #expect(catalog.source == .account)
         #expect(catalog.models.count == 2)
         #expect(changes == 2)
-        #expect(catalog.defaultModel?.id == "gpt-6-luna")
-        #expect(catalog.defaultName == "Default · GPT-6-Luna")
-        #expect(catalog.defaultEfforts == ["low", "ultra"])
+        #expect(catalog.defaultModel == CodexModel(id: "gpt-6-luna", name: "GPT-6-Luna",
+                                                efforts: ["low", "ultra"], isDefault: true))
         #expect(catalog.statusNote == nil)
     }
 
@@ -329,8 +375,6 @@ private let accountJSON = #"""
         #expect(catalog.state == .loaded)
         #expect(catalog.source == .bundled)
         #expect(catalog.defaultModel == nil)
-        #expect(catalog.defaultName == "Default")
-        #expect(catalog.defaultEfforts.isEmpty)
         #expect(catalog.statusNote == "Built-in list. Your account's models didn't load.")
     }
 

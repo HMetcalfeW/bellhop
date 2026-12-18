@@ -240,7 +240,22 @@ private struct Reply {
             // A name the contract would have to alter cannot be written back, so it is not offered.
             member is [String: Any] && CodexConfigProjection.clean(name) == name ? name : nil
         }.sorted().prefix(CodexConfigProjection.maxItems)
-        return try instances.compactMap { try reading(setting, instance: $0) }
+        let held = userMembers(of: table)
+        return try instances.compactMap { instance in
+            var found = try reading(setting, instance: instance)
+            found?.inUserFile = held.contains(instance) && HarnessWriteGuard.isMember(instance, of: .codex)
+            return found
+        }
+    }
+
+    /// The members of the table that the user layer holds, by raw key; a layer that is off holds none.
+    private func userMembers(of table: [HarnessPathPart]) -> Set<String> {
+        var held = Set<String>()
+        for layer in layers where layer.enabled && layer.source.layer == .user {
+            guard let members = Self.lookup(table, instance: nil, in: layer.config) as? [String: Any] else { continue }
+            for (name, member) in members where member is [String: Any] { held.insert(name) }
+        }
+        return held
     }
 
     private func reading(_ setting: HarnessSetting, instance: String?) throws -> HarnessReading? {

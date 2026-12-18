@@ -18,6 +18,7 @@ enum Snapshot {
         var hover: IslandTarget? = nil
         var historyOpen = false
         var freezeBeforeQuestion = false
+        var showsJumpHints = false
         var recovery: JumpIssue? = nil
         var recentRecovery = false
         var finderQuery: String? = nil
@@ -30,6 +31,7 @@ enum Snapshot {
         var tree: AgentTreeDisclosure? = nil
         var referenceDate: Date? = nil
         var notices: [StatusNotice] = []
+        var approval: ApprovalDemo? = nil
 
         @MainActor func island(ui: IslandUI) -> IslandView {
             let clock = newTask || usage != nil ? Snapshot.fixtureDate : referenceDate
@@ -59,6 +61,7 @@ enum Snapshot {
             let longHistory = HistoryStore(preview: demoLongHistory())
             let gitContext = demoGitContextStore()
             let sameFolder = demoSameFolderStore()
+            let antigravity = demoAntigravityStore()
             let smart = demoSmartStore()
             RowLabels.clockTimeZone = TimeZone(identifier: "UTC")!
             RowLabels.clockLocale = Locale(identifier: "en_US")
@@ -67,10 +70,12 @@ enum Snapshot {
                 Shot(name: "1-collapsed", store: full, history: history, mode: .collapsed),
                 Shot(name: "2-peek-question", store: full, history: history, mode: .peek, peek: "d2"),
                 Shot(name: "3-expanded", store: full, history: recent, mode: .expanded),
+                Shot(name: "3-expanded-keyboard", store: full, history: recent, mode: .expanded, showsJumpHints: true),
                 Shot(name: "3-expanded-distinct-folder-paths", store: demoMatchingFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-long-folder-paths", store: demoLongFolders(), history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-same-folder", store: sameFolder, history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-history-shown", store: full, history: recent, mode: .expanded, historyOpen: true),
+                Shot(name: "3-expanded-antigravity", store: antigravity, history: noHistory, mode: .expanded),
                 Shot(name: "3-expanded-hover", store: full, history: recent, mode: .expanded, hover: .jump("d3")),
                 Shot(name: "3-expanded-hover-dismiss", store: full, history: recent, mode: .expanded, hover: .dismiss("d3")),
                 Shot(name: "4-empty-history", store: empty, history: history, mode: .expanded),
@@ -87,9 +92,12 @@ enum Snapshot {
                 Shot(name: "12-recent-recovery", store: full, history: recent, mode: .expanded,
                      recovery: .codexCommandMissing, recentRecovery: true),
                 Shot(name: "11-jump-recovery-closed", store: full, history: recent, mode: .expanded, recovery: .codexTerminalClosed),
+                Shot(name: "11-jump-recovery-no-terminal", store: full, history: recent, mode: .expanded, recovery: .codexNoTerminal),
                 Shot(name: "11-jump-recovery-unknown", store: full, history: recent, mode: .expanded, recovery: .codexTabNotFound),
                 Shot(name: "11-jump-recovery-denied", store: full, history: recent, mode: .expanded, recovery: .automationDenied),
                 Shot(name: "12-session-finder", store: full, history: history, mode: .expanded, finderQuery: "site"),
+                Shot(name: "12-session-finder-questions", store: demoStore(questionBatch: true), history: history,
+                     mode: .expanded, finderQuery: "is:question "),
                 Shot(name: "12-session-finder-recovery", store: full, history: history, mode: .expanded,
                      recovery: .automationDenied, finderQuery: "site"),
                 Shot(name: "settings-clip-recovery", store: full, history: history, mode: .expanded,
@@ -115,6 +123,21 @@ enum Snapshot {
                      notices: [.restartAfterDifferentVersion]),
                 Shot(name: "16-notices-both", store: working, history: noHistory, mode: .expanded,
                      notices: [.eventSocketFailed(reason: "No permission to create Bellhop's socket."), .restartAfterUpdate]),
+                Shot(name: "16-collapsed-notice-app-update", store: full, history: history, mode: .collapsed,
+                     notices: [updateNotice(.available("0.3.1"))]),
+                Shot(name: "16-notice-app-update-available", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.available("0.3.1"))]),
+                Shot(name: "16-notice-app-update-available-hover", store: full, history: recent, mode: .expanded,
+                     hover: .notice(.update), notices: [updateNotice(.available("0.3.1"))]),
+                Shot(name: "16-notice-app-update-downloading", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.downloading("0.3.1", fraction: 0.42))]),
+                Shot(name: "16-notice-app-update-ready", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.ready("0.3.1"))]),
+                Shot(name: "16-notice-app-update-failed", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.failed(.unreachable))]),
+                // The longest version string the title and its button have to share a row with.
+                Shot(name: "16-notice-app-update-long", store: full, history: recent, mode: .expanded,
+                     notices: [updateNotice(.available("10.10.10"))]),
                 Shot(name: "17-expanded-smart-titles", store: smart, history: noHistory, mode: .expanded),
                 Shot(name: "17-peek-smart-summary", store: smart, history: noHistory, mode: .peek, peek: "m2"),
                 Shot(name: "17-peek-smart-long-title", store: smart, history: noHistory, mode: .peek, peek: "m4"),
@@ -125,11 +148,17 @@ enum Snapshot {
             shots += UsageDemo.allCases.map {
                 Shot(name: "14-expanded-usage-\($0.rawValue)", store: empty, history: noHistory, mode: .expanded, usage: $0)
             }
+            shots += ApprovalDemo.allCases.map {
+                Shot(name: $0.fileName, store: $0.store, history: noHistory, mode: $0.mode, peek: $0.peek,
+                     hover: $0.hover, notices: $0.notices, approval: $0)
+            }
             for shot in shots {
                 let ui = IslandUI()
-                ui.notch = CGSize(width: 200, height: 37)
+                ui.notch = shot.approval?.notch ?? CGSize(width: 200, height: 37)
                 ui.mode = shot.mode
+                ui.showsJumpHints = shot.showsJumpHints
                 ui.peekID = shot.peek
+                if let approval = shot.approval { ui.approval = approval.display(sessions: shot.store.ordered, at: Date()) }
                 ui.peekGeneration = 1
                 ui.hovered = shot.hover
                 for notice in shot.notices { ui.notices.raise(notice) }
@@ -180,12 +209,14 @@ enum Snapshot {
                 .frame(width: w, height: h)
                 .environment(\.colorScheme, .dark)
                 .environment(\.bellhopSnapshot, true)
-                write(view, out.appendingPathComponent("\(shot.name).png"))
+                write(view.environment(\.bellhopSnapshotContrast, shot.approval == .contrast),
+                      out.appendingPathComponent("\(shot.name).png"))
             }
             write(MarkSheet().environment(\.bellhopSnapshot, true), out.appendingPathComponent("8-mark-sheet.png"))
             writeLegend(out)
             writeSettingsShots(out)
             writeStatusItemShots(out, full: full, recent: recent)
+            writeApprovalStatusItemShot(out)
             print("Wrote snapshots to \(out.path)")
         }
     }
@@ -193,7 +224,12 @@ enum Snapshot {
     /// Off unless `--local-icons`, so committed screenshots never carry a third-party logo.
     @MainActor static func configureIcons(localIcons: Bool, icons: AgentIcons = .shared) {
         icons.enabled = localIcons
-        if localIcons { for agent in ["claude", "codex"] { icons.resolveNow(agent: agent) } }
+        if localIcons { for agent in ["claude", "codex", "agy"] { icons.resolveNow(agent: agent) } }
+    }
+
+    /// The updater's notice for a phase in a shot; every phase used here has one.
+    static func updateNotice(_ phase: UpdatePhase) -> StatusNotice {
+        StatusNotice.appUpdate(for: phase)!
     }
 
     @MainActor static func write(_ view: some View, _ url: URL) {
@@ -243,23 +279,42 @@ enum Snapshot {
     // MARK: Demo data
 
     /// `codexOnly`: Claude's switch is off, so the strip has Codex's line alone. `none`: both
-    /// switches are off, so there is no strip.
+    /// switches are off, so there is no strip. `threeLines`: Antigravity's status line is installed
+    /// too. `agyOnly`: it is the only line. `staleAgy`: all three, Antigravity last read an hour ago.
+    /// `waitingAgy`: Antigravity's status line is installed but has not run yet, so its line waits.
     fileprivate enum UsageDemo: String, CaseIterable {
         case fresh, stale, codexOnly = "codex-only", none
+        case threeLines = "three-lines", agyOnly = "agy-only", staleAgy = "stale-agy", waitingAgy = "waiting-agy"
+
+        var sources: [UsageSource] {
+            switch self {
+            case .fresh, .stale: [.claude, .codex]
+            case .codexOnly: [.codex]
+            case .none: []
+            case .threeLines, .staleAgy: [.claude, .codex, .agy]
+            case .agyOnly: [.agy]
+            case .waitingAgy: [.claude, .codex, .agy]
+            }
+        }
+
+        /// The sources that have a reading; Antigravity's status line is on without one in `waitingAgy`.
+        var readings: [UsageSource] { self == .waitingAgy ? [.claude, .codex] : sources }
     }
 
     private static func demoUsage(_ demo: UsageDemo, now: Date) -> TaskUsage {
-        let claudeOn = demo == .fresh || demo == .stale
+        let on = demo.sources
         let usage = TaskUsage(codexRoot: demoRoot, support: demoRoot, hook: demoRoot.appendingPathComponent("bellhop-hook"),
-                              claudeStatus: claudeOn ? .installed : .absent, showCodex: demo != .none)
-        guard demo != .none else { return usage }
-        let seenAt = now.addingTimeInterval(demo == .stale ? -3600 : -120)
-        for (harness, used) in [(TaskHarness.claude, 78.0), (.codex, 36.0)] where claudeOn || harness == .codex {
+                              claudeStatus: on.contains(.claude) ? .installed : .absent,
+                              agyStatus: on.contains(.agy) ? .installed : .absent, showCodex: on.contains(.codex))
+        let used: [UsageSource: Double] = [.claude: 78, .codex: 36, .agy: 52]
+        for source in demo.readings {
+            let stale = demo == .stale || (demo == .staleAgy && source == .agy)
+            let seenAt = now.addingTimeInterval(stale ? -3600 : -120)
             let limits = [
-                LimitWindow(minutes: 300, used: used, reset: now.timeIntervalSince1970 + 8700),
-                LimitWindow(minutes: 10_080, used: used / 2, reset: now.timeIntervalSince1970 + 201_600)
+                LimitWindow(minutes: 300, used: used[source] ?? 0, reset: now.timeIntervalSince1970 + 8700),
+                LimitWindow(minutes: 10_080, used: (used[source] ?? 0) / 2, reset: now.timeIntervalSince1970 + 201_600)
             ].compactMap { $0 }
-            usage.record(UsageReading(windows: limits, seenAt: seenAt), for: harness)
+            usage.record(UsageReading(windows: limits, seenAt: seenAt), for: source)
         }
         return usage
     }
@@ -384,7 +439,7 @@ enum Snapshot {
 
     /// Five sessions: four in one folder, one Codex, one working row with two subagents and a
     /// shell, one with a dev server still running, one untitled.
-    static func demoStore(only: Set<String>? = nil) -> SessionStore {
+    static func demoStore(only: Set<String>? = nil, questionBatch: Bool = false) -> SessionStore {
         let projects = demoRoot.appendingPathComponent("Projects").path
         let site = "\(projects)/site"
         let store = inlineStore()
@@ -418,9 +473,13 @@ enum Snapshot {
                     "tool_input": ["file_path": "\(projects)/bellhop/Sources/Bellhop/IslandController.swift"]], ago: 20)
 
         send("d2", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Codex hook installer", "model": "claude-sonnet-5-5"], ago: 12 * 60)
+        var questions: [[String: Any]] = [
+            ["question": "Install the Codex hooks globally or only for this project?",
+             "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]],
+        ]
+        if questionBatch { questions.append(["question": "Keep the current hook settings?"]) }
         send("d2", ["hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
-                    "tool_input": ["questions": [["question": "Install the Codex hooks globally or only for this project?",
-                                                  "options": [["label": "Global"], ["label": "This project"], ["label": "Ask each time"]]]]]],
+                    "tool_input": ["questions": questions]],
              ago: 75)
 
         send("d3", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Fix flaky history parser test", "model": "gpt-6.2-sol"],
@@ -436,6 +495,44 @@ enum Snapshot {
                     "background_tasks": [["id": "bx1", "type": "shell", "command": "npm run dev"]]], ago: 60)
 
         send("d5", ["hook_event_name": "SessionStart", "source": "startup", "model": "claude-opus-5-5"], ago: 10 * 60, extra: ["tty": "ttys007"])
+        return store
+    }
+
+    /// Antigravity CLI beside Claude Code. Antigravity sends no session title, so its rows are named by
+    /// their first prompt: one working on a test run, one at your turn with a prompt too long for its row.
+    static func demoAntigravityStore() -> SessionStore {
+        let projects = demoRoot.appendingPathComponent("Projects").path
+        let store = inlineStore()
+        let now = Date().timeIntervalSince1970
+        func send(_ id: String, _ event: [String: Any], ago: Double, agent: String, cwd: String) {
+            var ev = event
+            ev["session_id"] = id
+            ev["cwd"] = cwd
+            store.ingest(["ts": now - ago, "event": ev, "env": demoEnv, "agent": agent], replay: true)
+        }
+        let api = "\(projects)/api"
+        send("a1", ["hook_event_name": "SessionStart", "source": "startup", "model": "auto"],
+             ago: 8 * 60, agent: AgentID.agy.rawValue, cwd: api)
+        send("a1", ["hook_event_name": "UserPromptSubmit", "prompt": "Run the unit tests and fix whatever fails"],
+             ago: 7 * 60, agent: AgentID.agy.rawValue, cwd: api)
+        // The installer registers no PreToolUse, so a working Antigravity row never shows a running tool.
+        send("a1", ["hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "t1",
+                    "tool_input": ["command": "npm test"]], ago: 25, agent: AgentID.agy.rawValue, cwd: api)
+
+        let web = "\(projects)/web"
+        send("a2", ["hook_event_name": "SessionStart", "source": "startup", "model": "auto"],
+             ago: 20 * 60, agent: AgentID.agy.rawValue, cwd: web)
+        send("a2", ["hook_event_name": "UserPromptSubmit",
+                    "prompt": "Walk through every route in the web app, list the ones that still fetch on the client, and propose which could move to server components without changing the loading states"],
+             ago: 19 * 60, agent: AgentID.agy.rawValue, cwd: web)
+        send("a2", ["hook_event_name": "Stop"], ago: 3 * 60, agent: AgentID.agy.rawValue, cwd: web)
+
+        send("c1", ["hook_event_name": "SessionStart", "source": "startup", "session_title": "Notch hover feels slow to open",
+                    "model": "claude-opus-5-5"], ago: 14 * 60, agent: "claude", cwd: projects)
+        send("c1", ["hook_event_name": "UserPromptSubmit", "prompt": "make the island feel native"],
+             ago: 13 * 60, agent: "claude", cwd: projects)
+        send("c1", ["hook_event_name": "Stop", "last_assistant_message": "The island now opens on hover without a pause."],
+             ago: 90, agent: "claude", cwd: projects)
         return store
     }
 
@@ -777,6 +874,7 @@ extension Snapshot {
         case .noPrompt: 250      // Permissions, under the model and context groups
         case .longProfile: 250   // the long permission profile name, in the same group
         case .managed: 640       // Web search, under TOOLS
+        case .toggleConfirm: 640 // the MCP server row, under Web search
         default: 0
         }
     }
@@ -818,10 +916,17 @@ enum SmartSettingsDemoState: String, CaseIterable {
     case model, modelList = "model-list", modelListFailed = "model-list-failed", modelBadID = "model-bad-id", sent
     case modelNotFound = "model-not-found"
     case rootReady = "root-ready", rootRejected = "root-rejected"
+    case onDevice = "on-device", onDeviceAIOff = "on-device-ai-off", onDeviceNotReady = "on-device-not-ready"
+    case onDeviceIneligible = "on-device-ineligible", onDeviceIneligibleSelected = "on-device-ineligible-selected"
+    case onDeviceOldMacOS = "on-device-old-macos", onDeviceNotInBuild = "on-device-not-in-build"
+    case onDeviceTested = "on-device-tested", onDeviceTooLong = "on-device-too-long"
+    case onDeviceNotResponding = "on-device-not-responding", commandTitlesOnly = "command-titles-only"
+    case rootOnDeviceNotReady = "root-on-device-not-ready", rootOnDeviceNotResponding = "root-on-device-not-responding"
 
     var fileName: String {
         switch self {
-        case .rootReady, .rootRejected: "settings-\(rawValue.replacingOccurrences(of: "root-", with: "root-smart-"))"
+        case .rootReady, .rootRejected, .rootOnDeviceNotReady, .rootOnDeviceNotResponding:
+            "settings-\(rawValue.replacingOccurrences(of: "root-", with: "root-smart-"))"
         default: "settings-smart-\(rawValue)"
         }
     }
@@ -830,7 +935,7 @@ enum SmartSettingsDemoState: String, CaseIterable {
         switch self {
         case .model, .modelList, .modelListFailed, .modelBadID, .modelNotFound: .smartModel
         case .sent: .smartSent
-        case .rootReady, .rootRejected: .root
+        case .rootReady, .rootRejected, .rootOnDeviceNotReady, .rootOnDeviceNotResponding: .root
         default: .smart
         }
     }
@@ -869,6 +974,31 @@ enum SmartSettingsDemoState: String, CaseIterable {
             s.provider = .claudeAPI; s.keyStatus = key; s.model = "claude-opus-9-9"; s.problem = .modelNotFound
             s.requestsToday = 4
         case .sent: break
+        case .onDevice:
+            s.provider = .onDevice; s.requestsToday = 14
+        case .onDeviceAIOff:
+            s.provider = .onDevice; s.onDeviceStatus = .appleIntelligenceOff
+        case .onDeviceNotReady, .rootOnDeviceNotReady:
+            s.provider = .onDevice; s.onDeviceStatus = .notReady
+        case .onDeviceIneligible:
+            s.onDeviceStatus = .notEligible
+        case .onDeviceIneligibleSelected:
+            s.provider = .onDevice; s.onDeviceStatus = .notEligible
+        case .onDeviceOldMacOS:
+            s.onDeviceStatus = .needsMacOS26
+        case .onDeviceNotInBuild:
+            s.onDeviceStatus = .notInBuild
+        case .onDeviceTested:
+            s.provider = .onDevice; s.requestsToday = 15
+            s.test = .passed(title: "Speed up hover", seconds: 0.7)
+        case .onDeviceTooLong:
+            s.provider = .onDevice; s.requestsToday = 15
+            s.test = .failed(reason: SmartCopy.reason(for: .overLimit))
+        case .onDeviceNotResponding, .rootOnDeviceNotResponding:
+            s.provider = .onDevice; s.problem = .notResponding; s.requestsToday = 20
+        case .commandTitlesOnly:
+            s.provider = .command; s.commandStatus = .chosen(fileName: "ollama-classifier"); s.commandModel = "llama3.2"
+            s.refusedTask = .turnSummary; s.requestsToday = 31
         }
         switch self {
         case .modelList:
@@ -1036,5 +1166,210 @@ struct StateLegend: View {
         .padding(EdgeInsets(top: 14, leading: 20, bottom: 36, trailing: 20))
         .background(Theme.surface)
         .environment(\.colorScheme, .dark)
+    }
+}
+
+// MARK: - The approval card
+
+/// The approval card in each state a user can meet it in. The requests are fixtures: nothing here
+/// is read from this Mac, and no shot shows a real request.
+enum ApprovalDemo: String, CaseIterable {
+    case armed, unarmed, hoverOpened = "hover-opened", longCommand = "long-command", tooLong = "too-long"
+    case editEscape = "edit-escape", queue, codex, peek, highlighted
+    case longTitle = "long-title", realNotch = "real-notch", contrast = "increase-contrast"
+
+    var fileName: String { "17-approval-\(rawValue)" }
+
+    var mode: IslandMode { self == .peek ? .peek : .expanded }
+    var peek: String? { self == .peek ? "p1" : nil }
+    var hover: IslandTarget? { self == .highlighted ? .approvalCard : nil }
+    var notices: [StatusNotice] { self == .realNotch ? [.restartAfterUpdate] : [] }
+    private var userOpened: Bool { self != .hoverOpened && self != .peek }
+    private var armed: Bool { userOpened && self != .unarmed }
+
+    /// The notch of a Mac with a camera housing, from the display geometry the app lays out against
+    /// (the same fixture as the tests': a 1512 x 982 panel with a 37 pt safe area and 656 pt of
+    /// menu bar either side of the housing).
+    var notch: CGSize? {
+        guard self == .realNotch else { return nil }
+        let display = DisplayInfo(frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                                  visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
+                                  safeAreaTop: 37, auxiliaryLeftWidth: 656, auxiliaryRightWidth: 656)
+        return DisplayGeometry.placement(on: display).notch
+    }
+
+    var store: SessionStore { Self.store(sessions, requests: requests) }
+
+    func display(sessions live: [AgentSession], at now: Date) -> ApprovalDisplay {
+        let requests = self.requests.enumerated().map { i, spec in
+            LocalRequest(id: "r\(i)", agent: spec.session.agent, sessionID: spec.session.id, agentID: nil, tool: spec.tool,
+                         cwd: spec.session.cwd,
+                         detail: ApprovalDetail.render(tool: spec.tool, input: spec.input, cwd: spec.session.cwd,
+                                                       oversize: false, home: Snapshot.demoRoot.path),
+                         offeredAt: -spec.age)
+        }
+        let queues = ApprovalQueues(requests: requests)
+        var display = ApprovalDisplay()
+        display.open = queues.open
+        display.position = queues.position
+        display.stubs = queues.stubs
+        display.userOpened = userOpened
+        display.armed = armed
+        display.waiting = Set(requests.map(\.sessionID))
+        for (i, spec) in self.requests.enumerated() { display.since["r\(i)"] = now.addingTimeInterval(-spec.age) }
+        return display
+    }
+
+    // MARK: Fixtures
+
+    private struct SessionSpec {
+        var id: String
+        var title: String
+        var agent = "claude"
+        var model = "claude-sonnet-5-5"
+        var folder: String
+        enum Phase { case waiting, working, yourTurn }
+        var phase: Phase
+
+        var cwd: String { Snapshot.demoRoot.appendingPathComponent("Projects/\(folder)").path }
+        var waiting: Self { var s = self; s.phase = .waiting; return s }
+        var working: Self { var s = self; s.phase = .working; return s }
+    }
+
+    private struct RequestSpec {
+        var session: SessionSpec
+        var tool: String
+        var input: [String: Any]?
+        var age: TimeInterval
+    }
+
+    private static let retry = SessionSpec(id: "p1", title: "Fix flaky retry test", model: "claude-opus-5-5", folder: "bellhop", phase: .waiting)
+    private static let notchSession = SessionSpec(id: "p2", title: "Notch hover feels slow", agent: "codex", model: "gpt-6.2-sol",
+                                                  folder: "bellhop", phase: .working)
+    private static let hero = SessionSpec(id: "p3", title: "Landing page hero animation", folder: "site", phase: .yourTurn)
+    private static let seed = SessionSpec(id: "p4", title: "Seed the demo data", folder: "site", phase: .waiting)
+    private static let fixtures = SessionSpec(id: "p5", title: "Regenerate fixtures", folder: "bellhop", phase: .waiting)
+    private static let motion = SessionSpec(id: "p6", title: "Tune the open spring", folder: "bellhop", phase: .waiting)
+    private static let refactor = SessionSpec(id: "p7", title: Snapshot.longTitle, folder: "site", phase: .waiting)
+
+    private static let npmTest: [String: Any] = ["command": "npm test -- --filter RetryPolicy"]
+    private static let swiftBuild: [String: Any] = ["command": "swift build -c release"]
+
+    private var sessions: [SessionSpec] {
+        switch self {
+        case .armed, .unarmed, .hoverOpened, .highlighted, .peek, .realNotch, .contrast: [Self.retry, Self.notchSession, Self.hero]
+        case .longCommand: [Self.seed, Self.notchSession]
+        case .tooLong: [Self.fixtures, Self.notchSession]
+        case .editEscape: [Self.motion, Self.notchSession]
+        case .queue: [Self.retry, Self.hero.waiting, Self.notchSession.waiting]
+        case .codex: [Self.notchSession.waiting, Self.retry.working]
+        case .longTitle: [Self.refactor, Self.notchSession]
+        }
+    }
+
+    private var requests: [RequestSpec] {
+        switch self {
+        case .armed, .unarmed, .hoverOpened, .highlighted, .peek, .contrast:
+            [RequestSpec(session: Self.retry, tool: "Bash", input: Self.npmTest, age: 12)]
+        case .realNotch:
+            [RequestSpec(session: Self.retry, tool: "Bash", input: ["command": Self.heredoc, "run_in_background": false], age: 12)]
+        case .longCommand:
+            [RequestSpec(session: Self.seed, tool: "Bash", input: ["command": Self.heredoc, "run_in_background": false], age: 4)]
+        case .tooLong:
+            [RequestSpec(session: Self.fixtures, tool: "Write",
+                         input: ["file_path": "Tests/Fixtures/sessions.json",
+                                 "content": (1...30).map { "{ \"session\": \($0) }" }.joined(separator: "\n")], age: 9)]
+        case .editEscape:
+            [RequestSpec(session: Self.motion, tool: "Edit",
+                         input: ["file_path": "Sources/Bellhop/Motion.swift",
+                                 "old_string": "static let dwell: TimeInterval = 0.12",
+                                 "new_string": "static let dwell: TimeInterval = 0.08\u{200B}"], age: 7)]
+        case .queue:
+            [RequestSpec(session: Self.retry, tool: "Bash", input: Self.npmTest, age: 40),
+             RequestSpec(session: Self.retry, tool: "Read", input: ["file_path": "Package.swift"], age: 12),
+             RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31),
+             RequestSpec(session: Self.hero, tool: "Edit",
+                         input: ["file_path": "src/Hero.tsx", "old_string": "ease: 0.4", "new_string": "ease: 0.6"], age: 4)]
+        case .codex:
+            [RequestSpec(session: Self.notchSession, tool: "shell", input: Self.swiftBuild, age: 31)]
+        case .longTitle:
+            [RequestSpec(session: Self.refactor, tool: "Bash", input: ["command": Self.longLine], age: 6)]
+        }
+    }
+
+    private static let heredoc = """
+        python3 - <<'EOF'
+        import json, pathlib
+        rows = json.loads(pathlib.Path("seed.json").read_text())
+        for r in rows:
+            pathlib.Path("out", r["name"]).write_text(r["body"])
+        EOF
+        """
+    /// One line that does not fit the box: it wraps with a mark at the start of each row it spills onto.
+    private static let longLine = "swift test --filter 'ClickPolicyTests|KeyPolicyTests|ControllerKeyboardTests|ApprovalCardTests' --parallel --enable-code-coverage --verbose"
+
+    private static func store(_ specs: [SessionSpec], requests: [RequestSpec]) -> SessionStore {
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.detailsLookup = { agent, _, _ in agent == "codex" ? TitleLookup.Details(originator: "codex-tui") : nil }
+        defer { store.detailsLookup = nil }
+        let now = Date().timeIntervalSince1970
+        for (i, spec) in specs.enumerated() {
+            func send(_ event: [String: Any], ago: Double) {
+                var ev = event
+                ev["session_id"] = spec.id
+                ev["cwd"] = spec.cwd
+                store.ingest(["ts": now - ago, "event": ev, "env": Snapshot.demoEnv, "agent": spec.agent], replay: true)
+            }
+            send(["hook_event_name": "SessionStart", "source": "startup", "session_title": spec.title, "model": spec.model],
+                 ago: Double(900 - i * 60))
+            switch spec.phase {
+            case .waiting:
+                let asked = requests.first { $0.session.id == spec.id }
+                send(["hook_event_name": "PermissionRequest", "tool_name": asked?.tool ?? "Bash",
+                      "tool_input": asked?.input ?? Self.npmTest], ago: 12)
+            case .working:
+                send(["hook_event_name": "PreToolUse", "tool_name": "Edit",
+                      "tool_input": ["file_path": "\(spec.cwd)/Sources/Bellhop/IslandController.swift"]], ago: 20)
+            case .yourTurn:
+                send(["hook_event_name": "Stop", "last_assistant_message": "The hero now eases in over 600 ms."], ago: 60)
+            }
+        }
+        return store
+    }
+}
+
+extension Snapshot {
+    /// The card on a display with no camera housing: a plain menu bar with Bellhop's item, and the
+    /// panel hung under it.
+    @MainActor static func writeApprovalStatusItemShot(_ out: URL) {
+        let demo = ApprovalDemo.armed
+        let store = demo.store
+        let ui = IslandUI()
+        ui.notch = CGSize(width: 0, height: DisplayGeometry.noNotchHeaderHeight)
+        ui.hasNotch = false
+        ui.mode = .expanded
+        ui.approval = demo.display(sessions: store.ordered, at: Date())
+        let sessions = store.ordered
+        let body = Metrics.frameSize(.expanded, ui, sessions, [])
+        let w: CGFloat = 760, bar = plainMenuBar, extras: CGFloat = 150
+        let h = bar + body.height + 60
+        let image = StatusItemImage.make(StatusItemContent.make(sessions, now: Date()))
+        let itemWidth = max(image.size.width, 18) + 12
+        let anchor = CGRect(x: w - extras - itemWidth, y: h - bar, width: itemWidth, height: bar)
+        let display = DisplayInfo(frame: CGRect(x: 0, y: 0, width: w, height: h),
+                                  visibleFrame: CGRect(x: 0, y: 0, width: w, height: h - bar))
+        let panel = Metrics.panelSize(notch: ui.notch)
+        let placed = DisplayGeometry.anchoredFrame(anchor: anchor, panel: panel, bodyWidth: body.width, displays: [display])
+        let view = ZStack(alignment: .topLeading) {
+            StatusBackdrop(image: image, itemWidth: itemWidth, extrasWidth: extras, pressed: true)
+                .frame(width: w, height: h)
+            IslandView(store: store, history: HistoryStore(preview: []), ui: ui)
+                .frame(width: panel.width, height: h - bar, alignment: .top)
+                .offset(x: placed?.minX ?? 0, y: bar)
+        }
+        .frame(width: w, height: h, alignment: .topLeading)
+        .environment(\.colorScheme, .dark)
+        .environment(\.bellhopSnapshot, true)
+        write(view, out.appendingPathComponent("17-approval-status-item.png"))
     }
 }

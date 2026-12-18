@@ -16,7 +16,6 @@ import Testing
         let controller: IslandController
         let store: SessionStore
         let window: IslandPanel?
-        private let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
         init(hosted: Bool = false, depth: Int = 0, accessibilityFixture: Bool = false,
              fixture: SessionStore? = nil, peekID: String? = nil) throws {
@@ -32,14 +31,11 @@ import Testing
                 return
             }
             let size = Metrics.panelSize(notch: c.ui.notch)
-            let updates = changes.continuation
             let view = IslandView(store: store, history: history, ui: c.ui, referenceDate: referenceDate)
                 .frame(width: size.width, height: size.height)
                 .environment(\.islandPerform) { c.perform($0) }
                 .transformEnvironment(\.accessibilityEnabled) { if accessibilityFixture { $0 = true } }
                 .transformEnvironment(\.bellhopSnapshot) { if accessibilityFixture { $0 = true } }
-                .onPreferenceChange(TargetFramesKey.self) { _ in updates.yield(()) }
-                .onPreferenceChange(ListRegionKey.self) { _ in updates.yield(()) }
             let hosting = NSHostingView(rootView: view)
             let window = IslandPanel(frame: CGRect(origin: .zero, size: size))
             self.window = window
@@ -68,15 +64,6 @@ import Testing
             return window
         }
 
-        func trackScrollGeometry(_ clip: NSClipView) -> [any NSObjectProtocol] {
-            clip.postsBoundsChangedNotifications = true
-            clip.postsFrameChangedNotifications = true
-            let updates = changes.continuation
-            return [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification].map { name in
-                NotificationCenter.default.addObserver(forName: name, object: clip, queue: nil) { _ in updates.yield(()) }
-            }
-        }
-
         func pressArrow(_ code: Int, times: Int) throws {
             let window = try #require(window)
             let arrow = code == KeyPolicy.down ? NSDownArrowFunctionKey : NSUpArrowFunctionKey
@@ -90,11 +77,7 @@ import Testing
         }
 
         func waitForUpdate(_ condition: () -> Bool) async throws {
-            let signal = changes.continuation
-            var updates = changes.stream.makeAsyncIterator()
-            while !withObservationTracking(condition, onChange: { signal.yield(()) }) {
-                guard await updates.next() != nil else { throw CancellationError() }
-            }
+            try await mainActorWait(until: condition)
         }
 
         func frame(_ target: IslandTarget) -> CGRect? {
@@ -202,7 +185,7 @@ import Testing
         #expect(session.runningSubagentCount == 1)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test
     func mouseTargetsOpenTheNestedRowsWithoutTriggeringTheSessionJump() async throws {
         let rig = try Rig(hosted: true)
         let c = rig.controller
@@ -305,7 +288,7 @@ import Testing
         #expect(c.keyRows() == [.jump("tree"), root])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test
     func disappearedAgentsClearTheDetailAndDoNotReopenTheTree() async throws {
         let rig = try Rig(hosted: true)
         try await rig.click(root)
@@ -480,23 +463,20 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: output.path))
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test
     func pressingTheSessionJumpInvokesOnlyTheTerminalActionOnce() async throws {
         let rig = try Rig(hosted: true)
         let c = rig.controller
-        let (jumps, calls) = AsyncStream<String>.makeStream()
         var ids: [String] = []
         c.runJump = { session, completion in
             ids.append(session.id)
-            calls.yield(session.id)
             completion(nil)
         }
         try await rig.click(root)
         try await rig.click(coverage)
         #expect(ids.isEmpty)
         try await rig.click(.jump("tree"))
-        var iterator = jumps.makeAsyncIterator()
-        #expect(await iterator.next() == "tree")
+        try await mainActorWait { !ids.isEmpty }
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
@@ -614,7 +594,7 @@ import Testing
                             "AppKit did not expose the \(label) button. Found \(labels)")
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test
     func accessibilityButtonsAnnounceContextAndActivateTheirOwnDisclosure() async throws {
         // The snapshot layout hosts the same controls and actions without relying on SwiftUI's nested
         // scroll renderer to export accessibility children in an offscreen test window.
@@ -654,7 +634,7 @@ import Testing
         #expect(jumps.isEmpty)
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    @Test(arguments: [false, true], [false, true])
     func possiblyStaleApprovalsAnnounceStatusAndKeepTheJump(inPeek: Bool, restored: Bool) async throws {
         let store = try retainedApprovalFixture(restored: restored)
         #expect(store.sessions["tree"]?.possiblyStaleApproval == false)
@@ -736,7 +716,7 @@ import Testing
         return store
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    @Test(arguments: [false, true])
     func smartWorkerPeekKeepsTheOriginalQuestionInAccessibility(stale: Bool) async throws {
         let store = try retainedApprovalFixture(restored: false)
         let question = try #require(store.sessions["tree"]?.attention)
@@ -764,7 +744,7 @@ import Testing
         return (rig, last, region)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test
     func longNestedOutlineUsesTheListCapAndRequestsScrollingForOffscreenRows() async throws {
         let (rig, last, region) = try await longOutline()
         let c = rig.controller
@@ -789,7 +769,7 @@ import Testing
         #expect(body.height == c.ui.notch.height + Metrics.maxList + Metrics.footer)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test
     func theKeyboardBringsTheLastWorkerIntoTheScrollableViewport() async throws {
         let rig = try Rig(hosted: true, depth: 30)
         let window = try #require(rig.window)
@@ -801,8 +781,6 @@ import Testing
         try await rig.waitForUpdate { rig.frame(last) != nil && c.ui.listRegion?.height == Metrics.maxList }
         let hosted = try #require(window.contentView)
         let scroll = try #require(nativeScrollView(in: hosted))
-        let observers = rig.trackScrollGeometry(scroll.contentView)
-        defer { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
         let initial = try #require(rig.frame(last))
         let initialRegion = try #require(c.ui.listRegion)
         let initialViewport = scroll.documentVisibleRect

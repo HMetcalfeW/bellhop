@@ -365,7 +365,7 @@ import Testing
         #expect(older.detailsUnavailableAfterRestart)
     }
 
-    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    @MainActor @Test(arguments: [false, true])
     func restoredQuestionGuidanceUsesTheContainingCodexSession(inPeek: Bool) async throws {
         let h = try Harness()
         defer { h.clean() }
@@ -380,20 +380,17 @@ import Testing
         controller.set(mode, opener: inPeek ? .peek : .click)
 
         let target = IslandTarget.jump("root")
-        let frames = AsyncStream<TargetFrame>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let size = Metrics.panelSize(notch: controller.ui.notch)
         let view = IslandView(store: store, history: history, ui: controller.ui, referenceDate: at(h.time + 3))
             .frame(width: size.width, height: size.height)
             .environment(\.bellhopSnapshot, true)
-        let hosting = NSHostingView(rootView: view.onPreferenceChange(TargetFramesKey.self) { targets in
-            if let row = targets.first(where: { $0.target == target }) { frames.continuation.yield(row) }
-        })
+        let hosting = NSHostingView(rootView: view)
         let panel = IslandPanel(frame: CGRect(origin: .zero, size: size))
         panel.contentView = hosting
         defer { panel.contentView = nil }
         hosting.layoutSubtreeIfNeeded()
-        var frameStream = frames.stream.makeAsyncIterator()
-        let row = try #require(await frameStream.next()).rect
+        try await mainActorWait { controller.ui.targets.contains { $0.target == target } }
+        let row = try #require(controller.ui.targets.first { $0.target == target }).rect
         let noticePoint = CGPoint(x: row.minX + Metrics.textInset + 20, y: row.maxY - 16)
         let hit = controller.hit(noticePoint)
         #expect(hit == target)
@@ -403,15 +400,14 @@ import Testing
             return
         }
 
-        let jumps = AsyncStream<String>.makeStream()
+        var jumped: [String] = []
         controller.runJump = { session, finish in
-            jumps.continuation.yield(session.id)
-            jumps.continuation.finish()
+            jumped.append(session.id)
             finish(nil)
         }
         controller.perform(clicked)
-        var jumpStream = jumps.stream.makeAsyncIterator()
-        #expect(await jumpStream.next() == "root")
+        try await mainActorWait { !jumped.isEmpty }
+        #expect(jumped == ["root"])
         #expect(controller.ui.mode == .collapsed)
     }
 

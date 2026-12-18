@@ -1,7 +1,7 @@
 import Foundation
 
 /// Everything the island says in words or counts, as pure functions of the sessions, so the
-/// rules in plan 3.8 are testable without building a view.
+/// rules are testable without building a view.
 enum RowText {
     static let possiblyStale = "Possibly stale"
     // MARK: Activity (line two of a live row)
@@ -182,6 +182,24 @@ enum RowText {
         case .yourTurn, .idle: "Your turn"
         case .working: "Working"
         }
+    }
+
+    struct SectionCount: Equatable {
+        let title: String
+        let count: Int?
+    }
+
+    static func sectionCounts(_ group: SessionGroup) -> [SectionCount] {
+        guard group.title == sectionTitle(.yourTurn) else {
+            return [SectionCount(title: group.title, count: group.sessions.count)]
+        }
+        let finished = group.sessions.filter { $0.phase == .yourTurn }.count
+        let ready = group.sessions.filter { $0.phase == .idle }.count
+        var counts: [SectionCount] = []
+        if finished > 0 { counts.append(SectionCount(title: group.title, count: finished)) }
+        if ready > 0 { counts.append(SectionCount(title: "Ready", count: ready)) }
+        // A frozen section can outlast the states that put its rows there.
+        return counts.isEmpty ? [SectionCount(title: group.title, count: nil)] : counts
     }
 
     // MARK: Meta

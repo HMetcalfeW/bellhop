@@ -32,6 +32,7 @@ import Testing
         #expect(AgentIcon.order(agent: "claude") == [.app("com.anthropic.claudefordesktop"), .extensionIcon("anthropic.claude-code-")])
         #expect(AgentIcon.order(agent: "codex")
                 == [.app("com.openai.codex"), .app("com.openai.chat"), .extensionIcon("openai.chatgpt-")])
+        #expect(AgentIcon.order(agent: "agy") == [.app("com.google.antigravity")])
         #expect(AgentIcon.order(agent: "other").isEmpty)
         #expect(AgentIcon.order(agent: "").isEmpty)
     }
@@ -87,7 +88,7 @@ import Testing
     }
 
     @Test func anExtensionIconComesFromItsPackageJSON() throws {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("icons-\(UUID().uuidString)")
+        let home = TestEnv.temporaryDirectory.appendingPathComponent("icons-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: home) }
         let ext = home.appendingPathComponent(".vscode/extensions/anthropic.claude-code-1.0.0")
         try FileManager.default.createDirectory(at: ext.appendingPathComponent("res"), withIntermediateDirectories: true)

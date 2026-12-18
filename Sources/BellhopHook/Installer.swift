@@ -1,4 +1,5 @@
 import BellhopSupport
+import Darwin
 import Foundation
 
 /// Adds or removes Bellhop's entries in ~/.claude/settings.json, leaving every
@@ -37,14 +38,14 @@ enum Installer {
 
     /// Exactly `command(arguments:)` for this binary (or the bare form 0.1.0 wrote), or a
     /// single-quoted absolute path ending in `/bellhop-hook`, bare or in the guarded form, followed
-    /// by nothing or exactly ` codex`, which is how an install from another app path looks. With
+    /// by nothing, ` codex` or ` agy`, which is how an install from another app path looks. With
     /// `awaitArgument`, the phone-approval entry (` await` or ` codex-await`) counts too. Anything
     /// else (a lookalike, a pipeline, a comment) is somebody else's.
     static func isOurCommand(_ command: String, arguments: String = "", awaitArgument: String? = nil) -> Bool {
         if isThisBinary(command, arguments: arguments) { return true }
         if let awaitArgument, isThisBinary(command, arguments: awaitArgument) { return true }
         guard let rest = suffixAfterOurPath(command) else { return false }
-        return rest.isEmpty || rest == " codex" || rest == awaitArgument.map { " " + $0 }
+        return rest.isEmpty || rest == " codex" || rest == " agy" || rest == awaitArgument.map { " " + $0 }
     }
 
     /// `command` is what this binary writes for `arguments`, in the guarded form or the bare one.
@@ -96,6 +97,45 @@ enum Installer {
     }
 
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: settingsURL) }
+
+    /// True when `url` is not absent (`ENOENT`), yet cannot be opened as a readable regular file
+    /// (for example: permission denied, a directory, a FIFO, a symlink loop, or a non-directory
+    /// parent). Used to distinguish an unreadable file from one that was read and failed JSON parsing.
+    static func existsUnreadable(_ url: URL) -> Bool {
+        let (fd, openErrno): (Int32, Int32) = url.path.withCString { path in
+            let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            return (fd, fd < 0 ? errno : 0)
+        }
+        guard fd >= 0 else { return openErrno != ENOENT }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        return fstat(fd, &info) != 0 || (info.st_mode & S_IFMT) != S_IFREG
+    }
+
+    /// Whether the file at `url` has the hook binary's name anywhere in it. Callers have already
+    /// ruled out an unreadable file (`existsUnreadable`), so a read that fails here has no text to mention it.
+    static func mentionsHook(at url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url) else { return false }
+        return data.range(of: Data("bellhop-hook".utf8)) != nil
+    }
+
+    /// What `uninstall-all` does with a config file that could not be loaded: an unreadable file
+    /// always fails with `failure`, while a readable file that is not valid JSON is left alone so a
+    /// hand-edited or commented file cannot make the Homebrew cask's uninstall fail. When the text
+    /// never mentions `bellhop-hook` there is nothing of ours to strand and the answer is 0;
+    /// otherwise it is `failure`, because our hook may still be in there.
+    static func unparseableInUninstallAll(_ url: URL, failure: Int32) -> Int32 {
+        if existsUnreadable(url) {
+            print("Could not read \(url.path); not touching it.")
+            return failure
+        }
+        if mentionsHook(at: url) {
+            print("Could not parse \(url.path); not touching it, and it mentions bellhop-hook.")
+            return failure
+        }
+        print("Left \(url.path) alone: it is not valid JSON and does not mention bellhop-hook")
+        return 0
+    }
 
     static func status() -> Int32 {
         guard let settings = load() else {
@@ -288,7 +328,7 @@ enum Installer {
 
         settings["hooks"] = hooks.isEmpty ? nil : hooks
 
-        guard save(settings, backup: .bestEffort) else { return 1 }
+        guard save(settings, backup: .required) else { return 1 }
         print(install
             ? "Installed Bellhop hooks for \(events.count) events → \(hookPath)\nNew Claude Code sessions will check in; restart running ones."
             : "Removed Bellhop hooks from \(settingsURL.path)")
@@ -297,19 +337,22 @@ enum Installer {
 
     /// `bellhop-hook uninstall-all`: everything Bellhop wrote outside its own folder, for the Homebrew
     /// cask to run before the program goes. Claude's hooks (the phone-approval entry too), Bellhop's
-    /// usage status line when it is Bellhop's, and Codex's hooks with their trust. The user's own
-    /// hooks, status line and settings stay. 0 when nothing went wrong, 1 when a file could not be
-    /// read or written (what was done is still done); every step prints one line.
+    /// usage status line when it is Bellhop's, Codex's hooks with their trust, and Antigravity's
+    /// named hook and usage status line. The user's own hooks, status lines and settings stay. 0 when nothing went wrong,
+    /// 1 when a file could not be read or written (what was done is still done); every step prints one line.
+    /// A config that is not valid JSON is left as it is and fails the command only when its text
+    /// mentions `bellhop-hook` (see `unparseableInUninstallAll`).
     static func uninstallAll() -> Int32 {
-        let steps = [removeClaudeHooks(), removeStatusLine(), CodexInstaller.uninstallAll()]
+        let hooks = removeClaudeHooks()
+        // The status line lives in the same file; a file that did not parse was already reported on.
+        let statusLine = load() == nil ? 0 : removeStatusLine()
+        let steps = [hooks, statusLine, CodexInstaller.uninstallAll(), AgyInstaller.uninstall(lenient: true),
+                     removeAgyStatusLine()]
         return steps.contains { $0 != 0 } ? 1 : 0
     }
 
     private static func removeClaudeHooks() -> Int32 {
-        guard var settings = load() else {
-            print("Could not parse \(settingsURL.path); not touching it.")
-            return 1
-        }
+        guard var settings = load() else { return unparseableInUninstallAll(settingsURL, failure: 1) }
         let existing = settings["hooks"] as? [String: Any] ?? [:]
         let stripped = strippingOurs(existing, awaitArgument: "await")
         if NSDictionary(dictionary: stripped).isEqual(to: existing) {
@@ -323,21 +366,38 @@ enum Installer {
     }
 
     private static func removeStatusLine() -> Int32 {
-        switch ClaudeStatusLine.status() {
+        removeStatusLine(ClaudeStatusLine.status(), at: settingsURL, remove: { ClaudeStatusLine.configure(install: false) }) {
+            print("Could not read \(settingsURL.path) to check the status line")
+            return 1
+        }
+    }
+
+    /// Antigravity's settings file is its own and may not be JSON: one that does not parse is left as it
+    /// is, and fails the command only when it mentions `bellhop-hook`.
+    private static func removeAgyStatusLine() -> Int32 {
+        let url = AgyStatusLine.settingsURL
+        return removeStatusLine(AgyStatusLine.status(), at: url, remove: { AgyStatusLine.configure(install: false) }) {
+            unparseableInUninstallAll(url, failure: 1)
+        }
+    }
+
+    /// Takes out a usage status line only when it is Bellhop's; `unavailable` answers for a file that could not be read.
+    private static func removeStatusLine(_ status: StatusLineState, at url: URL, remove: () -> Int32,
+                                         unavailable: () -> Int32) -> Int32 {
+        switch status {
         case .absent:
             return 0
         case .custom:
-            print("Left the status line in \(settingsURL.path): it is not Bellhop's")
+            print("Left the status line in \(url.path): it is not Bellhop's")
             return 0
         case .unavailable:
-            print("Could not read \(settingsURL.path) to check the status line")
-            return 1
+            return unavailable()
         case .installed:
-            guard ClaudeStatusLine.configure(install: false) == 0 else {
-                print("Could not remove Bellhop's status line from \(settingsURL.path)")
+            guard remove() == 0 else {
+                print("Could not remove Bellhop's status line from \(url.path)")
                 return 1
             }
-            print("Removed Bellhop's status line from \(settingsURL.path)")
+            print("Removed Bellhop's status line from \(url.path)")
             return 0
         }
     }
@@ -432,13 +492,13 @@ enum Installer {
         let existing = settings["hooks"] as? [String: Any] ?? [:]
         let wanted = approvalHooks(existing, argument: "await", timeout: DecisionWire.claude.hookTimeout, install: install)
         if NSDictionary(dictionary: wanted).isEqual(to: existing) {
-            print(install ? "Phone approval hook already installed in \(settingsURL.path)"
-                          : "No phone approval hook in \(settingsURL.path)")
+            print(install ? "Approval hook already installed in \(settingsURL.path)"
+                          : "No approval hook in \(settingsURL.path)")
             return 0
         }
         settings["hooks"] = wanted.isEmpty ? nil : wanted
         guard save(settings, backup: .required) else { return 1 }
-        print(install ? "Installed the phone approval hook → \(hookPath)" : "Removed the phone approval hook from \(settingsURL.path)")
+        print(install ? "Installed the approval hook → \(hookPath)" : "Removed the approval hook from \(settingsURL.path)")
         return 0
     }
 }

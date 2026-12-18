@@ -2,41 +2,137 @@ import BellhopSupport
 import Foundation
 import Observation
 
+/// Whose usage the island's strip can draw. Not `TaskHarness`: that is the New task launcher's list,
+/// and Antigravity has a usage line without being something a task launches in.
+enum UsageSource: String, CaseIterable {
+    case claude, codex, agy
+
+    var descriptor: AgentDescriptor {
+        switch self {
+        case .claude: .claude
+        case .codex: .codex
+        case .agy: .agy
+        }
+    }
+
+    var name: String { descriptor.shortName }
+}
+
+extension TaskHarness {
+    var usageSource: UsageSource {
+        switch self {
+        case .claude: .claude
+        case .codex: .codex
+        }
+    }
+}
+
+/// How the app drives one agent's usage status line through `bellhop-hook`: the throttled read, the
+/// install or removal, and the revision that discards an answer an install or removal has overtaken.
+final class StatusLineControl {
+    typealias Status = TaskUsage.ClaudeStatus
+
+    /// The hook subcommand the status line runs; `<argument>-status`, `-install` and `-uninstall` manage it.
+    private let argument: String
+    let readReading: (URL) -> UsageReading?
+    let disabledMarker: (URL) -> URL
+    private(set) var changing = false
+    private(set) var revision = 0
+    private var lastReadAt: Date?
+
+    init(argument: String, readReading: @escaping (URL) -> UsageReading?, disabledMarker: @escaping (URL) -> URL) {
+        self.argument = argument
+        self.readReading = readReading
+        self.disabledMarker = disabledMarker
+    }
+
+    /// Asks the installer what the status line holds. Throttled to once a minute unless `force`d;
+    /// `deliver` hears the answer, and never one an install or removal has overtaken.
+    func read(hook: URL, now: Date, force: Bool, deliver: @escaping (Status) -> Void) {
+        guard !changing else { return }
+        guard force || (lastReadAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
+        lastReadAt = now
+        let started = revision
+        // Inherits the app's environment on purpose: the hook finds the agent's settings and Bellhop's
+        // support folder through HOME and BELLHOP_HOME, and reads nothing else from it.
+        Run.detached(hook.path, ["\(argument)-status"]) { [weak self] code, _ in
+            guard let self, !self.changing, self.revision == started else { return }
+            deliver(Status(rawValue: code) ?? .unavailable)
+        }
+    }
+
+    /// Installs or removes the status line, then reads what the settings file really holds: `deliver`
+    /// gets that state and whether the command did what was asked.
+    func change(install: Bool, hook: URL, clock: @escaping () -> Date,
+                deliver: @escaping (_ status: Status, _ succeeded: Bool) -> Void) {
+        guard !changing else { return }
+        revision += 1
+        changing = true
+        // Inherits the app's environment on purpose: the hook finds the agent's settings and Bellhop's
+        // support folder through HOME and BELLHOP_HOME, and reads nothing else from it.
+        Run.detached(hook.path, ["\(argument)-\(install ? "install" : "uninstall")"]) { [weak self] code, _ in
+            guard let self else { return }
+            // Same environment as above, for the same reason.
+            Run.detached(hook.path, ["\(self.argument)-status"]) { [weak self] statusCode, _ in
+                guard let self else { return }
+                let status = Status(rawValue: statusCode) ?? .unavailable
+                self.changing = false
+                self.lastReadAt = clock()
+                deliver(status, code == 0 && (status == .installed) == install)
+            }
+        }
+    }
+}
+
 @Observable
 final class TaskUsage {
     enum ClaudeStatus: Int32 { case installed, absent, custom, unavailable }
 
-    private(set) var readings: [TaskHarness: UsageReading] = [:]
+    private(set) var readings: [UsageSource: UsageReading] = [:]
     private(set) var claudeStatus: ClaudeStatus?
-    private(set) var changingClaude = false
+    private(set) var agyStatus: ClaudeStatus?
     /// Whether the island shows Codex's line. A display preference; Settings → General owns it.
     var showCodex: Bool
     private var claudeFailure: Date?
     @ObservationIgnored private var lastClaudeStop: Date?
-    @ObservationIgnored private var claudeRevision = 0
-    @ObservationIgnored private var lastClaudeStatusAt: Date?
     /// Called with every status the hook reports from a read (not from an install or removal, which
     /// answer their own caller), so Settings stays in step with what the island sees.
     @ObservationIgnored var onClaudeStatus: ((ClaudeStatus) -> Void)?
+    @ObservationIgnored var onAgyStatus: ((ClaudeStatus) -> Void)?
     @ObservationIgnored private var refreshingCodex = false
     @ObservationIgnored private var lastCodexScanAt: Date?
     @ObservationIgnored private let codexRoot: URL
     @ObservationIgnored private let usageDirectory: URL
     @ObservationIgnored private let hook: URL
+    @ObservationIgnored private let statusLines: [UsageSource: StatusLineControl] = [
+        .claude: StatusLineControl(argument: "statusline", readReading: UsageReading.readClaude(in:),
+                                   disabledMarker: UsageReading.claudeDisabled(in:)),
+        .agy: StatusLineControl(argument: "agy-statusline", readReading: UsageReading.readAgy(in:),
+                                disabledMarker: UsageReading.agyDisabled(in:)),
+    ]
+    /// Injected so a test decides when the status-read throttle's window has passed.
+    @ObservationIgnored private let clock: () -> Date
     @ObservationIgnored private let worker = DispatchQueue(label: "bellhop.usage", qos: .utility)
 
     init(codexRoot: URL = CodexUsage.sessions, support: URL = Paths.support, hook: URL = Paths.hookBinary,
-         claudeStatus: ClaudeStatus? = nil, showCodex: Bool = true) {
+         claudeStatus: ClaudeStatus? = nil, agyStatus: ClaudeStatus? = nil, showCodex: Bool = true,
+         clock: @escaping () -> Date = Date.init) {
         self.showCodex = showCodex
+        self.clock = clock
         self.codexRoot = codexRoot
         usageDirectory = support.appendingPathComponent("usage", isDirectory: true)
         self.hook = hook
         self.claudeStatus = claudeStatus
+        self.agyStatus = agyStatus
     }
+
+    var changingClaude: Bool { statusLines[.claude]?.changing ?? false }
 
     func refresh() {
         refreshClaudeReading()
         refreshClaudeStatus()
+        refreshAgyReading()
+        refreshAgyStatus()
         guard !refreshingCodex else { return }
         let now = Date()
         let wait: TimeInterval = readings[.codex].map { now.timeIntervalSince($0.seenAt) < 15 * 60 } == true ? 180 : 60
@@ -53,36 +149,45 @@ final class TaskUsage {
         }
     }
 
-    /// Asks the installer what the status line holds. Throttled to once a minute unless `force`d;
-    /// the answer is also handed to `completion`, which settings use to draw the switch.
     func refreshClaudeStatus(force: Bool = false, completion: ((ClaudeStatus) -> Void)? = nil) {
-        guard !changingClaude else { return }
-        let now = Date()
-        guard force || (lastClaudeStatusAt.map { now.timeIntervalSince($0) >= 60 } ?? true) else { return }
-        lastClaudeStatusAt = now
-        let revision = claudeRevision
-        // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
-        // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
-        Run.detached(hook.path, ["statusline-status"]) { [weak self] code, _ in
-            guard let self, !self.changingClaude, self.claudeRevision == revision else { return }
-            let status = ClaudeStatus(rawValue: code) ?? .unavailable
-            self.claudeStatus = status
-            self.onClaudeStatus?(status)
+        refreshStatus(of: .claude, force: force, completion: completion)
+    }
+
+    func refreshAgyStatus(force: Bool = false, completion: ((ClaudeStatus) -> Void)? = nil) {
+        refreshStatus(of: .agy, force: force, completion: completion)
+    }
+
+    private func refreshStatus(of source: UsageSource, force: Bool, completion: ((ClaudeStatus) -> Void)?) {
+        guard let control = statusLines[source] else { return }
+        control.read(hook: hook, now: clock(), force: force) { [weak self] status in
+            guard let self else { return }
+            self.setStatus(status, of: source)
+            (source == .claude ? self.onClaudeStatus : self.onAgyStatus)?(status)
             completion?(status)
         }
     }
 
-    private func refreshClaudeReading() {
-        guard !changingClaude else { return }
-        let revision = claudeRevision
+    private func setStatus(_ status: ClaudeStatus, of source: UsageSource) {
+        if source == .claude { claudeStatus = status } else if source == .agy { agyStatus = status }
+    }
+
+    private func refreshClaudeReading() { refreshReading(of: .claude) }
+
+    func refreshAgyReading() { refreshReading(of: .agy) }
+
+    /// Reads the file the agent's status line wrote, and drops the reading while the agent's usage is
+    /// switched off.
+    private func refreshReading(of source: UsageSource) {
+        guard let control = statusLines[source], !control.changing else { return }
+        let revision = control.revision
         let directory = usageDirectory
         worker.async {
-            let reading = UsageReading.readClaude(in: directory)
-            let disabled = FileManager.default.fileExists(atPath: UsageReading.claudeDisabled(in: directory).path)
+            let reading = control.readReading(directory)
+            let disabled = FileManager.default.fileExists(atPath: control.disabledMarker(directory).path)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.claudeRevision == revision else { return }
-                if disabled { self.readings[.claude] = nil }
-                else { self.record(reading, for: .claude) }
+                guard let self, control.revision == revision else { return }
+                if disabled { self.readings[source] = nil }
+                else { self.record(reading, for: source) }
             }
         }
     }
@@ -91,31 +196,30 @@ final class TaskUsage {
     /// holds: `completion` gets that state and whether the command did what was asked. A user's own
     /// status line is never replaced (the installer reports `.custom`), so there is nothing to restore.
     func setClaudeStatusLine(install: Bool, completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
-        guard !changingClaude else { return }
-        claudeRevision += 1
-        changingClaude = true
-        // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
-        // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
-        Run.detached(hook.path, [install ? "statusline-install" : "statusline-uninstall"]) { [weak self] code, _ in
+        setStatusLine(of: .claude, install: install, completion: completion)
+    }
+
+    /// The same for Antigravity's status line.
+    func setAgyStatusLine(install: Bool, completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
+        setStatusLine(of: .agy, install: install, completion: completion)
+    }
+
+    private func setStatusLine(of source: UsageSource, install: Bool,
+                               completion: @escaping (_ status: ClaudeStatus, _ succeeded: Bool) -> Void) {
+        guard let control = statusLines[source] else { return }
+        control.change(install: install, hook: hook, clock: clock) { [weak self] status, succeeded in
             guard let self else { return }
-            // Same environment as above, for the same reason.
-            Run.detached(self.hook.path, ["statusline-status"]) { [weak self] statusCode, _ in
-                guard let self else { return }
-                let status = ClaudeStatus(rawValue: statusCode) ?? .unavailable
-                self.changingClaude = false
-                self.lastClaudeStatusAt = Date()
-                self.claudeStatus = status
-                let succeeded = code == 0 && (status == .installed) == install
-                if succeeded, !install { self.readings[.claude] = nil }
-                completion(status, succeeded)
-            }
+            self.setStatus(status, of: source)
+            if succeeded, !install { self.readings[source] = nil }
+            completion(status, succeeded)
         }
     }
 
     func receive(_ envelope: [String: Any]) {
         let agent = envelope["agent"] as? String
-        if envelope["kind"] as? String == "usage", agent == "claude" {
-            refreshClaudeReading()
+        if envelope["kind"] as? String == "usage", let source = agent.flatMap(UsageSource.init(rawValue:)),
+           statusLines[source] != nil {
+            refreshReading(of: source)
             return
         }
         guard let event = envelope["event"] as? [String: Any], let name = event["hook_event_name"] as? String else { return }
@@ -142,24 +246,47 @@ final class TaskUsage {
         }
     }
 
-    func record(_ reading: UsageReading?, for harness: TaskHarness) {
-        guard let reading, !reading.windows.isEmpty, reading.seenAt >= (readings[harness]?.seenAt ?? .distantPast) else { return }
-        readings[harness] = reading
+    func record(_ reading: UsageReading?, for source: UsageSource) {
+        guard let reading, !reading.windows.isEmpty, reading.seenAt >= (readings[source]?.seenAt ?? .distantPast) else { return }
+        readings[source] = reading
     }
 
-    /// Whether the island shows this agent's usage at all. Claude's is on while its status line is
-    /// installed; Codex's is the preference.
-    func shows(_ harness: TaskHarness) -> Bool {
-        harness == .claude ? claudeStatus == .installed : showCodex
+    /// Whether the island shows this agent's usage at all. Claude's and Antigravity's are on while their
+    /// status line is installed; Codex's is the preference.
+    func shows(_ source: UsageSource) -> Bool {
+        switch source {
+        case .claude: claudeStatus == .installed
+        case .codex: showCodex
+        case .agy: agyStatus == .installed
+        }
     }
 
-    /// The agents whose lines the island's strip draws: switched on, and with something to say.
-    func stripLines(now: Date) -> [TaskHarness] {
-        TaskHarness.allCases.filter { shows($0) && summary(for: $0, now: now).status != .missing }
+    /// The sources whose lines the island's strip draws: switched on, and with something to say.
+    func stripLines(now: Date) -> [UsageSource] {
+        UsageSource.allCases.filter { shows($0) && (summary(for: $0, now: now).status != .missing || isWaiting($0, now: now)) }
     }
 
-    func summary(for harness: TaskHarness, now: Date) -> UsageSummary {
-        UsageSummary(reading: readings[harness], failure: harness == .claude ? claudeFailure : nil, now: now)
+    /// Antigravity's line is switched on but no number exists yet, so the switch would otherwise look
+    /// broken. Its status line is known to run in a session that starts after the switch; whether a running
+    /// session picks it up is untested, and a payload without quota never produces a reading. Claude's and
+    /// Codex's lines stay hidden until they have something to say.
+    func isWaiting(_ source: UsageSource, now: Date) -> Bool {
+        source == .agy && shows(.agy) && summary(for: .agy, now: now).status == .missing
+    }
+
+    func summary(for source: UsageSource, now: Date) -> UsageSummary {
+        UsageSummary(reading: readings[source], failure: source == .claude ? claudeFailure : nil, now: now)
+    }
+
+    // The launcher's tiles ask by harness. Disfavoured so that a bare `.claude` still means a source.
+    @_disfavoredOverload func shows(_ harness: TaskHarness) -> Bool { shows(harness.usageSource) }
+
+    @_disfavoredOverload func summary(for harness: TaskHarness, now: Date) -> UsageSummary {
+        summary(for: harness.usageSource, now: now)
+    }
+
+    @_disfavoredOverload func record(_ reading: UsageReading?, for harness: TaskHarness) {
+        record(reading, for: harness.usageSource)
     }
 }
 

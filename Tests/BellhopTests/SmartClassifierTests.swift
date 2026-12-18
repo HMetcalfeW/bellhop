@@ -5,34 +5,9 @@ import Testing
 
 // No test here touches the network, the Keychain or the real environment. The Claude provider
 // runs against a fake transport that records each request; the command provider runs real
-// scripts written into a temp directory, with every wait bounded by a hang guard that only a
-// failure reaches.
+// scripts written into a temp directory. Waits end on the state they wait for; none has a clock.
 
 // MARK: - Helpers
-
-private let hangGuardSeconds = 20.0
-
-private final class Once: @unchecked Sendable {
-    private let lock = NSLock()
-    private var taken = false
-    func take() -> Bool { lock.withLock { defer { taken = true }; return !taken } }
-}
-
-/// Runs `operation`, or gives up with nil after the hang guard. Used so a stuck child fails the
-/// test instead of the run.
-private func bounded<T: Sendable>(_ operation: @escaping @Sendable () async -> T) async -> T? {
-    await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
-        let once = Once()
-        Task {
-            let value = await operation()
-            if once.take() { continuation.resume(returning: value) }
-        }
-        Task {
-            try? await Task.sleep(nanoseconds: UInt64(hangGuardSeconds * 1_000_000_000))
-            if once.take() { continuation.resume(returning: nil) }
-        }
-    }
-}
 
 /// A deadline the test fires by hand: it stands in for the runner's timer. Firing before the runner
 /// has scheduled it fires the moment it is scheduled.
@@ -57,10 +32,6 @@ private func fakeKey() -> String { "sk-ant-" + String(repeating: "Qw7_", count: 
 private let titleRequest = SmartRequest(task: .title, agent: "claude", input: [
     "first_prompt": .string("can you look at why the island takes a moment to open when I hover"),
     "latest_prompt": .string("also make the close animation match"),
-])
-private let summaryRequest = SmartRequest(task: .summary, agent: "claude", input: [
-    "kind": .string("question"), "text": .string("I found two causes: the hover dwell timer waits 120 ms before it starts"),
-    "options": .strings(["Shorten dwell", "Pre-warm layout", "Both"]), "question_count": .int(1),
 ])
 private let turnRequest = SmartRequest(task: .turnSummary, agent: "codex", input: [
     "kind": .string("last_message"), "text": .string("All three tests pass. Shall I merge the branch now, or wait for CI?"),
@@ -105,7 +76,7 @@ private func classify(_ http: FakeHTTP, model: String = "claude-haiku-5-5", key:
 
 struct SmartClaudeRequestTests {
     private static let models = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "my-lab.model:2@beta"]
-    private static let requests = [titleRequest, summaryRequest, turnRequest]
+    private static let requests = [titleRequest, turnRequest]
 
     private func expectedBody(model: String, request: SmartRequest) -> NSDictionary {
         let key = request.task == .title ? "title" : "summary"
@@ -200,9 +171,8 @@ struct SmartClaudeReplyTests {
         #expect(await classify(http) == .success("Fix flaky parser test"))
     }
 
-    @Test func bothSummariesReadTheSummaryKey() async {
+    @Test func aTurnLineReadsTheSummaryKey() async {
         let http = FakeHTTP(json: message(content: [textBlock(#"{"summary":"Shorten dwell, pre-warm, or both?"}"#)]))
-        #expect(await classify(http, summaryRequest) == .success("Shorten dwell, pre-warm, or both?"))
         #expect(await classify(http, turnRequest) == .success("Shorten dwell, pre-warm, or both?"))
     }
 
@@ -398,7 +368,8 @@ private func exited(_ json: String, status: Int32 = 0) -> SmartCommandOutcome { 
 private final class Scratch {
     let url: URL
     init(named name: String = "bellhop-smart-test") throws {
-        url = FileManager.default.temporaryDirectory.appendingPathComponent(name + "-" + UUID().uuidString, isDirectory: true)
+        let root = TestEnv.temporaryDirectory
+        url = root.appendingPathComponent(name + "-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
     deinit { try? FileManager.default.removeItem(at: url) }
@@ -412,6 +383,14 @@ private final class Scratch {
     }
 
     func file(_ name: String) -> URL { url.appendingPathComponent(name) }
+
+    /// A named pipe that nothing ever opens for writing. A process that reads it blocks until it is
+    /// killed, so only a kill can end it; a sleep would end by itself.
+    func blockingPipe(_ name: String = "gate") throws -> URL {
+        let pipe = file(name)
+        try #require(mkfifo(pipe.path, 0o600) == 0, "mkfifo failed with errno \(errno)")
+        return pipe
+    }
 }
 
 struct SmartCommandContractTests {
@@ -513,19 +492,20 @@ struct SmartCommandContractTests {
     }
 
     @Test func eachTaskCarriesItsOwnNameLimitsAndInput() async throws {
-        let summary = try await classify(exited(#"{"text":"x"}"#), request: summaryRequest).1.calls[0].input
+        let title = try await classify(exited(#"{"text":"x"}"#), request: titleRequest).1.calls[0].input
         let turn = try await classify(exited(#"{"text":"x"}"#), request: turnRequest).1.calls[0].input
-        let summaryObject = try #require(try JSONSerialization.jsonObject(with: summary) as? [String: Any])
+        let titleObject = try #require(try JSONSerialization.jsonObject(with: title) as? [String: Any])
         let turnObject = try #require(try JSONSerialization.jsonObject(with: turn) as? [String: Any])
-        #expect(summaryObject["task"] as? String == "summary")
+        #expect(titleObject["task"] as? String == "title")
         #expect(turnObject["task"] as? String == "turn_summary")
         #expect(turnObject["agent"] as? String == "codex")
-        #expect((summaryObject["limits"] as? NSDictionary) == ["max_chars": 120])
-        #expect(summaryObject["instructions"] as? String == SmartText.instructions(for: .summary))
+        #expect((titleObject["limits"] as? NSDictionary) == ["max_chars": 60, "max_words": 8])
+        #expect((turnObject["limits"] as? NSDictionary) == ["max_chars": 120])
+        #expect(titleObject["instructions"] as? String == SmartText.instructions(for: .title))
         #expect(turnObject["instructions"] as? String == SmartText.instructions(for: .turnSummary))
-        let input = try #require(summaryObject["input"] as? [String: Any])
-        #expect(input["options"] as? [String] == ["Shorten dwell", "Pre-warm layout", "Both"])
-        #expect(input["question_count"] as? Int == 1)
+        let input = try #require(turnObject["input"] as? [String: Any])
+        #expect(input["kind"] as? String == "last_message")
+        #expect(input["options"] == nil && input["question_count"] == nil)
     }
 
     @Test func aMissingNonExecutableOrDirectoryFileNeverReachesTheRunner() async throws {
@@ -548,11 +528,16 @@ struct SmartCommandContractTests {
 // programs past their own one-second timeouts (PullRequestWatcherProcessTests failed in every full run).
 @Suite(.serialized)
 struct SmartCommandProcessTests {
-    private func run(_ file: URL, model: String? = nil, timeout: TimeInterval = 20, killGrace: TimeInterval = 0.2,
+    /// A runner whose deadline is armed with the test's box and never fired: the scripts here end by themselves.
+    private func runner(killGrace: TimeInterval = 0.2) -> ProcessCommandRunner {
+        ProcessCommandRunner(killGrace: killGrace, scheduler: DeadlineBox().schedule)
+    }
+
+    private func run(_ file: URL, model: String? = nil, killGrace: TimeInterval = 0.2,
                      parent: [String: String] = [:], request: SmartRequest = titleRequest) async throws -> Result<String, SmartFailure> {
-        let classifier = CommandClassifier(executable: file, model: model, timeout: timeout,
-                                           runner: ProcessCommandRunner(killGrace: killGrace), parentEnvironment: parent)
-        return try #require(await bounded { await classifier.classify(request) })
+        let classifier = CommandClassifier(executable: file, model: model, timeout: 600,
+                                           runner: runner(killGrace: killGrace), parentEnvironment: parent)
+        return await classifier.classify(request)
     }
 
     @Test func aScriptThatEchoesAValidReplyWorks() async throws {
@@ -670,10 +655,9 @@ struct SmartCommandProcessTests {
         let deadline = DeadlineBox()
         let classifier = classifier(for: file, deadline: deadline)
         let task = Task { await classifier.classify(titleRequest) }
-        let running = await bounded { await waitForLine(in: pidFile) }
-        try #require(running == true)
+        await waitForLine(in: pidFile)
         deadline.fire()
-        #expect(try #require(await bounded { await task.value }) == .failure(.timedOut))
+        #expect(await task.value == .failure(.timedOut))
         try expectGone(pidFile)
     }
 
@@ -682,7 +666,7 @@ struct SmartCommandProcessTests {
         let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nprintf '{\"text\":\"done\"}'\n")
         let deadline = DeadlineBox()
         let classifier = classifier(for: file, deadline: deadline)
-        #expect(try #require(await bounded { await classifier.classify(titleRequest) }) == .success("done"))
+        #expect(await classifier.classify(titleRequest) == .success("done"))
         deadline.fire()
     }
 
@@ -690,29 +674,29 @@ struct SmartCommandProcessTests {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
         let backgroundFile = scratch.file("bgpid")
-        // The background sleep is a second process that outlives a kill of the script alone.
-        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nsleep 60\n")
+        let gate = try scratch.blockingPipe()
+        // The background reader is a second process that outlives a kill of the script alone, and
+        // ends only when the group is killed.
+        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nread _ < '\(gate.path)'\n")
         let deadline = DeadlineBox()
         let classifier = classifier(for: file, deadline: deadline)
         let task = Task { await classifier.classify(titleRequest) }
-        let running = await bounded { await waitForLine(in: pidFile) }
-        try #require(running == true)
+        await waitForLine(in: pidFile)
         deadline.fire()
-        #expect(try #require(await bounded { await task.value }) == .failure(.timedOut))
+        #expect(await task.value == .failure(.timedOut))
         try expectGone(pidFile)
         let background = try pid(in: backgroundFile)
-        let gone = await bounded { await waitUntilGone(background) }
-        #expect(gone == true, "the background process \(background) is still running")
+        try await waitUntilGone(background)
     }
 
     @Test func aScriptThatLeavesABackgroundProcessBehindHasItKilledWhenItExits() async throws {
         let scratch = try Scratch()
         let backgroundFile = scratch.file("bgpid")
-        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nsleep 60 &\necho $! > '\(backgroundFile.path)'\nprintf '{\"text\":\"ok\"}'\n")
+        let gate = try scratch.blockingPipe()
+        let file = try scratch.script("#!/bin/sh\ncat >/dev/null\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\nprintf '{\"text\":\"ok\"}'\n")
         #expect(try await run(file) == .success("ok"))
         let background = try pid(in: backgroundFile)
-        let gone = await bounded { await waitUntilGone(background) }
-        #expect(gone == true, "the background process \(background) is still running")
+        try await waitUntilGone(background)
     }
 
     @Test func cancellingTheCallerStopsAScriptThatIgnoresTermAfterTheGrace() async throws {
@@ -720,13 +704,12 @@ struct SmartCommandProcessTests {
         let pidFile = scratch.file("pid")
         let file = try scratch.script("#!/bin/sh\ntrap '' TERM\necho $$ > '\(pidFile.path)'\nwhile :; do sleep 1; done\n")
         let classifier = CommandClassifier(executable: file, model: nil, timeout: 600,
-                                           runner: ProcessCommandRunner(killGrace: 0.3), parentEnvironment: [:])
+                                           runner: runner(killGrace: 0.3), parentEnvironment: [:])
         let task = Task { await classifier.classify(titleRequest) }
         // Wait for the script to say it is running (its trap is set before it writes), then cancel.
-        let running = await bounded { await waitForLine(in: pidFile) }
-        try #require(running == true)
+        await waitForLine(in: pidFile)
         task.cancel()
-        #expect(try #require(await bounded { await task.value }) == .failure(.commandFailed))
+        #expect(await task.value == .failure(.commandFailed))
         try expectGone(pidFile)
     }
 
@@ -735,13 +718,13 @@ struct SmartCommandProcessTests {
         let pidFile = scratch.file("pid")
         let file = try scratch.script("#!/bin/sh\necho $$ > '\(pidFile.path)'\nexec sleep 600\n")
         let classifier = CommandClassifier(executable: file, model: nil, timeout: 600,
-                                           runner: ProcessCommandRunner(killGrace: 0.3), parentEnvironment: [:])
+                                           runner: runner(killGrace: 0.3), parentEnvironment: [:])
         let task = Task { () -> Result<String, SmartFailure> in
             while !Task.isCancelled { await Task.yield() }
             return await classifier.classify(titleRequest)
         }
         task.cancel()
-        #expect(try #require(await bounded { await task.value }) == .failure(.commandFailed))
+        #expect(await task.value == .failure(.commandFailed))
         if FileManager.default.fileExists(atPath: pidFile.path) { try expectGone(pidFile) }
     }
 
@@ -774,27 +757,29 @@ struct SmartCommandProcessTests {
         build.executableURL = URL(fileURLWithPath: try #require(Self.clang))
         build.arguments = [source.path, "-o", program.path]
         build.standardError = FileHandle.nullDevice
-        try build.run()
-        build.waitUntilExit()
-        try #require(build.terminationStatus == 0)
+        // The handler is set before `run()`, so a compile that ends at once is not missed; the wait
+        // does not hold a thread while clang works.
+        let compiled: Int32 = try await withCheckedThrowingContinuation { continuation in
+            build.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+            do { try build.run() } catch { continuation.resume(throwing: error) }
+        }
+        try #require(compiled == 0)
 
         // Spawned from a thread of our own that has the signals blocked, as a worker thread can. The
         // spawn is synchronous on that thread, which unblocks again before it ends; nothing process-wide
         // changes.
-        let outcome = try #require(await bounded {
-            await withCheckedContinuation { (continuation: CheckedContinuation<SmartCommandOutcome, Never>) in
-                let thread = Thread {
-                    var blocked = sigset_t()
-                    sigemptyset(&blocked)
-                    for signal in [SIGTERM, SIGINT, SIGHUP] { sigaddset(&blocked, signal) }
-                    pthread_sigmask(SIG_BLOCK, &blocked, nil)
-                    ProcessCommandRunner().start(executable: program, input: Data(), environment: ["PATH": "/usr/bin:/bin"],
-                                                 timeout: 20, maxOutput: 1_024) { continuation.resume(returning: $0) }
-                    pthread_sigmask(SIG_UNBLOCK, &blocked, nil)
-                }
-                thread.start()
+        let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<SmartCommandOutcome, Never>) in
+            let thread = Thread {
+                var blocked = sigset_t()
+                sigemptyset(&blocked)
+                for signal in [SIGTERM, SIGINT, SIGHUP] { sigaddset(&blocked, signal) }
+                pthread_sigmask(SIG_BLOCK, &blocked, nil)
+                runner().start(executable: program, input: Data(), environment: ["PATH": "/usr/bin:/bin"],
+                               timeout: 600, maxOutput: 1_024) { continuation.resume(returning: $0) }
+                pthread_sigmask(SIG_UNBLOCK, &blocked, nil)
             }
-        })
+            thread.start()
+        }
         #expect(outcome == .exited(status: 0, output: Data("mask=0 ignored=0".utf8)))
     }
 
@@ -802,35 +787,35 @@ struct SmartCommandProcessTests {
         let scratch = try Scratch()
         let pidFile = scratch.file("pid")
         let backgroundFile = scratch.file("bgpid")
-        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nsleep 60\n")
+        let gate = try scratch.blockingPipe()
+        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\necho $$ > '\(pidFile.path)'\nread _ < '\(gate.path)'\n")
         let classifier = CommandClassifier(executable: file, model: nil, timeout: 600,
-                                           runner: ProcessCommandRunner(killGrace: 0.3), parentEnvironment: [:])
+                                           runner: runner(killGrace: 0.3), parentEnvironment: [:])
         let task = Task { await classifier.classify(titleRequest) }
-        let running = await bounded { await waitForLine(in: pidFile) }
-        try #require(running == true)
+        await waitForLine(in: pidFile)
         task.cancel()
-        #expect(try #require(await bounded { await task.value }) == .failure(.commandFailed))
+        #expect(await task.value == .failure(.commandFailed))
         try expectGone(pidFile)
         let background = try pid(in: backgroundFile)
-        #expect(await bounded { await waitUntilGone(background) } == true, "the background process \(background) is still running")
+        try await waitUntilGone(background)
     }
 
     @Test func anOverflowStopsTheWholeGroupNotJustTheScript() async throws {
         let scratch = try Scratch()
         let backgroundFile = scratch.file("bgpid")
-        let file = try scratch.script("#!/bin/sh\nsleep 60 &\necho $! > '\(backgroundFile.path)'\nexec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+        let gate = try scratch.blockingPipe()
+        let file = try scratch.script("#!/bin/sh\nread _ < '\(gate.path)' &\necho $! > '\(backgroundFile.path)'\nexec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
         #expect(try await run(file) == .failure(.tooMuchOutput))
         let background = try pid(in: backgroundFile)
-        #expect(await bounded { await waitUntilGone(background) } == true, "the background process \(background) is still running")
+        try await waitUntilGone(background)
     }
 
     @Test func aScriptThatExitsWithoutReadingAHugeRequestDoesNotCrashOrHang() async throws {
         let scratch = try Scratch()
         let file = try scratch.script("#!/bin/sh\nprintf '{\"text\":\"early\"}'\n")
         let huge = Data(repeating: 0x61, count: 4 * 1_024 * 1_024)
-        let outcome = try #require(await bounded {
-            await ProcessCommandRunner().run(executable: file, input: huge, environment: ["PATH": "/usr/bin:/bin"], timeout: 20, maxOutput: 16_384)
-        })
+        let outcome = await runner().run(executable: file, input: huge, environment: ["PATH": "/usr/bin:/bin"],
+                                         timeout: 600, maxOutput: 16_384)
         #expect(outcome == .exited(status: 0, output: Data(#"{"text":"early"}"#.utf8)))
     }
 
@@ -857,18 +842,18 @@ struct SmartCommandProcessTests {
         return try #require(Int32(text))
     }
 
-    /// True once no process has that pid. A killed orphan is reaped by launchd a moment later.
-    private func waitUntilGone(_ pid: Int32) async -> Bool {
-        while kill(pid, 0) == 0 { try? await Task.sleep(nanoseconds: 10_000_000) }
-        return true
+    /// Returns once no process has that pid; a process that is never stopped keeps the test waiting
+    /// until the run-level guard ends it. Cancellation throws, so it never reads as the process being
+    /// gone. A killed orphan is reaped by launchd a moment later.
+    private func waitUntilGone(_ pid: Int32) async throws {
+        while kill(pid, 0) == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
     }
 
-    /// True once the script has written its pid and a newline.
-    private func waitForLine(in file: URL) async -> Bool {
-        while !((try? String(contentsOf: file, encoding: .utf8))?.hasSuffix("\n") ?? false) {
+    /// Returns once the script has written its pid and a newline.
+    private func waitForLine(in file: URL) async {
+        while !((try? String(contentsOf: file, encoding: .utf8))?.hasSuffix("\n") ?? false), !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        return true
     }
 
     /// The script wrote its pid first; once the run has returned that process must be gone.

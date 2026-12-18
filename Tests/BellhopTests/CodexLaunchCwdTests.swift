@@ -199,7 +199,10 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> Jum
         #expect(session.origin == .cli && session.launchCwd == nil)
 
         let rec = JumpRecorder()
-        let controller = IslandController(store: store, history: HistoryStore(preview: []))
+        let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.runJump = { current, done in
             Jumper.jump(to: current, io: realIO(rec, [tui(70, start: 0)]), completion: done)
         }
@@ -260,7 +263,7 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> Jum
         var issues: [JumpIssue?] = []
         Jumper.resumeClosed(movedSession(), io: realIO(rec, [])) { issues.append($0) }
         try #require(rec.runs.count == 1)
-        #expect(rec.runs[0].args[1].contains("cd '/work' && '/opt/homebrew/bin/codex' resume \(thread)"))
+        #expect(rec.runs[0].args[1].contains("cd -- '/work' && '/opt/homebrew/bin/codex' resume \(thread)"))
         #expect(!rec.runs[0].args[1].contains("feature-map"))
         #expect(issues.isEmpty)
         rec.finishRun(0)

@@ -198,7 +198,7 @@ struct SmartSettingsPrefsTests {
         let prefs = SmartPrefs(defaults: temp.defaults)
         #expect(SmartSettingsState(prefs: prefs) == SmartSettingsState())
 
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-smart-settings-" + UUID().uuidString)
+        let directory = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-smart-settings-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let runnable = directory.appendingPathComponent("run.sh")
@@ -294,8 +294,9 @@ struct SmartSettingsCopyTests {
         Dictionary(uniqueKeysWithValues: SmartCopy.providerRows(s).map { ($0.provider, $0) })
     }
 
-    @Test func theProviderRowsAreOffClaudeAPIAndCustomCommandInThatOrder() {
-        #expect(SmartCopy.providerRows(state(.off)).map(\.title) == ["Off", "Claude API", "Custom Command"])
+    @Test func theProviderRowsAreOffClaudeAPIOnDeviceAndCustomCommandInThatOrder() {
+        #expect(SmartCopy.providerRows(state(.off)).map(\.title) == ["Off", "Claude API", "On-Device", "Custom Command"])
+        #expect(SmartCopy.providerRows(state(.off)).map(\.provider) == [.off, .claudeAPI, .onDevice, .command])
     }
 
     @Test func exactlyTheChosenProviderIsTicked() {
@@ -466,14 +467,24 @@ struct SmartSettingsCopyTests {
     }
 
     @Test func whatGetsSentListsTheLastMessageAndWhatNeverLeaves() {
-        #expect(SmartCopy.sent.map(\.title) == ["Your first prompt", "Your latest prompt", "An agent's question and its choices",
+        #expect(SmartCopy.sent.map(\.title) == ["Your first prompt, to name a Codex session", "Your latest prompt, to rename one",
                                                 "The agent's last message when it stops"])
-        #expect(SmartCopy.sent.map(\.detail) == ["up to 600 characters", "up to 300 characters", "up to 1,200 characters", "up to 1,200 characters"])
-        #expect(SmartCopy.neverSent.map(\.title) == ["Tool output, files, commands and plans", "Text that looks like a secret",
-                                                     "Protected paths (.env, .ssh, keys)"])
+        #expect(SmartCopy.sent.map(\.detail) == ["up to 600 characters", "up to 300", "up to 1,200, code removed · not On-Device"])
+        #expect(SmartCopy.neverSent.map(\.title) == ["Tool output, files, plans, and code blocks in the agent's messages",
+                                                     "Text that looks like a secret", "Protected paths (.env, .ssh, keys)"])
+        #expect(SmartCopy.neverSent[0].detail.isEmpty)
         #expect(SmartCopy.neverSent[1].detail == "the request is skipped")
         #expect(SmartCopy.neverSent[2].detail == "replaced with [path]")
         #expect(SmartCopy.sentFooter.contains("api.anthropic.com"))
+    }
+
+    @Test func whatGetsSentSaysThatCodeInPromptsAndInlineCodeCanBeSent() {
+        #expect(SmartCopy.sentFooter.hasPrefix("Code in your prompts, and inline code in the agent's messages, can be sent."))
+        #expect(SmartCopy.sentFooter.contains("Custom Command: given to the program you chose, on this Mac."))
+        // Questions are shown word for word, so no copy offers to sum them up.
+        #expect(!SmartCopy.providerFooter.contains("question"))
+        #expect(!SmartCopy.sent.contains { $0.title.contains("question") })
+        #expect(SmartCopy.providerFooter.contains("Claude API and Custom Command also write a line when an agent stops."))
     }
 
     @Test func noStringOnAnyPageCanHoldTheKeyOrMoreThanItsHint() {

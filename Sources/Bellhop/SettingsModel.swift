@@ -50,13 +50,17 @@ enum SettingsEffect: Equatable {
     case chooseFile
     case openURL(URL)
     case holdChanged         // text focus, a drag or the file chooser started or ended
-    case refreshHookStatus   // settings became visible: read both agents' hook status again
+    case refreshHookStatus   // settings became visible: read every agent's hook status again
     case runHook(HookAgent, HookCommand)   // the Hooks page asked for an install or an uninstall
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
+    case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
+    case updatePrimary       // About's first Updates row: check, update or restart, whichever the phase offers
+    case setUpdateChecks(Bool)   // About's Check Automatically switch
+    case openReleases        // About's Release Notes row: opens `AboutInfo.releasesURL`, never data
     case protectPhonePairing(Bool)
     case quit
 }
@@ -255,11 +259,22 @@ final class SettingsModel {
         self.effect = effect
     }
 
+    /// What the Antigravity row adds to General: the row, and the room for what sits under the group, which
+    /// is a two-line footnote, one error line, or two error lines when both agents were refused.
+    private var usageGroupExtraHeight: CGFloat {
+        guard system.showsAgyUsage else { return 0 }
+        let errors = [system.claudeUsageError, system.shownAgyUsageError].compactMap { $0 }.count
+        let under: CGFloat = errors == 0 ? SettingsLayout.usageFootnoteLine : errors == 2 ? SettingsLayout.loginError : 0
+        return SettingsLayout.agyUsageRow + under
+    }
+
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
     var settings: SoundSettings { store.settings }
     var pageHeight: CGFloat {
         SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
+            + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
+            + (route == .general ? usageGroupExtraHeight : 0)
     }
 
     // MARK: Reading
@@ -368,7 +383,9 @@ final class SettingsModel {
         case .smart(let action): performSmart(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
+             .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             menu(a)
         }
     }
@@ -522,6 +539,8 @@ final class SettingsModel {
         dragging = false
         volumeDraft = nil
         confirmingHookOff = nil
+        // A question left open would still be there, ready to write, when the island opens again.
+        _ = agents.closeQuestion()
         reveal = nil
         keyFocus = nil
         if route?.showsPrivatePhoneDetails == true { go(.phone) }
@@ -729,6 +748,11 @@ extension SettingsModel {
             system.claudeUsageBusy = true
             system.claudeUsageError = nil
             effect(.setClaudeUsage(status != .installed))
+        case .toggleAgyUsage:
+            guard route == .general, !system.agyUsageBusy, let status = system.agyUsage else { return }
+            system.agyUsageBusy = true
+            system.agyUsageError = nil
+            effect(.setAgyUsage(status != .installed))
         case .toggleCodexUsage:
             guard route == .general else { return }
             system.showCodexUsage.toggle()
@@ -745,6 +769,17 @@ extension SettingsModel {
         case .quit:
             guard route == .about else { return }
             effect(.quit)
+        case .updatePrimary:
+            // A row that is dimmed while a step runs is not a target, and neither is its key.
+            guard route == .about, updatePrimaryIsTarget else { return }
+            effect(.updatePrimary)
+        case .toggleUpdateChecks:
+            guard route == .about, system.update != nil else { return }
+            system.updateChecksAutomatically.toggle()
+            effect(.setUpdateChecks(system.updateChecksAutomatically))
+        case .openReleases:
+            guard route == .about else { return }
+            effect(.openReleases)
         default: break
         }
     }
@@ -792,11 +827,7 @@ extension SettingsModel {
     /// An Agents action is valid only on the Agents page that draws its target. A page it opens is
     /// entered through `go`, like every other route change.
     private func performAgents(_ action: AgentsAction) {
-        guard isShown, case .agents(let page) = route else { return }
-        switch (page, action) {
-        case (.home, .tab), (.home, .openFolder), (.home, .open), (.home, .retry), (.home, .reveal), (.folder, .pickFolder): break
-        default: return
-        }
+        guard isShown, case .agents(let page) = route, agents.accepts(action, on: page) else { return }
         if let next = agents.perform(action) { go(.agents(next)) }
     }
 
@@ -840,9 +871,11 @@ extension SettingsModel {
         case .hooks: HookAgent.allCases.map { .toggleHook($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
-                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage, .openWaitingShortcut]
+                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
+                + (system.showsAgyUsage ? [.toggleAgyUsage] : []) + [.openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
-        case .about: [.openRepository, .quit]
+        case .about:
+            updateKeyRows + [.openRepository, .quit]
         case .smart: smartKeyRows
         case .smartModel: smart.modelKeyRows
         case .smartSent: []
@@ -853,10 +886,23 @@ extension SettingsModel {
         }
     }
 
-    /// The three provider rows, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
+    /// Whether About's first Updates row offers an action in this phase; false with no updater.
+    private var updatePrimaryIsTarget: Bool {
+        guard let phase = system.update else { return false }
+        return SystemRows.updateRow(phase, automaticChecks: system.updateChecksAutomatically).isTarget
+    }
+
+    /// About's Updates rows, none without an updater. The first is a stop only where it is a target:
+    /// a dimmed row shows nothing and does nothing, so the arrow keys pass it.
+    private var updateKeyRows: [SettingsAction] {
+        guard system.update != nil else { return [] }
+        return (updatePrimaryIsTarget ? [.updatePrimary] : []) + [.toggleUpdateChecks, .openReleases]
+    }
+
+    /// The provider rows that can be picked, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
     private var smartKeyRows: [SettingsAction] {
         let state = smart.state
-        var rows = SmartProvider.allCases.map { SettingsAction.smart(.select($0)) }
+        var rows = SmartProvider.allCases.filter(state.canSelect).map { SettingsAction.smart(.select($0)) }
         if state.provider == .claudeAPI { rows.append(.smart(.openModel)) }
         if SmartCopy.sendTestRow(state).enabled { rows.append(.smart(.sendTest)) }
         rows.append(.smart(.openSent))
@@ -870,7 +916,7 @@ extension SettingsModel {
         let state = smart.state
         switch action {
         case .select(let provider):
-            guard route == .smart else { return }
+            guard route == .smart, state.canSelect(provider) else { return }
             smart.controls.select(provider)
         case .pasteKey:
             guard route == .smart else { return }
@@ -922,6 +968,7 @@ extension SettingsModel {
         keyFocus = row
         reveal = row
         if let asking = confirmingHookOff, row != .toggleHook(asking) { confirmingHookOff = nil }
+        if case .agents(let action) = row { agents.highlightMoved(to: action) }
     }
 
     /// The pointer moved: the keyboard highlight is gone.
@@ -931,6 +978,8 @@ extension SettingsModel {
     /// asking, where it is "Turn Off".
     func activation(of row: SettingsAction) -> SettingsAction {
         if case .toggleHook(let agent) = row, confirmingHookOff == agent { return .confirmHookOff(agent) }
+        // A key confirms an Agents question only when the change does not loosen what the agent asks.
+        if case .agents(let action) = row { return .agents(agents.keyActivation(of: action)) }
         return row
     }
 
@@ -948,6 +997,7 @@ extension SettingsModel {
             confirmingHookOff = nil
             return nil
         }
+        if agents.closeQuestion() { return nil }
         return backAction
     }
 }
@@ -1785,10 +1835,16 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case root, rootHover = "root-hover", rootHooksProblem = "root-hooks-problem"
     case hooks, hooksProblem = "hooks-problem", hooksConfirm = "hooks-confirm"
     case hooksChecking = "hooks-checking", hooksRunning = "hooks-running", hooksNone = "hooks-none"
-    case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving"
+    case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
+         generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
+         generalAgyUsageError = "general-usage-agy-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
+    case aboutSource = "about-source", aboutUpdateAvailable = "about-update-available",
+         aboutUpdateDownloading = "about-update-downloading", aboutUpdateReady = "about-update-ready",
+         aboutUpdateFailed = "about-update-failed", aboutUpdateHover = "about-update-hover",
+         aboutUpdateLong = "about-update-long"
     case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
     var fileName: String { "settings-\(rawValue)" }
@@ -1797,11 +1853,12 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .root, .rootHover, .rootHooksProblem: .root
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
-             .hooksReceiving: .hooks
+             .hooksReceiving, .hooksAntigravity: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
-             .generalHotKeyInUse: .general
+             .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
-        case .about: .about
+        case .about, .aboutSource, .aboutUpdateAvailable, .aboutUpdateDownloading, .aboutUpdateReady,
+             .aboutUpdateFailed, .aboutUpdateHover, .aboutUpdateLong: .about
         }
     }
 
@@ -1812,6 +1869,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooksRunning: .running
         case .hooksNone: .nothingInstalled
         case .hooksUpdate: .outdated
+        case .hooksAntigravity: .allInstalled
         case .general:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .installed; return s }()
         case .generalUsageOff:
@@ -1827,10 +1885,27 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .generalLoginError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = false
               s.loginError = "Couldn’t add Bellhop to Login Items"; return s }()
+        case .generalAgyUsage:
+            { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
+              s.agyUsage = .installed; return s }()
+        case .generalAgyUsageOff:
+            { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
+              s.agyUsage = .absent; return s }()
+        case .generalAgyUsageError:
+            { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
+              s.agyUsage = .custom
+              s.agyUsageError = SystemRows.agyUsageError(status: .custom, installing: true); return s }()
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
-        case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .about: .healthy
+        case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .aboutSource: .healthy
+        case .about: .release(.idle)
+        case .aboutUpdateAvailable, .aboutUpdateHover: .release(.available("0.3.1"))
+        case .aboutUpdateDownloading: .release(.downloading("0.3.1", fraction: 0.42))
+        case .aboutUpdateReady: .release(.ready("0.3.1"))
+        case .aboutUpdateFailed: .release(.failed(.unreachable))
+        // The longest version string the row and the notice have to hold.
+        case .aboutUpdateLong: .release(.available("10.10.10"), version: "10.10.9", build: "1009")
         }
     }
 
@@ -1842,8 +1917,9 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .rootHover: .openPage(.hooks)
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
-             .generalHotKeyInUse: .toggleHoverOpen
+             .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .toggleHoverOpen
         case .about: .openRepository
+        case .aboutUpdateHover: .updatePrimary
         default: nil
         }
     }

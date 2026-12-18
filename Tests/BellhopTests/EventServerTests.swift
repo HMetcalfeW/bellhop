@@ -1,3 +1,4 @@
+import BellhopSupport
 import Darwin
 import Foundation
 import Testing
@@ -6,14 +7,7 @@ import Testing
 // The hook's event socket: owner-only, never created or changed through a link, and not listening
 // unless what is at the path is the socket it just bound.
 
-private let hangGuard: TimeInterval = 60
-
-private func makeTempDirectory() throws -> String {
-    // `/tmp`, not `TMPDIR`: a socket path must fit `sun_path` (about 100 bytes).
-    var template = Array("/tmp/es-XXXXXX".utf8CString)
-    guard mkdtemp(&template) != nil else { throw EventServer.Failure(call: "mkdtemp", code: errno) }
-    return String(cString: template)
-}
+private func makeTempDirectory() throws -> String { try makeSocketDirectory(prefix: "es", socket: "e.sock") }
 
 private func fileMode(_ path: String) -> mode_t? {
     var info = stat()
@@ -93,18 +87,24 @@ fileprivate func serverWithWideSocket(
     return server
 }
 
-@Suite(.serialized, .timeLimit(.minutes(2))) struct EventServerTests {
+/// A receive timeout that cannot fire during a test, for fixtures that wait on a delivery: a sender that
+/// is held off the CPU after it connects must not lose its event to the server's real timeout.
+private let neverTimesOut: TimeInterval = 3_600
+
+@Suite(.serialized) struct EventServerTests {
     @Test func theSocketIsOwnerOnlyAndDeliversAnEvent() throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let path = directory + "/e.sock"
         let got = DispatchSemaphore(value: 0)
         let server = EventServer(path: path) { _ in got.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
+        defer { server.stop() }
         #expect(fileMode(path).map { $0 & S_IFMT } == S_IFSOCK)
         #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(got.wait(timeout: .now() + hangGuard) == .success)
+        try #require(send("{\"v\":1}", to: path) == true)
+        got.wait()
     }
 
     @Test func aSocketBindCreatedWiderThanOwnerOnlyIsNarrowedBeforeItListens() throws {
@@ -118,6 +118,7 @@ fileprivate func serverWithWideSocket(
             widened.set(fileMode(path).map { $0 & 0o777 } ?? 0)
         }
         try server.start()
+        defer { server.stop() }
         #expect(widened.value == 0o777)
         #expect(fileMode(path).map { $0 & 0o777 } == 0o600)
         #expect(send("{}", to: path) == true)
@@ -133,6 +134,7 @@ fileprivate func serverWithWideSocket(
         #expect(symlink(target, path) == 0)
         let server = EventServer(path: path) { _ in }
         try server.start()
+        defer { server.stop() }
         #expect(fileMode(path).map { $0 & S_IFMT } == S_IFSOCK)
         #expect(fileMode(target).map { $0 & 0o777 } == 0o644)
         #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == Data("keep".utf8))
@@ -169,6 +171,37 @@ fileprivate func serverWithWideSocket(
         #expect(throws: EventServer.Failure.self) { try server.start() }
         #expect(fileMode(path).map { $0 & S_IFMT } == S_IFREG)
         #expect(send("{}", to: path) == nil)
+    }
+
+    // MARK: Nothing inherits the listener or an accepted connection
+
+    @Test func theListenerIsCloseOnExec() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let server = EventServer(path: directory + "/e.sock") { _ in }
+        try server.start()
+        defer { server.stop() }
+        let listener = server.listenerDescriptor
+        #expect(listener >= 0)
+        #expect(fcntl(listener, F_GETFD) & FD_CLOEXEC != 0)
+    }
+
+    @Test func anAcceptedConnectionIsCloseOnExec() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let accepted = AcceptedFlags()
+        let server = EventServer(path: path) { _ in }
+        server.afterAccept = { accepted.record(fcntl($0, F_GETFD)) }
+        try server.start()
+        defer { server.stop() }
+        // Only the accept is needed, so nothing is sent: a payload would have to arrive inside the server's
+        // receive timeout, and this test is not about that.
+        let client = try #require(connect(to: path))
+        defer { close(client) }
+        try accepted.wait(closedBy: client)
+        let flags = try #require(accepted.value)
+        #expect(flags >= 0 && flags & FD_CLOEXEC != 0)
     }
 
     // MARK: A failed listen closes the descriptor and removes only the socket it bound
@@ -222,6 +255,7 @@ fileprivate func serverWithWideSocket(
         let logged = Lines()
         let server = serverWithWideSocket(change, at: path, logged: logged)
         try server.start()
+        defer { server.stop() }
         #expect(fileMode(path).map { $0 & 0o077 } == 0o066, "the socket really is wider")
         #expect(send("{\"v\":1}", to: path) == true)
         #expect(logged.values.count == 1)
@@ -327,19 +361,17 @@ fileprivate func serverWithWideSocket(
             return peer.value
         }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
+        defer { server.stop() }
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
-        var closedFirst = false
-        #expect(send("{\"v\":1}", to: path) {
-            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
-        } != nil, "it connected")
-        #expect(closedFirst, "the connection was checked and closed before the client wrote")
+        #expect(send("{\"v\":1}", to: path) { rejected.wait() } != nil, "it connected")
         #expect(checked.value == 1)
         #expect(handled.value == 0, "another uid's event is dropped")
         peer.value = getuid()
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(delivered.wait(timeout: .now() + hangGuard) == .success, "the owner is served")
+        try #require(send("{\"v\":1}", to: path) == true)
+        delivered.wait()  // the owner is served
     }
 
     @Test func aConnectionWhosePeerCannotBeIdentifiedIsClosedUnread() throws {
@@ -355,14 +387,12 @@ fileprivate func serverWithWideSocket(
             return nil
         }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
+        defer { server.stop() }
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
-        var closedFirst = false
-        #expect(send("{\"v\":1}", to: path) {
-            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
-        } != nil, "it connected")
-        #expect(closedFirst, "the connection was checked and closed before the client wrote")
+        #expect(send("{\"v\":1}", to: path) { rejected.wait() } != nil, "it connected")
         #expect(checked.value == 1)
         #expect(handled.value == 0)
     }
@@ -381,18 +411,16 @@ fileprivate func serverWithWideSocket(
         let rejected = DispatchSemaphore(value: 0)
         server.peerUID = { _ in peer.value }
         server.afterRejectingPeer = { rejected.signal() }
+        server.readTimeout = neverTimesOut
         try server.start()
+        defer { server.stop() }
         // The write comes only after the server has closed the connection, so it meets a closed peer (EPIPE
         // or ECONNRESET, both fine here) on every run, not only when the server wins a race.
-        var closedFirst = false
-        #expect(send("{\"v\":1}", to: path) {
-            closedFirst = rejected.wait(timeout: .now() + hangGuard) == .success
-        } != nil, "it connected")
-        #expect(closedFirst, "the connection was checked and closed before the client wrote")
+        #expect(send("{\"v\":1}", to: path) { rejected.wait() } != nil, "it connected")
         #expect(handled.value == 0)
         peer.value = getuid()
-        #expect(send("{\"v\":1}", to: path) == true)
-        #expect(delivered.wait(timeout: .now() + hangGuard) == .success)
+        try #require(send("{\"v\":1}", to: path) == true)
+        delivered.wait()  // the owner is served
     }
 
     @Test func aDirectoryThatIsALinkIsNotOwnerOnly() throws {
@@ -508,15 +536,21 @@ fileprivate func serverWithWideSocket(
         let path = directory + "/e.sock"
         let received = Received()
         let server = EventServer(path: path) { received.add($0) }
-        // Short enough to keep the test brief, long enough that a client which writes right after it connects
-        // is never cut off, however loaded the runner is. Every connection gets this timeout, not only the silent one.
-        server.readTimeout = 3
+        // The timeout is read as each connection is accepted. The silent client, accepted first, gets a short
+        // one, which is what is under test; the client behind it gets one that cannot fire, so a sender held
+        // off the CPU after it connects is never cut off.
+        let accepted = Counter()
+        server.afterAccept = { [unowned server] _ in
+            server.readTimeout = accepted.value == 0 ? 0.05 : neverTimesOut
+            accepted.increment()
+        }
         try server.start()
+        defer { server.stop() }
         let silent = try #require(connect(to: path), "the silent client connected")
         defer { close(silent) }
         // Reads are serial, so without a receive timeout this event waits behind the silent client for good.
-        #expect(send("{\"n\":2}", to: path) == true)
-        #expect(received.wait(count: 1), "the event behind the silent client was delivered while it was still connected")
+        try #require(send("{\"n\":2}", to: path) == true)
+        received.wait(count: 1)  // the event behind the silent client, delivered while it was still connected
         #expect(received.numbers == [2])
         // The server hung up on the silent client rather than waiting on it: end of file, not a pending read.
         var pending = pollfd(fd: silent, events: Int16(POLLIN), revents: 0)
@@ -534,18 +568,465 @@ fileprivate func serverWithWideSocket(
         let received = Received()
         let server = EventServer(path: path) { received.add($0) }
         server.maxPayload = 1024
+        server.readTimeout = neverTimesOut
         try server.start()
+        defer { server.stop() }
         func event(_ n: Int, padding: Int) -> String {
             "{\"n\":\(n),\"pad\":\"" + String(repeating: "a", count: padding) + "\"}"
         }
-        #expect(send(event(1, padding: 500), to: path) == true)
+        try #require(send(event(1, padding: 500), to: path) == true)
         // Far past the cap plus one read buffer, so what the server keeps is cut off mid-object. The server
         // closes on the client part-way through, so the client's write may report that.
         _ = send(event(2, padding: 300_000), to: path)
-        #expect(send(event(3, padding: 500), to: path) == true)
+        try #require(send(event(3, padding: 500), to: path) == true)
         // Connections are read in order, so once the third is delivered the second has been dealt with.
-        #expect(received.wait(count: 2))
+        received.wait(count: 2)
         #expect(received.numbers == [1, 3])
+    }
+
+    // MARK: Bounded concurrent I/O, flow control, deadlines, teardown, and serial fallback
+
+    @Test func bufferBudgetMatchesDefaultsAndClampsLoweredOrInvalidLimits() {
+        let defaults = EventServer.bufferBudget(maxPayload: 8_000_000, maxRawBytes: 16_000_002)
+        #expect(defaults.effectiveMaxPayload == 8_000_000)
+        #expect(defaults.headReserve == 8_000_001)
+        #expect(defaults.effectiveMaxRawBytes == 16_000_002)
+        #expect(defaults.nonHeadAcceptCeiling == 8_000_001)
+
+        let lowered = EventServer.bufferBudget(maxPayload: 1024, maxRawBytes: 100)
+        #expect(lowered.effectiveMaxPayload == 1024)
+        #expect(lowered.headReserve == 1025)
+        #expect(lowered.effectiveMaxRawBytes == 2050)
+        #expect(lowered.nonHeadAcceptCeiling == 1025)
+
+        let raised = EventServer.bufferBudget(maxPayload: 10_000_000, maxRawBytes: 16_000_002)
+        #expect(raised.headReserve == 10_000_001)
+        #expect(raised.effectiveMaxRawBytes == 20_000_002)
+        #expect(raised.nonHeadAcceptCeiling == 10_000_001)
+
+        for invalidPayload in [0, -1, -10_000] {
+            let clamped = EventServer.bufferBudget(maxPayload: invalidPayload, maxRawBytes: -5)
+            #expect(clamped.effectiveMaxPayload == 1)
+            #expect(clamped.headReserve == 2)
+            #expect(clamped.effectiveMaxRawBytes == 4)
+            #expect(clamped.nonHeadAcceptCeiling == 2)
+        }
+
+        let extreme = EventServer.bufferBudget(maxPayload: Int.max, maxRawBytes: 0)
+        #expect(extreme.headReserve == extreme.effectiveMaxPayload + 1)
+        #expect(extreme.nonHeadAcceptCeiling == extreme.headReserve)
+    }
+
+    @Test func exactMaxPayloadBytesIsAcceptedAndOneByteOverIsDropped() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let server = EventServer(path: path) { received.add($0) }
+        server.maxPayload = 128
+        server.deadline = { _, _, _ in {} }
+        try server.start()
+        defer { server.stop() }
+
+        let exact = paddedJSON(number: 1, exactBytes: 128)
+        let over = paddedJSON(number: 2, exactBytes: 129)
+        #expect(exact.utf8.count == 128)
+        #expect(over.utf8.count == 129)
+
+        try #require(send(exact, to: path) == true)
+        _ = send(over, to: path)
+        try #require(send("{\"n\":3}", to: path) == true)
+        received.wait(count: 2)
+        #expect(received.numbers == [1, 3])
+    }
+
+    @Test func acceptAllPausesWithinABurstOfFortyClientsAndDeliversAllInOrder() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let monitor = FlowMonitor()
+        let server = EventServer(path: path) { received.add($0) }
+        server.maxConcurrentConnections = 16
+        server.deadline = { _, _, _ in {} }
+        server.onFlowControlChange = { monitor.record($0) }
+        try server.start()
+        defer { server.stop() }
+
+        let blocker = try #require(connect(to: path))
+        defer { close(blocker) }
+        monitor.wait { $0.inFlight == 1 }
+
+        for i in 1...40 {
+            try #require(send("{\"n\":\(i)}", to: path) == true)
+        }
+        monitor.wait { $0.acceptPaused && $0.inFlight == 16 }
+        #expect(monitor.maxInFlight == 16)
+        #expect(monitor.sawAcceptPaused)
+
+        try writeAll("{\"n\":0}", to: blocker)
+        _ = shutdown(blocker, SHUT_WR)
+
+        received.wait(count: 41)
+        #expect(received.numbers == Array(0...40))
+        #expect(monitor.maxInFlight <= 16)
+    }
+
+    @Test func concurrentBurstOfFifteenSendersDeliversInStrictAcceptOrder() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let monitor = FlowMonitor()
+        let server = EventServer(path: path) { received.add($0) }
+        server.deadline = { _, _, _ in {} }
+        server.onFlowControlChange = { monitor.record($0) }
+        try server.start()
+        defer { server.stop() }
+
+        var clients: [Int32] = []
+        defer { clients.forEach { close($0) } }
+        for _ in 0..<15 {
+            clients.append(try #require(connect(to: path)))
+        }
+        monitor.wait { $0.inFlight == 15 }
+
+        // Complete clients in reverse accept order to verify strict sequence-ordered delivery.
+        for index in stride(from: clients.count - 1, through: 0, by: -1) {
+            try writeAll("{\"n\":\(index)}", to: clients[index])
+            _ = shutdown(clients[index], SHUT_WR)
+        }
+
+        received.wait(count: 15)
+        #expect(received.numbers == Array(0..<15))
+    }
+
+    @Test func oneFrameDecodeBackpressureAndSymmetricFlowControlResumePausedReadersAndAccept() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let monitor = FlowMonitor()
+        let decodeCalls = Counter()
+        let firstDecodeStarted = DispatchSemaphore(value: 0)
+        let releaseFirstDecode = DispatchSemaphore(value: 0)
+
+        let server = EventServer(path: path) { received.add($0) }
+        server.maxPayload = 1024
+        server.maxRawBytes = 2050
+        server.deadline = { _, _, _ in {} }
+        server.onFlowControlChange = { monitor.record($0) }
+        server.decodePayload = { data in
+            let callIndex = decodeCalls.incrementAndGet()
+            if callIndex == 1 {
+                firstDecodeStarted.signal()
+                releaseFirstDecode.wait()
+            }
+            return EventServer.defaultDecode(data)
+        }
+        try server.start()
+        defer {
+            releaseFirstDecode.signal()
+            server.stop()
+        }
+
+        let client0 = try #require(connect(to: path))
+        let client1 = try #require(connect(to: path))
+        let client2 = try #require(connect(to: path))
+        defer {
+            close(client0)
+            close(client1)
+            close(client2)
+        }
+        monitor.wait { $0.inFlight == 3 }
+
+        try writeAll("{\"n\":0}", to: client0)
+        _ = shutdown(client0, SHUT_WR)
+        firstDecodeStarted.wait()
+
+        // Client 1 completes while client 0 is paused mid-decode; decode backpressure holds client 1 at 1 frame.
+        try writeAll(paddedJSON(number: 1, exactBytes: 700), to: client1)
+        _ = shutdown(client1, SHUT_WR)
+        monitor.wait { $0.totalRawBytes >= 700 && $0.decodePending }
+        #expect(decodeCalls.value == 1)
+
+        // Client 2 pushes total raw bytes to nonHeadAcceptCeiling (1025), pausing non-head readers and accept.
+        try writeAll(paddedJSON(number: 2, exactBytes: 800), to: client2)
+        _ = shutdown(client2, SHUT_WR)
+        monitor.wait { $0.acceptPaused && $0.pausedReaderCount >= 1 && $0.totalRawBytes == 1025 }
+        #expect(decodeCalls.value == 1)
+
+        // Client 3 queues in the listen backlog while accept is paused.
+        try #require(send("{\"n\":3}", to: path) == true)
+
+        // Releasing frame 0 drains head, frees raw bytes, and symmetrically resumes client 2 and accept.
+        releaseFirstDecode.signal()
+        received.wait(count: 4)
+        #expect(received.numbers == [0, 1, 2, 3])
+        #expect(decodeCalls.value == 4)
+        monitor.wait { $0.inFlight == 0 && $0.totalRawBytes == 0 && !$0.acceptPaused && $0.pausedReaderCount == 0 }
+    }
+
+    @Test func headConnectionMakesProgressUsingHeadReserveEvenWhenNonHeadFillsCeiling() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let monitor = FlowMonitor()
+        let server = EventServer(path: path) { received.add($0) }
+        server.maxPayload = 1024
+        server.maxRawBytes = 2050
+        server.deadline = { _, _, _ in {} }
+        server.onFlowControlChange = { monitor.record($0) }
+        try server.start()
+        defer { server.stop() }
+
+        let head = try #require(connect(to: path))
+        let nonHead1 = try #require(connect(to: path))
+        let nonHead2 = try #require(connect(to: path))
+        defer {
+            close(head)
+            close(nonHead1)
+            close(nonHead2)
+        }
+        monitor.wait { $0.inFlight == 3 }
+
+        try writeAll(paddedJSON(number: 1, exactBytes: 600), to: nonHead1)
+        _ = shutdown(nonHead1, SHUT_WR)
+        try writeAll(paddedJSON(number: 2, exactBytes: 600), to: nonHead2)
+        _ = shutdown(nonHead2, SHUT_WR)
+        monitor.wait { $0.totalRawBytes == 1025 && $0.pausedReaderCount >= 1 && $0.acceptPaused }
+
+        // Head still reads a full maxPayload frame using headReserve without deadlocking.
+        try writeAll(paddedJSON(number: 0, exactBytes: 1024), to: head)
+        _ = shutdown(head, SHUT_WR)
+
+        received.wait(count: 3)
+        #expect(received.numbers == [0, 1, 2])
+    }
+
+    @Test func activeReadDeadlineTombstoneUnblocksSubsequentEventsDeterministically() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let held = HeldEventDeadline()
+        let server = EventServer(path: path) { received.add($0) }
+        server.deadline = held.scheduler
+        try server.start()
+        defer { server.stop() }
+
+        let silent = try #require(connect(to: path))
+        defer { close(silent) }
+        held.wait(armedCount: 1)
+
+        try #require(send("{\"n\":2}", to: path) == true)
+        held.wait(armedCount: 2)
+        held.waitCancelled(index: 1)
+        #expect(received.numbers.isEmpty)
+
+        held.fire(index: 0)
+        received.wait(count: 1)
+        #expect(received.numbers == [2])
+
+        var pending = pollfd(fd: silent, events: Int16(POLLIN), revents: 0)
+        let hungUp = poll(&pending, 1, 0) == 1
+        #expect(hungUp)
+        var byte: UInt8 = 0
+        if hungUp { #expect(read(silent, &byte, 1) == 0) }
+    }
+
+    @Test func stopWhileAcceptAndClientReadersAreSuspendedCleansUpWithoutCrashing() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let monitor = FlowMonitor()
+        let server = EventServer(path: path) { _ in }
+        server.maxPayload = 1024
+        server.maxRawBytes = 2050
+        server.deadline = { _, _, _ in {} }
+        server.onFlowControlChange = { monitor.record($0) }
+        try server.start()
+
+        let head = try #require(connect(to: path))
+        let nonHead1 = try #require(connect(to: path))
+        let nonHead2 = try #require(connect(to: path))
+        defer {
+            close(head)
+            close(nonHead1)
+            close(nonHead2)
+        }
+        monitor.wait { $0.inFlight == 3 }
+
+        try writeAll(paddedJSON(number: 1, exactBytes: 600), to: nonHead1)
+        _ = shutdown(nonHead1, SHUT_WR)
+        try writeAll(paddedJSON(number: 2, exactBytes: 600), to: nonHead2)
+        _ = shutdown(nonHead2, SHUT_WR)
+        monitor.wait { $0.acceptPaused && $0.pausedReaderCount >= 1 }
+
+        server.stop()
+        #expect(server.listenerDescriptor == -1)
+        #expect(fileMode(path) == nil)
+        #expect(server.stateSnapshot.inFlight == 0)
+        #expect(server.stateSnapshot.totalRawBytes == 0)
+        #expect(connect(to: path) == nil)
+
+        var pending = pollfd(fd: head, events: Int16(POLLIN), revents: 0)
+        let hungUp = poll(&pending, 1, 0) == 1
+        #expect(hungUp)
+        var byte: UInt8 = 0
+        if hungUp { #expect(read(head, &byte, 1) == 0) }
+
+        // Idempotent second stop.
+        server.stop()
+    }
+
+    @Test func stopDoesNotShutDownAnAlreadyCompletedConnectionsDescriptor() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let monitor = FlowMonitor()
+        let accepted = AcceptedDescriptorList()
+        let shutDown = AcceptedDescriptorList()
+        let server = EventServer(path: path) { _ in }
+        server.deadline = { _, _, _ in {} }
+        server.onFlowControlChange = { monitor.record($0) }
+        server.afterAccept = { accepted.append($0) }
+        server.shutdownPeer = { fd in
+            shutDown.append(fd)
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
+        try server.start()
+        defer { server.stop() }
+
+        // Keep head open so the completed non-head connection stays buffered in `connections` until `stop()`.
+        let head = try #require(connect(to: path))
+        defer { close(head) }
+        accepted.wait(count: 1)
+        let headFD = try #require(accepted.at(0))
+
+        let completed = try #require(connect(to: path))
+        defer { close(completed) }
+        accepted.wait(count: 2)
+        let completedFD = try #require(accepted.at(1))
+
+        try writeAll("{\"n\":1}", to: completed)
+        _ = shutdown(completed, SHUT_WR)
+
+        // Peer sees EOF only after the server cancels the read source and closes `completedFD`.
+        var eofByte: UInt8 = 0
+        #expect(read(completed, &eofByte, 1) == 0)
+        monitor.wait { $0.inFlight == 2 && $0.totalRawBytes > 0 }
+        #expect(shutDown.all.isEmpty)
+
+        server.stop()
+
+        // Stopping shuts down only the live open head descriptor and never touches the already-closed descriptor.
+        #expect(shutDown.all == [headFD])
+        #expect(!shutDown.all.contains(completedFD))
+        var pending = pollfd(fd: head, events: Int16(POLLIN), revents: 0)
+        let hungUp = poll(&pending, 1, 0) == 1
+        #expect(hungUp)
+        if hungUp { #expect(read(head, &eofByte, 1) == 0) }
+    }
+
+    @Test func malformedJSONHeadFramesAdvanceDeliveryOrderForSubsequentEvents() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let received = Received()
+        let monitor = FlowMonitor()
+        let server = EventServer(path: path) { received.add($0) }
+        server.deadline = { _, _, _ in {} }
+        server.onFlowControlChange = { monitor.record($0) }
+        try server.start()
+        defer { server.stop() }
+
+        let client0 = try #require(connect(to: path))
+        let client1 = try #require(connect(to: path))
+        let client2 = try #require(connect(to: path))
+        defer {
+            close(client0)
+            close(client1)
+            close(client2)
+        }
+        monitor.wait { $0.inFlight == 3 }
+
+        try writeAll("{\"n\":42}", to: client2)
+        _ = shutdown(client2, SHUT_WR)
+        try writeAll("[1,2,3]", to: client1)
+        _ = shutdown(client1, SHUT_WR)
+        try writeAll("not-valid-json", to: client0)
+        _ = shutdown(client0, SHUT_WR)
+
+        received.wait(count: 1)
+        #expect(received.numbers == [42])
+        monitor.wait { $0.inFlight == 0 && $0.totalRawBytes == 0 && !$0.decodePending }
+    }
+
+    @Test func stopLeavesAReplacementFileAtTheSocketPathAlone() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let server = EventServer(path: path) { _ in }
+        try server.start()
+        unlink(path)
+        try Data("replacement".utf8).write(to: URL(fileURLWithPath: path))
+        server.stop()
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("replacement".utf8))
+    }
+
+    @Test func stopCalledFromInsideAfterAcceptOnTheIOQueueDoesNotDeadlock() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/e.sock"
+        let stopped = DispatchSemaphore(value: 0)
+        let server = EventServer(path: path) { _ in }
+        server.afterAccept = { [unowned server] _ in
+            server.stop()
+            stopped.signal()
+        }
+        try server.start()
+        defer { server.stop() }
+        let client = try #require(connect(to: path))
+        defer { close(client) }
+        stopped.wait()
+        #expect(server.listenerDescriptor == -1)
+    }
+
+    @Test func serialFallbackKillSwitchUsesIsolatedUserDefaultsAndEnforcesCap() throws {
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let suiteName = "dev.bellhop.tests.event-server-fallback.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: EventServer.serialFallbackDefaultsKey)
+
+        let path = directory + "/e.sock"
+        let received = Received()
+        let acceptedFlags = AcceptedFlags()
+        let server = EventServer(path: path, defaults: defaults) { received.add($0) }
+        server.maxPayload = 1024
+        server.readTimeout = neverTimesOut
+        server.afterAccept = { fd in
+            if acceptedFlags.value == nil { acceptedFlags.record(fcntl(fd, F_GETFD)) }
+        }
+        try server.start()
+        defer { server.stop() }
+
+        #expect(server.stateSnapshot.usingSerialFallback)
+        try #require(send(paddedJSON(number: 1, exactBytes: 500), to: path) == true)
+        _ = send(paddedJSON(number: 2, exactBytes: 2048), to: path)
+        try #require(send(paddedJSON(number: 3, exactBytes: 500), to: path) == true)
+
+        received.wait(count: 2)
+        #expect(received.numbers == [1, 3])
+        let flags = try #require(acceptedFlags.value)
+        #expect(flags >= 0 && flags & FD_CLOEXEC != 0)
+
+        server.stop()
+        #expect(server.listenerDescriptor == -1)
+        #expect(fileMode(path) == nil)
     }
 }
 
@@ -590,13 +1071,11 @@ private final class Received: @unchecked Sendable {
 
     var numbers: [Int?] { cond.withLock { events.map { $0["n"] as? Int } } }
 
-    /// Waits until `count` events are in. The guard is only reached when the test fails.
-    func wait(count: Int) -> Bool {
+    /// Waits until `count` events are in.
+    func wait(count: Int) {
         cond.lock()
         defer { cond.unlock() }
-        let deadline = Date(timeIntervalSinceNow: hangGuard)
-        while events.count < count { if !cond.wait(until: deadline) { return events.count >= count } }
-        return true
+        while events.count < count { cond.wait() }
     }
 }
 
@@ -612,12 +1091,152 @@ private final class Box: @unchecked Sendable {
     func setDescriptor(_ new: Int32) { lock.withLock { storedDescriptor = new } }
 }
 
+/// The descriptor flags the server's `afterAccept` seam saw on an accepted connection.
+private final class AcceptedFlags: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var stored: Int32?
+
+    var value: Int32? { cond.withLock { stored } }
+
+    func record(_ flags: Int32) {
+        cond.lock()
+        stored = flags
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    /// Returns once the flags are recorded; throws if the server closes `client` first, which it does for a
+    /// connection it cannot accept.
+    func wait(closedBy client: Int32) throws {
+        try waitForDelivery(cond, peers: [client]) { stored != nil }
+    }
+}
+
 private final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var stored = 0
 
     var value: Int { lock.withLock { stored } }
     func increment() { lock.withLock { stored += 1 } }
+    func incrementAndGet() -> Int { lock.withLock { stored += 1; return stored } }
+}
+
+private func paddedJSON(number: Int, exactBytes: Int) -> String {
+    let prefix = "{\"n\":\(number),\"p\":\""
+    let suffix = "\"}"
+    let padCount = max(0, exactBytes - prefix.utf8.count - suffix.utf8.count)
+    return prefix + String(repeating: "a", count: padCount) + suffix
+}
+
+private func writeAll(_ text: String, to fd: Int32) throws {
+    let bytes = Array(text.utf8)
+    var offset = 0
+    while offset < bytes.count {
+        let written = bytes.withUnsafeBytes { raw in
+            Darwin.write(fd, raw.baseAddress! + offset, bytes.count - offset)
+        }
+        if written < 0 && errno == EINTR { continue }
+        guard written > 0 else { throw EventServer.Failure(call: "write", code: errno) }
+        offset += written
+    }
+}
+
+private final class FlowMonitor: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var latest = EventServer.StateSnapshot(
+        inFlight: 0, totalRawBytes: 0, acceptPaused: false,
+        pausedReaderCount: 0, decodePending: false, usingSerialFallback: false
+    )
+    private var peakInFlight = 0
+    private var pausedEver = false
+
+    var maxInFlight: Int { cond.withLock { peakInFlight } }
+    var sawAcceptPaused: Bool { cond.withLock { pausedEver } }
+
+    func record(_ snapshot: EventServer.StateSnapshot) {
+        cond.lock()
+        latest = snapshot
+        if snapshot.inFlight > peakInFlight { peakInFlight = snapshot.inFlight }
+        if snapshot.acceptPaused { pausedEver = true }
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    func wait(_ predicate: (EventServer.StateSnapshot) -> Bool) {
+        cond.lock()
+        defer { cond.unlock() }
+        while !predicate(latest) { cond.wait() }
+    }
+}
+
+private final class AcceptedDescriptorList: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var descriptors: [Int32] = []
+
+    func append(_ fd: Int32) {
+        cond.lock()
+        descriptors.append(fd)
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    func wait(count: Int) {
+        cond.lock()
+        defer { cond.unlock() }
+        while descriptors.count < count { cond.wait() }
+    }
+
+    func at(_ index: Int) -> Int32? {
+        cond.withLock { descriptors.indices.contains(index) ? descriptors[index] : nil }
+    }
+
+    var all: [Int32] {
+        cond.withLock { descriptors }
+    }
+}
+
+private final class HeldEventDeadline: @unchecked Sendable {
+    private struct Entry {
+        let queue: DispatchQueue
+        let fire: () -> Void
+        var cancelled = false
+    }
+
+    private let cond = NSCondition()
+    private var entries: [Entry] = []
+
+    var scheduler: UnixSocketIO.DeadlineScheduler {
+        { [self] _, queue, fire in
+            cond.lock()
+            let index = entries.count
+            entries.append(Entry(queue: queue, fire: fire))
+            cond.broadcast()
+            cond.unlock()
+            return { [self] in
+                cond.lock()
+                entries[index].cancelled = true
+                cond.broadcast()
+                cond.unlock()
+            }
+        }
+    }
+
+    func wait(armedCount: Int) {
+        cond.lock()
+        defer { cond.unlock() }
+        while entries.count < armedCount { cond.wait() }
+    }
+
+    func waitCancelled(index: Int) {
+        cond.lock()
+        defer { cond.unlock() }
+        while entries.count <= index || !entries[index].cancelled { cond.wait() }
+    }
+
+    func fire(index: Int) {
+        let entry: Entry = cond.withLock { entries[index] }
+        entry.queue.async(execute: entry.fire)
+    }
 }
 
 private final class PeerUID: @unchecked Sendable {

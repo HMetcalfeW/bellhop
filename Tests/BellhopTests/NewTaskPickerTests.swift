@@ -34,6 +34,25 @@ private let bundledList = answerJSON(source: "bundled", [
     ("gpt-6-luna", "GPT-6-Luna", ["low", "ultra"], false),
 ])
 
+private final class ConfigRunner {
+    var calls: [[String]] = []
+    var pending: [(Int32, String) -> Void] = []
+    lazy var store = HarnessSettingsStore(binary: "/fake/bellhop-hook") { [unowned self] _, args, done in
+        calls.append(args)
+        pending.append(done)
+    }
+
+    func answer(cwd: String, model: HarnessValue?, effort: HarnessValue?, first: Bool = true) throws {
+        let snapshot = HarnessSnapshot(harness: .codex, cwd: cwd, readings: [
+            HarnessReading(id: "codex.model", value: model),
+            HarnessReading(id: "codex.effort", value: effort),
+        ])
+        let data = try JSONEncoder().encode(snapshot)
+        let done = first ? pending.removeFirst() : pending.removeLast()
+        done(0, String(decoding: data, as: UTF8.self))
+    }
+}
+
 /// A form with sources a test controls: Claude's settings, the Codex catalog and the memory file.
 private final class Form {
     let model = NewTaskModel()
@@ -45,7 +64,8 @@ private final class Form {
     var catalog: CodexModelCatalog
 
     init(settings: ClaudeModelSettings = ClaudeModelSettings(), remembered: [TaskHarness: TaskChoice] = [:],
-         codexAnswer: (code: Int32, output: String)? = nil, folders: [String: ClaudeModelSettings] = [:]) throws {
+         codexAnswer: (code: Int32, output: String)? = nil, folders: [String: ClaudeModelSettings] = [:],
+         codexSettings: HarnessSettingsStore? = nil) throws {
         dir = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         memoryFile = dir.appendingPathComponent("new-task.json")
@@ -53,7 +73,7 @@ private final class Form {
         for (harness, choice) in remembered { memory.save(choice, for: harness) }
         self.settings = settings
         catalog = CodexModelCatalog(binary: "/fake/bellhop-hook", runner: runner.runner)
-        var sources = NewTaskSources(codex: catalog, memory: memory)
+        var sources = NewTaskSources(codex: catalog, memory: memory, codexSettings: codexSettings)
         sources.claudeSettings = { [unowned self] folder in
             self.settingsReads.append(folder)
             return folder.flatMap { folders[$0] } ?? self.settings
@@ -103,7 +123,7 @@ private let forbiddenFlags: Set<String> = [
     @Test func claudeDefaultNamesTheSettingsModel() throws {
         let named = try Form(settings: ClaudeModelSettings(model: "fable"))
         #expect(named.model.modelTitle == "Default · Fable")
-        #expect(try Form().model.modelTitle == "Default")
+        #expect(try Form().model.modelTitle == "Agent default")
         #expect(named.model.choice == TaskChoice())
         #expect(named.launch().spec?.arguments == ["claude", "hello there"], "Default passes no flag")
     }
@@ -118,21 +138,201 @@ private let forbiddenFlags: Set<String> = [
 
     @Test func codexDefaultOnTheBuiltInListStaysDefaultWithEffortDisabled() throws {
         let form = try Form(codexAnswer: (0, bundledList))
-        #expect(form.model.modelTitle == "Default" && form.model.effortTitle == "Default")
+        #expect(form.model.modelTitle == "Agent default" && form.model.effortTitle == "Agent default")
         #expect(!form.model.effortEnabled)
         form.model.toggleList(.effort)
         #expect(form.model.openList == nil, "a disabled button opens nothing")
         #expect(form.launch().spec?.arguments == ["codex", "hello there"], "no -c on Default")
     }
 
+    @Test func codexPrefersTheProjectConfigAndInheritsWithoutFlags() throws {
+        let config = ConfigRunner()
+        let form = try Form(codexAnswer: (0, accountList), codexSettings: config.store)
+        #expect(form.model.modelTitle == "Agent default")
+        #expect(config.calls == [["harness-config", "read", "codex", "--cwd", form.dir.path]])
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6-luna"), effort: .string("ultra"))
+        #expect(form.model.modelTitle == "Default · GPT-6-Luna")
+        #expect(form.model.effortTitle == "Default · Ultra")
+        #expect(form.model.effortValues == ["low", "ultra"])
+        let inherited = form.launch()
+        #expect(inherited.spec?.arguments == ["codex", "hello there"])
+        inherited.reply(nil)
+        form.choose("GPT-6.2-Sol")
+        #expect(form.model.effortTitle == "Agent default", "Sol does not list ultra")
+        form.choose("Medium", in: .effort)
+        #expect(form.launch().spec?.arguments == ["codex", "-m", "gpt-6.2-sol", "-c",
+                                                    "model_reasoning_effort=\"medium\"", "hello there"])
+        #expect(config.calls.count == 1)
+        #expect(form.runner.calls == 1)
+    }
+
+    @Test func aLateCodexReadCannotReplaceTheSeededFoldersDefaults() throws {
+        let config = ConfigRunner()
+        let form = try Form(codexAnswer: (0, accountList), codexSettings: config.store)
+        let project = form.dir.appendingPathComponent("worktree")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        form.model.prompt = "Keep my draft"
+        form.model.select(.claude)
+        form.model.seedTask(folder: project.path, harness: .codex)
+        form.model.opened(sessions: [], history: [])
+        #expect(form.model.harness == .codex && form.model.folder == project.path)
+        #expect(form.model.prompt == "Keep my draft")
+        #expect(form.model.modelTitle == "Agent default")
+        #expect(config.calls.map { $0.last } == [form.dir.path, project.path])
+        try config.answer(cwd: project.path, model: .string("gpt-6-luna"), effort: .string("low"), first: false)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("high"))
+        #expect(form.model.modelTitle == "Default · GPT-6-Luna" && form.model.effortTitle == "Default · Low")
+        #expect(form.runner.calls == 1)
+        form.model.seedTask(folder: project.appendingPathComponent("missing").path, harness: .claude)
+        #expect(form.model.harness == .codex && form.model.folder == project.path)
+        #expect(form.model.prompt == "Keep my draft")
+    }
+
+    @Test func malformedOrMismatchedCodexConfigDoesNotSupplyDefaults() throws {
+        let config = ConfigRunner()
+        let form = try Form(codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .int(1), effort: .string("bad level"))
+        #expect(form.model.modelTitle == "Agent default" && form.model.effortTitle == "Agent default")
+        let project = form.dir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        form.model.finishChoosing(project)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6-luna"), effort: .string("low"))
+        #expect(form.model.modelTitle == "Agent default" && form.model.effortTitle == "Agent default")
+    }
+
+    @Test(arguments: [true, false])
+    func codexWaitsForTheNewFoldersModelBeforeLaunchingWithAnEffortOverride(compatible: Bool) throws {
+        let config = ConfigRunner()
+        let form = try Form(codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        form.choose("High", in: .effort)
+        let project = form.dir.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        form.model.finishChoosing(project)
+        #expect(form.launch(prompt: "Keep this draft").spec == nil)
+        #expect(form.model.choices[.codex]?.effort == "high")
+        #expect(form.model.message == NewTaskModel.checkingCodexEffortMessage)
+        let configuredModel = compatible ? "gpt-6.2-sol" : "gpt-6-luna"
+        try config.answer(cwd: project.path, model: .string(configuredModel), effort: .string("low"))
+        #expect(!form.model.launching && form.model.prompt == "Keep this draft")
+        #expect(form.model.effortTitle == (compatible ? "High" : "Default · Low"))
+        #expect(form.model.message == (compatible ? nil : NewTaskModel.choiceFallbackMessage))
+        let attempt = form.launch()
+        let expectedArguments = compatible ? ["codex", "-c", "model_reasoning_effort=\"high\"", "hello there"]
+            : ["codex", "hello there"]
+        #expect(attempt.spec?.arguments == expectedArguments)
+        attempt.reply(compatible ? nil : "Launch failed.")
+        form.model.finishChoosing(form.dir)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("medium"))
+        #expect(form.model.effortTitle == "Default · Medium")
+        #expect(form.launch().spec?.arguments == ["codex", "hello there"])
+    }
+
+    @Test func aFailedCodexConfigReadShowsTheFallbackAndLeavesTheDraftAvailable() throws {
+        let config = ConfigRunner()
+        let form = try Form(codexAnswer: (0, accountList), codexSettings: config.store)
+        try config.answer(cwd: form.dir.path, model: .string("gpt-6.2-sol"), effort: .string("low"))
+        form.choose("High", in: .effort)
+        let project = form.dir.appendingPathComponent("unavailable")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        form.model.finishChoosing(project)
+        #expect(form.launch(prompt: "Keep this draft").spec == nil)
+        config.pending.removeFirst()(5, "")
+        #expect(!form.model.launching && form.model.prompt == "Keep this draft")
+        #expect(form.model.choice == TaskChoice())
+        #expect(form.model.message == NewTaskModel.choiceFallbackMessage)
+        #expect(form.launch(prompt: form.model.prompt).spec?.arguments == ["codex", "Keep this draft"])
+    }
+
+    @Test func claudeFolderAndModelChangesRecomputeInheritedEffortAndRespectPolicy() throws {
+        let project = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: project) }
+        let initial = ClaudeModelSettings(model: "sonnet", effortLayers: [.init(general: "low", byModel: ["opus": "high"])])
+        let restricted = ClaudeModelSettings(model: "fable", denied: ["opus"],
+                                             effortLayers: [.init(byModel: ["fable": "medium"])])
+        let form = try Form(settings: initial, folders: [project.path: restricted])
+        #expect(form.model.effortTitle == "Default · Low")
+        form.choose("Opus")
+        #expect(form.model.effortTitle == "Default · High")
+        form.choose("Medium", in: .effort)
+        form.model.prompt = "My draft"
+        form.model.seedTask(folder: project.path, harness: .claude)
+        #expect(form.model.prompt == "My draft" && form.model.folder == project.path)
+        #expect(form.model.modelTitle == "Default · Fable" && form.model.effortTitle == "Medium")
+        #expect(form.model.message == NewTaskModel.choiceFallbackMessage)
+        form.choose("Default · Medium", in: .effort)
+        #expect(form.launch().spec?.arguments == ["claude", "hello there"])
+    }
+
+    @Test(arguments: [true, false])
+    func aClaudeProjectEffortCapRemovesUnavailableDraftAndRememberedOverrides(explicitModel: Bool) throws {
+        let project = TestEnv.support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: project) }
+        let capped = ClaudeModelSettings(model: "fable", effortLayers: [.init(general: "high", cap: "low")])
+        let saved = TaskChoice(model: explicitModel ? "opus" : nil, effort: "high")
+        let form = try Form(remembered: [.claude: saved], folders: [project.path: capped])
+        form.choose(explicitModel ? "Last used · Opus · High" : "Last used · High")
+        #expect(form.model.choice == saved)
+        form.model.finishChoosing(project)
+        #expect(form.model.effortTitle == "Default · Low")
+        #expect(form.model.effortValues == ["low"])
+        #expect(form.model.message == NewTaskModel.choiceFallbackMessage)
+        form.model.toggleList(.model)
+        #expect(!form.names().contains(where: { $0.hasPrefix("Last used") }))
+        form.model.toggleList(.effort)
+        #expect(form.names() == ["Default · Low", "Low"])
+        let expectedArguments = explicitModel ? ["claude", "--model", "opus", "hello there"] : ["claude", "hello there"]
+        #expect(form.launch().spec?.arguments == expectedArguments)
+    }
+
+    @Test func claudeInheritsTheSettingsEnvironmentModelAndItsEffortWithoutFlags() throws {
+        let form = try Form()
+        let config = form.dir.appendingPathComponent("settings.json")
+        let data = Data(#"{"model":"sonnet","env":{"ANTHROPIC_MODEL":"claude-opus-4-6"},"modelSettings":{"claude-opus-4-6":{"effortLevel":"high"},"sonnet":{"effortLevel":"medium"}}}"#.utf8)
+        try data.write(to: config)
+        form.settings = ClaudeModelSettings.read([config])
+        form.model.opened(sessions: [], history: [])
+        #expect(form.model.modelTitle == "Default · Opus 4.6")
+        #expect(form.model.effortTitle == "Default · High")
+        #expect(!form.model.effortValues.contains("xhigh"))
+        let inherited = form.launch()
+        #expect(inherited.spec?.arguments == ["claude", "hello there"])
+        inherited.reply(nil)
+        form.choose("Sonnet")
+        #expect(form.model.effortTitle == "Default · Medium")
+        #expect(form.launch().spec?.arguments == ["claude", "--model", "sonnet", "hello there"])
+        #expect(try Data(contentsOf: config) == data)
+    }
+
+    @Test func validOverridesStayInTheDraftAndExpireAfterLaunch() throws {
+        let form = try Form()
+        let project = form.dir.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        form.choose("Sonnet")
+        form.choose("High", in: .effort)
+        let reads = form.settingsReads.count
+        form.model.seedTask(folder: project.path, harness: .claude)
+        form.model.opened(sessions: [], history: [])
+        #expect(form.settingsReads.count == reads + 1)
+        #expect(form.model.choice == TaskChoice(model: "sonnet", effort: "high"))
+        let launched = form.launch()
+        #expect(launched.spec?.cwd == project.path)
+        #expect(launched.spec?.arguments == ["claude", "--model", "sonnet", "--effort", "high", "hello there"])
+        launched.reply(nil)
+        form.model.opened(sessions: [], history: [])
+        #expect(form.model.choice == TaskChoice())
+        #expect(form.launch().spec?.arguments == ["claude", "hello there"])
+    }
+
     @Test func effortNames() {
-        #expect(NewTaskModel.effortName(nil) == "Default")
         #expect(NewTaskModel.effortName("xhigh") == "Extra high")
         #expect(NewTaskModel.effortName("low") == "Low")
         #expect(NewTaskModel.effortName("ultra") == "Ultra")
     }
 
-    // MARK: Rules R1 to R5
+    // MARK: Form rules
 
     @Test func r1EffortStaysWhenTheNewModelListsItAndResetsWhenNot() throws {
         let form = try Form()
@@ -146,32 +346,34 @@ private let forbiddenFlags: Set<String> = [
         #expect(form.model.choice == TaskChoice(model: "claude-opus-4-6", effort: nil), "4.6 has no xhigh")
     }
 
-    @Test func r2AHiddenRememberedClaudeModelFallsBackToDefault() throws {
+    @Test func aHiddenRememberedClaudeModelCannotBeReused() throws {
         let remembered = [TaskHarness.claude: TaskChoice(model: "opus", effort: "high")]
-        #expect(try Form(remembered: remembered).model.choice == TaskChoice(model: "opus", effort: "high"))
         let denied = try Form(settings: ClaudeModelSettings(denied: ["opus"]), remembered: remembered)
-        #expect(denied.model.choice == TaskChoice(model: nil, effort: "high"), "Default lists high too")
-        #expect(denied.launch().spec?.model == nil)
+        denied.model.toggleList(.model)
+        #expect(!denied.names().contains(where: { $0.hasPrefix("Last used") }))
+        #expect(denied.launch().spec?.arguments == ["claude", "hello there"])
         let allowList = try Form(settings: ClaudeModelSettings(available: ["sonnet"]), remembered: remembered)
-        #expect(allowList.model.choice.model == nil)
+        allowList.model.toggleList(.model)
+        #expect(!allowList.names().contains(where: { $0.hasPrefix("Last used") }))
     }
 
-    @Test func r3ARememberedCodexModelMissingFromTheListIsKeptByItsID() throws {
-        let remembered = [TaskHarness.codex: TaskChoice(model: "gpt-9-secret", effort: "high")]
+    @Test func anUnlistedCodexModelCanBeDeliberatelyReused() throws {
+        let remembered = [TaskHarness.codex: TaskChoice(model: "gpt-custom", effort: "high")]
         let form = try Form(remembered: remembered, codexAnswer: (0, accountList))
         #expect(form.model.harness == .codex)
-        #expect(form.model.choice == TaskChoice(model: "gpt-9-secret", effort: "high"))
-        #expect(form.model.modelTitle == "gpt-9-secret")
-        form.model.toggleList(.model)
-        #expect(form.names() == ["Default · GPT-6.2-Sol", "GPT-6.2-Sol", "GPT-6-Luna", "gpt-9-secret", "Custom…"])
-        #expect(form.launch().spec?.arguments == ["codex", "-m", "gpt-9-secret", "-c", "model_reasoning_effort=\"high\"", "hello there"])
+        #expect(form.model.choice == TaskChoice())
+        form.choose("Last used · gpt-custom · High")
+        #expect(form.model.modelTitle == "gpt-custom")
+        #expect(form.launch().spec?.arguments == ["codex", "-m", "gpt-custom", "-c", "model_reasoning_effort=\"high\"", "hello there"])
     }
 
-    @Test func r4AnUnlistedCodexModelOffersDefaultAndItsRememberedEffortOnly() throws {
-        let form = try Form(remembered: [.codex: TaskChoice(model: "gpt-9-secret", effort: "high")], codexAnswer: (0, accountList))
+    @Test func anUnlistedCodexModelOffersDefaultAndItsDeliberatelyReusedEffort() throws {
+        let form = try Form(remembered: [.codex: TaskChoice(model: "gpt-custom", effort: "high")], codexAnswer: (0, accountList))
+        form.choose("Last used · gpt-custom · High")
         form.model.toggleList(.effort)
-        #expect(form.names() == ["Default", "High"])
-        let bare = try Form(remembered: [.codex: TaskChoice(model: "gpt-9-secret")], codexAnswer: (0, accountList))
+        #expect(form.names() == ["Agent default", "High"])
+        let bare = try Form(remembered: [.codex: TaskChoice(model: "gpt-custom")], codexAnswer: (0, accountList))
+        bare.choose("Last used · gpt-custom")
         #expect(!bare.model.effortEnabled)
     }
 
@@ -205,8 +407,9 @@ private let forbiddenFlags: Set<String> = [
         try json.write(to: file, atomically: true, encoding: .utf8)
         let model = NewTaskModel()
         model.use(NewTaskSources(memory: TaskChoiceMemory(file: file)))
-        #expect(model.choices[.claude] == TaskChoice(model: nil, effort: nil))
-        #expect(model.choices[.codex] == TaskChoice(model: "gpt-6.2-sol", effort: nil))
+        #expect(model.choices.isEmpty)
+        #expect(model.remembered[.claude] == TaskChoice(model: nil, effort: nil))
+        #expect(model.remembered[.codex] == TaskChoice(model: "gpt-6.2-sol", effort: nil))
     }
 
     @Test func changingTheFolderReadsTheSettingsAgain() throws {
@@ -244,7 +447,7 @@ private let forbiddenFlags: Set<String> = [
         #expect(allowed.names() == ["Default · Fable", "Sonnet", "Haiku"])
         let open = try Form()
         open.model.toggleList(.model)
-        #expect(open.names() == ["Default", "Opus", "Sonnet", "Haiku", "Fable", "Custom…"])
+        #expect(open.names() == ["Agent default", "Opus", "Sonnet", "Haiku", "Fable", "Custom…"])
     }
 
     // MARK: Lists
@@ -367,7 +570,7 @@ private let forbiddenFlags: Set<String> = [
         let form = try Form()
         form.model.select(.codex)
         form.model.toggleList(.model)
-        #expect(form.names() == ["Default", "Custom…"])
+        #expect(form.names() == ["Agent default", "Custom…"])
         #expect(form.model.listLayout?.status == .init(text: "Loading models…"))
         #expect(form.launch().spec?.arguments == ["codex", "hello there"], "no -m while loading")
     }
@@ -380,12 +583,12 @@ private let forbiddenFlags: Set<String> = [
 
         let bundled = try Form(codexAnswer: (0, bundledList))
         bundled.model.toggleList(.model)
-        #expect(bundled.names() == ["Default", "GPT-6.2-Sol", "GPT-6-Luna", "Custom…"])
+        #expect(bundled.names() == ["Agent default", "GPT-6.2-Sol", "GPT-6-Luna", "Custom…"])
         #expect(bundled.model.listLayout?.status == .init(text: "Built-in list. Your account's models didn't load."))
 
         let failed = try Form(codexAnswer: (4, ""))
         failed.model.toggleList(.model)
-        #expect(failed.names() == ["Default", "Custom…"])
+        #expect(failed.names() == ["Agent default", "Custom…"])
         #expect(failed.model.listLayout?.status == .init(text: "Couldn't load Codex's model list.", retry: true))
     }
 
@@ -449,8 +652,13 @@ private let forbiddenFlags: Set<String> = [
         #expect(saved == [.claude: TaskChoice(model: "opus", effort: "high")])
     }
 
-    @Test func rememberedChoicesComeBackInANewForm() throws {
+    @Test func rememberedChoicesAreOptionalInANewForm() throws {
         let form = try Form(remembered: [.claude: TaskChoice(model: "sonnet", effort: "low")])
+        #expect(form.model.choice == TaskChoice())
+        let inherited = form.launch()
+        #expect(inherited.spec?.arguments == ["claude", "hello there"])
+        inherited.reply(nil)
+        form.choose("Last used · Sonnet · Low")
         #expect(form.model.choice == TaskChoice(model: "sonnet", effort: "low"))
         #expect(form.model.modelTitle == "Sonnet" && form.model.effortTitle == "Low")
     }
@@ -458,16 +666,16 @@ private let forbiddenFlags: Set<String> = [
     @Test func aFormWithNoSourcesReadsAndWritesNothing() throws {
         let model = NewTaskModel()
         model.finishChoosing(TestEnv.support)
-        #expect(model.modelTitle == "Default")
+        #expect(model.modelTitle == "Agent default")
         model.toggleList(.model)
-        #expect(model.listLayout?.rows.map(\.name) == ["Default", "Opus", "Sonnet", "Haiku", "Fable", "Custom…"])
+        #expect(model.listLayout?.rows.map(\.name) == ["Agent default", "Opus", "Sonnet", "Haiku", "Fable", "Custom…"])
         var reply: (String?) -> Void = { _ in }
         model.launch { _, done in reply = done } didLaunch: {}
         reply(nil)
         #expect(!FileManager.default.fileExists(atPath: TestEnv.support.appendingPathComponent("new-task.json").path))
         model.select(.codex)
         model.toggleList(.model)
-        #expect(model.listLayout?.rows.map(\.name) == ["Default", "Custom…"])
+        #expect(model.listLayout?.rows.map(\.name) == ["Agent default", "Custom…"])
     }
 
     @Test func aChoiceTheLaunchRulesRefuseGetsItsOwnMessageNotThePromptLengthOne() throws {
@@ -571,6 +779,8 @@ private let forbiddenFlags: Set<String> = [
             let usage = TaskUsage(codexRoot: form.dir, support: form.dir)
             c = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
                                  codexHooks: fakeCodexHooks(), taskUsage: usage)
+            c.runHooks = { _, _ in }
+            c.general = fakeGeneralControls()
             c.ui.taskUsage = usage
             c.ui.newTaskModel = c.newTaskModel
             c.ui.mode = .expanded

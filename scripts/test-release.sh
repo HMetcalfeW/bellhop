@@ -394,7 +394,8 @@ for source_plist in Resources/Info.plist "$fixture/Resources/Info.plist"; do
     fail "SUFeedURL is in a source plist: $source_plist"
   fi
 done
-# The repository's plist carries the policy keys with the plan's values (the public key arrives from the owner).
+# The repository's plist carries the update policy keys: automatic checks on, verification before
+# extraction, a signed feed required, automatic installs off (the public key arrives from the owner).
 for key in SUEnableAutomaticChecks SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   [ "$(plutil -extract "$key" raw -expect bool Resources/Info.plist)" = true ] || fail "$key is not true in the source plist"
   [ "$(plutil -extract "$key" raw -expect bool "$app/Contents/Info.plist")" = true ] || fail "$key is not true in the built plist"
@@ -496,12 +497,12 @@ TRACE
 # entitlements only on Downloader.xpc, and no --deep beside --sign.
 [ "$(grep -c '<--force>' "$case_dir/trace")" -eq 7 ] || fail 'expected exactly seven signatures'
 [ "$(grep -Fc '<--entitlements>' "$case_dir/trace")" -eq 1 ] &&
-  grep -F '<--entitlements>' "$case_dir/trace" | grep -Fq '<STAGE/Bellhop.app>' ||
+  grep -Fq '<STAGE/Bellhop.app>' < <(grep -F '<--entitlements>' "$case_dir/trace") ||
   fail 'the entitlements file is not on the app alone'
 [ "$(grep -Fc '<--preserve-metadata=entitlements>' "$case_dir/trace")" -eq 1 ] &&
-  grep -F '<--preserve-metadata=entitlements>' "$case_dir/trace" | grep -Fq 'Downloader.xpc' ||
+  grep -Fq 'Downloader.xpc' < <(grep -F '<--preserve-metadata=entitlements>' "$case_dir/trace") ||
   fail 'preserved entitlements are not on Downloader.xpc alone'
-if grep -F '<--sign>' "$case_dir/trace" | grep -Fq '<--deep>'; then fail 'a signature used --deep'; fi
+if grep -Fq '<--deep>' < <(grep -F '<--sign>' "$case_dir/trace"); then fail 'a signature used --deep'; fi
 # Five Sparkle parts, verified against the team's Developer ID in the stage and again in the extracted archive.
 [ "$(grep -Fc '<--strict><-R><=anchor apple generic' "$case_dir/trace")" -eq 10 ] ||
   fail 'expected ten Sparkle part verifications'

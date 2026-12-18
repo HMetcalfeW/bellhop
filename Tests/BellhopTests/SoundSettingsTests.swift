@@ -4,7 +4,7 @@ import Testing
 
 /// A throwaway directory for one test; nothing here touches ~/Library.
 func soundTempDir(_ tag: String = "sound") -> URL {
-    let dir = FileManager.default.temporaryDirectory
+    let dir = TestEnv.temporaryDirectory
         .appendingPathComponent("bellhop-\(tag)-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
@@ -75,6 +75,40 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(origin["kind"] as? String == "preview")
         #expect(origin["track"] as? String == "Blue in Green")
         #expect(origin["name"] == nil)
+    }
+
+    @Test func bucketsAndLabelsKeepTheirPersistedNamesAndWords() {
+        #expect(SoundAgent.buckets == ["claude", "codex", "other"])
+        #expect(SoundAgent.label("claude") == "Claude")
+        #expect(SoundAgent.label("codex") == "Codex")
+        #expect(SoundAgent.label("other") == "Other agents")
+        #expect(SoundAgent.label("agy") == "Other agents")
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func aKnownAgentKeepsItsOwnBucket(_ agent: String) {
+        #expect(SoundAgent.bucket(agent) == agent)
+    }
+
+    @Test(arguments: ["agy", "gemini", "other", "", "Claude", "codex "])
+    func anyOtherAgentSharesTheOtherBucket(_ agent: String) {
+        #expect(SoundAgent.bucket(agent) == "other")
+    }
+
+    @Test func allThreeBucketsDecodeAndEncodeUnderTheSameKeys() throws {
+        let text = """
+        {"version":1,"enabled":true,"volume":0.35,"clips":[],"choices":{
+        "claude":{"attention":{"kind":"none"}},
+        "codex":{"finished":{"kind":"builtin","id":"system/Hero"}},
+        "other":{"error":{"kind":"none"}}}}
+        """
+        let decoded = try JSONDecoder().decode(SoundSettings.self, from: Data(text.utf8))
+        #expect(decoded.choice(bucket: "claude", moment: .attention) == SoundChoice.none)
+        #expect(decoded.choice(bucket: "codex", moment: .finished) == .builtin("system/Hero"))
+        #expect(decoded.choice(bucket: "other", moment: .error) == SoundChoice.none)
+        let again = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded))
+        let choices = try #require((again as? [String: Any])?["choices"] as? [String: Any])
+        #expect(Set(choices.keys) == ["claude", "codex", "other"])
     }
 
     @Test func setNilRemovesTheEntryAndEmptyBucket() {

@@ -4,7 +4,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-/// What caused the island to open. Logged with the time to first frame (plan 3.1.3).
+/// What caused the island to open. Logged with the time to first frame.
 enum Opener: String {
     case click, hover, hotKey, peek, jumpRecovery, notice
     /// The island opened itself at launch because nothing is connected yet. Never takes the keyboard.
@@ -75,6 +75,10 @@ final class IslandPanel: NSPanel {
     override func makeKey() {
         keyRequests += 1
         super.makeKey()
+    }
+    override func becomeKey() {
+        super.becomeKey()
+        controller?.panelBecameKey()
     }
     /// Cmd-Tab, a click in another app or the file chooser took key: typing focus is gone with it.
     override func resignKey() {
@@ -182,6 +186,13 @@ final class IslandController: NSObject {
     var runResumeClosed: (AgentSession, @escaping (JumpIssue?) -> Void) -> Void = { _, completion in completion(nil) }
     /// What those defaults act through; tests replace it to record instead of acting.
     var jumpIO: JumpIO = .live
+    /// Stops one session's process for the Agents page's Restart, and says how it ended. The default is
+    /// the live engine, which signals a process; tests replace it so nothing is signalled.
+    var runStop: (StopRequest, @escaping (StopTarget) -> Bool, @escaping (StopOutcome) -> Void) -> Void = { request, recheck, done in
+        SessionStop.stop(request, io: .live, recheck: recheck, completion: done)
+    }
+    /// What Restart checks before it stops anything; tests replace it so no Automation probe runs.
+    var preflightIO: StopPreflightIO = .live
     /// Whether there is a codex command to resume with.
     var codexAvailable: () -> Bool = { JumpIO.live.codexBinary() != nil }
     /// Opens the Automation pane of System Settings and says whether it was handed over.
@@ -221,6 +232,12 @@ final class IslandController: NSObject {
     var retryEventSocket: (() -> Void)?
     /// Compares this process with the bundle on disk. Nil when the app is not running from a bundle.
     var updateWatch: UpdateWatch?
+    /// Bellhop's own updater. Nil in a source build and in tests until one is set: About then has no
+    /// Updates group and no update action does anything. Setting it starts following its phase.
+    var updates: UpdateModel? {
+        didSet { followUpdates() }
+    }
+    private var updatesEpoch = 0
     /// Ends the app. Tests replace it.
     var quitApp: () -> Void = { NSApp.terminate(nil) }
     /// Pops the Bellhop menu up for a right-click. Nil means the system's context menu; tests replace it.
@@ -236,6 +253,16 @@ final class IslandController: NSObject {
     var harnessStore: HarnessSettingsStore = .inert
     /// Shows a settings file in Finder. The Agents model has checked the path; tests replace this.
     var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+
+    /// The local approval requests and the only ways to answer them. The default has no requests and
+    /// refuses every decision.
+    var approvals = LocalApprovals.none
+    /// Runs the redraw that arms the open card. Tests replace it to fire the redraw without waiting.
+    var scheduleArm: (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    /// The wall clock for the time a card shows. Tests replace it.
+    var wallClock: () -> Date = { Date() }
 
     /// Sound settings, the tone list and the player. Built on first use; `show()` touches them
     /// off the first frame's path. Tests replace them to keep audio out.
@@ -296,6 +323,25 @@ final class IslandController: NSObject {
     private var shown: IslandMode = .collapsed
 
     private var hover = HoverPolicy()
+    /// Whether the island is the user's: a click or the hot key opened it, or a click claimed it. The
+    /// same condition under which the panel may take the keyboard, and the only one in which the
+    /// approval card draws buttons.
+    private(set) var userOpened = false
+    private var panelHasKey = false
+    private var arming = ApprovalArming()
+
+    /// Test seam: take the island back from the user while the card still shows, the one state that
+    /// reaches the `userOpened` guard in `decide` past the view's own check. It only ever revokes.
+    func revokeUserOpenedForTests() { userOpened = false }
+    /// The request id the user opened by clicking a stub, until it ends.
+    private var chosenCard: String?
+    private var armWork: DispatchWorkItem?
+    /// When the card or its stubs last appeared, disappeared or changed height.
+    private var approvalLayoutChangedAt: TimeInterval?
+    /// The VoiceOver cursor is on the card now.
+    private var voiceOverOnCard = false
+    /// When each waiting request first showed.
+    private var approvalSeen: [String: Date] = [:]
     private(set) var peekClock = PeekClock()
     /// `systemUptime` of the last open, or of a peek appearing. The row click guard counts from it.
     private var openedAt: TimeInterval?
@@ -306,10 +352,15 @@ final class IslandController: NSObject {
     private var recoveryLayoutChangedAt: TimeInterval?
     private var hookQuestionChangedAt: TimeInterval?
     private var phoneQuestionChangedAt: TimeInterval?
+    private var agentsQuestionChangedAt: TimeInterval?
+    /// The same for the question under a session's Restart.
+    private var agentsRestartQuestionChangedAt: TimeInterval?
     private var phoneComparisonShownAt: TimeInterval?
     /// Set when an install or uninstall has finished and its fresh status is on the way: whichever
     /// status answer arrives next ends the row's "Installing…", even if settings reopened meanwhile.
     private var claudeStatusEndsRunning = false
+    /// The same for the Antigravity row.
+    private var agyStatusEndsRunning = false
     /// When the event that is about to open the island happened (uptime clock), for the motion log.
     private var triggerTime: TimeInterval?
     private var hasOpened = false
@@ -333,6 +384,8 @@ final class IslandController: NSObject {
     private(set) var leaveHeld = false
     /// Bumped by each Claude `status` request, so only the latest answer is applied.
     private var claudeEpoch = 0
+    /// The same for Antigravity's `agy-status`.
+    private var agyEpoch = 0
     /// The one copy of the hook state. Settings → Hooks, the right-click menu and the first-run guide
     /// read it; `changeHooks` is the only writer, and it copies what changed to the settings model.
     private(set) var sharedHooks = SharedHooks()
@@ -381,6 +434,7 @@ final class IslandController: NSObject {
 
     func show() {
         readClaudeStatus(thenEnd: false)
+        readAgyStatus(thenEnd: false)
         ui.taskUsage = taskUsage
         ui.newTaskModel = newTaskModel
         warmUsage()
@@ -403,15 +457,21 @@ final class IslandController: NSObject {
     /// The panel and its hosted view, laid out but not ordered on screen. `show()` does the rest;
     /// tests call this alone to get a real panel.
     func buildWindow() {
-        // Before the host exists, so the first report cannot be lost (finding 9).
+        // Before the host exists, so the first report cannot be lost.
         ui.onFrame = { [weak self] size, mode in
-            // Not inside the SwiftUI update that produced it (finding 3).
+            // Not inside the SwiftUI update that produced it.
             DispatchQueue.main.async { self?.frameReported(size, mode) }
         }
         // Rows moving under a resting pointer must move the highlight with them. Hopped out of the
         // SwiftUI update that reported the frames, like the frame report above.
         ui.onTargetsChanged = { [weak self] in
-            DispatchQueue.main.async { self?.refreshPointer() }
+            DispatchQueue.main.async {
+                self?.refreshPointer()
+                self?.syncArming()
+            }
+        }
+        ui.onApprovalVoiceOver = { [weak self] onCard, byUser in
+            DispatchQueue.main.async { self?.voiceOverMoved(onCard: onCard, byUser: byUser) }
         }
         panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 32))
         panel.controller = self
@@ -448,7 +508,8 @@ final class IslandController: NSObject {
             agents: AgentsSettingsModel(
                 store: harnessStore,
                 folders: { [store] in store.sessions.values.sorted { $0.updatedAt > $1.updatedAt }.map(\.cwd) },
-                reveal: { [weak self] in self?.revealInFinder($0) }),
+                reveal: { [weak self] in self?.revealInFinder($0) },
+                restart: restartModel()),
             liveHookAgents: { [store] in store.liveHookAgents },
             effect: { [weak self] in self?.runSettingsEffect($0) })
         model.phoneNotifications = phoneNotifications
@@ -461,13 +522,46 @@ final class IslandController: NSObject {
         model.updateSystem {
             $0.claude = sharedHooks.claude
             $0.codex = sharedHooks.codex
+            $0.agy = sharedHooks.agy
             $0.claudeOutdated = sharedHooks.claudeOutdated
             $0.codexOutdated = sharedHooks.codexOutdated
             $0.running = sharedHooks.running
             if let version { $0.version = version }
             if let build { $0.build = build }
         }
+        readUpdates()
         readGeneral()
+    }
+
+    /// Gives a freshly built settings model the updater's phase and switch.
+    private func readUpdates() {
+        guard let updates else { return }
+        let (phase, automatic) = MainActor.assumeIsolated { (updates.phase, updates.automaticChecks) }
+        settingsModel?.updateSystem {
+            $0.update = phase
+            $0.updateChecksAutomatically = automatic
+        }
+    }
+
+    /// The model behind the Agents page's "Restart to apply", over the live store and the live stop and
+    /// resume. Nothing in it runs until the owner clicks Restart.
+    private func restartModel() -> SessionRestartModel {
+        SessionRestartModel(
+            stop: { [weak self] request, recheck, done in self?.runStop(request, recheck, done) },
+            // The resume goes straight to `Jumper`, not through `beginJump`: that collapses the island and
+            // raises a recovery strip, and this page shows the outcome in its own row.
+            resume: { [weak self] entry, done in self?.runResume(entry, done) },
+            // The Automation probe asks without prompting (`askUserIfNeeded: false`), which is the only
+            // thing the SDK warns about for the main thread, and it is a single local query; the resolution
+            // of the codex command reads the file system. So it runs where the click is handled.
+            preflight: { [weak self] session in
+                guard let self else { return .resumeUnsupported }
+                return SessionStop.preflight(session: session, io: self.preflightIO)
+            },
+            sessions: { [store] in Array(store.sessions.values) },
+            contextFor: { [store] in store.restartContext(for: $0) },
+            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
+            log: { SessionStopLog.notice($0) })
     }
 
     /// Hands the Smart Titles pages the service's state and the closures that reach it. Without a
@@ -515,7 +609,7 @@ final class IslandController: NSObject {
     }
 
     /// Pays the one-time costs of the expanded layout (generic metadata, fonts, textures) off
-    /// screen, so the first real open is not the slow one. Nothing stays resident (plan 3.1.2).
+    /// screen, so the first real open is not the slow one. Nothing stays resident.
     /// Reads the usage once at launch and again as the island collapses, so the readings are cached
     /// before the first expand and the strip does not grow after the island opens. Throttled by `TaskUsage`.
     func warmUsage() { taskUsage.refresh() }
@@ -717,6 +811,8 @@ final class IslandController: NSObject {
         }
         // Any click that is not on the field or a strip takes typing focus away from the field.
         if ui.settingsOpen || ui.newTaskOpen { takeFocusFromField() }
+        // A click that lands in an open island is the user acting in it. The click that opens one is not.
+        if shown != .collapsed { arming.touched(at: now) }
         triggerTime = timestamp
         defer { triggerTime = nil }
         // What the owner saw highlighted, before the pointer is re-read: a layout pass may have
@@ -735,14 +831,17 @@ final class IslandController: NSObject {
             sinceTargetChange: targetChangedAt.map { timestamp - $0 },
             highlighted: highlighted,
             highlightFollowsKeyboard: followsKeyboard,
-            pointerMoved: pointerReaimed
+            pointerMoved: pointerReaimed,
+            sinceApprovalChange: approvalLayoutChangedAt.map { timestamp - $0 }
         )
         let action = InteractionPolicy.click(input)
         JumpLog.notice("click mode=\(shown) target=\(JumpLog.describe(input.target)) clicks=\(clickCount) action=\(JumpLog.describe(action))")
         switch action {
         case .none: break
         case .expand: set(.expanded, opener: .click)
-        case .perform(let t): perform(t)
+        case .perform(let t):
+            // A click on a card button is its own input kind for the arming check; everything else is a plain perform.
+            if case .approval(let action) = t { performApproval(action, input: .buttonClick) } else { perform(t) }
         }
     }
 
@@ -752,11 +851,20 @@ final class IslandController: NSObject {
         if target?.isJumpRecoveryAction == true {
             changed = [changed, recoveryLayoutChangedAt].compactMap { $0 }.max()
         }
-        if target == .settings(.confirmHookOff(.claude)) || target == .settings(.confirmHookOff(.codex)) {
+        if case .settings(.confirmHookOff) = target {
             changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmDisconnect)) {
             changed = [changed, phoneQuestionChangedAt].compactMap { $0 }.max()
+        }
+        // The Agents question's button writes a setting, so a click aimed at what was there before it
+        // opened or moved is dropped.
+        if target == .settings(.agents(.confirm)) {
+            changed = [changed, agentsQuestionChangedAt].compactMap { $0 }.max()
+        }
+        // Restart's question stops a process, so it has the same rule.
+        if target == .settings(.agents(.confirmRestart)) {
+            changed = [changed, agentsRestartQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmPairing)), let phone = settingsModel?.phone,
            case .compare = phone.setupState {
@@ -777,6 +885,11 @@ final class IslandController: NSObject {
                 return
             }
             JumpLog.notice("jump session=\(id): found agent=\(s.agent)")
+            // A peek's click opens the island so the request can be read; the click never jumps past it.
+            if hasWaitingRequest(id), ui.mode == .peek {
+                set(.expanded, opener: .click)
+                return
+            }
             jump(s)
         case .agentTree(let id):
             guard isCurrentAgentTarget(t, sessionID: id) else { return }
@@ -803,6 +916,8 @@ final class IslandController: NSObject {
             }
         case .find:
             setFinderOpen(!ui.finderOpen)
+        case .findQuestions:
+            setFinderOpen(true, query: "is:question ")
         case .dismiss(let id):
             dismissSession(id)
         case .settings(let action):
@@ -836,6 +951,11 @@ final class IslandController: NSObject {
             if ui.editorOpen { clearJumpRecovery() } else { set(.collapsed) }
         case .notice(let action):
             performNotice(action)
+        case .approval(let action):
+            // Reached by an accessibility press (clicks go through `click`, keys never reach it).
+            performApproval(action, input: .accessibilityPress)
+        case .approvalCard:
+            break  // the card is a stop for the highlight; Return, Space and Delete on it do nothing
         case .dismissJumpRecovery:
             clearJumpRecovery()
             if recoveryPresentation == .passive { set(.collapsed) }
@@ -845,8 +965,9 @@ final class IslandController: NSObject {
     /// Reads the pointer from the system, not from an event: it works from any source.
     func refreshPointer() {
         guard panel != nil, host != nil else { return }
-        let p = host.islandPoint(fromWindow: panel.convertPoint(fromScreen: pointerLocation()))
-        pointer(host.bounds.contains(p) ? p : nil)
+        let screen = pointerLocation()
+        let p = host.islandPoint(fromWindow: panel.convertPoint(fromScreen: screen))
+        pointer(host.bounds.contains(p) ? p : nil, onScreen: screen)
     }
 
     private static func sameRow(_ a: IslandTarget?, _ b: IslandTarget?) -> Bool {
@@ -854,7 +975,7 @@ final class IslandController: NSObject {
         return a.isSameRow(as: b)
     }
 
-    private func pointer(_ p: CGPoint?) {
+    private func pointer(_ p: CGPoint?, onScreen screen: CGPoint) {
         let t = now
         // The collapsed island is only the menu bar item: its hidden panel has no body to hover.
         let hidden = presentation == .statusItem && shown == .collapsed
@@ -897,6 +1018,10 @@ final class IslandController: NSObject {
             changeAnchor = nil
         }
         targetUnderPointer = target
+        // Whether the pointer moved is judged on screen: the island opening, growing or moving under a
+        // resting pointer changes its island coordinates and is not the user acting.
+        if ui.mode == .expanded { arming.pointer(onScreen: screen, insideIsland: inside) }
+        syncApprovalFocus()
         // Outside the body the panel is click-through: clicks go to the app underneath.
         let ignores = SettingsServices.panelIgnoresMouse(pointerInside: inside, holds: SettingsHolds(settingsModel))
         if panel.ignoresMouseEvents != ignores { panel.ignoresMouseEvents = ignores }
@@ -1041,14 +1166,35 @@ final class IslandController: NSObject {
         }
         updatePanelVisibility(for: mode)
         statusItem?.setHighlighted(mode != .collapsed)
+        updateUserOpened(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
         updateKeyFocus(mode: mode, previous: previous, opener: opener, wasPassive: wasPassive)
-        withAnimation(mode == .collapsed ? Motion.close : Motion.open) { ui.mode = mode }
+        // Opening is not the user acting: the clock restarts and the touch and the focus clear, and the
+        // pointer's screen position is kept to tell a later move from the island moving under it.
+        if mode == .expanded, previous != .expanded {
+            arming.opened(at: now, pointerOnScreen: pointerLocation())
+            voiceOverOnCard = false
+        }
+        withAnimation(mode == .collapsed ? Motion.close : Motion.open) {
+            ui.mode = mode
+            syncJumpHints()
+        }
+        approvalsChanged()
         // Starts the re-arm clock at once for a pointer that is already outside.
         refreshPointer()
         if recoveryPresentation == .passive, !ui.hovering {
             scheduleCollapse(after: Motion.jumpRecoveryDwell, byLeave: false)
         }
         if mode != .collapsed, mode != previous || opener == .peek { logOpen(opener) }
+    }
+
+    /// Mirrors the condition under which the panel may take the keyboard, so the card draws buttons
+    /// only where keys are accepted, and with no panel at all.
+    private func updateUserOpened(mode: IslandMode, previous: IslandMode, opener: Opener, wasPassive: Bool) {
+        if mode == .collapsed {
+            userOpened = false
+        } else if mode != previous || wasPassive {
+            userOpened = KeyPolicy.canBeKey(opener: opener, mode: mode)
+        }
     }
 
     /// Takes key focus when a click or the hot key opens the island, and hands it back on close.
@@ -1095,6 +1241,9 @@ final class IslandController: NSObject {
         ui.historyOpen = false
         ui.peekGeneration = 0
         ui.jumpRecovery = nil
+        chosenCard = nil
+        voiceOverOnCard = false
+        arming.hidden()
     }
 
     /// Milliseconds from the triggering event to the first main-queue turn after the mode flip.
@@ -1167,6 +1316,49 @@ final class IslandController: NSObject {
         raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
     }
 
+    /// The three buttons of the update notice are one target, so a highlight on one would carry over
+    /// to the next stage (a pre-lit Restart). It is dropped whenever the stage changes.
+    private func dropUpdateHighlight() {
+        guard ui.hovered == .notice(.update) else { return }
+        ui.keyHighlighted = false
+        ui.hovered = nil
+    }
+
+    /// Keeps the notice and About's state in step with the updater, from the moment it is set and after every change.
+    /// The change handler runs before the value changes, so it only hops to the main queue and reads there.
+    private func followUpdates() {
+        updatesEpoch += 1
+        let epoch = updatesEpoch
+        guard let updates else {
+            dropUpdateHighlight()
+            clearNotice(.appUpdate)
+            settingsModel?.updateSystem { $0.update = nil }
+            return
+        }
+        let weakSelf = WeakController(value: self)
+        let (phase, automatic) = MainActor.assumeIsolated {
+            withObservationTracking { (updates.phase, updates.automaticChecks) } onChange: {
+                DispatchQueue.main.async {
+                    guard let self = weakSelf.value, self.updatesEpoch == epoch else { return }
+                    self.followUpdates()
+                }
+            }
+        }
+        let shown = ui.notices.items.first { $0.kind == .appUpdate }?.update
+        let next = StatusNotice.appUpdate(for: phase)
+        if next?.update != shown { dropUpdateHighlight() }
+        if let notice = next {
+            // The island never opens itself for an update: the grey ring on the collapsed island is the whole announcement.
+            raiseNotice(notice, announce: false)
+        } else {
+            clearNotice(.appUpdate)
+        }
+        settingsModel?.updateSystem {
+            $0.update = phase
+            $0.updateChecksAutomatically = automatic
+        }
+    }
+
     private func performNotice(_ action: NoticeAction) {
         guard !ui.settingsOpen else { return }
         switch action {
@@ -1176,6 +1368,10 @@ final class IslandController: NSObject {
         case .retrySocket:
             guard ui.notices.contains(.eventSocketFailed) else { return }
             retryEventSocket?()
+        case .update:
+            // A step in progress has no button, so a stale press (a key held down) finds nothing to do.
+            guard ui.notices.items.contains(where: { $0.kind == .appUpdate && $0.button != nil }) else { return }
+            MainActor.assumeIsolated { updates?.primary() }
         }
     }
 
@@ -1280,6 +1476,12 @@ final class IslandController: NSObject {
 
     private func startLiveJump(_ s: AgentSession, waitingOnly: Bool = false, preserveEditor: Bool = false,
                                action: @escaping (AgentSession, @escaping (JumpIssue?) -> Void) -> Void) {
+        // The terminal is where this session's request goes now, so the agent's own prompt takes it
+        // back. Every way into a session's terminal passes here, the waiting hot key included.
+        if hasWaitingRequest(s.id) {
+            approvals.handBack(s.id)
+            approvalsChanged()
+        }
         let attempt = beginJump(preserveEditor: preserveEditor)
         let run: (AgentSession) -> Void = { [weak self] session in
             self?.queueJump(attempt, sessionID: session.id) { [weak self] done in
@@ -1378,11 +1580,15 @@ final class IslandController: NSObject {
         let before = model.route
         let asking = model.confirmingHookOff
         let disconnecting = model.phone.confirmingDisconnect
+        let agentsAsking = model.agents.question
+        let restartAsking = model.agents.restart.confirmingID
         let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
         if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
+        if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
+        if model.agents.restart.confirmingID != restartAsking { agentsRestartQuestionChangedAt = now }
         // Another app may have let go of the shortcut since launch.
         if model.route == .general, before != .general, let retry = general.retryShortcuts {
             let shortcuts = retry()
@@ -1419,6 +1625,7 @@ final class IslandController: NSObject {
             general.setShowPullRequests(on)
             pullRequests?.enabled = on
         case .setClaudeUsage(let on): setClaudeUsage(on)
+        case .setAgyUsage(let on): setAgyUsage(on)
         case .setShowCodexUsage(let on):
             general.setShowCodexUsage(on)
             taskUsage.showCodex = on
@@ -1426,6 +1633,9 @@ final class IslandController: NSObject {
             let shortcuts = general.setWaitingShortcut(shortcut)
             settingsModel?.updateSystem { $0.shortcuts = shortcuts }
         case .openRepository: openExternal(AboutInfo.repositoryURL)
+        case .updatePrimary: MainActor.assumeIsolated { updates?.primary() }
+        case .setUpdateChecks(let on): MainActor.assumeIsolated { updates?.setAutomaticChecks(on) }
+        case .openReleases: openExternal(AboutInfo.releasesURL)
         case .protectPhonePairing(let on): panel?.protectPhoneDetails(on)
         case .quit: quitApp()
         }
@@ -1440,9 +1650,13 @@ final class IslandController: NSObject {
             promoteToClickOpened()
             readGeneral()
         }
-        withAnimation(Motion.open) { ui.settingsOpen = on }
+        withAnimation(Motion.open) {
+            ui.settingsOpen = on
+            syncJumpHints()
+        }
         panel?.makeFirstResponder(nil)
         frameChanged(from: height)
+        syncArming()
     }
 
     // MARK: Hooks and General
@@ -1455,6 +1669,7 @@ final class IslandController: NSObject {
         let codexUsage = general.showCodexUsage()
         taskUsage.showCodex = codexUsage
         readClaudeUsage()
+        readAgyUsage()
         settingsModel?.updateSystem {
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
@@ -1474,10 +1689,19 @@ final class IslandController: NSObject {
         taskUsage.refreshClaudeStatus(force: true)
     }
 
-    /// Every read of the status line, from the island's own refreshes too, keeps the Usage switch in step.
+    /// The same for Antigravity CLI's settings.
+    private func readAgyUsage() {
+        if let cached = taskUsage.agyStatus { settingsModel?.updateSystem { $0.agyStatusRead(cached) } }
+        taskUsage.refreshAgyStatus(force: true)
+    }
+
+    /// Every read of a status line, from the island's own refreshes too, keeps the Usage switches in step.
     private func followClaudeStatus() {
         taskUsage.onClaudeStatus = { [weak self] status in
             self?.settingsModel?.updateSystem { $0.claudeStatusRead(status) }
+        }
+        taskUsage.onAgyStatus = { [weak self] status in
+            self?.settingsModel?.updateSystem { $0.agyStatusRead(status) }
         }
     }
 
@@ -1489,6 +1713,17 @@ final class IslandController: NSObject {
                 $0.claudeUsage = status
                 $0.claudeUsageBusy = false
                 $0.claudeUsageError = succeeded ? nil : SystemRows.claudeUsageError(status: status, installing: on)
+            }
+        }
+    }
+
+    /// The Antigravity switch was flipped: the one place Bellhop edits `~/.gemini/antigravity-cli/settings.json`.
+    private func setAgyUsage(_ on: Bool) {
+        taskUsage.setAgyStatusLine(install: on) { [weak self] status, succeeded in
+            self?.settingsModel?.updateSystem {
+                $0.agyUsage = status
+                $0.agyUsageBusy = false
+                $0.agyUsageError = succeeded ? nil : SystemRows.agyUsageError(status: status, installing: on)
             }
         }
     }
@@ -1514,11 +1749,29 @@ final class IslandController: NSObject {
         rebuildSetup()
     }
 
-    /// Settings became visible: both agents' hook status is read again, so the root's Hooks value
+    /// Settings became visible: every agent's hook status is read again, so the root's Hooks value
     /// is right before anyone opens the page. The last answer stays on screen until the new one arrives.
     private func refreshHookStatus() {
         readClaudeStatus(thenEnd: false)
+        readAgyStatus(thenEnd: false)
         codexHooks.refresh(force: true)
+    }
+
+    /// Asks Antigravity's `agy-status`. Only the latest request's answer counts. `thenEnd` also ends
+    /// the install or removal that asked, whatever the answer, even when a later read supersedes it.
+    private func readAgyStatus(thenEnd: Bool) {
+        agyEpoch += 1
+        let epoch = agyEpoch
+        if thenEnd { agyStatusEndsRunning = true }
+        runHooks("agy-status") { [weak self] code, _ in
+            guard let self, self.agyEpoch == epoch else { return }
+            let ends = self.agyStatusEndsRunning
+            self.agyStatusEndsRunning = false
+            self.changeHooks {
+                $0.agy = AgyHookState(exitCode: code)
+                if ends { $0.running[.agy] = nil }
+            }
+        }
     }
 
     /// Asks Claude's `status`. Only the latest request's answer counts.
@@ -1550,6 +1803,27 @@ final class IslandController: NSObject {
         case (.claude, .installing): runClaudeHook("install", command)
         case (.claude, .removing): runClaudeHook("uninstall", command)
         case (.codex, _): runCodexHook(command)
+        case (.agy, .installing): runAgyHook("agy-install", command)
+        case (.agy, .removing): runAgyHook("agy-uninstall", command)
+        }
+    }
+
+    private func runAgyHook(_ name: String, _ command: HookCommand) {
+        let revision = store.hookReceiptRevision(for: .agy)
+        runHooks(name) { [weak self] code, _ in
+            guard let self else { return }
+            guard code == 0 else {
+                // Exit 5: hooks.json is unreadable; 6: the name "bellhop" is somebody else's.
+                self.agyEpoch += 1
+                self.agyStatusEndsRunning = false
+                self.changeHooks {
+                    $0.agy = AgyHookState(failedCommandExitCode: code)
+                    $0.running[.agy] = nil
+                }
+                return
+            }
+            self.store.resetHookReceipt(for: .agy, ifUnchangedSince: revision)
+            self.readAgyStatus(thenEnd: true)
         }
     }
 
@@ -1589,6 +1863,7 @@ final class IslandController: NSObject {
         settingsModel?.updateSystem {
             if now.claude != before.claude { $0.claude = now.claude }
             if now.codex != before.codex { $0.codex = now.codex }
+            if now.agy != before.agy { $0.agy = now.agy }
             if now.claudeOutdated != before.claudeOutdated { $0.claudeOutdated = now.claudeOutdated }
             if now.codexOutdated != before.codexOutdated { $0.codexOutdated = now.codexOutdated }
             if now.running != before.running { $0.running = now.running }
@@ -1735,13 +2010,17 @@ final class IslandController: NSObject {
             newTaskModel.opened(sessions: store.ordered, history: history.entries)
         }
         panel?.makeFirstResponder(nil)
-        withAnimation(Motion.open) { ui.newTaskOpen = open }
+        withAnimation(Motion.open) {
+            ui.newTaskOpen = open
+            syncJumpHints()
+        }
         if !open {
             newTaskModel.closeTransients()
             newTaskModel.focus(false)
         }
         syncFrame(for: ui.mode)
         refreshPointer()
+        syncArming()
     }
 
     private func performNewTask(_ action: NewTaskAction) {
@@ -1788,7 +2067,9 @@ final class IslandController: NSObject {
         guard let panel, !panel.keyAllowed, KeyPolicy.canBeKey(opener: .click, mode: ui.mode) else { return }
         if recoveryPresentation == .passive { recoveryPresentation = nil }
         panel.keyAllowed = true
+        userOpened = true
         panel.makeKey()
+        syncJumpHints()
     }
 
     /// A click on the search field must make the panel key before the field gets it, so a caret
@@ -1810,9 +2091,16 @@ final class IslandController: NSObject {
         if panel.keyAllowed, !panel.isKeyWindow { panel.makeKey() }
     }
 
+    func panelBecameKey() {
+        panelHasKey = true
+        syncJumpHints()
+    }
+
     /// The panel lost key (Cmd-Tab, another app, the file chooser). The field cannot keep typing
     /// focus, so the hold ends and a pointer that is outside starts the leave timer.
     func panelResignedKey() {
+        panelHasKey = false
+        syncJumpHints()
         if ui.finderOpen, !preserveFinderOnResign { setFinderOpen(false) }
         preserveFinderOnResign = false
         if ui.newTaskOpen && newTaskModel.textFocused {
@@ -1866,7 +2154,7 @@ final class IslandController: NSObject {
             switch action ?? KeyPolicy.action(keyCode: keyCode, characters: nil) {
             case .find: return false
             case .close, .move, .activate: return composing
-            case .none, .jumpIndex, .remove, .left, .right, .space: return true
+            case .none, .jumpIndex, .remove, .left, .right, .space, .allow, .deny, .tab: return true
             }
         }
         if ui.newTaskOpen {
@@ -1897,7 +2185,7 @@ final class IslandController: NSObject {
         startLiveJump(target, waitingOnly: true, preserveEditor: ui.editorOpen, action: runJump)
     }
 
-    private func setFinderOpen(_ open: Bool) {
+    private func setFinderOpen(_ open: Bool, query: String = "") {
         guard ui.finderOpen != open, ui.mode == .expanded, !ui.settingsOpen, !ui.newTaskOpen else { return }
         recoveryLayoutChangedAt = now
         preserveFinderOnResign = false
@@ -1909,10 +2197,14 @@ final class IslandController: NSObject {
         }
         ui.keyHighlighted = false
         ui.hovered = nil
-        ui.finderQuery = ""
+        ui.finderQuery = query
         ui.scrollRequest = nil
-        withAnimation(Motion.open) { ui.finderOpen = open }
+        withAnimation(Motion.open) {
+            ui.finderOpen = open
+            syncJumpHints()
+        }
         syncFrame(for: ui.mode)
+        syncArming()
         if !open { holdsChanged() }
     }
 
@@ -1924,6 +2216,9 @@ final class IslandController: NSObject {
         }
         let hist = Metrics.historyShown(history, sessions, expanded: ui.historyExpanded)
         var rows = ui.notices.targets  // above the list, so first
+        // The card is one stop, after the notices and before the sessions, where it sits on screen. Its
+        // buttons, its link and the stubs are never stops: Return acts on a stop, and none of them may be.
+        if cardShowsButtons { rows.append(.approvalCard) }
         rows += Metrics.groups(sessions, frozen: ui.frozen).flatMap { group in
             group.sessions.flatMap {
                 [IslandTarget.jump($0.id)] + AgentTreeLayout(session: $0, disclosure: ui.agentTree, frozen: ui.frozen).targets
@@ -1952,8 +2247,9 @@ final class IslandController: NSObject {
         // An island that never took key (a hover open) takes no keys, in settings or out of them.
         if let panel, !panel.keyAllowed { return }
         let action = KeyPolicy.action(keyCode: keyCode, characters: characters, modifiers: modifiers)
-        // Holding Return must not open a row and then press what appears under it.
-        if isRepeat, action == .activate || action == .space || action == .right { return }
+        // Holding Return must not open a row and then press what appears under it, and a held chord
+        // answers once at most.
+        if isRepeat, action == .activate || action == .space || action == .right || action == .allow || action == .deny { return }
         handle(action)
     }
 
@@ -1970,7 +2266,7 @@ final class IslandController: NSObject {
         if !ui.agentTree.openSessions.isEmpty { ui.reconcileAgentTree(in: store.ordered) }
         let rows = keyRows()
         let hovered = ui.hovered.flatMap { rows.contains($0) ? $0 : nil }
-        let current = hovered ?? (ui.finderOpen ? rows.first(where: \.inList) : nil)
+        let current = hovered ?? defaultFinderTarget(in: rows)
         switch action {
         case .none:
             break
@@ -1986,8 +2282,19 @@ final class IslandController: NSObject {
             }
         case .find:
             setFinderOpen(true)
-        case .move(let delta):
-            if let next = KeyPolicy.next(current: current, order: rows, delta: delta) { selectWithKeyboard(next) }
+        case .move(let delta), .tab(let delta):
+            // Tab is Down and Up in the list view; the finder's field keeps it.
+            if case .tab = action, ui.finderOpen { break }
+            if let next = KeyPolicy.next(current: current, order: rows, delta: delta) {
+                selectWithKeyboard(next)
+                // The keyboard moving the highlight is the user acting in this open.
+                arming.touched(at: now)
+                syncApprovalFocus()
+            }
+        case .allow:
+            if !ui.finderOpen { decideOpenCard(.allow) }
+        case .deny:
+            if !ui.finderOpen { decideOpenCard(.deny) }
         case .activate:
             if let current { perform(current) }
         case .jumpIndex(let i):
@@ -2056,6 +2363,13 @@ final class IslandController: NSObject {
         }
     }
 
+    private func defaultFinderTarget(in rows: [IslandTarget]) -> IslandTarget? {
+        guard ui.finderOpen else { return nil }
+        // An answered question can disappear while its row is still selected.
+        if case .jump? = ui.hovered, SessionMatch.questionsOnly(ui.finderQuery) { return nil }
+        return rows.first(where: \.inList)
+    }
+
     private func selectWithKeyboard(_ target: IslandTarget) {
         ui.keyHighlighted = true
         ui.hovered = target
@@ -2096,7 +2410,7 @@ final class IslandController: NSObject {
         }
     }
 
-    /// Keys in settings (plan section 10). The rows are the model's, in layout order, so the
+    /// Keys in settings. The rows are the model's, in layout order, so the
     /// arrows reach rows that are scrolled out of view. Digits and Delete do nothing.
     private func handleSettingsKey(_ action: KeyAction) {
         guard let model = settingsModel else {
@@ -2104,7 +2418,7 @@ final class IslandController: NSObject {
             return
         }
         switch action {
-        case .none, .jumpIndex, .remove, .find:
+        case .none, .jumpIndex, .remove, .find, .allow, .deny, .tab:
             break
         case .close:
             // In a focused field Esc first drops the focus and keeps the text.
@@ -2172,6 +2486,163 @@ final class IslandController: NSObject {
         guard store.sessions[id] != nil else { return }
         if ui.hovered?.sessionID == id { ui.hovered = nil }
         store.dismiss(id)
+    }
+
+    // MARK: Approvals
+
+    /// The card shows its buttons: a user-opened island, in the list view, with a request open. The
+    /// card is the only one of its parts in the keyboard order.
+    private var cardShowsButtons: Bool {
+        ui.mode == .expanded && userOpened && listViewShowing && ui.approval.open != nil
+    }
+
+    private var listViewShowing: Bool {
+        ui.mode == .expanded && !ui.settingsOpen && !ui.newTaskOpen && !ui.finderOpen
+    }
+
+    private func syncJumpHints() {
+        let show = panelHasKey && userOpened && listViewShowing
+        if ui.showsJumpHints != show { ui.showsJumpHints = show }
+    }
+
+    private func hasWaitingRequest(_ sessionID: String) -> Bool {
+        approvals.requests().contains { $0.sessionID == sessionID }
+    }
+
+    /// The set of waiting requests changed (a request arrived or ended, or the user opened another
+    /// card): the card, its stubs and the time they show are read again, and the arming clock with them.
+    func approvalsChanged() {
+        let requests = approvals.requests()
+        let queues = ApprovalQueues(requests: requests, chosen: chosenCard)
+        if chosenCard != nil, queues.open?.id != chosenCard { chosenCard = nil }
+        let ids = Set(requests.map(\.id))
+        approvalSeen = approvalSeen.filter { ids.contains($0.key) }
+        for id in ids where approvalSeen[id] == nil { approvalSeen[id] = wallClock() }
+
+        var display = ui.approval
+        if display.open?.id != queues.open?.id { display.armed = false }
+        display.open = queues.open
+        display.position = queues.position
+        display.stubs = queues.stubs
+        display.userOpened = userOpened
+        display.waiting = Set(requests.map(\.sessionID))
+        display.since = approvalSeen
+        guard display != ui.approval else { return syncArming() }
+
+        let before = Metrics.approvalHeight(ui)
+        let height = frameSize.height
+        ui.approval = display
+        if Metrics.approvalHeight(ui) != before {
+            // The list moved under the pointer, so a click aimed at a row is held back for a moment.
+            approvalLayoutChangedAt = now
+            if ui.mode == .expanded { frameChanged(from: height) }
+        }
+        syncArming()
+    }
+
+    /// Feeds the arming rules what is on screen. The card counts as shown only with its buttons drawn,
+    /// in the list view, at the frame the view reported; anything else starts the second afresh.
+    private func syncArming() {
+        armWork?.cancel()
+        armWork = nil
+        guard cardShowsButtons, let open = ui.approval.open,
+              let frame = ui.targets.first(where: { $0.target == .approvalCard })?.rect else {
+            arming.hidden()
+            setArmed(false)
+            return
+        }
+        let t = now
+        arming.shown(id: open.id, frame: frame, at: t)
+        let armed = arming.isArmed(id: open.id, at: t)
+        setArmed(armed)
+        guard !armed, let at = arming.armsAt else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.armWork = nil
+            self?.syncArming()
+        }
+        armWork = work
+        scheduleArm(max(0, at - t), work)
+    }
+
+    private func setArmed(_ on: Bool) {
+        if ui.approval.armed != on { ui.approval.armed = on }
+    }
+
+    /// Whether the island's one highlight, or the VoiceOver cursor, is on the open card or a control in it.
+    private func syncApprovalFocus() {
+        guard let open = ui.approval.open else { return arming.focus(onCard: false) }
+        arming.focus(onCard: voiceOverOnCard || ApprovalCardView.isHighlighted(ui.hovered, request: open))
+    }
+
+    /// Whether VoiceOver cursor reports arm the chord. Off: whether the panel reports the cursor at
+    /// all, and reports each move Bellhop makes exactly once, is unmeasured, so a report is neither a
+    /// touch nor focus. A VoiceOver user answers with the button press or the arrow keys.
+    var voiceOverArmsChord = false
+
+    /// The card view reports where VoiceOver's cursor went. A move Bellhop asked for is not the user
+    /// acting; any other arrival on the card is.
+    func voiceOverMoved(onCard: Bool, byUser: Bool) {
+        guard voiceOverArmsChord else { return }
+        voiceOverOnCard = onCard
+        if onCard, byUser { arming.touched(at: now) }
+        syncApprovalFocus()
+    }
+
+    private func decideOpenCard(_ decision: ReplyDecision) {
+        guard let open = ui.approval.open else { return }
+        decide(open.id, decision, input: .chord)
+    }
+
+    /// A control of the card or a stub. Allow and Deny are the only ones that decide, and only
+    /// through `decide`.
+    func performApproval(_ action: ApprovalAction, input: ApprovalInput) {
+        guard listViewShowing else { return }
+        switch action {
+        case .allow(let id): decide(id, .allow, input: input)
+        case .deny(let id): decide(id, .deny, input: input)
+        case .claim: claimIsland()
+        case .show(let sessionID): showCard(of: sessionID)
+        case .terminal(let sessionID): answerInTerminal(sessionID)
+        }
+    }
+
+    /// The one caller of `approvals.decide`. The island is the user's, the id is the open card's, a
+    /// request that was not shown whole is never allowed, and `ApprovalArming.permits` is asked with
+    /// the kind of input that arrived.
+    private func decide(_ id: String, _ decision: ReplyDecision, input: ApprovalInput) {
+        guard userOpened, let open = ui.approval.open, open.id == id else { return }
+        if decision == .allow, !open.canAllow { return }
+        // The chord needs the card to have focus now, and the highlight may have moved since it last changed.
+        syncApprovalFocus()
+        guard arming.permits(id: id, input: input, at: now) else { return }
+        _ = approvals.decide(id, decision)
+        approvalsChanged()
+    }
+
+    /// "Click to answer": the island becomes the user's and the card starts its second again. The
+    /// click is not a decision, and it is not counted as the user acting in this open.
+    private func claimIsland() {
+        guard ui.mode == .expanded, !userOpened else { return }
+        promoteToClickOpened()
+        guard userOpened else { return }
+        arming.opened(at: now, pointerOnScreen: pointerLocation())
+        voiceOverOnCard = false
+        approvalsChanged()
+    }
+
+    /// A stub: its session's oldest request becomes the open card, and arms afresh.
+    private func showCard(of sessionID: String) {
+        let head = approvals.requests().filter { $0.sessionID == sessionID }.min { $0.offeredAt < $1.offeredAt }
+        guard let head else { return }
+        chosenCard = head.id
+        approvalsChanged()
+    }
+
+    /// "Answer in Terminal": the session's requests go back to the agent's own prompt, then the jump.
+    private func answerInTerminal(_ sessionID: String) {
+        approvals.handBack(sessionID)
+        approvalsChanged()
+        if let session = store.sessions[sessionID] { jump(session) }
     }
 
     // MARK: Menu
@@ -2242,7 +2713,6 @@ final class IslandController: NSObject {
         return menu
     }
 
-    /// "Open Pull Request #27" and "Copy Branch Name" for a live row. A detached row has no branch to copy.
     private func addSessionActions(for id: String, to menu: NSMenu) {
         guard let session = store.sessions[id] else { return }
         func add(_ title: String, _ action: Selector) {
@@ -2253,8 +2723,15 @@ final class IslandController: NSObject {
         }
         if let pullRequest = session.pullRequest {
             add("Open Pull Request #\(pullRequest.number)", #selector(menuOpenPullRequest(_:)))
+            add("Copy PR Link", #selector(menuCopyPullRequestLink(_:)))
         }
         if let branch = session.branch, !branch.isEmpty { add("Copy Branch Name", #selector(menuCopyBranch(_:))) }
+        if availableWorktreePath(for: session) != nil {
+            add("Copy Worktree Path", #selector(menuCopyWorktreePath(_:)))
+        }
+        if newTaskSeed(for: session) != nil {
+            add("New Task Here…", #selector(menuNewTaskHere(_:)))
+        }
     }
 
     /// Reads the session again: a pull request that went away while the menu was open opens nothing.
@@ -2267,6 +2744,38 @@ final class IslandController: NSObject {
         guard let id = item.representedObject as? String,
               let branch = store.sessions[id]?.branch, !branch.isEmpty else { return }
         copyText(branch)
+    }
+
+    @objc private func menuCopyPullRequestLink(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let url = store.sessions[id]?.pullRequest?.url else { return }
+        copyText(url.absoluteString)
+    }
+
+    @objc private func menuCopyWorktreePath(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let session = store.sessions[id],
+              let path = availableWorktreePath(for: session) else { return }
+        copyText(path)
+    }
+
+    private func availableWorktreePath(for session: AgentSession) -> String? {
+        guard let path = session.checkout?.path, TaskLaunch.existingDirectory(path) else { return nil }
+        return path
+    }
+
+    private func newTaskSeed(for session: AgentSession) -> (folder: String, harness: TaskHarness)? {
+        guard ui.mode != .collapsed, !ui.newTaskOpen, ui.newTaskModel != nil, ui.taskUsage != nil,
+              !newTaskModel.launching, !newTaskModel.choosing, let harness = TaskHarness(rawValue: session.agent),
+              TaskLaunch.existingDirectory(session.cwd) else { return nil }
+        return (session.cwd, harness)
+    }
+
+    @objc private func menuNewTaskHere(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, let session = store.sessions[id],
+              let seed = newTaskSeed(for: session) else { return }
+        newTaskModel.seedTask(folder: seed.folder, harness: seed.harness)
+        guard newTaskModel.folder == seed.folder, newTaskModel.harness == seed.harness else { return }
+        if ui.mode == .peek { set(.expanded, opener: .click) }
+        setNewTaskOpen(true)
     }
 
     @objc private func menuRemoveSession(_ item: NSMenuItem) {
@@ -2391,13 +2900,23 @@ enum Hooks {
         return text.contains("bellhop-hook")
     }
 
+    /// Whether a failed run is worth a log line. The status reads answer 1 and 2 as ordinary
+    /// results ("not installed", "needs repair"), so only an unexpected code from them is logged.
+    static func logsFailure(_ command: String, code: Int32) -> Bool {
+        switch command {
+        case "status": return false
+        case "agy-status": return ![0, 1, 2].contains(code)
+        default: return code != 0
+        }
+    }
+
     /// Runs the hook binary without blocking the caller; `completion` runs on the main queue
     /// when it ends (whatever its exit status) with the exit code and the output.
     static func run(_ command: String, completion: @escaping (Int32, String) -> Void = { _, _ in }) {
         // Inherits the app's environment on purpose: the hook finds ~/.claude and Bellhop's support
         // folder through HOME and BELLHOP_HOME, and reads nothing else from it.
         Run.detached(Paths.hookBinary.path, [command]) { code, output in
-            if code != 0, command != "status" { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
+            if Hooks.logsFailure(command, code: code) { NSLog("Bellhop: \(command) hooks failed (\(code)): \(output)") }
             completion(code, output)
         }
     }

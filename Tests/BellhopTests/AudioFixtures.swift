@@ -5,7 +5,7 @@ import Testing
 /// Generated audio for the clip tests. Everything lives in a throwaway temp directory.
 enum AudioFixtures {
     static func directory() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-audio-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir

@@ -18,31 +18,49 @@ private func realPath(_ url: URL) -> String {
     return String(cString: resolved)
 }
 
-/// Waits for the callback `start` arranges. The 60 s ceiling is a hang guard only: if it is ever hit
-/// the test records a failure and gets `fallback`. Nothing here asserts how long the event takes.
-private func awaitEvent<T>(fallback: T, _ what: String,
-                           _ start: (@escaping (T) -> Void) -> Void) async -> T {
-    await withCheckedContinuation { continuation in
-        let lock = NSLock()
-        var settled = false
-        func claim() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            defer { settled = true }
-            return !settled
+/// Resumes a callback's continuation once. A second call is a product bug, and it is reported as an issue
+/// instead of resuming twice, which would crash the whole test process and lose every other result.
+private final class SingleDelivery<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Never>?
+    private var repeats = 0
+    private var returned = false
+
+    private enum Outcome { case first(CheckedContinuation<Value, Never>), early, late }
+
+    init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
+
+    func deliver(_ value: Value) {
+        let outcome = lock.withLock { () -> Outcome in
+            if let continuation { self.continuation = nil; return .first(continuation) }
+            repeats += 1
+            return returned ? .late : .early
         }
-        let guardItem = DispatchWorkItem {
-            guard claim() else { return }
-            Issue.record("hung waiting for \(what)")
-            continuation.resume(returning: fallback)
+        switch outcome {
+        case .first(let continuation): continuation.resume(returning: value)
+        case .early: break  // reported by `finish()`, in the test's own task
+        case .late: Issue.record("the completion was called more than once")
         }
-        start { value in
-            guard claim() else { return }
-            guardItem.cancel()
-            continuation.resume(returning: value)
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: guardItem)
     }
+
+    /// Called by the waiting test after it resumed: reports a repeat that came before that.
+    func finish() {
+        let early = lock.withLock { () -> Int in returned = true; return repeats }
+        if early > 0 { Issue.record("the completion was called more than once") }
+    }
+}
+
+/// Waits for the callback `start` arranges, however long the event takes: a time bound would count
+/// the time the test spent queued behind other suites.
+private func awaitEvent<T>(_ start: (@escaping (T) -> Void) -> Void) async -> T {
+    var delivery: SingleDelivery<T>?
+    let value: T = await withCheckedContinuation { continuation in
+        let once = SingleDelivery(continuation)
+        delivery = once
+        start { once.deliver($0) }
+    }
+    delivery?.finish()
+    return value
 }
 
 /// True once nothing is running under `pid` any more.
@@ -145,6 +163,27 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         let text = #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8"}]"#
         #expect(parse(text)["b"]?.url.host == "ghe.example.com")
     }
+
+    @Test func anEnterpriseHostWithAnExplicitHttpsPortIsAccepted() {
+        let text = #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:8443/team/r/pull/8"}]"#
+        let pull = parse(text)["b"]
+        #expect(pull?.url.host == "ghe.example.com")
+        #expect(pull?.url.port == 8443)
+    }
+
+    @Test(arguments: [
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:0/team/r/pull/8"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:65536/team/r/pull/8"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:/team/r/pull/8"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8?w=1"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8#diff"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8/"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8/files"}]"#,
+        #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/../r/pull/8"}]"#,
+    ])
+    func aMalformedEnterpriseURLIsSkipped(text: String) {
+        #expect(parse(text).isEmpty)
+    }
 }
 
 @Suite struct GitHubCLILocateTests {
@@ -208,6 +247,10 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
 
 /// `GitHubCLI.live` against a fake `gh` script in a temp directory. The real gh is never run.
 @Suite struct GitHubCLILiveTests {
+    /// A deadline that is armed and never fires: the fake calls that end by themselves are not timed
+    /// by a real watchdog, which could otherwise fire on a starved machine.
+    private let neverFires = Run.Schedule { _, _ in }
+
     private func gh(_ f: GitFixture, _ body: String) throws -> String {
         let script = f.write("#!/bin/sh\n" + body + "\n", "bin/gh")
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
@@ -215,7 +258,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     }
 
     private func list(_ cli: GitHubCLI, in directory: String) async -> Data? {
-        await awaitEvent(fallback: nil, "gh to answer") { done in cli.list(directory, done) }
+        await awaitEvent { done in cli.list(directory, done) }
     }
 
     @Test func receivesTheExactArgumentsInTheRepositoryWithOnlyHomeAndPath() async throws {
@@ -224,7 +267,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         let path = try gh(f, #"for a in "$@"; do echo "ARG:$a"; done; echo "PWD:$(pwd -P)"; echo ENV:; /usr/bin/env"#)
         setenv("BELLHOP_TEST_MARK", "leaked", 1)
         defer { unsetenv("BELLHOP_TEST_MARK") }
-        let cli = GitHubCLI.live(locate: { path })
+        let cli = GitHubCLI.live(locate: { path }, schedule: neverFires)
         #expect(cli.isInstalled())
         let data = try #require(await list(cli, in: repo.path))
         let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -244,14 +287,14 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     @Test func standardOutputComesBackAndStandardErrorIsDiscarded() async throws {
         let f = GitFixture()
         let path = try gh(f, #"echo noise >&2; echo '[]'; echo more-noise >&2"#)
-        let data = try #require(await list(.live(locate: { path }), in: f.dir("repo").path))
+        let data = try #require(await list(.live(locate: { path }, schedule: neverFires), in: f.dir("repo").path))
         #expect(String(decoding: data, as: UTF8.self) == "[]\n")
     }
 
     @Test func aNonZeroExitIsNil() async throws {
         let f = GitFixture()
         let path = try gh(f, #"echo '[{"number":1}]'; exit 1"#)
-        #expect(await list(.live(locate: { path }), in: f.dir("repo").path) == nil)
+        #expect(await list(.live(locate: { path }, schedule: neverFires), in: f.dir("repo").path) == nil)
     }
 
     private func pid(_ f: GitFixture) -> Int32? {
@@ -295,7 +338,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     @Test func theLookupIsRepeatedOnEveryCallSoALaterInstallIsFound() async throws {
         let f = GitFixture()
         var found: String?
-        let cli = GitHubCLI.live(locate: { found })
+        let cli = GitHubCLI.live(locate: { found }, schedule: neverFires)
         #expect(!cli.isInstalled())
         found = try gh(f, "echo '[]'")
         #expect(cli.isInstalled())
@@ -305,10 +348,11 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
 
 @Suite struct RunDetachedOptionTests {
     private func run(_ exe: String, _ args: [String], environment: [String: String]? = nil, directory: URL? = nil,
-                     timeout: TimeInterval? = nil, discardStderr: Bool = false) async -> (Int32, String) {
-        await awaitEvent(fallback: (Int32(-99), ""), "\(exe) to finish") { done in
+                     timeout: TimeInterval? = nil, schedule: Run.Schedule? = nil,
+                     discardStderr: Bool = false) async -> (Int32, String) {
+        await awaitEvent { done in
             Run.detached(exe, args, queue: .main, environment: environment, directory: directory, timeout: timeout,
-                         discardStderr: discardStderr) { done(($0, $1)) }
+                         discardStderr: discardStderr, schedule: schedule) { done(($0, $1)) }
         }
     }
 
@@ -352,7 +396,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     @Test func aChildThatIgnoresSigtermIsKilledAfterTheGrace() async throws {
         let f = GitFixture()
         let script = try trapScript(f)
-        let result = await awaitEvent(fallback: (Int32(-99), ""), "the child to be ended") { done in
+        let result = await awaitEvent { done in
             Run.detached(script, [], queue: .main, timeout: 0.3, killGrace: 0.3) { done(($0, $1)) }
         }
         // The script writes `ready` only after its trap is set. If it did, the SIGTERM was ignored and only
@@ -375,7 +419,7 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         let handle = Run.Handle()
         let script = try trapScript(f)
         let ready = f.base.appendingPathComponent("ready")
-        let result = await awaitEvent(fallback: (Int32(-99), ""), "the child to be ended") { done in
+        let result = await awaitEvent { done in
             Run.detached(script, [], queue: .main, killGrace: 0.3, handle: handle) { done(($0, $1)) }
             // The trap is set once the script says so; only then does a SIGTERM prove the escalation.
             func whenReady() {
@@ -390,7 +434,8 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
     }
 
     @Test func aRunThatFinishesBeforeTheTimeoutKeepsItsStatus() async {
-        let result = await run("/bin/sh", ["-c", "echo done; exit 3"], timeout: 30)
+        // The deadline is armed and held, so only the exit can end the run.
+        let result = await run("/bin/sh", ["-c", "echo done; exit 3"], timeout: 30, schedule: Run.Schedule { _, _ in })
         #expect(result.0 == 3)
         #expect(result.1 == "done\n")
     }
@@ -609,6 +654,54 @@ private final class FakeGH {
         #expect(gh.calls.count == 2)
     }
 
+    @Test func reenablingWhileAStaleCallIsRunningStartsTheNextCallAutomatically() throws {
+        start("a", in: main1)
+        let (watcher, _) = makeWatcher()
+        watcher.expanded = true
+        #expect(gh.calls == [main1.path])
+        watcher.enabled = false
+        watcher.enabled = true
+        #expect(gh.calls == [main1.path])
+        // Once the cancelled call finishes, the re-enabled refresh runs without another manual refresh.
+        gh.answerNext(ghJSON([(3, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        try #require(gh.calls == [main1.path, main1.path])
+        gh.answerNext(ghJSON([(9, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest?.number == 9)
+    }
+
+    @Test func reenablingWithMultipleRepositoriesRefreshesBothThePreviouslyRunningAndQueuedOnes() throws {
+        start("a", in: main1)
+        start("b", in: main2)
+        let (watcher, _) = makeWatcher()
+        watcher.expanded = true
+        #expect(gh.calls == [main1.path])
+        watcher.enabled = false
+        watcher.enabled = true
+        #expect(gh.calls == [main1.path])
+        gh.answerNext(ghJSON([(1, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        try #require(gh.calls == [main1.path, main1.path])
+        gh.answerNext(ghJSON([(11, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest?.number == 11)
+        try #require(gh.calls == [main1.path, main1.path, main2.path])
+        gh.answerNext(ghJSON([(22, "main", false)]))
+        #expect(store.sessions["b"]?.pullRequest?.number == 22)
+    }
+
+    @Test func disablingAgainBeforeAStaleCallFinishesPreventsTheQueuedRefreshFromStarting() {
+        start("a", in: main1)
+        let (watcher, _) = makeWatcher()
+        watcher.expanded = true
+        #expect(gh.calls == [main1.path])
+        watcher.enabled = false
+        watcher.enabled = true
+        watcher.enabled = false
+        gh.answerNext(ghJSON([(3, "main", false)]))
+        #expect(store.sessions["a"]?.pullRequest == nil)
+        #expect(gh.calls == [main1.path])
+    }
+
     @Test func turningOffAsksTheCliToCancelWhatIsRunning() {
         start("a", in: main1)
         let (watcher, _) = makeWatcher()
@@ -651,7 +744,7 @@ private final class FakeGH {
 }
 
 /// The watcher with the real `GitHubCLI.live` and a fake `gh` that ignores SIGTERM. The real gh is never run.
-@Suite(.timeLimit(.minutes(2))) @MainActor struct PullRequestWatcherProcessTests {
+@Suite @MainActor struct PullRequestWatcherProcessTests {
     private let f = GitFixture()
     private let store: SessionStore
     private let repo: URL
@@ -679,13 +772,13 @@ private final class FakeGH {
         return script.path
     }
 
-    private func waitUntil(_ seconds: TimeInterval = 20, _ condition: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(seconds)
-        while Date() < end {
-            if condition() { return true }
+    /// Returns true once the condition holds, and false only when the task is cancelled.
+    private func waitUntil(_ condition: () -> Bool) async -> Bool {
+        while !condition() {
+            if Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        return condition()
+        return true
     }
 
     private var readyPID: Int32? {

@@ -225,7 +225,8 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
         init(wired: Bool = true, harness: HarnessSettingsStore? = nil) {
             _ = TestEnv.support
-            let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+            let c = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
+                                     taskUsage: tempTaskUsage())
             c.general = fakeGeneralControls()
             controller = c
             let jumps = jumps
@@ -371,7 +372,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
         rig.controller.handle(.activate)
         #expect(rig.model.route == .hooks)
-        #expect(rig.hookRuns.value == ["status"], "opening Hooks does not install anything")
+        #expect(rig.hookRuns.value == ["status", "agy-status"], "opening Hooks only reads each agent's status")
 
         rig.ui.hovered = .settings(.openHooks)
         let runs = rig.hookRuns.value.count
@@ -533,7 +534,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
     }
 
     @Test func revealOpensFinderOnTheSnapshotsUserFileAndOnlyWhenItExists() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-agents-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-agents-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("settings.json")
@@ -574,6 +575,10 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
 @MainActor
 @Suite struct SettingsWiringAgentsStoreTests {
+    /// The app's 25 s deadline is armed and never fires, so a stalled fake on a starved machine cannot
+    /// turn a passing run into a failure.
+    private let neverFires = Run.Schedule { _, _ in }
+
     /// Waits for the store's loading and finishing changes, with no clock.
     private func finish(_ store: HarnessSettingsStore, _ harness: AgentHarness) async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
@@ -587,7 +592,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
     }
 
     private func script(_ body: String) throws -> (url: URL, dir: URL) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-live-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-live-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("bellhop-hook")
         try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
@@ -607,7 +612,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
     @Test func aHookThatDoesNotKnowTheSubcommandIsAFailedReadToo() async throws {
         let (hook, dir) = try script("exit 0")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = HarnessSettingsStore.live(binary: hook.path)
+        let store = HarnessSettingsStore.live(binary: hook.path, schedule: neverFires)
         await finish(store, .codex)
         #expect(store.load(.codex) == .failed(.other), "exit 0 with nothing to decode")
     }
@@ -618,7 +623,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let json = harnessJSON(snapshot)
         let (hook, dir) = try script("echo \"$@\" > \"$0.args\"\necho noise >&2\ncat <<'EOF'\n\(json)\nEOF")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = HarnessSettingsStore.live(binary: hook.path)
+        let store = HarnessSettingsStore.live(binary: hook.path, schedule: neverFires)
         await finish(store, .claude)
         #expect(store.load(.claude) == .loaded(snapshot), "stderr did not reach the text the store decodes")
         let args = try String(contentsOf: URL(fileURLWithPath: hook.path + ".args"), encoding: .utf8)
@@ -629,7 +634,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         for (code, failure) in [(3, HarnessSettingsStore.Failure.unparsable), (4, .noProgram), (5, .noAnswer), (6, .unreadable)] {
             let (hook, dir) = try script("exit \(code)")
             defer { try? FileManager.default.removeItem(at: dir) }
-            let store = HarnessSettingsStore.live(binary: hook.path)
+            let store = HarnessSettingsStore.live(binary: hook.path, schedule: neverFires)
             await finish(store, .claude)
             #expect(store.load(.claude) == .failed(failure), "exit \(code)")
         }
@@ -640,8 +645,17 @@ private func url(_ s: String) -> URL { URL(string: s)! }
 
 @MainActor
 @Suite struct SettingsMountTests {
-    /// `IslandView` drawn live in an off-screen window, as the controller hosts it.
-    private func mounted(settingsOpen: Bool, model: SettingsModel?, recovery: JumpIssue? = nil) -> IslandUI {
+    /// An island mounted in a window; the window and the hosting view live as long as this does.
+    private struct Mount {
+        let ui: IslandUI
+        let window: NSWindow
+        let host: NSView
+    }
+
+    /// `IslandView` drawn live in an off-screen window, as the controller hosts it. It returns once
+    /// `ready` holds for what the island has published, so a test passes the state it asserts first.
+    private func mounted(settingsOpen: Bool, model: SettingsModel?, recovery: JumpIssue? = nil,
+                         ready: (IslandUI) -> Bool) async throws -> Mount {
         _ = TestEnv.support
         let ui = IslandUI()
         ui.notch = CGSize(width: 200, height: 37)
@@ -661,12 +675,17 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-        return ui
+        try await mainActorWait { ready(ui) }
+        return Mount(ui: ui, window: window, host: host)
     }
 
-    @Test func settingsReplaceTheListWhenOpen() {
-        let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .main))
+    private func has(_ ui: IslandUI, _ action: SettingsAction) -> Bool {
+        ui.targets.contains { $0.target == .settings(action) }
+    }
+
+    @Test func settingsReplaceTheListWhenOpen() async throws {
+        let ui = try await mounted(settingsOpen: true, model: SettingsModel.demo(route: .main),
+                               ready: { ui in self.has(ui, .back) && !ui.nativeRegions.isEmpty }).ui
         let targets = ui.targets.map(\.target)
         #expect(targets.contains(.settings(.back)))
         #expect(targets.contains(.settings(.toggleEnabled)))
@@ -675,9 +694,10 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(ui.nativeRegions.map(\.kind) == [.drag], "the volume strip")
     }
 
-    @Test func activeRecoveryDrawsItsActionsBelowTheSettingsPage() {
+    @Test func activeRecoveryDrawsItsActionsBelowTheSettingsPage() async throws {
         let model = SettingsModel.demo(route: .general)
-        let ui = mounted(settingsOpen: true, model: model, recovery: .codexTerminalClosed)
+        let ui = try await mounted(settingsOpen: true, model: model, recovery: .codexTerminalClosed,
+                               ready: { ui in ui.targets.contains { $0.target.isJumpRecoveryAction } }).ui
         let actions = ui.targets.filter { $0.target.isJumpRecoveryAction }
         let pageBottom = ui.notch.height + model.pageHeight
         #expect(Set(actions.map(\.target)) == [.resumeClosedSession, .retryJump, .dismissJumpRecovery])
@@ -686,34 +706,46 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         })
     }
 
-    @Test func aSilentSlotOffersNoPlayButton() {
-        let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .main))
+    @Test func aSilentSlotOffersNoPlayButton() async throws {
+        let playable = SoundSlot(bucket: "claude", moment: .attention)
+        let ui = try await mounted(settingsOpen: true, model: SettingsModel.demo(route: .main),
+                               ready: { ui in self.has(ui, .playSlot(playable)) }).ui
         let targets = ui.targets.map(\.target)
         let silent = SoundSlot(bucket: "other", moment: .error)
         #expect(targets.contains(.settings(.editSlot(silent))), "the row still opens its picker")
         #expect(!targets.contains(.settings(.playSlot(silent))))
-        #expect(targets.contains(.settings(.playSlot(SoundSlot(bucket: "claude", moment: .attention)))))
+        #expect(targets.contains(.settings(.playSlot(playable))))
     }
 
-    @Test func thePickerPublishesItsFieldAndListRegion() {
+    @Test func thePickerPublishesItsFieldAndListRegion() async throws {
         let slot = SoundSlot(bucket: "codex", moment: .finished)
-        let ui = mounted(settingsOpen: true, model: SettingsModel.demo(route: .picker(slot), tab: .builtin))
+        let ui = try await mounted(settingsOpen: true, model: SettingsModel.demo(route: .picker(slot), tab: .builtin),
+                               ready: { ui in !ui.nativeRegions.isEmpty && ui.listRegion != nil }).ui
         #expect(ui.nativeRegions.map(\.kind) == [.text])
         #expect(ui.targets.map(\.target).contains(.settings(.tab(.search))))
         #expect(ui.listRegion != nil, "settings publish the list's visible region so scrolled-out rows are not hittable")
     }
 
-    @Test func theListShowsTheGearAndNoNativeRegionsWhenSettingsAreClosed() {
-        let ui = mounted(settingsOpen: false, model: SettingsModel.demo(route: .main))
+    // The gear is the control for the absence of regions: the island delivers targets and native
+    // regions from one update, so regions that were going to arrive have arrived with it.
+    @Test func theListShowsTheGearAndNoNativeRegionsWhenSettingsAreClosed() async throws {
+        let ui = try await mounted(settingsOpen: false, model: SettingsModel.demo(route: .main),
+                               ready: { ui in self.has(ui, .open) }).ui
         let targets = ui.targets.map(\.target)
         #expect(targets.contains(.settings(.open)))
         #expect(!targets.contains(.settings(.back)))
         #expect(ui.nativeRegions.isEmpty)
     }
 
-    @Test func withoutAModelOpenSettingsDrawNothingAndNoControls() {
-        let ui = mounted(settingsOpen: true, model: nil)
-        #expect(ui.targets.isEmpty)
+    // A fresh mount of this state publishes nothing, so there is nothing to wait for. The mount starts
+    // with settings closed and the gear showing; once the gear is gone, the update that removed it
+    // is the one read, because `targets` is set in one assignment.
+    @Test func withoutAModelOpenSettingsDrawNothingAndNoControls() async throws {
+        let mount = try await mounted(settingsOpen: false, model: nil, ready: { ui in self.has(ui, .open) })
+        mount.ui.settingsOpen = true
+        try await mainActorWait { !self.has(mount.ui, .open) }
+        #expect(mount.ui.targets.isEmpty)
+        withExtendedLifetime(mount) {}
     }
 
     @Test func theHoveredTargetLightsItsControl() {
@@ -746,7 +778,7 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         init() {
             _ = TestEnv.support
             let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks())
+                                     history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
             c.runHooks = { _, _ in }
             c.general = fakeGeneralControls()
             controller = c
@@ -792,16 +824,6 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         }
     }
 
-    // Generous: other main-actor suites in the same run can hold the main queue for seconds.
-    private func eventually(_ timeout: TimeInterval = 10, _ done: () -> Bool) async -> Bool {
-        let end = Date().addingTimeInterval(timeout)
-        while Date() < end {
-            if done() { return true }
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-        return done()
-    }
-
     // The model is built on the first gear press.
 
     @Test func theModelIsBuiltOnTheFirstGearPressNotAtLaunch() {
@@ -817,18 +839,18 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(rig.model === first, "built once")
     }
 
-    @Test func theSettingsPageDrawsWithItsModelAfterTheFirstGearPress() async {
+    @Test func theSettingsPageDrawsWithItsModelAfterTheFirstGearPress() async throws {
         let rig = Rig()
         rig.controller.set(.expanded, opener: .click)
         #expect(rig.ui.settingsModel == nil, "nothing is built before the press")
         rig.controller.perform(.settings(.open))
         #expect(rig.ui.settingsModel === rig.controller.settingsModel)
         let host = rig.panel.contentView!
-        let drew = await eventually {
+        try await mainActorWait {
             host.layoutSubtreeIfNeeded()
             return rig.ui.targets.map(\.target).contains(.settings(.back))
         }
-        #expect(drew, "the mounted page received its model and published its controls")
+        #expect(rig.ui.targets.map(\.target).contains(.settings(.back)), "the mounted page received its model and published its controls")
         #expect(!rig.ui.targets.map(\.target).contains(.settings(.open)), "the list's gear is gone")
     }
 

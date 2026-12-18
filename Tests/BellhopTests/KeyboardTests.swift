@@ -81,7 +81,44 @@ import Testing
     @Test func otherEditingKeysDoNotRemove() {
         #expect(KeyPolicy.action(keyCode: 115, characters: "\u{1}") == .none)  // home
         #expect(KeyPolicy.action(keyCode: 71, characters: "\u{1B}") == .none)  // keypad clear
-        #expect(KeyPolicy.action(keyCode: 48, characters: "\t") == .none)
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t", modifiers: .command) == .none)
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t", modifiers: .option) == .none)
+    }
+
+    @Test func tabAndShiftTabMoveTheHighlightLikeDownAndUp() {
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t") == .tab(1))
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\u{19}", modifiers: .shift) == .tab(-1))
+        #expect(KeyPolicy.action(keyCode: 48, characters: "\t", modifiers: [.shift, .capsLock]) == .tab(-1))
+    }
+
+    @Test func commandReturnAllowsAndCommandDDenies() {
+        #expect(KeyPolicy.action(keyCode: 36, characters: "\r", modifiers: .command) == .allow)
+        #expect(KeyPolicy.action(keyCode: 36, characters: "\r", modifiers: [.command, .capsLock]) == .allow)
+        #expect(KeyPolicy.action(keyCode: 2, characters: "d", modifiers: .command) == .deny)
+        #expect(KeyPolicy.action(keyCode: 2, characters: "D", modifiers: [.command, .capsLock]) == .deny)
+    }
+
+    /// Plain Return, the keypad's Enter, Command-Delete (beside Return), every other modifier mix and
+    /// the digits and letters never answer.
+    @Test func nothingElseAllowsOrDenies() {
+        let answers: [KeyAction] = [.allow, .deny]
+        let attempts: [(Int, String?, NSEvent.ModifierFlags)] = [
+            (36, "\r", []), (76, "\u{3}", []), (76, "\u{3}", .command), (51, "\u{7F}", .command),
+            (117, nil, .command), (36, "\r", .option), (36, "\r", .control), (36, "\r", .shift),
+            (36, "\r", [.command, .shift]), (36, "\r", [.command, .option]), (36, "\r", [.command, .control]),
+            (2, "d", []), (2, "d", .option), (2, "d", .control), (2, "d", [.command, .shift]),
+            (2, "d", [.command, .option]), (49, " ", .command), (18, "1", []), (0, "a", []), (0, "a", .command),
+        ]
+        for (code, characters, modifiers) in attempts {
+            #expect(!answers.contains(KeyPolicy.action(keyCode: code, characters: characters, modifiers: modifiers)),
+                    "key \(code) \(characters ?? "nil") \(modifiers)")
+        }
+        #expect(KeyPolicy.action(keyCode: 36, characters: "\r") == .activate)
+    }
+
+    @Test func theChordsAreNotRowsAndCommandFStillFinds() {
+        #expect(KeyPolicy.action(keyCode: 3, characters: "f", modifiers: .command) == .find)
+        #expect(KeyPolicy.action(keyCode: 53, characters: "\u{1B}", modifiers: .command) == .close)
     }
 
     @Test func theNumberKeysNeverTargetHistoryOrItsToggle() {
@@ -164,7 +201,7 @@ private struct Rig {
     init(codexInstalled: Bool = false, codexExit: Int32 = 0, history: [HistoryEntry] = []) {
         _ = TestEnv.support
         let codexRuns = Box<[[String]]>([])
-        let hooksFile = FileManager.default.temporaryDirectory
+        let hooksFile = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-kb-\(UUID().uuidString).json")
         if codexInstalled { try? "{\"hooks\":\"'/x/bellhop-hook' codex\"}".write(to: hooksFile, atomically: true, encoding: .utf8) }
         let codex = CodexHooks(binary: "/x/bellhop-hook", hooksURL: { hooksFile }, runner: { _, args, completion in
@@ -172,7 +209,8 @@ private struct Rig {
             completion(codexExit, "")
         })
         let history = HistoryStore(preview: history)
-        let controller = IslandController(store: store, history: history, codexHooks: codex)
+        let controller = IslandController(store: store, history: history, codexHooks: codex, taskUsage: tempTaskUsage())
+        controller.general = fakeGeneralControls()
         self.controller = controller
         self.codexRuns = codexRuns
         let (jumps, resumes, hookRuns, pending, menus) = (Box<[String]>([]), Box<[String]>([]), Box<[String]>([]),
@@ -375,6 +413,59 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         await rig.turn()
         #expect(rig.jumps.value == ["b"])
         #expect(rig.controller.ui.mode == .collapsed)
+    }
+
+    @Test func jumpHintsFollowKeyFocusAndNeverAppearForPassiveOpens() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+
+        #expect(!controller.ui.showsJumpHints, "requesting key is not taking key")
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+        controller.panelResignedKey()
+        #expect(controller.ui.mode == .expanded)
+        #expect(!controller.ui.showsJumpHints)
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+        controller.set(.collapsed)
+        #expect(!controller.ui.showsJumpHints)
+        controller.panelResignedKey()
+
+        controller.set(.expanded, opener: .hover)
+        #expect(!controller.ui.showsJumpHints)
+        controller.set(.peek, opener: .peek)
+        #expect(!controller.ui.showsJumpHints)
+        controller.hotKeyPressed()
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+    }
+
+    @Test func jumpHintsLeaveWhileFinderSettingsOrTheTaskComposerIsOpen() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+
+        controller.perform(.find)
+        #expect(controller.ui.finderOpen && !controller.ui.showsJumpHints)
+        controller.panelResignedKey()
+        #expect(!controller.ui.finderOpen && !controller.ui.showsJumpHints)
+        controller.panelBecameKey()
+        #expect(controller.ui.showsJumpHints)
+
+        controller.runSettingsEffect(.setOpen(true))
+        #expect(controller.ui.settingsOpen && !controller.ui.showsJumpHints)
+        controller.runSettingsEffect(.setOpen(false))
+        #expect(controller.ui.showsJumpHints)
+
+        controller.ui.taskUsage = controller.taskUsage
+        controller.perform(.newTask(.open))
+        controller.newTaskModel.focus(true)
+        #expect(controller.ui.newTaskOpen && !controller.ui.showsJumpHints)
+        controller.perform(.newTask(.back))
+        #expect(controller.ui.showsJumpHints)
     }
 
     @Test func closingClearsTheHighlight() {
@@ -1239,6 +1330,26 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
 
 @MainActor
 @Suite struct SessionFinderKeyboardTests {
+    @Test func theNeedsYouHeaderOpensFinderWithAQuestionQuery() {
+        let rig = Rig()
+        let controller = rig.controller
+        rig.layout([.findQuestions])
+        #expect(controller.hit(CGPoint(x: 20, y: 50)) == .findQuestions)
+        #expect(!controller.keyRows().contains(.findQuestions))
+        controller.ui.listRegion = CGRect(x: 0, y: 80, width: 340, height: 400)
+        #expect(controller.hit(CGPoint(x: 20, y: 50)) == nil)
+
+        controller.perform(.findQuestions)
+        #expect(controller.ui.finderOpen && controller.ui.finderQuery == "is:question ")
+        controller.ui.finderQuery += "database"
+        controller.perform(.findQuestions)
+        #expect(controller.ui.finderQuery == "is:question database")
+        controller.key(keyCode: KeyPolicy.escape, characters: nil)
+        #expect(!controller.ui.finderOpen && controller.ui.finderQuery.isEmpty)
+        controller.key(keyCode: 3, characters: "f", modifiers: [.command])
+        #expect(controller.ui.finderOpen && controller.ui.finderQuery.isEmpty)
+    }
+
     @Test func commandFOpensFinderFromTheHotKeyAndReturnResumesTheExactDeepMatch() async {
         let entries = (1...35).map {
             HistoryEntry(id: "h\($0)", agent: $0 == 25 ? "codex" : "claude", cwd: "/old/project\($0)",
@@ -1273,6 +1384,46 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         rig.controller.key(keyCode: 36, characters: "\r")
         await rig.turn()
         #expect(rig.jumps.value == ["second"])
+    }
+
+    @Test func returnDoesNotJumpToAnotherQuestionWhenTheSelectedOneResolves() async throws {
+        let rig = Rig()
+        let controller = rig.controller
+        for (index, id) in ["a", "b"].enumerated() {
+            let start = Double(index * 2 + 1)
+            rig.store.ingest(envelope("SessionStart", session: id, ts: start))
+            rig.store.ingest(envelope("PreToolUse", session: id, ts: start + 1, extra: askQuestion))
+        }
+        controller.perform(.findQuestions)
+        try #require(controller.keyRows() == [.jump("a"), .jump("b")])
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        try #require(controller.ui.hovered == .jump("b"))
+
+        controller.connectStore()
+        rig.store.ingest(envelope("PostToolUse", session: "b", ts: 5, extra: askQuestion))
+        try #require(controller.keyRows() == [.jump("a")])
+        controller.perform(.jump("b"))
+        try #require(controller.ui.finderOpen)
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        try #require(rig.jumps.value.isEmpty)
+        #expect(controller.ui.finderOpen)
+
+        controller.key(keyCode: KeyPolicy.down, characters: nil)
+        #expect(controller.ui.hovered == .jump("a"))
+        controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
+    }
+
+    @Test func returnJumpsToTheFirstQuestionBeforeAnyExplicitSelection() async {
+        let rig = Rig()
+        rig.store.ingest(envelope("SessionStart", session: "a"))
+        rig.store.ingest(envelope("PreToolUse", session: "a", ts: 2, extra: askQuestion))
+        rig.controller.perform(.findQuestions)
+        rig.controller.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        await rig.turn()
+        #expect(rig.jumps.value == ["a"])
     }
 
     @Test func noMatchDoesNothingAndEscapeReturnsToThePreviousDisclosure() async {

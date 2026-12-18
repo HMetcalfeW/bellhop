@@ -2,7 +2,7 @@ import BellhopSupport
 import Foundation
 
 // The first-run guide's model: what the island's empty state says while an agent is not connected,
-// and the rules for when it shows. Pure values and functions (docs/plans/bellhop-onboarding.md).
+// and the rules for when it shows. Pure values and functions.
 // Nothing here draws, runs a command or reads a file; `AgentDetection` reads only
 // through closures. The controller feeds `SetupInputs` in, and the view draws the `SetupGuide`.
 
@@ -47,6 +47,7 @@ enum ConnectFailure: Equatable {
 struct SharedHooks: Equatable {
     var claude: ClaudeHookStatus = .unknown
     var codex: CodexHookState = .unknown
+    var agy: AgyHookState = .unknown
     /// Hooks are installed but an older Bellhop wrote them: Settings offers Update.
     var claudeOutdated = false
     var codexOutdated = false
@@ -216,7 +217,7 @@ struct SetupGuide: Equatable {
     init(_ inputs: SetupInputs) {
         header = inputs.setupDone ? nil : Self.welcome
         lead = Self.lead(inputs)
-        rows = HookAgent.allCases.map { Self.row($0, inputs) }
+        rows = HookAgent.guided.map { Self.row($0, inputs) }
         let footer = Self.footer(inputs)
         self.footer = footer.text
         footerIsProblem = footer.problem
@@ -291,6 +292,7 @@ struct SetupGuide: Equatable {
         switch agent {
         case .claude: return claudeRow(i, style: style)
         case .codex: return codexRow(i, style: style)
+        case .agy: return make(.agy, "Connect in Settings", .none)
         }
     }
 
@@ -379,7 +381,8 @@ struct SetupGuide: Equatable {
     // MARK: State
 
     private static func state(_ i: SetupInputs, rows: [SetupRow]) -> SetupState {
-        if !i.running.isEmpty { return .connecting }
+        // Antigravity's switch lives in Settings, so its command is not the guide's to show.
+        if i.running.keys.contains(where: HookAgent.guided.contains) { return .connecting }
         let failed = rows.contains { row in
             if case .button(let kind, _, _) = row.control { return kind == .tryAgain }
             return false

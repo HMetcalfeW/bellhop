@@ -72,6 +72,12 @@ nothing else.
   Bellhop then asks Codex to trust them, because Codex never runs a hook it has not reviewed. Codex
   records that trust in its `config.toml`, which is backed up first. Bellhop never edits
   `config.toml` by hand.
+- **Antigravity CLI**: one named hook, `"bellhop"`, in `~/.gemini/config/hooks.json`, covering
+  session start, each prompt, tool results and the end of a turn. The backup is
+  `hooks.json.bellhop-backup-<time>`, beside the file. Bellhop does not register `PreToolUse`, so it
+  can never answer for agy's own approval prompt, and it never touches a project's
+  `.agents/hooks.json`. If a hook named `bellhop` already exists and is not Bellhop's, Bellhop
+  leaves it alone and says so.
 
 Each entry runs `bellhop-hook`, a small program inside the app, which passes the event to Bellhop
 on this Mac ([How it works](#how-it-works)). To undo it, switch the agent off in
@@ -95,6 +101,7 @@ thing.
   ```sh
   /Applications/Bellhop.app/Contents/MacOS/bellhop-hook install        # Claude Code
   /Applications/Bellhop.app/Contents/MacOS/bellhop-hook codex-install  # Codex
+  /Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # Antigravity CLI
   ```
 
 - **The agent runs somewhere else.** Bellhop shows sessions that run on this Mac, because the hooks
@@ -168,14 +175,16 @@ at a glance:
   a permission prompt the exact command. Click the agent count below a session to see every
   running subagent, with children indented under their running parent. Select an agent to see its activity. Codex labels
   use task names, nicknames, or roles when available. Click the session title to jump to its
-  terminal. **Recent** lists past sessions, newest first. **Show more** reveals the rest of
-  the cached history.
+  terminal. **Recent** lists past sessions, newest first; resuming one opens
+  Terminal, never the IDE, even for a thread that began in VS Code (a thread the IDE still has open
+  gets a second client). A thread a terminal already holds is focused instead, and with no `codex`
+  binary Bellhop says so. **Show more** reveals the rest of the cached history.
 
 ![peek](docs/screens/2-peek-question.png)
 
 The agent icon is read at runtime from the apps and editor extensions installed on your Mac
-(Claude, ChatGPT/Codex, their VS Code and Cursor extensions); nothing is bundled. Without one,
-a plain glyph shows (an asterisk for Claude, `</>` for Codex, a terminal for the rest). Icons keep their own colours; apart from them, colour appears only in the state dots. Rows keep their order while the pointer is over the island. With
+(Claude, ChatGPT/Codex, Antigravity, and the VS Code and Cursor extensions of the first two); nothing is bundled. Without one,
+a plain glyph shows (an asterisk for Claude, `</>` for Codex, an atom for Antigravity, a terminal for the rest). Icons keep their own colours; apart from them, colour appears only in the state dots. Rows keep their order while the pointer is over the island. With
 *Increase Contrast* on, text and the peek countdown get brighter; with *Reduce Motion* on, the
 collapsed island's pulsing dot holds still (the peek countdown still runs).
 
@@ -216,6 +225,30 @@ project settings change.
 Codex's settings are read from Codex itself. Claude Code's are read from `~/.claude/settings.json`
 and the folder's `.claude` files; Bellhop can't see managed settings, your shell's environment or
 a `--settings` flag, and any of them can override what is shown.
+
+Rows with a chevron or a switch can be changed. Bellhop asks first, keeps the file as it was
+before its first change and a backup of the last three, and writes only that one setting: through
+Codex's own configuration service for `config.toml`, and as a one-key edit of `settings.json` that
+leaves the rest of the file exactly as it was. If the file changed while the page was open,
+nothing is written. Changes apply to new sessions unless the row says otherwise.
+
+![restart to apply](docs/screens/settings-agents-restart.png)
+
+Open sessions keep the settings they started with. After a change, the page lists that agent's
+open sessions that started before it, under **Restart to apply**. Each idle one has a **Restart**
+button: click it, confirm, and Bellhop stops that session's process with one ordinary termination
+request, waits for it to exit, and resumes the session in a new Terminal window. Only a click or an
+accessibility press does this, never a key, one session at a time, and only for a session that is
+idle. A session that is working, waiting for you or running subagents or background commands shows
+why and waits; one that runs in an editor (the VS Code extension) is not restarted, so restart it
+there. Anything you typed but did not send is lost. A process that does not exit is left alone
+and the row says so. Codex Restart is available only while Bellhop can prove which thread the
+terminal is on, which it reads from the thread's open session file; when it cannot, the row says
+so and nothing is stopped (that may be often). Claude Code Restart needs its recorded process and
+terminal. If Terminal does not answer within 30 seconds the row stops waiting and offers
+**Resume Again**; a Terminal that opens the session late and a click on Resume Again can leave two windows. Bellhop can't see a `--model` flag, your shell's environment or managed
+settings, so the list says a session *may* still use the old setting. After a change, the choice
+page also says how many open sessions may still use the old one.
 
 ### Phone alerts
 
@@ -306,10 +339,11 @@ the settings: you return to the same page and clip.
 Control-Option-B opens and closes the island from anywhere (no Accessibility permission
 needed). Use **↑** and **↓** to move through the list. The island scrolls to keep the highlighted
 row in view. **Return** jumps to a live session, resumes a recent one, or activates **Show more**.
-**1** to **9** jump straight to the nth live session. On a session with running agents, press
+**1** to **9** jump straight to the corresponding live session. Numbers appear beside the
+first nine sessions when the list has keyboard focus. On a session with running agents, press
 **→** to open its tree and **→** again to select the first worker. Use **↑** and **↓** to
 browse workers. **Return** or **Space** toggles a worker’s details. **←** closes the details or
-moves to its parent. On the agent count, **←** closes that tree. **Esc** backs out.
+moves to its parent. On the agent count, **←** closes that tree. **Esc** backs out and closes the list.
 An island opened by hover never takes the keyboard.
 
 **Control-Option-J** jumps directly to the first live session waiting for your input.
@@ -325,8 +359,9 @@ does, except that on a sound slot it plays the sound. Digits and Delete do nothi
 ### Pull requests
 
 A live row shows the open pull request for the branch it is on, such as `#27` or `#27 draft`.
-Right-click the row for **Open Pull Request #27** (opens its page in your browser) and **Copy
-Branch Name**; a row with no pull request has no Open item, and a detached row has no branch to copy.
+Right-click the row for **Open Pull Request #27** or **Copy PR Link**. **Copy Branch Name**
+appears when the checkout has a branch. **Copy Worktree Path** copies the checkout root,
+including when the session is running in a subfolder of a linked worktree.
 
 The numbers come from the [GitHub CLI](https://cli.github.com), if it is installed and signed in.
 Bellhop runs one command, `gh pr list --state open --json number,headRefName,isDraft,url,isCrossRepository --limit 100`,
@@ -347,31 +382,43 @@ harness. For example, type
 Use **↑** and **↓** to select a result. **Return** jumps to a live session or resumes a recent
 one. **Esc** returns to the session list.
 
+Click **Questions** under **Needs you**, or type `is:question` in search, to find live Claude
+sessions with unanswered questions. Add a project name to narrow the results. Each row shows
+the first question, how long it has been waiting and how many more are pending. Jump to the
+session to answer there. Bellhop counts structured questions only and keeps them in memory.
+
 ### Start a task
 
 Click **+** in the expanded island to open **New task**. Pick Claude or Codex, select a recent
 folder or choose another checkout, then enter a prompt and click **Launch in Claude** or
 **Launch in Codex**. Bellhop opens an interactive session in Terminal using the chosen folder.
+To start in a live Claude or Codex session's folder, right-click its row and choose
+**New Task Here**. This selects the agent and working folder, keeps any draft prompt and
+waits for you to click Launch.
 An empty prompt opens the CLI ready for input. A prompt can contain up to 8,000 characters
 and must start with something other than a dash. The usual harness permissions apply.
 
 The **Model** and **Effort** buttons sit under the Claude and Codex tiles. A click opens a ticked
-list in place of the folder rows; **↑**, **↓**, **Return** or **Space** choose from it while it is
-open, and **Esc** closes it. **Default** passes no flag, so the CLI uses what you have set. For
-Claude it reads "Default · Fable" when your settings (the folder's `.claude/settings.local.json`
-and `settings.json`, then your own) name a model, and Bellhop hides models that `availableModels`
-or `deniedModels` rule out. For Codex the list comes from your signed-in account when Codex
-answers, with its default marked; otherwise it is the built-in catalog of your installed Codex,
-and the list says so. **Custom…** takes any model ID you type. The last choice for each of Claude
-and Codex is remembered when a launch is confirmed, and a launch that exits right away keeps your
-draft, model and effort.
+list in place of the folder rows. Use **↑**, **↓**, **Return** or **Space** to choose and **Esc**
+to close it. A fresh task inherits the agent's model and effort for that folder. **Default · High**
+shows a known setting. **Agent default** leaves the choice to the agent when Bellhop can't
+read a value. Both pass no override for that field.
+
+Claude uses the folder's `.claude/settings.local.json` and `.claude/settings.json`, then your
+own settings. Bellhop hides models excluded by `availableModels` or `deniedModels`. Codex
+reports the effective configuration for the folder, including applicable `config.toml` settings.
+Its model list comes from your account when available, with a labeled built-in list as a fallback.
+Choose **Custom…** to enter a model ID or **Last used** to reuse a previous override for that
+agent. A launch that exits right away keeps your draft, model and effort.
 
 The usage readings show remaining capacity, reset time when reported, and the age of the
 reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
 **Settings → General → Show Claude usage** and start a new interactive Claude session. Bellhop
 leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
-hides or shows Codex's line. The usage strip appears only for the agents switched on that have a
-reading. A stale or missing reading leaves either harness available to launch.
+hides or shows Codex's line. **Show Antigravity usage** appears in the same group when
+Antigravity's hooks or Bellhop's status line for it are on, and works the same way. The usage strip appears only for the agents switched on that have a
+reading, except Antigravity: its line shows "No reading yet" until a new Antigravity session
+reports usage. A stale or missing reading leaves either harness available to launch.
 
 Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
 the form shows the error and keeps your draft for another try. If Bellhop couldn't confirm
@@ -393,7 +440,8 @@ events, **Settings → Hooks** shows **Repair**; click it and restart running se
 
 Before uninstalling, turn off Open at Login (**Settings → General**) and the enabled hooks in
 **Settings → Hooks** (or the island's right-click menu in the first release). Running
-`bellhop-hook uninstall-all` removes the hooks too. Then quit the app:
+`bellhop-hook uninstall-all` removes the hooks too, along with Bellhop's usage status lines for Claude and
+Antigravity. Then quit the app:
 
 ```sh
 brew uninstall --cask hmetcalfew/bellhop/bellhop
@@ -487,6 +535,25 @@ install, and exit 4 means Codex could not be asked (no `codex` found, or it did 
 (the app does not read it; see *Nothing showing?* for the link that works for both). The right-click menu shows the same
 status and can install or remove the hooks.
 
+### Antigravity CLI
+
+```sh
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-install    # adds the "bellhop" hook to ~/.gemini/config/hooks.json; 5 could not read, parse or change it, 6 the name "bellhop" is someone else's
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-status     # 0 installed, 1 not installed, 2 installed but different (repair), 5 could not read, parse or change it
+~/Applications/Bellhop.app/Contents/MacOS/bellhop-hook agy-uninstall  # removes it, only when it is Bellhop's; deletes hooks.json if nothing else was in it
+```
+
+Start a new `agy` session after installing. `bellhop-hook uninstall-all` removes this hook too. For
+each of Claude's `settings.json`, Codex's `hooks.json` and this file, a config that is not valid JSON
+is left alone, and the command fails on it only when the text mentions `bellhop-hook` (our hook may be
+stuck in it), so a hand-edited file cannot make `brew uninstall` fail.
+
+Antigravity shows a command only once it has finished (the hook skips `PreToolUse`, which could let a
+command bypass agy's own approval prompt), so a row shows "Thinking" while a tool runs and shows no
+approval-wait state. Antigravity sends a `Stop` with `fullyIdle` false while a subagent or background
+command is still running; the row stays working until the final `Stop`. Subagents get no row of their
+own: their events are dropped.
+
 ## How it works
 
 ```
@@ -495,7 +562,8 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
                      └── ~/Library/Application Support/Bellhop/sessions/<id>.json
 ```
 
-- `bellhop-hook` (7 ms, never prints, always exits 0) is registered for 13 Claude Code
+- `bellhop-hook` (7 ms, always exits 0, prints nothing except the `{}` Antigravity expects on
+  stdout) is registered for 13 Claude Code
   events: `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
   `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`, `StopFailure`,
   `Interrupt`, `SubagentStart` and `SubagentStop`. The last two are new: **reinstall the
@@ -514,7 +582,9 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
   tool finishes; Claude Code sends no event at the moment of approval.
 - Without the [local signing identity](CONTRIBUTING.md#stable-code-signing), macOS may re-ask for Automation permission after a rebuild.
 - Claude Code and Codex report today. Other agents can join by sending the same
-  envelope to the socket (see `Sources/BellhopHook/main.swift`).
+  envelope to the socket (see `Sources/BellhopHook/main.swift`). The top-level
+  `schema` field is reserved, and envelopes carrying a `schema` key are ignored on
+  `bellhop.sock`.
 
 ## Contributing
 

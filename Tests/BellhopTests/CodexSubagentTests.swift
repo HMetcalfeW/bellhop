@@ -176,7 +176,8 @@ import Testing
         deliveries.drain()
         #expect(h.store.sessions[id]?.basePhase == .yourTurn)
         #expect(h.store.sessions[id]?.phase == .working)
-        #expect(h.store.sessions[id]?.lastPrompt == "root request")
+        // A late prompt is still the newest one the user typed, so it is the last prompt; the phase it overtook stays.
+        #expect(h.store.sessions[id]?.lastPrompt == "stale prompt")
         #expect(h.store.sessions[id]?.subagents.map(\.id) == [childID])
         #expect(h.store.sessions[childID] == nil)
 

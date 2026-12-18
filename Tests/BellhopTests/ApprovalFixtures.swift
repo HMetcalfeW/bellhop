@@ -3,9 +3,9 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Shared fixtures for the approval path (docs/plans/bellhop-phone-relay.md). Internal so
-// the end-to-end tests can reuse them. Nothing here touches a network, a Keychain, a
-// notification, the real home or the real support directory.
+// Shared fixtures for the approval path. Internal so the end-to-end tests can reuse them.
+// Nothing here touches a network, a Keychain, a notification, the real home or the real support
+// directory.
 
 // MARK: - Time
 
@@ -215,10 +215,12 @@ enum ApprovalLines {
 
     /// The line `bellhop-hook await` sends (`Await.request`).
     static func waiter(tool: String, input: [String: Any]?, cwd: String, sid: String = "session-1",
-                       agent: String = "claude", mode: String = "default", oversize: Bool = false) -> Data {
+                       agent: String = "claude", mode: String = "default", oversize: Bool = false,
+                       agentID: String? = nil) -> Data {
         var event: [String: Any] = ["session_id": sid, "cwd": cwd, "permission_mode": mode, "tool_name": tool]
         if let input { event["tool_input"] = input }
         if oversize { event["oversize"] = true }
+        if let agentID { event["agent_id"] = agentID }
         return waiter(["v": 1, "agent": agent, "pid": 1, "tty": "", "event": event])
     }
 
@@ -229,14 +231,14 @@ enum ApprovalLines {
 
 // MARK: - Waiting on events
 
-/// Polls on the main actor in 1 ms steps and returns the moment the predicate holds. The 60 s
-/// deadline is only a hang guard: it elapses only when the test fails, however loaded the runner
-/// (a hosted runner has stalled the main actor for 30 s at a time).
+/// Polls on the main actor in 1 ms steps and returns true the moment the predicate holds. It has
+/// no clock bound, because the main actor's backlog under load counts against any bound. It
+/// returns false only when the task is cancelled: a cancelled sleep returns at once, so without
+/// that exit the loop would spin.
 @MainActor
 func approvalEventually(_ predicate: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(60)
     while !predicate() {
-        if ContinuousClock.now >= deadline { return false }
+        if Task.isCancelled { return false }
         try? await Task.sleep(for: .milliseconds(1))
     }
     return true
@@ -257,6 +259,13 @@ final class ApprovalLog {
     var audit: [RelayAuditEntry] = []
     var listening: [Bool] = []
     var titles: [String: String] = [:]
+    /// The agents whose local switch is on, and the sessions the store does not know.
+    var localOn: Set<String> = []
+    var unknownSessions: Set<String> = []
+    var localLists: [[LocalRequest]] = []
+    /// Runs inside `onLocalChange`, after the list is recorded.
+    var onLocalList: (([LocalRequest]) -> Void)?
+    var localDecisions: [(request: LocalRequest, decision: ReplyDecision)] = []
 
     func events(_ event: RelayAuditEvent) -> [RelayAuditEntry] { audit.filter { $0.event == event } }
     func reasons(_ event: RelayAuditEvent) -> [String?] { events(event).map(\.reason) }
@@ -284,21 +293,22 @@ final class ApprovalRig {
     }
 
     init(config: RelayConfig? = nil, approval: [String: Bool] = ["claude": true], start: Bool = true,
-         randomBytes: ((Int) -> Data)? = nil,
+         randomBytes: ((Int) -> Data)? = nil, localOn: Set<String> = [],
          check: @escaping ApprovalCoordinator.Check = ApprovalCoordinator.systemCheck) throws {
-        root = FileManager.default.temporaryDirectory
+        root = TestEnv.temporaryDirectory
             .appendingPathComponent("bellhop-approval-\(UUID().uuidString)", isDirectory: true)
         let projectURL = root.appendingPathComponent("project", isDirectory: true)
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
         try Data("hello".utf8).write(to: projectURL.appendingPathComponent("a.txt"))
         try FileManager.default.createDirectory(at: projectURL.appendingPathComponent("sub"),
                                                 withIntermediateDirectories: true)
-        project = ApprovalPolicy.systemResolve(projectURL.path)
+        project = try #require(ApprovalPolicy.resolvePath(projectURL.path))
 
         secrets.data = try StrictJSON.encode(config ?? Self.qrConfig(phone, approval: approval))
         let transport = self.transport
         let scheduler = self.scheduler
         let log = self.log
+        log.localOn = localOn
         notifications = PhoneNotifications(
             secrets: secrets, presence: presence, clock: scheduler, makeTransport: { _, _ in transport },
             audit: { log.audit.append($0) }, sleep: { try await scheduler.sleep($0) })
@@ -306,7 +316,10 @@ final class ApprovalRig {
             notifications: notifications, presence: presence, clock: scheduler,
             sleep: { try await scheduler.sleep($0) }, randomBytes: randomBytes ?? ApprovalCoordinator.systemRandom,
             title: { log.titles[$0] ?? "" }, audit: { log.audit.append($0) },
-            setListening: { log.listening.append($0) }, check: check)
+            setListening: { log.listening.append($0) },
+            local: { log.localOn.contains($0) }, sessionKnown: { _, sid in !log.unknownSessions.contains(sid) },
+            onLocalChange: { log.localLists.append($0); log.onLocalList?($0) },
+            onLocalDecision: { log.localDecisions.append(($0, $1)) }, check: check)
         if start { coordinator.start() }
     }
 
@@ -315,10 +328,24 @@ final class ApprovalRig {
     var keys: RelayKeys { phone.keys }
 
     /// An `Edit` of `a.txt` inside the project: eligible while the record allows it.
-    func editLine(sid: String = "session-1", agent: String = "claude", newText: String = "bye") -> Data {
+    func editLine(sid: String = "session-1", agent: String = "claude", newText: String = "bye",
+                  agentID: String? = nil) -> Data {
         ApprovalLines.waiter(
             tool: "Edit", input: ["file_path": project + "/a.txt", "old_string": "hello", "new_string": newText],
-            cwd: project, sid: sid, agent: agent)
+            cwd: project, sid: sid, agent: agent, agentID: agentID)
+    }
+
+    /// A shell command: never eligible for the phone, offered in the island when local approval is on.
+    func bashLine(_ command: String = "ls -la", sid: String = "session-1", agent: String = "claude",
+                  agentID: String? = nil) -> Data {
+        ApprovalLines.waiter(tool: "Bash", input: ["command": command], cwd: project, sid: sid, agent: agent,
+                             agentID: agentID)
+    }
+
+    /// Flips an agent's local switch the way the settings do: save it, then tell the coordinator.
+    func setLocal(_ agent: String, _ on: Bool) {
+        if on { log.localOn.insert(agent) } else { log.localOn.remove(agent) }
+        coordinator.localSettingChanged()
     }
 
     func send(_ line: Data) -> WaiterProbe {
@@ -328,11 +355,12 @@ final class ApprovalRig {
     }
 
     /// Hands in an eligible request and plays the relay through `open`, the detail and the alert.
-    func request(sid: String = "session-1", agent: String = "claude", newText: String = "bye") async throws
+    func request(sid: String = "session-1", agent: String = "claude", newText: String = "bye",
+                 agentID: String? = nil) async throws
         -> (probe: WaiterProbe, opened: FakePhone.Opened) {
         let before = details().count
         let waiting = coordinator.waitingCount
-        let probe = send(editLine(sid: sid, agent: agent, newText: newText))
+        let probe = send(editLine(sid: sid, agent: agent, newText: newText, agentID: agentID))
         // The eligibility check runs off the main queue, so the request registers a little later.
         try #require(await approvalEventually { coordinator.waitingCount > waiting && !transport.streamCalls.isEmpty })
         transport.emitOpen()

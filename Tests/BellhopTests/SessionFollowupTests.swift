@@ -93,6 +93,21 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(s.displayTitle == nil)
     }
 
+    @Test func theSmartAndGeneratedTitlesSitBetweenTheFoundTitleAndTheHeadline() {
+        var s = full()
+        s.smartTitle = "Smart"
+        s.generatedTitle = "Generated"
+        #expect(s.displayTitle == "Session")
+        s.title = nil
+        #expect(s.displayTitle == "Found", "the agent's own name beats Bellhop's")
+        s.foundTitle = nil
+        #expect(s.displayTitle == "Smart")
+        s.smartTitle = " "
+        #expect(s.displayTitle == "Generated")
+        s.generatedTitle = nil
+        #expect(s.displayTitle == "Do the thing")
+    }
+
     @Test func lastPromptAndFolderNeverTitleARow() {
         var s = row("a", cwd: "/Users/h/Projects/atlas")
         s.lastPrompt = "something"
@@ -127,6 +142,43 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         store.ingest(agentEnvelope("UserPromptSubmit", session: "a", ts: 3, extra: ["prompt": "go"]))
         #expect(calls.count == 1)
         #expect(store.sessions["a"]?.foundTitle == "Found")
+    }
+
+    @Test func theGeneratedLookupRunsBesideTheTitleLookupAndFillsItsOwnField() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        var calls: [String] = []
+        store.titleLookup = { _, _, _ in nil }
+        store.generatedTitleLookup = { agent, id, _ in calls.append("\(agent) \(id)"); return "Generated" }
+        store.ingest(agentEnvelope("PreToolUse", session: "a", agent: "codex", ts: 1))
+        #expect(calls.isEmpty)
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "a", agent: "codex", ts: 2, extra: ["prompt": "go"]))
+        #expect(calls == ["codex a"])
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+        #expect(store.sessions["a"]?.foundTitle == nil)
+        // A later empty or missing answer leaves what was found.
+        store.generatedTitleLookup = { _, _, _ in nil }
+        store.ingest(agentEnvelope("Stop", session: "a", agent: "codex", ts: 3))
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+    }
+
+    @Test func aGeneratedTitleAloneStillAppliesWhenThereIsNoTitleLookup() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.generatedTitleLookup = { _, _, _ in "Generated" }
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "a", agent: "codex", ts: 1, extra: ["prompt": "go"]))
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+    }
+
+    @Test func theTwoLookupsAnswerTogetherAndNeitherHidesTheOther() {
+        _ = TestEnv.support
+        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
+        store.titleLookup = { _, _, _ in "Found" }
+        store.generatedTitleLookup = { _, _, _ in "Generated" }
+        store.ingest(agentEnvelope("UserPromptSubmit", session: "a", agent: "codex", ts: 1, extra: ["prompt": "go"]))
+        #expect(store.sessions["a"]?.foundTitle == "Found")
+        #expect(store.sessions["a"]?.generatedTitle == "Generated")
+        #expect(store.sessions["a"]?.displayTitle == "Found")
     }
 }
 
@@ -737,6 +789,101 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(Set(ProcessTree.descendants(of: 1, parents: parents)) == [2, 3])
     }
 
+    /// Reads the process table until one command contains `marker` or `maxReads` reads have missed it,
+    /// calling `sleep(pause)` between reads and never after the last. A read can miss a live process, so a
+    /// miss is retried; only the count ends the wait. It reads at least once and returns the last table it saw.
+    static func waitForCommand(
+        containing marker: String, maxReads: Int, pause: Duration,
+        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        read: () -> [ProcessTree.Descendant]
+    ) async throws -> (processes: [ProcessTree.Descendant], found: Bool) {
+        var processes: [ProcessTree.Descendant] = []
+        var reads = 0
+        repeat {
+            if reads > 0 { try await sleep(pause) }
+            processes = read()
+            reads += 1
+            if processes.contains(where: { $0.command.contains(marker) }) { return (processes, true) }
+        } while reads < maxReads
+        return (processes, false)
+    }
+
+    @Test(arguments: [(1, 10), (2, 10), (7, 10), (10, 10), (11, 10)])
+    func theWaitRetriesAMissedReadUntilTheMarkerShows(foundOnCall: Int, maxReads: Int) async throws {
+        var calls = 0
+        let seen = try await Self.waitForCommand(containing: "probe-marker", maxReads: maxReads, pause: .zero) {
+            calls += 1
+            return calls >= foundOnCall ? [ProcessTree.Descendant(pid: 7, command: "sh -c probe-marker")] : []
+        }
+        let shouldFind = foundOnCall <= maxReads
+        #expect(seen.found == shouldFind)
+        #expect(calls == min(foundOnCall, maxReads))
+        #expect(seen.processes.map(\.pid) == (shouldFind ? [7] : []))
+    }
+
+    @Test func theWaitGivesUpAfterMaxReadsWhenTheMarkerNeverShows() async throws {
+        var calls = 0
+        // The marker would show on the read after the last one allowed, so a missing bound fails here.
+        let seen = try await Self.waitForCommand(containing: "probe-marker", maxReads: 3, pause: .zero) {
+            calls += 1
+            let command = calls > 3 ? "probe-marker" : "sh -c something else"
+            return [ProcessTree.Descendant(pid: Int32(calls), command: command)]
+        }
+        #expect(!seen.found)
+        #expect(calls == 3)
+        // The last table seen comes back, so a failure can say what was there.
+        #expect(seen.processes.map(\.pid) == [3])
+    }
+
+    @Test(arguments: [1, 0, -1])
+    func theWaitReadsExactlyOnceWhenMaxReadsAllowsOneOrLess(maxReads: Int) async throws {
+        var calls = 0
+        let seen = try await Self.waitForCommand(containing: "probe-marker", maxReads: maxReads, pause: .zero) {
+            calls += 1
+            let command = calls > 1 ? "probe-marker" : "something else"
+            return [ProcessTree.Descendant(pid: Int32(calls), command: command)]
+        }
+        #expect(!seen.found)
+        #expect(calls == 1)
+        #expect(seen.processes.map(\.pid) == [1])
+    }
+
+    // The pause is the only thing that spaces the reads, so it is recorded: one between each pair of reads,
+    // none after the last and none before the first.
+    @Test(arguments: [(6, 5, 4), (3, 5, 2), (5, 5, 4), (1, 5, 0)])
+    func theWaitSleepsBetweenReadsAndNeverAfterTheLast(foundOnCall: Int, maxReads: Int, sleeps: Int) async throws {
+        var calls = 0
+        var slept: [Duration] = []
+        let pause = Duration.milliseconds(7)
+        let seen = try await Self.waitForCommand(
+            containing: "probe-marker", maxReads: maxReads, pause: pause,
+            sleep: { slept.append($0) },
+            read: {
+                calls += 1
+                let command = calls >= foundOnCall ? "probe-marker" : "something else"
+                return [ProcessTree.Descendant(pid: Int32(calls), command: command)]
+            })
+        #expect(seen.found == (foundOnCall <= maxReads))
+        #expect(slept == Array(repeating: pause, count: sleeps))
+        #expect(slept.count == calls - 1)
+    }
+
+    @Test func aCancelledTaskEndsTheWaitInsteadOfLooping() async {
+        // The reader cancels its own task on the first read, so the cancellation has landed by the first sleep.
+        let waiting = Task {
+            var calls = 0
+            return try await Self.waitForCommand(
+                containing: "probe-marker", maxReads: 5, pause: .zero,
+                sleep: { _ in try Task.checkCancellation() },
+                read: {
+                    calls += 1
+                    if calls == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+                    return []
+                })
+        }
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+    }
+
     private func buffer(argc: Int32, path: String, argv: [String], env: [String] = ["A=1"], pad: Int = 3) -> [UInt8] {
         var raw = withUnsafeBytes(of: argc) { Array($0) }
         raw += Array(path.utf8) + [0] + [UInt8](repeating: 0, count: pad)
@@ -785,14 +932,16 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         }
         // One read of the process table can miss a live child: the kernel refuses `KERN_PROCARGS2` now
         // and then while many processes start and exit. A miss is a missed read, not a verdict, so the
-        // read is repeated until the child shows. The bound only catches a child that never does.
-        var processes: [ProcessTree.Descendant] = []
-        var commands: [String] { processes.map(\.command) }
-        let end = ContinuousClock.now + .seconds(60)
-        while !commands.contains(where: { $0.contains(marker) }), ContinuousClock.now < end {
-            processes = ProcessTree.descendantProcesses(of: getpid())
-            if !commands.contains(where: { $0.contains(marker) }) { try await Task.sleep(for: .milliseconds(5)) }
-        }
+        // read is repeated until the child shows.
+        // The wait is bounded by a count of reads, not a deadline, because the repo does not use deadlines
+        // in tests. If it fails, the defer still closes the pipe.
+        let maxReads = 4000
+        let seen = try await Self.waitForCommand(
+            containing: marker, maxReads: maxReads, pause: .milliseconds(5)
+        ) { ProcessTree.descendantProcesses(of: getpid()) }
+        let processes = seen.processes
+        let commands = processes.map(\.command)
+        try #require(seen.found, "\"\(marker)\" not seen in \(maxReads) reads; last table: \(processes.count) processes, pids \(processes.map(\.pid))")
         #expect(commands.contains { $0.contains(marker) })
         // The start time is the kernel's: after this test began, not in the future.
         let started = try #require(processes.first { $0.command.contains(marker) }?.started)

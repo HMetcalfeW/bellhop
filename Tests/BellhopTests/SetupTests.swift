@@ -138,7 +138,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func anUndetectedAgentStillHasAConnectButton() {
-        for agent in HookAgent.allCases {
+        for agent in HookAgent.guided {
             let r = row(agent, inputs(found: []))
             #expect(r.status == "Not found on this Mac")
             #expect(r.control == .button(.connect, .group, live: true), "detection is a hint, never a gate")
@@ -228,14 +228,14 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 
     // Commands in flight
 
-    @Test(arguments: HookAgent.allCases)
+    @Test(arguments: HookAgent.guided)
     func aRunningInstallDimsTheButtonAndLeavesNoLiveControl(agent: HookAgent) {
         let r = row(agent, inputs(running: [agent: .installing]))
         #expect(r.status == "Connecting…")
         #expect(r.control == .button(.connect, .primary, live: false))
         #expect(r.action == nil, "a running command is not a target, so a second Connect starts nothing")
         // The other agent's row is untouched.
-        let other = HookAgent.allCases.first { $0 != agent }!
+        let other = HookAgent.guided.first { $0 != agent }!
         #expect(row(other, inputs(running: [agent: .installing])).action == .connect(other))
     }
 
@@ -415,7 +415,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
             }
         }
         for command in [HookCommand.installing, .removing] {
-            for agent in HookAgent.allCases { guides.append(guide(inputs(running: [agent: command]))) }
+            for agent in HookAgent.guided { guides.append(guide(inputs(running: [agent: command]))) }
         }
         return guides
     }
@@ -531,7 +531,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         let url: URL
 
         init(_ files: [String] = [], executables: [String] = []) throws {
-            url = FileManager.default.temporaryDirectory
+            url = TestEnv.temporaryDirectory
                 .appendingPathComponent("bellhop-detect-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             for name in files + executables {
@@ -704,7 +704,7 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     }
 
     @Test func theFreeCheckReadsAMentionInAFile() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellhop-mention-\(UUID().uuidString)")
+        let dir = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-mention-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("settings.json")
         #expect(!Hooks.mentionsHook(at: file), "no file")

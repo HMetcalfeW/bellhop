@@ -3,8 +3,9 @@ import Foundation
 import Observation
 
 // The Agents settings page's model: routes, actions, the tab and folder, key rows, the text of every
-// row, and the demo states the snapshots draw. No view lives here.
-// The page only reads: `AgentsRoute` and `AgentsAction` hold just the cases a read-only page needs.
+// row, the question a change asks and the write it sends, and the demo states the snapshots draw. No
+// view lives here.
+// A choice page is the `list` route of a row that has choices: one route for "a page a row opens".
 
 struct HarnessRowID: Hashable {
     let setting: String
@@ -23,24 +24,41 @@ enum AgentsRoute: Equatable {
 
 enum AgentsAction: Hashable {
     case tab(AgentHarness), openFolder, pickFolder(String?), open(HarnessRowID), retry, reveal(AgentHarness)
+    /// The choice at this position among the open choice page's choices, a switch, and the two buttons
+    /// of the open question.
+    case pick(Int), toggle(HarnessRowID), confirm, cancel
+    /// The restart list: one session's Restart, the open question's Restart and Cancel, and an outcome
+    /// row's "Resume Again" and "Dismiss". They stop and reopen a session, so a click or an accessibility
+    /// press performs them and a key never does: none is a key row, and `keyActivation` makes each a no-op.
+    case restart(String), confirmRestart, cancelRestart, resumeAgain(String), dismissRestart(String)
 
-    /// A row of a scrolling list, so a row scrolled out of view cannot be clicked. The segments and
-    /// "Try Again" are not.
+    /// A row of a scrolling list, so a row scrolled out of view cannot be clicked. The question's buttons
+    /// scroll with the list. The segments and "Try Again" are not.
     var inList: Bool {
         switch self {
-        case .openFolder, .pickFolder, .open, .reveal: true
+        case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle, .confirm, .cancel,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: true
         case .tab, .retry: false
         }
     }
 
-    /// A row the arrow keys reach. The segments are reached by the pointer and by accessibility.
-    var isRow: Bool { inList }
+    /// A row the arrow keys reach. The segments and the question's buttons are reached by the pointer
+    /// and by accessibility. Return and Esc act on the row that asks, except that Return and Space never
+    /// confirm a loosening change.
+    var isRow: Bool {
+        switch self {
+        case .openFolder, .pickFolder, .open, .reveal, .pick, .toggle: true
+        case .tab, .retry, .confirm, .cancel,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
+        }
+    }
 
     /// The row opens a page: Right performs it.
     var hasChevron: Bool {
         switch self {
         case .openFolder, .open: true
-        case .tab, .pickFolder, .retry, .reveal: false
+        case .tab, .pickFolder, .retry, .reveal, .pick, .toggle, .confirm, .cancel,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart: false
         }
     }
 }
@@ -67,6 +85,14 @@ enum AgentsPageState: Equatable {
     case failedStale(AgentsReadStatus)    // the last groups under a status line
 }
 
+/// What a row lets the page change.
+enum AgentControl: Equatable {
+    /// A page of choices, opened from the row.
+    case choice
+    /// A switch on the row.
+    case toggle(on: Bool)
+}
+
 struct AgentRow: Equatable, Identifiable {
     let id: HarnessRowID
     let label: String
@@ -83,8 +109,21 @@ struct AgentRow: Equatable, Identifiable {
     let locked: Bool
     /// A list with something in it: a chevron, and the row opens its list.
     let opens: Bool
+    /// A choice or a switch the catalog lets the page change; nil for information and lists.
+    var control: AgentControl?
+    /// False while a write is running or a read has failed: the row shows its value and is no target.
+    var enabled = true
+    /// A write for this row is running: it reads `Saving…`.
+    var saving = false
 
-    var action: AgentsAction? { opens ? .open(id) : nil }
+    var action: AgentsAction? {
+        if opens { return .open(id) }
+        guard enabled, !locked, let control else { return nil }
+        switch control {
+        case .choice: return .open(id)
+        case .toggle: return .toggle(id)
+        }
+    }
 }
 
 struct AgentGroup: Equatable, Identifiable {
@@ -111,6 +150,95 @@ struct AgentFolderRow: Equatable {
     let path: String?
     let title: String
     let selected: Bool
+}
+
+/// One line of a choice page.
+struct AgentChoiceRow: Equatable {
+    /// The choice's position among the row's choices, which `AgentsAction.pick` names. Nil for a value
+    /// set by hand that the page does not offer: it is shown and is no target.
+    let option: Int?
+    let name: String
+    let note: String?
+    /// The value in the user's own file.
+    let ticked: Bool
+}
+
+/// One layer that sets the row, for "WHERE IT COMES FROM".
+struct AgentSource: Equatable {
+    let layer: String
+    let value: String
+    /// `In effect` on the winning layer, `Ignored` on one the harness skips.
+    let note: String?
+}
+
+struct AgentChoicePage: Equatable {
+    let id: HarnessRowID
+    let title: String
+    let rows: [AgentChoiceRow]
+    let sources: [AgentSource]
+    let footer: String
+    /// A managed layer pins the row: nothing on the page is a target.
+    let locked: Bool
+}
+
+/// The question a change asks before it is written: two lines and two buttons, under the row.
+struct AgentsQuestion: Equatable {
+    let row: HarnessRowID
+    /// The choice's position on a choice page; nil for a switch.
+    let option: Int?
+    let text: String
+    let detail: String
+    let confirm: String
+    let request: HarnessWriteRequest
+    /// A loosening change: only a click on the button writes it, never Return.
+    let pointerOnly: Bool
+}
+
+/// The write that is running.
+struct AgentsSaving: Equatable {
+    let row: HarnessRowID
+    let option: Int?
+}
+
+/// What a write said, as a line under the page. No dot: a quiet line in tertiary.
+struct AgentsResultStatus: Equatable {
+    let text: String
+    let dot: AgentsDot?
+}
+
+/// One button of a restart row. A button with no `action` is drawn and is not a target.
+struct AgentsRestartButton: Equatable, Identifiable {
+    let label: String
+    let action: AgentsAction?
+    /// What VoiceOver adds to a button that is not a target yet.
+    let hint: String?
+    let primary: Bool
+    var id: String { label }
+}
+
+/// The question a Restart click opens, in the row it was clicked on.
+struct AgentsRestartQuestion: Equatable {
+    let text: String
+    let detail: String
+}
+
+/// One session of "RESTART TO APPLY": what the row says, and the buttons it offers.
+struct AgentsRestartLine: Equatable, Identifiable {
+    let id: String
+    let title: String
+    /// "Claude Code · ~/Projects/web-app": the first words of the second line.
+    let place: String
+    /// Where the restart stands: "Idle", "Working. Restart when it is idle.", "Stopping…".
+    let state: String
+    /// A failure puts its words on a line of their own, after this dot.
+    let dot: AgentsDot?
+    /// A finished restart reads in tertiary.
+    let quiet: Bool
+    let buttons: [AgentsRestartButton]
+    /// Set while the owner is being asked: the row shows the question instead.
+    let question: AgentsRestartQuestion?
+    /// What VoiceOver reads for the row's text.
+    let spoken: String
 }
 
 // MARK: - Row text
@@ -348,9 +476,14 @@ enum AgentRows {
     }
 
     /// The groups of one harness's page, in the order of `HarnessGroup`. A group with no row is left out.
-    static func groups(_ harness: AgentHarness, _ snapshot: HarnessSnapshot) -> [AgentGroup] {
+    /// `writable` is false while a write runs or a read has failed: choices and switches then show their
+    /// value and are no target. `saving` is the row a running write is for.
+    static func groups(_ harness: AgentHarness, _ snapshot: HarnessSnapshot, writable: Bool = true,
+                       saving: HarnessRowID? = nil) -> [AgentGroup] {
         HarnessGroup.allCases.compactMap { group in
-            var rows = HarnessCatalog.settings(harness, group).flatMap { settingRows($0, in: snapshot) }
+            var rows = HarnessCatalog.settings(harness, group).flatMap {
+                settingRows($0, in: snapshot, writable: writable, saving: saving)
+            }
             if rows.isEmpty, harness == .claude, group == .provider {
                 rows = [AgentRow(id: HarnessRowID("claude.provider"), label: "Provider", value: "Anthropic",
                                  fullValue: "Anthropic", valueIsUnset: false, origin: nil, warning: nil,
@@ -360,17 +493,28 @@ enum AgentRows {
         }
     }
 
-    static func settingRows(_ setting: HarnessSetting, in snapshot: HarnessSnapshot) -> [AgentRow] {
+    static func settingRows(_ setting: HarnessSetting, in snapshot: HarnessSnapshot, writable: Bool = true,
+                            saving: HarnessRowID? = nil) -> [AgentRow] {
         // Claude's three rule lists are one summary row, not a page each.
         if setting.id == "claude.ask" || setting.id == "claude.deny" { return [] }
         if setting.id == "claude.allow" { return [rulesSummary(snapshot)] }
-        if setting.path.contains(.each) { return eachRows(setting, in: snapshot) }
+        if setting.path.contains(.each) {
+            return eachRows(setting, in: snapshot, writable: writable, saving: saving)
+        }
         let reading = lookup(setting.id, in: snapshot)
         guard setting.shownWhenUnset || reading?.value != nil else { return [] }
-        return [row(setting, id: HarnessRowID(setting.id), label: setting.label, reading: reading, in: snapshot)]
+        return [row(setting, id: HarnessRowID(setting.id), label: setting.label, reading: reading, in: snapshot,
+                    writable: writable, saving: saving)]
     }
 
-    private static func eachRows(_ setting: HarnessSetting, in snapshot: HarnessSnapshot) -> [AgentRow] {
+    /// A row of an `each` path: the label with the member after it, as the member is named on a row.
+    static func rowLabel(_ setting: HarnessSetting, _ instance: String?) -> String {
+        guard let instance else { return clean(setting.label) }
+        return clean("\(setting.label) · \(ModelNames.display(clean(instance)) ?? clean(instance))")
+    }
+
+    private static func eachRows(_ setting: HarnessSetting, in snapshot: HarnessSnapshot, writable: Bool,
+                                 saving: HarnessRowID?) -> [AgentRow] {
         let members = snapshot.readings.filter { $0.id == setting.id && $0.instance != nil }
         guard !members.isEmpty else {
             // With no per-model entry, Bellhop does not guess which ID an alias resolves to.
@@ -382,23 +526,86 @@ enum AgentRows {
         }
         return members.compactMap { member in
             guard let instance = member.instance else { return nil }
-            let name = ModelNames.display(clean(instance)) ?? clean(instance)
-            return row(setting, id: HarnessRowID(setting.id, instance), label: "\(setting.label) · \(name)",
-                       reading: member, in: snapshot)
+            return row(setting, id: HarnessRowID(setting.id, instance), label: rowLabel(setting, instance),
+                       reading: member, in: snapshot, writable: writable, saving: saving)
         }
     }
 
     private static func row(_ setting: HarnessSetting, id: HarnessRowID, label: String, reading: HarnessReading?,
-                            in snapshot: HarnessSnapshot) -> AgentRow {
+                            in snapshot: HarnessSnapshot, writable: Bool, saving: HarnessRowID?) -> AgentRow {
         let described = describe(setting, reading, in: snapshot)
         let locked = reading?.locked ?? false
         let isList = setting.kind == .list
         let origin = isList ? nil : reading?.origin.map { originName($0, setting.harness) }
-        return AgentRow(id: id, label: clean(label),
-                        value: described.cuttable ? cut(described.text) : described.text,
-                        fullValue: described.text, valueIsUnset: described.unset, origin: origin,
-                        warning: warning(setting.id, reading?.value), locked: locked,
-                        opens: !locked && opensAPage(setting, reading))
+        var built = AgentRow(id: id, label: clean(label),
+                             value: described.cuttable ? cut(described.text) : described.text,
+                             fullValue: described.text, valueIsUnset: described.unset, origin: origin,
+                             warning: warning(setting.id, reading?.value), locked: locked,
+                             opens: !locked && opensAPage(setting, reading))
+        built.control = control(setting, reading)
+        built.enabled = writable
+        // A one-way switch that is already on has no side to move to: it is shown and is no target.
+        if case .toggle(let on)? = built.control, case .onOff(let onSide, let offSide)? = setting.write?.options,
+           (on ? offSide : onSide) == .notOffered {
+            built.enabled = false
+        }
+        built.saving = saving == id
+        return built
+    }
+
+    // MARK: Controls
+
+    /// A choice or a switch, when the catalog lets the page change the row and no managed layer pins it.
+    /// A member row has a control only for a member the user's own file holds: a member that only a project
+    /// file has would be refused, and a snapshot that does not say is treated as not holding it.
+    private static func control(_ setting: HarnessSetting, _ reading: HarnessReading?) -> AgentControl? {
+        guard setting.write != nil, reading?.locked != true else { return nil }
+        if setting.path.contains(.each), reading?.inUserFile != true { return nil }
+        switch setting.kind {
+        case .choice:
+            return .choice
+        case .toggle:
+            return switchState(setting, reading?.value).map { .toggle(on: $0) }
+        case .list, .info:
+            return nil
+        }
+    }
+
+    /// `"true"` and `"false"` read as the booleans they spell.
+    private static func normalized(_ value: HarnessValue?) -> HarnessValue? {
+        guard case .string(let text)? = value else { return value }
+        switch text {
+        case "true": return .bool(true)
+        case "false": return .bool(false)
+        default: return value
+        }
+    }
+
+    /// Whether a switch is on. Unset reads as the row's default state. A value that is neither side
+    /// is on when the default is on (a custom attribution text counts as on) and off when the default
+    /// is off; a value no switch can show, such as a list of events, has no state and so no switch.
+    static func switchState(_ setting: HarnessSetting, _ value: HarnessValue?) -> Bool? {
+        guard case .onOff(let on, let off)? = setting.write?.options else { return nil }
+        func written(_ side: HarnessSide) -> HarnessValue? {
+            if case .write(let value) = side { return value }
+            return nil
+        }
+        guard let value = normalized(value) else {
+            switch setting.unsetText {
+            case "On": return true
+            case "Off": return false
+            default: return on == .remove ? true : (off == .remove ? false : nil)
+            }
+        }
+        if let onValue = written(on), value == onValue { return true }
+        if let offValue = written(off), value == offValue { return false }
+        switch value {
+        case .string, .bool, .int: break
+        case .list, .count, .present: return nil
+        }
+        if on == .remove { return true }
+        if off == .remove { return false }
+        return nil
     }
 
     private static func rulesSummary(_ snapshot: HarnessSnapshot) -> AgentRow {
@@ -492,6 +699,214 @@ enum AgentRows {
         return "Set"
     }
 
+    // MARK: Choices
+
+    /// What a change applies to, as the footer of a choice page and the end of a question.
+    static func appliesText(_ applies: HarnessApplies) -> String {
+        switch applies {
+        case .newSessions: "Applies to new sessions."
+        case .live: "Open sessions pick this up at once."
+        case .reload: "Open Codex sessions reload it."
+        case .restart: "Applies after Codex restarts."
+        case .unknown: "Applies to new sessions. Open ones may pick it up."
+        }
+    }
+
+    private static let unlistedModelNote = "Codex didn't list this model's choices."
+
+    /// The Codex model whose choices an effort or speed row lists: the one the named row holds, else the
+    /// session's, else the one `model/list` marks as the default. Nil when the list does not know it.
+    private static func advertisedModel(_ ofModel: String, in snapshot: HarnessSnapshot) -> HarnessModel? {
+        func held(_ id: String) -> String? {
+            if case .string(let value)? = lookup(id, in: snapshot)?.value { return value }
+            return nil
+        }
+        guard let id = held(ofModel) ?? held("codex.model") else { return snapshot.models.first { $0.isDefault } }
+        return snapshot.models.first { $0.id == id }
+    }
+
+    /// The model a row's choices follow, when the row's choices are a model's.
+    private static func followedModel(_ write: HarnessWrite) -> String? {
+        switch write.options {
+        case .efforts(let ofModel), .serviceTiers(let ofModel): ofModel
+        default: nil
+        }
+    }
+
+    private static func choiceKey(_ value: HarnessValue?) -> String? {
+        switch value {
+        case .string(let text)?: text
+        case .int(let number)?: "\(number)"
+        case .bool(let flag)?: "\(flag)"
+        default: nil
+        }
+    }
+
+    /// True when `option` is what the user's own file holds: no value is the unset entry. A token count
+    /// the harness wrote as text still matches the number.
+    private static func isCurrent(_ option: HarnessValue?, _ user: HarnessValue?) -> Bool {
+        guard let option else { return user == nil }
+        guard user != nil else { return false }
+        guard let left = choiceKey(option), let right = choiceKey(user) else { return false }
+        return left == right
+    }
+
+    private static func choiceName(_ setting: HarnessSetting, _ option: HarnessOption) -> String {
+        // A Claude model ID reads as its model's name; an alias already has one.
+        if modelRows.contains(setting.id), case .string(let raw)? = option.value, option.name == raw {
+            return clean(ModelNames.display(raw) ?? raw)
+        }
+        return clean(option.name)
+    }
+
+    /// The page a choice row opens: its choices with a tick on the user's own value, the layers that
+    /// set it and what the change applies to. Nil for a row with no choices to offer. `catalog` finds a
+    /// row by id; tests give it rows the shipped table does not have.
+    static func choicePage(_ id: HarnessRowID, _ harness: AgentHarness, in snapshot: HarnessSnapshot,
+                           catalog: (String) -> HarnessSetting? = { HarnessCatalog.setting($0) }) -> AgentChoicePage? {
+        guard let setting = catalog(id.setting), setting.harness == harness, setting.kind == .choice,
+              let write = setting.write, (id.instance != nil) == setting.path.contains(.each) else { return nil }
+        let reading = lookup(id.setting, id.instance, in: snapshot)
+        // A member row is for a member the user's own file holds: the write never creates one, and a
+        // member that only a project file has would be refused.
+        if id.instance != nil, reading?.inUserFile != true { return nil }
+        let options = HarnessCatalog.options(for: setting, instance: id.instance, in: snapshot)
+        let user = reading?.layers.first { $0.layer == .user }?.value
+        let followed = followedModel(write).flatMap { advertisedModel($0, in: snapshot) }
+        var rows = options.enumerated().map { index, option -> AgentChoiceRow in
+            var note: String?
+            if case .efforts = write.options, case .string(let word)? = option.value,
+               word == followed?.defaultEffort {
+                note = "Default for this model"
+            }
+            return AgentChoiceRow(option: index, name: choiceName(setting, option), note: note,
+                                  ticked: isCurrent(option.value, user))
+        }
+        if let user, !rows.contains(where: \.ticked) {
+            // A value set by hand that the page does not offer: listed after the unset entry, ticked, no target.
+            let byHand = AgentChoiceRow(option: nil, name: valueText(setting, user, in: snapshot),
+                                        note: "Set by hand", ticked: true)
+            rows.insert(byHand, at: options.first?.value == nil && !options.isEmpty ? 1 : 0)
+        }
+        var footer = appliesText(setting.applies)
+        if followedModel(write) != nil, followed == nil { footer += " " + unlistedModelNote }
+        return AgentChoicePage(id: id, title: rowLabel(setting, id.instance), rows: rows,
+                               sources: sources(setting, reading, in: snapshot), footer: footer,
+                               locked: reading?.locked ?? false)
+    }
+
+    /// "WHERE IT COMES FROM": every layer that sets the row, highest first, with the first one the
+    /// harness does not skip in effect. Nothing set anywhere reads as the row's unset state.
+    private static func sources(_ setting: HarnessSetting, _ reading: HarnessReading?,
+                                in snapshot: HarnessSnapshot) -> [AgentSource] {
+        guard let layers = reading?.layers, !layers.isEmpty else {
+            return [AgentSource(layer: "Not set anywhere", value: unsetDescription(setting).text, note: nil)]
+        }
+        let winner = layers.firstIndex { !$0.ignored }
+        return layers.enumerated().map { index, layer in
+            AgentSource(layer: originName(layer.layer, setting.harness),
+                        value: cut(valueText(setting, layer.value, in: snapshot), limit: 40),
+                        note: layer.ignored ? "Ignored" : (index == winner ? "In effect" : nil))
+        }
+    }
+
+    // MARK: Questions
+
+    /// The consequence a change names in its question, before what it applies to. `switchOn` is a
+    /// switch's new state, `current` what the user's file holds now.
+    static func consequence(_ setting: HarnessSetting, to target: HarnessValue?, switchOn: Bool? = nil,
+                            current: HarnessValue? = nil) -> String? {
+        switch setting.id {
+        case "claude.fast":
+            return switchOn == true ? "Uses your limits faster." : nil
+        case "codex.speed":
+            return target == nil ? nil : "Uses your limits faster."
+        case "claude.memory":
+            return switchOn == false ? "Claude stops saving memories between sessions." : nil
+        case "claude.commitTrailer", "claude.prLine":
+            if switchOn == false, case .string(let text)? = current, !text.isEmpty { return "Replaces your custom text." }
+            return nil
+        case "claude.subagentModel":
+            return "Every subagent uses it."
+        case "claude.compactAt", "claude.compactAtModel", "codex.compactAt":
+            if case .int(let tokens)? = target, tokens < 200_000 { return "A low limit compacts often." }
+            return nil
+        case "codex.maxThreads":
+            if case .int(let threads)? = target, threads > 4 { return "More threads use your limits faster." }
+            return nil
+        case "codex.web":
+            return target == .string("live") ? "Codex can read live web pages." : nil
+        case "codex.mcp":
+            return switchOn == true ? "Codex starts this server again." : nil
+        default:
+            return nil
+        }
+    }
+
+    /// The sentence for a change that makes the agent ask less, or one Bellhop cannot rank. Nil for a
+    /// change that is not loosening.
+    static func looseningNote(_ setting: HarnessSetting, from current: HarnessValue?, to target: HarnessValue?,
+                              agent: String) -> String? {
+        guard HarnessCatalog.loosens(setting, from: current, to: target),
+              case .byRank(let ranks, let unset)? = setting.write?.loosens else { return nil }
+        func rank(_ value: HarnessValue?) -> Int? {
+            guard let value else { return unset }
+            guard case .string(let raw) = value else { return nil }
+            return ranks[raw]
+        }
+        if let from = rank(current), let to = rank(target), to > from { return "\(agent) will ask you less." }
+        return "Bellhop can't tell whether \(agent) will ask you less."
+    }
+
+    // MARK: Results
+
+    /// What a write's answer says, in the words of the page. `folder` is the folder the page was
+    /// showing, already shortened.
+    static func resultStatus(_ result: HarnessWriteResult, request: HarnessWriteRequest,
+                             snapshot: HarnessSnapshot?, folder: String?) -> AgentsResultStatus {
+        // The file's name is the harness's own, never a string from the reply.
+        let file = userFileName(request.harness)
+        switch result.status {
+        case "ok":
+            if let version = result.version, version == request.version {
+                return AgentsResultStatus(text: "Already set.", dot: nil)
+            }
+            // A file that did not exist has nothing to back up.
+            let backup = request.version.isEmpty ? "" : " A backup is beside it."
+            return AgentsResultStatus(text: "Saved to \(file).\(backup)", dot: nil)
+        case "overridden":
+            let layer = result.overriddenBy.map { originName($0, request.harness) } ?? "Another layer"
+            let place = folder.map { " in \(clean($0))" } ?? ""
+            var effective = ""
+            if let value = result.effective, let setting = HarnessCatalog.setting(request.id) {
+                let shown = valueText(setting, value, in: snapshot ?? HarnessSnapshot(harness: request.harness))
+                effective = ": \(cut(shown, limit: 40)) stays in effect"
+            }
+            return AgentsResultStatus(text: "Saved, but \(layer) overrides it\(place)\(effective).", dot: .amber)
+        case "conflict":
+            return AgentsResultStatus(
+                text: "\(file) changed while this page was open. Nothing was written. Check the values and try again.",
+                dot: .amber)
+        case "invalid":
+            if request.harness == .codex, result.reason != .staleOption {
+                // Codex's phrases already name Codex and the refusal, so one stands alone.
+                let message = result.message.map { String(clean($0).prefix(160)) } ?? ""
+                return AgentsResultStatus(text: message.isEmpty ? "Codex refused that value." : message, dot: .red)
+            }
+            return AgentsResultStatus(text: "That choice is no longer offered. Nothing was written.", dot: .amber)
+        case "readonly":
+            return AgentsResultStatus(text: "Managed settings lock this. Nothing was written.", dot: .amber)
+        case "unparsable":
+            return AgentsResultStatus(text: "settings.json isn't valid JSON, so Bellhop won't change it.", dot: .red)
+        case "backupFailed":
+            return AgentsResultStatus(text: "Couldn't back up \(file), so nothing was written.", dot: .red)
+        case "refused":
+            return AgentsResultStatus(text: "Bellhop doesn't write that setting.", dot: .red)
+        default:
+            return AgentsResultStatus(text: "Couldn't save to \(file).", dot: .red)
+        }
+    }
+
     // MARK: Failures
 
     static func failureStatus(_ failure: HarnessSettingsStore.Failure, _ harness: AgentHarness) -> AgentsReadStatus {
@@ -508,6 +923,94 @@ enum AgentRows {
         default:
             AgentsReadStatus(text: "Couldn't read these settings.", dot: .red)
         }
+    }
+}
+
+
+// MARK: - Restart text
+
+/// The words of the restart list. Pure: the model turns a row of `SessionRestartModel` into these.
+enum AgentsRestartText {
+    static let header = "RESTART TO APPLY"
+    static let busyHint = "Available when it is idle"
+    static let confirmDetail = "Stops it, then resumes it in a new Terminal window. Anything typed but not sent is lost."
+    static let untitled = "New session"
+    /// Characters of the folder in a row's second line: the rest is cut in the middle.
+    static let folderLimit = 26
+
+    /// "Model", "Model and Effort", "Model, Effort and Context".
+    static func listed(_ labels: [String]) -> String {
+        switch labels.count {
+        case 0: return ""
+        case 1: return labels[0]
+        default: return labels.dropLast().joined(separator: ", ") + " and " + (labels.last ?? "")
+        }
+    }
+
+    static func verdict(_ verdict: Verdict, phase: Phase) -> String {
+        switch verdict {
+        case .ready: return phase == .yourTurn ? "Your turn" : "Idle"
+        case .busy(let reason): return busy(reason)
+        case .unavailable(let reason): return unavailable(reason)
+        }
+    }
+
+    static func busy(_ reason: BusyReason) -> String {
+        switch reason {
+        case .otherRestart: "Another restart is running."
+        case .needsYou: "Waiting for you."
+        case .working: "Working. Restart when it is idle."
+        case .subagents(let count): count == 1 ? "Running 1 subagent." : "Running \(count) subagents."
+        case .background: "Running a background command."
+        case .failedTurn: "Last turn failed."
+        case .justChanged: "Just changed."
+        }
+    }
+
+    static func unavailable(_ reason: UnavailableReason) -> String {
+        switch reason {
+        case .unsupportedAgent: "Restart isn't available for this agent."
+        case .editor: "Runs in VS Code. Restart it there."
+        case .noTerminal: "No terminal. Restart it where it runs."
+        case .unverifiable: "Bellhop can't confirm which process this is."
+        }
+    }
+
+    /// A failed restart's words. A failure that left the session running says nothing was done.
+    static func failure(_ failure: RestartFailure) -> (text: String, dot: AgentsDot) {
+        switch failure {
+        case .didNotExit: ("Asked it to stop, but it is still running. Nothing more was sent.", .amber)
+        case .changed: ("It started working again, so Bellhop left it alone.", .amber)
+        case .unverified: ("Bellhop couldn't confirm the process, so it left it alone.", .amber)
+        case .denied: ("macOS wouldn't let Bellhop stop it.", .amber)
+        case .preflight(let issue): (issue.message + " Nothing was stopped.", .amber)
+        case .resume(let issue): ("Stopped, but Terminal didn't open it. " + issue.message, .red)
+        }
+    }
+
+    /// A Codex session whose thread Bellhop could not prove it holds right now. Codex keeps no marker of
+    /// its thread that Bellhop can read except the rollout it has open, so this is the plain outcome, not
+    /// a fault: nothing was stopped, and Restart can be tried again once the session has run a turn.
+    static let codexUnproven = "Bellhop can't tell which thread this Codex session is on, so it can't restart it safely."
+
+    /// A stop that was not obeyed in time, whose session has left the store since: it did stop.
+    static let stoppedLate = "Asked it to stop, and it has since exited. Open it again from here."
+
+    /// The footer under the list: which settings the sessions predate and what Restart does.
+    static func footer(labels: [String], sessions: Int) -> String {
+        let named = listed(labels)
+        let lead = sessions == 1
+            ? "This session started before \(named) changed, so it may still use the old setting."
+            : "These sessions started before \(named) changed, so they may still use the old setting."
+        return lead + " Restart stops an idle session, then resumes it in a new Terminal window. "
+            + "Anything typed but not sent is lost."
+    }
+
+    /// The quiet line of the choice page.
+    static func notice(_ notice: SessionRestartNotice) -> String {
+        let sessions = notice.count == 1 ? "1 open session may" : "\(notice.count) open sessions may"
+        let them = notice.count == 1 ? "it" : "them"
+        return "\(sessions) still use the old \(listed(notice.labels)). Restart \(them) from the Agents page."
     }
 }
 
@@ -532,25 +1035,41 @@ final class AgentsSettingsModel {
     static let folderLimit = 34
 
     let store: HarnessSettingsStore
+    /// Which open sessions still run on the settings a write changed, and the restart of each. A write's
+    /// result reaches it through `didWrite`; the page only reads it and sends it the owner's clicks.
+    let restart: SessionRestartModel
     private(set) var tab: AgentHarness = .claude
     /// The folder whose project layers are read; nil is "Your defaults". It returns there each time settings open.
     private(set) var folder: String?
+    /// The question that is open: one at a time, and only on a page that can write.
+    private(set) var question: AgentsQuestion?
+    /// The write that is running. While it runs no choice or switch is a target.
+    private(set) var saving: AgentsSaving?
+    /// What the last write said, until the next action or page.
+    private(set) var writeStatus: AgentsResultStatus?
+    /// The choice page that is open: the page `AgentsAction.pick` means.
+    private(set) var openChoice: HarnessRowID?
 
     private let liveFolders: () -> [String]
     private let home: String
     private let fileExists: (String) -> Bool
     private let revealFile: (URL) -> Void
+    private let catalog: (String) -> HarnessSetting?
 
     init(store: HarnessSettingsStore = HarnessSettingsStore(),
          folders: @escaping () -> [String] = { [] },
          home: String = NSHomeDirectory(),
          fileExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
-         reveal: @escaping (URL) -> Void = { _ in }) {
+         reveal: @escaping (URL) -> Void = { _ in },
+         catalog: @escaping (String) -> HarnessSetting? = { HarnessCatalog.setting($0) },
+         restart: SessionRestartModel = SessionRestartModel()) {
         self.store = store
+        self.restart = restart
         liveFolders = folders
         self.home = home
         self.fileExists = fileExists
         revealFile = reveal
+        self.catalog = catalog
     }
 
     // MARK: Reading
@@ -562,13 +1081,24 @@ final class AgentsSettingsModel {
     /// again, forced. That harness's quiet read is skipped, so the page starts one read and not two.
     func settingsDidOpen(pageIsOpen: Bool = false) {
         folder = nil
+        // The island closed on a question or a result: neither is there when it comes back. A restart that
+        // is running, or failed, is not a question: it stays, and a finished one is dropped.
+        question = nil
+        writeStatus = nil
+        restart.cancel()
+        restart.settingsDidOpen()
         for harness in AgentHarness.allCases where !(pageIsOpen && harness == tab) {
             store.refresh(harness, cwd: nil, force: false, models: false)
         }
     }
 
     /// The Agents page opened: read the shown harness, forced, with `model/list`.
-    func pageDidOpen() { refreshPage() }
+    func pageDidOpen() {
+        question = nil
+        writeStatus = nil
+        restart.cancel()
+        refreshPage()
+    }
 
     private func refreshPage() { store.refresh(tab, cwd: folder, force: true, models: true) }
 
@@ -590,7 +1120,19 @@ final class AgentsSettingsModel {
         }
     }
 
-    var groups: [AgentGroup] { snapshot.map { AgentRows.groups(tab, $0) } ?? [] }
+    /// Choices and switches are targets only while nothing is being written and the last read worked.
+    private var canWrite: Bool {
+        guard saving == nil, snapshot != nil else { return false }
+        // While the page reads again its version is the old one: a write now would be a stale one.
+        switch pageState {
+        case .loaded: return true
+        case .loading, .refreshing, .failed, .failedStale: return false
+        }
+    }
+
+    var groups: [AgentGroup] {
+        snapshot.map { AgentRows.groups(tab, $0, writable: canWrite, saving: saving?.row) } ?? []
+    }
 
     var tabTitles: [(harness: AgentHarness, title: String)] {
         AgentHarness.allCases.map { ($0, AgentRows.agentName($0)) }
@@ -637,13 +1179,22 @@ final class AgentsSettingsModel {
         snapshot.flatMap { AgentRows.listPage(id, tab, in: $0) }
     }
 
+    func choicePage(_ id: HarnessRowID) -> AgentChoicePage? {
+        snapshot.flatMap { AgentRows.choicePage(id, tab, in: $0, catalog: catalog) }
+    }
+
+    /// A choice page, if any, else a list: the page the `list` route shows.
     func title(for route: AgentsRoute) -> String {
         switch route {
         case .home: "Agents"
         case .folder: "Folder"
-        case .list(let id): listPage(id)?.title ?? "Agents"
+        case .list(let id): choicePage(id)?.title ?? listPage(id)?.title ?? "Agents"
         }
     }
+
+    /// Whether a choice page's choices are targets: not while a write runs, a read failed or a
+    /// managed layer pins the row.
+    func choicesAreTargets(_ page: AgentChoicePage) -> Bool { canWrite && !page.locked }
 
     // MARK: Root row
 
@@ -676,6 +1227,100 @@ final class AgentsSettingsModel {
         return url
     }
 
+    // MARK: Restart
+
+    /// The sessions of the shown agent that still run on the old settings, or have a restart in view.
+    /// Read from the store on every call: a busy session turns restartable when it goes idle.
+    var restartLines: [AgentsRestartLine] { restart.rows(for: tab).map(restartLine) }
+
+    /// Whether the shown agent lists this session.
+    private func shows(_ id: String) -> Bool { restart.rows(for: tab).contains { $0.id == id } }
+
+    /// Under the list: which settings the sessions predate, and what Restart does.
+    func restartFooter(for lines: [AgentsRestartLine]) -> String {
+        var labels: [String] = []
+        for label in restart.rows(for: tab).flatMap(\.labels) where !labels.contains(label) { labels.append(label) }
+        return AgentsRestartText.footer(labels: labels, sessions: lines.count)
+    }
+
+    /// The choice page's quiet line: how many open sessions may still use the old setting.
+    var restartNotice: String? { restart.notice(for: tab).map(AgentsRestartText.notice) }
+
+    private func restartLine(_ row: SessionRestartRow) -> AgentsRestartLine {
+        let title = AgentRows.clean(row.title ?? AgentsRestartText.untitled)
+        let folder = AgentRows.cut(shortPath(row.cwd), limit: AgentsRestartText.folderLimit)
+        let place = "\(row.harnessLabel) · \(folder)"
+        let spokenPlace = "\(row.harnessLabel) session \(title)"
+        func line(_ state: String, spoken: String, dot: AgentsDot? = nil, quiet: Bool = false,
+                  buttons: [AgentsRestartButton] = [], question: AgentsRestartQuestion? = nil) -> AgentsRestartLine {
+            AgentsRestartLine(id: row.id, title: title, place: place, state: state, dot: dot, quiet: quiet,
+                              buttons: buttons, question: question, spoken: "\(spokenPlace), \(spoken)")
+        }
+        switch row.progress {
+        case .confirming?:
+            let ask = AgentsRestartQuestion(text: "Restart \"\(title)\"?", detail: AgentsRestartText.confirmDetail)
+            return line("", spoken: "asking whether to restart it", question: ask)
+        case .stopping?:
+            return line("Stopping…", spoken: "stopping")
+        case .resuming?:
+            return line("Reopening in Terminal…", spoken: "reopening in Terminal")
+        case .done?:
+            let text = "Restarted. It is open in a new Terminal window."
+            return line(text, spoken: "restarted, open in a new Terminal window", quiet: true)
+        case .failed(.unverified)? where row.harness == .codex:
+            return line(AgentsRestartText.codexUnproven, spoken: "not restarted, " + AgentsRestartText.codexUnproven,
+                        dot: .amber, buttons: failureButtons(row, .unverified))
+        case .failed(.didNotExit)? where !row.isOpen:
+            return line(AgentsRestartText.stoppedLate, spoken: "stopped late, " + AgentsRestartText.stoppedLate,
+                        dot: .amber, buttons: [
+                            AgentsRestartButton(label: "Resume Again", action: .resumeAgain(row.id), hint: nil, primary: true),
+                            AgentsRestartButton(label: "Dismiss", action: .dismissRestart(row.id), hint: nil, primary: false)])
+        case .failed(let failure)?:
+            let words = AgentsRestartText.failure(failure)
+            return line(words.text, spoken: "failed, " + words.text, dot: words.dot,
+                        buttons: failureButtons(row, failure))
+        case nil:
+            let state = AgentsRestartText.verdict(row.verdict, phase: row.phase)
+            return line(state, spoken: row.verdict == .ready ? state.lowercased() : state,
+                        buttons: idleButtons(row))
+        }
+    }
+
+    private func restartButton(_ row: SessionRestartRow) -> AgentsRestartButton {
+        let label = "Restart"
+        if row.verdict == .ready {
+            return AgentsRestartButton(label: label, action: .restart(row.id), hint: nil, primary: false)
+        }
+        return AgentsRestartButton(label: label, action: nil, hint: AgentsRestartText.busyHint, primary: false)
+    }
+
+    /// A session that has not been restarted: Restart when it is idle, the same button drawn dim when it
+    /// is busy, and nothing when Bellhop cannot restart it.
+    private func idleButtons(_ row: SessionRestartRow) -> [AgentsRestartButton] {
+        if case .unavailable = row.verdict { return [] }
+        return [restartButton(row)]
+    }
+
+    /// A failure can be tried again when the session is still there to be stopped, and dismissed when
+    /// there is nothing to try. A failed resume has no session to stop: it resumes again or goes away.
+    private func failureButtons(_ row: SessionRestartRow, _ failure: RestartFailure) -> [AgentsRestartButton] {
+        let dismiss = AgentsRestartButton(label: "Dismiss", action: .dismissRestart(row.id), hint: nil, primary: false)
+        switch failure {
+        case .resume:
+            return [AgentsRestartButton(label: "Resume Again", action: .resumeAgain(row.id), hint: nil, primary: true),
+                    dismiss]
+        case .didNotExit, .changed, .preflight:
+            if case .unavailable = row.verdict { return [dismiss] }
+            return [restartButton(row)]
+        case .unverified where row.harness == .codex:
+            // The proof can arrive (the session runs a turn and holds its rollout open), so Restart stays.
+            if case .unavailable = row.verdict { return [dismiss] }
+            return [restartButton(row)]
+        case .unverified, .denied:
+            return [dismiss]
+        }
+    }
+
     // MARK: Keys
 
     /// Every row of the page in order, on screen or not, for Down and Up: on `home`, the Folder row,
@@ -687,8 +1332,9 @@ final class AgentsSettingsModel {
                 + (revealTitle == nil ? [] : [.reveal(tab)])
         case .folder:
             return folderRows.map { .pickFolder($0.path) }
-        case .list:
-            return []
+        case .list(let id):
+            guard let page = choicePage(id), choicesAreTargets(page) else { return [] }
+            return page.rows.compactMap(\.option).map { .pick($0) }
         }
     }
 
@@ -698,8 +1344,52 @@ final class AgentsSettingsModel {
     @discardableResult
     func perform(_ action: AgentsAction) -> AgentsRoute? {
         switch action {
+        case .confirm:
+            confirmQuestion()
+            return nil
+        case .cancel:
+            question = nil
+            return nil
+        case .pick(let index):
+            ask(optionAt: index)
+            return nil
+        case .toggle(let id):
+            restart.cancel()
+            askToggle(id)
+            return nil
+        case .restart(let id):
+            // The write's result stays: it says which setting the list is about.
+            guard shows(id) else { return nil }
+            question = nil
+            restart.restart(id)
+            return nil
+        case .confirmRestart:
+            guard restart.confirmingID.map(shows) == true else { return nil }
+            restart.confirm()
+            return nil
+        case .cancelRestart:
+            restart.cancel()
+            return nil
+        case .resumeAgain(let id):
+            guard shows(id) else { return nil }
+            restart.resumeAgain(id)
+            return nil
+        case .dismissRestart(let id):
+            guard shows(id) else { return nil }
+            restart.dismiss(id)
+            return nil
+        case .tab(let harness) where harness == tab:
+            return nil
+        default:
+            break
+        }
+        // Every other step closes the question and clears the last result. A running write finishes, and
+        // so does a restart: only its open question closes, and its outcome is still there on return.
+        question = nil
+        writeStatus = nil
+        restart.cancel()
+        switch action {
         case .tab(let harness):
-            guard harness != tab else { return nil }
             tab = harness
             refreshPage()
             return nil
@@ -711,6 +1401,10 @@ final class AgentsSettingsModel {
             refreshPage()
             return .home
         case .open(let id):
+            if choicePage(id) != nil {
+                openChoice = id
+                return .list(id)
+            }
             return listPage(id) == nil ? nil : .list(id)
         case .retry:
             refreshPage()
@@ -718,15 +1412,174 @@ final class AgentsSettingsModel {
         case .reveal(let harness):
             if let url = revealTarget(harness) { revealFile(url) }
             return nil
+        case .confirm, .cancel, .pick, .toggle,
+             .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart:
+            return nil
         }
     }
 
-    /// Back goes to the page that opened this one; nil from `home` leaves for the settings root.
+    /// Back goes to the page that opened this one; nil from `home` leaves for the settings root. It
+    /// closes the question and clears the result, and a write or a restart that is running still finishes.
     func back(from route: AgentsRoute) -> AgentsRoute? {
+        question = nil
+        writeStatus = nil
+        restart.cancel()
         switch route {
-        case .home: nil
-        case .folder, .list: .home
+        case .home:
+            return nil
+        case .folder:
+            return .home
+        case .list:
+            openChoice = nil
+            return .home
         }
+    }
+
+    // MARK: Changes
+
+    /// Whether `action` is valid on `page`: the one place that says which actions each Agents page draws a
+    /// target for. A choice's actions belong to the choice page that is open.
+    func accepts(_ action: AgentsAction, on page: AgentsRoute) -> Bool {
+        switch (page, action) {
+        case (.home, .tab), (.home, .openFolder), (.home, .open), (.home, .retry), (.home, .reveal),
+             (.home, .toggle), (.home, .confirm), (.home, .cancel),
+             (.home, .restart), (.home, .confirmRestart), (.home, .cancelRestart), (.home, .resumeAgain),
+             (.home, .dismissRestart):
+            return true
+        case (.folder, .pickFolder):
+            return true
+        case (.list(let id), .pick), (.list(let id), .confirm), (.list(let id), .cancel):
+            return id == openChoice
+        default:
+            return false
+        }
+    }
+
+    /// A choice was picked: when it is not what the user's file holds, the question opens under it. A
+    /// pick on the current value, on one already asked, or on a page that cannot write does nothing.
+    private func ask(optionAt index: Int) {
+        guard canWrite, let id = openChoice, let snapshot, let page = choicePage(id), !page.locked,
+              let setting = catalog(id.setting) else { return }
+        let options = HarnessCatalog.options(for: setting, instance: id.instance, in: snapshot)
+        guard options.indices.contains(index), let row = page.rows.first(where: { $0.option == index }),
+              !row.ticked else { return }
+        if question?.row == id, question?.option == index { return }
+        let option = options[index]
+        let current = AgentRows.lookup(id.setting, id.instance, in: snapshot)?.layers
+            .first { $0.layer == .user }?.value
+        let agent = AgentRows.agentName(tab)
+        let note = AgentRows.looseningNote(setting, from: current, to: option.value, agent: agent)
+            ?? AgentRows.consequence(setting, to: option.value, current: current)
+        question = AgentsQuestion(
+            row: id, option: index,
+            text: "Set \(page.title) to \(AgentRows.cut(row.name)) for \(agent)?",
+            detail: ([note, AgentRows.appliesText(setting.applies)].compactMap { $0 }).joined(separator: " "),
+            confirm: "Set",
+            request: HarnessWriteRequest(harness: tab, id: setting.id, instance: id.instance,
+                                         op: option.value == nil ? "unset" : "set", value: option.value,
+                                         version: snapshot.version, cwd: folder),
+            pointerOnly: HarnessCatalog.loosens(setting, from: current, to: option.value))
+    }
+
+    /// A switch was clicked: the question opens under its row, and the switch stays where it is until the
+    /// write succeeds. A second click on the switch that is asking closes the question.
+    private func askToggle(_ id: HarnessRowID) {
+        guard canWrite, let snapshot, let setting = catalog(id.setting), setting.harness == tab,
+              setting.kind == .toggle, case .onOff(let onSide, let offSide)? = setting.write?.options,
+              (id.instance != nil) == setting.path.contains(.each) else { return }
+        if question?.row == id {
+            question = nil
+            return
+        }
+        let reading = AgentRows.lookup(id.setting, id.instance, in: snapshot)
+        // A member row is for a member the user's own file holds: the write never creates one, and a
+        // member that only a project file has would be refused.
+        if id.instance != nil, reading?.inUserFile != true { return }
+        guard reading?.locked != true, let isOn = AgentRows.switchState(setting, reading?.value) else { return }
+        let turnOn = !isOn
+        let operation: (op: String, value: HarnessValue?)
+        switch turnOn ? onSide : offSide {
+        case .write(let value): operation = ("set", value)
+        case .remove: operation = ("unset", nil)
+        case .notOffered: return
+        }
+        let current = reading?.layers.first { $0.layer == .user }?.value
+        let agent = AgentRows.agentName(tab)
+        let label = AgentRows.rowLabel(setting, id.instance)
+        let note = AgentRows.consequence(setting, to: operation.value, switchOn: turnOn, current: current)
+        question = AgentsQuestion(
+            row: id, option: nil,
+            text: "Turn \(turnOn ? "on" : "off") \(label) for \(agent)?",
+            detail: ([note, AgentRows.appliesText(setting.applies)].compactMap { $0 }).joined(separator: " "),
+            confirm: turnOn ? "Turn On" : "Turn Off",
+            request: HarnessWriteRequest(harness: tab, id: setting.id, instance: id.instance, op: operation.op,
+                                         value: operation.value, version: snapshot.version, cwd: folder),
+            pointerOnly: HarnessCatalog.loosens(setting, from: current, to: operation.value))
+    }
+
+    private func confirmQuestion() {
+        guard let asked = question, canWrite else { return }
+        question = nil
+        writeStatus = nil
+        saving = AgentsSaving(row: asked.row, option: asked.option)
+        store.write(asked.request) { [weak self] result in self?.finish(asked.request, result) }
+    }
+
+    /// The page reads again after every result: it never edits its own snapshot.
+    private func finish(_ request: HarnessWriteRequest, _ result: HarnessWriteResult) {
+        saving = nil
+        restart.didWrite(request, result)
+        writeStatus = AgentRows.resultStatus(
+            result, request: request, snapshot: store.snapshot(request.harness, cwd: request.cwd),
+            folder: request.cwd.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
+        refreshPage()
+        if request.harness != tab { store.refresh(request.harness, cwd: request.cwd, force: true, models: true) }
+    }
+
+    // MARK: Keys and the question
+
+    /// What Return, Space and a click's key twin do on a highlighted row: confirm the question that row
+    /// asks, unless the change loosens what the agent asks (then only a click on the button writes it),
+    /// else the row's own action.
+    func keyActivation(of action: AgentsAction) -> AgentsAction {
+        switch action {
+        case .restart, .confirmRestart, .cancelRestart, .resumeAgain, .dismissRestart:
+            // Stopping a process is a click's or an accessibility press's alone: a key is the shown tab
+            // again, a step that changes nothing.
+            return .tab(tab)
+        default:
+            break
+        }
+        guard let question else { return action }
+        if question.pointerOnly {
+            // A key does nothing on a loosening question. The row's own action would close a switch's
+            // question (and a second key reopen it), so a key on the asking switch is the shown tab again,
+            // a step that changes nothing.
+            if case .toggle(let id) = action, question.option == nil, question.row == id { return .tab(tab) }
+            return action
+        }
+        switch action {
+        case .pick(let index) where question.option == index && question.row == openChoice: return .confirm
+        case .toggle(let id) where question.option == nil && question.row == id: return .confirm
+        default: return action
+        }
+    }
+
+    /// The keyboard highlight moved to `action`: a question under another row closes.
+    func highlightMoved(to action: AgentsAction) {
+        restart.cancel()
+        guard let question else { return }
+        let asked = question.option.map(AgentsAction.pick) ?? .toggle(question.row)
+        if action != asked { self.question = nil }
+    }
+
+    /// Esc and Left close an open question before they go back. True when one was closed.
+    func closeQuestion() -> Bool {
+        let restarting = restart.confirmingID != nil
+        guard question != nil || restarting else { return false }
+        question = nil
+        restart.cancel()
+        return true
     }
 }
 
@@ -742,6 +1595,21 @@ enum AgentsDemoState: String, CaseIterable {
     case loading = "agents-loading", failed = "agents-failed", failedStale = "agents-failed-stale"
     case invalid = "agents-invalid", noCodex = "agents-no-codex", end = "agents-end"
     case folder = "agents-folder", list = "agents-list"
+    // Choice pages, the question a change asks, and what a write said.
+    case choice = "agents-choice", choiceConfirm = "agents-choice-confirm", choiceSaving = "agents-choice-saving"
+    case choiceSaved = "agents-choice-saved", choiceOverridden = "agents-choice-overridden"
+    case choiceConflict = "agents-choice-conflict", choiceRefused = "agents-choice-refused"
+    case choiceReadonly = "agents-choice-readonly", choiceModels = "agents-choice-models"
+    case choiceCompact = "agents-choice-compact", choiceUnknownModel = "agents-choice-unknown-model"
+    case toggleConfirm = "agents-toggle-confirm"
+    /// A question only a click can confirm: Web search to Live.
+    case choiceLoosen = "agents-choice-loosen"
+    // The restart list after a write, in each state, and the choice page that points to it.
+    case restart = "agents-restart", restartCodex = "agents-restart-codex"
+    case restartConfirm = "agents-restart-confirm", restartStopping = "agents-restart-stopping"
+    case restartDone = "agents-restart-done", restartFailedStop = "agents-restart-failed-stop"
+    case restartFailedResume = "agents-restart-failed-resume", restartLong = "agents-restart-long"
+    case choiceSavedStale = "agents-choice-saved-stale"
 
     var fileName: String { "settings-\(rawValue)" }
 
@@ -751,12 +1619,34 @@ enum AgentsDemoState: String, CaseIterable {
         case .rootWarning: nil
         case .folder: .folder
         case .list: .list(HarnessRowID("claude.plugins"))
+        case .choice, .choiceConfirm, .choiceSaving, .choiceSaved, .choiceOverridden, .choiceConflict,
+             .choiceSavedStale:
+            .list(HarnessRowID("claude.model"))
+        case .choiceRefused, .choiceModels: .list(HarnessRowID("codex.model"))
+        case .choiceReadonly, .choiceLoosen: .list(HarnessRowID("codex.web"))
+        case .choiceCompact: .list(HarnessRowID("codex.compactAt"))
+        case .choiceUnknownModel: .list(HarnessRowID("codex.effort"))
         default: .home
         }
     }
 
     /// The list is scrolled to its end.
-    var scrollsToEnd: Bool { self == .end }
+    var scrollsToEnd: Bool { self == .end || self == .choiceModels }
+
+    /// The restart list's demo sessions this shot shows, nil for a shot with none.
+    var restartDemo: SessionRestartModel.Demo? {
+        switch self {
+        case .restart, .choiceSavedStale: .overview
+        case .restartCodex: .codex
+        case .restartConfirm: .confirming
+        case .restartStopping: .stopping
+        case .restartDone: .done
+        case .restartFailedStop: .failedStop
+        case .restartFailedResume: .failedResume
+        case .restartLong: .long
+        default: nil
+        }
+    }
 }
 
 extension AgentsSettingsModel {
@@ -790,6 +1680,26 @@ extension AgentsSettingsModel {
             loads[.claude] = .failed(.unparsable)
             tab = .claude
         case .noCodex: loads[.codex] = .failed(.noProgram)
+        case .choice, .choiceConfirm, .choiceSaving, .choiceConflict: tab = .claude
+        case .choiceSaved, .choiceSavedStale:
+            loads[.claude] = .loaded(AgentsDemoData.claude(model: "opus"))
+            tab = .claude
+        case .restart, .restartConfirm, .restartStopping, .restartDone, .restartFailedStop, .restartFailedResume,
+             .restartLong:
+            loads[.claude] = .loaded(AgentsDemoData.claude(model: "opus"))
+            tab = .claude
+        case .restartCodex:
+            loads[.codex] = .loaded(AgentsDemoData.codex(model: "gpt-6.2-astra"))
+        case .choiceOverridden:
+            loads[.claude] = .loaded(AgentsDemoData.claudeProject())
+            folder = AgentsDemoData.folders[1]
+            tab = .claude
+        case .choiceRefused, .choiceLoosen: break
+        case .choiceReadonly: loads[.codex] = .loaded(AgentsDemoData.codex(webManaged: true))
+        case .choiceModels: loads[.codex] = .loaded(AgentsDemoData.codexManyModels())
+        case .choiceCompact: loads[.codex] = .loaded(AgentsDemoData.codex(compactAt: 350_000))
+        case .choiceUnknownModel: loads[.codex] = .loaded(AgentsDemoData.codex(model: "gpt-6.2-unlisted"))
+        case .toggleConfirm: loads[.codex] = .loaded(AgentsDemoData.codexMCP())
         case .folder:
             folder = AgentsDemoData.folders[1]
             tab = .claude
@@ -800,10 +1710,62 @@ extension AgentsSettingsModel {
         // `.loading` and `.failed` hold nothing cached: only a loaded harness, or `kept`, has a last snapshot.
         let store = HarnessSettingsStore(demo: loads, kept: kept)
         let model = AgentsSettingsModel(store: store, folders: { AgentsDemoData.folders },
-                                        home: AgentsDemoData.home)
+                                        home: AgentsDemoData.home,
+                                        restart: state.restartDemo.map(SessionRestartModel.demo) ?? SessionRestartModel())
         model.tab = tab
         model.folder = folder
+        model.applyDemoWrite(state)
         return model
+    }
+
+    /// The question or the result a shot shows, made by the same paths a click takes. A write is never
+    /// sent: a demo store has no runner.
+    private func applyDemoWrite(_ state: AgentsDemoState) {
+        func pick(_ id: HarnessRowID, _ value: HarnessValue?) -> Int? {
+            guard let snapshot, let setting = HarnessCatalog.setting(id.setting) else { return nil }
+            return HarnessCatalog.options(for: setting, instance: id.instance, in: snapshot)
+                .firstIndex { $0.value == value }
+        }
+        func result(_ result: HarnessWriteResult, _ id: String, value: HarnessValue?) -> AgentsResultStatus {
+            let request = HarnessWriteRequest(harness: tab, id: id, op: "set", value: value, version: "sha256:demo",
+                                              cwd: folder)
+            return AgentRows.resultStatus(result, request: request, snapshot: snapshot,
+                                          folder: folder.map { AgentRows.cut(shortPath($0), limit: Self.folderLimit) })
+        }
+        // The restart shots follow a saved Model: the result line is what the list is about.
+        if state.restartDemo != nil, state.route == .home {
+            let id = "\(tab.rawValue).model"
+            writeStatus = result(HarnessWriteResult(status: "ok", version: "sha256:next"), id, value: .string("opus"))
+        }
+        guard case .list(let id)? = state.route else {
+            if state == .toggleConfirm { perform(.toggle(HarnessRowID("codex.mcp", "linear"))) }
+            return
+        }
+        perform(.open(id))
+        let opus = HarnessValue.string("opus")
+        switch state {
+        case .choiceConfirm:
+            perform(.pick(pick(id, opus) ?? 0))
+        case .choiceLoosen:
+            perform(.pick(pick(id, .string("live")) ?? 0))
+        case .choiceSaving:
+            saving = AgentsSaving(row: id, option: pick(id, opus))
+        case .choiceSaved, .choiceSavedStale:
+            writeStatus = result(HarnessWriteResult(status: "ok", version: "sha256:next"), "claude.model", value: opus)
+        case .choiceOverridden:
+            writeStatus = result(HarnessWriteResult(status: "overridden", overriddenBy: .project,
+                                                    effective: .string("sonnet")), "claude.model", value: opus)
+        case .choiceConflict:
+            writeStatus = result(HarnessWriteResult(status: "conflict"), "claude.model", value: opus)
+        case .choiceRefused:
+            // One of the fixed phrases `bellhop-hook` sends for a value Codex refused; it never relays Codex's text.
+            writeStatus = result(HarnessWriteResult(status: "invalid", message: HarnessContract.codexValueRefused),
+                                 "codex.model", value: .string("gpt-6.2-astra"))
+        case .choiceReadonly:
+            writeStatus = result(HarnessWriteResult(status: "readonly"), "codex.web", value: .string("live"))
+        default:
+            break
+        }
     }
 }
 
@@ -822,7 +1784,8 @@ private enum AgentsDemoData {
     static func reading(_ id: String, _ value: HarnessValue, instance: String? = nil, origin: HarnessLayer = .user,
                         layers: [HarnessLayerValue]? = nil, locked: Bool = false) -> HarnessReading {
         HarnessReading(id: id, instance: instance, value: value, origin: origin,
-                       layers: layers ?? [HarnessLayerValue(layer: origin, value: value)], locked: locked)
+                       layers: layers ?? [HarnessLayerValue(layer: origin, value: value)], locked: locked,
+                       inUserFile: instance == nil ? nil : true)
     }
 
     static func rules(_ count: Int, _ tool: String) -> HarnessValue {
@@ -833,7 +1796,7 @@ private enum AgentsDemoData {
         reading(id, .list(states.map { ($0.1 ? "on:" : "off:") + $0.0 }))
     }
 
-    static func claude() -> HarnessSnapshot {
+    static func claude(model: String = "fable") -> HarnessSnapshot {
         let plugins: [(String, Bool)] = [
             ("commit-commands", true), ("code-review", true), ("frontend-design", false), ("pr-review-toolkit", true),
             ("security-guidance", true), ("feature-dev", false), ("hookify", true), ("explanatory-output-style", false),
@@ -843,7 +1806,7 @@ private enum AgentsDemoData {
             harness: .claude, version: "sha256:demo",
             files: [HarnessFile(layer: .user, path: "\(home)/.claude/settings.json", state: "ok")],
             readings: [
-                reading("claude.model", .string("fable")),
+                reading("claude.model", .string(model)),
                 reading("claude.effort", .string("high"), instance: "claude-fable-5-2"),
                 reading("claude.effort", .string("xhigh"), instance: "claude-opus-5-5"),
                 reading("claude.mode", .string("acceptEdits")),
@@ -859,12 +1822,26 @@ private enum AgentsDemoData {
             blind: ["managed", "shellEnvironment", "settingsFlag"])
     }
 
+    /// A project file whose model wins over the user's own.
+    static func claudeProject() -> HarnessSnapshot {
+        var snapshot = claude(model: "opus")
+        snapshot.cwd = folders[1]
+        snapshot.files.insert(HarnessFile(layer: .project, path: "\(folders[1])/.claude/settings.json", state: "ok"),
+                              at: 0)
+        snapshot.readings[0] = reading(
+            "claude.model", .string("sonnet"), origin: .project,
+            layers: [HarnessLayerValue(layer: .project, value: .string("sonnet")),
+                     HarnessLayerValue(layer: .user, value: .string("opus"))])
+        return snapshot
+    }
+
     static func codex(approval: String = "on-request", sandbox: String = "workspace-write",
-                      webManaged: Bool = false) -> HarnessSnapshot {
+                      webManaged: Bool = false, model: String = "gpt-6.2-sol",
+                      compactAt: Int = 200_000) -> HarnessSnapshot {
         var readings = [
-            reading("codex.model", .string("gpt-6.2-sol")),
+            reading("codex.model", .string(model)),
             reading("codex.effort", .string("high")),
-            reading("codex.compactAt", .int(200_000)),
+            reading("codex.compactAt", .int(compactAt)),
             reading("codex.approval", .string(approval)),
             reading("codex.sandbox", .string(sandbox)),
             reading("codex.reviewer", .string("user")),
@@ -895,6 +1872,27 @@ private enum AgentsDemoData {
         snapshot.cwd = folders[0]
         snapshot.readings[0] = reading("codex.model", .string(longModel))
         snapshot.readings.append(reading("codex.profile", .string(longProfile)))
+        return snapshot
+    }
+
+    /// An MCP server that is on, for the switch that asks before it turns it off.
+    static func codexMCP() -> HarnessSnapshot {
+        var snapshot = codex()
+        snapshot.readings.append(reading("codex.mcp", .bool(true), instance: "linear"))
+        return snapshot
+    }
+
+    /// Eighteen models with long names, so a choice page scrolls and its names are cut.
+    static func codexManyModels() -> HarnessSnapshot {
+        var snapshot = codex()
+        let names = ["Sol", "Astra", "Nova", "Lumen", "Vega", "Orion"]
+        snapshot.models = (1...18).map { number in
+            let name = "GPT-6.\(number % 5 + 1)-\(names[number % names.count])"
+                + (number % 3 == 0 ? "-Experimental-Reasoning-Preview-\(number)" : "")
+            return HarnessModel(id: "gpt-6-\(number)", name: name, efforts: ["low", "medium", "high"],
+                                defaultEffort: "medium", isDefault: number == 1)
+        }
+        snapshot.readings[0] = reading("codex.model", .string("gpt-6-4"))
         return snapshot
     }
 

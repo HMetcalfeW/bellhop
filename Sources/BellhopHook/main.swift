@@ -1,9 +1,10 @@
-// bellhop-hook — the tiny binary Claude Code runs for every hook event.
+// bellhop-hook — the tiny binary Claude Code, Codex and Antigravity run for every hook event.
 //
 // It reads the hook's JSON from stdin, adds what Bellhop needs to find the
 // session again (the agent's pid, its tty, and which terminal it lives in),
-// and hands it to the Bellhop app over a Unix socket. It never prints to
-// stdout and always exits 0, so it can't change what Claude does.
+// and hands it to the Bellhop app over a Unix socket. It always exits 0, so
+// it can't change what the agent does. It prints nothing, except the reply
+// Antigravity expects on stdout (`HookDialect.reply`, which never decides anything).
 
 import BellhopSupport
 import Darwin
@@ -16,28 +17,42 @@ let spoolDir = supportDir.appendingPathComponent("sessions", isDirectory: true)
 // MARK: - Subcommands
 
 let args = CommandLine.arguments
-var agentName = "claude"
+var hookAgent = AgentID.claude
 if args.count > 1 {
     switch args[1] {
-    case "codex": agentName = "codex"  // hook mode, for Codex's hooks
+    case "codex": hookAgent = .codex  // hook mode, for Codex's hooks
+    case "agy": hookAgent = .agy  // hook mode, for Antigravity's hooks
     case "launch": exit(TaskCommand.run(args.dropFirst(2)))
     case "statusline": exit(ClaudeStatusLine.capture())
     case "statusline-status": exit(ClaudeStatusLine.status().rawValue)
     case "statusline-install": exit(ClaudeStatusLine.configure(install: true))
     case "statusline-uninstall": exit(ClaudeStatusLine.configure(install: false))
+    case "agy-statusline": exit(AgyStatusLine.capture())
+    case "agy-statusline-status": exit(AgyStatusLine.status().rawValue)
+    case "agy-statusline-install": exit(AgyStatusLine.configure(install: true))
+    case "agy-statusline-uninstall": exit(AgyStatusLine.configure(install: false))
     case "codex-install": exit(CodexInstaller.install())
     case "codex-uninstall": exit(CodexInstaller.uninstall())
     case "codex-status": exit(CodexInstaller.status())
     case "codex-models": exit(CodexModels.run())
+    case "agy-install": exit(AgyInstaller.install())
+    case "agy-uninstall": exit(AgyInstaller.uninstall())
+    case "agy-status": exit(AgyInstaller.status())
     case "harness-config": exit(HarnessConfig.run(args.dropFirst(2)))
     case "install": exit(Installer.run(install: true))
     case "uninstall": exit(Installer.run(install: false))
     case "uninstall-all": exit(Installer.uninstallAll())
     case "status": exit(Installer.status())
-    case "await": Await.run(agent: "claude")
-    case "codex-await": Await.run(agent: "codex")
+    case "await": Await.run(agent: .claude)
+    case "codex-await": Await.run(agent: .codex)
     case "approve-install": exit(Installer.approve(install: true, agent: args.count > 2 ? args[2] : ""))
     case "approve-uninstall": exit(Installer.approve(install: false, agent: args.count > 2 ? args[2] : ""))
+    #if DEBUG
+    case "--probe-isolated-test-overrides":
+        print("BELLHOP_DEBUG_TEST_OVERRIDES=1")
+        fflush(stdout)
+        exit(0)
+    #endif
     case "help", "--help", "-h":
         print("""
         bellhop-hook: forwards Claude Code hook events to Bellhop.
@@ -47,9 +62,9 @@ if args.count > 1 {
           bellhop-hook status           say whether they're installed (exit 0 when all are). Entries
                                         in 0.1.0's bare form count as installed and add a line
                                         "Bellhop hooks: outdated ..."; install updates them
-          bellhop-hook uninstall-all    remove everything Bellhop added to Claude Code and Codex:
-                                        the hooks, Codex's trust of them, and Bellhop's usage
-                                        status line; your own hooks and settings stay
+          bellhop-hook uninstall-all    remove everything Bellhop added to Claude Code, Codex and
+                                        Antigravity: the hooks, Codex's trust of them, and Bellhop's
+                                        usage status line; your own hooks and settings stay
 
           bellhop-hook statusline-install    enable Bellhop usage when no other status line is set
           bellhop-hook statusline-uninstall  remove the status line Bellhop installed
@@ -64,15 +79,33 @@ if args.count > 1 {
           bellhop-hook codex-models     print the models Codex offers as one JSON line: the account's
                                         list from `codex app-server`, else the catalog built into
                                         Codex. Exit 4 and nothing on stdout when neither answers
+          bellhop-hook agy-install      add Bellhop's named hook "bellhop" to ~/.gemini/config/hooks.json.
+                                        Exit 5 hooks.json could not be read, parsed or changed, 6 the name
+                                        "bellhop" is somebody else's
+          bellhop-hook agy-uninstall    remove it (only when it is Bellhop's); the file goes too when
+                                        nothing else was in it
+          bellhop-hook agy-status       exit 0 installed, 1 not installed, 2 installed but different
+                                        (needs repair), 5 hooks.json unreadable
+          bellhop-hook agy-statusline-install    enable Bellhop usage in Antigravity when no other status
+                                        line is set (~/.gemini/antigravity-cli/settings.json)
+          bellhop-hook agy-statusline-uninstall  remove the status line Bellhop installed
+          bellhop-hook agy-statusline-status     exit 0 installed, 1 not installed, 2 another status line
+                                        is set, 3 settings.json unreadable or not JSON
           bellhop-hook harness-config read <claude|codex> [--cwd <folder>] [--models]
                                         print one JSON snapshot of the settings the Agents page shows:
                                         Claude's settings files, or Codex's config through its app-server
                                         (--models adds Codex's model list). Only the catalog's keys are
                                         printed. Exit 2 bad arguments, 3 settings.json is not JSON, 4 no
                                         Codex, 5 Codex gave no usable answer, 6 settings.json unreadable
+          bellhop-hook harness-config write '<request>'
+                                        apply one guarded settings change (a JSON request, the
+                                        snapshot's version echoed back) and print one JSON result.
+                                        Claude's settings.json is edited as text after a backup;
+                                        Codex's config goes through its app-server. Exit 0 written,
+                                        1 refused or failed (the result says which), 2 bad arguments
 
         With no arguments it reads one hook event on stdin, the way Claude Code calls it.
-        With the argument `codex` it does the same for Codex.
+        With the argument `codex` it does the same for Codex, with `agy` for Antigravity.
         """)
         exit(0)
     default:
@@ -88,25 +121,15 @@ signal(SIGPIPE, SIG_IGN)
 alarm(3)
 
 let input = FileHandle.standardInput.readDataToEndOfFile()
-guard var payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] else { exit(0) }
+guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] else { exit(0) }
+guard let dialect = HookDialect.of(hookAgent) else { exit(0) }
 
-func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
-
-func trim(_ v: Any, depth: Int = 0) -> Any {
-    switch v {
-    case let s as String: return clip(s, 1500)
-    case let d as [String: Any]: return depth > 4 ? "…" : d.mapValues { trim($0, depth: depth + 1) }
-    case let a as [Any]: return Array(a.prefix(20)).map { trim($0, depth: depth + 1) }
-    default: return v
-    }
+// Antigravity parses the hook's stdout, so its reply goes out before anything can drop the event.
+if let reply = dialect.reply(to: payload) {
+    print(reply)
+    fflush(stdout)
 }
-
-// Tool output can be megabytes; Bellhop doesn't need it.
-payload.removeValue(forKey: "tool_response")
-if let ti = payload["tool_input"] { payload["tool_input"] = trim(ti) }
-for key in ["last_assistant_message", "prompt", "message", "error"] {
-    if let s = payload[key] as? String { payload[key] = clip(s, 4000) }
-}
+guard let event = dialect.event(from: payload) else { exit(0) }
 
 // MARK: Which process and terminal is this?
 
@@ -138,30 +161,33 @@ for k in envKeys { if let v = processEnv[k], !v.isEmpty { env[k] = v } }
 
 var envelope: [String: Any] = [
     "v": 1,
-    "agent": agentName,
+    "agent": hookAgent.rawValue,
     "pid": Int(agentPid),
     "tty": tty,
     "ts": Date().timeIntervalSince1970,
     "env": env,
-    "event": payload,
+    "event": event,
 ]
 if let agentStarted { envelope["pid_started"] = agentStarted }
 if processEnv["BELLHOP_DEMO"] == "1" { envelope["synthetic"] = true }
+// Set only on the agents Bellhop's own classifier command starts: those sessions are not the user's.
+if processEnv["BELLHOP_CLASSIFIER"] == "1" { envelope["classifier"] = true }
 guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { exit(0) }
 
 // MARK: Spool (so Bellhop knows about sessions that started while it was closed)
 
 // Codex's hosted workers can share the root's session ID. Save child events separately.
-if agentName == "codex" {
+if hookAgent == .codex {
     try? CodexSpool.save(envelope, in: spoolDir, home: CodexInstaller.codexHome)
-} else if let sessionID = payload["session_id"] as? String, !sessionID.isEmpty,
-          sessionID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) {
-    let file = spoolDir.appendingPathComponent("\(sessionID).json")
-    if payload["hook_event_name"] as? String == "SessionEnd" {
-        try? FileManager.default.removeItem(at: file)
-    } else {
+} else {
+    switch HookDialect.spool(for: event) {
+    case .write(let name):
         try? FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
+        try? data.write(to: spoolDir.appendingPathComponent(name), options: .atomic)
+    case .remove(let name):
+        try? FileManager.default.removeItem(at: spoolDir.appendingPathComponent(name))
+    case .skip:
+        break
     }
 }
 

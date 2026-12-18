@@ -8,15 +8,16 @@ same PR (see [Dependency policy](#6-dependency-policy)). For how to build, test 
 ## 1. Overview
 
 Bellhop is a macOS app with no Dock icon and no window. It lives in the notch (a pill on a Mac
-without one) and shows what Claude Code and Codex sessions are doing. The agents are not polled.
+without one) and shows what Claude Code, Codex and Antigravity CLI sessions are doing. The agents are not polled.
 Each agent runs a small helper, `bellhop-hook`, on every hook event. The helper adds the agent's
 process id, tty and terminal, writes a spool file, and sends one JSON envelope over a Unix socket to
 the app. The app folds envelopes into a `SessionStore`, the island UI renders the store, and a click
 jumps to the session's terminal.
 
 ```
- Claude Code / Codex
-        | run hook commands from ~/.claude/settings.json or $CODEX_HOME/hooks.json
+ Claude Code / Codex / Antigravity CLI
+        | run hook commands from ~/.claude/settings.json, $CODEX_HOME/hooks.json
+        | or ~/.gemini/config/hooks.json
         v
    bellhop-hook  (Sources/BellhopHook)
         |-- spool file: ~/Library/Application Support/Bellhop/sessions/<id>.json
@@ -32,6 +33,7 @@ jumps to the session's terminal.
         |       |
         |       +--> ntfy server (HTTPS) <--> phone page (docs/remote), end-to-end encrypted
         |
+   bellhop-hook agy-install / agy-status  (edits ~/.gemini/config/hooks.json only)
    bellhop-hook codex-install / codex-status
         +--> `codex app-server` over stdio, newline-delimited JSON-RPC
              (initialize, hooks/list, config/batchWrite: Codex trusts Bellhop's hooks)
@@ -39,20 +41,31 @@ jumps to the session's terminal.
 
 If the app is not running, the hook still writes the spool file and exits 0. The app reads the spool
 when it starts, so sessions that began while it was closed still appear. In event mode the hook
-never prints to stdout and has a 3 second alarm, so it cannot hold an agent up. Two modes differ:
+prints nothing to stdout, except the `{}` Antigravity requires for every event but `PreToolUse`
+(`HookDialect.reply`), and has a 3 second alarm, so it cannot hold an agent up. Two modes differ:
 `bellhop-hook await` prints the phone verdict and waits longer (its own alarm: 310 seconds for Claude
 Code, 130 for Codex; `Await.swift`), and `bellhop-hook statusline` prints the usage line with a
-2 second limit (`ClaudeStatusLine.swift`).
+2 second limit. `bellhop-hook agy-statusline` is Antigravity CLI's counterpart. Both are thin wrappers
+(`ClaudeStatusLine.swift`, `AgyStatusLine.swift`) over `StatusLineTap.swift`, which holds the alarm, the
+64 KB stdin cap and the install code. The CLI pipes its status-line payload to `agy-statusline`, which
+keeps only the quota windows in `usage/agy.json` (no account, plan, model or path) and prints nothing. The
+installed entry carries `stack_with_default`, so with empty output the CLI's own line stays as it was.
 
-Not in the shipping code: the Codex `model/list` call. It is gated in
-[the model picker plan](docs/plans/bellhop-model-picker.md) and appears nowhere under `Sources/`.
+Event mode adds `"classifier": true` to the envelope when `BELLHOP_CLASSIFIER=1` is set, as it is for the agents Bellhop's own Custom Command starts.
+A last message over 4,000 characters is sent as its first 1,500 and last 2,500 joined by ` … `, so the closing question survives; a prompt, a message and an error keep their first 4,000, and each string in `tool_input` keeps its first 1,500. Before that cut the hook runs the shared secret rules (`Redactor`, in `BellhopSupport`) over the whole last message and, when it finds a secret, sets `last_assistant_message_had_secret: true` on the event (never any text; absent otherwise); a message too long to scan in the hook's time (200,000 UTF-16 units) is flagged without a scan.
+
+The Codex `model/list` call is made by the hook, never by the app itself. `bellhop-hook
+codex-models` asks `codex app-server` for the account's models, and falls back to the catalog built
+into the installed Codex (`codex debug models --bundled`, offline); the New Task form reads it.
+`bellhop-hook harness-config read codex --models` asks for the same list only while the Agents page
+is open.
 
 ## 2. Tech stack
 
 | Area | What Bellhop uses | Where it is set |
 |---|---|---|
 | Language | Swift, `swift-tools-version: 6.0`; every target builds in Swift 5 language mode | `Package.swift` |
-| Minimum macOS | 14 (`.macOS(.v14)`, `LSMinimumSystemVersion` 14.0) | `Package.swift`, `Resources/Info.plist` |
+| Minimum macOS | 14 (`.macOS(.v14)`, `LSMinimumSystemVersion` 14.0). Only the Smart Titles On-Device source needs macOS 26: its framework is weak-linked, so the app still launches on 14 to 25 and that row reads "Needs macOS 26" | `Package.swift`, `Resources/Info.plist`, `Sources/Bellhop/SmartOnDevice.swift` |
 | UI | SwiftUI views hosted in one AppKit `NSPanel` subclass (`IslandPanel`) through `NSHostingView`; `NSStatusItem` for the menu bar item; `NSOpenPanel` for file choosers; clicks are routed by `IslandController`, not SwiftUI gestures, because the panel rarely becomes key: it can only when a click or the hot key opened the island (`keyAllowed`), so the user keeps typing in their terminal otherwise | `Sources/Bellhop/IslandController.swift`, `StatusItem.swift`, `SettingsServices.swift` |
 | App type | Agent app (`LSUIElement`): no Dock icon, no window | `Resources/Info.plist` |
 | Concurrency | Grand Central Dispatch (`DispatchQueue`, `DispatchSource` for sockets and timers), `@MainActor` for UI state, `async`/`await` for networking and the relay, the `@Observable` macro (Observation) for models. No Combine | `Sources/Bellhop` |
@@ -62,7 +75,7 @@ Not in the shipping code: the Codex `model/list` call. It is gated in
 | Packaging | `scripts/assemble-app.sh` copies the `Bellhop` and `bellhop-hook` executables, `Resources/Info.plist` and `Resources/AppIcon.icns` into `Bellhop.app`. A release is a universal binary (`arm64` and `x86_64`, `lipo`) in a zip named `Bellhop-<version>-<build>.zip` | `scripts/assemble-app.sh`, `scripts/release.sh` |
 | Signing and notarization | `codesign` with the Developer ID identity from the environment and `Resources/Release.entitlements` (the Apple Events entitlement), `xcrun notarytool`, `xcrun stapler`, `spctl` to assess. Local builds use a self-made identity (`scripts/make-signing-identity.sh`) or ad-hoc signing | `scripts/release.sh`, `scripts/build.sh` |
 | Distribution | GitHub Releases, and a Homebrew cask in the tap `HMetcalfeW/homebrew-bellhop` that `scripts/update-homebrew-cask.py` regenerates | `.github/workflows/release.yml`, `docs/releasing.md` |
-| CI | GitHub Actions, workflow "macOS tests", job "Swift and hook tests" on the `macos-26` runner: `scripts/test.sh`, then a release build that fails on any `warning:`. The release workflow has a tag-check job on `ubuntu-latest` and a "Sign, notarize and publish" job on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/release.yml` |
+| CI | GitHub Actions, workflow "macOS tests", job "Swift and hook tests" on the `macos-26` runner: `scripts/test.sh`, then a release build that fails on any `warning:`. It runs on every PR but is advisory: the merge gate is the `local-gate` commit status that `scripts/gate.sh --post-status` posts for the commit it tested. The release workflow has a tag-check job on `ubuntu-latest` and a "Sign, notarize and publish" job on `macos-26` behind the protected `release` environment | `.github/workflows/macos-tests.yml`, `.github/workflows/release.yml`, `scripts/gate.sh` |
 | Scripting | bash for build, test, release and worktree tooling; python3 (standard library only) for the cask generator and test helpers; one Swift script (`scripts/make-icon.swift`) renders the icon | `scripts/` |
 | Phone page | One static page in plain HTML, CSS and ES modules using the browser's Web Crypto. No third-party code. A Node test file (`relay.test.mjs`) exists; `scripts/test.sh` does not run it | `docs/remote/` |
 
@@ -77,7 +90,7 @@ Planned (not on `main`):
 
 | Package | Pin | Why |
 |---|---|---|
-| [Sparkle](https://github.com/sparkle-project/Sparkle) | exactly 2.10.1 | In-app updates from signed GitHub Releases, drawn inside the island with a custom user driver. See [docs/plans/bellhop-github-release-updates.md](docs/plans/bellhop-github-release-updates.md) |
+| [Sparkle](https://github.com/sparkle-project/Sparkle) | exactly 2.10.1 | In-app updates from signed GitHub Releases, drawn inside the island with a custom user driver |
 
 ### 3.2 Apple system frameworks
 
@@ -102,7 +115,8 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | SQLite3 | Read-only access to Codex's `state_5.sqlite` (also linked through `linkedLibrary("sqlite3")`) |
 | UniformTypeIdentifiers | File types for the sound and command choosers |
 | os | `Logger` (the jump and motion logs) |
-| CoreFoundation | Low-level helpers in `ClaudeStatusLine.swift` |
+| CoreFoundation | Low-level helpers in `StatusLineTap.swift` and `ClaudeStatusLine.swift` |
+| FoundationModels | Apple's on-device language model, for the Smart Titles On-Device source: `SystemLanguageModel` for its status and `LanguageModelSession` for one title request, behind the `OnDeviceModel` seam in `SmartOnDevice.swift`. The import and every use sit under `#if canImport(FoundationModels)` and `#available(macOS 26, *)` (checked once, in `OnDeviceModels.live()`), and the framework is weak-linked (`LC_LOAD_WEAK_DYLIB`), so `Package.swift` is unchanged and older macOS versions launch. It sends nothing: the model runs on this Mac with no key and no network, and it writes titles only |
 
 ### 3.3 Programs invoked at runtime
 
@@ -112,11 +126,12 @@ From `rg --no-filename "^\s*import " Sources | sort -u`:
 | `/usr/bin/open` | Relaunch the app after an update or restart | `StatusNotices.swift` |
 | `codex` | `codex app-server` (hook trust and status) from `bellhop-hook`; New Task starts it. Found in `/opt/homebrew/bin`, `/usr/local/bin`, `PATH`, and the copies bundled inside the VS Code and Cursor `openai.chatgpt-*` extensions | `CodexRPC.swift`, `TaskCommand.swift`, `CodexLocator.swift` |
 | `claude` | Detected on `PATH` to know Claude Code is installed; New Task starts it | `Setup.swift`, `TaskCommand.swift` |
-| `gh` (GitHub CLI) | `gh pr list` in a session's folder to label rows with pull requests; skipped when `gh` is not installed, and the setting is on by default | `PullRequests.swift` |
-| `bellhop-hook` (inside the app bundle) | The app runs it for hook install, removal and status, and for the usage status line | `IslandController.swift`, `TaskUsage.swift`, `CodexHooks.swift` |
+| `gh` (GitHub CLI) | `gh pr list` in a session's folder to label rows with pull requests; skipped when `gh` is not installed, and the setting is on by default. Apart from the app, `scripts/gate.sh` runs `gh repo view` and `gh api` only with `--post-status`, to read the repository name and post one commit status for the commit it gated | `PullRequests.swift`, `scripts/gate.sh` |
+| `bellhop-hook` (inside the app bundle) | The app runs it for hook install, removal and status, and for the Claude Code and Antigravity CLI usage status lines | `IslandController.swift`, `TaskUsage.swift`, `CodexHooks.swift` |
 | `wezterm`, `kitty`, `tmux` | Focus a pane or window (`wezterm cli activate-pane`, `kitty @ focus-window`, `tmux select-pane` and friends) | `Jumper.swift` |
+| A session's own process (Claude Code, or a Codex TUI) | Process inspection, then one SIGTERM, only for the idle session whose Restart the user confirmed. The pid, its start time, its program and its terminal are read with `sysctl` (for a Codex TUI also the thread it provably holds) and must match the session's record. Then one `kill(pid, SIGTERM)`, a wait of up to 8 s for the exit, and nothing more: no other signal, no process group, no retry. The call is made in `SessionStop.swift` only, and `scripts/check-banned.sh` fails on any other new `kill(` | `SessionStop.swift`, `CodexTerminals.swift`, `scripts/check-banned.sh` |
 | `/bin/sh` | The relaunch command | `StatusNotices.swift` |
-| The Smart Titles custom command (a file the user chose) | Only when Settings → Smart Titles is set to Custom Command: one run per title or summary request, and one for Send Test Request. Started with `posix_spawn`, no shell and no arguments, in a fresh temporary directory, in its own process group. Its environment is an allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `BELLHOP_CLASSIFIER=1`) and never holds the API key. 20 s timeout (SIGTERM, then SIGKILL), 16 KB cap on stdout, stderr discarded. It runs as the user, so Bellhop cannot make a hostile program safe | `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
+| The Smart Titles custom command (a file the user chose) | Only when Settings → Smart Titles is set to Custom Command: one run per title or turn-line request, and one for Send Test Request. Started with `posix_spawn`, no shell and no arguments, in a fresh temporary directory, in its own process group. Its environment is an allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `BELLHOP_CLASSIFIER=1`) and never holds the API key. 20 s timeout (SIGTERM, then SIGKILL), 16 KB cap on stdout, stderr discarded. It runs as the user, so Bellhop cannot make a hostile program safe | `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
 
 The app and the hook read the process table with `sysctl` (shared `ProcessTree`), not with `ps` or `lsof`, and the app reads Git branches by
 parsing `.git/HEAD`, not by running `git`.
@@ -136,8 +151,8 @@ requests (uses GitHub CLI)** turns it off.
 |---|---|---|
 | ntfy (`https://ntfy.sh` by default, or the server the user sets) | Encrypted alert and approval messages, and the long-poll for the phone's signed reply | Only after the user pairs a phone. Phone approval is off by default. `NtfyTransport.swift`, `RelayProtocol.swift` |
 | Apple iTunes Search API (`itunes.apple.com`, previews from `apple.com` and `mzstatic.com` hosts) | A song search term | Only when the user searches for a song as an alert sound. No identifiers, cookies or cache. `MusicPreviewSearch.swift` |
-| Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, an agent's question and options, or an agent's last message, after the privacy pipeline (up to 600, 300, 1,200 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
-| GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login | On by default, while the pull-request setting is on and `gh` is installed. Bellhop reads no token |
+| Anthropic API (`https://api.anthropic.com`) | `POST /v1/messages`: the user's first and latest prompt, or an agent's last message, after the privacy pipeline (up to 600, 300 and 1,200 characters; secret-looking text is skipped, protected paths become `[path]`; never tool output, files, commands or plans). `GET /v1/models`: the key and nothing else, when the user opens the Model page and once right after a key is pasted. Both carry the user's own API key in the `x-api-key` header | Off by default. Only while **Settings → Smart Titles** is set to Claude API and a key was pasted. Never from replayed sessions at launch. At most 2 requests at once and 500 a day, paused 5 minutes after 3 failures in a row. Never a usage or OAuth endpoint. `SmartClassifiers.swift`, `SmartTextService.swift`, `docs/smart-titles.md` |
+| GitHub, through the user's own `gh` | What `gh pr list` sends, using the user's own `gh` login. Separately, `scripts/gate.sh --post-status` (a maintainer's merge gate, not the app) sends a repository lookup and one commit status for the commit it gated, through the same login | On by default, while the pull-request setting is on and `gh` is installed. Bellhop reads no token. The gate script posts only when run with `--post-status`, and reads no token either: `gh` holds the login |
 
 The phone page itself is served from `https://hmetcalfew.github.io/bellhop/remote/` (the default
 `RelayConfig.defaultPageURL`; its source is `docs/remote/`).
@@ -154,7 +169,9 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | Path | Access | What |
 |---|---|---|
 | `~/.claude/settings.json` | Read and write | `bellhop-hook install` adds and removes Bellhop's hook entries and its usage status line; the app reads it to report status. Other entries stay |
+| `~/.gemini/antigravity-cli/settings.json` | Read and write | `bellhop-hook agy-statusline-install` and `-uninstall` patch only the `statusLine` key, and only when the user switches Show Antigravity usage on or off in Settings; a status line of the user's own is never replaced, and a backup is made first. The app reads it to report status |
 | `~/.codex/hooks.json` (`$CODEX_HOME`) | Read and write | `bellhop-hook codex-install` adds and removes Bellhop's hook entries |
+| `~/.gemini/config/hooks.json` | Read and write | `bellhop-hook agy-install` adds and removes Bellhop's one named hook, `"bellhop"`; every other hook and key stays. A project's `.agents/hooks.json` is never touched |
 | `~/.codex/config.toml` | Written only by Codex | Trust for the hooks is written through `codex app-server` (`config/batchWrite`), after a backup. Bellhop never edits the file itself |
 | `~/.claude/projects/` | Read only | Claude Code transcripts, for session history and titles |
 | `~/.vscode/extensions`, `~/.cursor/extensions` | Read only | Extension icons (`Marks.swift`) and the Codex binary bundled in the OpenAI extension (`CodexLocator.swift`) |
@@ -172,12 +189,12 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | Path | What it is |
 |---|---|
 | `Sources/Bellhop/` | The app. `App.swift` (entry point), `IslandController.swift` (panel, state, click routing), `IslandView.swift` (the island), `SessionStore.swift` and `Session.swift` (session model and event folding), `EventServer.swift` and `DecisionServer.swift` (the two sockets), `Jumper.swift` (jump to terminal), `Setup*.swift` (first-run guide), `Settings*.swift` (settings inside the island), `Relay*.swift`, `Phone*.swift` and `NtfyTransport.swift` (phone relay), `Codex*.swift` (Codex discovery, history, usage, terminals), `Theme.swift` (every colour), `Snapshot.swift` (every rendered state) |
-| `Sources/BellhopHook/` | `bellhop-hook`: the hook program (`main.swift`), `Installer.swift` and `CodexInstaller.swift` (hook install and removal), `CodexRPC.swift` (the app-server client), `Await.swift` (phone approval), `ClaudeStatusLine.swift` (usage capture), `TaskCommand.swift` (New Task launches) |
-| `Sources/BellhopSupport/` | Code shared by the app and the hook: `ChildEnvironment.swift` (the allowlisted environment for child processes), `ProcessTree.swift` (the `sysctl` process table and named-key environment reads), `CodexLocator.swift` (finding the `codex` binary), `BackupNames.swift` (hook installer backup names), `TaskLaunch.swift`, `UsageReading.swift` |
+| `Sources/BellhopHook/` | `bellhop-hook`: the hook program (`main.swift`), `Installer.swift`, `CodexInstaller.swift` and `AgyInstaller.swift` (hook install and removal), `CodexRPC.swift` (the app-server client), `Await.swift` (phone approval), `StatusLineTap.swift` (the shared status-line tap) with `ClaudeStatusLine.swift` and `AgyStatusLine.swift` (usage capture), `TaskCommand.swift` (New Task launches) |
+| `Sources/BellhopSupport/` | Code shared by the app and the hook: `AgentID.swift` (agent identity and per-agent descriptors), `ChildEnvironment.swift` (the allowlisted environment for child processes), `ProcessTree.swift` (the `sysctl` process table and named-key environment reads), `CodexLocator.swift` (finding the `codex` binary), `BackupNames.swift` (hook installer backup names), `TaskLaunch.swift`, `UsageReading.swift` |
 | `Tests/BellhopTests/` | Swift Testing suites and shared fixtures (`Support.swift`, `ApprovalFixtures.swift`, and others) |
 | `scripts/` | Build, test, gate, release, install, worktree and demo scripts, and their `test-*.sh` checks |
 | `Resources/` | `Info.plist`, `AppIcon.icns`, `Release.entitlements`; `ThirdPartyLicenses/` arrives with the first third-party package |
-| `docs/` | `plans/` (approved designs), `screens/` (committed renders), `remote/` (the phone page), `releasing.md`, `TODO.md` |
+| `docs/` | `screens/` (committed renders), `remote/` (the phone page and `PROTOCOL.md`, its wire protocol), `releasing.md`, `TODO.md` |
 | `.github/workflows/` | `macos-tests.yml` and `release.yml` |
 | `.agents/skills/` | Repo skills for coding agents; `.claude/skills/` links to them |
 
@@ -190,7 +207,10 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - `scripts/test.sh`: the test gate. Adds the Command Line Tools flags that make Swift Testing run,
   then runs the Swift tests and the script checks.
-- `scripts/gate.sh`: the merge gate. A fresh zero-warning release build, the full tests, a snapshot render.
+- `scripts/hang-guard.sh`: runs a command in its own process group and stops it, naming the unfinished
+  tests, when it prints nothing for `BELLHOP_TEST_HANG_SECONDS` (default 300). `scripts/test.sh` runs
+  `swift test`, the hook build and every script stage in it.
+- `scripts/gate.sh`: the merge gate. A fresh zero-warning release build, the full tests, a snapshot render. With `--post-status` it also posts the `local-gate` commit status for the clean HEAD it tested, through the maintainer's `gh` login; `main` requires that status.
 - `scripts/build.sh`: builds `Bellhop.app` and, with `install`, installs it to `~/Applications`.
 - `scripts/release.sh`: builds the universal app, signs, notarizes, staples and zips it. Owner only.
 - `.github/workflows/release.yml`: on a `vX.Y.Z` tag, checks the tag, then runs `scripts/release.sh`,

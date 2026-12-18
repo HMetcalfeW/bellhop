@@ -4,7 +4,7 @@ import Testing
 @testable import Bellhop
 
 /// The panel is created once at `Metrics.panelSize` and never resized, so the island body plus
-/// its shadow must fit in it in every mode (plan 3.1.1). Any counter-example fails.
+/// its shadow must fit in it in every mode. Any counter-example fails.
 @MainActor
 @Suite struct PanelGeometryTests {
     init() { _ = TestEnv.support }
@@ -124,10 +124,10 @@ import Testing
         let ui = IslandUI()
         ui.notch = notch
         ui.peekID = sessions.first?.id
-        // Both agents on with a reading each: the tallest the usage strip ever is.
-        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed)
+        // Every source on with a reading each: the tallest the usage strip ever is.
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: .installed)
         let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
-        for harness in TaskHarness.allCases { usage.record(UsageReading(windows: [window], seenAt: Date()), for: harness) }
+        for source in UsageSource.allCases { usage.record(UsageReading(windows: [window], seenAt: Date()), for: source) }
         ui.taskUsage = usage
         let panel = Metrics.panelSize(notch: notch)
         let expanded = Metrics.windowSize(for: Metrics.frameSize(.expanded, ui, sessions, hist), .expanded)
@@ -158,7 +158,10 @@ import Testing
     }
 
     @Test func buildingWithoutADisplayPreservesTheInitialGeometry() throws {
-        let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks())
+        let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks(),
+                                          taskUsage: tempTaskUsage())
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.layoutScreens = { [] }
         let notch = CGSize(width: 232, height: 38)
         controller.ui.notch = notch

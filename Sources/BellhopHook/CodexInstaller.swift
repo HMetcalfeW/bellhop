@@ -15,7 +15,7 @@ enum CodexInstaller {
         ("Interrupt", 3), ("SessionEnd", 3),
     ]
 
-    /// The phone-approval entry (3.7): its own PermissionRequest hook, kept apart from the fast path.
+    /// The phone-approval entry: its own PermissionRequest hook, kept apart from the fast path.
     static let awaitArgument = "codex-await"
 
     // MARK: Paths
@@ -100,11 +100,18 @@ enum CodexInstaller {
     /// (the phone-approval entry too, whatever app path wrote them), then asks Codex to forget its
     /// trust of them. The keys are read before the file changes, because afterwards the hooks are
     /// gone from Codex's list. Without a codex to ask, the hooks still go and the trust entries stay
-    /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not.
+    /// in config.toml, where nothing refers to them. 0 when hooks.json is clean, 5 when it is not. A hooks.json
+    /// that is not valid JSON is left alone, and is only a 5 when its text mentions `bellhop-hook`.
     static func uninstallAll() -> Int32 { removeOurs(forgetRemoved: true) }
 
     private static func removeOurs(forgetRemoved: Bool) -> Int32 {
-        guard let existing = load() else { return unparseable() }
+        if Installer.existsUnreadable(hooksURL) {
+            print("Could not read \(hooksURL.path); not touching it.")
+            return 5
+        }
+        guard let existing = load() else {
+            return forgetRemoved ? Installer.unparseableInUninstallAll(hooksURL, failure: 5) : unparseable()
+        }
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
         let stripped = Installer.strippingOurs(hooks, arguments: "codex", awaitArgument: awaitArgument)
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
@@ -186,7 +193,7 @@ enum CodexInstaller {
         doc["hooks"] = Installer.approvalHooks(
             existing["hooks"] as? [String: Any] ?? [:], argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: true)
         guard write(doc, over: existing) else { return 5 }
-        print("Installed the phone approval hook for Codex → \(Installer.hookPath)")
+        print("Installed the approval hook for Codex → \(Installer.hookPath)")
 
         guard let codex = findCodex() else { return approveReport(.failure(TrustFailure(reason: "codex not found"))) }
         do {
@@ -202,11 +209,11 @@ enum CodexInstaller {
         let hooks = existing["hooks"] as? [String: Any] ?? [:]
         let stripped = Installer.approvalHooks(hooks, argument: awaitArgument, timeout: DecisionWire.codex.hookTimeout, install: false)
         if NSDictionary(dictionary: stripped).isEqual(to: hooks) {
-            print("No phone approval hook in \(hooksURL.path)")
+            print("No approval hook in \(hooksURL.path)")
             return 0
         }
         return writeRemoval(existing, stripped, forgetRemoved: false,
-                            done: "Removed the phone approval hook from \(hooksURL.path)",
+                            done: "Removed the approval hook from \(hooksURL.path)",
                             removing: { Installer.isAwaitEntry($0, argument: awaitArgument) },
                             isRemoved: { Installer.isAwaitEntry(["command": $0.command], argument: awaitArgument) })
     }
@@ -217,15 +224,15 @@ enum CodexInstaller {
         let (code, line): (Int32, String)
         switch trust {
         case .failure(let f):
-            (code, line) = (4, "Codex phone approval hook installed; trust unknown (\(f.reason))")
+            (code, line) = (4, "Codex approval hook installed; trust unknown (\(f.reason))")
         case .success(let hooks) where !hooks.contains(where: { $0.command == Installer.command(arguments: awaitArgument) })
             || !hooks.allSatisfy(\.isTrusted):
-            (code, line) = (2, "Codex phone approval hook installed, untrusted; run bellhop-hook approve-install codex")
+            (code, line) = (2, "Codex approval hook installed, untrusted; run bellhop-hook approve-install codex")
         case .success:
             if hasStaleHost() {
-                (code, line) = (3, "Codex phone approval hook installed, trusted; restart Codex (VS Code or terminal sessions)")
+                (code, line) = (3, "Codex approval hook installed, trusted; restart Codex (VS Code or terminal sessions)")
             } else {
-                (code, line) = (0, "Codex phone approval hook installed, trusted")
+                (code, line) = (0, "Codex approval hook installed, trusted")
             }
         }
         print(line)

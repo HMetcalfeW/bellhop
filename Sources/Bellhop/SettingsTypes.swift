@@ -89,9 +89,11 @@ enum SettingsAction: Hashable {
     case smart(SmartAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
-    case toggleClaudeUsage, toggleCodexUsage
+    case toggleClaudeUsage, toggleCodexUsage, toggleAgyUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
     case openRepository, quit
+    // About's Updates group.
+    case updatePrimary, toggleUpdateChecks, openReleases
 
     /// True for the cases that are rows of a scrolling list, so a row scrolled out of view
     /// cannot be clicked. The gear, Back, tabs and buttons are not. The library's "Playlists" row
@@ -109,8 +111,9 @@ enum SettingsAction: Hashable {
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
-             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage,
+             .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             false
         }
     }
@@ -132,7 +135,8 @@ enum SettingsAction: Hashable {
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
              .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             true
         case .agents(let action): action.isRow
         case .smart(.pasteKey), .smart(.removeKey), .smart(.chooseCommand):
@@ -162,12 +166,19 @@ enum SettingsLayout {
     /// Seven rows in three groups: the Agents and Smart Titles rows each made the root 40 pt taller than five.
     static let root: CGFloat = compact + 3 * SettingsMetrics.playRowHeight
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
-    static let smart: CGFloat = 384
+    /// Four 48 pt provider rows, the footer and the four rows under it.
+    static let smart: CGFloat = 432
     static let phonePairing: CGFloat = 256
     /// General holds the Usage group as well as the four switches, the hot key and the waiting shortcut.
     static let general: CGFloat = 320 + SettingsMetrics.rowHeight
     /// The Open at Login error line under the first group on General.
     static let loginError: CGFloat = 22
+    /// About's Updates group when there is an updater: three rows, a 16 pt gap and a footnote that may run to two lines.
+    static let aboutUpdates: CGFloat = 3 * SettingsMetrics.rowHeight + 16 + 40
+    /// The Antigravity row of the Usage group, when it shows.
+    static let agyUsageRow: CGFloat = SettingsMetrics.rowHeight
+    /// The Usage footnote runs to a second line once it names Antigravity as well.
+    static let usageFootnoteLine: CGFloat = 16
     static let phoneConfigured: CGFloat = 384
     /// The settings body under the notch for Sounds, the picker and the editor.
     static let full: CGFloat = 488

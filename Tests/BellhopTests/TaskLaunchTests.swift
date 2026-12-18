@@ -24,6 +24,29 @@ import Testing
         #expect(!command.contains(spec.prompt))
     }
 
+    @Test(arguments: ["\n", "\r", "\u{03}", "\u{15}", "\u{1B}", "\u{7F}", "\u{85}", "\u{2028}", "\u{2029}"])
+    func aControlCharacterInTheLauncherPathNeverReachesTerminal(_ control: String) {
+        let hook = URL(fileURLWithPath: "/Applications/Bell\(control)hop/bellhop-hook")
+        var ran: [[String]] = []
+        var results: [(Int32, String)] = []
+        TaskLauncher.openTerminal(TaskLauncher.command(hook: hook, id: UUID()), running: true,
+                                  run: { _, args, _ in ran.append(args) }, completion: { results.append(($0, $1)) })
+        #expect(ran.isEmpty)
+        #expect(results.count == 1)
+        #expect(results.first?.0 != 0)
+        #expect(results.first?.1 == "")
+    }
+
+    @Test func aPlainLauncherPathIsTypedIntoTerminal() {
+        let hook = URL(fileURLWithPath: "/Applications/Bell hop's/bellhop-hook")
+        var ran: [(exe: String, args: [String])] = []
+        TaskLauncher.openTerminal(TaskLauncher.command(hook: hook, id: UUID()), running: true,
+                                  run: { exe, args, _ in ran.append((exe, args)) }, completion: { _, _ in })
+        #expect(ran.count == 1)
+        #expect(ran.first?.exe == "/usr/bin/osascript")
+        #expect(ran.first?.args.last?.contains("do script") == true)
+    }
+
     @Test func expiredRequestIsConsumedAndSymlinkDirectoryRefused() throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -269,14 +292,18 @@ import Testing
 
     @Test func usageStripAndNewTaskFitWithinPanel() {
         let ui = IslandUI()
-        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed)
+        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: .installed)
         let sessions = (0..<30).map { session("\($0)") }
         let original = Metrics.bodySize(.expanded, ui, sessions, [])
-        ui.taskUsage = usage
+        let nothingToShow = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed, agyStatus: nil)
+        ui.taskUsage = nothingToShow
         #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height, "no data, no strip")
-        for harness in TaskHarness.allCases {
+        ui.taskUsage = usage
+        #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height(lines: 1),
+                "the waiting line counts like any other line")
+        for source in UsageSource.allCases {
             let window = LimitWindow(minutes: 300, used: 10, reset: nil)!
-            usage.record(UsageReading(windows: [window], seenAt: Date()), for: harness)
+            usage.record(UsageReading(windows: [window], seenAt: Date()), for: source)
         }
         #expect(Metrics.bodySize(.expanded, ui, sessions, []).height == original.height + UsageStrip.height)
         let size = Metrics.panelSize(notch: ui.notch)
@@ -291,8 +318,11 @@ import Testing
     @MainActor @Test func expandedIslandOpensTheFormAndRoutesItsLaunch() throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let usage = TaskUsage(codexRoot: dir, support: dir)
-        let controller = IslandController(store: SessionStore(), history: HistoryStore(preview: []), taskUsage: usage)
+        let usage = TaskUsage(codexRoot: dir, support: dir, hook: dir.appendingPathComponent("unused-hook"))
+        let controller = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
+                                          codexHooks: fakeCodexHooks(), taskUsage: usage)
+        controller.runHooks = { _, _ in }
+        controller.general = fakeGeneralControls()
         controller.ui.taskUsage = usage
         controller.ui.newTaskModel = controller.newTaskModel
         controller.ui.mode = .expanded

@@ -1,3 +1,4 @@
+import BellhopSupport
 import Carbon.HIToolbox
 import Foundation
 
@@ -6,11 +7,22 @@ import Foundation
 
 // MARK: - Agents and their hook status
 
-/// The two agents whose hooks Bellhop installs. The raw value is the harness name `AgentIcon` uses.
+/// The agents whose hooks Bellhop installs. The raw value is the harness name `AgentIcon` uses.
 enum HookAgent: String, CaseIterable, Equatable, Hashable {
-    case claude, codex
+    case claude, codex, agy
 
-    var name: String { self == .claude ? "Claude Code" : "Codex" }
+    /// The agents the first-run guide offers. Antigravity is switched on from Settings → Hooks only.
+    static let guided: [HookAgent] = [.claude, .codex]
+
+    var descriptor: AgentDescriptor {
+        switch self {
+        case .claude: .claude
+        case .codex: .codex
+        case .agy: .agy
+        }
+    }
+
+    var name: String { descriptor.name }
 }
 
 /// A hook command in flight for one agent.
@@ -113,6 +125,7 @@ enum ClaudeHookStatus: Equatable {
 struct SystemSettingsState: Equatable {
     var claude: ClaudeHookStatus = .unknown
     var codex: CodexHookState = .unknown
+    var agy: AgyHookState = .unknown
     /// The agents with a command running, and which. Normally at most one.
     var running: [HookAgent: HookCommand] = [:]
     var soundsOn = true
@@ -138,21 +151,45 @@ struct SystemSettingsState: Equatable {
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
+    /// The same three for Antigravity CLI's `~/.gemini/antigravity-cli/settings.json`.
+    var agyUsage: TaskUsage.ClaudeStatus?
+    var agyUsageBusy = false
+    var agyUsageError: String?
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
     var build = "1"
+    /// The updater's phase. Nil when this build has no updater (a source build): About then draws no Updates group.
+    var update: UpdatePhase?
+    /// The Check Automatically switch, as the updater holds it.
+    var updateChecksAutomatically = true
 
     /// What the pull-request row shows: the preference, and gh to carry it out.
     var pullRequestsOn: Bool { showPullRequests && githubCLIFound }
 
     var claudeUsageOn: Bool { claudeUsage == .installed }
 
+    var agyUsageOn: Bool { agyUsage == .installed }
+
+    /// The Antigravity row shows once its status is known and there is something to switch: its hooks are
+    /// on, or Bellhop's status line is still installed, so turning the hooks off never strands that line.
+    var showsAgyUsage: Bool { agyUsage != nil && (agy == .installed || agyUsageOn) }
+
+    /// The Antigravity refusal that may draw: it belongs to the row, so it hides with the row. The view
+    /// and the page height both read this, so they cannot disagree.
+    var shownAgyUsageError: String? { showsAgyUsage ? agyUsageError : nil }
+
     /// A fresh read of the status line. The last refusal stands only while the file still reads as it
     /// did when it was refused: once it reads differently, the condition it described is gone.
     mutating func claudeStatusRead(_ status: TaskUsage.ClaudeStatus) {
         if status != claudeUsage { claudeUsageError = nil }
         claudeUsage = status
+    }
+
+    /// The same for Antigravity's status line.
+    mutating func agyStatusRead(_ status: TaskUsage.ClaudeStatus) {
+        if status != agyUsage { agyUsageError = nil }
+        agyUsage = status
     }
 
     func command(for agent: HookAgent) -> HookCommand? { running[agent] }
@@ -220,18 +257,44 @@ enum AboutInfo {
     /// opens this and never a URL taken from data, so the openURL allow-list is not involved.
     static let repositoryURL = URL(string: "https://github.com/HMetcalfeW/bellhop")!
     static let license = "MIT"
+    /// The repository's releases page, a compile-time constant like `repositoryURL`: About's Release
+    /// Notes row opens this and never a URL from an appcast.
+    static let releasesURL = URL(string: repositoryURL.absoluteString + "/releases")!
+}
+
+/// About's first Updates row and the line under the group, for one phase.
+struct UpdateRow: Equatable {
+    var title: String
+    var value: String?
+    /// False while a step runs: the row is drawn at 40 % and is not a target.
+    var isTarget: Bool
+    var footnote: String
+    /// A failure's sentence is drawn in secondary grey, every other footnote in tertiary.
+    var level: HookStatusLevel
 }
 
 // MARK: - Rows and copy
 
 enum SystemRows {
     static let usageFootnote = "Claude usage needs Claude Code’s status line, and Bellhop adds it when switched on."
+    /// Antigravity's status line is known to run in a session that starts after the switch; whether a running
+    /// session picks it up is untested, and a payload without quota never produces a reading. So the line says when
+    /// usage is read, never that numbers will appear.
+    static let usageFootnoteWithAgy = "Claude usage needs Claude Code’s status line, and Antigravity usage needs Antigravity CLI’s. "
+        + "Bellhop adds them when switched on. Antigravity usage is read when a new session starts."
 
     /// What to say when switching Claude's usage did not take. `status` is what the settings file holds afterwards.
     static func claudeUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
         if status == .custom { return "Claude Code already has a status line of its own, so Bellhop left it alone." }
         return installing ? "Couldn’t add Bellhop’s status line to Claude Code’s settings."
                           : "Couldn’t remove Bellhop’s status line from Claude Code’s settings."
+    }
+
+    /// The same for Antigravity CLI.
+    static func agyUsageError(status: TaskUsage.ClaudeStatus, installing: Bool) -> String {
+        if status == .custom { return "Antigravity CLI already has a status line of its own, so Bellhop left it alone." }
+        return installing ? "Couldn’t add Bellhop’s status line to Antigravity CLI’s settings."
+                          : "Couldn’t remove Bellhop’s status line from Antigravity CLI’s settings."
     }
 
     // MARK: Root
@@ -268,12 +331,12 @@ enum SystemRows {
 
     /// First match wins. `trustUnknown` counts as installed and fine here.
     static func hooksSummary(_ state: SystemSettingsState) -> HooksSummary {
-        if state.claude == .unknown || state.codex == .unknown {
+        if state.claude == .unknown || state.codex == .unknown || state.agy == .unknown {
             return HooksSummary(text: "Checking…", dot: nil)
         }
         let failed = failedAgents(state)
         if !failed.isEmpty {
-            let text = failed.count == 2 ? "2 failed" : "\(failed[0].name) failed"
+            let text = failed.count == 1 ? "\(failed[0].name) failed" : "\(failed.count) failed"
             return HooksSummary(text: text, dot: .red)
         }
         if state.codex == .needsReload {
@@ -281,12 +344,16 @@ enum SystemRows {
         }
         let repair = repairAgents(state)
         if !repair.isEmpty {
-            let text = repair.count == 2 ? "2 need repair" : "\(repair[0].name) needs repair"
+            let text = repair.count == 1 ? "\(repair[0].name) needs repair" : "\(repair.count) need repair"
             return HooksSummary(text: text, dot: .amber)
         }
         let installed = installedAgents(state)
         if installed.isEmpty {
             return HooksSummary(text: "Not installed", dot: .amber)
+        }
+        // Three names overflow the row.
+        if installed.count == HookAgent.allCases.count {
+            return HooksSummary(text: "\(installed.count) agents", dot: nil)
         }
         return HooksSummary(text: installed.map(\.name).joined(separator: ", "), dot: nil)
     }
@@ -295,6 +362,7 @@ enum SystemRows {
         var agents: [HookAgent] = []
         if case .failed = state.claude { agents.append(.claude) }
         if state.codex == .error { agents.append(.codex) }
+        if state.agy == .error || state.agy == .nameTaken { agents.append(.agy) }
         return agents
     }
 
@@ -302,6 +370,7 @@ enum SystemRows {
         var agents: [HookAgent] = []
         if state.claude.isPartial { agents.append(.claude) }
         if state.codex == .untrusted { agents.append(.codex) }
+        if state.agy == .partial { agents.append(.agy) }
         return agents
     }
 
@@ -309,6 +378,7 @@ enum SystemRows {
         var agents: [HookAgent] = []
         if state.claude.isComplete { agents.append(.claude) }
         if state.codex.installed { agents.append(.codex) }
+        if state.agy == .installed { agents.append(.agy) }
         return agents
     }
 
@@ -327,6 +397,8 @@ enum SystemRows {
         case .codex:
             let row = codexRow(state.codex)
             return state.codexOutdated && state.codex == .active ? outdatedRow(row) : row
+        case .agy:
+            return agyRow(state.agy)
         }
     }
 
@@ -349,6 +421,8 @@ enum SystemRows {
         case .codex:
             guard state.codex.installed, state.codex != .untrusted else { return nil }
             if state.codex == .needsReload, !received { return "Awaiting first event" }
+        case .agy:
+            guard state.agy == .installed else { return nil }
         }
         return received ? "Receiving events" : "Awaiting first event · Start or restart \(agent.name)"
     }
@@ -396,6 +470,28 @@ enum SystemRows {
         }
     }
 
+    private static func agyRow(_ state: AgyHookState) -> HookRowModel {
+        switch state {
+        case .unknown:
+            return checkingRow
+        case .notInstalled:
+            return notInstalledRow
+        case .installed:
+            return HookRowModel(status: "Installed", dot: nil, level: .tertiary,
+                                switchOn: true, switchEnabled: true, offersRepair: false)
+        case .partial:
+            return HookRowModel(status: "Needs repair", dot: .amber, level: .secondary,
+                                switchOn: true, switchEnabled: true, offersRepair: true)
+        case .error:
+            return HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
+                                switchOn: false, switchEnabled: true, offersRepair: true)
+        case .nameTaken:
+            // Repair rewrites Bellhop's own entry; it cannot free a name that is somebody else's.
+            return HookRowModel(status: "Another hook is already named bellhop", dot: .red, level: .secondary,
+                                switchOn: false, switchEnabled: true, offersRepair: false)
+        }
+    }
+
     private static let checkingRow = HookRowModel(
         status: "Checking…", dot: nil, level: .tertiary, switchOn: false, switchEnabled: false, offersRepair: false)
 
@@ -404,10 +500,38 @@ enum SystemRows {
 
     static func turnOffPrompt(agent: HookAgent) -> TurnOffPrompt {
         TurnOffPrompt(question: "Turn off \(agent.name) hooks?",
-                      consequence: "Bellhop will stop seeing \(agent == .claude ? "Claude" : "Codex") sessions.")
+                      consequence: "Bellhop will stop seeing \(agent.descriptor.shortName) sessions.")
     }
 
     // MARK: About and General
+
+    static let updateChecksFootnote = "Bellhop checks GitHub once a day."
+    static let updateChecksOffFootnote = "Automatic checks are off."
+    static let restartFootnote = "Bellhop closes for a moment and your sessions keep running. If you quit instead, the update installs then."
+
+    /// The Check for Updates row for a phase, and the footnote under the group.
+    static func updateRow(_ phase: UpdatePhase, automaticChecks: Bool) -> UpdateRow {
+        let quiet = automaticChecks ? updateChecksFootnote : updateChecksOffFootnote
+        func row(_ title: String, value: String? = nil, target: Bool, footnote: String? = nil,
+                 level: HookStatusLevel = .tertiary) -> UpdateRow {
+            UpdateRow(title: title, value: value, isTarget: target, footnote: footnote ?? quiet, level: level)
+        }
+        switch phase {
+        case .idle: return row("Check for Updates", target: true)
+        case .checking: return row("Checking…", target: false)
+        case .upToDate: return row("Check for Updates", value: "Up to date", target: true)
+        case .available(let version): return row("Update to \(version)", value: "Update", target: true)
+        case .downloading(let version, let fraction):
+            return row("Downloading \(version)…", value: fraction.map { "\(Int(($0 * 100).rounded()))%" }, target: false)
+        case .preparing(let version): return row("Preparing \(version)…", target: false)
+        case .ready(let version):
+            return row("Restart to Update", value: version, target: true, footnote: restartFootnote)
+        case .installing(let version):
+            return row("Installing \(version)…", target: false, footnote: restartFootnote)
+        case .failed(let failure):
+            return row("Check for Updates", target: true, footnote: failure.sentence, level: .secondary)
+        }
+    }
 
     /// `Version 0.1.0 (1)`; without a build number, `Version 0.1.0`.
     static func versionLine(_ state: SystemSettingsState) -> String {
@@ -459,23 +583,42 @@ enum SystemRows {
 // MARK: - Demo states
 
 extension SystemSettingsState {
-    /// Both agents installed and fine.
-    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active,
+    /// Claude and Codex installed and fine; Antigravity, which is switched on by choice, not installed.
+    static let healthy = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .notInstalled,
                                              githubCLIFound: true)
+    /// All three agents installed and fine.
+    static let allInstalled = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .installed,
+                                                  githubCLIFound: true)
     /// Claude fine, Codex installed but not trusted.
-    static let codexUntrusted = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .untrusted)
+    static let codexUntrusted = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .untrusted,
+                                                    agy: .notInstalled)
     /// Claude with 9 of 13 events, Codex fine.
-    static let claudePartial = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active)
-    /// Neither agent installed.
-    static let nothingInstalled = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .notInstalled)
+    static let claudePartial = SystemSettingsState(claude: .installed(count: 9, total: 13), codex: .active,
+                                                   agy: .notInstalled)
+    /// No agent installed.
+    static let nothingInstalled = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .notInstalled,
+                                                      agy: .notInstalled)
     /// Nothing has answered yet.
-    static let checking = SystemSettingsState(claude: .unknown, codex: .unknown)
+    static let checking = SystemSettingsState(claude: .unknown, codex: .unknown, agy: .unknown)
     /// Claude's install is running.
-    static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active,
+    static let running = SystemSettingsState(claude: .installed(count: 0, total: 13), codex: .active, agy: .notInstalled,
                                              running: [.claude: .installing])
-    /// Both agents' hooks are in 0.1.0's form: working, with an Update on each.
-    static let outdated = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active,
+    /// Claude's and Codex's hooks are in 0.1.0's form: working, with an Update on each.
+    static let outdated = SystemSettingsState(claude: .installed(count: 13, total: 13), codex: .active, agy: .notInstalled,
                                               claudeOutdated: true, codexOutdated: true)
     /// Claude's last update failed on a full install, so its switch stays on.
-    static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active)
+    static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active, agy: .notInstalled)
+}
+
+extension SystemSettingsState {
+    /// A release build, which has an updater, in the given phase. The installed version is 0.3.0.
+    static func release(_ phase: UpdatePhase, version: String = "0.3.0", build: String = "3",
+                        automaticChecks: Bool = true) -> SystemSettingsState {
+        var state = SystemSettingsState.healthy
+        state.version = version
+        state.build = build
+        state.update = phase
+        state.updateChecksAutomatically = automaticChecks
+        return state
+    }
 }

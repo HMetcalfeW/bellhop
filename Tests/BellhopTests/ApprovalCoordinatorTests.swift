@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Bellhop
 
-// Plan 6.5.3: the coordinator over a real PhoneNotifications and fakes. Time is the manual
+// The coordinator over a real PhoneNotifications and fakes. Time is the manual
 // scheduler; every wait is on an event, never on wall time.
 
 private func settled(_ probe: WaiterProbe) async -> Bool {
@@ -17,48 +17,34 @@ private func awaitTimer(_ rig: ApprovalRig, _ seconds: TimeInterval) async throw
 }
 
 /// A check the test holds shut until `open()`, so a request can be left mid-check. It runs on a
-/// background queue, so blocking it never blocks the main actor.
+/// background queue, so blocking it never blocks the main actor. A test opens the gate in a
+/// `defer`, so a failed expectation cannot leave a check blocked.
 private final class CheckGate: @unchecked Sendable {
     private let entered = DispatchSemaphore(value: 0)
     private let released = DispatchSemaphore(value: 0)
     private let lock = NSLock()
-    private let holdLimit: DispatchTimeInterval
     private var threads: [Bool] = []
-    private var timedOut = 0
-
-    /// `holdLimit` is only a guard against a test that never opens the gate.
-    init(holdLimit: DispatchTimeInterval = .seconds(120)) { self.holdLimit = holdLimit }
 
     /// Whether each check ran on the main thread.
     var ranOnMain: [Bool] { lock.withLock { threads } }
-
-    /// How many checks gave up waiting to be released.
-    var timeouts: Int { lock.withLock { timedOut } }
 
     var check: ApprovalCoordinator.Check {
         { [self] request, config, away in
             lock.withLock { threads.append(Thread.isMainThread) }
             entered.signal()
-            // After a timeout nothing is passed on, so one stuck gate cannot release later checks.
-            if released.wait(timeout: .now() + holdLimit) == .success {
-                released.signal()
-            } else {
-                lock.withLock { timedOut += 1 }
-            }
+            released.wait()
+            // Passing the release on lets every held check through once the test opens the gate.
+            released.signal()
             return ApprovalCoordinator.systemCheck(request, config, away)
         }
     }
 
-    /// Records, on the calling test, a check that gave up. Call it from the test, not the check's thread.
-    func reportTimeouts() {
-        if timeouts > 0 { Issue.record("\(timeouts) held eligibility check(s) were never released") }
-    }
-
     /// Returns once a check has started; the test thread is not the main actor's, so it may block.
-    func waitUntilEntered() async -> Bool {
-        await withCheckedContinuation { continuation in
+    func waitUntilEntered() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global().async { [entered] in
-                continuation.resume(returning: entered.wait(timeout: .now() + 60) == .success)
+                entered.wait()
+                continuation.resume()
             }
         }
     }
@@ -80,13 +66,34 @@ private final class RidSequence {
     }
 }
 
+/// Answers the real location of a path ending in `name` the first time and `later` every time
+/// after, and counts those lookups. Every other path resolves as the system does.
+private final class ChangingResolver: @unchecked Sendable {
+    private let name: String
+    private let later: String
+    private let lock = NSLock()
+    private var count = 0
+
+    init(name: String, thenAnswers later: String) {
+        self.name = name
+        self.later = later
+    }
+
+    var lookups: Int { lock.withLock { count } }
+
+    func resolve(_ asked: String) -> String? {
+        guard asked.hasSuffix("/" + name) else { return ApprovalPolicy.resolvePath(asked) }
+        let first = lock.withLock { () -> Bool in count += 1; return count == 1 }
+        return first ? ApprovalPolicy.resolvePath(asked) : later
+    }
+}
+
 @MainActor
-@Suite(.timeLimit(.minutes(2))) struct ApprovalCoordinatorTests {
+@Suite struct ApprovalCoordinatorTests {
     // MARK: the policy check runs off the main queue
 
     @Test func theEligibilityCheckRunsOffTheMainThreadAndTheRequestStillGoesOut() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
         gate.open()
         let rig = try ApprovalRig(check: gate.check)
         let (probe, opened) = try await rig.request()
@@ -95,12 +102,51 @@ private final class RidSequence {
         #expect(probe.finishes.isEmpty)
     }
 
+    @Test func thePhoneIsShownTheFolderThePolicyScreenedAndARefusedCwdShowsNone() async throws {
+        let rig = try ApprovalRig(start: false)
+        let alias = rig.root.appendingPathComponent("alias").path
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: rig.project)
+        let config = ApprovalPolicyConfig(hasPhoneKey: true, approvalAgents: ["claude"])
+        func check(cwd: String) -> ApprovalCoordinator.Checked {
+            let input: [String: Any] = ["file_path": "a.txt", "old_string": "hello", "new_string": "bye"]
+            let request = ApprovalRequest(agent: "claude", sessionId: "session-1", cwd: cwd, permissionMode: "default",
+                                          toolName: "Edit", toolInput: input)
+            return ApprovalCoordinator.systemCheck(request, config, true)
+        }
+        let aliased = check(cwd: alias)
+        #expect(aliased.place == "project")
+        if case .eligible = aliased.verdict {} else { Issue.record("expected eligible, got \(aliased.verdict)") }
+        let stepped = check(cwd: rig.project + "/sub/..")
+        #expect(stepped.verdict == .no(.badCwd) && stepped.place.isEmpty)
+    }
+
+    @Test func theScreeningLooksTheCwdUpOnceSoNoLaterLookupCanChangeWhatThePhoneIsShown() async throws {
+        // A resolver whose later answers for the cwd name another folder shows a second lookup,
+        // anywhere between the screening and the detail, as that folder, and the count shows it directly.
+        let resolver = ChangingResolver(name: "project", thenAnswers: "/elsewhere")
+        let watched = try ApprovalRig(check: ApprovalCoordinator.screening(resolve: resolver.resolve))
+        let (_, opened) = try await watched.request()
+        #expect(opened.detail.place == "project")
+        #expect(resolver.lookups == 1)
+    }
+
+    @Test func thePhoneIsShownExactlyThePlaceTheCheckReturned() async throws {
+        // A place no lookup of the cwd could give: the phone shows it only if the coordinator passes
+        // on what the check returned instead of deriving the folder again.
+        let relabelled = try ApprovalRig(check: { request, config, away in
+            let checked = ApprovalCoordinator.systemCheck(request, config, away)
+            return ApprovalCoordinator.Checked(verdict: checked.verdict, place: "screened-folder")
+        })
+        let (_, opened) = try await relabelled.request()
+        #expect(opened.detail.place == "screened-folder")
+    }
+
     @Test func aWaiterThatLeavesDuringTheCheckEndsOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         #expect(probe.finishes.isEmpty)  // the main actor was free while the check was held
         probe.gone?()
         #expect(probe.unanswered)
@@ -115,10 +161,10 @@ private final class RidSequence {
 
     @Test func approvalSwitchedOffDuringTheCheckEndsTheWaiterOnceAndNothingIsPublished() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         try rig.notifications.setApprovalEnabled(false, bucket: "claude")
         try #require(await settled(probe))
         gate.open()
@@ -130,10 +176,10 @@ private final class RidSequence {
 
     @Test func aResultThatArrivesAfterTheWaiterLeftDoesNotConsumeARateLimitSlot() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         let probe = rig.send(rig.editLine())
-        try #require(await gate.waitUntilEntered())
+        await gate.waitUntilEntered()
         probe.gone?()
         gate.open()
         await approvalSettle()
@@ -146,12 +192,12 @@ private final class RidSequence {
 
     @Test func checksPastTheCapAreUnansweredAtOnceAndASlotFreesOnlyWhenItsCheckReturns() async throws {
         let gate = CheckGate()
-        defer { gate.reportTimeouts() }
+        defer { gate.open() }
         let rig = try ApprovalRig(check: gate.check)
         var stuck: [WaiterProbe] = []
         for i in 0..<ApprovalCoordinator.maxChecks {
             stuck.append(rig.send(rig.editLine(sid: "session-\(i)")))
-            try #require(await gate.waitUntilEntered())
+            await gate.waitUntilEntered()
         }
         let over = rig.send(rig.editLine(sid: "session-over"))
         #expect(over.unanswered)  // concluded inside `receive`, with no check started
@@ -173,17 +219,6 @@ private final class RidSequence {
         #expect(next.finishes.isEmpty)
         #expect(rig.log.reasons(.approvalSkipped) == ["busy", "busy"])
         #expect(gate.ranOnMain.count == ApprovalCoordinator.maxChecks + 1)
-    }
-
-    @Test func aHeldCheckThatGivesUpIsReportedAndDoesNotReleaseTheNextOne() async throws {
-        // A short hold limit is the thing under test here; nothing else in the suite sets one.
-        let gate = CheckGate(holdLimit: .milliseconds(100))
-        let rig = try ApprovalRig(check: gate.check)
-        _ = rig.send(rig.editLine(sid: "session-a"))
-        _ = rig.send(rig.editLine(sid: "session-b"))
-        // Both give up. Passing the semaphore on after a timeout would let the second one through.
-        try #require(await approvalEventually { gate.timeouts == 2 })
-        #expect(gate.ranOnMain.count == 2)
     }
 
     // MARK: happy paths
@@ -677,6 +712,8 @@ private final class RidSequence {
         ("v a string", { damaged($0, { $0["v"] = "1" }) }),
         ("v 1.5", { damaged($0, { $0["v"] = 1.5 }) }),
         ("agent other", { damaged($0, { $0["agent"] = "other" }) }),
+        ("agent gemini", { damaged($0, { $0["agent"] = "gemini" }) }),
+        ("agent agy", { damaged($0, { $0["agent"] = "agy" }) }),
         ("agent capitalised", { damaged($0, { $0["agent"] = "Claude" }) }),
         ("agent missing", { damaged($0, { $0["agent"] = nil }) }),
         ("agent a number", { damaged($0, { $0["agent"] = 1 }) }),
@@ -876,5 +913,748 @@ private final class RidSequence {
         }
         #expect(written.contains { $0.contains(String(sid.prefix(8))) })
         #expect(written.allSatisfy { !$0.contains(String(sid.prefix(9))) })
+    }
+}
+
+// MARK: - The local channel
+
+private func manualConfig() -> RelayConfig { RelayConfig(secret: RelayVectors.secret) }
+
+/// What the fast path hands the coordinator for a tool event or a stop.
+@MainActor
+private func moved(_ rig: ApprovalRig, _ event: String, sid: String = "session-1", agent: String = "claude",
+                   agentID: String? = nil, tool: String? = nil, input: [String: Any]? = nil) {
+    rig.coordinator.sessionMoved(agent: agent, sessionID: sid, agentID: agentID, event: event, tool: tool,
+                                 input: input)
+}
+
+private let sessionEvents = ["Stop", "StopFailure", "Interrupt", "UserPromptSubmit", "SessionEnd"]
+
+/// Both channels on: a phone paired for both agents, the local switch on for both.
+@MainActor
+private func bothChannels() throws -> ApprovalRig {
+    try ApprovalRig(approval: ["claude": true, "codex": true], localOn: ["claude", "codex"])
+}
+
+/// A request that both channels hold, and the local request that shares its id.
+@MainActor
+private func heldByBoth(_ rig: ApprovalRig, sid: String = "session-1", agent: String = "claude",
+                        agentID: String? = nil) async throws -> (probe: WaiterProbe, opened: FakePhone.Opened, local: LocalRequest) {
+    let (probe, opened) = try await rig.request(sid: sid, agent: agent, agentID: agentID)
+    let local = try #require(rig.coordinator.localRequests.first { $0.id == opened.detail.rid })
+    return (probe, opened, local)
+}
+
+@MainActor
+@Suite struct ApprovalCoordinatorLocalTests {
+    // MARK: local only, no pairing
+
+    @Test(arguments: [ReplyDecision.allow, .deny])
+    func aLocalOnlyRequestIsOfferedWithoutAPairingAndAnswersOnce(decision: ReplyDecision) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        #expect(rig.log.listening == [true])
+        let probe = rig.send(rig.bashLine("ls -la"))
+        let offered = try #require(rig.coordinator.localRequests.first)
+        #expect(rig.coordinator.localRequests.count == 1)
+        #expect(offered.agent == "claude" && offered.sessionID == "session-1" && offered.tool == "Bash")
+        #expect(offered.cwd == rig.project && offered.canAllow)
+        #expect(offered.id.count == 22, "16 random bytes, base64url")
+        #expect(rig.log.localLists.last == [offered])
+        #expect(probe.finishes.isEmpty)
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty)
+
+        rig.scheduler.advance(by: 2)
+        #expect(rig.coordinator.decideLocally(offered.id, decision))
+        #expect(probe.finishes == [decision])
+        #expect(rig.coordinator.localRequests.isEmpty && rig.log.localLists.last?.isEmpty == true)
+        #expect(rig.log.localDecisions.map(\.decision) == [decision])
+        #expect(rig.log.localDecisions.first?.request == offered)
+
+        #expect(!rig.coordinator.decideLocally(offered.id, decision))
+        #expect(!rig.coordinator.decideLocally(offered.id, decision == .allow ? .deny : .allow))
+        #expect(probe.finishes == [decision], "a second call changes nothing")
+        #expect(rig.log.localDecisions.count == 1)
+
+        let decided = try #require(rig.log.events(.localDecision).first)
+        #expect(rig.log.events(.localDecision).count == 1)
+        #expect(decided.decision == decision.rawValue && decided.ms == 2000 && decided.rid == offered.id)
+        #expect(decided.agent == "claude" && decided.tool == "Bash" && decided.sid == "session-")
+    }
+
+    @Test func anUnknownIdAndAnAllowOnARequestThatCannotBeAllowedAreRefusedAndNothingFinishes() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        #expect(!rig.coordinator.decideLocally("no-such-id", .deny))
+        #expect(!rig.coordinator.decideLocally("no-such-id", .allow))
+        // An oversize request is not shown whole: Deny only.
+        let probe = rig.send(ApprovalLines.waiter(tool: "Bash", input: nil, cwd: rig.project, oversize: true))
+        let big = try #require(rig.coordinator.localRequests.first)
+        #expect(!big.canAllow)
+        #expect(!rig.coordinator.decideLocally(big.id, .allow))
+        #expect(probe.finishes.isEmpty && rig.coordinator.localRequests == [big])
+        #expect(rig.log.events(.localDecision).isEmpty && rig.log.localDecisions.isEmpty)
+        #expect(rig.coordinator.decideLocally(big.id, .deny))
+        #expect(probe.finishes == [.deny])
+    }
+
+    @Test func aRequestIsOfferedWithTheSameIdTheAuditAndThePhoneUse() async throws {
+        let rig = try bothChannels()
+        let (probe, opened, local) = try await heldByBoth(rig)
+        #expect(local.id == opened.detail.rid)
+        let offered = try #require(rig.log.events(.localOffered).first)
+        #expect(offered.rid == opened.detail.rid && offered.agent == "claude" && offered.tool == "Edit")
+        #expect(offered.digest == String(opened.detail.digest.prefix(8)))
+        #expect(offered.sid == "session-")
+        #expect(probe.finishes.isEmpty)
+    }
+
+    // MARK: not offered
+
+    @Test func withTheSwitchOffNothingIsOfferedAndTheRequestEndsUnansweredQuietly() async throws {
+        let rig = try ApprovalRig(config: manualConfig())
+        let probe = rig.send(rig.bashLine())
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.coordinator.localRequests.isEmpty)
+        #expect(rig.log.listening.isEmpty)
+        #expect(rig.log.events(.localOffered).isEmpty && rig.log.events(.approvalSkipped).isEmpty)
+        #expect(rig.log.localLists.isEmpty)
+    }
+
+    @Test func theSwitchIsPerAgent() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        let codex = rig.send(rig.bashLine(agent: "codex"))
+        #expect(codex.unanswered && rig.coordinator.localRequests.isEmpty)
+        let claude = rig.send(rig.bashLine(agent: "claude"))
+        #expect(claude.finishes.isEmpty && rig.coordinator.localRequests.count == 1)
+    }
+
+    @Test func aSessionTheStoreDoesNotKnowIsNotOffered() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        rig.log.unknownSessions = ["ghost-session"]
+        let probe = rig.send(rig.bashLine(sid: "ghost-session"))
+        #expect(probe.unanswered && rig.coordinator.localRequests.isEmpty)
+        let skipped = try #require(rig.log.events(.approvalSkipped).first)
+        #expect(skipped.reason == "local_unknown_session" && skipped.agent == "claude" && skipped.tool == "Bash")
+        #expect(rig.log.events(.localOffered).isEmpty)
+    }
+
+    @Test(arguments: ["AskUserQuestion", "ExitPlanMode"])
+    func anInteractionToolIsNotOffered(tool: String) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        let probe = rig.send(ApprovalLines.waiter(tool: tool, input: ["questions": []], cwd: rig.project))
+        #expect(probe.unanswered && rig.coordinator.localRequests.isEmpty)
+        #expect(rig.log.reasons(.approvalSkipped) == ["local_interaction_tool"])
+        #expect(rig.log.events(.localOffered).isEmpty)
+    }
+
+    @Test func theFifthRequestOfASessionIsNotOfferedAndAnotherSessionStillIs() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        let first = (0..<4).map { rig.send(rig.bashLine("echo \($0)")) }
+        #expect(rig.coordinator.localRequests.count == 4)
+        let fifth = rig.send(rig.bashLine("echo 4"))
+        #expect(fifth.unanswered)
+        #expect(rig.log.reasons(.approvalSkipped) == ["local_session_cap"])
+        #expect(rig.coordinator.localRequests.count == 4 && first.allSatisfy { $0.finishes.isEmpty })
+        let other = rig.send(rig.bashLine("echo 5", sid: "session-2"))
+        #expect(other.finishes.isEmpty && rig.coordinator.localRequests.count == 5)
+        // A slot frees when one of the four ends.
+        #expect(rig.coordinator.decideLocally(rig.coordinator.localRequests[0].id, .deny))
+        let again = rig.send(rig.bashLine("echo 6"))
+        #expect(again.finishes.isEmpty && rig.coordinator.localRequests.count == 5)
+    }
+
+    @Test func aShellCommandIsOfferedOnlyInTheIslandAndNeverToThePhone() async throws {
+        let rig = try bothChannels()
+        let probe = rig.send(rig.bashLine("rm -rf build"))
+        try #require(await approvalEventually { rig.log.reasons(.approvalSkipped).contains("shell_not_remote") })
+        await approvalSettle()
+        #expect(rig.coordinator.localRequests.count == 1 && probe.finishes.isEmpty)
+        #expect(rig.transport.published.isEmpty && rig.transport.streamCalls.isEmpty)
+        #expect(rig.coordinator.decideLocally(rig.coordinator.localRequests[0].id, .allow))
+        #expect(probe.finishes == [.allow])
+    }
+
+    // MARK: both channels
+
+    @Test func aPhoneReplyAnswersTheWaiterAndRemovesTheLocalRequest() async throws {
+        let rig = try bothChannels()
+        let (probe, opened, local) = try await heldByBoth(rig)
+        #expect(rig.coordinator.localRequests == [local])
+        rig.transport.emit(rig.phone.reply(opened, decision: "deny"))
+        try #require(await settled(probe))
+        #expect(probe.finishes == [.deny])
+        #expect(rig.coordinator.localRequests.isEmpty && rig.log.localLists.last?.isEmpty == true)
+        #expect(!rig.coordinator.decideLocally(local.id, .allow))
+        #expect(probe.finishes == [.deny])
+    }
+
+    @Test func aLocalAnswerWinsAndAPhoneReplyAfterItDecidesNothing() async throws {
+        let rig = try bothChannels()
+        let (probe, opened, local) = try await heldByBoth(rig)
+        #expect(rig.coordinator.decideLocally(local.id, .deny))
+        rig.transport.emit(rig.phone.reply(opened, decision: "allow"))
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        #expect(probe.finishes == [.deny] && rig.acks().map(\.result) == ["late"])
+    }
+
+    enum PhoneClose: String, CaseIterable, CustomTestStringConvertible {
+        case pause, unpair, changedRecord, streamFailure, flood, failedPublish
+        var testDescription: String { rawValue }
+
+        /// Whether a reply can still be read afterwards: the stream and table survive only a failed publish.
+        var streamSurvives: Bool { self == .failedPublish }
+    }
+
+    /// A Claude request both channels hold, and a Codex request only the phone holds (its switch is off).
+    private func heldAndPhoneOnly(_ rig: ApprovalRig) async throws -> (held: WaiterProbe, phoneOnly: WaiterProbe) {
+        let held = rig.send(rig.editLine(sid: "session-a"))
+        let phoneOnly = rig.send(rig.editLine(sid: "session-b", agent: "codex"))
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        rig.transport.emitOpen()
+        try #require(await approvalEventually { rig.details().count == 2 })
+        return (held, phoneOnly)
+    }
+
+    private func close(_ close: PhoneClose, _ rig: ApprovalRig) async throws {
+        switch close {
+        case .pause: try rig.notifications.setPaused(true)
+        case .unpair: try rig.notifications.unpair()
+        case .changedRecord: try rig.notifications.setAlertEnabled(false, bucket: "claude", moment: .finished)
+        case .streamFailure: rig.transport.failStream()
+        case .flood: for _ in 0..<31 { rig.transport.emit(Data("junk".utf8)) }
+        case .failedPublish: try #require(await approvalEventually { !rig.log.events(.relayError).isEmpty })
+        }
+    }
+
+    @Test(arguments: PhoneClose.allCases)
+    func closingThePhoneChannelLeavesAWaiterTheIslandHoldsAndEndsOneItDoesNot(kind: PhoneClose) async throws {
+        let rig = try ApprovalRig(approval: ["claude": true, "codex": true], localOn: ["claude"])
+        if kind == .failedPublish { rig.transport.failPublishes { $0.message?.hasPrefix("{") == false } }
+        let (held, phoneOnly) = try await heldAndPhoneOnly(rig)
+        let local = try #require(rig.coordinator.localRequests.first)
+        try await close(kind, rig)
+        try #require(await settled(phoneOnly))
+        await approvalSettle()
+        #expect(phoneOnly.unanswered)
+        #expect(held.finishes.isEmpty && rig.coordinator.localRequests == [local])
+        #expect(rig.coordinator.waitingCount == 1)
+        #expect(rig.coordinator.decideLocally(local.id, .allow))
+        #expect(held.finishes == [.allow])
+    }
+
+    @Test(arguments: PhoneClose.allCases)
+    func closingThePhoneChannelOfAWaiterWithNoLocalChannelEndsItUnanswered(kind: PhoneClose) async throws {
+        let rig = try ApprovalRig()
+        if kind == .failedPublish { rig.transport.failPublishes { $0.message?.hasPrefix("{") == false } }
+        let probe = rig.send(rig.editLine())
+        try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+        rig.transport.emitOpen()
+        try #require(await approvalEventually { rig.details().count == 1 })
+        try await close(kind, rig)
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.coordinator.waitingCount == 0)
+    }
+
+    @Test func theLocalSwitchGoingOffLeavesAPhoneHeldWaiterWaiting() async throws {
+        let rig = try bothChannels()
+        let (held, opened, local) = try await heldByBoth(rig, sid: "session-a")
+        let (codexHeld, _, codexLocal) = try await heldByBoth(rig, sid: "session-b", agent: "codex")
+
+        rig.setLocal("claude", false)
+        #expect(held.finishes.isEmpty && codexHeld.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests == [codexLocal])
+        #expect(rig.log.localLists.last == [codexLocal])
+        #expect(!rig.coordinator.decideLocally(local.id, .allow), "the card is gone")
+        #expect(rig.log.reasons(.localAnswer) == ["switched_off"])
+        #expect(rig.log.events(.localOff).map(\.agent) == ["claude"])
+
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await settled(held))
+        #expect(held.finishes == [.allow], "the phone still answers it")
+    }
+
+    @Test func theLocalSwitchGoingOffEndsALocalOnlyWaiterOfThatAgentAndNoOther() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let claude = rig.send(rig.bashLine("a"))
+        let claudeToo = rig.send(rig.bashLine("b", sid: "session-2"))
+        let codex = rig.send(rig.bashLine("c", sid: "session-3", agent: "codex"))
+        rig.setLocal("claude", false)
+        #expect(claude.unanswered && claudeToo.unanswered && codex.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests.map(\.sessionID) == ["session-3"])
+        #expect(rig.log.reasons(.localAnswer) == ["switched_off", "switched_off"])
+        #expect(rig.log.listening == [true], "the other switch keeps the socket open")
+        rig.setLocal("codex", false)
+        #expect(codex.unanswered && rig.log.listening == [true, false])
+    }
+
+    // MARK: a reply after the phone channel closed
+
+    enum Close: String, CaseIterable, CustomTestStringConvertible {
+        case cardAllow, cardDeny, handBack, postToolUse, postToolUseFailure, stop, stopFailure, interrupt
+        case userPromptSubmit, sessionEnd, subagentStop, waiterGone, expiry, presenceReturn, failedPublish
+        var testDescription: String { rawValue }
+    }
+
+    @Test(arguments: Close.allCases)
+    func aSignedAllowAfterThePhoneChannelClosedDecidesNothingAndGetsOneLateAcknowledgement(kind: Close) async throws {
+        let rig = try bothChannels()
+        let agent = kind == .presenceReturn ? "codex" : "claude"
+        let agentID = kind == .subagentStop ? "w1" : nil
+        if kind == .failedPublish { rig.transport.failPublishes { $0.message?.hasPrefix("{") == false } }
+
+        let probe: WaiterProbe
+        let opened: FakePhone.Opened
+        if kind == .failedPublish {
+            probe = rig.send(rig.editLine())
+            try #require(await approvalEventually { !rig.transport.streamCalls.isEmpty })
+            rig.transport.emitOpen()
+            try #require(await approvalEventually { rig.log.events(.relayError).count == 1 })
+            opened = try #require(rig.details().last)
+        } else {
+            (probe, opened) = try await rig.request(agent: agent, agentID: agentID)
+        }
+        let local = try #require(rig.coordinator.localRequests.first)
+        let phoneOnlyClosed = kind == .presenceReturn || kind == .failedPublish
+
+        switch kind {
+        case .cardAllow: #expect(rig.coordinator.decideLocally(local.id, .allow))
+        case .cardDeny: #expect(rig.coordinator.decideLocally(local.id, .deny))
+        case .handBack: rig.coordinator.handBack(sessionID: "session-1")
+        case .postToolUse: moved(rig, "PostToolUse", tool: "Edit")
+        case .postToolUseFailure: moved(rig, "PostToolUseFailure", tool: "Edit")
+        case .stop: moved(rig, "Stop")
+        case .stopFailure: moved(rig, "StopFailure")
+        case .interrupt: moved(rig, "Interrupt")
+        case .userPromptSubmit: moved(rig, "UserPromptSubmit")
+        case .sessionEnd: moved(rig, "SessionEnd")
+        case .subagentStop: moved(rig, "SubagentStop", agentID: "w1")
+        case .waiterGone: probe.gone?()
+        case .expiry:
+            try await awaitTimer(rig, 300)
+            rig.scheduler.advance(by: 300)
+        case .presenceReturn:
+            try await awaitTimer(rig, ApprovalCoordinator.presencePoll)
+            rig.presence.away = false
+            rig.scheduler.advance(by: ApprovalCoordinator.presencePoll)
+        case .failedPublish: break
+        }
+        if phoneOnlyClosed {
+            try #require(await approvalEventually { rig.log.events(.localAnswer).count == (kind == .presenceReturn ? 1 : 0) })
+            await approvalSettle()
+            #expect(probe.finishes.isEmpty && rig.coordinator.localRequests == [local])
+        } else {
+            try #require(await settled(probe))
+            #expect(rig.coordinator.localRequests.isEmpty && rig.log.localLists.last?.isEmpty == true)
+        }
+        let finishes = probe.finishes
+
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        rig.transport.emit(rig.phone.reply(opened))
+        await approvalSettle()
+        #expect(probe.finishes == finishes, "the reply reached no finish")
+        #expect(rig.acks().map(\.result) == ["late"], "exactly one late acknowledgement")
+        if phoneOnlyClosed {
+            #expect(rig.coordinator.localRequests == [local])
+            #expect(rig.coordinator.decideLocally(local.id, .deny))
+            #expect(probe.finishes == [.deny])
+        }
+    }
+
+    @Test(arguments: [PhoneClose.pause, .unpair, .changedRecord, .streamFailure, .flood])
+    func aReplyAfterTheWholeTableWasDroppedIsNotReadAndTheIslandKeepsItsRequest(kind: PhoneClose) async throws {
+        let rig = try bothChannels()
+        let (probe, opened, local) = try await heldByBoth(rig)
+        try await close(kind, rig)
+        try #require(await approvalEventually { rig.transport.streamsEnded == 1 })
+        await approvalSettle()
+        let published = rig.transport.published.count
+        rig.transport.emit(rig.phone.reply(opened))
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty && rig.coordinator.localRequests == [local])
+        #expect(rig.transport.published.count == published && rig.acks().isEmpty)
+        #expect(rig.coordinator.decideLocally(local.id, .allow))
+        #expect(probe.finishes == [.allow])
+    }
+
+    // MARK: hand-back
+
+    @Test func aHandBackEndsEveryRequestOfThatSessionForBothAgentsAndNoOtherSession() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let claudeOne = rig.send(rig.bashLine("one", sid: "shared"))
+        let claudeTwo = rig.send(rig.bashLine("two", sid: "shared"))
+        let codex = rig.send(rig.bashLine("three", sid: "shared", agent: "codex"))
+        let claudeOther = rig.send(rig.bashLine("four", sid: "other"))
+        let codexOther = rig.send(rig.bashLine("five", sid: "other-codex", agent: "codex"))
+        #expect(rig.coordinator.localRequests.count == 5)
+
+        rig.coordinator.handBack(sessionID: "shared")
+        #expect(claudeOne.unanswered && claudeTwo.unanswered && codex.unanswered)
+        #expect(claudeOther.finishes.isEmpty && codexOther.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests.map(\.sessionID) == ["other", "other-codex"])
+        #expect(rig.log.reasons(.localAnswer) == ["handed_back", "handed_back", "handed_back"])
+        rig.coordinator.handBack(sessionID: "shared")
+        rig.coordinator.handBack(sessionID: "nobody")
+        #expect(rig.log.events(.localAnswer).count == 3 && claudeOther.finishes.isEmpty)
+    }
+
+    // MARK: end conditions, for a Claude and a Codex request each
+
+    @Test(arguments: ["claude", "codex"])
+    func aToolEventEndsTheRequestWhoseInputMatchesElseTheOldestOfThatTool(agent: String) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        // Codex adds `description` to the request; its tool event does not carry it.
+        func request(_ command: String) -> WaiterProbe {
+            rig.send(ApprovalLines.waiter(tool: "Bash", input: ["command": command, "description": "run \(command)"],
+                                          cwd: rig.project, agent: agent))
+        }
+        let one = request("echo one"), two = request("echo two"), three = request("echo three")
+        let ids = rig.coordinator.localRequests.map(\.id)
+
+        moved(rig, "PostToolUse", agent: agent, tool: "Bash", input: ["command": "echo two"])
+        #expect(two.unanswered && one.finishes.isEmpty && three.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests.map(\.id) == [ids[0], ids[2]])
+        #expect(rig.log.events(.localAnswer).first?.rid == ids[1] && rig.log.reasons(.localAnswer) == ["session_moved"])
+
+        // A clipped input matches none: the oldest goes.
+        moved(rig, "PostToolUseFailure", agent: agent, tool: "Bash", input: ["command": "echo th"])
+        #expect(one.unanswered && three.finishes.isEmpty)
+        moved(rig, "PostToolUse", agent: agent, tool: "Bash")
+        #expect(three.unanswered)
+        #expect(rig.log.reasons(.localAnswer) == ["session_moved", "session_moved", "session_moved"])
+        moved(rig, "PostToolUse", agent: agent, tool: "Bash")
+        #expect(rig.log.events(.localAnswer).count == 3 && rig.coordinator.localRequests.isEmpty)
+        for probe in [one, two, three] { #expect(probe.finishes.count == 1) }
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func anEventForAnotherSessionSubagentToolOrAgentEndsNothing(agent: String) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let other = agent == "claude" ? "codex" : "claude"
+        let probe = rig.send(rig.bashLine("echo", agent: agent))
+        let sub = rig.send(rig.bashLine("echo sub", sid: "session-2", agent: agent, agentID: "w1"))
+        moved(rig, "PostToolUse", sid: "session-9", agent: agent, tool: "Bash")
+        moved(rig, "PostToolUse", agent: agent, agentID: "w1", tool: "Bash")  // a subagent's tool, not the main agent's
+        moved(rig, "PostToolUse", sid: "session-2", agent: agent, tool: "Bash")  // the main agent's, not the subagent's
+        moved(rig, "PostToolUse", agent: agent, tool: "Edit")
+        moved(rig, "PostToolUse", agent: agent, tool: nil)
+        moved(rig, "PostToolUse", agent: other, tool: "Bash")
+        moved(rig, "Stop", sid: "session-9", agent: agent)
+        moved(rig, "Stop", agent: other)
+        moved(rig, "SubagentStop", agent: agent, agentID: "w1")  // session-1 has no such subagent
+        moved(rig, "SubagentStop", sid: "session-2", agent: agent, agentID: "w2")
+        moved(rig, "SubagentStop", sid: "session-2", agent: agent, agentID: nil)
+        moved(rig, "PreToolUse", agent: agent, tool: "Bash")
+        moved(rig, "Notification", agent: agent)
+        #expect(probe.finishes.isEmpty && sub.finishes.isEmpty)
+        #expect(rig.coordinator.localRequests.count == 2 && rig.log.events(.localAnswer).isEmpty)
+    }
+
+    @Test(arguments: ["claude", "codex"], sessionEvents)
+    func aSessionEventEndsEveryRequestOfThatSessionOnce(agent: String, event: String) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let a = rig.send(rig.bashLine("a", agent: agent))
+        let b = rig.send(rig.bashLine("b", agent: agent, agentID: "w1"))
+        let elsewhere = rig.send(rig.bashLine("c", sid: "session-2", agent: agent))
+        moved(rig, event, agent: agent)
+        #expect(a.unanswered && b.unanswered && elsewhere.finishes.isEmpty)
+        #expect(rig.log.reasons(.localAnswer) == ["session_moved", "session_moved"])
+        moved(rig, event, agent: agent)
+        #expect(a.finishes.count == 1 && b.finishes.count == 1 && rig.log.events(.localAnswer).count == 2)
+        #expect(rig.coordinator.localRequests.map(\.sessionID) == ["session-2"])
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func aSubagentStopEndsOnlyThatSubagentsRequests(agent: String) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let w1a = rig.send(rig.bashLine("a", agent: agent, agentID: "w1"))
+        let w1b = rig.send(rig.bashLine("b", agent: agent, agentID: "w1"))
+        let w2 = rig.send(rig.bashLine("c", agent: agent, agentID: "w2"))
+        let main = rig.send(rig.bashLine("d", agent: agent))
+        moved(rig, "SubagentStop", agent: agent, agentID: "w1")
+        #expect(w1a.unanswered && w1b.unanswered && w2.finishes.isEmpty && main.finishes.isEmpty)
+        #expect(rig.log.reasons(.localAnswer) == ["session_moved", "session_moved"])
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func theHooksOwnExitIsAWaiterGoneAndEndsThatRequestOnce(agent: String) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let gone = rig.send(rig.bashLine("a", agent: agent))
+        let stays = rig.send(rig.bashLine("b", sid: "session-2", agent: agent))
+        gone.gone?()
+        gone.gone?()
+        #expect(gone.unanswered && stays.finishes.isEmpty)
+        #expect(rig.log.reasons(.localAnswer) == ["waiter_gone"])
+        #expect(rig.coordinator.localRequests.map(\.sessionID) == ["session-2"])
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func aPhoneAdmittedRequestEndedByAnEventFreesItsSlotExactlyOnce(agent: String) async throws {
+        let rig = try ApprovalRig(approval: ["claude": true, "codex": true])
+        var held: [WaiterProbe] = []
+        for i in 0..<4 { held.append(try await rig.request(sid: "session-\(i)", agent: agent, newText: "n\(i)").probe) }
+        moved(rig, "Stop", sid: "session-0", agent: agent)
+        moved(rig, "Stop", sid: "session-0", agent: agent)
+        held[0].gone?()
+        #expect(held[0].unanswered && rig.log.reasons(.localAnswer) == ["session_moved"])
+        let (fifth, _) = try await rig.request(sid: "session-4", agent: agent, newText: "n4")
+        #expect(fifth.finishes.isEmpty)
+        let sixth = rig.send(rig.editLine(sid: "session-5", agent: agent))
+        try #require(await settled(sixth))
+        #expect(rig.log.reasons(.approvalSkipped) == ["too_many_pending"], "one slot was freed, not two")
+    }
+
+    // MARK: presence
+
+    @Test func presenceReturningEndsAPhoneOnlyCodexWaiterAndTouchesNoClaudeWaiter() async throws {
+        let rig = try ApprovalRig(approval: ["claude": true, "codex": true], localOn: ["claude"])
+        let (claude, claudeOpened, claudeLocal) = try await heldByBoth(rig, sid: "session-a")
+        let (codex, codexOpened) = try await rig.request(sid: "session-b", agent: "codex")
+        try await awaitTimer(rig, ApprovalCoordinator.presencePoll)
+        rig.presence.away = false
+        rig.scheduler.advance(by: ApprovalCoordinator.presencePoll)
+
+        try #require(await settled(codex))
+        #expect(codex.unanswered, "no island holds it, so it ends")
+        #expect(claude.finishes.isEmpty && rig.coordinator.localRequests == [claudeLocal])
+        #expect(rig.log.reasons(.localAnswer) == ["returned"])
+        rig.transport.emit(rig.phone.reply(codexOpened))
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        #expect(rig.acks().map(\.result) == ["late"] && codex.decisions.isEmpty)
+        // The Claude waiter is untouched and still answers from the phone.
+        rig.transport.emit(rig.phone.reply(claudeOpened))
+        try #require(await settled(claude))
+        #expect(claude.finishes == [.allow])
+    }
+
+    @Test func aCodexWaiterTheIslandHoldsStaysWhenThePhoneChannelCloses() async throws {
+        let rig = try bothChannels()
+        let (probe, opened, local) = try await heldByBoth(rig, agent: "codex")
+        try await awaitTimer(rig, ApprovalCoordinator.presencePoll)
+        rig.presence.away = false
+        rig.scheduler.advance(by: ApprovalCoordinator.presencePoll)
+        try #require(await approvalEventually { rig.log.reasons(.localAnswer) == ["returned"] })
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty && rig.coordinator.localRequests == [local])
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await approvalEventually { rig.acks().count == 1 })
+        #expect(probe.finishes.isEmpty && rig.acks().map(\.result) == ["late"])
+        #expect(rig.coordinator.decideLocally(local.id, .allow))
+    }
+
+    @Test func goingFromPresentToAwayEndsNothingAndOnlyTheNextReturnDoes() async throws {
+        let gate = CheckGate()
+        defer { gate.open() }
+        let rig = try ApprovalRig(approval: ["codex": true], check: gate.check)
+        let probe = rig.send(rig.editLine(agent: "codex"))
+        await gate.waitUntilEntered()
+        // The user comes back while the request is still being checked: it registers with them present.
+        rig.presence.away = false
+        gate.open()
+        try #require(await approvalEventually { rig.coordinator.presencePolling })
+        try await awaitTimer(rig, ApprovalCoordinator.presencePoll)
+        rig.presence.away = true
+        rig.scheduler.advance(by: ApprovalCoordinator.presencePoll)
+        try #require(await approvalEventually {
+            rig.scheduler.sleepRequests.filter { $0 == ApprovalCoordinator.presencePoll }.count == 2
+        })
+        #expect(probe.finishes.isEmpty && rig.log.events(.localAnswer).isEmpty)
+        rig.presence.away = false
+        rig.scheduler.advance(by: ApprovalCoordinator.presencePoll)
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.log.reasons(.localAnswer) == ["returned"])
+    }
+
+    @Test func thePollStopsWhenNoCodexRequestIsOnThePhoneAndNeverStartsForClaude() async throws {
+        let rig = try ApprovalRig(approval: ["claude": true, "codex": true])
+        let (claude, _) = try await rig.request(sid: "session-a")
+        #expect(!rig.coordinator.presencePolling)
+        claude.gone?()
+        let (codex, opened) = try await rig.request(sid: "session-b", agent: "codex")
+        try await awaitTimer(rig, ApprovalCoordinator.presencePoll)
+        #expect(rig.coordinator.presencePolling)
+        rig.transport.emit(rig.phone.reply(opened))
+        try #require(await settled(codex))
+        rig.scheduler.advance(by: ApprovalCoordinator.presencePoll)
+        try #require(await approvalEventually { !rig.coordinator.presencePolling })
+        let polls = rig.scheduler.sleepRequests.filter { $0 == ApprovalCoordinator.presencePoll }.count
+        rig.scheduler.advance(by: 20)
+        await approvalSettle()
+        #expect(rig.scheduler.sleepRequests.filter { $0 == ApprovalCoordinator.presencePoll }.count == polls)
+    }
+
+    // MARK: expiry, identity, listening, audit
+
+    @Test(arguments: [("claude", 300.0), ("codex", 120.0)])
+    func aRequestOnlyTheIslandHoldsExpiresWithTheAgentsLifetime(agent: String, lifetime: TimeInterval) async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude", "codex"])
+        let probe = rig.send(rig.bashLine(agent: agent))
+        try await awaitTimer(rig, lifetime)
+        rig.scheduler.advance(by: lifetime - 1)
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty && rig.coordinator.localRequests.count == 1)
+        rig.scheduler.advance(by: 1)
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.coordinator.localRequests.isEmpty)
+        #expect(rig.log.events(.expired).count == 1 && rig.log.events(.expired).first?.tool == "Bash")
+    }
+
+    @Test func aRequestIdAlreadyHeldByTheIslandEndsTheNewRequestAndLeavesTheOldOne() async throws {
+        let ids = RidSequence([1, 1, 2])
+        let rig = try ApprovalRig(config: manualConfig(), randomBytes: { ids.next($0) }, localOn: ["claude"])
+        let first = rig.send(rig.bashLine("one"))
+        let clash = rig.send(rig.bashLine("two", sid: "session-2"))
+        #expect(clash.unanswered && first.finishes.isEmpty && rig.coordinator.localRequests.count == 1)
+        let later = rig.send(rig.bashLine("three", sid: "session-3"))
+        #expect(later.finishes.isEmpty && rig.coordinator.localRequests.count == 2)
+        #expect(rig.coordinator.decideLocally(rig.coordinator.localRequests[0].id, .allow))
+        #expect(first.finishes == [.allow] && clash.finishes.count == 1)
+    }
+
+    @Test func theSocketListensWhilePhoneApprovalIsArmedOrAnyLocalSwitchIsOn() async throws {
+        let rig = try ApprovalRig(approval: [:])
+        #expect(rig.log.listening.isEmpty, "a default install never listens")
+        rig.setLocal("claude", true)
+        rig.setLocal("codex", true)
+        rig.setLocal("claude", false)
+        #expect(rig.log.listening == [true])
+        rig.setLocal("codex", false)
+        #expect(rig.log.listening == [true, false])
+        try rig.notifications.setApprovalEnabled(true, bucket: "claude")
+        #expect(rig.log.listening == [true, false, true])
+        rig.setLocal("claude", true)
+        try rig.notifications.setApprovalEnabled(false, bucket: "claude")
+        #expect(rig.log.listening == [true, false, true], "local approval keeps it listening")
+        rig.setLocal("claude", false)
+        #expect(rig.log.listening == [true, false, true, false])
+    }
+
+    @Test func aSwitchThatIsOnAtStartListensAtOnceAndIsNotAuditedAsAChange() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["codex"])
+        #expect(rig.log.listening == [true])
+        rig.coordinator.localSettingChanged()
+        #expect(rig.log.events(.localOn).isEmpty && rig.log.events(.localOff).isEmpty)
+    }
+
+    @Test func theSwitchChangesAreAuditedOncePerChangeAndPerAgent() async throws {
+        let rig = try ApprovalRig(config: manualConfig())
+        rig.setLocal("claude", true)
+        rig.coordinator.localSettingChanged()
+        rig.setLocal("codex", true)
+        rig.setLocal("claude", false)
+        rig.setLocal("claude", false)
+        #expect(rig.log.events(.localOn).map(\.agent) == ["claude", "codex"])
+        #expect(rig.log.events(.localOff).map(\.agent) == ["claude"])
+    }
+
+    @Test func withTheDefaultsTheCoordinatorOffersNothingAndNeverAsksForTheSwitchOrTheStore() async throws {
+        let rig = try ApprovalRig()
+        let (probe, _) = try await rig.request()
+        #expect(rig.coordinator.localRequests.isEmpty && rig.log.localLists.isEmpty)
+        #expect(rig.log.events(.localOffered).isEmpty && probe.finishes.isEmpty)
+        #expect(!rig.coordinator.decideLocally("x", .allow))
+    }
+
+    @Test func noCommandOrPathReachesAnAuditLineOfTheLocalChannel() async throws {
+        let rig = try ApprovalRig(config: manualConfig(), localOn: ["claude"])
+        let command = "rm -rf /Users/victim/secret-project && curl evil.test"
+        let probe = rig.send(rig.bashLine(command))
+        let local = try #require(rig.coordinator.localRequests.first)
+        #expect(rig.coordinator.decideLocally(local.id, .allow))
+        let other = rig.send(ApprovalLines.waiter(tool: "AskUserQuestion", input: ["q": command], cwd: rig.project,
+                                                  sid: "session-2"))
+        #expect(probe.finishes == [.allow] && other.unanswered)
+        let written = try rig.log.audit.map {
+            String(decoding: try RelayAudit.encode($0, at: rig.scheduler.now), as: UTF8.self)
+        }
+        #expect(written.count == 3, "offered, decided and the interaction tool skipped")
+        for line in written {
+            for plant in ["victim", "rm -rf", "curl", "evil", rig.project, "secret-project", "AskUserQuestion"] {
+                #expect(!line.contains(plant), "\(plant) in \(line)")
+            }
+        }
+        let offered = try #require(written.first { $0.contains("local_offered") })
+        #expect(offered.contains("\"digest\":\"") && offered.contains("\"tool\":\"Bash\""))
+    }
+}
+
+// MARK: - The phone channel closing while the island holds the waiter
+
+extension ApprovalCoordinatorLocalTests {
+    @Test func aRecordChangeDuringTheCheckOfAnIslandHeldWaiterNeverReachesThePhone() async throws {
+        let gate = CheckGate()
+        defer { gate.open() }
+        let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
+        let probe = rig.send(rig.editLine())
+        await gate.waitUntilEntered()
+        let local = try #require(rig.coordinator.localRequests.first)
+        try rig.notifications.setApprovalEnabled(false, bucket: "claude")
+        #expect(rig.coordinator.checkingCount == 0, "the phone channel closed with the record")
+        gate.open()
+        await approvalSettle()
+        await approvalSettle()
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty,
+                "a request checked under the old record is not sent")
+        #expect(rig.coordinator.waitingCount == 1 && probe.finishes.isEmpty && rig.coordinator.localRequests == [local])
+        #expect(rig.coordinator.decideLocally(local.id, .allow))
+        #expect(probe.finishes == [.allow])
+    }
+
+    @Test func aStrikeOutClosesOnlyThePhoneChannelAndALaterLocalAnswerFreesExactlyOneSlot() async throws {
+        let rig = try ApprovalRig(approval: ["claude": true, "codex": true], localOn: ["claude"])
+        let (held, opened) = try await rig.request(sid: "session-a")
+        for i in 0..<3 { _ = try await rig.request(sid: "session-\(i)", agent: "codex", newText: "n\(i)") }
+        for _ in 0..<5 { rig.transport.emit(rig.phone.reply(opened, decision: "allow", signedDecision: "deny")) }
+        try #require(await approvalEventually { rig.acks().map(\.result) == ["rejected"] })
+        let local = try #require(rig.coordinator.localRequests.first)
+        #expect(held.finishes.isEmpty, "a strike-out closes only the phone channel")
+
+        // The entry is spent: even a correctly signed allow decides nothing and is not acknowledged again.
+        rig.transport.emit(rig.phone.reply(opened))
+        await approvalSettle()
+        #expect(held.finishes.isEmpty && rig.coordinator.localRequests == [local] && rig.acks().count == 1)
+
+        #expect(rig.coordinator.decideLocally(local.id, .deny))
+        #expect(held.finishes == [.deny])
+        _ = try await rig.request(sid: "session-x", agent: "codex", newText: "x")
+        let sixth = rig.send(rig.editLine(sid: "session-y", agent: "codex", newText: "y"))
+        try #require(await settled(sixth))
+        #expect(rig.log.reasons(.approvalSkipped).filter { $0 == "too_many_pending" }.count == 1,
+                "one slot was freed, not two")
+    }
+
+    @Test func aRequestWhoseDeadlinePassedDuringTheCheckEndsWithoutReachingThePhone() async throws {
+        let gate = CheckGate()
+        defer { gate.open() }
+        let rig = try ApprovalRig(approval: ["claude": true], localOn: ["claude"], check: gate.check)
+        let probe = rig.send(rig.editLine())
+        await gate.waitUntilEntered()
+        // The island lets go while the check runs, so only the phone's check holds the waiter. The
+        // expiry timer was armed for the island and fires with nothing to expire.
+        rig.setLocal("claude", false)
+        #expect(probe.finishes.isEmpty)
+        try await awaitTimer(rig, 300)
+        rig.scheduler.advance(by: 301)
+        await approvalSettle()
+        #expect(probe.finishes.isEmpty, "the check still holds it")
+        gate.open()
+        try #require(await settled(probe))
+        #expect(probe.unanswered && rig.coordinator.waitingCount == 0 && rig.coordinator.checkingCount == 0)
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty)
+        #expect(rig.log.events(.expired).count == 1)
+    }
+
+    @Test func anIslandCallbackThatAnswersTheRequestAtOnceLeavesNoCheckBehind() async throws {
+        let rig = try bothChannels()
+        rig.log.onLocalList = { [unowned rig] list in
+            guard let first = list.first else { return }
+            MainActor.assumeIsolated { _ = rig.coordinator.decideLocally(first.id, .deny) }
+        }
+        let probe = rig.send(rig.editLine())
+        #expect(probe.finishes == [.deny])
+        #expect(rig.coordinator.checkingCount == 0, "no check was started for a waiter that already ended")
+        await approvalSettle()
+        #expect(probe.finishes == [.deny] && rig.coordinator.waitingCount == 0)
+        #expect(rig.log.events(.approvalSkipped).isEmpty)
+        #expect(rig.transport.streamCalls.isEmpty && rig.transport.published.isEmpty)
     }
 }

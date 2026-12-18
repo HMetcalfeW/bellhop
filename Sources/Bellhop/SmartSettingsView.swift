@@ -1,7 +1,7 @@
 import SwiftUI
 
-// The three Smart Titles pages, built from the settings kit (docs/plans/bellhop-smart-titles.md
-// section 5): the page that picks where the inference runs, the Model page and What Gets Sent.
+// The three Smart Titles pages, built from the settings kit: the page that picks where the
+// inference runs, the Model page and What Gets Sent.
 // What every row says comes from `SmartCopy`; what a click does is a `SmartAction` the model
 // answers. Colour is never decoration: a dot carries a state's hue, everything else is a Theme grey.
 // This file holds layout and drawing only.
@@ -77,7 +77,7 @@ struct SmartSettingsPage: View {
                     SmartProviderRowView(row: row, place: RowPlace(index, of: providers.count), ui: ui)
                 }
             }
-            SettingsGroupFooter(text: SmartCopy.providerFooter)
+            SettingsGroupFooter(text: SmartCopy.providerFooter(state))
             VStack(spacing: 0) {
                 modelRow(SmartCopy.modelRow(state), state: state)
                 actionRow(SmartCopy.sendTestRow(state), action: .smart(.sendTest), place: .middle)
@@ -115,6 +115,13 @@ struct SmartSettingsPage: View {
                            text: Binding(get: { model.smart.commandModelText },
                                          set: { model.smart.setCommandModelText($0) }))
             }
+        case .fixed(let value):
+            SettingsRow(height: SettingsMetrics.playRowHeight, place: .first) {
+                Text(row.label).font(.system(size: 13)).foregroundStyle(Theme.text1)
+                Spacer(minLength: 12)
+                Text(value).font(.system(size: 13)).foregroundStyle(Theme.text2).lineLimit(1)
+            }
+            .accessibilityElement(children: .combine)
         }
     }
 
@@ -153,7 +160,7 @@ struct SmartSettingsPage: View {
     }
 }
 
-/// Off, Claude API or Custom Command: a 48 pt row that selects, and a trailing button that is its own target.
+/// Off, Claude API, On-Device or Custom Command: a 48 pt row that selects, and a trailing button that is its own target.
 private struct SmartProviderRowView: View {
     let row: SmartProviderRow
     let place: RowPlace
@@ -163,7 +170,7 @@ private struct SmartProviderRowView: View {
     private var button: (action: SettingsAction, name: String)? {
         guard let label = row.button else { return nil }
         switch row.provider {
-        case .off: return nil
+        case .off, .onDevice: return nil
         case .claudeAPI:
             return label == "Remove" ? (.smart(.removeKey), "Remove API key") : (.smart(.pasteKey), "Paste API key")
         case .command:
@@ -173,12 +180,12 @@ private struct SmartProviderRowView: View {
 
     var body: some View {
         let action = SettingsAction.smart(.select(row.provider))
-        let hot = ui.isHot(action) || (button.map { ui.isHot($0.action) } ?? false)
+        let hot = !row.dimmed && (ui.isHot(action) || (button.map { ui.isHot($0.action) } ?? false))
         ZStack(alignment: .trailing) {
-            SettingsRow(height: 48, place: place, hot: hot, ruleFrom: SettingsGrid.markEdge) {
+            let drawn = SettingsRow(height: 48, place: place, hot: hot, ruleFrom: SettingsGrid.markEdge) {
                 CheckMark(shown: row.selected)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.text1).lineLimit(1)
+                    Text(row.title).font(.system(size: 13)).foregroundStyle(row.dimmed ? Theme.text3 : Theme.text1).lineLimit(1)
                     SmartDetail(line: row.detail, hot: hot)
                 }
                 .padding(.leading, SettingsGrid.gap)
@@ -187,7 +194,7 @@ private struct SmartProviderRowView: View {
             .contentShape(Rectangle())
             .accessibilityLabel("\(row.title), \(row.detail.text)")
             .accessibilityAddTraits(row.selected ? .isSelected : [])
-            .settingsTarget(action)
+            if row.dimmed { drawn } else { drawn.settingsTarget(action) }
             if let button {
                 SettingsGroupButton(label: row.button ?? "", hot: ui.isHot(button.action))
                     .accessibilityLabel(button.name)
