@@ -116,7 +116,7 @@ enum SmartText {
     /// True when the Redactor finds a secret anywhere in `text`. Used on the received message before its
     /// tail is stored, with the same preparation `sanitize` gives text.
     static func hasSecret(_ text: String) -> Bool {
-        Redactor.scrub(collapse(removeInvisible(text))).hits > 0
+        Redactor.scrub(Redactor.prepared(text)).hits > 0
     }
 
     /// The canned request behind "Send Test Request": fixed text that ships with the app, no session data.
@@ -142,7 +142,7 @@ enum SmartText {
     /// partial word before the secret check, and `startsMidText` drops the first word the same way.
     static func sanitize(_ raw: String?, limit: Int, keepTail: Bool = false, startsMidText: Bool = false) -> String? {
         guard let raw else { return "" }
-        var clean = collapse(removeInvisible(raw))
+        var clean = Redactor.prepared(raw)
         if clean.hasSuffix(truncationMark) { clean = dropLastWord(of: String(clean.dropLast(truncationMark.count))) }
         if startsMidText { clean = dropFirstWord(of: clean) }
         // Control characters go before the secret check, so one hidden inside a token cannot hide it.
@@ -164,24 +164,6 @@ enum SmartText {
     private static func dropFirstWord(of text: String) -> String {
         guard let space = text.firstIndex(of: " ") else { return "" }
         return String(text[text.index(after: space)...])
-    }
-
-    /// Control and format (including bidirectional) characters are removed; line and paragraph
-    /// breaks and tabs become spaces so the words either side stay apart.
-    static func removeInvisible(_ text: String) -> String {
-        var out = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars {
-            switch scalar.properties.generalCategory {
-            case .format: continue
-            case .control, .lineSeparator, .paragraphSeparator: out.append(" ")
-            default: out.append(scalar)
-            }
-        }
-        return String(out)
-    }
-
-    static func collapse(_ text: String) -> String {
-        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static let leadingMarks: Set<Character> = ["\"", "'", "`", "(", "[", "{", "<"]
@@ -256,7 +238,7 @@ enum SmartText {
     /// `accept`, with the reason a reply was refused: the Test row says which. Chatter is judged only
     /// for a reply that has just arrived.
     static func check(_ raw: String, for task: SmartTask, isNewReply: Bool = true) -> Result<String, SmartReplyProblem> {
-        var line = collapse(removeInvisible(raw))
+        var line = Redactor.prepared(raw)
         var previous = ""
         while line != previous {
             previous = line

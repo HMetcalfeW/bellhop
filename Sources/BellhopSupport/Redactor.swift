@@ -16,6 +16,22 @@ public enum Redactor {
     static let entropyThreshold = 4.0
     static let minRun = 32
 
+    /// Text as the rules judge it: invisible characters are removed (format characters, including the
+    /// bidirectional ones, vanish; control characters and line or paragraph breaks become spaces so the words
+    /// either side stay apart) and whitespace is collapsed to single spaces. A secret split by a hidden
+    /// character is found, and every caller that judges text does it the same way.
+    public static func prepared(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .format: continue
+            case .control, .lineSeparator, .paragraphSeparator: out.append(" ")
+            default: out.append(scalar)
+            }
+        }
+        return String(out).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     public static func scrub(_ text: String) -> (text: String, hits: Int) {
         let out = NSMutableString(string: text)
         var hits = 0

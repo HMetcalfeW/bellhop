@@ -181,30 +181,21 @@ public enum HookDialect: Equatable, Sendable {
 
     /// The most UTF-16 units of a final message the hook scans, the unit the pattern engine works in. The hook
     /// has three seconds before its alarm ends it without sending anything. Scanning stops at the first
-    /// match, so the cost is that of a message with no secret. Measured on the release build at 250,000 units,
-    /// the slowest messages found take 0.3 s (a run of `-u=`) and ordinary, accented, CJK, emoji and
-    /// combining-mark text 0.04 to 0.15 s, linear in length. Adding the slowest message for each rule
-    /// together, which no single message can reach, gives about 0.9 s at this limit. A message past it is not
+    /// match, so the cost is that of a message with no secret. Measured on the release build at 200,000 units,
+    /// the slowest messages found take 0.35 s (a run of `A=`) and ordinary, accented, CJK, emoji and
+    /// combining-mark text 0.03 to 0.13 s, linear in length. Adding the slowest message for each rule
+    /// together, which no single message can reach, gives about 1 s at this limit. A message past it is not
     /// scanned and counts as holding a secret, which only costs the model summary for a message of that size.
     ///
     /// The limit must also stay under about 350,000 units: past roughly 380,000 name characters in a row the
     /// key-and-value rule's lookahead runs out of engine stack and quietly finds nothing.
-    static let judgeLimit = 250_000
+    static let judgeLimit = 200_000
 
-    /// The app judges text with invisible characters removed and whitespace collapsed (`SmartText.hasSecret`),
-    /// so a secret split by a zero-width character or a line break is found here as it is there.
+    /// Judged as the app judges text (`Redactor.prepared`), so a secret split by a zero-width character or a
+    /// line break is found here as it is there.
     private static func containsSecret(_ text: String) -> Bool {
         guard text.utf16.count <= judgeLimit else { return true }
-        var flat = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars {
-            switch scalar.properties.generalCategory {
-            case .format: continue
-            case .control, .lineSeparator, .paragraphSeparator: flat.append(" ")
-            default: flat.append(scalar)
-            }
-        }
-        let collapsed = String(flat).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return Redactor.containsSecret(collapsed)
+        return Redactor.containsSecret(Redactor.prepared(text))
     }
 
     /// A final message keeps its beginning and its end, because an agent asks its question at the end. The app

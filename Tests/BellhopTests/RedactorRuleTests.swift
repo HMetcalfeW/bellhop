@@ -30,7 +30,7 @@ struct VendorShape: CustomTestStringConvertible, Sendable {
     let rule: String
     let token: String
     let nearMiss: String
-    /// False when an older, generic rule (a long hex run) also sees the near miss, so only the vendor rule
+    /// False when the long hex-run rule also matches the near miss (its body is hex), so only the vendor rule
     /// alone can be asked about it.
     var cleanEndToEnd = true
     var testDescription: String { "\(rule): \(nearMiss.count) vs \(token.count)" }
@@ -107,6 +107,28 @@ struct RedactorVendorRuleTests {
         #expect(near.text == "note \(shape.nearMiss) end")
     }
 
+    @Test("a vendor token is replaced whole and counted once, even when its body is hex", arguments: vendorShapes)
+    func replacedWhole(_ shape: VendorShape) {
+        let result = Redactor.scrub("note \(shape.token) end")
+        #expect(result.text == "note [redacted] end", "\(shape.rule)")
+        #expect(result.hits == 1, "\(shape.rule)")
+    }
+
+    @Test("a GitLab token whose body is 64 hex digits is replaced whole", arguments: gitlabPrefixes)
+    func gitlabHexBody(_ kind: String) {
+        let result = Redactor.scrub("note gl" + kind + "-" + rep("a", 64) + " end")
+        #expect(result.text == "note [redacted] end")
+        #expect(result.hits == 1)
+    }
+
+    @Test("the other prefixed shapes are replaced whole too", arguments: [
+        "xoxe." + slackAppHead + rep("a", 64), "GR" + "1348941" + rep("a", 20), "hf_" + "oauth_" + rep("a", 34),
+        "sk_" + "org_live_" + rep("a", 40), "glpat-" + rep("a", 20) + ".01." + rep("b", 9),
+    ])
+    func others(_ token: String) {
+        #expect(Redactor.scrub("note \(token) end").text == "note [redacted] end")
+    }
+
     @Test("a prefix inside a longer word is not a token", arguments: vendorShapes.filter { $0.rule != "Azure storage" })
     func prefixInsideAWord(_ shape: VendorShape) {
         #expect(firstMatch(shape.rule, in: "x" + shape.token) == nil)
@@ -153,6 +175,32 @@ struct RedactorVendorRuleTests {
         let token = "xoxe." + slackAppHead + rep("z", 20)
         #expect(firstMatch("Slack app", in: token) == token)
         #expect(firstMatch("Slack app", in: "xoxe." + "xapp-" + "1-") == nil)
+    }
+
+    @Test("an Azure storage key is masked as a plain assignment, quoted, or in a JSON or YAML field")
+    func azureForms() {
+        let key = rep("z", 86) + "=="
+        #expect(Redactor.scrub("note AccountKey=\(key) end").text == "note [redacted] end")
+        #expect(Redactor.scrub("note accountkey=\(key);Blob end").text == "note [redacted];Blob end")
+        #expect(Redactor.scrub("note AccountKey=\"\(key)\" end").text == "note [redacted]\" end")
+        #expect(Redactor.scrub("note AccountKey='\(key)' end").text == "note [redacted]' end")
+        #expect(Redactor.scrub("note \"AccountKey\": \"\(key)\" end").text == "note \"[redacted]\" end")
+        #expect(Redactor.scrub("note AccountKey: \(key) end").text == "note [redacted] end")
+        #expect(Redactor.scrub("note AccountKey = \(key) end").text == "note [redacted] end")
+        #expect(Redactor.scrub("note AccountKey=" + rep("z", 85) + "== end").hits == 0)
+    }
+
+    @Test("an Azure key with several slashes is masked by its own rule, not by the long-run rule")
+    func azureSlashes() {
+        func piece(_ count: Int, _ offset: Int) -> String {
+            let alphabet = Array("aB3dE5gH7jK9mN1pQ3sT5vW7yZ2cF4hJ6lO8rU0x")
+            return String((0..<count).map { alphabet[($0 * 7 + offset) % alphabet.count] })
+        }
+        let key = piece(20, 1) + "/" + piece(20, 2) + "/" + piece(20, 3) + "/" + piece(23, 4)
+        #expect(key.count == 86 && key.split(separator: "/").allSatisfy { $0.count < 32 })
+        #expect(Redactor.scrub(key + "==").hits == 0)   // no other rule sees it
+        #expect(Redactor.scrub("note AccountKey=\(key)== end").text == "note [redacted] end")
+        #expect(Redactor.scrub("note \"AccountKey\": \"\(key)==\" end").text == "note \"[redacted]\" end")
     }
 
     @Test("an unknown GitLab prefix is left alone")
@@ -246,6 +294,25 @@ struct RedactorKeywordHexTests {
         #expect(firstMatch("keyword hex", in: text) == nil, "\(text)")
     }
 
+    @Test("a digest that ends the sentence or the list item is the secret", arguments: [".", ",", ")", ";", " ", "\n", ". Next", "\"", "'", ""])
+    func digestEnds(_ tail: String) {
+        for digest in [sha32, sha40] {
+            #expect(firstMatch("keyword hex", in: "token: " + digest + tail) != nil, "\(digest)\(tail)")
+            #expect(firstMatch("keyword hex", in: "x-api-key: " + digest + tail) != nil)
+            #expect(firstMatch("keyword hex", in: "AES_KEY=" + digest + tail) != nil)
+        }
+    }
+
+    @Test("a digest that goes on as a name is a cache or build key", arguments: ["-linux-arm64", "-macos", "_x", ".png", ".tar.gz", ".Z", "-", "_", "a"])
+    func digestContinues(_ tail: String) {
+        for digest in [sha32, sha40] {
+            #expect(firstMatch("keyword hex", in: "key: " + digest + tail) == nil, "\(digest)\(tail)")
+            // A run that goes on with a hyphen or underscore is also one long run to the entropy rule, which
+            // judges it on its own; only a tail that breaks the run is clean end to end.
+            if tail.hasPrefix(".") { #expect(Redactor.scrub("key: " + digest + tail).hits == 0, "\(digest)\(tail)") }
+        }
+    }
+
     @Test("a word that only ends in the keyword is not the keyword", arguments: ["monkey", "hotkey", "turkey", "whiskey", "Hockey"])
     func endsInKey(_ word: String) {
         #expect(firstMatch("keyword hex", in: word + ": " + sha40) == nil)
@@ -303,7 +370,7 @@ struct RedactorPathologicalInputTests {
         #expect(Redactor.scrub(colons).hits == 0)
         #expect(Redactor.scrub(rep("key: " + sha32 + "g ", Self.size / 40)).hits == 0)
         #expect(Redactor.scrub("key: " + rep("z", Self.size)).hits == 0)
-        #expect(Redactor.scrub(rep("token=" + sha40 + " ", 500)).hits == 500)
+        #expect(Redactor.scrub(rep("key=" + sha40 + " ", 500)).hits == 500)
     }
 
     @Test("Doppler's optional config name does not make a long dotted input slow")
@@ -349,6 +416,11 @@ private let benignCorpus: [String] = [
     // A keyword near a digest, without the separator or the whole word
     "hotkey fix landed in " + sha40, "monkey " + sha32, "Keychain " + sha40,
     "tokenizer", "token budget", "the cache key is " + sha40,
+    // Cache, build and checksum lines that carry a digest or a long name
+    "key: " + sha32 + ".png", "key: " + sha40 + ".tar.gz", "build_id: " + sha40, "etag: " + sha32,
+    "etag: \"" + sha32 + "\"", "Keychain: " + sha40, "hotkey: " + sha40,
+    "cache-key: v1-linux-x64-node20", "x-request-id: 01a24721-2116-74f2-9ae4-2f61b5d05648",
+    "key: release-notes-for-the-december-build-2026.md", "see release-notes-for-the-december-build-2026.md",
 ]
 
 private func isEligible(_ e: Eligibility) -> Bool {
@@ -405,6 +477,26 @@ struct BenignCorpusTests {
 }
 
 // MARK: - The early-exit check
+
+struct RedactorPreparedTests {
+    @Test("a hidden character that breaks a rule is removed before the rules run", arguments: [
+        "key\u{001B}: ", "key\u{200B}: ", "ke\u{200D}y: ", "key\u{202E}= ", "key:\u{0007} ",
+    ])
+    func hiddenCharacters(_ lead: String) {
+        let text = "see " + lead + sha40
+        #expect(!Redactor.containsSecret(text), "the rules alone do not see it: \(text.debugDescription)")
+        #expect(Redactor.containsSecret(Redactor.prepared(text)))
+        #expect(SmartText.hasSecret(text))
+    }
+
+    @Test("line breaks and tabs become one space, and whitespace is collapsed")
+    func spaces() {
+        #expect(Redactor.prepared("a\n\nb\tc\u{2028}d\u{2029}e   f") == "a b c d e f")
+        #expect(Redactor.prepared("  lead and trail  ") == "lead and trail")
+        #expect(Redactor.prepared("a\u{200B}b") == "ab")
+        #expect(Redactor.prepared("") == "")
+    }
+}
 
 struct RedactorContainsSecretTests {
     @Test("containsSecret agrees with scrub on every sample the rule tests use", arguments:

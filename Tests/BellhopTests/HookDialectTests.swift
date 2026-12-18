@@ -255,6 +255,13 @@ import Testing
         #expect(claude(["last_assistant_message": message(middle: secret), hadSecret: value])[hadSecret] as? Bool == true)
     }
 
+    @Test(arguments: ["key\u{001B}: ", "key\u{200B}: ", "ke\u{200D}y: ", "pass\u{200B}word: "])
+    func aHiddenCharacterInsideTheKeywordDoesNotHideTheSecret(lead: String) {
+        let value = lead.hasPrefix("pass") ? "hunter2abc" : "9fceb02d0ae598e95dc970b74767f19372d61af8"
+        #expect(flag(message(middle: lead + value)) == true)
+        #expect(flag(message(middle: "plain " + value)) == nil)
+    }
+
     @Test func theFlagIsOnlyEverTrueAndNeverComesFromThePayload() {
         // Another process cannot make the hook say a message was clean or secret.
         let clean = claude(["last_assistant_message": message(), hadSecret: true])

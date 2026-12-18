@@ -12,8 +12,9 @@ enum RedactorRules {
         let pattern: String
     }
 
-    /// Every rule in application order.
-    static let all: [Rule] = general + vendors + [keywordHex]
+    /// Every rule in application order. The vendor shapes come first: several end in a long hex body, which the
+    /// general hex-run rule would otherwise mask alone, leaving the prefix and any ids in front of it behind.
+    static let all: [Rule] = vendors + general + [keywordHex]
 
     static let general: [Rule] = [
         // PEM blocks; a block cut off before its END line still counts.
@@ -70,16 +71,18 @@ enum RedactorRules {
         Rule(name: "DigitalOcean", pattern: #"(?<![A-Za-z0-9])do[por]_v1_[0-9a-f]{64,}"#),
         Rule(name: "Hugging Face", pattern: #"(?<![A-Za-z0-9])hf_(?:oauth_)?[A-Za-z0-9]{34,}"#),
         Rule(name: "Atlassian", pattern: #"(?<![A-Za-z0-9])AT[AC]TT3[A-Za-z0-9_=-]{100,}"#),
-        Rule(name: "Slack app", pattern: #"(?<![A-Za-z0-9])(?:xoxe\.)?xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-z0-9]+"#),
-        Rule(name: "Azure storage", pattern: #"(?i)AccountKey=[A-Za-z0-9+/]{86}=="#),
+        Rule(name: "Slack app", pattern: #"(?<![A-Za-z0-9])(?:xoxe\.)?xapp-[0-9]-[A-Z0-9]+-[0-9]+-[A-Za-z0-9]+"#),
+        Rule(name: "Azure storage", pattern: #"(?i)AccountKey["']?\s*[:=]\s*["']?[A-Za-z0-9+/]{86}=="#),
     ]
 
     /// A 32- or 40-digit hex value (an MD5 or a SHA-1 length) written as the value of a key, token or
     /// secret. A bare hash of that length is a commit or a checksum and never matches; the keyword is what
     /// says it authenticates. The keyword must start a word (no letter or digit before it), so `monkey` and
     /// `hotkey` do not count, while `aes_key`, `api-key` and `ENCRYPTION_KEY` do. A `:`, `=` or `=>` must join
-    /// it to the value, so "the cache key is <sha>" does not either.
+    /// it to the value, so "the cache key is <sha>" does not either. A value that goes on as a name
+    /// (`-linux-arm64`, `_x`, `.png`) is a cache or build key, not the digest, so only a run of digits that
+    /// ends, or ends at a full stop or comma, counts.
     static let keywordHex = Rule(
         name: "keyword hex",
-        pattern: #"(?i)(?<![A-Za-z0-9])(?:key|token|secret|api_key|apikey)["']?\s*(?::|=>?)\s*["']?[0-9a-f]{32}(?:[0-9a-f]{8})?\b"#)
+        pattern: #"(?i)(?<![A-Za-z0-9])(?:key|token|secret|api_key|apikey)["']?\s*(?::|=>?)\s*["']?[0-9a-f]{32}(?:[0-9a-f]{8})?(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"#)
 }
