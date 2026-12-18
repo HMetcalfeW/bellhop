@@ -183,6 +183,56 @@ check "unsafe session id is not spooled" bash -c "[ ! -e '$SUPPORT/evil.json' ] 
 check "missing session id is not spooled" test -z "$(ls "$SPOOL")"
 stop_listener
 
+echo "== secret in the final message"
+# A final message over 4000 characters is cut to its head and tail, so the hook judges the whole message first and
+# says so in the envelope. The secrets are assembled here at run time, and the verdict is only ever a boolean.
+secret_msg() { # name, python expression for m; secret and sha are in scope
+  python3 -I -c "
+import json
+secret='sk-ant-'+'Qw7_'*8
+sha='9fceb02d0ae598e95dc970b74767f19372d61af8'
+m=$2
+print(json.dumps({'session_id':'$1','hook_event_name':'Stop','last_assistant_message':m}))"
+}
+start_listener
+n=0
+for item in \
+  "sec-mid|'h'*1500+' the key is '+secret+' '+'m'*3000+'t'*2500" \
+  "sec-head|'the key is '+secret+' '+'x'*5000" \
+  "sec-tail|'x'*5000+' the key is '+secret" \
+  "sec-clean|'x '*3000" \
+  "sec-4000|('h'*1500+' the key is '+secret+' ').ljust(4000,'x')" \
+  "sec-4001|('h'*1500+' the key is '+secret+' ').ljust(4001,'x')" \
+  "sec-vendor|'h'*1500+' npm_'+'a'*36+' '+'m'*3000+'t'*2500" \
+  "sec-keyword|'h'*1500+' cache key: '+sha+' '+'m'*3000+'t'*2500" \
+  "sec-sha|'h'*1500+' fixed in '+sha+' '+'m'*3000+'t'*2500" \
+  "sec-short|'the key is '+secret"; do
+  name="${item%%|*}"; expr="${item#*|}"; n=$((n+1))
+  out="$(secret_msg "$name" "$expr" | "$HOOK" 2>"$T/stderr")"; rc=$?
+  check "secret flag, $name: exit 0, stdout and stderr empty" test $rc -eq 0 -a -z "$out" -a ! -s "$T/stderr"
+done
+wait_lines "$n" || bad "secret flag envelopes received"
+flag() { q "$1" "d['event'].get('last_assistant_message_had_secret', 'absent')"; }
+check "secret flag: a secret only in the dropped middle sets it" test "$(flag 1)" = "True"
+check "secret flag: ...and the cut message no longer holds the secret" test "$(q 1 "'sk-ant-'+'Qw7_'*8 in d['event']['last_assistant_message']")" = "False"
+check "secret flag: ...and the envelope holds no copy of it anywhere" test "$(q 1 "'Qw7_'*8 in open('$OUT').read().splitlines()[0]")" = "False"
+check "secret flag: a secret in the kept head sets it" test "$(flag 2)" = "True"
+check "secret flag: ...and the head still holds it" test "$(q 2 "'sk-ant-'+'Qw7_'*8 in d['event']['last_assistant_message']")" = "True"
+check "secret flag: a secret in the kept tail sets it" test "$(flag 3)" = "True"
+check "secret flag: ...and the tail still holds it" test "$(q 3 "'sk-ant-'+'Qw7_'*8 in d['event']['last_assistant_message']")" = "True"
+check "secret flag: a clean long message has no flag" test "$(flag 4)" = "absent"
+check "secret flag: ...and is still cut to 4003 characters" test "$(q 4 "len(d['event']['last_assistant_message'])")" = "4003"
+check "secret flag: a message of exactly 4000 is not judged by the hook" test "$(flag 5)" = "absent"
+check "secret flag: ...and arrives whole" test "$(q 5 "len(d['event']['last_assistant_message'])")" = "4000"
+check "secret flag: a message of 4001 is judged" test "$(flag 6)" = "True"
+check "secret flag: a vendor key only in the dropped middle sets it" test "$(flag 7)" = "True"
+check "secret flag: a keyword and a digest only in the dropped middle sets it" test "$(flag 8)" = "True"
+check "secret flag: a bare commit id in the middle does not" test "$(flag 9)" = "absent"
+check "secret flag: a short message with a secret is left to the app" test "$(flag 10)" = "absent"
+check "secret flag: the flag is a JSON boolean" test "$(q 1 "type(d['event']['last_assistant_message_had_secret']).__name__")" = "bool"
+stop_listener
+rm -f "$SPOOL"/sec-*.json
+
 echo "== a hook that never connects"
 # The await waiter dials decide.sock, which does not exist here, so it exits without sending this
 # listener anything. A wait on a line that cannot come must fail when the listener is gone, and
