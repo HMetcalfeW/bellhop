@@ -99,10 +99,10 @@ enum SmartText {
     /// cut from a longer message: its first word may be a piece of a token, so it is dropped.
     ///
     /// A cut can also remove the word a secret pattern needs (`password:` before its value), so the
-    /// tail alone cannot be judged. `fullMessageHadSecret` is `hasSecret(fullMessage)`, worked out by
-    /// whoever stores the tail while the message as it reached the app is in hand (the hook has already
-    /// cut a long one to its head and tail, so a secret split across that cut is judged on what is kept);
-    /// true skips the request.
+    /// tail alone cannot be judged. `fullMessageHadSecret` is true when the message as it reached the app
+    /// looked like it held a secret (`hasSecret`, worked out by whoever stores the tail) or when the hook
+    /// found one in the whole message before it cut a long one to its head and tail, so a secret that sits
+    /// only in the dropped middle still counts; true skips the request.
     static func turnSummaryRequest(agent: String, lastMessageTail: String, tailStartsMidMessage: Bool,
                                    fullMessageHadSecret: Bool) -> SmartRequest? {
         guard isAgent(agent), !fullMessageHadSecret,
