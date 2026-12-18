@@ -50,8 +50,10 @@ enum UsageLabel {
 
 struct UsageStrip: View {
     static let lineHeight: CGFloat = 28
-    /// The tallest strip: a hairline and one line for each agent.
-    static let height = height(lines: TaskHarness.allCases.count)
+    /// The tallest strip: a hairline and one line for each source.
+    static let height = height(lines: UsageSource.allCases.count)
+    /// Wide enough for the longest source name at 11 pt semibold, so every line's windows start in one column.
+    static let nameWidth: CGFloat = 68
     let usage: TaskUsage
     let now: Date
 
@@ -70,13 +72,13 @@ struct UsageStrip: View {
         }
     }
 
-    private func line(_ harness: TaskHarness) -> some View {
-        let summary = usage.summary(for: harness, now: now)
+    private func line(_ source: UsageSource) -> some View {
+        let summary = usage.summary(for: source, now: now)
         return HStack(spacing: 8) {
-            Text(harness.name)
+            Text(source.name)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.text1)
-                .frame(width: 40, alignment: .leading)
+                .frame(width: Self.nameWidth, alignment: .leading)
             if summary.reportedLimit {
                 Text("Rate limit reported").foregroundStyle(Phase.error.tint)
             } else {

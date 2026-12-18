@@ -62,7 +62,9 @@ swift build -c release                # must finish with zero warnings (CI fails
   With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
   source is on. The On-Device source uses Apple's on-device model through the FoundationModels
   framework: no key, no network, and titles only. Never use Claude Code's login, an `ant` profile
-  or any other credential, and never call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+  or any other credential, and never call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally and from the status-line payloads
+  Claude Code and Antigravity CLI pipe to Bellhop's own `statusline` and `agy-statusline` commands (the hook
+  keeps only the quota windows: no account, plan, model or path).
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
   Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
   and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook
@@ -78,8 +80,9 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Phone approval is opt-in and never auto-allows.** It is off by default. Anything other than a
   verified, signed `allow` produces no decision, and shell commands are never approvable remotely.
 - **Owner config is the owner's.** Don't edit `~/.codex/config.toml`, `~/.codex/hooks.json`,
-  `~/.claude/settings.json` or `~/.gemini/config/hooks.json`, and don't run `bellhop-hook
-  install`/`codex-install`/`agy-install` against real homes, without asking.
+  `~/.claude/settings.json`, `~/.gemini/config/hooks.json` or `~/.gemini/antigravity-cli/settings.json`, and
+  don't run `bellhop-hook install`/`codex-install`/`agy-install`/`agy-statusline-install` against real
+  homes, without asking.
 - **The Agents page writes harness settings only at the user's click.** It may change the settings
   that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
   `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of

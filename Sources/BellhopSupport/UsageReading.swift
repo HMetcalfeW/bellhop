@@ -24,19 +24,34 @@ public struct UsageReading: Codable, Equatable {
     }
 
     public static func readClaude(in directory: URL) -> Self? {
-        let url = directory.appendingPathComponent("claude.json")
-        guard !FileManager.default.fileExists(atPath: claudeDisabled(in: directory).path) else { return nil }
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-              info.st_mode & 0o077 == 0, info.st_size <= 4096,
-              let data = try? file.read(upToCount: 4097), data.count <= 4096 else { return nil }
-        return try? JSONDecoder().decode(Self.self, from: data)
+        read(file: "claude.json", disabled: claudeDisabled(in: directory), in: directory)
     }
 
     public static func claudeDisabled(in directory: URL) -> URL {
         directory.appendingPathComponent("claude-disabled")
+    }
+
+    public static func readAgy(in directory: URL) -> Self? {
+        read(file: "agy.json", disabled: agyDisabled(in: directory), in: directory)
+    }
+
+    public static func agyDisabled(in directory: URL) -> URL {
+        directory.appendingPathComponent("agy-disabled")
+    }
+
+    /// The reading in `file`, or nil when the marker exists. A symlink, a file that is not an owner-only
+    /// regular file of at most 4 KB, or one owned by someone else is refused: another process of the
+    /// user could have put it there.
+    private static func read(file: String, disabled: URL, in directory: URL) -> Self? {
+        let url = directory.appendingPathComponent(file)
+        guard !FileManager.default.fileExists(atPath: disabled.path) else { return nil }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_mode & 0o077 == 0, info.st_size <= 4096,
+              let data = try? handle.read(upToCount: 4097), data.count <= 4096 else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
     }
 }
