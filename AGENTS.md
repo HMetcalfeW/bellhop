@@ -83,6 +83,29 @@ swift build -c release                # must finish with zero warnings (CI fails
   `~/.claude/settings.json`, `~/.gemini/config/hooks.json` or `~/.gemini/antigravity-cli/settings.json`, and
   don't run `bellhop-hook install`/`codex-install`/`agy-install`/`agy-statusline-install` against real
   homes, without asking.
+- **Bellhop stops a session's process only on an explicit click, and only an idle one.** After a
+  settings write, the Agents page's Restart may send SIGTERM, once, to the one process of a Claude Code
+  session or of a Codex TUI, wait for it to exit, then resume the session in a new Terminal window.
+  Stopping a session never sends SIGKILL, SIGINT or SIGHUP, never signals a process group, never
+  escalates and never touches a Codex app-server or daemon. (Bellhop's own child processes, such as the
+  Smart Titles command, are stopped by older, pinned code that does escalate; that is not this rule.)
+  A process is signalled only after it is verified, and the proof differs by agent. Claude: the pid and
+  start time the hook recorded, the agent's own interactive program (by its resolved executable path, not
+  a helper or print run), and the session's terminal. Codex: a TUI that holds that thread's rollout open right now (argv and the store's
+  pin prove nothing, because they stay when a TUI moves to another thread) and no other thread's, that is
+  not another row's or moved on, with every Codex TUI readable, and that is the row's pin when it has one
+  and its pid and terminal when the row is bound to its TUI. The rollout is checked again at the signal.
+  Codex Restart is therefore available only while Bellhop can prove the thread, which may be rare; wrong
+  process kills are worse than a disabled button. Pid 0, 1,
+  a negative pid and Bellhop itself are never signalled, the process is looked at again just before the
+  signal, and the store is asked once more, in the same turn, whether it is still the session's. It
+  refuses unless the session is idle (not working, not waiting on an approval or a question, no
+  subagents or background commands) when clicked and again just before the signal. A click or an
+  accessibility press confirms it, never a key, and nothing restarts on its own. A process that does not
+  exit is reported and left alone. The signal is sent in `SessionStop.swift` only. `scripts/check-banned.sh`
+  is a tripwire, not a proof: across `Sources/` it fails on any new signalling spelling it recognises
+  (the pinned existing uses aside), and in `SessionStop.swift` on anything but the one pinned call and
+  its guard. Tests use the fake `SessionStopIO` and never signal a real process.
 - **The Agents page writes harness settings only at the user's click.** It may change the settings
   that have a `write` in `HarnessCatalog` (`Sources/BellhopSupport/HarnessSetting.swift`) and that
   `HarnessWriteGuard.allowed` lists, and nothing else: Claude Code through the guarded patch of
