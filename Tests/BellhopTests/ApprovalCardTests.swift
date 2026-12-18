@@ -112,9 +112,12 @@ private func lines(_ count: Int) -> String { (0..<count).map { "line \($0 + 1)" 
         cardWithoutDigest.inputDigest = nil
         #expect(RowText.approvalReference(session, visibleApproval: display(cardWithoutDigest)) == nil)
 
-        var sessionWithoutToolInput = session
-        sessionWithoutToolInput.attention = session.attention
-        #expect(RowText.approvalReference(sessionWithoutToolInput, visibleApproval: display(card)) == nil)
+        var sessionWithoutToolInput = AgentSession(id: "a", at: t0)
+        sessionWithoutToolInput.apply("PermissionRequest", ["tool_name": card.tool, "cwd": card.cwd],
+                                      at: t0.addingTimeInterval(1))
+        #expect(sessionWithoutToolInput.attention?.kind == .permission)
+        #expect(!sessionWithoutToolInput.matchesPermissionRequest(tool: card.tool, digest: card.inputDigest,
+                                                                  cwd: card.cwd, agentID: card.agentID))
     }
 
     @Test func aQueueOrAnAbsentCardKeepsTheRowPreview() {
@@ -124,6 +127,28 @@ private func lines(_ count: Int) -> String { (0..<count).map { "line \($0 + 1)" 
         #expect(RowText.approvalReference(session, visibleApproval: ApprovalDisplay(open: approval)) == nil)
         #expect(RowText.approvalReference(session, visibleApproval: display(approval, request("r2", session: "a"))) == nil)
         #expect(RowText.approvalReference(session, visibleApproval: display(approval, request("r2", session: "b"))) != nil)
+    }
+
+    @Test func parallelPermissionsKeepTheRowPreviewWithOnlyOneVisibleCard() {
+        let approval = display(request("r1", session: "a"))
+        let event: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "npm test"],
+                                    "cwd": "\(home)/Projects/site"]
+        let first = event.merging(["tool_use_id": "first"]) { _, new in new }
+        let second = event.merging(["tool_use_id": "second"]) { _, new in new }
+        var session = AgentSession(id: "a", at: t0)
+        session.apply("PreToolUse", first, at: t0.addingTimeInterval(1))
+        session.apply("PreToolUse", second, at: t0.addingTimeInterval(2))
+        session.apply("PermissionRequest", event, at: t0.addingTimeInterval(3))
+        session.apply("PermissionRequest", event, at: t0.addingTimeInterval(4))
+        #expect(session.attention?.detail == "npm test")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == nil)
+
+        session.apply("PostToolUse", second, at: t0.addingTimeInterval(5))
+        #expect(session.attention?.detail == "npm test")
+        #expect(RowText.approvalReference(session, visibleApproval: approval) == "Review above or jump to session ↗")
+
+        session.apply("PostToolUse", first, at: t0.addingTimeInterval(6))
+        #expect(session.attention == nil)
     }
 
     @Test func theSameCommandInAnotherFolderKeepsTheRowPreview() {

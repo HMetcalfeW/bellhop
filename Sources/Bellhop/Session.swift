@@ -258,7 +258,10 @@ struct AgentSession: Identifiable, Equatable {
     var attentionFrom: String? { pendingAttention.last?.agentID }
 
     func matchesPermissionRequest(tool: String, digest: String?, cwd: String, agentID: String?) -> Bool {
-        guard let digest, let pending = pendingAttention.last, let request = pending.tool, request.isRequest,
+        // Multiple pending permissions can share the same tool, input, and folder.
+        guard let pending = pendingAttention.last, pending.attention.kind == .permission,
+              !pendingAttention.dropLast().contains(where: { $0.attention.kind == .permission }),
+              let digest, let request = pending.tool, request.isRequest,
               let permissionCwd = pending.permissionCwd, !permissionCwd.isEmpty,
               permissionCwd.utf8.elementsEqual(cwd.utf8)
         else { return false }
