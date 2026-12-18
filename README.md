@@ -544,7 +544,9 @@ claude ──hook──▶ bellhop-hook ──unix socket──▶ Bellhop.app �
   tool finishes; Claude Code sends no event at the moment of approval.
 - Without the [local signing identity](CONTRIBUTING.md#stable-code-signing), macOS may re-ask for Automation permission after a rebuild.
 - Claude Code and Codex report today. Other agents can join by sending the same
-  envelope to the socket (see `Sources/BellhopHook/main.swift`).
+  envelope to the socket (see `Sources/BellhopHook/main.swift`). The top-level
+  `schema` field is reserved, and envelopes carrying a `schema` key are ignored on
+  `bellhop.sock`.
 
 ## Contributing
 
