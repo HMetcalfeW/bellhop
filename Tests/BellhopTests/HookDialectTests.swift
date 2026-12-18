@@ -216,6 +216,45 @@ import Testing
         #expect(text(event["last_assistant_message"]).count == 4003)
     }
 
+    @Test func theLimitCountsUTF16UnitsNotCharacters() {
+        let limit = HookDialect.judgeLimit
+        // Scanned at the limit: a clean message of exactly `limit` units has no flag.
+        let atLimit = String(repeating: "\u{1F600}", count: limit / 2)
+        #expect(atLimit.utf16.count == limit)
+        #expect(claude(["last_assistant_message": atLimit])[hadSecret] == nil)
+        // One unit more is not scanned and counts as holding a secret.
+        #expect(claude(["last_assistant_message": "x" + atLimit])[hadSecret] as? Bool == true)
+        // A secret inside a message at the limit is found by the scan itself.
+        let withSecret = " the key is \(secret) " + String(repeating: "w", count: limit - 100)
+        #expect(withSecret.utf16.count <= limit)
+        #expect(claude(["last_assistant_message": withSecret])[hadSecret] as? Bool == true)
+        // Combining marks make a Character of two units: the Character count is half the unit count.
+        let marks = String(repeating: "e\u{301}", count: limit / 2 + 1)
+        #expect(marks.count < limit && marks.utf16.count > limit)
+        #expect(claude(["last_assistant_message": marks])[hadSecret] as? Bool == true)
+    }
+
+    @Test func aLongRunOfNameCharactersJustUnderTheLimitStillFindsAKeyAndValue() {
+        // The key rule looks ahead over the whole run; the limit keeps the run short enough for that.
+        let run = String(repeating: "w", count: HookDialect.judgeLimit - 20)
+        #expect(claude(["last_assistant_message": run + "password=x"])[hadSecret] as? Bool == true)
+        #expect(claude(["last_assistant_message": run + " password"])[hadSecret] == nil)
+    }
+
+    @Test(arguments: ["string", "number one", "number one point zero", "number zero", "object", "list"])
+    func aFlagOfAnyOtherTypeInThePayloadIsDropped(kind: String) {
+        let value: Any = switch kind {
+        case "string": "true"
+        case "number one": 1
+        case "number one point zero": 1.0
+        case "number zero": 0
+        case "object": ["a": 1]
+        default: [true]
+        }
+        #expect(claude(["last_assistant_message": message(), hadSecret: value])[hadSecret] == nil)
+        #expect(claude(["last_assistant_message": message(middle: secret), hadSecret: value])[hadSecret] as? Bool == true)
+    }
+
     @Test func theFlagIsOnlyEverTrueAndNeverComesFromThePayload() {
         // Another process cannot make the hook say a message was clean or secret.
         let clean = claude(["last_assistant_message": message(), hadSecret: true])

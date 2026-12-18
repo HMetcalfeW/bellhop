@@ -720,7 +720,7 @@ extension AgentSession {
             awaitedAgentCalls = []
             if let m = ev["last_assistant_message"] as? String, !m.isEmpty {
                 lastMessage = Self.clean(m)
-                lastMessageTail = LastMessageTail(message: m, hookFoundSecret: ev[HookDialect.hadSecretKey] as? Bool == true)
+                lastMessageTail = LastMessageTail(message: m, hookFoundSecret: Self.isJSONTrue(ev[HookDialect.hadSecretKey]))
             }
             if let tasks = ev["background_tasks"] as? [[String: Any]] {
                 applySnapshot(tasks, at: ts)
@@ -1418,6 +1418,12 @@ extension AgentSession {
         guard tool.hasPrefix("mcp__") else { return tool }
         let parts = tool.components(separatedBy: "__").dropFirst()
         return parts.joined(separator: " · ")
+    }
+
+    /// True only for a JSON `true`: a number or a string in the field is not the hook's verdict.
+    static func isJSONTrue(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
     }
 
     static func clean(_ s: String) -> String {

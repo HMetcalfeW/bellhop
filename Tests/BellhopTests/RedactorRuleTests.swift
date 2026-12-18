@@ -41,10 +41,13 @@ private let slackAppHead = "xapp-" + "1-" + "A0123456789-" + "1234567890123-"
 private let vendorShapes: [VendorShape] = [
     VendorShape(rule: "Stripe", token: "sk_" + "live_" + rep("a", 24), nearMiss: "sk_" + "live_" + rep("a", 23)),
     VendorShape(rule: "Stripe", token: "rk_" + "test_" + rep("b", 30), nearMiss: "pk_" + "live_" + rep("b", 30)),
+    VendorShape(rule: "Stripe", token: "sk_" + "org_live_" + rep("a", 24), nearMiss: "sk_" + "org_live_" + rep("a", 23)),
+    VendorShape(rule: "Stripe", token: "rk_" + "org_test_" + rep("a", 30), nearMiss: "rk_" + "org_dev_" + rep("a", 30)),
+    VendorShape(rule: "Stripe", token: "sk_" + "live_" + rep("a", 99), nearMiss: "sk_" + "live_" + rep("a", 10)),
     VendorShape(rule: "SendGrid", token: "SG." + rep("a", 22) + "." + rep("b", 43),
-                nearMiss: "SG." + rep("a", 22) + "." + rep("b", 42)),
-    VendorShape(rule: "SendGrid", token: "SG." + rep("a", 22) + "." + rep("b", 43),
-                nearMiss: "SG." + rep("a", 21) + "." + rep("b", 43)),
+                nearMiss: "SG." + rep("a", 22) + "." + rep("b", 15)),
+    VendorShape(rule: "SendGrid", token: "SG." + rep("a", 30) + "." + rep("b", 35),
+                nearMiss: "SG." + rep("a", 15) + "." + rep("b", 43)),
     VendorShape(rule: "npm", token: "npm_" + rep("a", 36), nearMiss: "npm_" + rep("a", 35)),
     VendorShape(rule: "PyPI", token: "pypi-" + "AgEIcHlwaS5vcmc" + rep("a", 50),
                 nearMiss: "pypi-" + "AgEIcHlwaS5vcmc" + rep("a", 49)),
@@ -55,22 +58,31 @@ private let vendorShapes: [VendorShape] = [
                 nearMiss: "dp." + "xx." + rep("a", 44)),
     VendorShape(rule: "Shopify", token: "shp" + "at_" + rep("a", 32), nearMiss: "shp" + "at_" + rep("a", 31)),
     VendorShape(rule: "Shopify", token: "shp" + "ss_" + rep("a", 32), nearMiss: "shp" + "xx_" + rep("a", 32)),
-    VendorShape(rule: "Shopify", token: "shp" + "pa_" + rep("a", 32), nearMiss: "shp" + "pa_" + rep("g", 32)),
+    VendorShape(rule: "Shopify", token: "shp" + "pa_" + rep("a", 32), nearMiss: "shp" + "pa_" + rep("g", 31)),
+    VendorShape(rule: "Shopify", token: "shp" + "ca_" + rep("Z", 40), nearMiss: "shp" + "ca_" + rep("Z", 31)),
     VendorShape(rule: "DigitalOcean", token: "dop" + "_v1_" + rep("a", 64), nearMiss: "dop" + "_v1_" + rep("a", 63)),
     VendorShape(rule: "DigitalOcean", token: "doo" + "_v1_" + rep("a", 64), nearMiss: "dox" + "_v1_" + rep("a", 64),
                 cleanEndToEnd: false),
     VendorShape(rule: "Hugging Face", token: "hf_" + rep("a", 34), nearMiss: "hf_" + rep("a", 33)),
+    VendorShape(rule: "Hugging Face", token: "hf_" + "oauth_" + rep("a", 34), nearMiss: "hf_" + "oauth_" + rep("a", 33)),
+    VendorShape(rule: "Hugging Face", token: "hf_" + rep("a", 60), nearMiss: "hf_" + "other_" + rep("a", 34)),
     VendorShape(rule: "Atlassian", token: "ATATT3" + rep("a", 100), nearMiss: "ATATT3" + rep("a", 99)),
-    VendorShape(rule: "Slack app", token: slackAppHead + rep("a", 64), nearMiss: slackAppHead + rep("a", 63)),
-    VendorShape(rule: "Slack app", token: slackAppHead + rep("a", 64),
-                nearMiss: "xapp-" + "1-" + "a0123456789-" + "1234567890123-" + rep("a", 64), cleanEndToEnd: false),
+    VendorShape(rule: "Atlassian", token: "ATCTT3" + rep("a", 100), nearMiss: "ATBTT3" + rep("a", 100)),
+    VendorShape(rule: "Atlassian", token: "ATATT3" + rep("a", 60) + "=" + rep("a", 60), nearMiss: "ATATT3" + rep("a", 60) + "." + rep("a", 60)),
+    VendorShape(rule: "Slack app", token: slackAppHead + rep("a", 64), nearMiss: slackAppHead),
+    VendorShape(rule: "Slack app", token: slackAppHead + rep("z", 20), nearMiss: "xapp-" + "1-" + "A0123456789-" + "abc"),
+    VendorShape(rule: "Slack app", token: slackAppHead + rep("z", 20),
+                nearMiss: "xapp-" + "x-" + "A0123456789-" + "1234567890123-" + rep("z", 20)),
+    VendorShape(rule: "Slack app", token: slackAppHead + rep("z", 20),
+                nearMiss: "xapp-" + "1-" + "a0123456789-" + "1234567890123-" + rep("z", 20)),
     VendorShape(rule: "Azure storage", token: "AccountKey=" + rep("z", 86) + "==",
                 nearMiss: "AccountKey=" + rep("z", 85) + "=="),
     VendorShape(rule: "Azure storage", token: "AccountKey=" + rep("z", 86) + "==",
                 nearMiss: "AccountKey=" + rep("z", 86) + "="),
 ]
 
-private let gitlabPrefixes = ["ptt", "dt", "rt", "soat", "cbt", "oas", "ft", "imt", "agent", "ffct"]
+private let gitlabPrefixes = ["ptt", "dt", "rt", "rtr", "rct", "jsrt", "wt", "soat", "cbt", "oas", "ft", "imt", "agent", "ffct",
+                              "sat", "hcat", "iamat", "iamrt", "iamac"]
 
 struct RedactorVendorRuleTests {
     @Test("each vendor shape matches its token exactly", arguments: vendorShapes)
@@ -115,9 +127,87 @@ struct RedactorVendorRuleTests {
         #expect(firstMatch("GitLab", in: token) == token)
     }
 
+    @Test("a GitLab token body can hold dots, and a closing full stop is not part of it", arguments: ["rt", "cbt", "oas", "personal"])
+    func gitlabDottedBody(_ kind: String) {
+        let name = kind == "personal" ? "GitLab personal token" : "GitLab"
+        let head = kind == "personal" ? "gl" + "pat-" : "gl" + kind + "-"
+        let token = head + rep("a", 20) + ".01." + rep("b", 9)
+        #expect(firstMatch(name, in: token) == token)
+        #expect(firstMatch(name, in: "see " + token + ". Next") == token)
+        let jwtStyle = head + rep("a", 18) + "." + rep("b", 30) + "." + rep("c", 30)
+        #expect(firstMatch(name, in: jwtStyle) == jwtStyle)
+        #expect(Redactor.scrub("see " + token + ". Next").text == "see [redacted]. Next")
+    }
+
+    @Test("the legacy GitLab runner token needs 20 characters after its prefix")
+    func gitlabLegacyRunner() {
+        let token = "GR" + "1348941" + rep("a", 20)
+        #expect(firstMatch("GitLab legacy runner", in: token) == token)
+        #expect(firstMatch("GitLab legacy runner", in: "GR" + "1348941" + rep("a", 19)) == nil)
+        #expect(firstMatch("GitLab legacy runner", in: "x" + token) == nil)
+        #expect(Redactor.scrub("use " + token).hits >= 1)
+    }
+
+    @Test("a Slack app token may carry the xoxe. prefix, and the prefix is masked with it")
+    func slackAppWithPrefix() {
+        let token = "xoxe." + slackAppHead + rep("z", 20)
+        #expect(firstMatch("Slack app", in: token) == token)
+        #expect(firstMatch("Slack app", in: "xoxe." + "xapp-" + "1-") == nil)
+    }
+
     @Test("an unknown GitLab prefix is left alone")
     func gitlabUnknownPrefix() {
         #expect(firstMatch("GitLab", in: "gl" + "xx-" + rep("a", 30)) == nil)
+    }
+}
+
+struct RedactorCommandLineTests {
+    @Test("a curl user and password is masked in each spelling", arguments: [
+        "-u alice:s3cretpw", "-u=alice:s3cretpw", "--user alice:s3cretpw", "--user=alice:s3cretpw", "-u   alice:s3cretpw",
+        "-u :s3cretpw", "-u " + rep("a", 256) + ":s3cretpw",
+    ])
+    func hits(_ args: String) {
+        let match = firstMatch("curl user", in: "curl " + args + " https://x.test")
+        #expect(match == args + "", "\(args)")
+        #expect(Redactor.scrub("curl " + args + " https://x.test").text == "curl [redacted] https://x.test")
+    }
+
+    @Test("the curl rule keeps its bound on the user part, so a run of -u= is not rescanned from every start")
+    func userPartIsBounded() throws {
+        let pattern = try #require(RedactorRules.all.first { $0.name == "curl user" }).pattern
+        #expect(pattern.contains("{0,256}+"))
+        #expect(!pattern.contains("[^\\s:]*"))
+        #expect(!pattern.contains("\\S+") || pattern.contains("\\S++"))
+    }
+
+    @Test("a password of any length is masked to its end")
+    func longPassword() {
+        let password = rep("p", 100_000)
+        #expect(firstMatch("curl user", in: "-u alice:" + password) == "-u alice:" + password)
+        #expect(Redactor.scrub("run -u alice:" + password + " now").text == "run [redacted] now")
+    }
+
+    @Test("a user name past 256 characters with no colon in it is the one thing no longer matched")
+    func longUser() {
+        #expect(firstMatch("curl user", in: "-u " + rep("a", 257) + ":pw") == nil)
+        #expect(firstMatch("curl user", in: "-u " + rep("a", 256) + ":pw") != nil)
+    }
+
+    @Test("options and users that are not credentials are left alone", arguments: [
+        "curl -u alice https://x.test", "git push -u origin main", "git branch -u origin/main", "tool --user", "tool --user alice --verbose",
+        "-u", "-u=", "--user=alice", "ssh-u alice:pw", "x-u alice:pw", "tail -n 5 -u",
+    ])
+    func nearMisses(_ text: String) {
+        #expect(firstMatch("curl user", in: text) == nil, "\(text)")
+    }
+
+    @Test("a very long run of -u= or --user= is judged once per start and finishes", arguments: ["-u=", "--user=", "-u ", "--user "])
+    func pathological(_ unit: String) {
+        let run = rep(unit, 300_000 / unit.count)
+        #expect(Redactor.scrub(run).hits == 0)
+        // A colon at the very end is within reach of only the last starts, so it is one match.
+        #expect(Redactor.scrub(run + ":pw").hits == 1)
+        #expect(Redactor.scrub(unit + rep(" ", 300_000) + "x").hits == 0)
     }
 }
 
@@ -125,6 +215,7 @@ struct RedactorKeywordHexTests {
     @Test("a keyword, a separator and 32 or 40 hex digits is a secret", arguments: [
         "key: ", "key=", "token: ", "secret = ", "api_key=", "apikey: ", "KEY: ", "Token =",
         "\"key\": \"", "'secret'='", "key:\"", "cache key: ", "the key = ",
+        "AES_KEY: ", "ENCRYPTION_KEY=", "\"encryption_key\": \"", "api-key: ", "key => ", "cache_key = ",
     ])
     func hits(_ lead: String) {
         for digest in [sha32, sha40, sha40.uppercased()] {
@@ -148,9 +239,17 @@ struct RedactorKeywordHexTests {
         "keys: " + sha40, "keyboard: " + sha32, "tokenizer: " + sha32,
         "key: " + String(sha40.prefix(31)), "key: " + String(sha40.prefix(33)), "key: " + String(sha40.prefix(39)),
         "key: " + sha40 + "a", "key: " + sha32 + "g", "key: " + sha32 + "_x", "key " + sha40,
+        "monkey_key_id: " + sha40 + "x", "hotkey => " + sha40, "Keychain=" + sha32, "tokenizer_key " + sha40, "key =>" + sha32 + "g",
+        "key > " + sha40, "key -> " + sha40,
     ])
     func nearMisses(_ text: String) {
         #expect(firstMatch("keyword hex", in: text) == nil, "\(text)")
+    }
+
+    @Test("a word that only ends in the keyword is not the keyword", arguments: ["monkey", "hotkey", "turkey", "whiskey", "Hockey"])
+    func endsInKey(_ word: String) {
+        #expect(firstMatch("keyword hex", in: word + ": " + sha40) == nil)
+        #expect(firstMatch("keyword hex", in: word + "_key: " + sha40) != nil)
     }
 
     @Test("a 41 digit value is not a 40 digit value with a tail")
@@ -219,7 +318,7 @@ struct RedactorPathologicalInputTests {
 
     @Test("a body that is long and one character wrong is judged once")
     func nearMissBodies() {
-        let text = "SG." + rep("z", 21) + "." + rep("y", Self.size)
+        let text = "SG." + rep("z", 15) + "." + rep("y", Self.size)
         #expect(Redactor.scrub(text).hits == 0)
         let azure = "AccountKey=" + rep("z", 85) + rep("=", Self.size)
         #expect(Redactor.scrub(azure).hits == 0)
@@ -302,5 +401,39 @@ struct BenignCorpusTests {
         #expect(verdict(content: secret) == .no(.secret))
         #expect(verdict(content: "let x = 1\n", title: secret) == .no(.secret))
         #expect(alertTitle(secret) == nil)
+    }
+}
+
+// MARK: - The early-exit check
+
+struct RedactorContainsSecretTests {
+    @Test("containsSecret agrees with scrub on every sample the rule tests use", arguments:
+            benignCorpus + vendorShapes.flatMap { [$0.token, $0.nearMiss] }
+            + RedactorTests.positives.map(\.input) + RedactorTests.moreShapes.map(\.input)
+            + ["", "key: " + sha40, "token=" + sha32, "the key is " + sha40, "-u alice:pw", "-u alice", rep("a", 40), "x " + rep("z", 5_000)])
+    func agrees(_ text: String) {
+        #expect(Redactor.containsSecret(text) == (Redactor.scrub(text).hits > 0), "\(text)")
+    }
+
+    @Test("non-ASCII text is judged the same way, and a secret inside it is found", arguments: [
+        "caf\u{E9} \u{2014} key: " + sha40, "\u{65E5}\u{672C}\u{8A9E} token=" + sha32, "\u{1F468}\u{200D}\u{1F469} sk_" + "live_" + rep("a", 24),
+        "e\u{301}\u{302} npm_" + rep("a", 36), "\u{65E5}\u{672C}\u{8A9E} \u{2014} plain words", "e\u{301}\u{302} the cache key is " + sha40,
+        "\u{1F468}\u{200D}\u{1F469} -u alice:pw", "\u{1F468}\u{200D}\u{1F469} -u alice", rep("\u{65E5}", 40), "\u{2014} aB3dE5gH7jK9mN1pQ3sT5vW7yZ2cF4hJ6lO8rU0x",
+    ])
+    func nonASCII(_ text: String) {
+        #expect(Redactor.containsSecret(text) == (Redactor.scrub(text).hits > 0), "\(text)")
+    }
+
+    @Test("a run found only by entropy is found, and a low-entropy run of the same length is not")
+    func entropyRun() {
+        #expect(Redactor.containsSecret("blob aB3dE5gH7jK9mN1pQ3sT5vW7yZ2cF4hJ6lO8rU0x end"))
+        #expect(!Redactor.containsSecret("blob " + rep("ab", 30) + " end"))
+    }
+
+    @Test("many short matches and a long run with none both finish")
+    func manyMatches() {
+        #expect(Redactor.containsSecret(rep("-pa ", 125_000)))
+        #expect(!Redactor.containsSecret(rep("-u=", 100_000)))
+        #expect(!Redactor.containsSecret(rep("key ", 100_000)))
     }
 }

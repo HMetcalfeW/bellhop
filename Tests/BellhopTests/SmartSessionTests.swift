@@ -374,6 +374,26 @@ private func hookJoined(_ head: String, _ tail: String) -> String { head + " …
         #expect(try request(false)?.task == .turnSummary)
     }
 
+    @Test(arguments: ["a JSON true", "the number 1", "the number 1.0", "the string true", "a JSON false"])
+    func onlyAJSONTrueIsTheHooksVerdict(_ kind: String) throws {
+        let value: Any = switch kind {
+        case "a JSON true": true
+        case "the number 1": 1
+        case "the number 1.0": 1.0
+        case "the string true": "true"
+        default: false
+        }
+        let expected = kind == "a JSON true"
+        var s = session()
+        s.apply("UserPromptSubmit", [:], at: at(1))
+        s.apply("Stop", ["last_assistant_message": "Shall I merge the branch now?", HookDialect.hadSecretKey: value], at: at(2))
+        #expect(try #require(s.lastMessageTail).fullMessageHadSecret == expected, "\(kind)")
+        // The same value after the wire decoder.
+        let wire = try JSONSerialization.data(withJSONObject: [HookDialect.hadSecretKey: value])
+        let decoded = try #require(try JSONSerialization.jsonObject(with: wire) as? [String: Any])
+        #expect(AgentSession.isJSONTrue(decoded[HookDialect.hadSecretKey]) == expected, "\(kind)")
+    }
+
     @Test func aSecretOnlyInTheMiddleTheHookDroppedSkipsTheRequest() throws {
         func wire(middle: String) -> [String: Any] {
             let words = "plain words go here. "

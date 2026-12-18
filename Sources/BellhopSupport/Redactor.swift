@@ -28,6 +28,21 @@ public enum Redactor {
         return (out as String, hits)
     }
 
+    /// True exactly when `scrub(text).hits > 0`, without building the masked text. The first rule that matches
+    /// the original text is a hit in `scrub` too (the rules before it left the text alone), and when no rule
+    /// matches, `scrub` reaches its entropy check on the original text. Stopping at the first match matters
+    /// to a caller with a deadline: masking many short matches rewrites the tail of the text each time, which
+    /// grows with the square of the match count.
+    public static func containsSecret(_ text: String) -> Bool {
+        // Each call below takes a Swift string and would copy it into UTF-16 for the engine, which on text with
+        // non-ASCII characters costs more than the match. One bridged copy serves every rule.
+        let ns = NSString(string: text)
+        let bridged = ns as String
+        let whole = NSRange(location: 0, length: ns.length)
+        if patterns.contains(where: { $0.firstMatch(in: bridged, range: whole) != nil }) { return true }
+        return run.matches(in: bridged, range: whole).contains { isSecretRun(ns.substring(with: $0.range)) }
+    }
+
     /// Long, random-looking runs. Replaced back to front so earlier ranges stay valid.
     private static func scrubEntropyRuns(_ out: NSMutableString) -> Int {
         let matches = run.matches(in: out as String, range: NSRange(location: 0, length: out.length))
