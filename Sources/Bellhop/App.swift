@@ -125,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.loadSpool()
 
         let server = EventServer(path: Paths.socket) { [weak self] envelope in
+            guard EventServer.acceptsHookEnvelope(envelope) else { return }
             self?.usage.receive(envelope)
             self?.store.ingest(envelope)
         }
@@ -228,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        server?.stop()
         approval?.server.stop()
     }
 }
