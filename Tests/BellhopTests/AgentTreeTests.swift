@@ -686,6 +686,22 @@ import Testing
         #expect(jumped == "tree")
     }
 
+    @Test(arguments: [false, true])
+    func aLiveApprovalWaiterIsSpokenAsClickToAnswerNotPossiblyStale(waiting: Bool) async throws {
+        let store = try retainedApprovalFixture(restored: false)
+        store.prune(now: Self.referenceDate.addingTimeInterval(AgentSession.subagentExpiry + 4), alive: { _ in true })
+        try #require(store.sessions["tree"]?.possiblyStaleApproval == true)
+
+        let rig = try Rig(hosted: true, accessibilityFixture: true, fixture: store, peekID: "tree")
+        if waiting { rig.controller.ui.approval.waiting = ["tree"] }
+        try await rig.waitForUpdate { rig.frame(.jump("tree")) != nil }
+        let hosted = try #require(rig.window?.contentView)
+        hosted.layoutSubtreeIfNeeded()
+        let spoken = accessibilityElements(in: hosted).flatMap { [$0.label, $0.value].compactMap { $0 } }
+        #expect(spoken.contains { $0.contains("Possibly stale") } == !waiting)
+        #expect(spoken.contains { $0.contains("Click to answer") } == waiting)
+    }
+
     private func retainedApprovalFixture(restored: Bool) throws -> SessionStore {
         _ = TestEnv.support
         let home = TestEnv.support.appendingPathComponent(UUID().uuidString)

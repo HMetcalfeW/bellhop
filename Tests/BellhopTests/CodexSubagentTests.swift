@@ -710,12 +710,15 @@ import Testing
         try #require(stale.possiblyStaleApproval)
         #expect(PeekPolicy.trailing(for: stale, waiting: true, count: 1) == .clickToAnswer)
         #expect(PeekPolicy.trailing(for: stale, waiting: false, count: 1) == .possiblyStale)
+        #expect(PeekPolicy.spokenStatus(for: stale, waiting: true) == "Click to answer")
+        #expect(PeekPolicy.spokenStatus(for: stale, waiting: false) == RowText.possiblyStale)
 
         h.event("PreToolUse", id, AgentSession.subagentExpiry + 3, child: id, extra: ["tool_name": "Write"])
         let fresh = try #require(h.store.sessions[id])
         #expect(!fresh.possiblyStaleApproval)
         #expect(PeekPolicy.trailing(for: fresh, waiting: false, count: 1) == .elapsed)
         #expect(PeekPolicy.trailing(for: fresh, waiting: false, count: 2) == .nothing)
+        #expect(PeekPolicy.spokenStatus(for: fresh, waiting: false) == nil)
     }
 
     @Test func ordinaryWorkerApprovalKeepsItsExistingExpiryWithoutStaleLabel() throws {

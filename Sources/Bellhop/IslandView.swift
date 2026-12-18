@@ -1354,7 +1354,7 @@ struct SessionRow: View {
                         .frame(height: Metrics.metaLine, alignment: .topLeading)
                 }
                 ActivityLine(activity: RowText.activity(s),
-                             accessibilityStatus: inPeek && s.possiblyStaleApproval ? RowText.possiblyStale : nil)
+                             accessibilityStatus: inPeek ? PeekPolicy.spokenStatus(for: s, waiting: ui.approval.waiting.contains(s.id)) : nil)
                     .frame(height: 16).padding(.top, compact ? 1 : 4)
                 if let a, a.hasAction {
                     ActionLine(attention: a).frame(height: 16).padding(.top, compact ? 1 : 6)
