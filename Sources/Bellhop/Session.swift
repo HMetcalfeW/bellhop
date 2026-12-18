@@ -223,6 +223,8 @@ struct AgentSession: Identifiable, Equatable {
     }
     /// The Codex worker model owns this request; root hook events only change their own requests.
     private var codexSubagentRequest: CodexSubagents.Request?
+    /// Every open worker request, not only the newest one, so a question under a newer approval still counts.
+    private var codexSubagentRequests: [CodexSubagents.Request] = []
     private var codexWaitingSubagentIDs: Set<String> = []
     private(set) var possiblyStaleWorkerIDs: Set<String> = []
     var possiblyStaleDetachedApproval = false
@@ -250,9 +252,17 @@ struct AgentSession: Identifiable, Equatable {
         return codexSubagentRequest?.possiblyStale == true
     }
 
-    /// A newer permission may be on top of a question that still needs an answer.
+    /// A newer permission may be on top of a question that still needs an answer. Codex workers' questions
+    /// count too; a worker request already held as a pending one is counted once.
     var openQuestions: OpenQuestions? {
-        let questions = pendingAttention.filter { $0.attention.kind == .question && $0.at != .distantPast }
+        var questions = pendingAttention.filter { $0.attention.kind == .question && $0.at != .distantPast }
+            .map { (at: $0.at, attention: $0.attention) }
+        let pendingWorkers = Set(pendingAttention.compactMap(\.agentID))
+        let workers = codexSubagentRequests
+            .filter { $0.attention.kind == .question && !pendingWorkers.contains($0.id) }
+            .sorted { ($0.time, $0.id) < ($1.time, $1.id) }
+        questions += workers.map { (at: $0.time, attention: $0.attention) }
+        questions.sort { $0.at < $1.at }
         guard let first = questions.first else { return nil }
         let count = questions.reduce(0) { $0 + $1.attention.questionCount }
         return OpenQuestions(count: count, since: first.at, firstDetail: first.attention.detail)
@@ -627,6 +637,7 @@ extension AgentSession {
         subagents = children + fallback
         let request = requests.max { ($0.time, $0.id) < ($1.time, $1.id) }
         codexSubagentRequest = request
+        codexSubagentRequests = requests
         codexWaitingSubagentIDs = Set(requests.map(\.id))
         possiblyStaleWorkerIDs = Set(requests.lazy.filter(\.possiblyStale).map(\.id))
         settle(at: max(phaseSince, ts, request?.time ?? ts))

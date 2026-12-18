@@ -411,6 +411,67 @@ import Testing
         #expect(controller.ui.mode == .collapsed)
     }
 
+    private func ask(_ text: String) -> [String: Any] {
+        ["tool_name": "AskUserQuestion", "tool_use_id": "ask-\(text)",
+         "tool_input": ["questions": [["question": text]]]]
+    }
+
+    @Test func aCodexWorkersQuestionIsAnOpenQuestionAndFindsWithIsQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        store.ingest(h.event("PermissionRequest", 1, tool: ask("Which fixture?")))
+        let root = try #require(store.sessions["root"])
+        #expect(root.attention?.kind == .question && root.attentionFrom == "worker")
+        #expect(root.openQuestions?.count == 1)
+        #expect(root.openQuestions?.preview == "Which fixture?")
+        #expect(SessionMatch.find("is:question ", live: [root], history: []).map(\.target) == [.jump("root")])
+    }
+
+    @Test func aCodexWorkersPermissionIsNotAnOpenQuestion() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        store.ingest(h.event("PermissionRequest", 1, tool: Approval.permission.tool))
+        let root = try #require(store.sessions["root"])
+        #expect(root.waitingSubagentIDs == ["worker"])
+        #expect(root.openQuestions == nil)
+        #expect(SessionMatch.find("is:question ", live: [root], history: []).isEmpty)
+    }
+
+    @Test(arguments: ["PostToolUse", "SubagentStop"])
+    func anAnsweredOrEndedCodexWorkerQuestionLeavesTheCount(closing: String) throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        let question = ask("Which fixture?")
+        store.ingest(h.event("PermissionRequest", 1, tool: question))
+        try #require(store.sessions["root"]?.openQuestions?.count == 1)
+        store.ingest(h.event(closing, 2, tool: closing == "PostToolUse" ? question : [:]))
+        #expect(store.sessions["root"]?.waitingSubagentIDs.isEmpty == true)
+        #expect(store.sessions["root"]?.openQuestions == nil)
+    }
+
+    @Test func everyCodexWorkersQuestionCountsOldestFirstAndANewerPermissionDoesNotHideThem() throws {
+        let h = try Harness()
+        defer { h.clean() }
+        let store = h.restart()
+        store.ingest(h.event("PermissionRequest", 1, worker: "first", turn: "t1", tool: ask("Older question?")))
+        store.ingest(h.event("PermissionRequest", 2, worker: "second", turn: "t2", tool: ask("Newer question?")))
+        store.ingest(h.event("PermissionRequest", 3, worker: "third", turn: "t3", tool: Approval.permission.tool))
+        let root = try #require(store.sessions["root"])
+        #expect(root.attention?.kind == .permission)
+        #expect(root.waitingSubagentIDs == ["first", "second", "third"])
+        let open = try #require(root.openQuestions)
+        #expect(open.count == 2)
+        #expect(open.preview == "Older question?")
+        #expect(open.since == root.subagents.first { $0.id == "first" }?.lastSeenAt)
+
+        store.ingest(h.event("PostToolUse", 4, worker: "first", turn: "t1", tool: ask("Older question?")))
+        #expect(store.sessions["root"]?.openQuestions?.count == 1)
+        #expect(store.sessions["root"]?.openQuestions?.preview == "Newer question?")
+    }
+
     @Test func anonymousApprovalsRemainMatchedByInputAcrossRestart() throws {
         let h = try Harness()
         defer { h.clean() }
