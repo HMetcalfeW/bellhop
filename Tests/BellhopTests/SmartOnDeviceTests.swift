@@ -133,10 +133,40 @@ private func classifier(_ model: OnDeviceModel, sleeps: NeverSleeps = NeverSleep
 // MARK: - Classifier
 
 struct SmartOnDeviceClassifierTests {
-    @Test func textPassesThroughUntouched() async {
-        let model = FakeOnDeviceModel(reply: .text("  \"Fix hover delay.\"  "))
+    @Test func aOneLineReplyIsUnchangedAndQuotesAndPunctuationAreLeftToTheCaller() async {
+        let model = FakeOnDeviceModel(reply: .text("\"Fix hover delay.\""))
         let result = await classifier(model).classify(titleRequest())
-        #expect(result == .success("  \"Fix hover delay.\"  "))
+        #expect(result == .success("\"Fix hover delay.\""))
+    }
+
+    @Test func aStraySecondLineIsDropped() async {
+        let model = FakeOnDeviceModel(reply: .text("Island hover issue\n\nTask: Fix hover animation"))
+        let result = await classifier(model).classify(titleRequest())
+        #expect(result == .success("Island hover issue"))
+    }
+
+    @Test(arguments: [
+        "\n\n  Fix hover delay  \nSecond line",
+        "   Fix hover delay\t",
+        "\r\n \t \r\nFix hover delay\r\nmore",
+    ])
+    func theFirstNonEmptyLineIsReturnedTrimmed(reply: String) async {
+        let model = FakeOnDeviceModel(reply: .text(reply))
+        let result = await classifier(model).classify(titleRequest())
+        #expect(result == .success("Fix hover delay"))
+    }
+
+    @Test(arguments: ["", "   ", "\n\n", " \n\t\n  "])
+    func aReplyWithNoNonEmptyLineIsANoResult(reply: String) async {
+        let model = FakeOnDeviceModel(reply: .text(reply))
+        let result = await classifier(model).classify(titleRequest())
+        #expect(result == .success(""))
+    }
+
+    @Test func aLabelledFirstLineIsKeptSoTheCallerCanRejectIt() async {
+        let model = FakeOnDeviceModel(reply: .text("Task: Fix hover animation\nFix hover animation\nTitle: Fix hover"))
+        let result = await classifier(model).classify(titleRequest())
+        #expect(result == .success("Task: Fix hover animation"))
     }
 
     @Test func aTitleRequestCallsTheModelOnceWithTheInstructions() async {
@@ -245,6 +275,15 @@ struct SmartOnDeviceBudgetTests {
         #expect(text.count <= 1_000)
         #expect(text.count > 100)
         #expect(!text.lowercased().contains("bellhop"))
+    }
+
+    @Test func theInstructionsAskForOneLineAfterTheExamples() throws {
+        let lines = OnDeviceClassifier.instructions.split(separator: "\n").map(String.init)
+        let sentence = "Reply with the title only, on a single line."
+        #expect(lines.filter { $0 == sentence }.count == 1)
+        #expect(lines.last == sentence)
+        let lastExample = try #require(lines.lastIndex { $0.hasPrefix("Example reply:") })
+        #expect(lastExample == lines.count - 2)
     }
 
     @Test func aPromptWithinTheLimitIsUnchanged() {

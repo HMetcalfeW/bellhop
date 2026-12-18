@@ -896,6 +896,30 @@ final class SessionStore {
         jumpHints(forThread: session.id, activeAt: session.updatedAt)
     }
 
+    /// What stopping a session's process needs that its row does not hold: the pid with the start time
+    /// the hook recorded for it, the TUI a sweep pinned, and what the store knows about other TUIs.
+    /// Nil for an id with no row. A Codex row's recorded start is not used: its hooks run in the shared
+    /// daemon, so that start is the daemon's and the row's own process is the pin. A Claude row whose
+    /// process another Claude row also claims (`/clear` or `/resume` start a new session id in the same
+    /// process, and the older row is dropped when the new one starts, but a row kept by a missed event
+    /// would still say the same) has no recorded start, so it is not verifiable and is never stopped.
+    func restartContext(for id: String) -> RestartContext? {
+        guard let row = sessions[id] else { return nil }
+        var recorded: Date?
+        if !Liveness.tracksTUI(row), let start = pidStarts[id], start.isFinite, start > 0,
+           !sharesProcess(row) {
+            recorded = Date(timeIntervalSince1970: start)
+        }
+        return RestartContext(pid: row.pid, recordedStart: recorded, pin: tuiPins[id], tty: row.tty,
+                              jumpHints: jumpHints(for: row))
+    }
+
+    /// Whether another Claude row records the same process (pid) as this one.
+    private func sharesProcess(_ row: AgentSession) -> Bool {
+        guard row.agent == "claude", row.pid > 0 else { return false }
+        return sessions.values.contains { $0.id != row.id && $0.agent == "claude" && $0.pid == row.pid }
+    }
+
     /// A subagent that never sent `SubagentStop` must not hold a session at working forever.
     /// This is housekeeping, not a your-turn moment: it is late by up to the expiry, so it neither
     /// sounds nor peeks.

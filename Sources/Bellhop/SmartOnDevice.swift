@@ -38,6 +38,7 @@ struct OnDeviceClassifier: SmartClassifier {
         You name coding-agent sessions. Given the user's first request and latest request, reply with a title of at most 6 words and under 50 characters, no quotes, no trailing period, no preamble. Name the task, not the tool.
         Example reply: Speed up image export
         Example reply: Fix login redirect loop
+        Reply with the title only, on a single line.
         """
     /// The model's context window is small, and one CJK character or emoji can cost more than a
     /// token, so text that is mostly outside ASCII gets half the room.
@@ -54,11 +55,23 @@ struct OnDeviceClassifier: SmartClassifier {
         guard request.task == .title, !Task.isCancelled, let prompt = Self.prompt(for: request),
               model.status() == .available else { return .success("") }
         switch await race(prompt: prompt) {
-        case .reply(.text(let text)): return .success(text)
+        case .reply(.text(let text)): return .success(Self.firstLine(of: text))
         case .reply(.failed(let error)): return Self.result(for: error)
         case .timedOut: return .failure(.timedOut)
         case .cancelled: return .success("")
         }
+    }
+
+    /// The model sometimes writes several titles on separate lines, or a title and then a sentence or
+    /// a labelled repeat. The first non-empty line is the title it meant; the rest would only push a
+    /// good title over the length limit. A first line that is itself a label or chatter is kept as
+    /// written, so the caller's own rules reject it.
+    static func firstLine(of text: String) -> String {
+        for line in text.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return ""
     }
 
     /// What each failure means to the caller. A reply the model would not or could not give is
