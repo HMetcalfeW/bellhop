@@ -58,6 +58,9 @@ enum SettingsEffect: Equatable {
     case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
+    case updatePrimary       // About's first Updates row: check, update or restart, whichever the phase offers
+    case setUpdateChecks(Bool)   // About's Check Automatically switch
+    case openReleases        // About's Release Notes row: opens `AboutInfo.releasesURL`, never data
     case protectPhonePairing(Bool)
     case quit
 }
@@ -270,6 +273,7 @@ final class SettingsModel {
     var pageHeight: CGFloat {
         SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
+            + (route == .about && system.update != nil ? SettingsLayout.aboutUpdates : 0)
             + (route == .general ? usageGroupExtraHeight : 0)
     }
 
@@ -380,7 +384,8 @@ final class SettingsModel {
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
-             .openRepository, .quit:
+             .openRepository, .quit,
+             .updatePrimary, .toggleUpdateChecks, .openReleases:
             menu(a)
         }
     }
@@ -764,6 +769,17 @@ extension SettingsModel {
         case .quit:
             guard route == .about else { return }
             effect(.quit)
+        case .updatePrimary:
+            // A row that is dimmed while a step runs is not a target, and neither is its key.
+            guard route == .about, updatePrimaryIsTarget else { return }
+            effect(.updatePrimary)
+        case .toggleUpdateChecks:
+            guard route == .about, system.update != nil else { return }
+            system.updateChecksAutomatically.toggle()
+            effect(.setUpdateChecks(system.updateChecksAutomatically))
+        case .openReleases:
+            guard route == .about else { return }
+            effect(.openReleases)
         default: break
         }
     }
@@ -858,7 +874,8 @@ extension SettingsModel {
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
                 + (system.showsAgyUsage ? [.toggleAgyUsage] : []) + [.openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
-        case .about: [.openRepository, .quit]
+        case .about:
+            updateKeyRows + [.openRepository, .quit]
         case .smart: smartKeyRows
         case .smartModel: smart.modelKeyRows
         case .smartSent: []
@@ -867,6 +884,19 @@ extension SettingsModel {
         case .agents(let page): agents.keyRows(for: page).map(SettingsAction.agents)
         case .picker(let slot): pickerKeyRows(slot)
         }
+    }
+
+    /// Whether About's first Updates row offers an action in this phase; false with no updater.
+    private var updatePrimaryIsTarget: Bool {
+        guard let phase = system.update else { return false }
+        return SystemRows.updateRow(phase, automaticChecks: system.updateChecksAutomatically).isTarget
+    }
+
+    /// About's Updates rows, none without an updater. The first is a stop only where it is a target:
+    /// a dimmed row shows nothing and does nothing, so the arrow keys pass it.
+    private var updateKeyRows: [SettingsAction] {
+        guard system.update != nil else { return [] }
+        return (updatePrimaryIsTarget ? [.updatePrimary] : []) + [.toggleUpdateChecks, .openReleases]
     }
 
     /// The provider rows that can be picked, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
@@ -1811,6 +1841,10 @@ enum SettingsMenuDemoState: String, CaseIterable {
          generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
          generalAgyUsageError = "general-usage-agy-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
+    case aboutSource = "about-source", aboutUpdateAvailable = "about-update-available",
+         aboutUpdateDownloading = "about-update-downloading", aboutUpdateReady = "about-update-ready",
+         aboutUpdateFailed = "about-update-failed", aboutUpdateHover = "about-update-hover",
+         aboutUpdateLong = "about-update-long"
     case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
     var fileName: String { "settings-\(rawValue)" }
@@ -1823,7 +1857,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
-        case .about: .about
+        case .about, .aboutSource, .aboutUpdateAvailable, .aboutUpdateDownloading, .aboutUpdateReady,
+             .aboutUpdateFailed, .aboutUpdateHover, .aboutUpdateLong: .about
         }
     }
 
@@ -1863,7 +1898,14 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
-        case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .about: .healthy
+        case .root, .rootHover, .hooks, .hooksConfirm, .hooksReceiving, .waitingShortcut, .aboutSource: .healthy
+        case .about: .release(.idle)
+        case .aboutUpdateAvailable, .aboutUpdateHover: .release(.available("0.3.1"))
+        case .aboutUpdateDownloading: .release(.downloading("0.3.1", fraction: 0.42))
+        case .aboutUpdateReady: .release(.ready("0.3.1"))
+        case .aboutUpdateFailed: .release(.failed(.unreachable))
+        // The longest version string the row and the notice have to hold.
+        case .aboutUpdateLong: .release(.available("10.10.10"), version: "10.10.9", build: "1009")
         }
     }
 
@@ -1877,6 +1919,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
              .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .toggleHoverOpen
         case .about: .openRepository
+        case .aboutUpdateHover: .updatePrimary
         default: nil
         }
     }

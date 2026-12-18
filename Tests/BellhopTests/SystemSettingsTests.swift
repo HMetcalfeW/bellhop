@@ -687,6 +687,82 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
     @Test func theLicenseIsMIT() {
         #expect(AboutInfo.license == "MIT")
     }
+
+    @Test func theReleasesPageIsTheRepositoryPlusReleases() {
+        let url = AboutInfo.releasesURL
+        #expect(url.absoluteString == "https://github.com/HMetcalfeW/bellhop/releases")
+        #expect(url.scheme == "https" && url.host == "github.com" && url.query == nil && url.fragment == nil)
+        #expect(url != AboutInfo.repositoryURL)
+    }
+
+    @Test func aStateHasNoUpdaterUntilOneIsGiven() {
+        #expect(SystemSettingsState().update == nil, "a source build")
+        #expect(SystemSettingsState.healthy.update == nil)
+        #expect(SystemSettingsState().updateChecksAutomatically)
+    }
+
+    // MARK: The Updates group's first row and its footnote, for every phase
+
+    private typealias Expected = (title: String, value: String?, target: Bool, footnote: String)
+    private static let quiet = "Bellhop checks GitHub once a day."
+    private static let restart = "Bellhop closes for a moment and your sessions keep running. If you quit instead, the update installs then."
+
+    private static let phaseRows: [(UpdatePhase, Expected)] = [
+        (.idle, ("Check for Updates", nil, true, quiet)),
+        (.checking, ("Checking…", nil, false, quiet)),
+        (.upToDate, ("Check for Updates", "Up to date", true, quiet)),
+        (.available("0.3.1"), ("Update to 0.3.1", "Update", true, quiet)),
+        (.downloading("0.3.1", fraction: 0.42), ("Downloading 0.3.1…", "42%", false, quiet)),
+        (.downloading("0.3.1", fraction: nil), ("Downloading 0.3.1…", nil, false, quiet)),
+        (.downloading("0.3.1", fraction: 1), ("Downloading 0.3.1…", "100%", false, quiet)),
+        (.preparing("0.3.1"), ("Preparing 0.3.1…", nil, false, quiet)),
+        (.ready("0.3.1"), ("Restart to Update", "0.3.1", true, restart)),
+        (.installing("0.3.1"), ("Installing 0.3.1…", nil, false, restart)),
+        (.failed(.unreachable), ("Check for Updates", nil, true, "Couldn't reach GitHub to check for updates.")),
+        (.failed(.wrongLocation), ("Check for Updates", nil, true, "Move Bellhop to your Applications folder to update it.")),
+        (.failed(.noPermission), ("Check for Updates", nil, true, "Bellhop doesn't have permission to replace itself here.")),
+        (.failed(.other(code: 4005)), ("Check for Updates", nil, true, "The update couldn't be installed (error 4005).")),
+        (.available("10.10.10"), ("Update to 10.10.10", "Update", true, quiet)),
+    ]
+
+    @Test(arguments: phaseRows.indices)
+    func everyPhaseHasItsRowValueTargetAndFootnote(index: Int) {
+        let (phase, expected) = Self.phaseRows[index]
+        let row = SystemRows.updateRow(phase, automaticChecks: true)
+        #expect(row.title == expected.title, "\(phase)")
+        #expect(row.value == expected.value, "\(phase)")
+        #expect(row.isTarget == expected.target, "\(phase)")
+        #expect(row.footnote == expected.footnote, "\(phase)")
+    }
+
+    @Test func onlyAFailureIsDrawnInSecondaryGrey() {
+        for (phase, _) in Self.phaseRows {
+            let isFailure: Bool = { if case .failed = phase { true } else { false } }()
+            #expect(SystemRows.updateRow(phase, automaticChecks: true).level == (isFailure ? .secondary : .tertiary), "\(phase)")
+        }
+    }
+
+    @Test func withTheSwitchOffTheQuietFootnoteSaysSoAndTheOthersAreUnchanged() {
+        for phase in [UpdatePhase.idle, .checking, .upToDate, .available("0.3.1"), .downloading("0.3.1", fraction: 0.5),
+                      .preparing("0.3.1")] {
+            #expect(SystemRows.updateRow(phase, automaticChecks: false).footnote == "Automatic checks are off.", "\(phase)")
+        }
+        for phase in [UpdatePhase.ready("0.3.1"), .installing("0.3.1"), .failed(.unreachable)] {
+            #expect(SystemRows.updateRow(phase, automaticChecks: false)
+                    == SystemRows.updateRow(phase, automaticChecks: true), "\(phase): about the update, not the checks")
+        }
+    }
+
+    @Test func theFractionIsRoundedToAWholePercent() {
+        #expect(SystemRows.updateRow(.downloading("1", fraction: 1.0), automaticChecks: true).value == "100%")
+        #expect(SystemRows.updateRow(.downloading("1", fraction: 0.004), automaticChecks: true).value == "0%")
+    }
+
+    @Test func theFixtureStateCarriesAnUpdaterAndOnlyTheNamedStatesLackOne() {
+        let state = SystemSettingsState.release(.ready("0.3.1"))
+        #expect(state.update == .ready("0.3.1") && state.version == "0.3.0")
+        #expect(SystemSettingsState.healthy.update == nil)
+    }
 }
 
 @Suite struct DemoStateTests {

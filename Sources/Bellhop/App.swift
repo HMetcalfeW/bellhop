@@ -185,6 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         island.eventSocketResult(socketFailure)
         island.restartApp = { AppRelauncher.live().restart() }
         island.updateWatch = UpdateWatch.live()
+        // Nil in a source build: the island then has no updater at all, and `--snapshot` never gets here.
+        island.updates = MainActor.assumeIsolated { Updates.live() }
         updateTimer = Timer.scheduledTimer(withTimeInterval: UpdateWatch.pollInterval, repeats: true) { [weak island] _ in
             island?.checkForUpdate()
         }
