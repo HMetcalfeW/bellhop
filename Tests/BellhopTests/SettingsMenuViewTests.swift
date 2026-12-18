@@ -395,10 +395,22 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(withUpdater.keyRows == [.updatePrimary, .toggleUpdateChecks, .openReleases, .openRepository, .quit])
         let source = opened(EffectLog())
         source.perform(.openPage(.about))
-        #expect(source.keyRows == [.openRepository, .quit], "today's page")
-        #expect(source.pageHeight == SettingsLayout.compact, "and today's height")
+        #expect(source.keyRows == [.openRepository, .quit], "without an updater About lists only GitHub and Quit")
+        #expect(source.pageHeight == SettingsLayout.compact, "and keeps the short page height")
         #expect(withUpdater.pageHeight == SettingsLayout.compact + SettingsLayout.aboutUpdates)
         #expect(SettingsLayout.compact + SettingsLayout.aboutUpdates <= SettingsLayout.full)
+    }
+
+    @Test func aDimmedFirstRowIsNotAKeyStopAndTheOtherTwoStillAre() {
+        for phase in [UpdatePhase.checking, .downloading("0.3.1", fraction: 0.3), .downloading("0.3.1", fraction: nil),
+                      .preparing("0.3.1"), .installing("0.3.1")] {
+            let (model, _) = aboutWithUpdater(phase)
+            #expect(model.keyRows == [.toggleUpdateChecks, .openReleases, .openRepository, .quit], "\(phase)")
+        }
+        for phase in [UpdatePhase.idle, .upToDate, .available("0.3.1"), .ready("0.3.1"), .failed(.unreachable)] {
+            let (model, _) = aboutWithUpdater(phase)
+            #expect(model.keyRows.first == .updatePrimary, "\(phase)")
+        }
     }
 
     @Test func theFirstRowAsksTheUpdaterOnlyWhereThePhaseOffersAnAction() {

@@ -101,6 +101,42 @@ private final class UpdateRig {
         #expect(rig.engine.checks == 0, "and a press never starts another check")
     }
 
+    @Test func aPressBeforeTheRowCatchesUpWithTheModelDoesNotInstall() async throws {
+        let rig = UpdateRig()
+        try await rig.offer()
+        rig.controller.perform(.notice(.update))
+        rig.model.extracting()
+        try await mainActorWait { rig.notice?.title == "Preparing Bellhop 0.3.1…" }
+        // The model is ready to install, but the row still says Preparing: nothing has run on the main queue yet.
+        rig.model.readyToInstall(reply: rig.replies.reply)
+        #expect(rig.notice?.button == nil)
+        rig.controller.perform(.notice(.update))
+        #expect(rig.replies.answers == [.install], "a row with no button cannot install")
+        #expect(rig.model.phase == .ready("0.3.1"))
+        try await mainActorWait { rig.notice?.button?.label == "Restart" }
+    }
+
+    @Test func aHighlightOnTheButtonDoesNotCarryToTheNextStage() async throws {
+        let rig = UpdateRig()
+        try await rig.offer()
+        rig.controller.ui.hovered = .notice(.update)
+        rig.controller.perform(.notice(.update))
+        try await mainActorWait { rig.notice?.button == nil }
+        #expect(rig.controller.ui.hovered == nil, "nothing is lit on a row with no button")
+        rig.model.readyToInstall(reply: rig.replies.reply)
+        try await mainActorWait { rig.notice?.button?.label == "Restart" }
+        #expect(rig.controller.ui.hovered == nil, "Restart does not appear pre-highlighted")
+    }
+
+    @Test func aHighlightElsewhereIsLeftAloneWhenTheStageChanges() async throws {
+        let rig = UpdateRig()
+        try await rig.offer()
+        rig.controller.ui.hovered = .notice(.retrySocket)
+        rig.controller.perform(.notice(.update))
+        try await mainActorWait { rig.notice?.button == nil }
+        #expect(rig.controller.ui.hovered == .notice(.retrySocket))
+    }
+
     @Test func theRestartButtonAppearsWhenTheDownloadIsReadyAndInstallsOnce() async throws {
         let rig = UpdateRig()
         try await rig.offer()

@@ -701,7 +701,7 @@ private let updateFailed = ClaudeHookStatus.failed(.update, last: nil)
         #expect(SystemSettingsState().updateChecksAutomatically)
     }
 
-    // MARK: The Updates group's first row, for every phase of the plan's table
+    // MARK: The Updates group's first row and its footnote, for every phase
 
     private typealias Expected = (title: String, value: String?, target: Bool, footnote: String)
     private static let quiet = "Bellhop checks GitHub once a day."

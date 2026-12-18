@@ -1259,12 +1259,21 @@ final class IslandController: NSObject {
         raiseNotice(.eventSocketFailed(reason: StatusNotice.socketReason(failure)))
     }
 
-    /// Keeps the notice and About's state in step with the updater, now and after every change.
+    /// The three buttons of the update notice are one target, so a highlight on one would carry over
+    /// to the next stage (a pre-lit Restart). It is dropped whenever the stage changes.
+    private func dropUpdateHighlight() {
+        guard ui.hovered == .notice(.update) else { return }
+        keyHighlighted = false
+        ui.hovered = nil
+    }
+
+    /// Keeps the notice and About's state in step with the updater, from the moment it is set and after every change.
     /// The change handler runs before the value changes, so it only hops to the main queue and reads there.
     private func followUpdates() {
         updatesEpoch += 1
         let epoch = updatesEpoch
         guard let updates else {
+            dropUpdateHighlight()
             clearNotice(.appUpdate)
             settingsModel?.updateSystem { $0.update = nil }
             return
@@ -1278,7 +1287,10 @@ final class IslandController: NSObject {
                 }
             }
         }
-        if let notice = StatusNotice.appUpdate(for: phase) {
+        let shown = ui.notices.items.first { $0.kind == .appUpdate }?.update
+        let next = StatusNotice.appUpdate(for: phase)
+        if next?.update != shown { dropUpdateHighlight() }
+        if let notice = next {
             // The island never opens itself for an update: the grey ring on the collapsed island is the whole announcement.
             raiseNotice(notice, announce: false)
         } else {

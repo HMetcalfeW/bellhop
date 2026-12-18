@@ -754,8 +754,7 @@ extension SettingsModel {
             effect(.quit)
         case .updatePrimary:
             // A row that is dimmed while a step runs is not a target, and neither is its key.
-            guard route == .about, let phase = system.update,
-                  SystemRows.updateRow(phase, automaticChecks: system.updateChecksAutomatically).isTarget else { return }
+            guard route == .about, updatePrimaryIsTarget else { return }
             effect(.updatePrimary)
         case .toggleUpdateChecks:
             guard route == .about, system.update != nil else { return }
@@ -858,7 +857,7 @@ extension SettingsModel {
                 + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage, .openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about:
-            (system.update == nil ? [] : [.updatePrimary, .toggleUpdateChecks, .openReleases]) + [.openRepository, .quit]
+            updateKeyRows + [.openRepository, .quit]
         case .smart: smartKeyRows
         case .smartModel: smart.modelKeyRows
         case .smartSent: []
@@ -867,6 +866,19 @@ extension SettingsModel {
         case .agents(let page): agents.keyRows(for: page).map(SettingsAction.agents)
         case .picker(let slot): pickerKeyRows(slot)
         }
+    }
+
+    /// Whether About's first Updates row offers an action in this phase; false with no updater.
+    private var updatePrimaryIsTarget: Bool {
+        guard let phase = system.update else { return false }
+        return SystemRows.updateRow(phase, automaticChecks: system.updateChecksAutomatically).isTarget
+    }
+
+    /// About's Updates rows, none without an updater. The first is a stop only where it is a target:
+    /// a dimmed row shows nothing and does nothing, so the arrow keys pass it.
+    private var updateKeyRows: [SettingsAction] {
+        guard system.update != nil else { return [] }
+        return (updatePrimaryIsTarget ? [.updatePrimary] : []) + [.toggleUpdateChecks, .openReleases]
     }
 
     /// The provider rows that can be picked, then Model (Claude API only), Send Test Request (once ready) and What Gets Sent.
