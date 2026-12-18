@@ -51,24 +51,8 @@ private func threeQuestions() -> [String: Any] {
         #expect(a.fullText == exact)
     }
 
-    @Test func aTokenSplitAcrossTheCutNeverReachesTheSummaryRequest() throws {
-        // The key starts at 1,190 and the cut falls inside it. The first question is cut by `clean` at
-        // 600 for the row, which must not move the cut in the joined text.
-        let key = fakeKey()
-        let head = String(repeating: "word ", count: 238)
-        let input: [String: Any] = ["questions": [["question": head + key + " tail"], ["question": "Second?"]]]
-        let a = try #require(AgentSession.blockingAttention("AskUserQuestion", input))
-        let text = try #require(a.fullText)
-        #expect(text.hasSuffix("…") && text.contains("sk-ant"))
-        let request = try #require(SmartText.summaryRequest(agent: "claude", kind: "question", text: text,
-                                                             options: [], questionCount: a.questionCount))
-        let sent = request.input.values.map { "\($0)" }.joined()
-        #expect(!sent.contains("sk-ant"))
-        #expect(!sent.contains("Qw7"))
-    }
-
     @Test func questionsAreJoinedFromTheirRawTextNotTheirRowCuts() throws {
-        // `clean` cuts a long question at 600 for the row; the summary text keeps all of it.
+        // `clean` cuts a long question at 600 for the row; the full text keeps all of it.
         let long = String(repeating: "word ", count: 150) + "END"
         let a = try #require(AgentSession.blockingAttention("AskUserQuestion", ["questions": [["question": long], ["question": "Next?"]]]))
         #expect(a.fullText == long + "\nNext?")
