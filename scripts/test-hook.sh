@@ -4086,7 +4086,7 @@ check "agy capture without Bellhop running still exits 0 and prints nothing" tes
 
 # Installer
 AGYCFG="$AGYHOME/.gemini/antigravity-cli/settings.json"
-agy_backups() { ls "$(dirname "$AGYCFG")" | grep -c '^settings.json.bellhop-backup-' ; }
+agy_backups() { ls "$(dirname "$AGYCFG")"/settings.json.bellhop-backup-* 2>/dev/null | wc -l | tr -d ' '; }
 agyh agy-statusline-status >/dev/null 2>&1; rc=$?
 check "agy status line: no settings file reads as not installed (exit 1)" test $rc -eq 1
 agyh agy-statusline-uninstall >/dev/null 2>&1; rc=$?
