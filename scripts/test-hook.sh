@@ -19,7 +19,7 @@ SUPPORT="$T/Library/Application Support/Bellhop"
 SOCK="$SUPPORT/bellhop.sock"
 SPOOL="$SUPPORT/sessions"
 LISTENER_PID=""
-cleanup() { [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null; rm -rf "${T:?}"; }
+cleanup() { [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null; chmod -R u+rwX "${T:?}" 2>/dev/null || true; rm -rf "${T:?}"; }
 trap cleanup EXIT
 
 pass=0; fail=0; skip=0
@@ -499,6 +499,19 @@ echo '{ this is not json' > "$SETTINGS"; cp "$SETTINGS" "$T/broken.json"
 "$HOOK" install >/dev/null 2>&1; rc=$?
 check "corrupt settings: install refuses with exit 1" test $rc -eq 1
 check "corrupt settings: file untouched" cmp -s "$SETTINGS" "$T/broken.json"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo '{"model":"keep-me"}' > "$SETTINGS"; cp "$SETTINGS" "$T/unreadable.json"
+  chmod 000 "$SETTINGS"
+  "$HOOK" install >/dev/null 2>&1; rc=$?
+  chmod 600 "$SETTINGS"
+  check "unreadable settings: install refuses with non-zero exit" test $rc -ne 0
+  check "unreadable settings: file untouched" cmp -s "$SETTINGS" "$T/unreadable.json"
+  chmod 500 "$CLAUDE"
+  "$HOOK" install >"$T/o" 2>&1; rc=$?
+  chmod 700 "$CLAUDE"
+  check "unbackupable settings: install refuses at backup and leaves file untouched" bash -c "[ $rc -ne 0 ] && grep -q 'Could not back up' '$T/o' && cmp -s '$SETTINGS' '$T/unreadable.json'"
+fi
 
 echo "== codex install / status / uninstall (no codex binary)"
 CX="$T/.codex"; HJ="$CX/hooks.json"
@@ -2116,6 +2129,34 @@ check "harness-config/rules: harness-config builds no permission flag" bash -c "
 check "harness-config/rules: Codex is started with app-server and nothing else" bash -c "[ \"\$(grep -c 'arguments = ' Sources/BellhopHook/CodexRPC.swift)\" = 1 ] && grep -q 'arguments = \\[\"app-server\"\\]' Sources/BellhopHook/CodexRPC.swift"
 rm -rf "${HCH:?}" "${HCX:?}" "${HS:?}" "${HP:?}"; rm -f "$T/app-mode" "$T/hc.all"
 
+# Await tests rely on BELLHOP_HOME, BELLHOP_APP_PATH and BELLHOP_AWAIT_ALARM, which only a debug
+# build honours. Refuse to run any await test against a binary that does not advertise debug
+# overrides so a release binary can never touch the real support directory's decide.sock.
+require_debug_test_overrides() {
+  local bin="$1" probe_out="" rc=0
+  probe_out="$("$bin" --probe-isolated-test-overrides </dev/null 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ] || [ "$probe_out" != "BELLHOP_DEBUG_TEST_OVERRIDES=1" ]; then
+    echo "FAIL: $bin does not support debug-only await test overrides (release builds ignore BELLHOP_HOME)" >&2
+    return 1
+  fi
+}
+
+FAKE_SILENT_HOOK="$T/fake-silent-hook"
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_SILENT_HOOK"
+chmod +x "$FAKE_SILENT_HOOK"
+if ! require_debug_test_overrides "$FAKE_SILENT_HOOK" 2>/dev/null; then
+  ok "await override guard: rejects a binary that exits 0 without the debug marker"
+else
+  bad "await override guard: rejects a binary that exits 0 without the debug marker"
+fi
+rm -f "$FAKE_SILENT_HOOK"
+if require_debug_test_overrides "$HOOK"; then
+  ok "await override guard: accepts the debug hook binary"
+else
+  bad "await override guard: accepts the debug hook binary"
+  exit 2
+fi
+
 echo "== await: the phone-approval waiter against a fake app on decide.sock"
 DSOCK="$SUPPORT/decide.sock"
 DOUT="$T/decide.jsonl"; DCONN="$T/decide.conn"; DMODE="$T/decide.mode"; DPATH="$T/fakeapp.path"
@@ -2266,15 +2307,16 @@ check "codex-await, fake answers 'allowhold': no answer at the 2 s EOF window (t
 src_has() { python3 -I -c 'import re,sys;sys.exit(0 if re.search(sys.argv[2], open(sys.argv[1]).read(), re.M) else 1)' "$1" "$2"; }
 READER=Sources/BellhopSupport/ReplyReader.swift
 AWAIT=Sources/BellhopHook/Await.swift
+AWAIT_PATHS=Sources/BellhopSupport/AwaitPaths.swift
 check "policy: the reply's EOF window is 2000 ms" src_has $READER '^\s*public static let replyEOFWindowMs: Int32 = 2000\s*$'
 check "policy: the reader's default eofWindow argument is that constant, not a literal" src_has $READER 'public static func read\(_ fd: Int32, limit: Int = replyLimit, eofWindow: Int32 = replyEOFWindowMs\) -> Data\? \{'
 check "policy: the reader waits for EOF for the window it was given" src_has $READER 'guard awaitEOF\(fd, window: eofWindow\) else \{ return nil \}'
 check "policy: the waiter reads its reply with that default window, not one of its own" bash -c "$(declare -f src_has); src_has $AWAIT '^\s*static func readReply\(_ fd: Int32\) -> Data\? \{ ReplyReader\.read\(fd\) \}\s*\$' && ! grep -q 'eofWindow' $AWAIT"
 check "policy: the self-alarm is 310 s for Claude and 130 s for Codex" bash -c "$(declare -f src_has); src_has Sources/BellhopSupport/DecisionWire.swift 'claude = Timing\\(expiry: 300, selfAlarm: 310,' && src_has Sources/BellhopSupport/DecisionWire.swift 'codex = Timing\\(expiry: 120, selfAlarm: 130,'"
-check "policy: the alarm limit is the agent's self-alarm, and its hook timeout is not used" bash -c "$(declare -f src_has); src_has $AWAIT '^\s*let limit = timing\.selfAlarm\s*\$' && ! grep -q 'hookTimeout' $AWAIT"
-check "policy: the waiter arms exactly that alarm" src_has $AWAIT '^\s*alarm\(UInt32\(alarmSeconds\(timing: timing, environment: env\)\)\)\s*$'
-check "policy: the alarm override is clamped to the limit, and an unset or invalid override gives the limit" bash -c "$(declare -f src_has); src_has $AWAIT '^\s*else \{ return limit \}\s*\$' && src_has $AWAIT '^\s*return min\(seconds, limit\)\s*\$'"
-check "policy: the alarm override is honoured only with BELLHOP_HOME set, and only above zero" src_has $AWAIT 'let home = environment\["BELLHOP_HOME"\], !home.isEmpty,\s*let text = environment\["BELLHOP_AWAIT_ALARM"\], let seconds = Int\(text\), seconds > 0'
+check "policy: the alarm limit is the agent's self-alarm, and its hook timeout is not used" bash -c "$(declare -f src_has); src_has $AWAIT_PATHS '^\s*let limit = max\(timing\.selfAlarm, 0\)\s*\$' && ! grep -q 'hookTimeout' $AWAIT $AWAIT_PATHS"
+check "policy: the waiter arms exactly that alarm" bash -c "$(declare -f src_has); src_has $AWAIT 'AwaitPaths\.resolve\(' && src_has $AWAIT '^\s*timing: timing\s*\$' && src_has $AWAIT '^\s*alarm\(paths\.alarmSeconds\)\s*\$'"
+check "policy: the alarm override is clamped to the limit, and an unset or invalid override gives the limit" bash -c "$(declare -f src_has); src_has $AWAIT_PATHS '^\s*let defaultAlarm = UInt32\(clamping: limit\)\s*\$' && src_has $AWAIT_PATHS '^\s*alarmSeconds = UInt32\(clamping: min\(seconds, limit\)\)\s*\$' && src_has $AWAIT_PATHS '^\s*alarmSeconds = defaultAlarm\s*\$'"
+check "policy: the alarm override is honoured only in debug with BELLHOP_HOME set, and only above zero" bash -c "$(declare -f src_has); src_has $AWAIT_PATHS 'if isDebug, let overrideHome = env\[\"BELLHOP_HOME\"\], !overrideHome\.isEmpty \{' && src_has $AWAIT_PATHS 'if let text = env\[\"BELLHOP_AWAIT_ALARM\"\], let seconds = Int\(text\), seconds > 0 \{'"
 
 echo "== await: the request on the wire"
 : > "$DOUT"
@@ -3321,6 +3363,13 @@ check "codex-uninstall with an unreadable hooks.json (mode 000): exit 5, says it
 check "uninstall-all with an unreadable Codex hooks.json (mode 000): exit 1, says it could not read" bash -c "[ $rc -eq 1 ] && grep -q 'Could not read' '$T/o'"
 chmod 600 "$HJ"
 check "unreadable Codex hooks.json: the file is as it was, no new backup" bash -c "cmp -s '$HJ' '$T/ok-h.json' && ls '$HJ'.bellhop-backup-* 2>/dev/null | cmp -s - '$T/ok-h.names'"
+if [ "$(id -u)" -ne 0 ]; then
+  echo '{"model":"keep-me"}' > "$SETTINGS"; cp "$SETTINGS" "$T/ok-s.json"
+  chmod 000 "$SETTINGS"
+  "$AH" uninstall-all >"$T/o" 2>&1; rc=$?
+  chmod 600 "$SETTINGS"
+  check "uninstall-all with an unreadable settings.json (mode 000): exit 1, says it could not read, file untouched" bash -c "[ $rc -eq 1 ] && grep -q 'Could not read' '$T/o' && cmp -s '$SETTINGS' '$T/ok-s.json'"
+fi
 
 # Nothing installed, nothing on disk: nothing is created.
 rm -rf "${CLAUDE:?}" "${CX:?}"

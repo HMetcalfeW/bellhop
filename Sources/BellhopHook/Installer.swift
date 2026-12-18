@@ -1,4 +1,5 @@
 import BellhopSupport
+import Darwin
 import Foundation
 
 /// Adds or removes Bellhop's entries in ~/.claude/settings.json, leaving every
@@ -97,11 +98,18 @@ enum Installer {
 
     static func load() -> [String: Any]? { ConfigFile.loadObject(at: settingsURL) }
 
-    /// True when `url` exists but its bytes cannot be read (no permission, a directory in its place).
-    /// `ConfigFile.loadObject` answers an empty object for such a file, so a command that acts on the
-    /// file checks this first: treating it as absent would leave a hook that is there unnoticed.
+    /// True when `url` is not absent (`ENOENT`), yet cannot be opened as a readable regular file
+    /// (for example: permission denied, a directory, a FIFO, a symlink loop, or a non-directory
+    /// parent). Used to distinguish an unreadable file from one that was read and failed JSON parsing.
     static func existsUnreadable(_ url: URL) -> Bool {
-        FileManager.default.fileExists(atPath: url.path) && (try? Data(contentsOf: url)) == nil
+        let (fd, openErrno): (Int32, Int32) = url.path.withCString { path in
+            let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            return (fd, fd < 0 ? errno : 0)
+        }
+        guard fd >= 0 else { return openErrno != ENOENT }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        return fstat(fd, &info) != 0 || (info.st_mode & S_IFMT) != S_IFREG
     }
 
     /// Whether the file at `url` has the hook binary's name anywhere in it. Callers have already
@@ -111,11 +119,16 @@ enum Installer {
         return data.range(of: Data("bellhop-hook".utf8)) != nil
     }
 
-    /// What `uninstall-all` does with a config file that is not valid JSON, so a hand-edited or
-    /// commented file cannot make the Homebrew cask's uninstall fail. The file is never touched. When
-    /// the text never mentions `bellhop-hook` there is nothing of ours to strand and the answer is 0;
+    /// What `uninstall-all` does with a config file that could not be loaded: an unreadable file
+    /// always fails with `failure`, while a readable file that is not valid JSON is left alone so a
+    /// hand-edited or commented file cannot make the Homebrew cask's uninstall fail. When the text
+    /// never mentions `bellhop-hook` there is nothing of ours to strand and the answer is 0;
     /// otherwise it is `failure`, because our hook may still be in there.
     static func unparseableInUninstallAll(_ url: URL, failure: Int32) -> Int32 {
+        if existsUnreadable(url) {
+            print("Could not read \(url.path); not touching it.")
+            return failure
+        }
         if mentionsHook(at: url) {
             print("Could not parse \(url.path); not touching it, and it mentions bellhop-hook.")
             return failure
@@ -315,7 +328,7 @@ enum Installer {
 
         settings["hooks"] = hooks.isEmpty ? nil : hooks
 
-        guard save(settings, backup: .bestEffort) else { return 1 }
+        guard save(settings, backup: .required) else { return 1 }
         print(install
             ? "Installed Bellhop hooks for \(events.count) events → \(hookPath)\nNew Claude Code sessions will check in; restart running ones."
             : "Removed Bellhop hooks from \(settingsURL.path)")

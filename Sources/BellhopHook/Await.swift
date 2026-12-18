@@ -20,31 +20,43 @@ enum Await {
 
     static let eventFields = ["session_id", "cwd", "permission_mode", "tool_name", "agent_id"]
 
+    private static var isDebugBuild: Bool {
+        #if DEBUG
+        true
+        #else
+        false
+        #endif
+    }
+
     static func run(agent: AgentID) -> Never {
         // An agent with no approval timing is never waited on: the agent shows its own prompt.
         guard let timing = DecisionWire.timing(for: agent) else { exit(0) }
         let env = ProcessInfo.processInfo.environment
+        let paths = AwaitPaths.resolve(
+            isDebug: isDebugBuild,
+            env: env,
+            defaultHome: FileManager.default.homeDirectoryForCurrentUser,
+            timing: timing
+        )
         signal(SIGALRM) { _ in _exit(0) }
         signal(SIGPIPE, SIG_IGN)
-        alarm(UInt32(alarmSeconds(timing: timing, environment: env)))
+        alarm(paths.alarmSeconds)
 
         let input = FileHandle.standardInput.readDataToEndOfFile()
         guard let payload = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
               payload["hook_event_name"] as? String == "PermissionRequest"
         else { exit(0) }
 
-        let supportDir = Installer.home.appendingPathComponent("Library/Application Support/Bellhop", isDirectory: true)
-        let socketPath = supportDir.appendingPathComponent(DecisionWire.socketName).path
-        guard let fd = connect(to: socketPath) else { exit(0) }
-        let expected = expectedAppPath(environment: env)
-        guard let peer = verifiedPeer(fd, expected: expected, socketPath: socketPath) else { exit(0) }
+        guard let fd = connect(to: paths.decisionSocketPath) else { exit(0) }
+        guard let peer = verifiedPeer(fd, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath)
+        else { exit(0) }
 
         let (pid, tty) = agentProcess(environment: env)
         guard let line = request(agent: agent, pid: pid, tty: tty, payload: payload),
               writeAll(fd, line),
               let reply = readReply(fd),
               // The owner may have changed while we waited (an exec, a swapped listener): check again.
-              peerStillExpected(peer, expected: expected, socketPath: socketPath),
+              peerStillExpected(peer, expected: paths.expectedAppPath, socketPath: paths.decisionSocketPath),
               let output = output(forReply: reply)
         else { exit(0) }
         print(output)
@@ -53,28 +65,6 @@ enum Await {
     }
 
     // MARK: Pure parts
-
-    /// The self-alarm in seconds. `BELLHOP_AWAIT_ALARM` can only shorten it, and is honoured only
-    /// when `BELLHOP_HOME` is set (a sandboxed test run).
-    static func alarmSeconds(timing: DecisionWire.Timing, environment: [String: String]) -> Int {
-        let limit = timing.selfAlarm
-        guard let home = environment["BELLHOP_HOME"], !home.isEmpty,
-              let text = environment["BELLHOP_AWAIT_ALARM"], let seconds = Int(text), seconds > 0
-        else { return limit }
-        return min(seconds, limit)
-    }
-
-    /// The app that must be on the other end: `Bellhop` beside this binary. `BELLHOP_APP_PATH`
-    /// overrides it only when `BELLHOP_HOME` is set, so a stray variable in a real session cannot
-    /// redirect the check.
-    static func expectedAppPath(environment: [String: String], executable: URL? = Bundle.main.executableURL) -> String {
-        if let home = environment["BELLHOP_HOME"], !home.isEmpty,
-           let override = environment["BELLHOP_APP_PATH"], !override.isEmpty {
-            return override
-        }
-        let exe = executable ?? URL(fileURLWithPath: CommandLine.arguments[0])
-        return exe.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("Bellhop").path
-    }
 
     /// One request line, newline-terminated, or nil when it cannot be built.
     static func request(agent: AgentID, pid: Int, tty: String, payload: [String: Any]) -> Data? {
