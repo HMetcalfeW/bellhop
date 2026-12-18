@@ -3,42 +3,11 @@ import Foundation
 /// Finds secrets in text that may leave the Mac. Pure. A hit never gets masked and
 /// sent: the caller makes the request Mac-only, so the masked text here is for display and
 /// logs, and `hits` is the signal that matters.
-enum Redactor {
-    static let mask = "[redacted]"
+public enum Redactor {
+    public static let mask = "[redacted]"
 
-    /// Patterns in a fixed order. Each match is replaced by `mask` and counted.
-    private static let patterns: [NSRegularExpression] = [
-        // PEM blocks; a block cut off before its END line still counts.
-        #"-----BEGIN [A-Z0-9 ]+-----(?:[\s\S]*?-----END [A-Z0-9 ]+-----|[\s\S]*)"#,
-        // Authorization headers: the rest of the line.
-        #"(?i)authorization\s*:[^\r\n]*"#,
-        // URL userinfo: scheme://user:pass@host
-        #"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"#,
-        // key=value or key: value (also JSON "key": "value") for secret-looking keys.
-        #"(?i)[A-Za-z0-9_.-]*(?:pass(?:word)?|secret|token|api[_-]?key|auth|credential|private[_-]?key)[A-Za-z0-9_.-]*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s"',;&]+)"#,
-        // Known token shapes.
-        #"(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{16,}"#,
-        #"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{16,}"#,
-        #"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{16,}"#,
-        #"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"#,
-        #"(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}"#,
-        #"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{30,}"#,
-        #"(?<![A-Za-z0-9])tk_[A-Za-z0-9]{16,}"#,
-        #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
-        #"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{10,}"#,
-        // Incoming-webhook URLs: the URL is the credential.
-        #"(?i)hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]+"#,
-        #"(?i)discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+"#,
-        // Credentials on a command line: curl `-u user:pass` / `--user user:pass`, `--password value`,
-        // and a password glued to its flag as mysql takes it (`-pSECRET`). The `-p` alternatives that
-        // are really find/ls/npm options are left alone.
-        #"(?<![A-Za-z0-9_-])(?:-u|--user)(?:\s+|=)[^\s:]*:\S+"#,
-        #"(?i)(?<![A-Za-z0-9_-])--(?:password|passwd)\s+(?!-)\S+"#,
-        #"(?<![A-Za-z0-9_-])-p(?!rint|erm|rune|ath|arents|retty|ort|ython|ip\b|re\b|ackage)[^\s=-]\S*"#,
-        // Long pure-hex runs (with or without 0x): keys, hashes of secrets. Hex tops out at 4.0 bits
-        // per character, so the entropy rule below cannot see them.
-        #"(?<![A-Za-z0-9])(?:0[xX])?[0-9A-Fa-f]{64,}(?![A-Za-z0-9])"#,
-    ].map { try! NSRegularExpression(pattern: $0) }
+    /// Compiled once, in `RedactorRules.all` order. Each match is replaced by `mask` and counted.
+    private static let patterns: [NSRegularExpression] = RedactorRules.all.map { try! NSRegularExpression(pattern: $0.pattern) }
 
     private static let run = try! NSRegularExpression(pattern: #"[A-Za-z0-9+/=_-]{32,}"#)
     private static let uuid = try! NSRegularExpression(
@@ -47,7 +16,7 @@ enum Redactor {
     static let entropyThreshold = 4.0
     static let minRun = 32
 
-    static func scrub(_ text: String) -> (text: String, hits: Int) {
+    public static func scrub(_ text: String) -> (text: String, hits: Int) {
         let out = NSMutableString(string: text)
         var hits = 0
         for pattern in patterns {

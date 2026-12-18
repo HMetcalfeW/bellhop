@@ -1,0 +1,80 @@
+import Foundation
+
+/// The patterns `Redactor` applies, in the order it applies them. Each match is replaced and counted, so an
+/// earlier rule that masks part of a value leaves the later rules nothing to count twice.
+///
+/// Every pattern is linear in its input: a literal prefix or keyword anchors it, and each unbounded run
+/// is a single character class with nothing after it that could make the engine retry the run at another
+/// length.
+enum RedactorRules {
+    struct Rule {
+        let name: String
+        let pattern: String
+    }
+
+    /// Every rule in application order.
+    static let all: [Rule] = general + vendors + [keywordHex]
+
+    static let general: [Rule] = [
+        // PEM blocks; a block cut off before its END line still counts.
+        Rule(name: "PEM block", pattern: #"-----BEGIN [A-Z0-9 ]+-----(?:[\s\S]*?-----END [A-Z0-9 ]+-----|[\s\S]*)"#),
+        // Authorization headers: the rest of the line.
+        Rule(name: "Authorization header", pattern: #"(?i)authorization\s*:[^\r\n]*"#),
+        // URL userinfo: scheme://user:pass@host
+        Rule(name: "URL userinfo", pattern: #"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"#),
+        // key=value or key: value (also JSON "key": "value") for secret-looking keys. A match starts at the
+        // beginning of the name's run of name characters, checks ahead that the run holds a keyword, then
+        // takes the whole run without giving any back: written as a leading and a trailing `[A-Za-z0-9_.-]*`
+        // around the keyword it retries every split of a long run and takes seconds on a few thousand
+        // characters. Nothing in the tail can start with a name character, so no split is lost.
+        Rule(name: "secret-looking key", pattern: #"(?i)(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:pass(?:word)?|secret|token|api[_-]?key|auth|credential|private[_-]?key))[A-Za-z0-9_.-]*+["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s"',;&]+)"#),
+        // Known token shapes.
+        Rule(name: "sk-", pattern: #"(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{16,}"#),
+        Rule(name: "GitHub token", pattern: #"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{16,}"#),
+        Rule(name: "GitHub fine-grained token", pattern: #"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{16,}"#),
+        Rule(name: "AWS access key id", pattern: #"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"#),
+        Rule(name: "Slack token", pattern: #"(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}"#),
+        Rule(name: "Google API key", pattern: #"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{30,}"#),
+        Rule(name: "tk_", pattern: #"(?<![A-Za-z0-9])tk_[A-Za-z0-9]{16,}"#),
+        Rule(name: "JWT", pattern: #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#),
+        Rule(name: "GitLab personal token", pattern: #"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{10,}"#),
+        // Incoming-webhook URLs: the URL is the credential.
+        Rule(name: "Slack webhook", pattern: #"(?i)hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]+"#),
+        Rule(name: "Discord webhook", pattern: #"(?i)discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+"#),
+        // Credentials on a command line: curl `-u user:pass` / `--user user:pass`, `--password value`,
+        // and a password glued to its flag as mysql takes it (`-pSECRET`). The `-p` alternatives that
+        // are really find/ls/npm options are left alone.
+        Rule(name: "curl user", pattern: #"(?<![A-Za-z0-9_-])(?:-u|--user)(?:\s+|=)[^\s:]*:\S+"#),
+        Rule(name: "--password", pattern: #"(?i)(?<![A-Za-z0-9_-])--(?:password|passwd)\s+(?!-)\S+"#),
+        Rule(name: "-pPASSWORD", pattern: #"(?<![A-Za-z0-9_-])-p(?!rint|erm|rune|ath|arents|retty|ort|ython|ip\b|re\b|ackage)[^\s=-]\S*"#),
+        // Long pure-hex runs (with or without 0x): keys, hashes of secrets. Hex tops out at 4.0 bits
+        // per character, so the entropy rule cannot see them.
+        Rule(name: "64+ hex", pattern: #"(?<![A-Za-z0-9])(?:0[xX])?[0-9A-Fa-f]{64,}(?![A-Za-z0-9])"#),
+    ]
+
+    /// Vendor token shapes. A prefix that a vendor reserves for its credentials, then a body of the
+    /// documented length and alphabet; a body one character short is not a token.
+    static let vendors: [Rule] = [
+        Rule(name: "Stripe", pattern: #"(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}"#),
+        Rule(name: "SendGrid", pattern: #"(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43,}"#),
+        Rule(name: "npm", pattern: #"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{36,}"#),
+        Rule(name: "PyPI", pattern: #"(?<![A-Za-z0-9])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}"#),
+        Rule(name: "GitLab", pattern: #"(?<![A-Za-z0-9])gl(?:ptt|dt|rt|soat|cbt|oas|ft|imt|agent|ffct)-[A-Za-z0-9_-]{20,}"#),
+        // A service token carries its config name before the body; the name ends at a dot and the body has none.
+        Rule(name: "Doppler", pattern: #"(?<![A-Za-z0-9])dp\.(?:pt|st|ct|sa|scim|audit)\.(?:[a-z0-9_-]+\.)?[A-Za-z0-9]{40,}"#),
+        Rule(name: "Shopify", pattern: #"(?<![A-Za-z0-9])shp(?:at|ca|pa|ss)_[0-9A-Fa-f]{32,}"#),
+        Rule(name: "DigitalOcean", pattern: #"(?<![A-Za-z0-9])do[por]_v1_[0-9a-f]{64,}"#),
+        Rule(name: "Hugging Face", pattern: #"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{34,}"#),
+        Rule(name: "Atlassian", pattern: #"(?<![A-Za-z0-9])ATATT3[A-Za-z0-9_-]{100,}"#),
+        Rule(name: "Slack app", pattern: #"(?<![A-Za-z0-9])xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-f0-9]{64}"#),
+        Rule(name: "Azure storage", pattern: #"(?i)AccountKey=[A-Za-z0-9+/]{86}=="#),
+    ]
+
+    /// A 32- or 40-digit hex value (an MD5 or a SHA-1 length) written as the value of a key, token or
+    /// secret. A bare hash of that length is a commit or a checksum and never matches; the keyword is what
+    /// says it authenticates. The keyword must be a whole word, so `monkey` and `hotkey` do not count, and
+    /// a `:` or `=` must join it to the value, so "the cache key is <sha>" does not either.
+    static let keywordHex = Rule(
+        name: "keyword hex",
+        pattern: #"(?i)\b(?:key|token|secret|api_key|apikey)["']?\s*[:=]\s*["']?[0-9a-f]{32}(?:[0-9a-f]{8})?\b"#)
+}

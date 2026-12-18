@@ -1,5 +1,6 @@
 import Testing
 @testable import Bellhop
+@testable import BellhopSupport
 
 /// Secret-shaped values are assembled at run time from fragments, so no scanner (or reader)
 /// mistakes this file for one that holds a credential.

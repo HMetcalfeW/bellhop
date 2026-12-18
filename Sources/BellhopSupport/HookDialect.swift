@@ -159,11 +159,45 @@ public enum HookDialect: Equatable, Sendable {
         // Tool output can be megabytes; Bellhop doesn't need it.
         event.removeValue(forKey: "tool_response")
         if let input = event["tool_input"] { event["tool_input"] = trim(input) }
+        // Only this hook speaks for the whole message: a flag that arrived in the payload is not trusted.
+        event.removeValue(forKey: hadSecretKey)
         for key in messageKeys {
             guard let text = event[key] as? String else { continue }
-            event[key] = key == "last_assistant_message" ? headAndTail(text) : clip(text, messageLimit)
+            if key == "last_assistant_message" {
+                // The cut below drops the middle, so the whole message is judged first. A message that
+                // is not cut reaches the app whole, and the app judges it itself.
+                if text.count > messageLimit, containsSecret(text) { event[hadSecretKey] = true }
+                event[key] = headAndTail(text)
+            } else {
+                event[key] = clip(text, messageLimit)
+            }
         }
         return event
+    }
+
+    /// Set to true on the event when the full final message held a secret and the hook cut it; absent
+    /// otherwise. It carries a verdict only, never any text.
+    public static let hadSecretKey = "last_assistant_message_had_secret"
+
+    /// The hook has three seconds before its alarm ends it without sending anything, and scanning takes about a
+    /// second per million characters, so a message past this is not scanned: it counts as holding a secret,
+    /// which only costs the model summary for a message of that size.
+    static let judgeLimit = 500_000
+
+    /// The app judges text with invisible characters removed and whitespace collapsed (`SmartText.hasSecret`),
+    /// so a secret split by a zero-width character or a line break is found here as it is there.
+    private static func containsSecret(_ text: String) -> Bool {
+        guard text.count <= judgeLimit else { return true }
+        var flat = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .format: continue
+            case .control, .lineSeparator, .paragraphSeparator: flat.append(" ")
+            default: flat.append(scalar)
+            }
+        }
+        let collapsed = String(flat).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return Redactor.scrub(collapsed).hits > 0
     }
 
     /// A final message keeps its beginning and its end, because an agent asks its question at the end. The app
