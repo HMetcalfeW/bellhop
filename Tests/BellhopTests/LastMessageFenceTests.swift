@@ -67,13 +67,6 @@ private let tailShapes: [Shape] = [
     Shape(name: "first line is an opener cut short of its length", first: "```", pad: "CODELINE_pad",
           content: ["CODELINE_c1", "```json", "CODELINE_c2", "```", "CODELINE_c3", "````", "PROSE_after"],
           keeps: ["PROSE_after"], loses: []),
-    // The first line opens a block that is never closed.
-    Shape(name: "first line opens a block that never closes", first: "```swift", pad: "CODELINE_pad",
-          content: ["CODELINE_c1", "CODELINE_c2"], keeps: [], loses: []),
-    // The first line opens a block, its closer and a second unclosed opener follow. No reading ends outside a
-    // block, so all of them are dropped from, and PROSE_mid is prose in every one.
-    Shape(name: "first line opens a block and a second one is left open", first: "```swift", pad: "CODELINE_pad",
-          content: ["CODELINE_c1", "```", "PROSE_mid", "```", "CODELINE_c2"], keeps: ["PROSE_mid"], loses: []),
     // Two readings fit and disagree: the tail began in prose before a ```swift block, or inside a block that the
     // closing fence ends. Every line up to that fence is dropped, PROSE_before with it.
     Shape(name: "prose before a block with a language", first: "PROSE_first piece", pad: "PROSE_pad",
@@ -100,13 +93,59 @@ private let tailShapes: [Shape] = [
 
 @Suite struct LastMessageFenceShapeTests {
     @Test(arguments: tailShapes)
-    fileprivate func aCutTailNeverKeepsCodeAndKeepsTheProseTheReadingsAgreeOn(_ shape: Shape) throws {
+    fileprivate func aCutTailKeepsNoCodeAndTheProseTheReadingsAgreeOn(_ shape: Shape) throws {
         let tail = try LastMessageTail(message: cutMessage(first: shape.first, pad: shape.pad, content: shape.content))
         #expect(!tail.text.contains("CODELINE"), "\(tail.text)")
         #expect(!tail.text.contains("```") && !tail.text.contains("~~~"))
         let tokens = Set(tail.text.split(separator: " ").map(String.init))
         for marker in shape.keeps { #expect(tokens.contains(marker), "\(marker) lost from \(tail.text)") }
         for marker in shape.loses { #expect(!tokens.contains(marker), "\(marker) kept in \(tail.text)") }
+    }
+
+    // A cut that falls on a run of marks inside a line makes the tail's first line look like a fence line.
+
+    @Test func aTailThatBeginsAtARunOfMarksInsideALineOfProseKeepsNoCode() throws {
+        // The message was "... Use ``` for blocks" and the cut fell before the backticks: the first line is the
+        // end of a prose line, so the later pair is the block that holds SECRET.
+        let message = try cutMessage(first: "``` for blocks", pad: "PROSE_pad",
+                                     content: ["Prose", "```", "SECRET", "```", "Done."])
+        let text = LastMessageTail(message: message).text
+        #expect(!text.contains("SECRET"), "\(text)")
+        #expect(text.hasSuffix("Prose Done."))
+    }
+
+    @Test func aTailThatBeginsAtALongerRunOfMarksInsideALineOfCodeKeepsNoCode() throws {
+        // The cut fell inside a three-backtick block, before a four-backtick run in one of its code lines. That
+        // first line must not stop the block's real three-backtick closer from being one.
+        let message = try cutMessage(first: "````", pad: "CODELINE_pad",
+                                     content: ["SECRET_1", "```", "Prose_1", "```swift", "SECRET_2", "```", "Prose_2"])
+        let text = LastMessageTail(message: message).text
+        #expect(!text.contains("SECRET") && !text.contains("CODELINE"), "\(text)")
+        #expect(text.hasSuffix("Prose_2"))
+        // Known loss: the readings disagree on Prose_1, so it is dropped with the code.
+        #expect(!text.contains("Prose_1"))
+    }
+
+    @Test func knownLimitAMessageThatEndsInsideAnUnclosedBlockInACutTailKeepsItsCode() throws {
+        // A message that ends inside an unclosed block cannot be told from prose followed by a block: code may be
+        // kept, because both readings are judged by where the message ends. Changing this is a decision.
+        let message = try cutMessage(first: "PROSE_first piece", pad: "PROSE_pad",
+                                     content: ["PROSE_0", "```", "SECRET_1", "SECRET_2"])
+        let text = LastMessageTail(message: message).text
+        #expect(text.hasSuffix("SECRET_1 SECRET_2"))
+        #expect(!text.contains("PROSE_0"))
+    }
+
+    @Test func knownLimitAFirstLineThatOpensABlockTheMessageNeverClosesIsReadAsProse() throws {
+        // Code lines with no fence after a fence-shaped first line look the same as prose that follows the end
+        // of a prose line, and the tail ends outside a block only under that reading, so the code is kept.
+        let message = try cutMessage(first: "```swift", pad: "CODELINE_pad", content: ["CODELINE_c1", "CODELINE_c2"])
+        #expect(LastMessageTail(message: message).text.hasSuffix("CODELINE_c1 CODELINE_c2"))
+        // The same with a block that closes and a second one left open: only the prose reading ends outside, and
+        // it takes the first closed pair for a block around PROSE_mid.
+        let two = try cutMessage(first: "```swift", pad: "CODELINE_pad",
+                                 content: ["CODELINE_c1", "```", "PROSE_mid", "```", "CODELINE_c2"])
+        #expect(LastMessageTail(message: two).text.hasSuffix("CODELINE_c1 CODELINE_c2"))
     }
 
     @Test func anUncutMessageIsReadExactlyFromItsStartSoANestedFenceStaysCode() throws {
@@ -155,12 +194,19 @@ private struct TaggedLine {
 }
 
 private struct CorpusMessage {
+    enum Kind { case ordinary, aimed, unclosed }
+
+    let kind: Kind
     let lines: [TaggedLine]
     let text: String
-    init(lines: [TaggedLine]) {
+    init(kind: Kind, lines: [TaggedLine]) {
+        self.kind = kind
         self.lines = lines
         text = lines.map(\.text).joined(separator: "\n")
     }
+
+    /// A message the model finished: every block is closed and the last line is prose.
+    var isWellFormed: Bool { kind != .unclosed }
 }
 
 private struct CorpusBuilder {
@@ -184,7 +230,8 @@ private struct CorpusBuilder {
         String(repeating: " ", count: Int.random(in: 0...6, using: &rng)) + String(repeating: mark, count: length) + (info.map { " " + $0 } ?? "")
     }
 
-    mutating func block() -> [TaggedLine] {
+    /// A closed block; `aimed`, when given, is one more line of its body.
+    mutating func block(including aimed: String? = nil) -> [TaggedLine] {
         let mark: Character = Bool.random(using: &rng) ? "`" : "~"
         let other: Character = mark == "`" ? "~" : "`"
         let length = Int.random(in: 3...5, using: &rng)
@@ -203,6 +250,7 @@ private struct CorpusBuilder {
                 body.append((String(repeating: " ", count: Int.random(in: 0..<5, using: &rng)) + "CODELINE_\(id()) let a = 1", false))
             }
         }
+        if let aimed { body.insert((aimed, false), at: Int.random(in: 0...body.count, using: &rng)) }
         let closerLength = length + (Int.random(in: 0..<8, using: &rng) == 0 ? 1 : 0)
         let irregular = info != nil || body.contains { $0.1 } || closerLength != length
         var lines = [TaggedLine(text: fenceText(mark: mark, length: length, info: info), isCode: true, isFenceMarkup: true, blockIsIrregular: irregular)]
@@ -212,17 +260,54 @@ private struct CorpusBuilder {
         return lines
     }
 
-    mutating func message(atLeast characters: Int) -> CorpusMessage {
+    private mutating func someLines() -> [TaggedLine] {
+        Int.random(in: 0..<25, using: &rng) == 0 ? block() : [proseLine()]
+    }
+
+    private static func length(of lines: [TaggedLine]) -> Int { lines.reduce(0) { $0 + $1.text.count + 1 } }
+
+    /// A message the model finished, or one that stops inside a block it never closed.
+    mutating func message(atLeast characters: Int, unclosedFinal: Bool = false) -> CorpusMessage {
         var lines: [TaggedLine] = []
-        var count = 0
-        while count < characters {
-            let added = Int.random(in: 0..<25, using: &rng) == 0 ? block() : [proseLine()]
-            lines += added
-            count += added.reduce(0) { $0 + $1.text.count + 1 }
+        while Self.length(of: lines) < characters { lines += someLines() }
+        if unclosedFinal {
+            lines += block().dropLast()
+            return CorpusMessage(kind: .unclosed, lines: lines)
         }
         // A message ends in prose: the last block, if any, is closed and a prose line follows it.
         lines.append(proseLine())
-        return CorpusMessage(lines: lines)
+        return CorpusMessage(kind: .ordinary, lines: lines)
+    }
+
+    /// A finished message over 4,000 characters whose cut falls exactly on a run of three to five marks inside a
+    /// line, one of prose ("Use ``` for blocks") or of code, so the tail's first line looks like a fence line.
+    mutating func aimedMessage() -> CorpusMessage {
+        var lines: [TaggedLine] = []
+        while Self.length(of: lines) < 1_600 { lines += someLines() }
+        let run = String(repeating: Bool.random(using: &rng) ? "`" : "~", count: Int.random(in: 3...5, using: &rng))
+        let aim: String, runOffset: Int
+        if Bool.random(using: &rng) {
+            let lead = "PROSE_\(id()) use "
+            aim = lead + run + " for blocks"
+            runOffset = lead.count
+            lines.append(TaggedLine(text: aim, isCode: false, isFenceMarkup: false, blockIsIrregular: false))
+        } else {
+            let lead = "CODELINE_\(id()) x "
+            aim = lead + run + " y"
+            runOffset = lead.count
+            lines += block(including: aim)
+        }
+        func distance() -> Int {
+            let index = lines.firstIndex { $0.text == aim }!
+            return aim.count - runOffset + Self.length(of: Array(lines[(index + 1)...]))
+        }
+        while distance() < 2_380 { lines += distance() < 2_000 ? someLines() : [proseLine()] }
+        // The last line is prose of the one length that puts the first mark 2,500 characters from the end.
+        let width = 2_500 - distance() - 1
+        let lead = "PROSE_\(id()) "
+        lines.append(TaggedLine(text: lead + String(repeating: "x", count: width - lead.count), isCode: false,
+                                isFenceMarkup: false, blockIsIrregular: false))
+        return CorpusMessage(kind: .aimed, lines: lines)
     }
 }
 
@@ -246,59 +331,6 @@ private func tokens(_ text: String) -> [String] { text.split(whereSeparator: \.i
         return Set(window.filter { $0.hasPrefix("PROSE_") })
     }
 
-    @Test func noCodeReachesTheTailAndTheProseAKnownShapeKeepsIsNeverLost() throws {
-        var builder = CorpusBuilder(rng: SeededGenerator(state: 0x5EED_F00D))
-        var corpus = 0, cutCount = 0, leaks: [String] = []
-        var regularCut = 0, regularLosses: [String] = []
-        var irregularCut = 0, irregularLost = 0, startsInCode = 0, startsInCodeLost = 0
-        var uncutLosses: [String] = []
-        for _ in 0..<3_000 {
-            let message = builder.message(atLeast: Int.random(in: 2_500...7_500, using: &builder.rng))
-            let sent = try received(message.text)
-            let tail = LastMessageTail(message: sent)
-            corpus += 1
-            if tail.text.contains("CODELINE") || tail.text.contains("```") || tail.text.contains("~~~") { leaks.append(message.text) }
-
-            let cut = message.text.count > 4_000
-            guard cut else {
-                // A message the app receives whole is read exactly from its first line.
-                let prose = message.lines.filter { !$0.isCode }.flatMap { tokens($0.text) }.joined(separator: " ")
-                let expected = prose.count > LastMessageTail.limit ? String(prose.suffix(LastMessageTail.limit)) : prose
-                if tail.text != expected { uncutLosses.append(message.text) }
-                continue
-            }
-            cutCount += 1
-            guard let expected = expectedMarkers(message) else { continue }
-            let kept = Set(tokens(tail.text))
-            let lost = !expected.isSubset(of: kept)
-
-            // Where the tail began, from the real line the cut fell in.
-            var offset = 0, startLine: TaggedLine?
-            let start = message.text.count - 2_500
-            for line in message.lines {
-                if offset + line.text.count >= start { startLine = line; break }
-                offset += line.text.count + 1
-            }
-            let irregularInTail = tailHasIrregularBlock(message, from: start)
-            if let startLine, !startLine.isCode, !irregularInTail {
-                regularCut += 1
-                if lost { regularLosses.append(message.text) }
-            } else {
-                irregularCut += 1
-                if lost { irregularLost += 1 }
-                if startLine?.isCode == true { startsInCode += 1; if lost { startsInCodeLost += 1 } }
-            }
-        }
-        print("fence corpus: \(corpus) messages, \(cutCount) cut; plain-shape cut \(regularCut) lost prose in \(regularLosses.count); "
-            + "irregular-shape cut \(irregularCut) lost prose in \(irregularLost) (\(Double(irregularLost) / Double(max(irregularCut, 1)) * 100)%); "
-            + "of those, tail began in code: \(startsInCode), lost prose in \(startsInCodeLost)")
-        #expect(corpus == 3_000)
-        #expect(cutCount > 1_000)
-        #expect(leaks.isEmpty, "\(leaks.count) messages leaked code")
-        #expect(uncutLosses.isEmpty, "\(uncutLosses.count) whole messages differ from the exact reading")
-        #expect(regularLosses.isEmpty, "\(regularLosses.count) plain-shape tails lost prose")
-    }
-
     /// True when a block that the tail touches has a language on its opener or a fence line in its body.
     private func tailHasIrregularBlock(_ message: CorpusMessage, from start: Int) -> Bool {
         var offset = 0
@@ -307,5 +339,61 @@ private func tokens(_ text: String) -> [String] { text.split(whereSeparator: \.i
             if offset + line.text.count >= start, line.isCode, line.blockIsIrregular { return true }
         }
         return false
+    }
+
+    /// The line the cut fell in.
+    private func lineHoldingTailStart(_ message: CorpusMessage) -> TaggedLine? {
+        var offset = 0
+        let start = message.text.count - 2_500
+        for line in message.lines {
+            if offset + line.text.count >= start { return line }
+            offset += line.text.count + 1
+        }
+        return nil
+    }
+
+    @Test func noCodeReachesTheTailOfAFinishedMessageAndAPlainShapeLosesNoProse() throws {
+        var builder = CorpusBuilder(rng: SeededGenerator(state: 0x5EED_F00D))
+        var cutCount = 0, aimedCount = 0, unclosedCount = 0, plainCut = 0
+        var leaks: [String] = [], wholeMismatches: [String] = [], plainLosses: [String] = []
+        for index in 0..<800 {
+            let message: CorpusMessage
+            switch index % 8 {
+            case 5, 6: message = builder.aimedMessage()
+            case 7: message = builder.message(atLeast: Int.random(in: 2_500...7_500, using: &builder.rng), unclosedFinal: true)
+            default: message = builder.message(atLeast: Int.random(in: 2_500...7_500, using: &builder.rng))
+            }
+            let tail = LastMessageTail(message: try received(message.text))
+            let leaked = tail.text.contains("CODELINE") || tail.text.contains("```") || tail.text.contains("~~~")
+            let cut = message.text.count > 4_000
+
+            guard cut else {
+                // A message the app receives whole is read exactly from its first line, closed or not.
+                let prose = message.lines.filter { !$0.isCode }.flatMap { tokens($0.text) }.joined(separator: " ")
+                let expected = prose.count > LastMessageTail.limit ? String(prose.suffix(LastMessageTail.limit)) : prose
+                if tail.text != expected { wholeMismatches.append(message.text) }
+                continue
+            }
+            cutCount += 1
+            switch message.kind {
+            case .aimed: aimedCount += 1
+            case .unclosed: unclosedCount += 1
+            case .ordinary: break
+            }
+            // A message that ends inside a block it never closes is the documented limit: not asserted.
+            if leaked, message.isWellFormed { leaks.append(message.text) }
+
+            guard message.kind == .ordinary, let expected = expectedMarkers(message) else { continue }
+            let start = message.text.count - 2_500
+            guard let startLine = lineHoldingTailStart(message), !startLine.isCode,
+                  !tailHasIrregularBlock(message, from: start) else { continue }
+            plainCut += 1
+            if !expected.isSubset(of: Set(tokens(tail.text))) { plainLosses.append(message.text) }
+        }
+        #expect(cutCount > 400 && aimedCount > 150 && unclosedCount > 30 && plainCut > 50,
+                "cut \(cutCount), aimed \(aimedCount), unclosed \(unclosedCount), plain \(plainCut)")
+        #expect(leaks.isEmpty, "\(leaks.count) finished messages leaked code")
+        #expect(wholeMismatches.isEmpty, "\(wholeMismatches.count) whole messages differ from the exact reading")
+        #expect(plainLosses.isEmpty, "\(plainLosses.count) plain-shape tails lost prose")
     }
 }

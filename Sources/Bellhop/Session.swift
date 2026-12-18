@@ -1555,18 +1555,29 @@ private extension LastMessageTail {
 
     /// Every way the tail of a cut message could have begun. The middle the hook dropped hides which, so the
     /// tail is read once for each:
-    /// - outside every block. A first line that looks like a fence line is one: the cut fell at the start of
-    ///   the line or in its indent, and a fence line that is really the end of a longer line only costs prose;
+    /// - outside every block. A first line that looks like a fence line is read as one, because the cut may
+    ///   have fallen at the start of the line or in its indent;
     /// - outside every block, the first line's fence cut short of its real length, so only a longer closer
     ///   ends the block (one reading per longer bare fence of its mark further down);
+    /// - outside every block, a first line that looks like an opener (it has an info string) is plain text.
+    ///   The cut may have fallen just before a run of marks inside a line of prose (``` for blocks), and
+    ///   reading it only as an opener would flip which later fence opens a block and which closes one. A
+    ///   first line with no info string is not offered as prose: that would put every tail that begins at a
+    ///   real opener in doubt;
     /// - inside a block of unknown mark and length that a later fence line closes. A fence line can close it
-    ///   only if no earlier fence line of its mark is as long, since that one would have closed it first.
+    ///   only if no earlier fence line of its mark is as long, since that one would have closed it first. The
+    ///   first line does not count as such an earlier line: it may be a run of marks cut from the middle of a
+    ///   line of code, and a run longer than the real closer would otherwise rule the closer out.
     static func tailReadings(_ lines: [Substring]) -> [Reading] {
         guard let firstLine = lines.first else { return [] }
+        let rest = Array(lines.dropFirst())
         var readings = [read(lines)]
 
         if let opener = Fence(firstLine) {
-            let rest = Array(lines.dropFirst())
+            if opener.hasInfo {
+                let after = read(rest)
+                readings.append(Reading(code: [false] + after.code, endsOutside: after.endsOutside))
+            }
             let longer = Set(rest.compactMap { line -> Int? in
                 guard let fence = Fence(line), !fence.hasInfo, fence.mark == opener.mark, fence.length > opener.length else { return nil }
                 return fence.length
@@ -1580,8 +1591,9 @@ private extension LastMessageTail {
         var longestBare: [Character: Int] = [:]
         for (index, line) in lines.enumerated() {
             guard let fence = Fence(line), !fence.hasInfo else { continue }
-            defer { longestBare[fence.mark] = max(longestBare[fence.mark] ?? 0, fence.length) }
-            guard (longestBare[fence.mark] ?? 0) < fence.length else { continue }
+            let longest = longestBare[fence.mark] ?? 0
+            if index > 0 { longestBare[fence.mark] = max(longest, fence.length) }
+            guard longest < fence.length else { continue }
             let after = read(Array(lines[(index + 1)...]))
             readings.append(Reading(code: Array(repeating: true, count: index + 1) + after.code, endsOutside: after.endsOutside))
         }
