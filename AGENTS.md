@@ -146,10 +146,15 @@ swift build -c release                # must finish with zero warnings (CI fails
 
 ## Design
 
-- Apple-native: flat black island, System Settings-style menus, and settings live inside the island
-  (no separate windows or NSMenu pages).
-- **Colour is never decoration.** Hue appears only on state dots, provider icons and the settings
-  root tiles. All other text and fills are `Theme` greys. No tile may use a state-dot hue.
+- Apple-native: the island defaults to opaque black in Classic, with full state colours. Focus also
+  uses opaque black, with quiet routine marks. Menus follow System Settings and settings live inside
+  the island (no separate windows or NSMenu pages).
+- **Keep colour scoped.** Opt-in island backdrops and palette samples may use decorative colour.
+  Semantic colour appears on state dots, the associated collapsed count and the amber decision bell.
+  Provider icons and settings root tiles keep their existing colours. No tile may use a state-dot
+  hue. Use `Theme` greys for other text, glyphs and fills.
+- Keep the camera region black. Fall back to opaque black under Increase Contrast or if rendering
+  fails, and preserve the saved palette. Reset selects Classic.
 - **Render and look.** For any UI change, render the snapshots and open the PNGs before saying it
   works (the `bellhop-snapshots` skill). Builder reports have called truncated titles "matching".
   Include long-title and real notch fixtures.
