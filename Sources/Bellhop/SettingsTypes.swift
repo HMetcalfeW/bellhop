@@ -88,6 +88,7 @@ enum SettingsAction: Hashable {
     case agents(AgentsAction)
     case smart(SmartAction)
     case toggleHook(HookAgent), confirmHookOff(HookAgent), cancelHookOff, repairHook(HookAgent)
+    case toggleApproval(HookAgent), confirmApprovalOn(HookAgent), cancelApprovalOn, repairApproval(HookAgent)
     case toggleLogin, toggleHoverOpen, toggleKeepHistory, togglePullRequests
     case toggleClaudeUsage, toggleCodexUsage
     case openWaitingShortcut, setWaitingShortcut(WaitingShortcut)
@@ -109,6 +110,7 @@ enum SettingsAction: Hashable {
              .librarySongs,
              .submitSearch, .openStore, .playDraft, .saveDraft,
              .openPage, .phone, .smart, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
+             .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleClaudeUsage, .toggleCodexUsage,
              .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             false
@@ -131,7 +133,7 @@ enum SettingsAction: Hashable {
         case .openPage, .toggleEnabled, .editSlot, .resetSlot, .choose, .chooseFile,
              .libraryPlaylists, .libraryPlaylist, .librarySong, .searchResult,
              .phone, .smart(.select), .smart(.openModel), .smart(.openSent), .smart(.sendTest), .smart(.chooseModel),
-             .toggleHook, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
+             .toggleHook, .toggleApproval, .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
              .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
             true
         case .agents(let action): action.isRow
@@ -139,7 +141,8 @@ enum SettingsAction: Hashable {
             false
         case .open, .openHooks, .back, .playSlot, .tab, .clipTone, .deleteClip, .librarySongs, .libraryAction,
              .submitSearch, .openStore, .playDraft, .saveDraft,
-             .confirmHookOff, .cancelHookOff, .repairHook:
+             .confirmHookOff, .cancelHookOff, .repairHook,
+             .confirmApprovalOn, .cancelApprovalOn, .repairApproval:
             false
         }
     }
@@ -161,6 +164,28 @@ enum SettingsLayout {
     static let compact: CGFloat = 216
     /// Seven rows in three groups: the Agents and Smart Titles rows each made the root 40 pt taller than five.
     static let root: CGFloat = compact + 3 * SettingsMetrics.playRowHeight
+    /// How many lines the standing footer under the Allow and Deny group takes at the page's width.
+    static let approvalFooterLines = 2
+    /// The Hooks page: a row for each of the three agents, the Allow and Deny group (its header and two
+    /// rows), the room of an open question, and a footer paragraph of the given line counts, each 6 pt
+    /// under the one before. A line is the footer's 11 pt text and its 2 pt spacing.
+    static func hooks(question: CGFloat, footerLines: [Int]) -> CGFloat {
+        let hookRows = CGFloat(HookAgent.allCases.count) * hookRowHeight
+        let group = SettingsMetrics.sectionGap + SettingsMetrics.sectionHeaderHeight
+            + CGFloat(LocalApprovalSetting.agents.count) * hookRowHeight
+        let footers = footerLines.reduce(CGFloat(0)) { $0 + footerGap + CGFloat($1) * footerLineHeight }
+        return SettingsMetrics.pageInset + hookRows + group + question + footers + SettingsMetrics.pageFoot
+    }
+    /// A row on the Hooks page.
+    static let hookRowHeight: CGFloat = 48
+    /// A question's room under a row, with the 8 pt that closes it. "Turn off ... hooks?" fits one
+    /// line of consequence; the Allow and Deny question's takes two.
+    static let hookQuestion: CGFloat = hookRowHeight + 8
+    static let approvalQuestionRow: CGFloat = 60
+    static let approvalQuestion: CGFloat = approvalQuestionRow + 8
+    static let footerGap: CGFloat = 6
+    static let footerLineHeight: CGFloat = 15
+
     /// The Smart Titles page and the two pages under it share one height, so drilling in does not resize the island.
     static let smart: CGFloat = 384
     static let phonePairing: CGFloat = 256
@@ -178,7 +203,8 @@ enum SettingsLayout {
     static func height(for route: SettingsRoute?, phoneConfigured: Bool = false) -> CGFloat {
         switch route {
         case .root, nil: root
-        case .hooks, .waitingShortcut, .about, .phoneAlerts: compact
+        case .hooks: hooks(question: 0, footerLines: [approvalFooterLines])
+        case .waitingShortcut, .about, .phoneAlerts: compact
         case .general: general
         case .smart, .smartModel, .smartSent: smart
         case .phone: phoneConfigured ? Self.phoneConfigured : compact

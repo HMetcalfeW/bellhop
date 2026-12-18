@@ -192,6 +192,19 @@ final class IslandController: NSObject {
     }
     /// Runs a `bellhop-hook` subcommand; the completion gets its exit code and output.
     var runHooks: (_ command: String, _ completion: @escaping (Int32, String) -> Void) -> Void = Hooks.run
+    /// The Allow and Deny switches' saved values. Tests hand it a private defaults suite.
+    var localApproval = LocalApprovalControls.live
+    /// What brings an agent's approval hook entry in line with the switches. Tests replace it so
+    /// nothing edits a real config.
+    lazy var approvalHooks: ApprovalHooking = ApprovalHooks(
+        hooksOn: { [weak self] in self?.hooksAreOn($0) ?? false },
+        localOn: { [weak self] in self?.localApproval.isOn($0) ?? false },
+        phoneOn: { [weak self] in self?.phoneApprovalIsOn($0) ?? false },
+        run: ApprovalHooks.runner())
+    /// Agents with a hook entry change running, and those that must run once more when it ends
+    /// because a switch moved meanwhile.
+    private var approvalSyncing: Set<HookAgent> = []
+    private var approvalResync: Set<HookAgent> = []
     /// Whether each agent's file mentions `bellhop-hook`: the free check, no process. Tests replace it so none reads a real home.
     var hookPresence: () -> HookPresence = HookPresence.live
     /// Which agents look installed on this Mac. A hint for the guide only.
@@ -800,6 +813,10 @@ final class IslandController: NSObject {
             changed = [changed, recoveryLayoutChangedAt].compactMap { $0 }.max()
         }
         if case .settings(.confirmHookOff) = target {
+            changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
+        }
+        // Turning Allow and Deny on edits the agent's config, so its button has the same guard.
+        if case .settings(.confirmApprovalOn) = target {
             changed = [changed, hookQuestionChangedAt].compactMap { $0 }.max()
         }
         if target == .settings(.phone(.confirmDisconnect)) {
@@ -1455,12 +1472,13 @@ final class IslandController: NSObject {
         guard let model = settingsModel else { return }
         let before = model.route
         let asking = model.confirmingHookOff
+        let askingApproval = model.confirmingApprovalOn
         let disconnecting = model.phone.confirmingDisconnect
         let agentsAsking = model.agents.question
         let oldPageHeight = model.pageHeight
         let height = frameSize.height
         model.perform(action)
-        if model.confirmingHookOff != asking { hookQuestionChangedAt = now }
+        if model.confirmingHookOff != asking || model.confirmingApprovalOn != askingApproval { hookQuestionChangedAt = now }
         if model.phone.confirmingDisconnect != disconnecting { phoneQuestionChangedAt = now }
         if model.agents.question != agentsAsking { agentsQuestionChangedAt = now }
         // Another app may have let go of the shortcut since launch.
@@ -1469,7 +1487,11 @@ final class IslandController: NSObject {
             model.updateSystem { $0.shortcuts = shortcuts }
         }
         if model.route != before || model.pageHeight != oldPageHeight {
-            settingsRouteChangedAt = now
+            // A Hooks question opening or closing moves only the island's foot. Its own button carries
+            // the question's clock (`hookQuestionChangedAt`), so the other buttons are not held for it.
+            let hooksQuestionMoved = model.route == .hooks && before == .hooks
+                && (model.confirmingHookOff != asking || model.confirmingApprovalOn != askingApproval)
+            if !hooksQuestionMoved { settingsRouteChangedAt = now }
             panel?.makeFirstResponder(nil)
             frameChanged(from: height)
         }
@@ -1492,6 +1514,7 @@ final class IslandController: NSObject {
         case .holdChanged: holdsChanged()
         case .refreshHookStatus: refreshHookStatus()
         case .runHook(let agent, let command): runHook(agent, command)
+        case .setLocalApproval(let agent, let on): setLocalApproval(agent, on)
         case .setLogin(let on): setLogin(on)
         case .setHoverOpen(let on): general.setHoverOpen(on)
         case .setKeepHistory(let on): general.setKeepHistoryOpen(on)
@@ -1534,9 +1557,11 @@ final class IslandController: NSObject {
         let pullRequests = general.showPullRequests(), gh = general.githubCLIFound()
         let shortcuts = general.shortcuts()
         let codexUsage = general.showCodexUsage()
+        let approvalOn = Set(LocalApprovalSetting.agents.filter(localApproval.isOn))
         taskUsage.showCodex = codexUsage
         readClaudeUsage()
         settingsModel?.updateSystem {
+            $0.localApproval.on = approvalOn
             $0.showCodexUsage = codexUsage
             $0.openAtLogin = login
             $0.loginError = self.login.error
@@ -1699,6 +1724,90 @@ final class IslandController: NSObject {
         }
     }
 
+    // MARK: Allow and Deny
+
+    /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
+    private func hooksAreOn(_ agent: HookAgent) -> Bool { hooksStatus(agent) ?? false }
+
+    private func hooksStatus(_ agent: HookAgent) -> Bool? {
+        var state = SystemSettingsState()
+        state.claude = sharedHooks.claude
+        state.codex = sharedHooks.codex
+        return SystemRows.hooksAreOn(agent: agent, state)
+    }
+
+    /// Phone approval is on for the agent, in a pairing that can approve. The entry stays while it is.
+    private func phoneApprovalIsOn(_ agent: HookAgent) -> Bool {
+        guard let phone = phoneNotifications else { return false }
+        return MainActor.assumeIsolated {
+            guard case .paired(let preferences) = phone.state else { return false }
+            return preferences.canApprove && preferences.approvalEnabled(bucket: agent.rawValue)
+        }
+    }
+
+    /// The switch is saved before the entry changes, so the island stops offering (or starts) with the click.
+    private func setLocalApproval(_ agent: HookAgent, _ on: Bool) {
+        localApproval.set(on, agent)
+        syncApproval(agent, shows: true)
+    }
+
+    /// Brings the agent's entry in line, one change at a time: one asked for while another runs is
+    /// run again when that ends, so the entry follows the latest switches. `shows` puts the row in
+    /// its running state until the last change ends.
+    private func syncApproval(_ agent: HookAgent, shows: Bool) {
+        guard LocalApprovalSetting.agents.contains(agent) else { return }
+        if shows { changeApproval { $0.running.insert(agent) } }
+        guard approvalSyncing.insert(agent).inserted else {
+            approvalResync.insert(agent)
+            return
+        }
+        approvalHooks.sync(agent) { [weak self] result in self?.approvalSynced(agent, result) }
+    }
+
+    private func approvalSynced(_ agent: HookAgent, _ result: ApprovalSyncResult) {
+        approvalSyncing.remove(agent)
+        if approvalResync.remove(agent) != nil {
+            syncApproval(agent, shows: false)
+            return
+        }
+        let wasOn = localApproval.isOn(agent)
+        var untrusted = false
+        var failed = false
+        switch result {
+        case .installed, .removed: break
+        case .untrusted: untrusted = wasOn
+        case .failed(_, let installing):
+            // A failed install nobody asked for here (the phone's) is not this switch's to report.
+            failed = wasOn || !installing
+            if failed { localApproval.set(false, agent) }
+        }
+        changeApproval {
+            $0.running.remove(agent)
+            if untrusted { $0.untrusted.insert(agent) } else { $0.untrusted.remove(agent) }
+            if failed {
+                $0.failed.insert(agent)
+                $0.on.remove(agent)
+            } else {
+                $0.failed.remove(agent)
+            }
+        }
+    }
+
+    /// An agent's hooks were installed, removed or repaired: its approval entry follows, but only
+    /// once the hooks' state is known, since an unread state would read as off and remove the entry.
+    private func syncApprovalAfterHooks(_ agent: HookAgent) {
+        guard let hooksOn = hooksStatus(agent) else { return }
+        syncApproval(agent, shows: hooksOn && localApproval.isOn(agent))
+    }
+
+    /// Changes what the Hooks page shows of the switches, and the island's height with it: the
+    /// footers and the failed state come and go.
+    private func changeApproval(_ change: (inout LocalApprovalState) -> Void) {
+        let height = frameSize.height
+        settingsModel?.updateSystem { change(&$0.localApproval) }
+        if ui.settingsOpen { frameChanged(from: height) }
+    }
+
     /// The one writer of the shared hook state. What changed is copied to the settings model when there
     /// is one, and the guide is rebuilt. Fields that did not change are left alone in the model.
     private func changeHooks(_ change: (inout SharedHooks) -> Void) {
@@ -1715,6 +1824,9 @@ final class IslandController: NSObject {
             if now.running != before.running { $0.running = now.running }
         }
         rebuildSetup()
+        for agent in LocalApprovalSetting.agents where before.running[agent] != nil && now.running[agent] == nil {
+            syncApprovalAfterHooks(agent)
+        }
     }
 
     /// Codex reports through `CodexHooks`; its state and the end of its commands join the shared state.

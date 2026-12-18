@@ -151,6 +151,8 @@ struct SystemSettingsState: Equatable {
     var claudeUsageBusy = false
     /// Why the last switch did not take, shown under the Usage group until the next try.
     var claudeUsageError: String?
+    /// The Allow and Deny switches under the hook rows.
+    var localApproval = LocalApprovalState()
     /// `CFBundleShortVersionString`, e.g. `0.1.0`.
     var version = "0.1.0"
     /// `CFBundleVersion`, e.g. `1`.
@@ -218,6 +220,13 @@ struct HookRowModel: Equatable {
     var offersRepair: Bool
     /// Outdated but working: the quiet "Update" button, in the place Repair takes.
     var offersUpdate = false
+}
+
+/// A paragraph under the Allow and Deny group, and how many lines it takes at the page's width,
+/// which the page's height is built from.
+struct ApprovalFooter: Equatable {
+    var text: String
+    var lines: Int
 }
 
 /// The confirm line shown before a switch is turned off.
@@ -453,6 +462,72 @@ enum SystemRows {
                       consequence: "Bellhop will stop seeing \(agent.descriptor.shortName) sessions.")
     }
 
+    // MARK: Allow and Deny in Bellhop
+
+    static let approvalHeader = "Allow and Deny in Bellhop"
+    static let approvalFooter = "Bellhop shows the whole request and waits for your click. It never answers for you and never remembers an answer. Requests you don’t answer here stay in the terminal."
+    static let approvalAppliesFooter = "Applies to sessions started from now on. Restart the ones already open."
+    static let approvalCodexFooter = "While a request waits here, Codex hides its own prompt for up to 2 minutes. Click Answer in Terminal to bring it back."
+
+    /// The footer lines under the group, top to bottom: the standing promise, then what the
+    /// switches that are on add to it.
+    static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
+        let on = state.localApproval.on.intersection(LocalApprovalSetting.agents)
+        var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
+        if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
+        if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
+        return footers
+    }
+
+    /// Whether the agent's hooks are on, which the approval entry rides on. Unknown while the status has not arrived.
+    static func hooksAreOn(agent: HookAgent, _ state: SystemSettingsState) -> Bool? {
+        switch agent {
+        case .claude:
+            return state.claude == .unknown ? nil : (state.claude.lastCount ?? 0) > 0
+        case .codex:
+            return state.codex == .unknown ? nil : state.codex.installed
+        case .agy:
+            return false
+        }
+    }
+
+    /// One agent's row in the group. A running change wins over what it will replace, as on the hook rows.
+    static func approvalRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
+        let local = state.localApproval
+        let on = local.on.contains(agent)
+        if local.running.contains(agent) {
+            return HookRowModel(status: on ? "Turning on…" : "Turning off…", dot: nil, level: .tertiary,
+                                switchOn: on, switchEnabled: false, offersRepair: false)
+        }
+        switch hooksAreOn(agent: agent, state) {
+        case nil:
+            return checkingRow
+        case false?:
+            return HookRowModel(status: "Needs \(agent.name) hooks", dot: nil, level: .tertiary,
+                                switchOn: false, switchEnabled: false, offersRepair: false)
+        case true?:
+            break
+        }
+        if local.failed.contains(agent) {
+            return HookRowModel(status: "Couldn’t update \(agent.name)’s settings", dot: .red, level: .secondary,
+                                switchOn: false, switchEnabled: true, offersRepair: false)
+        }
+        guard on else { return HookRowModel(status: "Off", dot: nil, level: .tertiary,
+                                            switchOn: false, switchEnabled: true, offersRepair: false) }
+        if local.untrusted.contains(agent) {
+            return HookRowModel(status: "\(agent.name) hasn’t trusted the hook yet", dot: .amber, level: .secondary,
+                                switchOn: true, switchEnabled: true, offersRepair: true)
+        }
+        return HookRowModel(status: "On", dot: nil, level: .tertiary,
+                            switchOn: true, switchEnabled: true, offersRepair: false)
+    }
+
+    static func turnOnPrompt(agent: HookAgent) -> TurnOffPrompt {
+        TurnOffPrompt(question: "Answer \(agent.name)’s permission requests in Bellhop?",
+                      consequence: "Adds a hook to \(agent.name)’s settings. Nothing is ever allowed for you.",
+                      confirm: "Turn On")
+    }
+
     // MARK: About and General
 
     /// `Version 0.1.0 (1)`; without a build number, `Version 0.1.0`.
@@ -530,4 +605,12 @@ extension SystemSettingsState {
                                               claudeOutdated: true, codexOutdated: true)
     /// Claude's last update failed on a full install, so its switch stays on.
     static let failed = SystemSettingsState(claude: .failed(.update, last: 13), codex: .active, agy: .notInstalled)
+
+    /// The hooks as `base` has them (Claude and Codex fine unless said), with the Allow and Deny switches as given.
+    static func approval(base: SystemSettingsState = .healthy, on: Set<HookAgent> = [], running: Set<HookAgent> = [],
+                         failed: Set<HookAgent> = [], untrusted: Set<HookAgent> = []) -> SystemSettingsState {
+        var state = base
+        state.localApproval = LocalApprovalState(on: on, running: running, failed: failed, untrusted: untrusted)
+        return state
+    }
 }
