@@ -75,6 +75,10 @@ struct StopRequest: Equatable, Sendable {
     var tuiBound: Bool
     /// What the store knows about other TUIs: which moved on, which belong to another row.
     var hints: CodexTerminals.JumpHints
+    /// What the hook recorded as the session's entry point (`CLAUDE_CODE_ENTRYPOINT`); nil when it did not
+    /// record one. `cli` is the interactive terminal program; any other recorded value is an SDK, an editor
+    /// or a headless run and is never stopped.
+    var entrypoint: String? = nil
 }
 
 /// One process, named by pid and start time together: a pid alone can be reused.
@@ -86,8 +90,19 @@ struct StopTarget: Equatable, Sendable {
     /// with no name or no real terminal is never signalled.
     var comm: String
     var tty: String
-    /// For a Codex TUI, the thread whose rollout the process must hold open when the signal is sent.
-    var thread: String? = nil
+    /// The executable the kernel resolved the process to; the process must still show it at the signal.
+    var path: String
+    /// What must still be proved at the signal, by agent. There is no target without one.
+    var proof: StopProof
+}
+
+/// What the last look before the signal re-proves about a target, beyond its pid, start, name, terminal
+/// and executable.
+enum StopProof: Equatable, Sendable {
+    /// A Claude Code session: the process itself is the session.
+    case claude
+    /// A Codex TUI: the process still holds this thread's rollout open and no other thread's.
+    case codex(thread: String)
 }
 
 /// What `SessionStopIO.resolve` found.

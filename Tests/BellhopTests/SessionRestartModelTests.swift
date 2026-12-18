@@ -17,6 +17,7 @@ private final class RestartFake {
     var resumes: [(entry: HistoryEntry, done: (JumpIssue?) -> Void)] = []
     /// Every timer the model asked for; a test fires one by hand, so no clock is read.
     var timers: [(delay: TimeInterval, fire: () -> Void)] = []
+    var logs: [String] = []
 
     init(_ sessions: [AgentSession]) {
         self.sessions = sessions
@@ -34,6 +35,7 @@ private final class RestartFake {
             now: { self.clock },
             contextFor: { self.contexts[$0] },
             after: { self.timers.append(($0, $1)) },
+            log: { self.logs.append($0) },
             tracker: StaleTracker(changes: [
                 SettingsChange(harness: .claude, label: "Model", at: at, exempt: nil),
                 SettingsChange(harness: .codex, label: "Model", at: at, exempt: nil),
@@ -779,6 +781,42 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
             model.confirm()
             model.settingsDidOpen()
             #expect(model.rows().count >= 1, "\(demo)")
+        }
+    }
+}
+
+@Suite("SessionRestartModel entry point and audit") struct SessionRestartAuditTests {
+    @Test("a Claude session's recorded entry point goes to the engine, and a Codex session sends none")
+    func entrypointIsCarried() throws {
+        var s = restartClaude("a")
+        s.env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+        let fake = RestartFake([s, restartClaude("b", cwd: "/work/site"), restartCodex("x")])
+        let model = fake.model()
+        startRestart(model, "a")
+        #expect(try #require(fake.stops.first).request.entrypoint == "sdk-cli")
+        fake.stops[0].done(.refused(.unverified))
+        startRestart(model, "b")
+        #expect(fake.stops[1].request.entrypoint == nil, "an unrecorded entry point stays nil")
+        var codex = restartCodex("y")
+        codex.env["CLAUDE_CODE_ENTRYPOINT"] = "cli"
+        #expect(SessionRestartModel.request(for: codex, context: restartContext(codex)).entrypoint == nil)
+    }
+
+    @Test("a refusal before any stop is logged by session prefix, kind and reason, with no folder or title")
+    func refusalsAreLogged() {
+        let fake = RestartFake([restartClaude("019a1234-5678", cwd: "/work/app")])
+        let model = fake.model()
+        model.restart("019a1234-5678")
+        fake.update("019a1234-5678") { $0.phase = .working }
+        model.confirm()
+        #expect(fake.logs == ["restart refused session=019a1234 kind=claude reason=changed"])
+        let preflight = RestartFake([restartClaude("b", cwd: "/work/app")])
+        preflight.preflightIssue = .codexCommandMissing
+        let second = preflight.model()
+        startRestart(second, "b")
+        #expect(preflight.logs == ["restart refused session=b kind=claude reason=preflight-codexCommandMissing"])
+        for line in fake.logs + preflight.logs {
+            #expect(!line.contains("/work") && !line.contains("Fix login"))
         }
     }
 }

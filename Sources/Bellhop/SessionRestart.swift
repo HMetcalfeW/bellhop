@@ -267,6 +267,7 @@ final class SessionRestartModel {
     private let contextFor: (String) -> RestartContext?
     private let canResume: (AgentID) -> Bool
     private let after: (TimeInterval, @escaping () -> Void) -> Void
+    private let log: (String) -> Void
     private var resumeCount = 0
 
     /// Inert by default: no sessions, nothing stops, nothing resumes. The app installs the live seams.
@@ -282,8 +283,10 @@ final class SessionRestartModel {
          contextFor: @escaping (String) -> RestartContext? = { _ in nil },
          canResume: @escaping (AgentID) -> Bool = { $0.support(.resume).isAvailable },
          after: @escaping (TimeInterval, @escaping () -> Void) -> Void = { _, _ in },
+         log: @escaping (String) -> Void = { _ in },
          tracker: StaleTracker = StaleTracker()) {
         self.after = after
+        self.log = log
         self.stop = stop
         self.resume = resume
         self.preflight = preflight
@@ -413,15 +416,18 @@ final class SessionRestartModel {
         switch RestartRules.verdict(s, now: now(), context: context, canResume: canResume) {
         case .ready: break
         case .busy:
+            log(SessionStopLog.refusal(sessionID: id, agent: s.agent, reason: "changed"))
             attempt.progress = .failed(.changed)
             attempts[id] = attempt
             return
         case .unavailable:
+            log(SessionStopLog.refusal(sessionID: id, agent: s.agent, reason: "unverified"))
             attempt.progress = .failed(.unverified)
             attempts[id] = attempt
             return
         }
         if let issue = preflight(s) {
+            log(SessionStopLog.refusal(sessionID: id, agent: s.agent, reason: "preflight-\(issue)"))
             attempt.progress = .failed(.preflight(issue))
             attempts[id] = attempt
             return
@@ -491,6 +497,8 @@ final class SessionRestartModel {
             attempt.progress = issue.map { .failed(.resume($0)) } ?? .done
             attempts[id] = attempt
         }
+        // Known limit: the call it gives up on may still finish, and a late success followed by Resume Again
+        // could open a second Terminal window. The run has no timeout of its own to cancel.
         after(Self.resumeTimeout) { [weak self] in
             guard let self, var attempt = attempts[id], attempt.progress == .resuming, attempt.resumeToken == token
             else { return }
@@ -508,7 +516,8 @@ final class SessionRestartModel {
         return StopRequest(sessionID: s.id, agent: agent, pid: context.pid > 0 ? context.pid : s.pid,
                            pidStart: context.processStart, tty: context.tty ?? s.tty,
                            thread: agent == .codex ? s.id : nil, pin: context.pin, tuiBound: s.tuiBound,
-                           hints: context.jumpHints)
+                           hints: context.jumpHints,
+                           entrypoint: agent == .claude ? s.env["CLAUDE_CODE_ENTRYPOINT"] : nil)
     }
 }
 

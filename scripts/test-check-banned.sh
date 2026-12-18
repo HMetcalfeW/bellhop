@@ -73,26 +73,66 @@ run_check() {
 # a missing file or line is a stale pin. Each baseline repo holds them, as the real tree does.
 K=ki"ll"
 MAYTERM='static func mayTerm(_ pid: Int32, own: Int32 = getpid()) -> Bool { pid > 1 && pid != own }'
-DECIDE_BLOCK='guard mayTerm(target.pid, own: own) else { return .refuse }
-switch gate(target, read(target.pid), ttyOf: ttyOf) {
+GATE_BLOCK='static func gate(_ target: StopTarget, _ lookup: KernelLookup, uid: uid_t = getuid(),
+ttyOf: (dev_t) -> String = SessionStop.deviceName,
+pathOf: (Int32) -> String? = SessionStop.processPath) -> Gate {
+switch lookup {
+case .gone: return .gone
+case .failed: return .unsure
+case .found(let info):
+if info.kp_proc.p_stat == SZOMB { return .gone }
+if abs(startTime(info).timeIntervalSince(target.started)) > sameStartTolerance { return .gone }
+guard info.kp_eproc.e_ucred.cr_uid == uid, !target.comm.isEmpty, !target.path.isEmpty,
+ttyName(target.tty) != nil, ProcessTree.name(of: info) == target.comm,
+ttyOf(info.kp_eproc.e_tdev) == target.tty, pathOf(target.pid) == target.path
+else { return .unsure }
+return .same
+}
+}'
+DECIDE_BLOCK='static func decide(_ target: StopTarget, read: (Int32) -> KernelLookup = SessionStop.readKernel,
+ttyOf: (dev_t) -> String = SessionStop.deviceName,
+pathOf: (Int32) -> String? = SessionStop.processPath,
+openFiles: (Int32) -> [String]? = { ProcessTree.checkedOpenFilePaths(of: $0) },
+own: Int32 = getpid()) -> SignalDecision {
+guard mayTerm(target.pid, own: own) else { return .refuse }
+switch gate(target, read(target.pid), ttyOf: ttyOf, pathOf: pathOf) {
 case .gone: return .gone
 case .unsure: return .refuse
 case .same: break
 }
-if let thread = target.thread {
+switch target.proof {
+case .claude: break
+case .codex(let thread):
 guard let files = openFiles(target.pid), CodexTerminals.holdsOnlyRollout(of: thread, in: files) else { return .refuse }
 }
-return .send'
-SIGNAL_BLOCK="switch decide(target) {
+return .send
+}'
+RESULT_FOR_BLOCK='static func result(for decision: SignalDecision) -> SignalResult? {
+switch decision {
 case .gone: return .gone
 case .refuse: return .refused
-case .send: break
+case .send: return nil
 }
+}'
+RESULT_KILL_BLOCK='static func result(ofKill returned: Int32, errno code: Int32) -> SignalResult {
+if returned == 0 { return .sent }
+return code == ESRCH ? .gone : .denied
+}'
+SIGNAL_BLOCK="static func liveSignal(_ target: StopTarget) -> SignalResult {
+if let early = result(for: decide(target)) { return early }
 let pid = target.pid
-if ${K}(pid, Darwin.SIGTERM) == 0 { return .sent }"
+let sent = ${K}(pid, Darwin.SIGTERM)
+return result(ofKill: sent, errno: errno)
+}"
 STOP_OK="$MAYTERM
 
+$GATE_BLOCK
+
 $DECIDE_BLOCK
+
+$RESULT_FOR_BLOCK
+
+$RESULT_KILL_BLOCK
 
 $SIGNAL_BLOCK"
 STOP=Sources/Bellhop/SessionStop.swift
@@ -547,28 +587,42 @@ $STOP_OK"
 expect fail "the pid guard removed fails" "$(fresh_repo d4d)" "$STOP" "$(stop_without "$MAYTERM")"
 expect fail "the pid guard weakened fails" "$(fresh_repo d4e)" "$STOP" "$(with_stop 's/pid > 1/pid > 0/')"
 expect fail "the guard's use removed from the last look fails" "$(fresh_repo d4f)" "$STOP" "$(stop_without 'guard mayTerm(target.pid')"
-expect fail "the send case removed fails" "$(fresh_repo d4g)" "$STOP" "$(stop_without "case .send: break")"
+expect fail "the send case of the mapping removed fails" "$(fresh_repo d4g)" "$STOP" "$(stop_without "case .send: return nil")"
 expect fail "the last look stated twice fails" "$(fresh_repo d4h)" "$STOP" "$STOP_OK
 
 $DECIDE_BLOCK"
 expect fail "the thread proof removed from the last look fails" "$(fresh_repo d4i)" "$STOP" "$(stop_without 'guard let files = openFiles')"
 expect fail "the signal without a call to the last look before it fails" "$(fresh_repo d4j)" "$STOP" "$MAYTERM
 
+$GATE_BLOCK
+
 $DECIDE_BLOCK
+
+$RESULT_FOR_BLOCK
+
+$RESULT_KILL_BLOCK
 
 let pid = target.pid
-if ${K}(pid, Darwin.SIGTERM) == 0 { return .sent }"
-expect fail "a refusal mapped to a send fails" "$(fresh_repo d4k)" "$STOP" "$(with_stop 's/case .refuse: return .refused/case .refuse: break/')"
-expect fail "a block comment around the whole signal block fails" "$(fresh_repo d4l)" "$STOP" "$MAYTERM
-
-$DECIDE_BLOCK
-
-/*
-$SIGNAL_BLOCK
+let sent = ${K}(pid, Darwin.SIGTERM)"
+expect fail "a refusal mapped to a send fails" "$(fresh_repo d4k)" "$STOP" "$(with_stop 's/case .refuse: return .refused/case .refuse: return .gone/')"
+expect fail "a block comment around the whole file's code fails" "$(fresh_repo d4l)" "$STOP" "/*
+$STOP_OK
 */
-$SIGNAL_BLOCK"
+$STOP_OK"
 expect fail "a block comment around the guard fails" "$(fresh_repo d4m)" "$STOP" "/* $MAYTERM */
 $STOP_OK"
+# The pinned functions, each changed in the way that would weaken it.
+expect fail "the identity look without the executable path fails" "$(fresh_repo d4o)" "$STOP" "$(with_stop 's/, pathOf(target.pid) == target.path/, true/')"
+expect fail "the identity look without the terminal check fails" "$(fresh_repo d4p)" "$STOP" "$(with_stop 's/ttyName(target.tty) != nil, //')"
+expect fail "the identity look without the owner check fails" "$(fresh_repo d4q)" "$STOP" "$(with_stop 's/cr_uid == uid, /cr_uid == uid || true, /')"
+expect fail "the last look's own-pid default changed fails" "$(fresh_repo d4r)" "$STOP" "$(with_stop 's/own: Int32 = getpid()) -> SignalDecision/own: Int32 = 0) -> SignalDecision/')"
+expect fail "the last look's pathOf default changed fails" "$(fresh_repo d4s)" "$STOP" "$(with_stop 's/pathOf: (Int32) -> String? = SessionStop.processPath,/pathOf: (Int32) -> String? = { _ in nil },/')"
+expect fail "the mapping of the call's errno collapsed fails" "$(fresh_repo d4t)" "$STOP" "$(with_stop 's/return code == ESRCH ? .gone : .denied/return .gone/')"
+expect fail "the mapping of a zero return changed fails" "$(fresh_repo d4u)" "$STOP" "$(with_stop 's/if returned == 0 { return .sent }/if returned != 0 { return .sent }/')"
+expect fail "the liveSignal return mapping bypassed fails" "$(fresh_repo d4v)" "$STOP" "$(with_stop 's/return result(ofKill: sent, errno: errno)/return .sent/')"
+expect fail "the liveSignal early return removed fails" "$(fresh_repo d4w)" "$STOP" "$(stop_without 'if let early = result(for:')"
+expect fail "the signal result taken from a stale errno fails" "$(fresh_repo d4x)" "$STOP" "$(with_stop 's/errno: errno)/errno: 0)/')"
+expect pass "(control) the pinned file with every pinned function as it is passes" "$(fresh_repo d4y)" "$STOP" "$STOP_OK"
 expect fail "any block comment in SessionStop.swift fails" "$(fresh_repo d4n)" "$STOP" "$STOP_OK
 /* harmless */"
 expect fail "pthread_kill in SessionStop.swift fails" "$(fresh_repo d6)" "$STOP" "$STOP_OK
@@ -581,6 +635,7 @@ for body in 'p.terminate()' 'a.forceTerminate()' 'a.terminate()' 'p.interrupt()'
   'syscall(SYS_kill, pid, 9)' 'let f = dlsym(RTLD_DEFAULT, "kill")' '@_silgen_name("kill") func k(_ p: Int32, _ s: Int32) -> Int32' \
   'let k = kill' 'let k = Darwin.kill' 'let k = Glibc.kill' 'let f = Foundation.kill' 'let f = (kill)' 'apply(kill)' \
   'let f = [kill][0]' 'let f = kill as (Int32, Int32) -> Int32' 'let f = kill // note' 'killpg(pid, Darwin.SIGTERM)' 'let a = ["kill"]' \
+  'proc_signal_with_audittoken(pid, 1, 15, nil, 0, nil)' 'proc_terminate(pid, &sig)' 'task_terminate(t)' 'ptrace(PT_KILL, pid, nil, 0)' 'sigqueue(pid, 15, v)' \
   'let t = process.terminate' 'let t = app.terminate' 'let t = process.interrupt' 'let t = process.suspend' 'let SIGTERM2 = 1; let SIGHUP: Int32 = 1'; do
   n_body=$((n_body + 1))
   expect fail "'${body//$'\n'/ }' in SessionStop.swift fails" "$(fresh_repo "d7_$n_body")" "$STOP" "$STOP_OK
@@ -605,6 +660,7 @@ let g = k" "let k = Darwin.${K}" "let f = Foundation.${K}" "let f = (${K})" "app
   "let t = NSApp.terminate(self)" "func ${K}(_ pid: Int32, _ s: Int32) -> Int32 { 0 }" \
   "let SIGTERM: Int32 = 9" "private let SIGTERM = SIGKILL" "var SIGTERM: Int32 { 9 }" "func f(SIGTERM: Int32) {}" \
   "typealias SIGINT = Int32" "static let SIGHUP = 1" "let SIGKILL = Darwin.SIGKILL" "enum E { case SIGTERM }" \
+  "proc_signal_with_audittoken(pid, 1, 15, nil, 0, nil)" "proc_terminate(pid, &sig)" "task_terminate(t)" "ptrace(PT_KILL, pid, nil, 0)" "sigqueue(pid, 15, v)" \
   "let f = io.signalTerm" "let f = SessionStop.liveSignal"; do
   n_body=$((n_body + 1))
   expect fail "'${body//$'\n'/ }' in another file of Sources/ fails" "$(fresh_repo "d8_$n_body")" Sources/App/Other.swift "$body"
@@ -630,6 +686,7 @@ expect pass "NSApp.terminate(nil) passes" "$(fresh_repo d9)" Sources/App/Quit.sw
 expect pass "a method named raise outside SessionStop.swift passes" "$(fresh_repo d9a)" Sources/App/Notices.swift "let isNew = ui.notices.raise(notice)"
 expect pass "kill as part of a longer name is not a call (killGrace, skill, process.killTimer)" "$(fresh_repo d9b)" Sources/App/Words.swift 'let killGrace = 2; func skill() {}; let r = skill(1); let t = process.killTimer'
 expect pass "the word killed or overkill in prose is not the word kill" "$(fresh_repo d9c)" Sources/App/Words.swift '// a process that will not die is left alone, never killed; overkill'
+expect pass "names that merely contain ptrace, sigqueue or proc_terminate pass" "$(fresh_repo d9g)" Sources/App/Words.swift 'let ptraced = 1; let sigqueueName = 2; let proc_terminated = 0; let task_terminated = 1'
 expect pass "a signal name used as an argument passes" "$(fresh_repo d9d)" Sources/App/Signals.swift 'sigaddset(&terminalSignals, SIGINT); for s in [SIGTERM, SIGHUP] { sigaddset(&set, s) }'
 expect pass "a signalling call under Tests/ is out of scope" "$(fresh_repo d9e)" Tests/AppTests/Probe.swift "func f(_ pid: Int32) { ${K}(pid, 0) }"
 expect pass "a comment in the stop file with an apostrophe-free doc comment passes" "$(fresh_repo d9f)" "$STOP" "/// Stops one process, once.

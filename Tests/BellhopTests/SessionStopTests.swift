@@ -18,6 +18,7 @@ final class StopMachine {
     private(set) var calls: [String] = []
     private(set) var delays: [TimeInterval] = []
     private(set) var rechecked: [StopTarget] = []
+    private(set) var logs: [String] = []
     private(set) var holds = 0
     private(set) var releases = 0
     private var pending: [() -> Void] = []
@@ -58,16 +59,17 @@ final class StopMachine {
 
     /// Runs the stop with both thread hops direct, and collects every outcome.
     func stop(_ request: StopRequest, recheck: @escaping (StopTarget) -> Bool = { _ in true },
-              resolve: ((StopRequest) -> StopResolution)? = nil) -> OutcomeLog {
+              resolve: ((StopRequest) -> StopResolution)? = nil,
+              onMain: @escaping (@escaping () -> Void) -> Void = { $0() }) -> OutcomeLog {
         let log = OutcomeLog()
         SessionStop.stop(request, io: io(resolve: resolve), recheck: { [self] target in
             calls.append("recheck")
             rechecked.append(target)
             return recheck(target)
-        }, offMain: { $0() }, onMain: { $0() }, hold: { [self] in
+        }, offMain: { $0() }, onMain: onMain, hold: { [self] in
             holds += 1
             return { [self] in releases += 1 }
-        }, completion: { log.outcomes.append($0) })
+        }, log: { [self] in logs.append($0) }, completion: { log.outcomes.append($0) })
         return log
     }
 }
@@ -82,11 +84,12 @@ let recordedStart = Date(timeIntervalSince1970: 1_700_000_000.25)
 // string, its resolved path is `.../claude/versions/<version>`, argv[0] is `claude` and its terminal is a
 // real `ttysNNN`. The helpers it starts keep the version name with another argv[0] and no terminal.
 let nativePath = "/Users/me/.local/share/claude/versions/2.1.339"
-let target4242 = StopTarget(pid: 4242, started: recordedStart, comm: "2.1.339", tty: "ttys005")
+let target4242 = StopTarget(pid: 4242, started: recordedStart, comm: "2.1.339", tty: "ttys005", path: nativePath, proof: .claude)
 
-func claudeRequest(pid: Int32 = 4242, start: Date? = recordedStart, tty: String? = "ttys005") -> StopRequest {
+func claudeRequest(pid: Int32 = 4242, start: Date? = recordedStart, tty: String? = "ttys005",
+                   entrypoint: String? = nil) -> StopRequest {
     StopRequest(sessionID: "019a-b", agent: .claude, pid: pid, pidStart: start, tty: tty, thread: nil, pin: nil,
-                tuiBound: false, hints: CodexTerminals.JumpHints())
+                tuiBound: false, hints: CodexTerminals.JumpHints(), entrypoint: entrypoint)
 }
 
 func claudeFacts(pid: Int32 = 4242, comm: String = "2.1.339", path: String = nativePath, started: Date = recordedStart,
@@ -116,7 +119,7 @@ struct SessionStopIdentityTests {
     func targetStartIsTheKernels() {
         let kernel = recordedStart.addingTimeInterval(0.4)
         let resolved = SessionStop.resolve(claudeRequest(), sources: stopSources(claudeFacts(started: kernel)))
-        #expect(resolved == .target(StopTarget(pid: 4242, started: kernel, comm: "2.1.339", tty: "ttys005")))
+        #expect(resolved == .target(StopTarget(pid: 4242, started: kernel, comm: "2.1.339", tty: "ttys005", path: nativePath, proof: .claude)))
     }
 
     @Test("a terminal given with its /dev/ prefix is the same terminal")
@@ -162,6 +165,16 @@ struct SessionStopIdentityTests {
         #expect(SessionStop.resolve(claudeRequest(), sources: stopSources(far)) == .refused(.unverified))
     }
 
+    @Test("a recorded entry point other than the terminal program is never stopped; an unrecorded one is allowed", arguments: [
+        (nil as String?, true), ("cli", true), ("sdk-cli", false), ("claude-vscode", false), ("sdk-ts", false), ("", false),
+        ("CLI", false), ("cli ", false),
+    ] as [(String?, Bool)])
+    func entrypoint(_ value: String?, _ allowed: Bool) {
+        let resolved = SessionStop.resolve(claudeRequest(entrypoint: value), sources: stopSources(claudeFacts()))
+        #expect((resolved == .target(target4242)) == allowed)
+        if !allowed { #expect(resolved == .refused(.unverified)) }
+    }
+
     @Test("Bellhop's own process is never a target")
     func ownProcess() {
         let own = SessionStop.resolve(claudeRequest(), sources: stopSources(claudeFacts()), ownPID: 4242)
@@ -171,7 +184,7 @@ struct SessionStopIdentityTests {
     @Test("the target carries the command name and terminal the kernel showed")
     func targetCarriesTheKernelsReading() {
         let resolved = SessionStop.resolve(claudeRequest(), sources: stopSources(claudeFacts()))
-        #expect(resolved == .target(StopTarget(pid: 4242, started: recordedStart, comm: "2.1.339", tty: "ttys005")))
+        #expect(resolved == .target(StopTarget(pid: 4242, started: recordedStart, comm: "2.1.339", tty: "ttys005", path: nativePath, proof: .claude)))
     }
 
     @Test("a terminal name is a real device name, or nothing", arguments: [
@@ -221,6 +234,10 @@ struct SessionStopProgramTests {
         proc("2.1.339", nativeSession + "2.1.339", "claude --model doctor"),
         proc("2.1.339", nativeSession + "2.1.339", "claude -r mcp"),
         proc("2.1.339", nativeSession + "2.1.339", "claude --effort high --verbose"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -c"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --continue"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -n my-project"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -cd"),
         proc("node", "/opt/homebrew/bin/node", "node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
         proc("node", "/opt/homebrew/Cellar/node/22.1.0/bin/node", "node /Users/me/.nvm/versions/node/v22/bin/claude --resume x"),
         proc("bun", "/Users/me/.bun/bin/bun", "bun /Users/me/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"),
@@ -278,6 +295,16 @@ struct SessionStopProgramTests {
         proc("2.1.339", nativeSession + "2.1.339", "claude -p hello"),
         proc("2.1.339", nativeSession + "2.1.339", "claude --resume x --print hello"),
         proc("2.1.339", nativeSession + "2.1.339", "claude --print=hello"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -cp hello"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -pc hello"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude -dp"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --input-format stream-json"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --output-format stream-json"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --input-format=stream-json"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --output-format=json"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --sdk-url wss://example.invalid/x"),
+        proc("2.1.339", nativeSession + "2.1.339", "claude --sdk-url=wss://example.invalid/x"),
+        proc("node", "/opt/homebrew/bin/node", "node /x/node_modules/@anthropic-ai/claude-code/cli.js -cp hi"),
         proc("node", "/opt/homebrew/bin/node", "node /x/bin/claude mcp serve"),
         proc("node", "/opt/homebrew/bin/node", "node /x/node_modules/@anthropic-ai/claude-code/cli.js -p hi"),
         proc("codex", cask, "codex resume 019a-b"),
@@ -293,8 +320,10 @@ struct SessionStopProgramTests {
         (proc("codex", "/opt/homebrew/bin/codex", "codex resume 019a-b"), true),
         (proc("codex", cask, "/opt/homebrew/bin/codex fork 019a-b"), true),
         (proc("codex", cask, "codex -C /work/app resume 019a-b"), true),
-        (proc("codex-aarch64-ap", "/opt/homebrew/Caskroom/codex/0.178.0/codex-aarch64-apple-darwin", "codex"), true),
-        (proc("codex-x86_64-app", "/usr/local/Caskroom/codex/0.178.0/codex-x86_64-apple-darwin", "codex resume x"), true),
+        // The process list holds only kernel name `codex`, so the release binaries' longer names are not
+        // reachable and are not accepted.
+        (proc("codex-aarch64-ap", "/opt/homebrew/Caskroom/codex/0.178.0/codex-aarch64-apple-darwin", "codex"), false),
+        (proc("codex-x86_64-app", "/usr/local/Caskroom/codex/0.178.0/codex-x86_64-apple-darwin", "codex resume x"), false),
         // An option's value is not a subcommand.
         (proc("codex", cask, "codex --profile debug"), true),
         (proc("codex", cask, "codex -m review"), true),
@@ -342,6 +371,27 @@ struct SessionStopProgramTests {
     ] as [(ProcShape, Bool)])
     func codex(_ p: ProcShape, _ expected: Bool) {
         #expect(AgentProcess.matches(agent: .codex, comm: p.comm, path: p.path, argv: p.argv, tty: p.tty) == expected)
+    }
+
+    @Test("the native binary's path must be exactly .../claude/versions/<version>", arguments: [
+        (nativeSession + "2.1.339", true),
+        ("/opt/x/claude/versions/9", true),
+        (nativeSession + "2.1.339/helper", false),
+        (nativeSession + "2.1.339/bin/claude", false),
+        ("/Users/me/.local/share/claude/versions", false),
+        ("/Users/me/.local/share/claude/versions/", false),
+        ("/Users/me/.local/share/claude-code/versions/2.1.339", false),
+        ("/Users/me/.local/share/Claude/versions/2.1.339", false),
+        ("/Users/me/.local/share/notclaude/versions/2.1.339", false),
+        ("/Users/me/.local/share/claude/versionsx/2.1.339", false),
+        ("/Users/me/.local/share/claude/old/2.1.339", false),
+        ("/Users/me/versions/2.1.339", false),
+        ("claude/versions", false),
+        ("", false),
+    ] as [(String, Bool)])
+    func versionedBinaryShape(_ path: String, _ accepted: Bool) {
+        let p = proc("2.1.339", path, "claude")
+        #expect(AgentProcess.isClaude(comm: p.comm, path: p.path, argv: p.argv, tty: p.tty) == accepted)
     }
 
     @Test("an agent with no arm never matches")
@@ -395,7 +445,7 @@ struct SessionStopSequenceTests {
     func reusedPid() {
         let machine = StopMachine(running: target4242)
         let log = machine.stop(claudeRequest())
-        machine.running = StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(500), comm: "2.1.339", tty: "ttys005")
+        machine.running = StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(500), comm: "2.1.339", tty: "ttys005", path: nativePath, proof: .claude)
         machine.runNextStep()
         #expect(log.only == .exited)
         #expect(machine.signals == [4242])
@@ -455,7 +505,7 @@ struct SessionStopSequenceTests {
 
     @Test("a pid reused between the read and the signal is not signalled")
     func reusedBeforeTheSignal() {
-        let machine = StopMachine(running: StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(90), comm: "2.1.339", tty: "ttys005"),
+        let machine = StopMachine(running: StopTarget(pid: 4242, started: recordedStart.addingTimeInterval(90), comm: "2.1.339", tty: "ttys005", path: nativePath, proof: .claude),
                                   resolution: .target(target4242))
         let log = machine.stop(claudeRequest())
         #expect(log.only == .alreadyGone)
@@ -569,6 +619,70 @@ struct SessionStopSequenceTests {
     func realHold() {
         let end = SessionStop.holdAwake()
         end()
+    }
+
+    @Test("the recheck, the identity look and the signal run in one block: nothing defers between them")
+    func noHopBetweenTheRecheckAndTheSignal() {
+        let machine = StopMachine(running: target4242)
+        var deferred: [() -> Void] = []
+        let log = machine.stop(claudeRequest(), onMain: { deferred.append($0) })
+        #expect(deferred.count == 1, "only the table read hands back to the main thread")
+        #expect(machine.calls == ["resolve"], "no recheck, look or signal until the main turn runs")
+        #expect(machine.signals.isEmpty)
+        deferred.removeFirst()()
+        #expect(deferred.isEmpty, "no further hop")
+        #expect(machine.calls == ["resolve", "recheck", "isSame", "signal", "after"])
+        #expect(machine.signals == [4242])
+        #expect(log.outcomes.isEmpty)
+    }
+
+    @Test("a recheck that says no on the main turn stops it in that same turn")
+    func recheckNoIsFinalInTheSameTurn() {
+        let machine = StopMachine(running: target4242)
+        var deferred: [() -> Void] = []
+        let log = machine.stop(claudeRequest(), recheck: { _ in false }, onMain: { deferred.append($0) })
+        deferred.removeFirst()()
+        #expect(deferred.isEmpty)
+        #expect(log.only == .refused(.changed))
+        #expect(machine.signals.isEmpty)
+    }
+
+    @Test("every attempt and outcome is logged by session prefix, kind, pid and result only")
+    func auditLog() {
+        let secretID = "019a1234-5678-aaaa-bbbb-cccccccccccc"
+        var request = claudeRequest(tty: "ttys005")
+        request.sessionID = secretID
+        for way in 0..<4 {
+            let machine = StopMachine(running: target4242)
+            switch way {
+            case 0: machine.running = nil
+            case 1: machine.resolution = .refused(.unverified)
+            case 2: machine.termResult = .denied
+            default: break
+            }
+            _ = machine.stop(request, recheck: { _ in way != 3 })
+            #expect(machine.logs.count == 2, "an attempt line and a result line")
+            #expect(machine.logs.first == "stop attempt session=019a1234 kind=claude pid=4242")
+            let result = machine.logs.last ?? ""
+            #expect(result.hasPrefix("stop result session=019a1234 kind=claude pid=4242 outcome="))
+            for line in machine.logs {
+                #expect(!line.contains("/") && !line.contains("ttys") && !line.contains(secretID) && !line.contains("--"), "\(line)")
+            }
+        }
+    }
+
+    @Test("the log words for each outcome")
+    func logWords() {
+        let request = claudeRequest()
+        let words: [(StopOutcome, String)] = [
+            (.exited, "exited"), (.alreadyGone, "alreadyGone"), (.refused(.unverified), "refused-unverified"),
+            (.refused(.changed), "refused-changed"), (.didNotExit, "didNotExit"), (.denied, "denied"),
+        ]
+        for (outcome, text) in words {
+            #expect(SessionStopLog.result(request, outcome) == "stop result session=019a-b kind=claude pid=4242 outcome=\(text)")
+        }
+        #expect(SessionStopLog.refusal(sessionID: "019a1234-5678", agent: "codex", reason: "preflight-codexCommandMissing")
+            == "restart refused session=019a1234 kind=codex reason=preflight-codexCommandMissing")
     }
 
     @Test("the one termination request takes the verified target and no signal number, and the live value builds")
@@ -687,18 +801,21 @@ private func isFound(_ lookup: SessionStop.KernelLookup) -> Bool {
     return false
 }
 
+private let namedPath = "/Users/me/claude"
 private let uuidA = "01a2478b-af54-78d1-930f-225066fef282"
 private let uuidB = "01a24772-3cca-7430-b3cb-afd748a331de"
 private func rolloutPath(_ id: String) -> String { "/Users/me/.codex/sessions/2026/12/05/rollout-2026-12-05T13-51-06-\(id).jsonl" }
 
 @Suite("SessionStop machine")
 struct SessionStopMachineTests {
-    private let named = StopTarget(pid: 4242, started: recordedStart, comm: "claude", tty: "ttys005")
+    private let named = StopTarget(pid: 4242, started: recordedStart, comm: "claude", tty: "ttys005", path: namedPath,
+                                   proof: .claude)
     private let tty: (dev_t) -> String = { _ in "ttys005" }
+    private let path: (Int32) -> String? = { _ in namedPath }
 
     private func decide(_ target: StopTarget, _ lookup: SessionStop.KernelLookup, own: Int32 = 1,
                         files: [String]? = nil) -> SessionStop.SignalDecision {
-        SessionStop.decide(target, read: { _ in lookup }, ttyOf: tty, openFiles: { _ in files }, own: own)
+        SessionStop.decide(target, read: { _ in lookup }, ttyOf: tty, pathOf: path, openFiles: { _ in files }, own: own)
     }
 
     @Test("only an ordinary other process may be signalled", arguments: [
@@ -715,16 +832,16 @@ struct SessionStopMachineTests {
           arguments: [Int32(0), 1, -1, -7, 99])
     func refusedPids(_ pid: Int32) {
         var reads = 0
-        let decision = SessionStop.decide(StopTarget(pid: pid, started: recordedStart, comm: "claude", tty: "ttys005"), read: { _ in
+        let decision = SessionStop.decide(StopTarget(pid: pid, started: recordedStart, comm: "claude", tty: "ttys005", path: namedPath, proof: .claude), read: { _ in
             reads += 1
             return .found(fakeInfo(pid: pid))
-        }, ttyOf: tty, own: 99)
+        }, ttyOf: tty, pathOf: path, own: 99)
         #expect(decision == .refuse)
         #expect(reads == 0)
-        #expect(SessionStop.decide(StopTarget(pid: getpid(), started: recordedStart, comm: "claude", tty: "ttys005"), read: { _ in
+        #expect(SessionStop.decide(StopTarget(pid: getpid(), started: recordedStart, comm: "claude", tty: "ttys005", path: namedPath, proof: .claude), read: { _ in
             reads += 1
             return .found(fakeInfo(pid: getpid()))
-        }, ttyOf: tty) == .refuse, "this very process")
+        }, ttyOf: tty, pathOf: path) == .refuse, "this very process")
         #expect(reads == 0)
     }
 
@@ -738,9 +855,9 @@ struct SessionStopMachineTests {
         ("", "ttys005"), ("claude", ""), ("claude", "??"), ("claude", "?"), ("claude", "-"), ("claude", "console"),
     ])
     func targetNeedsNameAndTerminal(_ comm: String, _ tty: String) {
-        let target = StopTarget(pid: 4242, started: recordedStart, comm: comm, tty: tty)
-        #expect(SessionStop.gate(target, .found(fakeInfo()), ttyOf: { _ in tty }) == .unsure)
-        #expect(SessionStop.decide(target, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in tty }) == .refuse)
+        let target = StopTarget(pid: 4242, started: recordedStart, comm: comm, tty: tty, path: namedPath, proof: .claude)
+        #expect(SessionStop.gate(target, .found(fakeInfo()), ttyOf: { _ in tty }, pathOf: path) == .unsure)
+        #expect(SessionStop.decide(target, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in tty }, pathOf: path) == .refuse)
     }
 
     @Test("a reused pid, an exited process and a zombie are gone, and nothing is sent")
@@ -755,14 +872,19 @@ struct SessionStopMachineTests {
     func decideRefused() {
         #expect(decide(named, .failed) == .refuse)
         #expect(decide(named, .found(fakeInfo(comm: "zsh"))) == .refuse)
-        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in "ttys009" }) == .refuse)
-        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in "" }) == .refuse)
+        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in "ttys009" }, pathOf: path) == .refuse)
+        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: { _ in "" }, pathOf: path) == .refuse)
+        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: tty, pathOf: { _ in "/usr/bin/other" }) == .refuse,
+                "another executable under the same pid, name and terminal")
+        #expect(SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: tty, pathOf: { _ in nil }) == .refuse,
+                "an executable the kernel would not name")
         #expect(decide(named, .found(fakeInfo(uid: getuid() &+ 1))) == .refuse)
     }
 
     @Test("a Codex target is signalled only while its process holds that thread's rollout and no other")
     func codexThreadProvedAtTheSignal() {
-        let target = StopTarget(pid: 4242, started: recordedStart, comm: "codex", tty: "ttys005", thread: uuidA)
+        let target = StopTarget(pid: 4242, started: recordedStart, comm: "codex", tty: "ttys005", path: namedPath,
+                                proof: .codex(thread: uuidA))
         let found = SessionStop.KernelLookup.found(fakeInfo(comm: "codex"))
         #expect(decide(target, found, files: [rolloutPath(uuidA)]) == .send)
         #expect(decide(target, found, files: [rolloutPath(uuidA), "/Users/me/notes.txt"]) == .send)
@@ -774,12 +896,43 @@ struct SessionStopMachineTests {
         #expect(decide(target, .gone, files: nil) == .gone, "gone stays gone, whatever the files say")
         // A target with no thread (Claude) does not look at files at all.
         var reads = 0
-        let claude = SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: tty, openFiles: { _ in
+        let claude = SessionStop.decide(named, read: { _ in .found(fakeInfo()) }, ttyOf: tty, pathOf: path, openFiles: { _ in
             reads += 1
             return nil
         }, own: 1)
         #expect(claude == .send)
         #expect(reads == 0)
+    }
+
+    @Test("the real signal path answers pids that must never be signalled without sending anything", arguments: [
+        (Int32(1), SignalResult.refused), (0, .refused), (-1, .refused), (-4242, .refused), (Int32.max, .gone),
+    ] as [(Int32, SignalResult)])
+    func liveSignalNeverSendsToThese(_ pid: Int32, _ expected: SignalResult) {
+        // None of these reaches the call: a refused pid stops at the guard, and a pid with no process says gone.
+        let target = StopTarget(pid: pid, started: recordedStart, comm: "x", tty: "ttys001", path: "/x", proof: .claude)
+        #expect(SessionStop.liveSignal(target) == expected)
+    }
+
+    @Test("the real signal path refuses Bellhop's own process")
+    func liveSignalRefusesItself() {
+        let target = StopTarget(pid: getpid(), started: recordedStart, comm: "x", tty: "ttys001", path: "/x", proof: .claude)
+        #expect(SessionStop.liveSignal(target) == .refused)
+    }
+
+    @Test("the last look's answer maps to a result, and only send goes on")
+    func resultForDecision() {
+        #expect(SessionStop.result(for: .send) == nil)
+        #expect(SessionStop.result(for: .gone) == .gone)
+        #expect(SessionStop.result(for: .refuse) == .refused)
+    }
+
+    @Test("the call's result maps: zero is sent, no such process is gone, anything else is the system's denial", arguments: [
+        (Int32(0), Int32(0), SignalResult.sent), (0, ESRCH, .sent), (0, EPERM, .sent),
+        (-1, ESRCH, .gone), (-1, EPERM, .denied), (-1, EINVAL, .denied), (-1, 0, .denied), (-1, EACCES, .denied),
+        (1, ESRCH, .gone),
+    ] as [(Int32, Int32, SignalResult)])
+    func resultOfKill(_ returned: Int32, _ code: Int32, _ expected: SignalResult) {
+        #expect(SessionStop.result(ofKill: returned, errno: code) == expected)
     }
 
     @Test("the poll reads a process as gone only when it certainly is")
@@ -837,11 +990,13 @@ struct SessionStopMachineTests {
         #expect(SessionStop.processPath(getpid()) == facts.path)
         #expect(SessionStop.processPath(Int32.max) == nil)
         #expect(facts.started < Date() && facts.started > Date(timeIntervalSinceNow: -86_400 * 365))
-        let own = StopTarget(pid: getpid(), started: facts.started, comm: facts.comm, tty: facts.tty)
+        let own = StopTarget(pid: getpid(), started: facts.started, comm: facts.comm, tty: facts.tty, path: facts.path,
+                             proof: .claude)
         #expect(SessionStop.liveIsSame(own))
         #expect(!SessionStop.liveIsSame(StopTarget(pid: getpid(), started: facts.started.addingTimeInterval(60),
-                                                   comm: facts.comm, tty: facts.tty)))
-        #expect(!SessionStop.liveIsSame(StopTarget(pid: Int32.max, started: facts.started, comm: "x", tty: "ttys001")))
+                                                   comm: facts.comm, tty: facts.tty, path: facts.path, proof: .claude)))
+        #expect(!SessionStop.liveIsSame(StopTarget(pid: Int32.max, started: facts.started, comm: "x", tty: "ttys001",
+                                                   path: "/x", proof: .claude)))
         #expect(SessionStop.liveFacts(of: Int32.max) == nil)
         #expect(SessionStop.liveFacts(of: 0) == nil)
     }

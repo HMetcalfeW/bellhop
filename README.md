@@ -243,7 +243,8 @@ there. Anything you typed but did not send is lost. A process that does not exit
 and the row says so. Codex Restart is available only while Bellhop can prove which thread the
 terminal is on, which it reads from the thread's open session file; when it cannot, the row says
 so and nothing is stopped (that may be often). Claude Code Restart needs its recorded process and
-terminal. Bellhop can't see a `--model` flag, your shell's environment or managed
+terminal. If Terminal does not answer within 30 seconds the row stops waiting and offers
+**Resume Again**; a Terminal that opens the session late and a click on Resume Again can leave two windows. Bellhop can't see a `--model` flag, your shell's environment or managed
 settings, so the list says a session *may* still use the old setting. After a change, the choice
 page also says how many open sessions may still use the old one.
 

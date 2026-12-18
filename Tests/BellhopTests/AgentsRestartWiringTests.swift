@@ -239,7 +239,7 @@ import Testing
         s.perform(.restart("c1"))
         s.perform(.confirmRestart)
         let stop = try #require(s.fakes.stops.first)
-        let target = StopTarget(pid: 4242, started: Date(timeIntervalSince1970: 1_700_000_000.5), comm: "claude", tty: "ttys005")
+        let target = StopTarget(pid: 4242, started: Date(timeIntervalSince1970: 1_700_000_000.5), comm: "claude", tty: "ttys005", path: "/x/claude", proof: .claude)
         #expect(stop.recheck(target))
         s.rig.c.store.ingest(agentEnvelope("UserPromptSubmit", session: "c1", ts: 500, pid: 4242, tty: "ttys005",
                                            cwd: "/work/app"))

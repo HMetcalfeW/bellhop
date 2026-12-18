@@ -229,7 +229,8 @@ fi
 # (d) Signals. A tripwire for review, not a proof: it reads the text of the tracked files under
 # Sources/ and recognises the ways to signal or end a process that it knows (a `kill(` call even split
 # over lines or with a comment inside, a bare `kill` that could be a function value, `Darwin.kill`,
-# `syscall`, `SYS_kill`, `dlsym`, `@_silgen_name`, `pthread_kill`, `pkill`, `killall`, `killpg`,
+# `syscall`, `SYS_kill`, `dlsym`, `@_silgen_name`, `pthread_kill`, `proc_signal_with_audittoken`,
+# `proc_terminate`, `task_terminate`, `ptrace`, `sigqueue`, `pkill`, `killall`, `killpg`,
 # `/bin/kill`, a quoted "kill", a shell `kill -N`, `forceTerminate`, and `.terminate`, `.interrupt` or
 # `.suspend` on anything but `NSApp.terminate(nil)`; and any declaration, alias or shadowing of a
 # `SIG...` name). Code can still be written that none of these see, so a review reads every change to
@@ -239,9 +240,9 @@ fi
 # Adding a pin is a change to this control file and needs the owner.
 #
 # The one place that may signal is Sources/Bellhop/SessionStop.swift, and only as the pinned blocks
-# say: the guard that refuses pid 0, 1, a negative pid and Bellhop itself, the last look (`decide`)
-# that runs before the signal, and the signal itself, exactly one `kill(pid, Darwin.SIGTERM)` after a
-# call to `decide`. That file has no block comment (which could wrap a pinned line), names no other
+# say: the guard that refuses pid 0, 1, a negative pid and Bellhop itself, the identity look (`gate`),
+# the last look (`decide`, with its `own:` default), the mapping of its answer and of the call's result,
+# and the signal itself, exactly one `kill(pid, Darwin.SIGTERM)` right after `decide` is asked. That file has no block comment (which could wrap a pinned line), names no other
 # signal, and uses SIGTERM once. Nothing else in Sources/ names `signalTerm` except one pinned line.
 # A read, git or perl failure, or a missing SessionStop.swift, fails the check closed.
 STOP_FILE='Sources/Bellhop/SessionStop.swift'
@@ -264,25 +265,62 @@ SIGNAL_PINS=(
 # line separates blocks.
 STOP_BLOCKS='static func mayTerm(_ pid: Int32, own: Int32 = getpid()) -> Bool { pid > 1 && pid != own }
 
+static func gate(_ target: StopTarget, _ lookup: KernelLookup, uid: uid_t = getuid(),
+ttyOf: (dev_t) -> String = SessionStop.deviceName,
+pathOf: (Int32) -> String? = SessionStop.processPath) -> Gate {
+switch lookup {
+case .gone: return .gone
+case .failed: return .unsure
+case .found(let info):
+if info.kp_proc.p_stat == SZOMB { return .gone }
+if abs(startTime(info).timeIntervalSince(target.started)) > sameStartTolerance { return .gone }
+guard info.kp_eproc.e_ucred.cr_uid == uid, !target.comm.isEmpty, !target.path.isEmpty,
+ttyName(target.tty) != nil, ProcessTree.name(of: info) == target.comm,
+ttyOf(info.kp_eproc.e_tdev) == target.tty, pathOf(target.pid) == target.path
+else { return .unsure }
+return .same
+}
+}
+
+static func decide(_ target: StopTarget, read: (Int32) -> KernelLookup = SessionStop.readKernel,
+ttyOf: (dev_t) -> String = SessionStop.deviceName,
+pathOf: (Int32) -> String? = SessionStop.processPath,
+openFiles: (Int32) -> [String]? = { ProcessTree.checkedOpenFilePaths(of: $0) },
+own: Int32 = getpid()) -> SignalDecision {
 guard mayTerm(target.pid, own: own) else { return .refuse }
-switch gate(target, read(target.pid), ttyOf: ttyOf) {
+switch gate(target, read(target.pid), ttyOf: ttyOf, pathOf: pathOf) {
 case .gone: return .gone
 case .unsure: return .refuse
 case .same: break
 }
-if let thread = target.thread {
+switch target.proof {
+case .claude: break
+case .codex(let thread):
 guard let files = openFiles(target.pid), CodexTerminals.holdsOnlyRollout(of: thread, in: files) else { return .refuse }
 }
 return .send
+}
 
-switch decide(target) {
+static func result(for decision: SignalDecision) -> SignalResult? {
+switch decision {
 case .gone: return .gone
 case .refuse: return .refused
-case .send: break
+case .send: return nil
 }
+}
+
+static func result(ofKill returned: Int32, errno code: Int32) -> SignalResult {
+if returned == 0 { return .sent }
+return code == ESRCH ? .gone : .denied
+}
+
+static func liveSignal(_ target: StopTarget) -> SignalResult {
+if let early = result(for: decide(target)) { return early }
 let pid = target.pid
-if kill(pid, Darwin.SIGTERM) == 0 { return .sent }'
-STOP_KILL_LINE='if kill(pid, Darwin.SIGTERM) == 0 { return .sent }'
+let sent = kill(pid, Darwin.SIGTERM)
+return result(ofKill: sent, errno: errno)
+}'
+STOP_KILL_LINE='let sent = kill(pid, Darwin.SIGTERM)'
 
 if ! command -v perl >/dev/null 2>&1; then
   echo "check-banned: perl is required for the signal check" >&2
@@ -332,7 +370,8 @@ my $call = qr/(?<![A-Za-z0-9_])`?kill`?${gap}\(/s;
 my $bare = qr/(?<![A-Za-z0-9_])`?kill`?(?![A-Za-z0-9_])(?!${gap}\()/s;
 my @spellings = (
   qr/\b(?:Darwin|Glibc)\s*\.\s*kill\b/, qr/\bsyscall\b/, qr/SYS_kill/, qr/\bdlsym\b/,
-  qr/_silgen_name/, qr/pthread_kill/, qr/\bpkill\b/, qr/\bkillall\b/, qr/\bkillpg\b/, qr{/(?:usr/)?bin/kill\b},
+  qr/_silgen_name/, qr/pthread_kill/, qr/\bproc_signal_with_audittoken\b/, qr/\bproc_terminate\b/, qr/\btask_terminate\b/,
+  qr/\bptrace\b/, qr/\bsigqueue\b/, qr/\bpkill\b/, qr/\bkillall\b/, qr/\bkillpg\b/, qr{/(?:usr/)?bin/kill\b},
   qr/["']kill["']/, qr/\bforceTerminate\b/, qr/\.interrupt\b/, qr/\.suspend\b/, qr/\.terminate\b(?!\s*\(\s*nil\s*\))/,
   # Any declaration, alias or shadowing of a signal name.
   qr/(?<![A-Za-z0-9_.])`?SIG[A-Z0-9]+`?\s*(?::|=(?!=))/,

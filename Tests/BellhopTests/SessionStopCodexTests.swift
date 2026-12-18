@@ -218,7 +218,7 @@ struct SessionStopCodexIdentityTests {
     }
 
     private func target(_ pid: Int32 = 10, started: Date = tuiStart, tty: String = "ttys005") -> StopResolution {
-        .target(StopTarget(pid: pid, started: started, comm: "codex", tty: tty, thread: thread))
+        .target(StopTarget(pid: pid, started: started, comm: "codex", tty: tty, path: codexPath, proof: .codex(thread: thread)))
     }
 
     @Test("an unbound row's exact claimant is the target, with the kernel's start time")
@@ -248,7 +248,8 @@ struct SessionStopCodexIdentityTests {
         // carries the kernel's reading, so the later check compares like with like.
         let kernelStart = tuiStart.addingTimeInterval(0.4)
         #expect(resolved(request(), [p], skew: 0.4) == target(started: kernelStart))
-        let machine = StopMachine(running: StopTarget(pid: 10, started: kernelStart, comm: "codex", tty: "ttys005", thread: thread))
+        let machine = StopMachine(running: StopTarget(pid: 10, started: kernelStart, comm: "codex", tty: "ttys005", path: codexPath,
+                                                  proof: .codex(thread: thread)))
         let src = sources([p], skew: 0.4)
         let log = machine.stop(request(), resolve: { SessionStop.resolve($0, sources: src) })
         #expect(machine.signals == [10], "it was signalled, not treated as gone")
@@ -354,7 +355,8 @@ struct SessionStopCodexEndToEndTests {
         return (machine, machine.stop(r, resolve: { SessionStop.resolve($0, sources: src, ownPID: 1) }))
     }
 
-    private let running = StopTarget(pid: 10, started: tuiStart, comm: "codex", tty: "ttys005", thread: thread)
+    private let running = StopTarget(pid: 10, started: tuiStart, comm: "codex", tty: "ttys005", path: codexPath,
+                                           proof: .codex(thread: thread))
 
     @Test("an exact claimant is signalled once and its exit is waited for")
     func signalled() {

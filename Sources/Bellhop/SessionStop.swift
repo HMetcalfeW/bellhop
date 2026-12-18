@@ -2,6 +2,7 @@ import AppKit
 import BellhopSupport
 import Darwin
 import Foundation
+import os
 
 // Stops one session's process: a termination request to one pid, and nothing else. The signal is
 // sent in `SessionStop.liveSignal` and nowhere else in the app, and `scripts/check-banned.sh` fails on
@@ -24,8 +25,10 @@ enum AgentProcess {
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "nu", "pwsh", "elvish"]
     /// The CLI scripts inside the npm package.
     private static let claudeScripts: Set<String> = ["cli.js", "cli.mjs", "cli.cjs"]
-    /// The names of the Codex binary: the shim, and the release binaries a Homebrew Cask installs.
-    private static let codexBinaries: Set<String> = ["codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin"]
+    /// The name of the Codex binary. A Homebrew Cask install's release binaries carry longer names, but the
+    /// process list only holds processes whose kernel name is `codex` (the name seen on the owner's Mac), so
+    /// no other name can be reached and none is accepted.
+    private static let codexBinaries: Set<String> = ["codex"]
     /// Claude subcommands that are not a session.
     private static let claudeSubcommands: Set<String> = [
         "mcp", "doctor", "update", "upgrade", "install", "config", "migrate-installer", "setup-token", "plugin",
@@ -81,8 +84,16 @@ enum AgentProcess {
                 rest = Array(rest.dropFirst(entry + 1))
             }
         }
-        if rest.contains(where: { $0 == "-p" || $0 == "--print" || $0.hasPrefix("--print=") }) { return false }
+        if rest.contains(where: isNonInteractiveFlag) { return false }
         return !hasSubcommand(rest, valueFlags: claudeValueFlags, subcommands: claudeSubcommands)
+    }
+
+    /// Options that make a run headless or an SDK host: print mode (also inside combined short options such
+    /// as `-cp`), the stream formats and the SDK url.
+    private static func isNonInteractiveFlag(_ arg: String) -> Bool {
+        let longOnes = ["--print", "--input-format", "--output-format", "--sdk-url"]
+        if longOnes.contains(arg) || longOnes.contains(where: { arg.hasPrefix($0 + "=") }) { return true }
+        return arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.count > 1 && arg.dropFirst().contains("p")
     }
 
     /// A Codex TUI: on a real terminal, the Codex binary by its resolved path and in argv[0], never a
@@ -212,7 +223,12 @@ enum SessionStop {
     /// table is read off the main thread (`offMain`) and the outcome is delivered on it (`onMain`); a
     /// test passes both as direct calls. `hold` keeps the app awake from the click to the outcome, so
     /// App Nap cannot suspend it between the last check and the signal; it returns what ends the hold.
-    /// Nothing here escalates: a process that does not exit is reported and left alone.
+    /// Nothing here escalates: a process that does not exit is reported and left alone. Every attempt and
+    /// every outcome goes to `log`, by session prefix, program kind and result only.
+    ///
+    /// The recheck, the identity look and the signal all run inside the one block `onMain` runs, with no
+    /// hop between them, so the session cannot change between the recheck's answer and the signal: the
+    /// recheck is a synchronous closure on the same turn.
     static func stop(_ request: StopRequest, io: SessionStopIO, recheck: @escaping (StopTarget) -> Bool,
                      offMain: @escaping (@escaping () -> Void) -> Void = { work in
                          DispatchQueue.global(qos: .userInitiated).async { work() }
@@ -221,10 +237,13 @@ enum SessionStop {
                          DispatchQueue.main.async { work() }
                      },
                      hold: () -> () -> Void = SessionStop.holdAwake,
+                     log: @escaping (String) -> Void = SessionStopLog.notice,
                      completion: @escaping (StopOutcome) -> Void) {
         let release = hold()
+        log(SessionStopLog.attempt(request))
         let finish: (StopOutcome) -> Void = { outcome in
             release()
+            log(SessionStopLog.result(request, outcome))
             completion(outcome)
         }
         offMain {
@@ -286,13 +305,15 @@ enum SessionStop {
 
     /// The pid and start time the hook recorded, the agent's own program, and the session's terminal.
     private static func resolveClaude(_ request: StopRequest, sources: StopSources, ownPID: Int32) -> StopResolution {
+        guard request.entrypoint == nil || request.entrypoint == "cli" else { return .refused(.unverified) }
         guard mayTerm(request.pid, own: ownPID), let recorded = request.pidStart, let tty = request.tty,
               let facts = sources.process(request.pid), facts.pid == request.pid, let argv = facts.argv,
               abs(facts.started.timeIntervalSince(recorded)) <= Liveness.startTolerance,
               AgentProcess.matches(agent: .claude, comm: facts.comm, path: facts.path, argv: argv, tty: facts.tty),
               sameTTY(facts.tty, tty)
         else { return .refused(.unverified) }
-        return .target(StopTarget(pid: facts.pid, started: facts.started, comm: facts.comm, tty: facts.tty))
+        return .target(StopTarget(pid: facts.pid, started: facts.started, comm: facts.comm, tty: facts.tty,
+                                  path: facts.path, proof: .claude))
     }
 
     /// The one TUI that provably holds the thread right now (`CodexTerminals.exactTUI`: its rollout is
@@ -315,7 +336,7 @@ enum SessionStop {
               sameTTY(facts.tty, tui.tty)
         else { return .refused(.unverified) }
         return .target(StopTarget(pid: facts.pid, started: facts.started, comm: facts.comm, tty: facts.tty,
-                                  thread: thread.lowercased()))
+                                  path: facts.path, proof: .codex(thread: thread.lowercased())))
     }
 
     /// A pid that may be the target of a stop: an ordinary other process, never 0 or a negative number
@@ -410,15 +431,17 @@ enum SessionStop {
     }
 
     static func gate(_ target: StopTarget, _ lookup: KernelLookup, uid: uid_t = getuid(),
-                     ttyOf: (dev_t) -> String = SessionStop.deviceName) -> Gate {
+                     ttyOf: (dev_t) -> String = SessionStop.deviceName,
+                     pathOf: (Int32) -> String? = SessionStop.processPath) -> Gate {
         switch lookup {
         case .gone: return .gone
         case .failed: return .unsure
         case .found(let info):
             if info.kp_proc.p_stat == SZOMB { return .gone }
             if abs(startTime(info).timeIntervalSince(target.started)) > sameStartTolerance { return .gone }
-            guard info.kp_eproc.e_ucred.cr_uid == uid, !target.comm.isEmpty, ttyName(target.tty) != nil,
-                  ProcessTree.name(of: info) == target.comm, ttyOf(info.kp_eproc.e_tdev) == target.tty
+            guard info.kp_eproc.e_ucred.cr_uid == uid, !target.comm.isEmpty, !target.path.isEmpty,
+                  ttyName(target.tty) != nil, ProcessTree.name(of: info) == target.comm,
+                  ttyOf(info.kp_eproc.e_tdev) == target.tty, pathOf(target.pid) == target.path
             else { return .unsure }
             return .same
         }
@@ -442,31 +465,45 @@ enum SessionStop {
     /// Pure over its lookups, so a test can ask it about any pid without sending anything.
     static func decide(_ target: StopTarget, read: (Int32) -> KernelLookup = SessionStop.readKernel,
                        ttyOf: (dev_t) -> String = SessionStop.deviceName,
+                       pathOf: (Int32) -> String? = SessionStop.processPath,
                        openFiles: (Int32) -> [String]? = { ProcessTree.checkedOpenFilePaths(of: $0) },
                        own: Int32 = getpid()) -> SignalDecision {
         guard mayTerm(target.pid, own: own) else { return .refuse }
-        switch gate(target, read(target.pid), ttyOf: ttyOf) {
+        switch gate(target, read(target.pid), ttyOf: ttyOf, pathOf: pathOf) {
         case .gone: return .gone
         case .unsure: return .refuse
         case .same: break
         }
-        if let thread = target.thread {
+        switch target.proof {
+        case .claude: break
+        case .codex(let thread):
             guard let files = openFiles(target.pid), CodexTerminals.holdsOnlyRollout(of: thread, in: files) else { return .refuse }
         }
         return .send
     }
 
+    /// What the last look decided, as the result to report; nil when it says send.
+    static func result(for decision: SignalDecision) -> SignalResult? {
+        switch decision {
+        case .gone: return .gone
+        case .refuse: return .refused
+        case .send: return nil
+        }
+    }
+
+    /// What the signal call said: sent, or no such process, or not permitted (anything else).
+    static func result(ofKill returned: Int32, errno code: Int32) -> SignalResult {
+        if returned == 0 { return .sent }
+        return code == ESRCH ? .gone : .denied
+    }
+
     /// The one request: decide, then a single termination request to the one pid. A refusal here is
     /// Bellhop's own, not the system's.
     static func liveSignal(_ target: StopTarget) -> SignalResult {
-        switch decide(target) {
-        case .gone: return .gone
-        case .refuse: return .refused
-        case .send: break
-        }
+        if let early = result(for: decide(target)) { return early }
         let pid = target.pid
-        if kill(pid, Darwin.SIGTERM) == 0 { return .sent }
-        return errno == ESRCH ? .gone : .denied
+        let sent = kill(pid, Darwin.SIGTERM)
+        return result(ofKill: sent, errno: errno)
     }
 
     /// Asks the system, without prompting, whether Bellhop may send Terminal Apple events. The
@@ -490,4 +527,40 @@ extension SessionStopIO {
         isSame: { SessionStop.liveIsSame($0) },
         after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }
     )
+}
+
+/// The audit trail of stops: every attempt and every outcome, by session prefix, program kind and result.
+/// Never a path, an argument, a terminal, a thread or a setting value.
+enum SessionStopLog {
+    static let logger = Logger(subsystem: "dev.bellhop.app", category: "restart")
+
+    static func notice(_ message: String) {
+        logger.notice("\(message, privacy: .public)")
+    }
+
+    private static func who(_ request: StopRequest) -> String {
+        "session=\(request.sessionID.prefix(8)) kind=\(request.agent.rawValue) pid=\(request.pid)"
+    }
+
+    static func attempt(_ request: StopRequest) -> String { "stop attempt \(who(request))" }
+
+    static func result(_ request: StopRequest, _ outcome: StopOutcome) -> String {
+        "stop result \(who(request)) outcome=\(describe(outcome))"
+    }
+
+    /// A restart that was refused before a stop began.
+    static func refusal(sessionID: String, agent: String, reason: String) -> String {
+        "restart refused session=\(sessionID.prefix(8)) kind=\(agent) reason=\(reason)"
+    }
+
+    static func describe(_ outcome: StopOutcome) -> String {
+        switch outcome {
+        case .exited: "exited"
+        case .alreadyGone: "alreadyGone"
+        case .refused(.unverified): "refused-unverified"
+        case .refused(.changed): "refused-changed"
+        case .didNotExit: "didNotExit"
+        case .denied: "denied"
+        }
+    }
 }

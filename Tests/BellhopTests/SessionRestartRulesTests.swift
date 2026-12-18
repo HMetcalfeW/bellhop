@@ -51,9 +51,10 @@ func restartContext(_ s: AgentSession, start: Date? = nil) -> RestartContext {
 func restartTarget(_ s: AgentSession) -> StopTarget {
     let context = restartContext(s)
     if s.agent == "codex", let pin = context.pin {
-        return StopTarget(pid: pin.pid, started: pin.started, comm: "codex", tty: "ttys002")
+        return StopTarget(pid: pin.pid, started: pin.started, comm: "codex", tty: "ttys002", path: "/x/codex",
+                          proof: .codex(thread: s.id))
     }
-    return StopTarget(pid: context.pid, started: context.recordedStart ?? s.startedAt, comm: "claude", tty: s.tty ?? "")
+    return StopTarget(pid: context.pid, started: context.recordedStart ?? s.startedAt, comm: "claude", tty: s.tty ?? "", path: "/x/claude", proof: .claude)
 }
 
 func restartWrite(_ id: String = "claude.model", harness: AgentHarness = .claude, version: String = "v1",

@@ -541,7 +541,8 @@ final class IslandController: NSObject {
             },
             sessions: { [store] in Array(store.sessions.values) },
             contextFor: { [store] in store.restartContext(for: $0) },
-            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) })
+            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
+            log: { SessionStopLog.notice($0) })
     }
 
     /// Hands the Smart Titles pages the service's state and the closures that reach it. Without a
