@@ -151,6 +151,8 @@ import Testing
             c.uptime = { clock.value }
             c.scheduleClose = { _, work in closes.value.append(work) }
             c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             c.runJump = { session, done in
                 jumps.value.append(session.id)

@@ -347,6 +347,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         c.set(.expanded, opener: .click)
         let ui = c.ui

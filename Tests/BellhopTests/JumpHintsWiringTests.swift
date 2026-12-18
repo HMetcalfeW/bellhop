@@ -49,6 +49,8 @@ private func thread(at date: Date, _ tail: Int = 0) -> String {
         let controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                           taskUsage: tempTaskUsage())
         controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = fakeGeneralControls()
         let rig = Rig(controller: controller, store: store)
         var io = rig.recorder.io

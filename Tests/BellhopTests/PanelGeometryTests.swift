@@ -161,6 +161,8 @@ import Testing
         let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks(),
                                           taskUsage: tempTaskUsage())
         controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = fakeGeneralControls()
         controller.layoutScreens = { [] }
         let notch = CGSize(width: 232, height: 38)

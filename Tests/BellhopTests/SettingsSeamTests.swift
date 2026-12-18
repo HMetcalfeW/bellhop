@@ -208,6 +208,8 @@ private let sampleActions: [SettingsAction] = [
                                               history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                               taskUsage: tempTaskUsage())
             controller.runHooks = { _, _ in }
+            controller.approvalHooks = fakeApprovalHooks()
+            controller.localApproval = fakeLocalApproval()
             controller.general = fakeGeneralControls()
             self.controller = controller
             // No wall-clock timer closes the island here (a peek fuse is 3-6 s): a slow machine would fire it mid-test.

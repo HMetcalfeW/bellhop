@@ -132,6 +132,8 @@ import Testing
                 // let a deferred jump go ahead by itself on a loaded runner, between two presses.
                 store.jumpDeferralLimit = 3600
             }
+            controller.approvalHooks = fakeApprovalHooks()
+            controller.localApproval = fakeLocalApproval()
             controller.general = fakeGeneralControls()
             controller.scheduleClose = { _, _ in }
             controller.runJump = { [weak self] session, completion in

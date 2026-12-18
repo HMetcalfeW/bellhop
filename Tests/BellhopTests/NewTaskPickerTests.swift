@@ -572,6 +572,8 @@ private let forbiddenFlags: Set<String> = [
             c = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
                                  codexHooks: fakeCodexHooks(), taskUsage: usage)
             c.runHooks = { _, _ in }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             c.ui.taskUsage = usage
             c.ui.newTaskModel = c.newTaskModel

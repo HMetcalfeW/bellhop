@@ -196,11 +196,7 @@ final class IslandController: NSObject {
     var localApproval = LocalApprovalControls.live
     /// What brings an agent's approval hook entry in line with the switches. Tests replace it so
     /// nothing edits a real config.
-    lazy var approvalHooks: ApprovalHooking = ApprovalHooks(
-        hooksOn: { [weak self] in self?.hooksAreOn($0) ?? false },
-        localOn: { [weak self] in self?.localApproval.isOn($0) ?? false },
-        phoneOn: { [weak self] in self?.phoneApprovalIsOn($0) ?? false },
-        run: ApprovalHooks.runner())
+    lazy var approvalHooks: ApprovalHooking = makeApprovalHooks(run: ApprovalHooks.runner())
     /// Agents with a hook entry change running, and those that must run once more when it ends
     /// because a switch moved meanwhile.
     private var approvalSyncing: Set<HookAgent> = []
@@ -1668,7 +1664,8 @@ final class IslandController: NSObject {
     /// An install or an uninstall: the Hooks page's switches, the right-click menu and the guide's
     /// Connect all come here. A second command for an agent that is still running starts nothing.
     func runHook(_ agent: HookAgent, _ command: HookCommand) {
-        guard sharedHooks.running[agent] == nil else { return }
+        // The installers rewrite the same file and take no lock, so not while an approval change does.
+        guard sharedHooks.running[agent] == nil, !approvalSyncing.contains(agent) else { return }
         changeHooks { $0.running[agent] = command }
         switch (agent, command) {
         case (.claude, .installing): runClaudeHook("install", command)
@@ -1726,6 +1723,16 @@ final class IslandController: NSObject {
 
     // MARK: Allow and Deny
 
+    /// The installer wired to this controller's hook state, switches and phone pairing, over a runner. A
+    /// test hands it a runner that records instead of launching.
+    func makeApprovalHooks(run: @escaping ApprovalHooks.Runner) -> ApprovalHooks {
+        ApprovalHooks(
+            hooksOn: { [weak self] in self?.hooksAreOn($0) ?? false },
+            localOn: { [weak self] in self?.localApproval.isOn($0) ?? false },
+            phoneOn: { [weak self] in self?.phoneApprovalIsOn($0) },
+            run: run)
+    }
+
     /// The hooks are on for the agent, which the approval entry rides on. Unknown reads as off.
     private func hooksAreOn(_ agent: HookAgent) -> Bool { hooksStatus(agent) ?? false }
 
@@ -1737,11 +1744,16 @@ final class IslandController: NSObject {
     }
 
     /// Phone approval is on for the agent, in a pairing that can approve. The entry stays while it is.
-    private func phoneApprovalIsOn(_ agent: HookAgent) -> Bool {
+    /// Nil when the pairing cannot be read (the Keychain is locked or the record is unusable): the
+    /// entry may still be the phone's, so nothing is removed on a guess.
+    func phoneApprovalIsOn(_ agent: HookAgent) -> Bool? {
         guard let phone = phoneNotifications else { return false }
         return MainActor.assumeIsolated {
-            guard case .paired(let preferences) = phone.state else { return false }
-            return preferences.canApprove && preferences.approvalEnabled(bucket: agent.rawValue)
+            switch phone.state {
+            case .unavailable: nil
+            case .unpaired: false
+            case .paired(let preferences): preferences.canApprove && preferences.approvalEnabled(bucket: agent.rawValue)
+            }
         }
     }
 
@@ -1756,7 +1768,10 @@ final class IslandController: NSObject {
     /// its running state until the last change ends.
     private func syncApproval(_ agent: HookAgent, shows: Bool) {
         guard LocalApprovalSetting.agents.contains(agent) else { return }
-        if shows { changeApproval { $0.running.insert(agent) } }
+        changeApproval {
+            $0.syncing.insert(agent)
+            if shows { $0.running.insert(agent) }
+        }
         guard approvalSyncing.insert(agent).inserted else {
             approvalResync.insert(agent)
             return
@@ -1770,11 +1785,18 @@ final class IslandController: NSObject {
             syncApproval(agent, shows: false)
             return
         }
+        if result == .skipped {
+            changeApproval {
+                $0.running.remove(agent)
+                $0.syncing.remove(agent)
+            }
+            return
+        }
         let wasOn = localApproval.isOn(agent)
         var untrusted = false
         var failed = false
         switch result {
-        case .installed, .removed: break
+        case .installed, .removed, .skipped: break
         case .untrusted: untrusted = wasOn
         case .failed(_, let installing):
             // A failed install nobody asked for here (the phone's) is not this switch's to report.
@@ -1783,6 +1805,7 @@ final class IslandController: NSObject {
         }
         changeApproval {
             $0.running.remove(agent)
+            $0.syncing.remove(agent)
             if untrusted { $0.untrusted.insert(agent) } else { $0.untrusted.remove(agent) }
             if failed {
                 $0.failed.insert(agent)

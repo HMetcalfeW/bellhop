@@ -37,6 +37,8 @@ import Testing
                 runs.value.append(cmd)
                 completions.value.append(done)
             }
+            c.approvalHooks = fakeApprovalHooks()
+            c.localApproval = fakeLocalApproval()
             c.general = fakeGeneralControls()
             c.quitApp = { quits.value += 1 }
             c.openExternal = { _ in }
@@ -855,35 +857,12 @@ import Testing
 
 // MARK: - Allow and Deny in Bellhop, through the controller
 
-/// A hook installer that records what it was asked and ends each change when the test says so.
-private final class FakeApprovalHooks: ApprovalHooking {
-    var calls: [HookAgent] = []
-    /// What the saved setting read at the moment each change started.
-    var savedWhenCalled: [Bool] = []
-    var pending: [(ApprovalSyncResult) -> Void] = []
-    var onCall: (HookAgent) -> Void = { _ in }
-
-    func sync(_ agent: HookAgent, completion: @escaping (ApprovalSyncResult) -> Void) {
-        calls.append(agent)
-        onCall(agent)
-        pending.append(completion)
-    }
-
-    func finish(_ result: ApprovalSyncResult) {
-        guard !pending.isEmpty else {
-            Issue.record("no change to the hook entry is running")
-            return
-        }
-        pending.removeFirst()(result)
-    }
-}
-
 /// The controller with the switch on a private defaults suite and the installer faked, Claude's and
 /// Codex's hooks installed, and the Hooks page open.
 @MainActor private struct ApprovalSwitchRig {
     let rig: SettingsClickGuardTests.Rig
     let suite = PrivateDefaults()
-    let fake = FakeApprovalHooks()
+    let fake = FakeApprovalHooks()  // holds each answer until the test gives it
     let clock = SettingsClickGuardTests.Box<TimeInterval>(1000)
     var c: IslandController { rig.c }
     var model: SettingsModel { rig.c.settingsModel! }
@@ -891,6 +870,7 @@ private final class FakeApprovalHooks: ApprovalHooking {
     init(hosted: Bool = false, claudeEvents: Int = 13, codex: CodexHookState = .active) {
         rig = SettingsClickGuardTests.Rig(hosted: hosted)
         rig.c.localApproval = LocalApprovalControls(defaults: suite.defaults)
+        fake.answers = nil
         rig.c.approvalHooks = fake
         rig.c.uptime = { [clock] in clock.value }
         let (c, fake, suite) = (rig.c, fake, suite)
@@ -915,7 +895,7 @@ private final class FakeApprovalHooks: ApprovalHooking {
     }
 }
 
-@MainActor @Suite(.serialized) struct SettingsApprovalControllerTests {
+@MainActor @Suite(.serialized) struct SettingsClickGuardApprovalTests {
     @Test func theSwitchesStartOffAndTheControllerReadsThemOff() {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
@@ -1055,63 +1035,17 @@ private final class FakeApprovalHooks: ApprovalHooking {
         #expect(r.fake.calls.count == 1 && r.row(.claude).status == "On")
     }
 
-    @Test func aHooksChangeThatEndsWhileTheEntryChangesRunsItOnceMoreSoTheEntryFollowsTheLatest() {
+    @Test func aHooksClickWhileTheEntryChangesRunsNothingSoTheEntryIsNeverSyncedTwiceAtOnce() {
         let r = ApprovalSwitchRig()
         defer { r.suite.remove() }
         r.turnOn(.claude)
         #expect(r.fake.calls == [.claude])
+        let before = r.rig.runs.value
         r.c.perform(.settings(.toggleHook(.claude)))
         r.c.perform(.settings(.confirmHookOff(.claude)))
-        r.rig.completions.value.removeFirst()(0, "")
-        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
-        #expect(r.fake.calls == [.claude], "one change at a time: the second waits")
+        #expect(r.rig.runs.value == before && r.fake.calls == [.claude], "no uninstall and no second change")
         r.fake.finish(.installed)
-        #expect(r.fake.calls == [.claude, .claude], "and runs when the first ends")
-        #expect(r.row(.claude).status == "Turning on…" || r.row(.claude).status == "Needs Claude Code hooks")
-        r.fake.finish(.removed)
-        #expect(r.model.systemState.localApproval.running.isEmpty)
-    }
-
-    @Test func theFooterAndThePageHeightFollowTheSwitchAndComeBackWhenItFails() {
-        let r = ApprovalSwitchRig()
-        defer { r.suite.remove() }
-        let off = r.model.pageHeight
-        r.turnOn(.codex)
-        let on = r.model.pageHeight
-        #expect(on > off, "the footers for Codex being on")
-        r.fake.finish(.failed(5, installing: true))
-        #expect(r.model.pageHeight == off, "the switch went back off, so its footers went")
-    }
-
-    // MARK: Hooks on and off call the sync
-
-    @Test func turningAnAgentsHooksOffOrOnCallsSyncForThatAgentOnly() {
-        let r = ApprovalSwitchRig()
-        defer { r.suite.remove() }
-        r.c.perform(.settings(.toggleHook(.claude)))
-        r.c.perform(.settings(.confirmHookOff(.claude)))
-        #expect(r.rig.runs.value.last == "uninstall")
-        #expect(r.fake.calls.isEmpty, "not before the hooks command has ended")
-        r.rig.completions.value.removeFirst()(0, "")  // uninstall exits 0 -> status asked
-        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
-        #expect(r.fake.calls == [.claude])
-        r.fake.finish(.removed)
-        r.c.perform(.settings(.toggleHook(.claude)))
-        #expect(r.rig.runs.value.last == "install")
-        r.rig.completions.value.removeFirst()(0, "")
-        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
-        #expect(r.fake.calls == [.claude, .claude], "installing the hooks syncs too")
-    }
-
-    @Test func aHooksChangeThatShowsNothingForALocalOffSwitchLeavesTheRowAlone() {
-        let r = ApprovalSwitchRig()
-        defer { r.suite.remove() }
-        r.c.perform(.settings(.toggleHook(.claude)))
-        r.c.perform(.settings(.confirmHookOff(.claude)))
-        r.rig.completions.value.removeFirst()(0, "")
-        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
-        #expect(r.model.systemState.localApproval.running.isEmpty, "a switch that is off has nothing to wait for")
-        #expect(r.row(.claude).status == "Needs Claude Code hooks")
+        #expect(r.row(.claude).status == "On")
     }
 
     @Test func turningHooksOffKeepsTheChoiceAndTheRowSaysNeedsHooks() {
@@ -1153,6 +1087,93 @@ private final class FakeApprovalHooks: ApprovalHooking {
         #expect(r.fake.calls.isEmpty)
     }
 
+    // MARK: Hooks and approval changes never run on one agent's file together
+
+    @Test func aHooksCommandStartedFromElsewhereWhileAnApprovalChangeRunsStartsNothing() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.turnOn(.claude)
+        let before = r.rig.runs.value
+        r.c.runHook(.claude, .installing)  // the right-click menu and the guide's Connect come here
+        #expect(r.rig.runs.value == before && r.c.sharedHooks.running[.claude] == nil)
+        r.fake.finish(.installed)
+        r.c.runHook(.claude, .installing)
+        #expect(r.rig.runs.value.last == "install", "once the change ends the command may run")
+    }
+
+    @Test func theHookRowWaitsWhileAnApprovalChangeRunsEvenForAChangeThatShowsNothing() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.c.perform(.settings(.toggleHook(.claude)))
+        r.c.perform(.settings(.confirmHookOff(.claude)))
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+        #expect(r.fake.calls == [.claude])
+        #expect(r.model.systemState.localApproval.running.isEmpty && r.model.systemState.localApproval.syncing == [.claude])
+        #expect(!SystemRows.hookRow(agent: .claude, r.model.systemState).switchEnabled, "dimmed while the entry is checked")
+        let before = r.rig.runs.value
+        r.c.perform(.settings(.toggleHook(.claude)))
+        #expect(r.rig.runs.value == before, "a click on the dimmed row starts no install")
+        r.fake.finish(.removed)
+        #expect(r.model.systemState.localApproval.syncing.isEmpty)
+        #expect(SystemRows.hookRow(agent: .claude, r.model.systemState).switchEnabled)
+    }
+
+    @Test func anApprovalClickWhileAHooksCommandRunsDoesNothing() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.c.perform(.settings(.toggleHook(.claude)))
+        r.c.perform(.settings(.confirmHookOff(.claude)))
+        #expect(r.rig.runs.value.last == "uninstall")
+        r.turnOn(.claude)
+        r.c.perform(.settings(.repairApproval(.claude)))
+        #expect(r.fake.calls.isEmpty && !r.saved(.claude) && r.model.confirmingApprovalOn == nil)
+        #expect(r.row(.claude).status == "Waiting for Claude Code hooks…" && !r.row(.claude).switchEnabled)
+    }
+
+    @Test func aKeyAimedAtADimmedRowDoesNothing() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.turnOn(.claude)  // the change is in flight: Claude's hook row and approval row are dimmed
+        let keys = r.model.keyRows
+        #expect(!keys.contains(.toggleHook(.claude)) && !keys.contains(.toggleApproval(.claude)))
+        r.c.handle(.move(1))
+        #expect(r.c.ui.hovered != .settings(.toggleHook(.claude)) && r.c.ui.hovered != .settings(.toggleApproval(.claude)))
+        r.model.highlight(.toggleHook(.claude))  // a highlight left on the row from before
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        #expect(r.model.confirmingHookOff == nil && r.rig.runs.value.allSatisfy { $0 != "uninstall" })
+        r.model.highlight(.toggleApproval(.claude))
+        r.c.key(keyCode: KeyPolicy.returnKey, characters: "\r")
+        #expect(r.model.confirmingApprovalOn == nil && r.fake.calls == [.claude])
+    }
+
+    // MARK: A failed install that was not the switch's
+
+    @Test func aFailedInstallWithTheSwitchOffIsNeitherReportedNorWritten() {
+        let r = ApprovalSwitchRig(claudeEvents: 0)
+        defer { r.suite.remove() }
+        r.c.perform(.settings(.toggleHook(.claude)))
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        #expect(r.fake.calls == [.claude])
+        r.fake.finish(.failed(1, installing: true))  // the phone wanted the entry; this switch is off
+        #expect(r.model.systemState.localApproval.failed.isEmpty, "not this switch's failure to report")
+        #expect(r.suite.defaults.object(forKey: "localApproval.claude") == nil, "nothing was written")
+        #expect(r.row(.claude).status == "Off" && r.model.systemState.localApproval.syncing.isEmpty)
+    }
+
+    @Test func aFailedRemovalIsReportedEvenWithTheSwitchOff() {
+        let r = ApprovalSwitchRig()
+        defer { r.suite.remove() }
+        r.c.perform(.settings(.toggleHook(.claude)))
+        r.c.perform(.settings(.confirmHookOff(.claude)))
+        r.rig.completions.value.removeFirst()(0, "")
+        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")  // the hooks are still on
+        r.fake.finish(.failed(1, installing: false))
+        #expect(r.model.systemState.localApproval.failed == [.claude])
+        #expect(r.row(.claude).status == "Couldn’t update Claude Code’s settings")
+    }
+
     // MARK: Layout
 
     @Test func theSwitchIsATargetOnlyWhileTheAgentsHooksAreOn() async throws {
@@ -1184,5 +1205,124 @@ private final class FakeApprovalHooks: ApprovalHooking {
         let confirm = try #require(r.rig.rect(.confirmApprovalOn(.claude)))
         #expect(confirm.maxY <= toggle.minY, "the question sits above the second row")
         #expect(toggle.maxY <= r.c.ui.notch.height + r.model.pageHeight, "the group ends inside the island")
+    }
+}
+
+// MARK: - The phone's side of the entry, through the controller
+
+private final class PairingSecrets: SecretStore {
+    var data: Data?
+    var failLoad = false
+    func load() throws -> Data? {
+        if failLoad { throw PairingSecretsError.locked }
+        return data
+    }
+    func save(_ data: Data) throws { self.data = data }
+    func delete() throws { data = nil }
+}
+
+private enum PairingSecretsError: Error { case locked }
+
+private struct AwayPresence: PresenceSource {
+    func isAway(threshold: TimeInterval) -> Bool { false }
+}
+
+private struct StillClock: RelayClock {
+    var now: Date { Date(timeIntervalSince1970: 0) }
+    var uptime: TimeInterval { 0 }
+}
+
+private struct SilentTransport: AlertTransport {
+    func publish(topic: String, json: [String: Any]) async throws {}
+    func stream(topic: String, since: String) -> AsyncThrowingStream<Data, Error> { AsyncThrowingStream { $0.finish() } }
+}
+
+/// The controller with a real `PhoneNotifications` over a fake secret store, and the controller's own
+/// installer wiring over a runner that records the commands instead of launching anything.
+@MainActor @Suite(.serialized) struct SettingsClickGuardPhoneApprovalTests {
+    private enum Pairing { case none, unreadable, manual, qr(approval: [String: Bool]) }
+
+    @MainActor private struct Setup {
+        let rig: SettingsClickGuardTests.Rig
+        let service: PhoneNotifications
+        let commands = SettingsClickGuardTests.Box<[[String]]>([])
+        var c: IslandController { rig.c }
+
+        init(_ pairing: Pairing) throws {
+            _ = TestEnv.support
+            let secrets = PairingSecrets()
+            let secret = Data(repeating: 0x42, count: 32)
+            switch pairing {
+            case .none: break
+            case .unreadable: secrets.failLoad = true
+            case .manual: secrets.data = try StrictJSON.encode(RelayConfig(secret: secret))
+            case .qr(let approval):
+                var config = RelayConfig(secret: secret, phoneKey: Data(repeating: 0x04, count: 65))
+                config.approval = approval
+                secrets.data = try StrictJSON.encode(config)
+            }
+            service = PhoneNotifications(secrets: secrets, presence: AwayPresence(), clock: StillClock(),
+                                         makeTransport: { _, _ in SilentTransport() })
+            rig = SettingsClickGuardTests.Rig(phoneNotifications: service)
+            let commands = commands
+            rig.c.approvalHooks = rig.c.makeApprovalHooks(run: { arguments, completion in
+                commands.value.append(arguments)
+                completion(0, "")
+            })
+            rig.c.perform(.settings(.open))
+            rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
+            rig.c.perform(.settings(.openPage(.hooks)))
+        }
+
+        /// Installs Claude's hooks from the page, which ends in the entry being brought in line.
+        func installClaudeHooks() {
+            c.perform(.settings(.toggleHook(.claude)))
+            rig.completions.value.removeFirst()(0, "")
+            rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
+        }
+    }
+
+    @Test func pairedWithApprovalOnForTheAgentKeepsTheEntryWithTheLocalSwitchOff() throws {
+        let setup = try Setup(.qr(approval: ["claude": true]))
+        #expect(setup.c.phoneApprovalIsOn(.claude) == true)
+        setup.installClaudeHooks()
+        #expect(setup.commands.value == [["approve-install", "claude"]])
+    }
+
+    @Test(arguments: [("another agent", ["codex": true]), ("off", ["claude": false]), ("never set", [:])])
+    func pairedWithApprovalOffForTheAgentRemovesTheEntry(_: String, approval: [String: Bool]) throws {
+        let setup = try Setup(.qr(approval: approval))
+        #expect(setup.c.phoneApprovalIsOn(.claude) == false)
+        setup.installClaudeHooks()
+        #expect(setup.commands.value == [["approve-uninstall", "claude"]])
+    }
+
+    @Test func unpairedRemovesTheEntry() throws {
+        let setup = try Setup(.none)
+        #expect(setup.service.state == .unpaired && setup.c.phoneApprovalIsOn(.claude) == false)
+        setup.installClaudeHooks()
+        #expect(setup.commands.value == [["approve-uninstall", "claude"]])
+    }
+
+    @Test func aManualPairingCannotApproveSoItRemovesTheEntry() throws {
+        let setup = try Setup(.manual)
+        #expect(setup.c.phoneApprovalIsOn(.claude) == false)
+        setup.installClaudeHooks()
+        #expect(setup.commands.value == [["approve-uninstall", "claude"]])
+    }
+
+    @Test func aPairingThatCannotBeReadIsUnknownAndTheEntryIsLeftAlone() throws {
+        let setup = try Setup(.unreadable)
+        #expect(setup.service.state == .unavailable)
+        #expect(setup.c.phoneApprovalIsOn(.claude) == nil)
+        setup.installClaudeHooks()
+        #expect(setup.commands.value.isEmpty, "nothing is removed on a guess")
+        #expect(setup.c.settingsModel?.systemState.localApproval.syncing.isEmpty == true, "the skipped change ended")
+        #expect(setup.c.settingsModel?.systemState.localApproval.failed.isEmpty == true)
+    }
+
+    @Test func noPhoneServiceMeansNoPhoneApproval() throws {
+        let rig = SettingsClickGuardTests.Rig()
+        #expect(rig.c.phoneApprovalIsOn(.claude) == false)
     }
 }

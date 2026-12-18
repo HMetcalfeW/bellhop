@@ -19,6 +19,8 @@ private struct Rig {
         controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(),
                                       taskUsage: tempTaskUsage())
         controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = fakeGeneralControls()
         // No wall-clock timer closes the island here (a peek fuse is 3-6 s): a slow machine would fire it mid-test.
         controller.scheduleClose = { _, _ in }
@@ -325,6 +327,8 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
                                  history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
         c.runHooks = { _, _ in }
+        c.approvalHooks = fakeApprovalHooks()
+        c.localApproval = fakeLocalApproval()
         c.general = fakeGeneralControls()
         c.presentSettingsMenu = { menus.shown.append($0) }
         c.set(.expanded, opener: .click)

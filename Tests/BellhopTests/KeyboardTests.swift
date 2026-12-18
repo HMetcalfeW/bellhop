@@ -210,6 +210,8 @@ private struct Rig {
         })
         let history = HistoryStore(preview: history)
         let controller = IslandController(store: store, history: history, codexHooks: codex, taskUsage: tempTaskUsage())
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = fakeGeneralControls()
         self.controller = controller
         self.codexRuns = codexRuns

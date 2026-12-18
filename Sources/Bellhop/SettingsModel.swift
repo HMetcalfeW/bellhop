@@ -862,7 +862,7 @@ extension SettingsModel {
     /// The switch is saved at once, so the island stops or starts offering with the click; the
     /// controller then runs the hook entry's change and reports back through `updateSystem`.
     private func startApproval(_ agent: HookAgent, on: Bool) {
-        guard !system.localApproval.running.contains(agent) else { return }
+        guard !system.localApproval.busy(agent), system.running[agent] == nil else { return }
         if on { system.localApproval.on.insert(agent) } else { system.localApproval.on.remove(agent) }
         system.localApproval.running.insert(agent)
         system.localApproval.failed.remove(agent)
@@ -871,7 +871,7 @@ extension SettingsModel {
     }
 
     private func startHook(_ agent: HookAgent, _ command: HookCommand) {
-        guard system.running[agent] == nil else { return }
+        guard system.running[agent] == nil, !system.localApproval.busy(agent) else { return }
         system.running[agent] = command
         effect(.runHook(agent, command))
     }
@@ -889,7 +889,7 @@ extension SettingsModel {
                 SoundMoment.allCases.map { .editSlot(SoundSlot(bucket: bucket, moment: $0)) }
             }
         case .hooks:
-            HookAgent.allCases.map { .toggleHook($0) }
+            HookAgent.allCases.filter { !system.localApproval.busy($0) }.map { .toggleHook($0) }
                 + LocalApprovalSetting.agents.filter { approvalRow($0).switchEnabled }.map { .toggleApproval($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])

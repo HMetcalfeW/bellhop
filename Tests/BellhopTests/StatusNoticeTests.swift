@@ -208,6 +208,8 @@ private final class Rig {
         controller = IslandController(store: store, history: HistoryStore(preview: []), codexHooks: codex,
                                       taskUsage: tempTaskUsage())
         controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = GeneralControls(
             loginEnabled: { false }, setLogin: { _ in }, hoverOpen: { true }, setHoverOpen: { _ in },
             keepHistoryOpen: { false }, setKeepHistoryOpen: { _ in }, showPullRequests: { false },

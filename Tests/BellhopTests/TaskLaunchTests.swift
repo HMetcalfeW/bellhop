@@ -318,6 +318,8 @@ import Testing
         let controller = IslandController(store: SessionStore(), history: HistoryStore(preview: []),
                                           codexHooks: fakeCodexHooks(), taskUsage: usage)
         controller.runHooks = { _, _ in }
+        controller.approvalHooks = fakeApprovalHooks()
+        controller.localApproval = fakeLocalApproval()
         controller.general = fakeGeneralControls()
         controller.ui.taskUsage = usage
         controller.ui.newTaskModel = controller.newTaskModel

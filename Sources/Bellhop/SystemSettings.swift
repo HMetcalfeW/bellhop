@@ -343,12 +343,22 @@ enum SystemRows {
 
     // MARK: Hooks page
 
-    /// A running command wins over the status it will replace.
+    /// A running command wins over the status it will replace. While an approval change rewrites the
+    /// agent's config the row keeps its words and waits: dimmed, with no Repair or Update.
     static func hookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
         if let command = state.command(for: agent) {
             return HookRowModel(status: command.statusText, dot: nil, level: .tertiary,
                                 switchOn: command == .installing, switchEnabled: false, offersRepair: false)
         }
+        guard state.localApproval.busy(agent) else { return settledHookRow(agent: agent, state) }
+        var row = settledHookRow(agent: agent, state)
+        row.switchEnabled = false
+        row.offersRepair = false
+        row.offersUpdate = false
+        return row
+    }
+
+    private static func settledHookRow(agent: HookAgent, _ state: SystemSettingsState) -> HookRowModel {
         switch agent {
         case .claude:
             let row = claudeRow(state.claude)
@@ -472,7 +482,9 @@ enum SystemRows {
     /// The footer lines under the group, top to bottom: the standing promise, then what the
     /// switches that are on add to it.
     static func approvalFooters(_ state: SystemSettingsState) -> [ApprovalFooter] {
+        // A switch that reads "Needs ... hooks" is not on in any way that matters, so it adds no line.
         let on = state.localApproval.on.intersection(LocalApprovalSetting.agents)
+            .filter { hooksAreOn(agent: $0, state) == true }
         var footers = [ApprovalFooter(text: approvalFooter, lines: SettingsLayout.approvalFooterLines)]
         if !on.isEmpty { footers.append(ApprovalFooter(text: approvalAppliesFooter, lines: 1)) }
         if on.contains(.codex) { footers.append(ApprovalFooter(text: approvalCodexFooter, lines: 2)) }
@@ -497,6 +509,11 @@ enum SystemRows {
         let on = local.on.contains(agent)
         if local.running.contains(agent) {
             return HookRowModel(status: on ? "Turning on…" : "Turning off…", dot: nil, level: .tertiary,
+                                switchOn: on, switchEnabled: false, offersRepair: false)
+        }
+        // A hooks command is rewriting the same file: wait for it, and for the change that follows it.
+        if state.command(for: agent) != nil {
+            return HookRowModel(status: "Waiting for \(agent.name) hooks…", dot: nil, level: .tertiary,
                                 switchOn: on, switchEnabled: false, offersRepair: false)
         }
         switch hooksAreOn(agent: agent, state) {
@@ -608,9 +625,11 @@ extension SystemSettingsState {
 
     /// The hooks as `base` has them (Claude and Codex fine unless said), with the Allow and Deny switches as given.
     static func approval(base: SystemSettingsState = .healthy, on: Set<HookAgent> = [], running: Set<HookAgent> = [],
-                         failed: Set<HookAgent> = [], untrusted: Set<HookAgent> = []) -> SystemSettingsState {
+                         syncing: Set<HookAgent> = [], failed: Set<HookAgent> = [],
+                         untrusted: Set<HookAgent> = []) -> SystemSettingsState {
         var state = base
-        state.localApproval = LocalApprovalState(on: on, running: running, failed: failed, untrusted: untrusted)
+        state.localApproval = LocalApprovalState(on: on, running: running, syncing: syncing, failed: failed,
+                                                 untrusted: untrusted)
         return state
     }
 }
