@@ -39,11 +39,12 @@ real_lipo=1
 for arch in arm64 x86_64; do
   mkdir -p "$thin/$arch"
   for executable in Bellhop bellhop-hook; do
-    # The rpaths SwiftPM leaves: the OS runtime, the binary's own directory, two absolute toolchain
-    # directories (not the OS runtime) and the app's Frameworks directory.
+    # The rpaths SwiftPM leaves: the OS runtime, the binary's own directory, shared and
+    # architecture-specific absolute toolchain directories (not the OS runtime) and Frameworks.
     if ! clang -arch "$arch" -o "$thin/$arch/$executable" "$test_dir/tiny.c" \
         -Wl,-rpath,/usr/lib/swift -Wl,-rpath,@loader_path \
         -Wl,-rpath,/Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx \
+        -Wl,-rpath,"/Library/Developer/CommandLineTools/usr/lib/swift-$arch/macosx" \
         -Wl,-rpath,/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx \
         -Wl,-rpath,@executable_path/../Frameworks > /dev/null 2>&1; then
       echo "SKIP real-lipo: $arch compile unavailable"
@@ -140,10 +141,26 @@ case "$tool" in
         rm "$products/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer"
       fi
       for executable in Bellhop bellhop-hook; do
-        if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
+        if [[ "$RELEASE_TEST_MODE" == real-lipo* ]]; then
           cp "$RELEASE_TEST_THIN/${products#products/}/$executable" "$products/$executable"
         else
-          printf '#!/bin/bash\n: > "$RELEASE_TEST_FORBIDDEN"\nexit 1\n' > "$products/$executable"
+          arch="${products#products/}"
+          {
+            printf '#!/bin/bash\n'
+            printf '# ARCH %s\n' "$arch"
+            printf '# RPATH %s /usr/lib/swift\n' "$arch"
+            printf '# RPATH %s @loader_path\n' "$arch"
+            if [ "$RELEASE_TEST_MODE" = asymmetric-rpaths ]; then
+              printf '# RPATH %s /Library/Developer/CommandLineTools/usr/lib/swift-%s/macosx\n' "$arch" "$arch"
+            else
+              printf '# RPATH %s /Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx\n' "$arch"
+              printf '# RPATH %s /Applications/Xcode.app/usr/lib/swift/macosx\n' "$arch"
+            fi
+            if [ "$RELEASE_TEST_MODE" != missing-frameworks-x86_64 ] || [ "$arch" != x86_64 ]; then
+              printf '# RPATH %s @executable_path/../Frameworks\n' "$arch"
+            fi
+            printf ': > "$RELEASE_TEST_FORBIDDEN"\nexit 1\n'
+          } > "$products/$executable"
         fi
       done
     fi
@@ -173,55 +190,140 @@ case "$tool" in
     ;;
   xcrun)
     case "$1 $2" in
+      'lipo -archs')
+        if [ "$#" -ne 3 ] || [ ! -f "$3" ]; then
+          echo 'Fixture expected lipo -archs FILE.' >&2
+          exit 1
+        fi
+        if [[ "$RELEASE_TEST_MODE" == real-lipo* ]]; then
+          exec /usr/bin/xcrun "$@"
+        fi
+        awk '/^# ARCH / { out = (out ? out " " : "") $3 } END { print (out ? out : "arm64") }' "$3"
+        ;;
       'lipo -create')
         # Only the real syntax: lipo -create IN1 IN2 -output OUT. [ ] && [ ] would not stop set -e.
         if [ "$#" -ne 6 ] || [ "$5" != -output ] || [ ! -f "$3" ] || [ ! -f "$4" ]; then
           echo 'Fixture expected lipo -create IN1 IN2 -output OUT.' >&2
           exit 1
         fi
-        if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
+        if [[ "$RELEASE_TEST_MODE" == real-lipo* ]]; then
           exec /usr/bin/xcrun "$@"
         fi
-        cp "$3" "$6"
+        {
+          printf '#!/bin/bash\n'
+          awk '/^# (ARCH|RPATH) / { print }' "$3" "$4"
+          printf ': > "$RELEASE_TEST_FORBIDDEN"\nexit 1\n'
+        } > "$6"
         ;;
       'lipo '*)
-        if [ "$#" -ne 5 ] || [ ! -f "$2" ] || [ "$3" != -verify_arch ] ||
-           [ "$4" != arm64 ] || [ "$5" != x86_64 ]; then
-          echo 'Fixture expected lipo INPUT -verify_arch arm64 x86_64.' >&2
+        if [ "$#" -eq 6 ] && [ -f "$2" ] && [ "$3" = -thin ] && [ -n "$4" ] && [ "$5" = -output ]; then
+          if [[ "$RELEASE_TEST_MODE" == real-lipo* ]]; then
+            exec /usr/bin/xcrun "$@"
+          fi
+          awk -v a="$4" '
+            $0 == "# ARCH " a { found = 1; print }
+            index($0, "# RPATH " a " ") == 1 { print }
+            END { if (!found) exit 1 }
+          ' "$2" > "$6.meta" || { rm -f "$6.meta"; echo "Fixture lipo -thin: arch $4 not in $2" >&2; exit 1; }
+          {
+            printf '#!/bin/bash\n'
+            cat "$6.meta"
+            printf ': > "$RELEASE_TEST_FORBIDDEN"\nexit 1\n'
+          } > "$6"
+          rm -f "$6.meta"
+        elif [ "$#" -eq 5 ] && [ -f "$2" ] && [ "$3" = -verify_arch ] &&
+             [ "$4" = arm64 ] && [ "$5" = x86_64 ]; then
+          if [[ "$RELEASE_TEST_MODE" == real-lipo* ]]; then
+            exec /usr/bin/xcrun "$@"
+          fi
+        else
+          echo 'Fixture expected lipo INPUT -verify_arch arm64 x86_64 or lipo INPUT -thin ARCH -output OUT.' >&2
           exit 1
         fi
-        if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
-          exec /usr/bin/xcrun "$@"
-        fi
         ;;
-      'otool -l')
-        [ "$#" -eq 3 ] && [ -f "$3" ] || { echo 'Fixture expected otool -l FILE.' >&2; exit 1; }
-        if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
+      'otool -l'|'otool -arch')
+        if [ "$2" = -l ]; then
+          [ "$#" -eq 3 ] && [ -f "$3" ] || { echo 'Fixture expected otool -l FILE.' >&2; exit 1; }
+          otool_arch=""
+          otool_file="$3"
+        else
+          [ "$#" -eq 5 ] && [ -n "$3" ] && [ "$4" = -l ] && [ -f "$5" ] || {
+            echo 'Fixture expected otool -arch ARCH -l FILE.' >&2; exit 1; }
+          otool_arch="$3"
+          otool_file="$5"
+        fi
+        if [[ "$RELEASE_TEST_MODE" == real-lipo* ]]; then
           exec /usr/bin/xcrun "$@"
         fi
-        # Real otool -l layout, with the rpaths SwiftPM leaves behind and a dylib entry that is not one.
-        printf '%s\n' 'Load command 14' '          cmd LC_LOAD_DYLIB' '      cmdsize 56' \
-          '         name /usr/lib/libSystem.B.dylib (offset 24)' \
-          'Load command 15' '          cmd LC_RPATH' '      cmdsize 32' '         path /usr/lib/swift (offset 12)' \
-          'Load command 16' '          cmd LC_RPATH' '      cmdsize 32' '         path @loader_path (offset 12)' \
-          'Load command 17' '          cmd LC_RPATH' '      cmdsize 80' \
-          '         path /Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx (offset 12)' \
-          'Load command 18' '          cmd LC_RPATH' '      cmdsize 80' \
-          '         path /Applications/Xcode.app/usr/lib/swift/macosx (offset 12)' \
-          'Load command 19' '          cmd LC_RPATH' '      cmdsize 56' \
-          '         path @executable_path/../Frameworks (offset 12)'
+        if awk '/^# ARCH / { found = 1 } END { exit !found }' "$otool_file"; then
+          awk -v target_arch="$otool_arch" '
+            BEGIN {
+              print "Load command 14"
+              print "          cmd LC_LOAD_DYLIB"
+              print "      cmdsize 56"
+              print "         name /usr/lib/libSystem.B.dylib (offset 24)"
+              n = 15
+            }
+            /^# ARCH / {
+              if (target_arch == "" || $3 == target_arch) arch_ok = 1
+            }
+            /^# RPATH / {
+              a = $3
+              if (target_arch != "" && a != target_arch) next
+              rp = $0
+              sub(/^# RPATH [^ ]+ /, "", rp)
+              printf "Load command %d\n          cmd LC_RPATH\n      cmdsize 80\n         path %s (offset 12)\n", n++, rp
+            }
+            END { if (!arch_ok) exit 1 }
+          ' "$otool_file"
+        else
+          # Real otool -l layout, with the rpaths SwiftPM leaves behind and a dylib entry that is not one.
+          printf '%s\n' 'Load command 14' '          cmd LC_LOAD_DYLIB' '      cmdsize 56' \
+            '         name /usr/lib/libSystem.B.dylib (offset 24)' \
+            'Load command 15' '          cmd LC_RPATH' '      cmdsize 32' '         path /usr/lib/swift (offset 12)' \
+            'Load command 16' '          cmd LC_RPATH' '      cmdsize 32' '         path @loader_path (offset 12)' \
+            'Load command 17' '          cmd LC_RPATH' '      cmdsize 80' \
+            '         path /Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx (offset 12)' \
+            'Load command 18' '          cmd LC_RPATH' '      cmdsize 80' \
+            '         path /Applications/Xcode.app/usr/lib/swift/macosx (offset 12)' \
+            'Load command 19' '          cmd LC_RPATH' '      cmdsize 56' \
+            '         path @executable_path/../Frameworks (offset 12)'
+        fi
         ;;
       'install_name_tool -delete_rpath')
         if [ "$#" -ne 4 ] || [ ! -f "$4" ]; then
           echo 'Fixture expected install_name_tool -delete_rpath RPATH FILE.' >&2
           exit 1
         fi
-        if [ "$RELEASE_TEST_MODE" = real-lipo ]; then
+        if [[ "$RELEASE_TEST_MODE" == real-lipo* ]]; then
           exec /usr/bin/xcrun "$@"
         fi
         if [ "$RELEASE_TEST_MODE" = rpath-delete-fails ]; then
           echo 'Fixture rpath deletion failed.' >&2
           exit 1
+        fi
+        if awk '/^# ARCH / { found = 1 } END { exit !found }' "$4"; then
+          # Match real install_name_tool: fail if any architecture slice in the file lacks RPATH.
+          awk -v del="$3" '
+            /^# ARCH / { archs[++na] = $3; print; next }
+            /^# RPATH / {
+              a = $3
+              rp = $0
+              sub(/^# RPATH [^ ]+ /, "", rp)
+              if (rp == del) { deleted[a] = 1; next }
+              print; next
+            }
+            { print }
+            END {
+              for (i = 1; i <= na; i++) {
+                if (!deleted[archs[i]]) {
+                  printf "install_name_tool: no LC_RPATH %s in %s slice\n", del, archs[i] > "/dev/stderr"
+                  exit 1
+                }
+              }
+            }
+          ' "$4" > "$4.rpath.tmp" || { rm -f "$4.rpath.tmp"; exit 1; }
+          mv "$4.rpath.tmp" "$4"
         fi
         ;;
       'notarytool submit')
@@ -453,7 +555,15 @@ diff -u - "$case_dir/trace" <<TRACE || fail 'release command sequence or argumen
 <swift><build><-c><release><--triple><arm64-apple-macosx14.0><--show-bin-path>
 <swift><build><-c><release><--triple><x86_64-apple-macosx14.0>
 <swift><build><-c><release><--triple><x86_64-apple-macosx14.0><--show-bin-path>
-<xcrun><lipo><-create><products/arm64/Bellhop><products/x86_64/Bellhop><-output><STAGE/universal/Bellhop>
+<xcrun><lipo><-archs><STAGE/thin/arm64/Bellhop>
+<xcrun><otool><-l><STAGE/thin/arm64/Bellhop>
+<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx><STAGE/thin/arm64/Bellhop>
+<xcrun><install_name_tool><-delete_rpath></Applications/Xcode.app/usr/lib/swift/macosx><STAGE/thin/arm64/Bellhop>
+<xcrun><lipo><-archs><STAGE/thin/x86_64/Bellhop>
+<xcrun><otool><-l><STAGE/thin/x86_64/Bellhop>
+<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx><STAGE/thin/x86_64/Bellhop>
+<xcrun><install_name_tool><-delete_rpath></Applications/Xcode.app/usr/lib/swift/macosx><STAGE/thin/x86_64/Bellhop>
+<xcrun><lipo><-create><STAGE/thin/arm64/Bellhop><STAGE/thin/x86_64/Bellhop><-output><STAGE/universal/Bellhop>
 <xcrun><lipo><STAGE/universal/Bellhop><-verify_arch><arm64><x86_64>
 <xcrun><lipo><-create><products/arm64/bellhop-hook><products/x86_64/bellhop-hook><-output><STAGE/universal/bellhop-hook>
 <xcrun><lipo><STAGE/universal/bellhop-hook><-verify_arch><arm64><x86_64>
@@ -462,9 +572,9 @@ diff -u - "$case_dir/trace" <<TRACE || fail 'release command sequence or argumen
 <xcrun><lipo><$uf/Versions/B/Updater.app/Contents/MacOS/Updater><-verify_arch><arm64><x86_64>
 <xcrun><lipo><$uf/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer><-verify_arch><arm64><x86_64>
 <xcrun><lipo><$uf/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader><-verify_arch><arm64><x86_64>
-<xcrun><otool><-l><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
-<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLineTools/usr/lib/swift-6.2/macosx><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
-<xcrun><install_name_tool><-delete_rpath></Applications/Xcode.app/usr/lib/swift/macosx><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
+<xcrun><lipo><-archs><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
+<xcrun><otool><-arch><arm64><-l><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
+<xcrun><otool><-arch><x86_64><-l><STAGE/Bellhop.app.partial/Contents/MacOS/Bellhop>
 ${sign}<$sf/Versions/B/XPCServices/Installer.xpc>
 ${sign}<--preserve-metadata=entitlements><$sf/Versions/B/XPCServices/Downloader.xpc>
 ${sign}<$sf/Versions/B/Autoupdate>
@@ -512,7 +622,9 @@ new_case lipo-fixture
 : > "$case_dir/thin-in"
 for bad in 'lipo -verify_arch arm64 x86_64 thin-in' 'lipo thin-in arm64 x86_64 -verify_arch' \
   'lipo -create -output out thin-in thin-in' 'lipo -create thin-in -output out' \
-  'lipo -create thin-in thin-in out -output'; do
+  'lipo -create thin-in thin-in out -output' \
+  'lipo thin-in -archs' 'lipo -archs' \
+  'lipo -thin arm64 thin-in -output out' 'lipo thin-in -thin arm64 out -output'; do
   # shellcheck disable=SC2086 # word splitting builds the argument list
   if (cd "$case_dir" && RELEASE_TEST_MODE=lipo-fixture RELEASE_TEST_TRACE=/dev/null \
       RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$tools/xcrun" $bad > /dev/null 2>&1); then
@@ -522,9 +634,29 @@ done
 (cd "$case_dir" && RELEASE_TEST_MODE=lipo-fixture RELEASE_TEST_TRACE=/dev/null \
   RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$tools/xcrun" lipo -create thin-in thin-in -output out) ||
   fail 'fixture lipo rejected the real -create syntax'
+(cd "$case_dir" && RELEASE_TEST_MODE=lipo-fixture RELEASE_TEST_TRACE=/dev/null \
+  RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$tools/xcrun" lipo -archs thin-in > /dev/null) ||
+  fail 'fixture lipo rejected the real -archs syntax'
 [ ! -e "$case_dir/forbidden" ] || fail 'fixture lipo self-check hit a forbidden command'
 
-# The script's own lipo commands, run by the real lipo on real thin binaries.
+# Thin slices with architecture-specific absolute rpaths scrub cleanly before lipo.
+new_case asymmetric-rpaths
+run_release 1.2.3 45 || fail 'release with slice-specific rpaths failed'
+[ ! -e "$case_dir/forbidden" ] || fail 'asymmetric-rpaths hit a forbidden command'
+assert_release_entries 3
+grep -Fq '<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLineTools/usr/lib/swift-arm64/macosx><STAGE/thin/arm64/Bellhop>' "$case_dir/trace" ||
+  fail 'arm64 thin slice did not delete its arm64-only rpath'
+grep -Fq '<xcrun><install_name_tool><-delete_rpath></Library/Developer/CommandLineTools/usr/lib/swift-x86_64/macosx><STAGE/thin/x86_64/Bellhop>' "$case_dir/trace" ||
+  fail 'x86_64 thin slice did not delete its x86_64-only rpath'
+
+# Missing @executable_path/../Frameworks in even one slice fails closed before lipo or signing.
+new_case missing-frameworks-x86_64
+expect_failure '@executable_path/../Frameworks' 1.2.3 45
+assert_release_entries 0
+grep -Fq '<codesign>' "$case_dir/trace" && fail 'signed a release whose x86_64 slice lacked Frameworks rpath'
+
+# The script's own lipo commands, run by the real lipo on real thin binaries (including asymmetric
+# per-arch rpaths).
 if [ "$real_lipo" = 1 ]; then
   new_case real-lipo
   run_release 1.2.3 45 || fail 'release with real lipo failed'
@@ -563,6 +695,53 @@ $rpaths
   if xcrun lipo -verify_arch arm64 x86_64 "$universal" > /dev/null 2>&1; then
     fail 'real lipo accepted the old argument order'
   fi
+
+  # Real universal binary passed directly to assemble-app.sh with slice-specific rpaths and a
+  # trailing slash on APP: thins, scrubs each slice independently, re-lipos, and stages at sibling.
+  new_case real-lipo-assemble-fat
+  mkdir -p "$case_dir/bin" "$case_dir/out"
+  xcrun lipo -create "$thin/arm64/Bellhop" "$thin/x86_64/Bellhop" -output "$case_dir/bin/Bellhop"
+  xcrun lipo -create "$thin/arm64/bellhop-hook" "$thin/x86_64/bellhop-hook" -output "$case_dir/bin/bellhop-hook"
+  chmod +x "$case_dir/bin/Bellhop" "$case_dir/bin/bellhop-hook"
+  ditto "$sparkle_fixture" "$case_dir/bin/Sparkle.framework"
+  env -i PATH="$tools" RELEASE_TEST_MODE=real-lipo-assemble-fat RELEASE_TEST_TRACE="$case_dir/trace" \
+    RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+    "$case_dir/bin" "$case_dir/out/Bellhop.app/" > "$case_dir/output.log" 2>&1 ||
+    fail 'assemble-app.sh failed on a real universal binary with asymmetric rpaths and trailing slash'
+  [ -x "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" ] || fail 'assembled universal binary missing'
+  [ ! -e "$case_dir/out/Bellhop.app/.partial" ] && [ ! -e "$case_dir/out/Bellhop.app.partial" ] ||
+    fail 'trailing-slash assembly left a partial directory'
+  xcrun lipo "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" -verify_arch arm64 x86_64 ||
+    fail 'assembled universal binary lost an architecture'
+  for arch in arm64 x86_64; do
+    rpaths="$(xcrun otool -arch "$arch" -l "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" |
+      awk '$1 == "cmd" { r = ($2 == "LC_RPATH") } r && $1 == "path" { print $2 }')"
+    case "
+$rpaths
+" in *'
+@executable_path/../Frameworks
+'*) ;; *) fail "real-lipo-assemble-fat $arch: missing Frameworks rpath: $rpaths" ;; esac
+    while IFS= read -r rpath; do
+      case "$rpath" in /usr/lib/swift) ;; /*) fail "real-lipo-assemble-fat $arch: stray absolute rpath: $rpath" ;; esac
+    done <<< "$rpaths"
+  done
+
+  # Real universal binary where arm64 has Frameworks rpath but x86_64 does not: must fail closed.
+  new_case real-lipo-assemble-missing-frameworks
+  mkdir -p "$case_dir/bin" "$case_dir/out"
+  clang -arch x86_64 -o "$case_dir/x86_64-no-fw" "$test_dir/tiny.c" -Wl,-rpath,/usr/lib/swift
+  xcrun lipo -create "$thin/arm64/Bellhop" "$case_dir/x86_64-no-fw" -output "$case_dir/bin/Bellhop"
+  cp "$thin/arm64/bellhop-hook" "$case_dir/bin/bellhop-hook"
+  chmod +x "$case_dir/bin/Bellhop" "$case_dir/bin/bellhop-hook"
+  ditto "$sparkle_fixture" "$case_dir/bin/Sparkle.framework"
+  if env -i PATH="$tools" RELEASE_TEST_MODE=real-lipo-assemble-missing-frameworks \
+      RELEASE_TEST_TRACE="$case_dir/trace" RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" \
+      "$fixture/scripts/assemble-app.sh" "$case_dir/bin" "$case_dir/out/Bellhop.app" \
+      > "$case_dir/output.log" 2>&1; then
+    fail 'assemble-app.sh accepted a universal binary missing Frameworks rpath in x86_64'
+  fi
+  grep -Fq 'x86_64 slice' "$case_dir/output.log" || fail 'missing-slice diagnostic did not name x86_64'
+  [ -z "$(ls -A "$case_dir/out")" ] || fail 'failed universal assembly left artifacts on disk'
 fi
 
 # The release must come from committed code.
@@ -679,6 +858,105 @@ if env -i PATH="$tools" RELEASE_TEST_MODE=app-exists RELEASE_TEST_TRACE="$case_d
   fail 'assemble-app.sh replaced an existing app'
 fi
 [ -e "$case_dir/Bellhop.app/keep" ] && [ ! -e "$case_dir/Bellhop.app.partial" ] || fail 'a refused assembly changed the disk'
+# An existing app with a trailing slash is refused the same way.
+if env -i PATH="$tools" RELEASE_TEST_MODE=app-exists RELEASE_TEST_TRACE="$case_dir/trace" \
+    RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+    "$case_dir/bin" "$case_dir/Bellhop.app/" > "$case_dir/output.log" 2>&1; then
+  fail 'assemble-app.sh accepted an existing app with a trailing slash'
+fi
+[ -e "$case_dir/Bellhop.app/keep" ] && [ ! -e "$case_dir/Bellhop.app/.partial" ] && [ ! -e "$case_dir/Bellhop.app.partial" ] ||
+  fail 'trailing-slash refusal changed the disk'
+
+# Trailing slashes on APP are stripped before sibling staging and rename; bare / and dot paths are refused.
+new_case assemble-trailing-slash
+mkdir -p "$case_dir/bin"
+: > "$case_dir/bin/Bellhop"
+: > "$case_dir/bin/bellhop-hook"
+cp -R "$sparkle_fixture" "$case_dir/bin/Sparkle.framework"
+env -i PATH="$tools" RELEASE_TEST_MODE=assemble-trailing-slash RELEASE_TEST_TRACE="$case_dir/trace" \
+  RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+  "$case_dir/bin" "$case_dir/out1/Bellhop.app/" > "$case_dir/output.log" 2>&1 ||
+  fail 'assemble-app.sh failed on a single trailing slash'
+[ -f "$case_dir/out1/Bellhop.app/Contents/Info.plist" ] || fail 'single trailing slash did not assemble at Bellhop.app'
+[ ! -e "$case_dir/out1/Bellhop.app/.partial" ] && [ ! -e "$case_dir/out1/Bellhop.app.partial" ] &&
+  [ ! -e "$case_dir/out1/Bellhop.app/Bellhop.app" ] || fail 'single trailing slash left nested or partial dirs'
+grep -Fq "<$case_dir/out1/Bellhop.app.partial/Contents/MacOS/Bellhop>" "$case_dir/trace" ||
+  fail 'single trailing slash did not stage at sibling Bellhop.app.partial'
+env -i PATH="$tools" RELEASE_TEST_MODE=assemble-trailing-slash RELEASE_TEST_TRACE="$case_dir/trace" \
+  RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+  "$case_dir/bin" "$case_dir/out2/Bellhop.app///" > "$case_dir/output.log" 2>&1 ||
+  fail 'assemble-app.sh failed on multiple trailing slashes'
+[ -f "$case_dir/out2/Bellhop.app/Contents/Info.plist" ] && [ ! -e "$case_dir/out2/Bellhop.app.partial" ] ||
+  fail 'multiple trailing slashes did not assemble cleanly'
+ln -s "$case_dir/no-such-target" "$case_dir/dangling.app"
+if env -i PATH="$tools" RELEASE_TEST_MODE=assemble-trailing-slash RELEASE_TEST_TRACE="$case_dir/trace" \
+    RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+    "$case_dir/bin" "$case_dir/dangling.app/" > "$case_dir/output.log" 2>&1; then
+  fail 'assemble-app.sh replaced a dangling symlink given with a trailing slash'
+fi
+[ -L "$case_dir/dangling.app" ] || fail 'dangling symlink was altered'
+for bad_app in '' / /// . ./ .. "$case_dir/." "$case_dir/.."; do
+  if env -i PATH="$tools" RELEASE_TEST_MODE=assemble-trailing-slash RELEASE_TEST_TRACE="$case_dir/trace" \
+      RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+      "$case_dir/bin" "$bad_app" > "$case_dir/output.log" 2>&1; then
+    fail "assemble-app.sh accepted invalid app path: $bad_app"
+  fi
+  grep -Fq 'Invalid app path:' "$case_dir/output.log" || fail "missing invalid-path diagnostic for: $bad_app"
+done
+
+# Stubbed direct assemble-app.sh on an unscrubbed universal binary with slice-specific rpaths:
+# verifies thin-and-scrub handles asymmetric slices and rejects a slice missing Frameworks rpath.
+new_case assemble-fat-asymmetric
+mkdir -p "$case_dir/bin" "$case_dir/out"
+cat > "$case_dir/bin/Bellhop" <<'FAT'
+#!/bin/bash
+# ARCH arm64
+# RPATH arm64 /usr/lib/swift
+# RPATH arm64 /Library/Developer/arm64-only/swift
+# RPATH arm64 @executable_path/../Frameworks
+# ARCH x86_64
+# RPATH x86_64 /usr/lib/swift
+# RPATH x86_64 /Library/Developer/x86_64-only/swift
+# RPATH x86_64 @executable_path/../Frameworks
+: > "$RELEASE_TEST_FORBIDDEN"
+exit 1
+FAT
+: > "$case_dir/bin/bellhop-hook"
+cp -R "$sparkle_fixture" "$case_dir/bin/Sparkle.framework"
+env -i PATH="$tools" RELEASE_TEST_MODE=assemble-fat-asymmetric RELEASE_TEST_TRACE="$case_dir/trace" \
+  RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+  "$case_dir/bin" "$case_dir/out/Bellhop.app" > "$case_dir/output.log" 2>&1 ||
+  fail 'assemble-app.sh failed on stubbed universal binary with asymmetric rpaths'
+[ -f "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" ] || fail 'stubbed universal app missing'
+grep -Fq 'arm64-only' "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" && fail 'arm64-only rpath survived'
+grep -Fq 'x86_64-only' "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" && fail 'x86_64-only rpath survived'
+grep -Fq '# RPATH arm64 @executable_path/../Frameworks' "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" ||
+  fail 'arm64 lost Frameworks rpath'
+grep -Fq '# RPATH x86_64 @executable_path/../Frameworks' "$case_dir/out/Bellhop.app/Contents/MacOS/Bellhop" ||
+  fail 'x86_64 lost Frameworks rpath'
+[ -z "$(find "$case_dir/out/Bellhop.app" -name '.bellhop-slices.*')" ] || fail 'slice temp dir leaked into app'
+
+new_case assemble-fat-missing-frameworks
+mkdir -p "$case_dir/bin" "$case_dir/out"
+cat > "$case_dir/bin/Bellhop" <<'FAT'
+#!/bin/bash
+# ARCH arm64
+# RPATH arm64 /usr/lib/swift
+# RPATH arm64 @executable_path/../Frameworks
+# ARCH x86_64
+# RPATH x86_64 /usr/lib/swift
+: > "$RELEASE_TEST_FORBIDDEN"
+exit 1
+FAT
+: > "$case_dir/bin/bellhop-hook"
+cp -R "$sparkle_fixture" "$case_dir/bin/Sparkle.framework"
+if env -i PATH="$tools" RELEASE_TEST_MODE=assemble-fat-missing-frameworks RELEASE_TEST_TRACE="$case_dir/trace" \
+    RELEASE_TEST_FORBIDDEN="$case_dir/forbidden" "$fixture/scripts/assemble-app.sh" \
+    "$case_dir/bin" "$case_dir/out/Bellhop.app" > "$case_dir/output.log" 2>&1; then
+  fail 'assemble-app.sh accepted stubbed universal binary missing x86_64 Frameworks rpath'
+fi
+grep -Fq 'x86_64 slice' "$case_dir/output.log" || fail 'stubbed missing-slice diagnostic did not name x86_64'
+[ -z "$(ls -A "$case_dir/out")" ] || fail 'failed stubbed universal assembly left artifacts on disk'
 
 new_case early-collision
 mkdir -p "$(dirname "$archive")"
