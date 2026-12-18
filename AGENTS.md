@@ -60,8 +60,9 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
   Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
   With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API
-  source is on. Never use Claude Code's login, an `ant` profile or any other credential, and never
-  call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
+  source is on. The On-Device source uses Apple's on-device model through the FoundationModels
+  framework: no key, no network, and titles only. Never use Claude Code's login, an `ant` profile
+  or any other credential, and never call usage or OAuth endpoints. Usage readings come only from files the harnesses write locally.
   Bellhop may ask Codex's own app-server for the model list (`model/list`) through `bellhop-hook codex-models`; usage, rate-limit and OAuth calls stay forbidden.
   Through `bellhop-hook harness-config read` it may also ask for `config/read`, `permissionProfile/list`
   and `configRequirements/read`, and for `model/list` only while the Agents page is open. The hook
@@ -130,6 +131,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 
 - Every behaviour change ships with tests for the positive and the negative case. A fix gets a
   test that fails without it, so prove it by reverting the fix.
+- Never call the live on-device model in a test: inject the `OnDeviceModel` fake.
 - No wall-clock deadlines in tests. Wait on the state change, or inject a clock or a seam. Fixed
   3–4 s waits passed alone and failed under the full parallel run.
 - Test fixtures use the real command syntax. A fixture that accepted the wrong `lipo` argument
