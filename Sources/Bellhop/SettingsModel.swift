@@ -55,6 +55,7 @@ enum SettingsEffect: Equatable {
     case setLogin(Bool), setHoverOpen(Bool), setKeepHistory(Bool), setShowPullRequests(Bool)   // General's switches
     case setWaitingShortcut(WaitingShortcut)
     case setClaudeUsage(Bool)    // install or remove Claude Code's status line; the answer comes back through `updateSystem`
+    case setAgyUsage(Bool)       // the same for Antigravity CLI's status line
     case setShowCodexUsage(Bool)   // a display preference only
     case openRepository      // About's GitHub row: opens `AboutInfo.repositoryURL`, never data
     case protectPhonePairing(Bool)
@@ -255,11 +256,21 @@ final class SettingsModel {
         self.effect = effect
     }
 
+    /// What the Antigravity row adds to General: the row, and the room for what sits under the group, which
+    /// is a two-line footnote, one error line, or two error lines when both agents were refused.
+    private var usageGroupExtraHeight: CGFloat {
+        guard system.showsAgyUsage else { return 0 }
+        let errors = [system.claudeUsageError, system.shownAgyUsageError].compactMap { $0 }.count
+        let under: CGFloat = errors == 0 ? SettingsLayout.usageFootnoteLine : errors == 2 ? SettingsLayout.loginError : 0
+        return SettingsLayout.agyUsageRow + under
+    }
+
     var holdsOpen: Bool { textFocused || dragging || choosingFile }
     var settings: SoundSettings { store.settings }
     var pageHeight: CGFloat {
         SettingsLayout.height(for: route, phoneConfigured: route == .phone && phone.preferences != nil)
             + (route == .general && system.loginError != nil ? SettingsLayout.loginError : 0)
+            + (route == .general ? usageGroupExtraHeight : 0)
     }
 
     // MARK: Reading
@@ -368,7 +379,8 @@ final class SettingsModel {
         case .smart(let action): performSmart(action)
         case .openPage, .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
              .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests,
-             .toggleClaudeUsage, .toggleCodexUsage, .openWaitingShortcut, .setWaitingShortcut, .openRepository, .quit:
+             .toggleClaudeUsage, .toggleCodexUsage, .toggleAgyUsage, .openWaitingShortcut, .setWaitingShortcut,
+             .openRepository, .quit:
             menu(a)
         }
     }
@@ -731,6 +743,11 @@ extension SettingsModel {
             system.claudeUsageBusy = true
             system.claudeUsageError = nil
             effect(.setClaudeUsage(status != .installed))
+        case .toggleAgyUsage:
+            guard route == .general, !system.agyUsageBusy, let status = system.agyUsage else { return }
+            system.agyUsageBusy = true
+            system.agyUsageError = nil
+            effect(.setAgyUsage(status != .installed))
         case .toggleCodexUsage:
             guard route == .general else { return }
             system.showCodexUsage.toggle()
@@ -838,7 +855,8 @@ extension SettingsModel {
         case .hooks: HookAgent.allCases.map { .toggleHook($0) }
         case .general:
             [.toggleLogin, .toggleHoverOpen, .toggleKeepHistory] + (system.githubCLIFound ? [.togglePullRequests] : [])
-                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage, .openWaitingShortcut]
+                + (system.claudeUsage == nil ? [] : [.toggleClaudeUsage]) + [.toggleCodexUsage]
+                + (system.showsAgyUsage ? [.toggleAgyUsage] : []) + [.openWaitingShortcut]
         case .waitingShortcut: WaitingShortcut.allCases.map(SettingsAction.setWaitingShortcut)
         case .about: [.openRepository, .quit]
         case .smart: smartKeyRows
@@ -1790,6 +1808,8 @@ enum SettingsMenuDemoState: String, CaseIterable {
     case hooksUpdate = "hooks-update", hooksReceiving = "hooks-receiving", hooksAntigravity = "hooks-antigravity"
     case general, generalUsageOff = "general-usage-off", generalUsageError = "general-usage-error",
          generalUsageChecking = "general-usage-checking", generalLoginError = "general-login-error",
+         generalAgyUsage = "general-usage-agy", generalAgyUsageOff = "general-usage-agy-off",
+         generalAgyUsageError = "general-usage-agy-error",
          generalHotKeyInUse = "general-hotkey-in-use", about
     case waitingShortcut = "waiting-shortcut", waitingShortcutUnavailable = "waiting-shortcut-unavailable"
 
@@ -1801,7 +1821,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .hooks, .hooksProblem, .hooksConfirm, .hooksChecking, .hooksRunning, .hooksNone, .hooksUpdate,
              .hooksReceiving, .hooksAntigravity: .hooks
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
-             .generalHotKeyInUse: .general
+             .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .general
         case .waitingShortcut, .waitingShortcutUnavailable: .waitingShortcut
         case .about: .about
         }
@@ -1830,6 +1850,16 @@ enum SettingsMenuDemoState: String, CaseIterable {
         case .generalLoginError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = false
               s.loginError = "Couldn’t add Bellhop to Login Items"; return s }()
+        case .generalAgyUsage:
+            { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
+              s.agyUsage = .installed; return s }()
+        case .generalAgyUsageOff:
+            { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
+              s.agyUsage = .absent; return s }()
+        case .generalAgyUsageError:
+            { var s = SystemSettingsState.allInstalled; s.openAtLogin = true; s.claudeUsage = .installed
+              s.agyUsage = .custom
+              s.agyUsageError = SystemRows.agyUsageError(status: .custom, installing: true); return s }()
         case .generalUsageError:
             { var s = SystemSettingsState.healthy; s.openAtLogin = true; s.claudeUsage = .custom
               s.claudeUsageError = SystemRows.claudeUsageError(status: .custom, installing: true); return s }()
@@ -1845,7 +1875,7 @@ enum SettingsMenuDemoState: String, CaseIterable {
         switch self {
         case .rootHover: .openPage(.hooks)
         case .general, .generalUsageOff, .generalUsageError, .generalUsageChecking, .generalLoginError,
-             .generalHotKeyInUse: .toggleHoverOpen
+             .generalHotKeyInUse, .generalAgyUsage, .generalAgyUsageOff, .generalAgyUsageError: .toggleHoverOpen
         case .about: .openRepository
         default: nil
         }

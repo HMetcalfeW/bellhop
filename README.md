@@ -380,7 +380,8 @@ The usage readings show remaining capacity, reset time when reported, and the ag
 reading. Bellhop reads the rate limits Codex writes to its local sessions. For Claude, switch on
 **Settings → General → Show Claude usage** and start a new interactive Claude session. Bellhop
 leaves a status line of your own alone and says so instead of replacing it. **Show Codex usage**
-hides or shows Codex's line. The usage strip appears only for the agents switched on that have a
+hides or shows Codex's line. **Show Antigravity usage** appears in the same group when
+Antigravity's hooks or Bellhop's status line for it are on, and works the same way. The usage strip appears only for the agents switched on that have a
 reading. A stale or missing reading leaves either harness available to launch.
 
 Bellhop clears the submitted draft once it confirms the CLI started. If startup fails,
@@ -403,7 +404,8 @@ events, **Settings → Hooks** shows **Repair**; click it and restart running se
 
 Before uninstalling, turn off Open at Login (**Settings → General**) and the enabled hooks in
 **Settings → Hooks** (or the island's right-click menu in the first release). Running
-`bellhop-hook uninstall-all` removes the hooks too. Then quit the app:
+`bellhop-hook uninstall-all` removes the hooks too, along with Bellhop's usage status lines for Claude and
+Antigravity. Then quit the app:
 
 ```sh
 brew uninstall --cask hmetcalfew/bellhop/bellhop
